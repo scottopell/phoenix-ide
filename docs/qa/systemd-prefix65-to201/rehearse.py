@@ -1,9 +1,9 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# requires-python = ">=3.11"
+# requires-python = ">=3.13"
 # dependencies = []
 # ///
-"""Run the authentic macOS release-binary schema-65 to schema-201 migration fixture."""
+"""Run authentic pinned release-binary schema65→201 fixtures, without a server."""
 
 from __future__ import annotations
 
@@ -26,6 +26,11 @@ OLD_TAG = "v0.12.0"
 OLD_ASSET = "phoenix_ide-aarch64-apple-darwin"
 OLD_SHA256 = "9e223c00b1a4a7f9a98e6b9ed650c07a79a04e511db457f8c70d7432e7ccec32"
 OLD_SIZE = 28_331_520
+LINUX_ASSET = "phoenix_ide-x86_64-unknown-linux-musl"
+OLD_LINUX_SHA256 = "91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c108781293a"
+OLD_LINUX_SIZE = 37_852_800
+NEW_LINUX_SHA256 = "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc"
+NEW_LINUX_SIZE = 51_259_760
 OLD_COMMIT = "1055d42c5c28e146676c789e6ddc8fb6486ecba9"
 OLD_IDENTITY = {"version": "0.12.0", "git_sha": "1055d42c5c28e146676c789e6ddc8fb6486ecba9"}
 NEW_TAG = "v0.13.2-rc.38"
@@ -191,18 +196,25 @@ def validate_result(db_path: Path, expected_ledger: list[tuple[int, str]]) -> li
 
 
 def main() -> None:
-    if platform.system() != "Darwin" or platform.machine() != "arm64":
-        raise SystemExit("This evidence run requires macOS arm64; it does not qualify Linux/systemd assets.")
+    host = (platform.system(), platform.machine())
+    if host == ("Darwin", "arm64"):
+        old_asset, old_sha, old_size = OLD_ASSET, OLD_SHA256, OLD_SIZE
+        new_asset, new_sha, new_size = NEW_ASSET, NEW_SHA256, NEW_SIZE
+    elif host == ("Linux", "x86_64"):
+        old_asset, old_sha, old_size = LINUX_ASSET, OLD_LINUX_SHA256, OLD_LINUX_SIZE
+        new_asset, new_sha, new_size = LINUX_ASSET, NEW_LINUX_SHA256, NEW_LINUX_SIZE
+    else:
+        raise SystemExit(f"Unsupported fixture host: {host}; no emulation or asset substitution is admitted.")
     gh = shutil.which("gh")
     if not gh:
         raise SystemExit("GitHub CLI (gh) is required and must be authenticated.")
     with tempfile.TemporaryDirectory(prefix="phoenix-prefix65-") as tmp:
         root = Path(tmp)
         downloads = root / "downloads"
-        old_record = fetch_asset(OLD_TAG, OLD_ASSET, downloads / "old", OLD_SHA256, OLD_SIZE)
-        new_record = fetch_asset(NEW_TAG, NEW_ASSET, downloads / "new", NEW_SHA256, NEW_SIZE)
-        old_binary = downloads / "old" / OLD_ASSET
-        new_binary = downloads / "new" / NEW_ASSET
+        old_record = fetch_asset(OLD_TAG, old_asset, downloads / "old", old_sha, old_size)
+        new_record = fetch_asset(NEW_TAG, new_asset, downloads / "new", new_sha, new_size)
+        old_binary = downloads / "old" / old_asset
+        new_binary = downloads / "new" / new_asset
         db_path = root / "state" / "fixture.db"
         env = isolated_env(root / "environment", db_path)
         old_identity = assert_identity(old_binary, env, OLD_IDENTITY)
@@ -237,9 +249,14 @@ def main() -> None:
             "missing_migration_versions": sorted(MISSING_VERSIONS),
             "sqlite_integrity_check": "ok",
             "sqlite_foreign_key_check": "ok",
-            "semantic_rows": "conversation, work scope, three ordered messages, and four fork-proposal lifecycle rows asserted; pending proposal intentionally dismissed by migration 197",
+            "semantic_rows": "conversation, work scope, ordered messages, four fork-proposal lifecycle states with pending intentionally dismissed197, pending commission-review state retired68 with linked terminal transcript and unique settlement69 asserted",
+            "fixture_source_sha256": {
+                name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+                for name in ("rehearse.py", "fixture65.py")
+            },
+            "qualification_commit": run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).resolve().parents[3]),
             "migration_only": True,
-            "scope_note": "Authentic macOS release binaries; not a Linux/systemd asset rehearsal.",
+            "scope_note": "Authentic native release binaries, migration-only synthetic fixtures; no systemd, service/socket fencing, or reboot qualification.",
         }
         output = Path(os.environ.get("PHOENIX_PREFIX65_EVIDENCE", Path(__file__).with_name("evidence.json")))
         output.write_text(json.dumps(evidence, indent=2) + "\n")

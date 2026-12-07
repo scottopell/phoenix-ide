@@ -51,6 +51,29 @@ jobs:
           path: release-helper-qualification.json
           if-no-files-found: warn
 
+  qualify-prefix65-migration:
+    name: exact published Linux prefix65 migration (not systemd)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PHOENIX_PREFIX65_EVIDENCE: ${{ github.workspace }}/prefix65-linux-evidence.json
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          fetch-depth: 0
+      - uses: astral-sh/setup-uv@v7
+      - name: Run authentic historical populated fixture with exact published assets
+        run: uv run --script docs/qa/systemd-prefix65-to201/rehearse.py
+      - name: Upload migration-only receipt
+        if: always()
+        uses: actions/upload-artifact@v6
+        with:
+          name: prefix65-linux-migration-${{ github.event.pull_request.head.sha || github.sha }}
+          path: prefix65-linux-evidence.json
+          if-no-files-found: error
+
   check-worker-budget:
     name: check early source (exact source)
     runs-on: ubuntu-latest
