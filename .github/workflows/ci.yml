@@ -64,6 +64,8 @@ jobs:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
           fetch-depth: 0
       - uses: astral-sh/setup-uv@v7
+      - name: Read-only nested KVM and capacity probe (no guest boot)
+        run: uv run --script docs/qa/systemd-prefix65-to201/kvm_preflight.py
       - name: Run authentic historical populated fixture with exact published assets
         run: uv run --script docs/qa/systemd-prefix65-to201/rehearse.py
       - name: Upload migration-only receipt
@@ -71,7 +73,9 @@ jobs:
         uses: actions/upload-artifact@v6
         with:
           name: prefix65-linux-migration-${{ github.event.pull_request.head.sha || github.sha }}
-          path: prefix65-linux-evidence.json
+          path: |
+            prefix65-linux-evidence.json
+            prefix65-kvm-preflight.json
           if-no-files-found: error
 
   check-worker-budget:
