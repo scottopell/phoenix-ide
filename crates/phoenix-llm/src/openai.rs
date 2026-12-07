@@ -330,6 +330,12 @@ fn classify_known_responses_error(code: &str, message: &str) -> Option<LlmError>
     if lower == "invalid_prompt" {
         return Some(LlmError::prompt_rejected(detail));
     }
+    if matches!(
+        lower.as_str(),
+        "authentication_error" | "invalid_api_key" | "invalid_token" | "token_expired"
+    ) {
+        return Some(LlmError::rejected_credential(detail));
+    }
 
     if lower.contains("rate_limit") || lower.contains("quota") || lower.contains("requests_per") {
         Some(LlmError::rate_limit(detail))
@@ -385,17 +391,22 @@ fn responses_http_error(status: u16, body: &str) -> LlmError {
             .error
             .code
             .as_deref()
+            .or(error_resp.error.r#type.as_deref())
             .and_then(|code| classify_known_responses_error(code, &message))
         {
             return error;
         }
         return match status {
-            401 | 403 => LlmError::auth(format!("Authentication failed: {message}")),
+            401 => LlmError::rejected_credential(format!("Authentication failed: {message}")),
+            403 => LlmError::auth(format!("Authentication failed: {message}")),
             429 => LlmError::rate_limit(format!("Rate limit exceeded: {message}")),
             400..=499 => LlmError::invalid_request(format!("Bad request ({status}): {message}")),
             500..=599 => LlmError::server_error(format!("Server error: {message}")),
             _ => LlmError::server_error(format!("Unexpected HTTP {status}: {message}")),
         };
+    }
+    if status == 401 {
+        return LlmError::rejected_credential(format!("Authentication failed: {body}"));
     }
     LlmError::from_http_status(status, body)
 }

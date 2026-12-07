@@ -18,13 +18,14 @@ use crate::registry::CredentialSource;
 use base64::Engine;
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex as StdMutex, MutexGuard};
 use tokio::sync::Mutex;
 
 const REFRESH_URL: &str = "https://auth.openai.com/oauth/token";
 const CLIENT_ID: &str = "app_EMoamEEZ73f0CkXaXp7hrann";
 const REFRESH_SKEW_SECS: i64 = 30;
+static AUTH_FILE_PUBLICATION: StdMutex<()> = StdMutex::new(());
 pub const CODEX_BACKEND_URL: &str = "https://chatgpt.com/backend-api/codex/responses";
 pub const CODEX_USAGE_URL: &str = "https://chatgpt.com/backend-api/wham/usage";
 
@@ -50,6 +51,8 @@ pub enum CodexAuthError {
     NoAccessToken(PathBuf),
     #[error("Codex account changed before its model catalog was published")]
     AccountMismatch,
+    #[error("Codex credential was replaced during refresh")]
+    RefreshSuperseded,
     #[error("no refresh_token in {0:?} — sign in with Codex from Phoenix again")]
     NoRefreshToken(PathBuf),
     #[error(
@@ -67,7 +70,7 @@ pub enum CodexAuthError {
     },
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 struct AuthFile {
     auth_mode: Option<String>,
     tokens: Option<AuthTokens>,
@@ -76,7 +79,7 @@ struct AuthFile {
     other: serde_json::Map<String, serde_json::Value>,
 }
 
-#[derive(Debug, Deserialize, Serialize)]
+#[derive(Debug, Deserialize, Serialize, PartialEq)]
 struct AuthTokens {
     access_token: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -192,6 +195,37 @@ fn write_auth_file(path: &PathBuf, auth: &AuthFile) -> Result<(), CodexAuthError
         err,
     })?;
     Ok(())
+}
+
+pub(crate) fn lock_auth_file_publication() -> MutexGuard<'static, ()> {
+    AUTH_FILE_PUBLICATION
+        .lock()
+        .expect("auth file publication mutex poisoned")
+}
+
+/// Remove Phoenix's native Codex credential.
+///
+/// # Errors
+/// Returns the filesystem error if the file cannot be removed.
+pub fn remove_auth_file(path: &Path) -> std::io::Result<()> {
+    let _publication = lock_auth_file_publication();
+    std::fs::remove_file(path)
+}
+
+fn publish_refresh(
+    path: &PathBuf,
+    mut previous: AuthFile,
+    response: RefreshResponse,
+) -> Result<(AuthFile, Option<std::time::SystemTime>), CodexAuthError> {
+    let _publication = lock_auth_file_publication();
+    match read_auth_file(path) {
+        Ok(current) if current == previous => {}
+        Ok(_) | Err(CodexAuthError::NotFound(_)) => return Err(CodexAuthError::RefreshSuperseded),
+        Err(error) => return Err(error),
+    }
+    apply_refresh_response(&mut previous, response);
+    write_auth_file(path, &previous)?;
+    Ok((previous, file_mtime(path)))
 }
 
 /// Decode a JWT's `exp` claim (seconds since epoch). Returns `None` for any parse failure.
@@ -490,20 +524,22 @@ impl CodexCredential {
             }
         }
 
-        let mut auth = read_auth_file(&self.auth_path)?;
+        let (auth, post_read_mtime) = {
+            let _publication = lock_auth_file_publication();
+            (
+                read_auth_file(&self.auth_path)?,
+                file_mtime(&self.auth_path),
+            )
+        };
         let tokens = auth
             .tokens
-            .as_mut()
+            .as_ref()
             .ok_or_else(|| CodexAuthError::NoAccessToken(self.auth_path.clone()))?;
 
         check_account(expected_account, tokens.account_id.as_deref())?;
         if let Ok(mut guard) = self.account_id.lock() {
             (*guard).clone_from(&tokens.account_id);
         }
-
-        // Re-stat after read so we cache the mtime that matches what we
-        // actually loaded.
-        let post_read_mtime = file_mtime(&self.auth_path);
 
         // A bearer rejected before its JWT expiry still needs a refresh.
         let forced = match &state.force_refresh {
@@ -534,8 +570,12 @@ impl CodexCredential {
 
         tracing::info!("codex_credential: refreshing access token");
         let new_tokens = refresh_tokens(&refresh_token).await?;
-        apply_refresh_response(&mut auth, new_tokens);
-        write_auth_file(&self.auth_path, &auth)?;
+        let publication = publish_refresh(&self.auth_path, auth, new_tokens);
+        if matches!(publication, Err(CodexAuthError::RefreshSuperseded)) {
+            state.cached = None;
+            state.force_refresh = None;
+        }
+        let (auth, published_mtime) = publication?;
 
         let new_token = auth
             .tokens
@@ -546,7 +586,7 @@ impl CodexCredential {
         state.cached = Some(CachedToken {
             access_token: new_token.clone(),
             exp: new_exp,
-            file_mtime: file_mtime(&self.auth_path),
+            file_mtime: published_mtime,
         });
         // Successful refresh — clear the force_refresh flag set by invalidate().
         state.force_refresh = None;
@@ -629,6 +669,9 @@ fn error_hint(err: &CodexAuthError) -> String {
         }
         CodexAuthError::AccountMismatch => {
             "Codex account changed — retry after Phoenix finishes updating its model routes".to_string()
+        }
+        CodexAuthError::RefreshSuperseded => {
+            "Codex sign-in changed during token refresh. Retry with the current credential.".to_string()
         }
         CodexAuthError::NoAccessToken(_) | CodexAuthError::NoRefreshToken(_) => {
             "Codex credentials are missing fields — sign in with Codex from Phoenix to refresh".to_string()
@@ -738,6 +781,50 @@ mod tests {
         assert!(written.contains("extra_field"));
         assert!(written.contains("keep_me"));
         assert!(written.contains("custom"));
+    }
+
+    #[test]
+    fn refresh_publication_preserves_new_sign_in_and_sign_out() {
+        use crate::codex_login::{self, LoginResult};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auth.json");
+        let sign_in = |token: &str| {
+            codex_login::write_auth_file(
+                &path,
+                &LoginResult {
+                    id_token: "id".into(),
+                    access_token: token.into(),
+                    refresh_token: "refresh".into(),
+                    account_id: Some("same-account".into()),
+                    auth_path: path.clone(),
+                },
+            )
+            .unwrap();
+        };
+        let completed_refresh = || RefreshResponse {
+            access_token: Some("late-refresh".into()),
+            id_token: None,
+            refresh_token: Some("rotated".into()),
+        };
+
+        sign_in("first-sign-in");
+        let original = read_auth_file(&path).unwrap();
+        sign_in("second-sign-in");
+        assert!(matches!(
+            publish_refresh(&path, original, completed_refresh()),
+            Err(CodexAuthError::RefreshSuperseded)
+        ));
+        let current = read_auth_file(&path).unwrap();
+        assert_eq!(
+            current.tokens.as_ref().unwrap().access_token,
+            "second-sign-in"
+        );
+        remove_auth_file(&path).unwrap();
+        assert!(matches!(
+            publish_refresh(&path, current, completed_refresh()),
+            Err(CodexAuthError::RefreshSuperseded)
+        ));
+        assert!(!path.exists());
     }
 
     #[tokio::test]

@@ -259,21 +259,17 @@ impl LlmService for LlmServiceImpl {
                 // the credential source actually had something cached to invalidate —
                 // static keys can't be refreshed, so retrying would be pointless).
                 if let Err(ref e) = result {
-                    if e.kind == super::LlmErrorKind::Auth
-                        && self.auth.invalidate_rejected(&auth).await
-                    {
+                    if self.invalidate_rejected_auth(e, &auth).await {
                         tracing::warn!(
                             model = %self.spec.id,
                             "Auth failure; credential cache invalidated, retrying"
                         );
                         let refreshed = self.resolve_auth().await?;
                         let retry = self.complete_inner(request, &refreshed).await;
-                        if self.codex_credential.is_some()
-                            && retry
-                                .as_ref()
-                                .is_err_and(|e| e.kind == super::LlmErrorKind::Auth)
-                        {
-                            self.auth.invalidate_rejected(&refreshed).await;
+                        if let Err(ref error) = retry {
+                            if self.codex_credential.is_some() {
+                                self.invalidate_rejected_auth(error, &refreshed).await;
+                            }
                         }
                         return retry;
                     }
@@ -299,9 +295,7 @@ impl LlmService for LlmServiceImpl {
             // fresh ones, but don't retry. Retrying a stream risks sending duplicate
             // tokens through chunk_tx if any were emitted before the error.
             if let Err(ref e) = result {
-                if e.kind == super::LlmErrorKind::Auth
-                    && self.auth.invalidate_rejected(&auth).await
-                {
+                if self.invalidate_rejected_auth(e, &auth).await {
                     tracing::warn!(
                         model = %self.spec.id,
                         "Auth failure (streaming); credential cache invalidated (next request will use fresh credentials)"
@@ -596,6 +590,15 @@ impl LlmServiceImpl {
     /// Resolve auth credential for this request.
     async fn resolve_auth(&self) -> Result<super::ResolvedAuth, super::LlmError> {
         self.auth.resolve().await
+    }
+
+    async fn invalidate_rejected_auth(&self, error: &LlmError, auth: &super::ResolvedAuth) -> bool {
+        let rejected = if self.codex_credential.is_some() {
+            error.credential_rejected()
+        } else {
+            error.kind == super::LlmErrorKind::Auth
+        };
+        rejected && self.auth.invalidate_rejected(auth).await
     }
 }
 
@@ -1223,14 +1226,26 @@ mod tests {
         let mut service = LlmServiceImpl::new_with_codex_backend(spec, auth, vec![], bound);
 
         let (tx, mut calls) = mpsc::unbounded_channel();
+        let access_denied = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let provider_access_denied = Arc::clone(&access_denied);
         let app = Router::new().route(
             "/responses",
-            post(move || async move {
-                tx.send(()).unwrap();
-                (
-                    StatusCode::UNAUTHORIZED,
-                    r#"{"error":{"message":"Your authentication token has expired."}}"#,
-                )
+            post(move || {
+                let access_denied =
+                    provider_access_denied.load(std::sync::atomic::Ordering::SeqCst);
+                async move {
+                    tx.send(()).unwrap();
+                    if access_denied {
+                        return (
+                            StatusCode::TOO_MANY_REQUESTS,
+                            r#"{"error":{"type":"usage_not_included"}}"#,
+                        );
+                    }
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"error":{"message":"Your authentication token has expired."}}"#,
+                    )
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1240,6 +1255,25 @@ mod tests {
         ));
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let (chunks, _rx) = mpsc::channel(1);
+        let denial = service
+            .complete(&request_with_capture().0)
+            .await
+            .unwrap_err();
+        assert!(denial.message.contains("Upgrade required"));
+        calls
+            .try_recv()
+            .expect("provider received the denied request");
+        assert!(calls.try_recv().is_err());
+        let denial = service
+            .complete_streaming(&request_with_capture().0, &chunks)
+            .await
+            .unwrap_err();
+        assert!(denial.message.contains("Upgrade required"));
+        calls
+            .try_recv()
+            .expect("provider received the denied stream");
+
+        access_denied.store(false, std::sync::atomic::Ordering::SeqCst);
         let error = service
             .complete_streaming(&request_with_capture().0, &chunks)
             .await
