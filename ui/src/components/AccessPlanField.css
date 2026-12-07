@@ -1,0 +1,37 @@
+.access-plan-field {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+}
+
+.access-plan-field__label,
+.access-plan-field__value {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+
+.access-plan-field .settings-select {
+  width: 100%;
+  min-height: 44px;
+}
+
+.access-plan-field__details {
+  color: var(--text-secondary);
+  font-size: 12px;
+  overflow-wrap: anywhere;
+}
+
+.access-plan-field__details:empty {
+  display: none;
+}
+
+.access-plan-field__status {
+  display: block;
+  color: var(--warning-color, var(--text-primary));
+}

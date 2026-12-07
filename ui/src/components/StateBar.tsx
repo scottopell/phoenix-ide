@@ -17,6 +17,7 @@ import {
   isTerminalConversationState,
   type Conversation,
   type ConversationState,
+  type AccessPlanInfo,
   type EffortCapabilities,
   type ModelEffort,
   type ModelInfo,
@@ -38,8 +39,9 @@ import {
   ReminderWakeStatus,
 } from "../reminders/ReminderWake";
 import { SelectionDialog } from "./SelectionDialog";
+import { AccessPlanField } from "./AccessPlanField";
 import "./StateBar.css";
-import { defaultAccessPlan, hasPlanChoice, modelPlanNames, resolvePlanRoute, upgradeAccessPlan } from "../accessPlans";
+import { defaultAccessPlan, modelPlanNames, resolvePlanRoute, upgradeAccessPlan } from "../accessPlans";
 import { derivePrRailAvailability } from './prRailAvailability';
 import { unavailablePrHint } from "./prBadge";
 import {
@@ -101,6 +103,7 @@ interface StateBarProps {
   modelContextWindow: number;
   /** Available models from the API (used to populate the model picker) */
   availableModels?: ModelInfo[];
+  accessPlans?: AccessPlanInfo[];
   onRetryNow?: () => void;
   /** Continuation trigger, structurally bound to the idle phase. Absent or
    *  `{ phase: 'unavailable' }` means the trigger is unavailable. */
@@ -325,6 +328,7 @@ export function StateBar({
   contextWindowUsed,
   modelContextWindow,
   availableModels,
+  accessPlans,
   onRetryNow,
   continuation,
   onUpgradeModel,
@@ -833,11 +837,9 @@ export function StateBar({
   const currentModelInfo = currentModelCatalogInfo
     ? resolvePlanRoute(currentModelCatalogInfo, currentAccessPlan)
     : undefined;
-  const currentPlanUnavailable = currentAccessPlan !== null
+  const currentPlanUnlisted = currentAccessPlan !== null
     && currentModelCatalogInfo?.access_plans !== undefined
     && !modelPlanNames(currentModelCatalogInfo).includes(currentAccessPlan);
-  const showCurrentPlan = currentAccessPlan !== null
-    && (hasPlanChoice(currentModelCatalogInfo) || currentPlanUnavailable);
   const currentEffortCapabilities = currentModelInfo?.effort_capabilities;
   const persistedEffort = conversation?.effort ?? null;
   const effortIsStale = persistedEffort !== null
@@ -1161,20 +1163,15 @@ export function StateBar({
             <span>Show all models</span>
           </label>
         </fieldset>
-        {stagedPlanChoices.length > 1 && (
-          <label className="model-picker-plan">
-            <span>via</span>
-            <select
-              aria-label="Access plan"
-              value={stagedAccessPlan ?? ''}
-              disabled={modelMutationPending}
-              onChange={(event) => stagePlan(event.target.value)}
-            >
-              {stagedPlanChoices.map((plan) => <option key={plan} value={plan}>{plan}</option>)}
-            </select>
-            {stagedModelInfo && <span className="model-picker-plan-ctx">{formatContextWindow(stagedModelInfo.context_window)}</span>}
-          </label>
-        )}
+        <AccessPlanField
+          model={stagedCatalogModelInfo}
+          choices={stagedPlanChoices}
+          plans={accessPlans}
+          value={stagedAccessPlan}
+          current={stagedModel === currentModel ? currentAccessPlan : null}
+          disabled={modelMutationPending}
+          onChange={stagePlan}
+        />
         {stagedEffortCapabilities?.support === 'supported' ? (
           <fieldset className="model-picker-section" disabled={modelMutationPending}>
             <legend>Effort</legend>
@@ -1271,10 +1268,10 @@ export function StateBar({
             {(currentEffortCapabilities?.support !== 'unsupported' || effortIsStale) && (
               <span className="conv-model-effort"> · {currentEffort ? `${effortLabel(currentEffort)}${effortIsStale ? ' (unsupported)' : ''}` : effortTriggerLabel(null, currentEffortCapabilities).replace('Effort: ', '')}</span>
             )}
-            {showCurrentPlan && (
-              <span className={`conv-model-plan${currentPlanUnavailable ? ' conv-model-plan--unavailable' : ''}`}
-                title={currentPlanUnavailable ? `Access plan ${currentAccessPlan} no longer serves this model` : undefined}>
-                {' · via '}{currentAccessPlan}{currentPlanUnavailable ? ' \u2717' : ''}
+            {currentAccessPlan && (
+              <span className={`conv-model-plan${currentPlanUnlisted ? ' conv-model-plan--unlisted' : ''}`}
+                title={currentPlanUnlisted ? `Access plan ${currentAccessPlan} is no longer listed for this model` : undefined}>
+                {' · via '}{currentAccessPlan}{currentPlanUnlisted ? ' (unlisted)' : ''}
               </span>
             )}
             {currentServiceTier === 'fast' && <span className="conv-model-effort"> · Fast</span>}
@@ -1288,10 +1285,10 @@ export function StateBar({
             {(currentEffortCapabilities?.support !== 'unsupported' || effortIsStale) && (
               <span className="conv-model-effort"> · {currentEffort ? `${effortLabel(currentEffort)}${effortIsStale ? ' (unsupported)' : ''}` : effortTriggerLabel(null, currentEffortCapabilities).replace('Effort: ', '')}</span>
             )}
-            {showCurrentPlan && (
-              <span className={`conv-model-plan${currentPlanUnavailable ? ' conv-model-plan--unavailable' : ''}`}
-                title={currentPlanUnavailable ? `Access plan ${currentAccessPlan} no longer serves this model` : undefined}>
-                {' · via '}{currentAccessPlan}{currentPlanUnavailable ? ' \u2717' : ''}
+            {currentAccessPlan && (
+              <span className={`conv-model-plan${currentPlanUnlisted ? ' conv-model-plan--unlisted' : ''}`}
+                title={currentPlanUnlisted ? `Access plan ${currentAccessPlan} is no longer listed for this model` : undefined}>
+                {' · via '}{currentAccessPlan}{currentPlanUnlisted ? ' (unlisted)' : ''}
               </span>
             )}
             {currentServiceTier === 'fast' && <span className="conv-model-effort"> · Fast</span>}

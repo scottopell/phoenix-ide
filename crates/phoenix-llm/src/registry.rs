@@ -32,6 +32,10 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     /// Invalidate any cached value (e.g. after a 401).
     /// Returns `true` if there was a cached value to invalidate (i.e. a retry is worthwhile).
     async fn invalidate(&self) -> bool;
+    /// Invalidate the credential used by a request rejected by the provider.
+    async fn invalidate_rejected(&self, _rejected: &str) -> bool {
+        self.invalidate().await
+    }
     /// Optional source-specific hint to surface on auth failures, used by
     /// `LlmAuth::resolve()` to enrich the generic "credential unavailable"
     /// message with actionable recovery guidance (e.g. "sign in with Codex from Phoenix").
@@ -118,9 +122,8 @@ impl LlmAuth {
         Err(err)
     }
 
-    /// Invalidate any cached credential (e.g. after a 401).
-    pub async fn invalidate(&self) -> bool {
-        self.source.invalidate().await
+    pub(crate) async fn invalidate_rejected(&self, rejected: &ResolvedAuth) -> bool {
+        self.source.invalidate_rejected(&rejected.credential).await
     }
 
     #[cfg(test)]

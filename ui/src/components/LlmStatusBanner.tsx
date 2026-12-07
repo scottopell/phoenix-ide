@@ -1,7 +1,6 @@
 import { Suspense, lazy, useState } from 'react';
 import type { ModelsResponse } from '../api';
 import { useAutoAuth } from '../hooks';
-import { helperPlanToRun } from '../accessPlans';
 
 const CredentialHelperPanel = lazy(() =>
   import('./CredentialHelperPanel').then(m => ({ default: m.CredentialHelperPanel }))
@@ -13,10 +12,13 @@ const CodexLoginPanel = lazy(() =>
 
 interface LlmStatusBannerProps {
   models: ModelsResponse | null;
+  selectedPlan?: string | null;
 }
 
-export function LlmStatusBanner({ models }: LlmStatusBannerProps) {
-  const credentialStatus = models?.credential_status ?? null;
+export function LlmStatusBanner({ models, selectedPlan }: LlmStatusBannerProps) {
+  const plan = models?.access_plans?.find(({ name }) => name === selectedPlan);
+  const credentialStatus = models?.access_plans === undefined ? models?.credential_status ?? null
+    : plan?.auth_kind === 'helper' ? plan.credential_status : null;
   const { showAuthPanel, setShowAuthPanel } = useAutoAuth(credentialStatus);
   const [showCodexPanel, setShowCodexPanel] = useState(false);
 
@@ -54,14 +56,21 @@ export function LlmStatusBanner({ models }: LlmStatusBannerProps) {
     );
   }
 
-  const helperPlanNeedingSignIn = helperPlanToRun(models.access_plans);
-
-  if (showAuthPanel && credentialStatus && credentialStatus !== 'not_configured' && credentialStatus !== 'valid') {
+  if (credentialStatus === 'required' || credentialStatus === 'running' || credentialStatus === 'failed') {
+    if (!showAuthPanel) {
+      return (
+        <div className="llm-status-banner">
+          <button type="button" className="llm-status-banner__action" onClick={() => setShowAuthPanel(true)}>
+            {plan ? `Sign in to ${plan.name}` : 'Run sign-in helper'}
+          </button>
+        </div>
+      );
+    }
     return (
       <Suspense fallback={null}>
         <CredentialHelperPanel
-          active={showAuthPanel}
-          plan={helperPlanNeedingSignIn}
+          active
+          plan={plan?.name}
           onDismiss={() => {
             setShowAuthPanel(false);
           }}

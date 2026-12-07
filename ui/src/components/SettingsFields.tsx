@@ -1,8 +1,8 @@
 import { useId } from 'react';
 import type { EffortCapabilities, ModelEffort, ModelsResponse, ModelInfo } from '../api';
 import { DirectoryPicker } from './DirectoryPicker';
-import { defaultAccessPlan, hasPlanChoice, modelPlanNames, resolvePlanRoute } from '../accessPlans';
-import './SettingsFields.css';
+import { defaultAccessPlan, modelPlanNames, resolvePlanRoute } from '../accessPlans';
+import { AccessPlanField } from './AccessPlanField';
 
 const EFFORT_LABELS: Record<ModelEffort, string> = {
   none: 'None',
@@ -68,7 +68,6 @@ export function SettingsFields({
   const effectivePlan = selectedAccessPlan ?? routingDefaultPlan;
   const routedModelInfo = selectedModelInfo ? resolvePlanRoute(selectedModelInfo, effectivePlan) : null;
   const effortCapabilities = routedModelInfo?.effort_capabilities;
-  const showPlanSelect = setSelectedAccessPlan !== undefined && hasPlanChoice(selectedModelInfo);
 
   // Group by provider when showing all
   const groupedModels: Record<string, ModelInfo[]> = {};
@@ -139,8 +138,15 @@ export function SettingsFields({
           </span>
         </label>
       </label>
-      {(effortCapabilities?.support === 'supported' || showPlanSelect) && (
-      <div className="settings-effort-row">
+      {setSelectedAccessPlan && (
+        <AccessPlanField
+          model={selectedModelInfo}
+          plans={models?.access_plans}
+          choices={modelPlanNames(selectedModelInfo)}
+          value={effectivePlan}
+          onChange={(plan) => setSelectedAccessPlan(plan === routingDefaultPlan ? null : plan)}
+        />
+      )}
       {effortCapabilities?.support === 'supported' && (
         <label className="settings-field">
           <span className="settings-field-label">Effort</span>
@@ -158,24 +164,6 @@ export function SettingsFields({
             ))}
           </select>
         </label>
-      )}
-      {showPlanSelect && (
-        <label className="settings-field settings-plan-field">
-          <span className="settings-field-label">via</span>
-          <select
-            className="settings-select"
-            aria-label="Access plan"
-            value={effectivePlan ?? ''}
-            onChange={(e) => setSelectedAccessPlan(e.target.value === routingDefaultPlan ? null : e.target.value)}
-            disabled={!models}
-          >
-            {modelPlanNames(selectedModelInfo).map((plan) => (
-              <option key={plan} value={plan}>{plan}</option>
-            ))}
-          </select>
-        </label>
-      )}
-      </div>
       )}
     </>
   );

@@ -165,8 +165,7 @@ function ChooseFlow({
     <div className="codex-login-choose">
       {preflight?.already_signed_in && (
         <div className="codex-login-info">
-          You appear to be signed in already (tokens at <code>{preflight.auth_path}</code>).
-          Signing in again replaces them.
+          Phoenix has a saved Codex credential. Signing in again replaces it.
         </div>
       )}
       <button
@@ -178,11 +177,10 @@ function ChooseFlow({
         {pkceStarting ? 'Opening sign-in…' : 'Sign in with browser'}
       </button>
       <button type="button" className="login-button login-button-secondary" onClick={onPickDevice}>
-        Sign in with a code (no browser on this host)
+        Sign in with a code
       </button>
       <p className="codex-login-help">
-        The browser flow opens auth.openai.com and redirects to a local port (1455).
-        Use the code flow on SSH/headless hosts where that won&rsquo;t work.
+        Use a code if you&rsquo;re opening Phoenix from another device or the browser redirect fails.
       </p>
       {onCancel && (
         <button type="button" className="codex-login-cancel" onClick={onCancel}>
