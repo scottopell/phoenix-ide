@@ -160,7 +160,7 @@ class LifecycleTransportTests(unittest.TestCase):
             report['checkpoint_ledger'] = [[v, f'migration_{v}'] for v in range(1, 202) if v not in {99,154,157}]
         if case == 'migration68-repair-replay':
             report['checkpoint_ledger'] = [[v, f'migration_{v}'] for v in range(1, 68)]
-            report['partial_failure'] = {'returncode': 1, 'stderr': 'migration68 malformed PR review', 'argv': ['candidate', '--migrate-only']}
+            report['partial_failure'] = {'returncode': 1, 'stderr': 'Error: Serialization("migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65: invalid type: integer `7`, expected a string")\n', 'argv': ['candidate', '--migrate-only']}
             report['fixture_repair'] = dict(deleted_conversation='fixture-review-pending-zz-malformed-65',
                 deleted_scope='fixture-review-pending-scope-zz-65', ledger_before_replay=report['checkpoint_ledger'],
                 scope='TEST ONLY; explicit labeled fixture-data repair')
@@ -232,6 +232,8 @@ class LifecycleTransportTests(unittest.TestCase):
 
     def test_new_case_receipts_reject_bad_cli_provenance_partial_ledger_and_traffic(self):
         for case, mutation in (
+            ('migration68-repair-replay', {'partial_failure': {'returncode': 1, 'stderr': 'migration68 malformed PR review', 'argv': ['candidate', '--migrate-only']}}),
+            ('migration68-repair-replay', {'partial_failure': {'returncode': 0, 'stderr': 'migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65', 'argv': ['candidate', '--migrate-only']}}),
             ('postmarker-cli-recovery', {'recovery_cli': {'returncode': 1}}),
             ('postmarker-cli-recovery', {'test_helper_provenance': {'source_sha256': '0' * 64}}),
             ('postmarker-cli-recovery', {'test_helper_provenance': {'test_copy_sha256': '0' * 64}}),

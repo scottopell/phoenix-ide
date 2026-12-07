@@ -382,7 +382,7 @@ else:
         assert [row[0] for row in report.get('checkpoint_ledger', [])] == [v for v in range(1, 202) if v not in {99, 154, 157}], 'postmarker CLI case did not checkpoint exact target ledger'
     if case == 'migration68-repair-replay':
         failure = report['partial_failure']
-        assert failure['returncode'] != 0 and 'migration68 malformed PR review' in failure['stderr'], 'actual candidate migration68 failure missing'
+        assert failure['returncode'] != 0 and 'migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65' in failure['stderr'], 'actual candidate migration68 failure missing'
         assert '--migrate-only' in failure['argv'], 'failure was not the actual migration command'
         repair = report.get('fixture_repair')
         assert isinstance(repair, dict), 'missing explicit malformed-fixture repair receipt'

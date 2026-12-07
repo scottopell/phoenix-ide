@@ -1,0 +1,459 @@
+{
+  "case": "premarker",
+  "checkpoint_attempts": {
+    "phoenix-ide.service": {
+      "returncode": 4,
+      "stderr": "Failed to start phoenix-ide.service: Operation refused, unit phoenix-ide.service may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.service' for details.\n",
+      "stdout": ""
+    },
+    "phoenix-ide.socket": {
+      "returncode": 4,
+      "stderr": "Failed to start phoenix-ide.socket: Operation refused, unit phoenix-ide.socket may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.socket' for details.\n",
+      "stdout": ""
+    }
+  },
+  "checkpoint_boot_id": "ac0d4430-d84a-492b-870f-249503ea9837",
+  "checkpoint_digest": "8407989778d65523fec04d7006f807c00ac989f8a9524dc34c0d30557a725027",
+  "checkpoint_ledger": [
+    [
+      1,
+      "rewrite_standalone_to_direct"
+    ],
+    [
+      2,
+      "backfill_empty_convmode_fields"
+    ],
+    [
+      3,
+      "add_continued_in_conv_id_column"
+    ],
+    [
+      4,
+      "create_turn_usage_table"
+    ],
+    [
+      5,
+      "add_chain_name_and_chain_qa"
+    ],
+    [
+      6,
+      "archive_partially_archived_chains"
+    ],
+    [
+      7,
+      "backfill_explore_worktree_path"
+    ],
+    [
+      8,
+      "create_notification_settings"
+    ],
+    [
+      9,
+      "rewrite_one_million_context_model_ids_to_base"
+    ],
+    [
+      10,
+      "rewrite_opus_4_5_to_4_6"
+    ],
+    [
+      11,
+      "add_llm_language_and_app_settings"
+    ],
+    [
+      12,
+      "create_work_scope_pr_associations"
+    ],
+    [
+      13,
+      "create_pr_feedback_baselines"
+    ],
+    [
+      14,
+      "backfill_user_content_files"
+    ],
+    [
+      15,
+      "create_sub_agent_personas"
+    ],
+    [
+      16,
+      "create_fork_proposals"
+    ],
+    [
+      17,
+      "add_spawned_from_conversation_id"
+    ],
+    [
+      18,
+      "create_message_fts"
+    ],
+    [
+      19,
+      "rename_chain_qa_snapshot_columns"
+    ],
+    [
+      20,
+      "backfill_awaiting_recovery_resume_target"
+    ],
+    [
+      21,
+      "normalize_explore_taskmd_id_hint"
+    ],
+    [
+      22,
+      "create_mcp_oauth_tables"
+    ],
+    [
+      23,
+      "add_mcp_oauth_registration_redirect_uri"
+    ],
+    [
+      24,
+      "create_auth_sessions"
+    ],
+    [
+      25,
+      "create_message_attachment_tables"
+    ],
+    [
+      26,
+      "strip_message_content_attachments"
+    ],
+    [
+      27,
+      "create_steering_message_tables"
+    ],
+    [
+      28,
+      "add_conv_mode_columns"
+    ],
+    [
+      29,
+      "drop_conv_mode_blob"
+    ],
+    [
+      30,
+      "add_clear_watermark_to_conversations"
+    ],
+    [
+      31,
+      "add_turn_usage_first_byte_at"
+    ],
+    [
+      32,
+      "add_pr_feedback_status_cache"
+    ],
+    [
+      33,
+      "add_transcript_generation_to_conversations"
+    ],
+    [
+      34,
+      "create_global_recall_sessions"
+    ],
+    [
+      35,
+      "create_conversation_creation_jobs"
+    ],
+    [
+      36,
+      "create_conversation_creation_job_files"
+    ],
+    [
+      37,
+      "create_conversation_creation_job_images"
+    ],
+    [
+      38,
+      "add_fenced_creation_protocol"
+    ],
+    [
+      39,
+      "add_creation_resource_reservations"
+    ],
+    [
+      40,
+      "add_creation_cleanup_claims"
+    ],
+    [
+      41,
+      "create_work_scope_observed_branches"
+    ],
+    [
+      42,
+      "create_work_scope_active_pr_selection"
+    ],
+    [
+      43,
+      "normalize_pr_feedback_baselines_by_full_identity"
+    ],
+    [
+      44,
+      "replace_global_recall_with_coordinator"
+    ],
+    [
+      45,
+      "create_continuation_dispatch_intents"
+    ],
+    [
+      46,
+      "create_workflow_foundation_tables"
+    ],
+    [
+      47,
+      "create_wake_bindings"
+    ],
+    [
+      48,
+      "create_wake_terminal_receipts"
+    ],
+    [
+      49,
+      "create_wake_delivery_messages"
+    ],
+    [
+      50,
+      "add_tmux_completion_policy"
+    ],
+    [
+      51,
+      "index_message_fts_row_locations"
+    ],
+    [
+      52,
+      "create_llm_request_metrics"
+    ],
+    [
+      53,
+      "opaque_work_scope_identity"
+    ],
+    [
+      54,
+      "work_scope_owns_environment"
+    ],
+    [
+      55,
+      "create_authoritative_direct_turns"
+    ],
+    [
+      56,
+      "seed_workflow_global_sequences"
+    ],
+    [
+      57,
+      "normalize_direct_turn_attachments"
+    ],
+    [
+      58,
+      "add_model_effort"
+    ],
+    [
+      59,
+      "add_conversation_state_kind_discriminator"
+    ],
+    [
+      60,
+      "enforce_conversation_state_kind_consistency"
+    ],
+    [
+      61,
+      "project_conversation_work_scope_attachments"
+    ],
+    [
+      62,
+      "create_steering_acceptance_receipts"
+    ],
+    [
+      63,
+      "add_conversation_service_tier"
+    ],
+    [
+      64,
+      "create_close_retirement_tables"
+    ],
+    [
+      65,
+      "create_git_repository_shadow_tables"
+    ]
+  ],
+  "checkpoint_traffic": {
+    "controlled_dependency_activation": {
+      "attempts": [
+        {
+          "connected": true
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        }
+      ],
+      "claim": "accepted test-only socket traffic caused a fresh failed ConditionPathExists=!/ evaluation; service remained inactive with MainPID 0",
+      "condition_after": {
+        "condition_result": "no",
+        "condition_timestamp_monotonic": 52144065,
+        "conditions": "[unprintable]",
+        "inhibit_condition": "ConditionPathExists=!/"
+      },
+      "condition_before": {
+        "condition_result": "yes",
+        "condition_timestamp_monotonic": 46209501,
+        "conditions": "[unprintable]",
+        "inhibit_condition": "ConditionPathExists=!/"
+      },
+      "port": 47347,
+      "unit": "phoenix-prefix65-traffic-c9ab9af3e51e414282fb878664e32317.socket"
+    },
+    "production_listener": {
+      "attempts": [
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        }
+      ],
+      "claim": "stopped production socket did not accept TCP; this is not itself an activation attempt",
+      "host": "127.0.0.1",
+      "port": 18031
+    },
+    "unit_state": {
+      "main_pid": 0,
+      "service_active": false,
+      "socket_active": false
+    }
+  },
+  "controller_commit": "c7293e3f2728f73b4c3404339d6dfc61027642da",
+  "final_boot_id": "26585819-9109-475c-9a5c-ba8eb1af3fc2",
+  "harness_sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7",
+  "helper": "/root/qa-inputs/helper.py",
+  "helper_sha256": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7",
+  "initial_boot_id": "ac0d4430-d84a-492b-870f-249503ea9837",
+  "inputs": "/root/qa-inputs",
+  "manifest": "/var/lib/phoenix-ide-deploy/transactions/e1e9b61a9bd744e990b6c6af3ae4c10d/manifest.json",
+  "phase": "passed",
+  "predecessor": {
+    "git_sha": "1055d42c5c28",
+    "version": "0.12.0"
+  },
+  "python": "3.10.12 (main, Aug 31 2026, 10:18:17) [GCC 11.4.0]",
+  "reboot_attempts": {
+    "phoenix-ide.service": {
+      "returncode": 4,
+      "stderr": "Failed to start phoenix-ide.service: Operation refused, unit phoenix-ide.service may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.service' for details.\n",
+      "stdout": ""
+    },
+    "phoenix-ide.socket": {
+      "returncode": 4,
+      "stderr": "Failed to start phoenix-ide.socket: Operation refused, unit phoenix-ide.socket may be requested by dependency only (it is configured to refuse manual start/stop).\nSee system logs and 'systemctl status phoenix-ide.socket' for details.\n",
+      "stdout": ""
+    }
+  },
+  "reboot_traffic": {
+    "controlled_dependency_activation": {
+      "attempts": [
+        {
+          "connected": true
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        }
+      ],
+      "claim": "accepted test-only socket traffic caused a fresh failed ConditionPathExists=!/ evaluation; service remained inactive with MainPID 0",
+      "condition_after": {
+        "condition_result": "no",
+        "condition_timestamp_monotonic": 8127717,
+        "conditions": "[unprintable]",
+        "inhibit_condition": "ConditionPathExists=!/"
+      },
+      "condition_before": {
+        "condition_result": "no",
+        "condition_timestamp_monotonic": 6562761,
+        "conditions": "[unprintable]",
+        "inhibit_condition": "ConditionPathExists=!/"
+      },
+      "port": 43711,
+      "unit": "phoenix-prefix65-traffic-9de5655f3fdc4b8c8351f7517fa448a1.socket"
+    },
+    "production_listener": {
+      "attempts": [
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        },
+        {
+          "connected": false,
+          "errno": 111,
+          "error": "[Errno 111] Connection refused"
+        }
+      ],
+      "claim": "stopped production socket did not accept TCP; this is not itself an activation attempt",
+      "host": "127.0.0.1",
+      "port": 18031
+    },
+    "unit_state": {
+      "main_pid": 0,
+      "service_active": false,
+      "socket_active": false
+    }
+  },
+  "recovery_boot_id": "26585819-9109-475c-9a5c-ba8eb1af3fc2",
+  "result": "activation_failed_rolled_back",
+  "retained_helper": "/var/lib/phoenix-ide-deploy/transactions/e1e9b61a9bd744e990b6c6af3ae4c10d/helper.py",
+  "scope": "TEST INPUT ONLY: real systemd lifecycle, not production admission",
+  "semantic": {
+    "unchanged_offline_source": true
+  },
+  "sqlite": "3.37.2",
+  "status": {
+    "created_at": "2026-12-07T18:15:14.393133+00:00",
+    "expected_git_sha": "2da55e5c055614903922e43ead6c277839c1de60",
+    "expected_version": "0.13.2-rc.38",
+    "failure": "interrupted pre-marker activation recovered",
+    "manifest_sha256": "3a7be9bb0060684fcde0206cf72d3eb920e19de3d4310562fae2f3c7ce7e2694",
+    "migration_started": false,
+    "mode": "systemd_schema65_to201",
+    "release_commit": "2da55e5c055614903922e43ead6c277839c1de60",
+    "release_tag": "v0.13.2-rc.38",
+    "rollback_failure": null,
+    "source_commit": "2da55e5c055614903922e43ead6c277839c1de60",
+    "source_kind": "published_release",
+    "state": "activation_failed_rolled_back",
+    "transaction_id": "e1e9b61a9bd744e990b6c6af3ae4c10d",
+    "updated_at": "2026-12-07T18:15:37.206222+00:00"
+  },
+  "systemd": {
+    "main_pid": 1216,
+    "service_active": true,
+    "service_enabled": true,
+    "socket_active": true,
+    "socket_enabled": true
+  }
+}
