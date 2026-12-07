@@ -1,0 +1,138 @@
+"""Offline transport contracts; never boot QEMU or fetch release/image payloads."""
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+import tempfile
+import unittest
+
+ROOT = Path(__file__).resolve().parents[2]
+SCRIPT = ROOT / 'docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh'
+WORKFLOW = ROOT / '.github/workflows/qualify-systemd-lifecycle.yml'
+
+
+class LifecycleTransportTests(unittest.TestCase):
+    def setUp(self):
+        self.source = SCRIPT.read_text()
+        self.workflow = WORKFLOW.read_text()
+
+    def test_shell_and_embedded_python_parse_without_execution(self):
+        subprocess.run(['bash', '-n', str(SCRIPT)], check=True)
+        python_blocks = re.findall(r"<<'PY'\n(.*?)\nPY(?:\n|$)", self.source, re.S)
+        self.assertGreaterEqual(len(python_blocks), 5)
+        for index, block in enumerate(python_blocks):
+            compile(block, f'{SCRIPT}:python-block-{index}', 'exec')
+        for tag in ('GUEST',):
+            for block in re.findall(r"<<'" + tag + r"'\n(.*?)\n" + tag + r'(?:\n|$)', self.source, re.S):
+                subprocess.run(['bash', '-n'], input=block, text=True, check=True)
+
+    def test_sourcing_is_refused_without_altering_shell(self):
+        result = subprocess.run(['bash', '-c', 'source "$1"; test $? = 2', 'test', str(SCRIPT)],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('do not source', result.stderr)
+
+    def test_local_admission_fails_before_any_provisioning(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            environment = dict(os.environ, GITHUB_ACTIONS='false', RUNNER_ENVIRONMENT='self-hosted')
+            result = subprocess.run(['bash', str(SCRIPT), tmp, tmp, str(Path(tmp) / 'evidence')],
+                                    env=environment, text=True, capture_output=True)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse((Path(tmp) / 'evidence').exists())
+            self.assertTrue('github-hosted' in result.stderr or 'not root' in result.stderr)
+        self.assertLess(self.source.index('RUNNER_ENVIRONMENT'), self.source.index('apt-get update'))
+        self.assertIn("fcntl.ioctl(fd, 0xAE00, 0)", self.source)
+        self.assertIn('free_kib >= 10 * 1024 * 1024', self.source)
+
+    def test_three_sequential_fresh_guests_are_networkless_and_rebootable(self):
+        self.assertIn('for case_name in cutover premarker postmarker; do', self.source)
+        loop = self.source.split('for case_name in cutover premarker postmarker; do', 1)[1]
+        self.assertLess(loop.index('qemu-img create'), loop.index('qemu-system-x86_64 -machine'))
+        self.assertLess(loop.index('wait "$qemu_pid"'), loop.index('rm -f "$tmp/overlay.qcow2"'))
+        self.assertNotIn('-no-reboot', self.source)
+        self.assertIn('-nic none', self.source)
+        self.assertIn('-machine q35,accel=kvm -cpu qemu64', self.source)
+        self.assertNotIn('virtfs', self.source)
+        self.assertNotIn('9p', self.source)
+        self.assertNotIn('accel=tcg', self.source)
+        self.assertIn('timeout --signal=TERM --kill-after=15s 1200s', self.source)
+        self.assertIn('kill -KILL -- "-$owned_pid"', self.source)
+        self.assertNotIn('pkill', self.source)
+
+    def test_exporter_survives_reboot_and_only_powers_off_terminal_or_timeout(self):
+        exporter = self.source.split('cat > "$payload/guest-export.sh"', 1)[1].split('\nGUEST\n', 1)[0]
+        self.assertIn('tick<600', exporter)
+        self.assertIn('"$phase" == failed || "$phase" == passed', exporter)
+        self.assertNotIn('trap ', '\n'.join(line for line in exporter.splitlines() if not line.startswith('#')))
+        self.assertLess(exporter.index('terminal_state_timeout'), exporter.index('systemctl poweroff'))
+        self.assertIn('if [[ "$terminal" == true ]]; then systemctl poweroff; fi', exporter)
+        self.assertIn('journalctl -b -1', exporter)
+        self.assertIn('systemctl enable --now phoenix-prefix65-export.service', self.source)
+        self.assertIn('WantedBy=multi-user.target', self.source)
+
+    def test_offline_dependencies_use_host_verified_jammy_repository(self):
+        self.assertIn('signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg', self.source)
+        self.assertIn('https://archive.ubuntu.com/ubuntu jammy main', self.source)
+        self.assertIn('Dir::State::status=/dev/null', self.source)
+        self.assertIn('download lsof libtirpc3 libtirpc-common', self.source)
+        self.assertNotIn('--allow-unauthenticated', self.source)
+        guest = self.source.split('cat > "$payload/guest-bootstrap.sh"', 1)[1].split('\nGUEST\n', 1)[0]
+        self.assertIn('dpkg -i /mnt/*.deb', guest)
+        self.assertNotIn('apt-get', guest)
+        self.assertNotIn('GH_TOKEN', guest)
+
+    def test_workflow_uses_exact_artifact_and_source_no_build_or_guest_token(self):
+        self.assertIn("head.ref == 'qualify/systemd-prefix65-to201'", self.workflow)
+        self.assertIn('head.repo.full_name == github.repository', self.workflow)
+        self.assertIn('ref: ${{ env.HEAD_SHA }}', self.workflow)
+        self.assertIn('persist-credentials: false', self.workflow)
+        self.assertIn('contents: read', self.workflow)
+        self.assertIn('actions: read', self.workflow)
+        self.assertNotIn('write', self.workflow)
+        self.assertIn('runs/47840947541/artifacts', self.workflow)
+        self.assertIn('artifacts/16071325040/zip', self.workflow)
+        self.assertIn('8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704', self.workflow)
+        self.assertNotIn('cargo ', self.workflow)
+        self.assertNotIn('build_baseline_candidate.sh', self.workflow)
+        self.assertIn('PHOENIX_PREFIX65_GUEST_INPUT', self.workflow)
+        self.assertIn('if: always()', self.workflow)
+        lifecycle_step = self.workflow.split('- name: Three sequential', 1)[1].split('- name: Retain', 1)[0]
+        self.assertNotIn('GH_TOKEN', lifecycle_step)
+
+    def run_receipt(self, case='cutover', result='0', mutate=None, extra=''):
+        blocks = re.findall(r"<<'PY'\n(.*?)\nPY(?:\n|$)", self.source, re.S)
+        parser = blocks[-1]
+        report = dict(phase='passed', case=case, controller_commit='c' * 40,
+                      initial_boot_id='first', final_boot_id='first' if case == 'cutover' else 'second',
+                      result='activation_failed_rolled_back' if case == 'premarker' else 'committed')
+        if mutate:
+            report.update(mutate)
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp)
+            (path / 'serial-normalized.log').write_text(extra + 'PHOENIX_LIFECYCLE_REPORT=' + json.dumps(report) + '\n')
+            proc = subprocess.run([sys.executable, '-c', parser, tmp, case, 'c' * 40, result],
+                                  capture_output=True, text=True)
+            return proc.returncode, (path / 'report.json').exists()
+
+    def test_receipts_accept_three_exact_terminal_cases(self):
+        for case in ('cutover', 'premarker', 'postmarker'):
+            with self.subTest(case=case):
+                self.assertEqual(self.run_receipt(case), (0, True))
+
+    def test_receipts_reject_timeout_failure_wrong_identity_and_fake_reboot(self):
+        for kwargs in (dict(result='124'), dict(mutate=dict(phase='failed')),
+                       dict(mutate=dict(controller_commit='d' * 40)),
+                       dict(case='premarker', mutate=dict(final_boot_id='first')),
+                       dict(case='postmarker', mutate=dict(final_boot_id='first')),
+                       dict(extra='PHOENIX_EXPORT_FAILURE=bootstrap\n'),
+                       dict(mutate=dict(result='unknown'))):
+            with self.subTest(kwargs=kwargs):
+                code, emitted = self.run_receipt(**kwargs)
+                self.assertNotEqual(code, 0)
+                self.assertFalse(emitted)
+
+
+if __name__ == '__main__':
+    unittest.main()
