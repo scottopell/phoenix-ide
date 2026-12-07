@@ -100,7 +100,7 @@ auth = {{ kind = "env", var = "DIRECT_KEY", header = "bearer" }}
 headers = {{ "X-Org" = "eng" }}
 endpoints = {{ anthropic = "{base}/v1/messages", openai_chat_completions = "{base}/v1/chat/completions" }}
 models_url = "{base}/v1/models"
-include = ["claude-sonnet-5", "claude-haiku-4-5", "google/gemini-4-neon", "google/gemini-4-carbon"]
+include = ["claude-sonnet-5-5", "claude-haiku-5-5", "google/gemini-4-neon", "google/gemini-4-carbon"]
 
 [routing]
 default = ["direct"]
@@ -135,7 +135,7 @@ fn direct_registry(mock: &MockListing) -> ModelRegistry {
 
 #[tokio::test]
 async fn listing_filters_advertising_but_not_pinned_execution() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5", "google/gemini-4-neon"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5", "google/gemini-4-neon"])).await;
     let registry = direct_registry(&mock);
     registry.refresh_listings().await;
 
@@ -144,31 +144,31 @@ async fn listing_filters_advertising_but_not_pinned_execution() {
         Some(ListingState::Listed { .. })
     ));
     let advertised = advertised_models(&registry, "direct");
-    assert!(advertised.contains(&"claude-sonnet-5".to_owned()));
-    assert!(!advertised.contains(&"claude-haiku-4-5".to_owned()));
-    assert!(!registry.route_is_advertised(&route("claude-haiku-4-5", "direct")));
-    assert!(registry.get("claude-haiku-4-5").is_none());
+    assert!(advertised.contains(&"claude-sonnet-5-5".to_owned()));
+    assert!(!advertised.contains(&"claude-haiku-5-5".to_owned()));
+    assert!(!registry.route_is_advertised(&route("claude-haiku-5-5", "direct")));
+    assert!(registry.get("claude-haiku-5-5").is_none());
     assert!(registry
-        .validate_execution_route("claude-haiku-4-5", "direct", None)
+        .validate_execution_route("claude-haiku-5-5", "direct", None)
         .is_err());
     assert!(!registry
         .available_model_info()
         .iter()
-        .any(|m| m.id == "claude-haiku-4-5"));
+        .any(|m| m.id == "claude-haiku-5-5"));
     // An already-pinned route keeps executing.
     assert!(registry
-        .get_execution_service("claude-haiku-4-5", "direct")
+        .get_execution_service("claude-haiku-5-5", "direct")
         .is_some());
     assert!(registry
-        .context_window_for_route(&route("claude-haiku-4-5", "direct"))
+        .context_window_for_route(&route("claude-haiku-5-5", "direct"))
         .is_some());
     // A persisted model that still executes is never replaced by a listing.
     assert_eq!(
-        registry.resolve_model_id("claude-haiku-4-5").as_deref(),
-        Ok("claude-haiku-4-5")
+        registry.resolve_model_id("claude-haiku-5-5").as_deref(),
+        Ok("claude-haiku-5-5")
     );
     assert_eq!(
-        registry.registered_default_plan_for("claude-haiku-4-5"),
+        registry.registered_default_plan_for("claude-haiku-5-5"),
         Some(plan("direct"))
     );
 }
@@ -176,13 +176,13 @@ async fn listing_filters_advertising_but_not_pinned_execution() {
 #[tokio::test]
 async fn unhelpful_listing_falls_back_per_protocol() {
     // Matches an anthropic model only: chat-completions routes fall back.
-    let mock = MockListing::start(&listed(&["claude-sonnet-5", "unrelated-model"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5", "unrelated-model"])).await;
     let registry = direct_registry(&mock);
     registry.refresh_listings().await;
 
     let advertised = advertised_models(&registry, "direct");
-    assert!(advertised.contains(&"claude-sonnet-5".to_owned()));
-    assert!(!advertised.contains(&"claude-haiku-4-5".to_owned()));
+    assert!(advertised.contains(&"claude-sonnet-5-5".to_owned()));
+    assert!(!advertised.contains(&"claude-haiku-5-5".to_owned()));
     assert!(advertised.contains(&"google/gemini-4-neon".to_owned()));
     assert!(advertised.contains(&"google/gemini-4-carbon".to_owned()));
 }
@@ -242,7 +242,7 @@ async fn failed_listing_waits_before_retrying() {
 
 #[tokio::test]
 async fn failure_after_success_keeps_last_good_filtering() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5", "google/gemini-4-neon"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5", "google/gemini-4-neon"])).await;
     let registry = direct_registry(&mock);
     registry.refresh_listings().await;
     mock.set(503, "{}");
@@ -275,21 +275,21 @@ async fn failure_after_success_keeps_last_good_filtering() {
         })
     ));
     let advertised = advertised_models(&registry, "direct");
-    assert!(advertised.contains(&"claude-sonnet-5".to_owned()));
-    assert!(!advertised.contains(&"claude-haiku-4-5".to_owned()));
+    assert!(advertised.contains(&"claude-sonnet-5-5".to_owned()));
+    assert!(!advertised.contains(&"claude-haiku-5-5".to_owned()));
     assert!(!advertised.contains(&"google/gemini-4-carbon".to_owned()));
 }
 
 #[tokio::test]
 async fn cold_helper_makes_no_request_until_a_credential_is_cached() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
     let toml = format!(
         r#"
 [access.gw]
 auth = {{ kind = "helper", command = "echo helper-token", ttl_ms = 3600000, header = "bearer" }}
 endpoints = {{ anthropic = "{base}/v1/messages" }}
 models_url = "{base}/v1/models"
-include = ["claude-sonnet-5", "claude-haiku-4-5"]
+include = ["claude-sonnet-5-5", "claude-haiku-5-5"]
 
 [routing]
 default = ["gw"]
@@ -313,7 +313,10 @@ default = ["gw"]
     assert!(mock
         .last_request()
         .contains("authorization: bearer helper-token"));
-    assert_eq!(advertised_models(&registry, "gw"), vec!["claude-sonnet-5"]);
+    assert_eq!(
+        advertised_models(&registry, "gw"),
+        vec!["claude-sonnet-5-5"]
+    );
 }
 
 #[tokio::test]
@@ -337,7 +340,7 @@ async fn construction_does_not_wait_for_listing() {
         registry.listing_statuses().get("direct"),
         Some(&ListingStatus::Pending)
     );
-    assert!(registry.route_is_advertised(&route("claude-haiku-4-5", "direct")));
+    assert!(registry.route_is_advertised(&route("claude-haiku-5-5", "direct")));
     assert!(registry.has_models());
     handle.abort();
 }
@@ -382,7 +385,7 @@ default = ["codex", "google"]
 
 #[tokio::test]
 async fn listing_request_carries_plan_headers_and_auth() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
     let registry = direct_registry(&mock);
     registry.refresh_listings().await;
     let request = mock.last_request();
@@ -396,7 +399,7 @@ async fn listing_request_carries_plan_headers_and_auth() {
 
 #[tokio::test]
 async fn legacy_base_url_listing_filters_through_the_same_mechanism() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
     let config = LlmConfig {
         anthropic_api_key: Some("a-key".to_owned()),
         anthropic_base_url: Some(format!("{}/v1/messages", mock.base)),
@@ -409,10 +412,10 @@ async fn legacy_base_url_listing_filters_through_the_same_mechanism() {
     );
     assert_eq!(
         advertised_models(&registry, "anthropic"),
-        vec!["claude-sonnet-5"]
+        vec!["claude-sonnet-5-5"]
     );
     assert!(registry
-        .get_execution_service("claude-haiku-4-5", "anthropic")
+        .get_execution_service("claude-haiku-5-5", "anthropic")
         .is_some());
     let request = mock.last_request();
     assert!(request.contains("x-api-key: a-key"), "{request}");
@@ -456,7 +459,7 @@ fn listing_matches_backend_prefixed_configured_model_id() {
         "gateway-provider/example-org/Chat-Model",
         "anthropic"
     )));
-    assert!(!registry.route_is_advertised(&route("claude-haiku-4-5", "anthropic")));
+    assert!(!registry.route_is_advertised(&route("claude-haiku-5-5", "anthropic")));
 }
 
 #[test]
@@ -465,7 +468,7 @@ fn listing_matches_resolved_request_name_only_on_its_backend() {
         anthropic_api_key: Some("a-key".to_owned()),
         openai_api_key: Some("o-key".to_owned()),
         request_models: RequestModelOverrides::parse(
-            r#"{"anthropic":{"claude-sonnet-5":"gateway/sonnet-alias"}}"#,
+            r#"{"anthropic":{"claude-sonnet-5-5":"gateway/sonnet-alias"}}"#,
             &all_models(),
         )
         .unwrap(),
@@ -473,21 +476,21 @@ fn listing_matches_resolved_request_name_only_on_its_backend() {
     };
     let registry = ModelRegistry::new(&config);
     set_listing(&registry, "anthropic", &["gateway/sonnet-alias"]);
-    assert!(registry.route_is_advertised(&route("claude-sonnet-5", "anthropic")));
-    assert!(!registry.route_is_advertised(&route("claude-haiku-4-5", "anthropic")));
+    assert!(registry.route_is_advertised(&route("claude-sonnet-5-5", "anthropic")));
+    assert!(!registry.route_is_advertised(&route("claude-haiku-5-5", "anthropic")));
 
     // The alias listed by another backend's plan does not match.
-    set_listing(&registry, "anthropic", &["claude-haiku-4-5"]);
+    set_listing(&registry, "anthropic", &["claude-haiku-5-5"]);
     set_listing(&registry, "openai_responses", &["gateway/sonnet-alias"]);
-    assert!(registry.route_is_advertised(&route("claude-haiku-4-5", "anthropic")));
-    assert!(!registry.route_is_advertised(&route("claude-sonnet-5", "anthropic")));
+    assert!(registry.route_is_advertised(&route("claude-haiku-5-5", "anthropic")));
+    assert!(!registry.route_is_advertised(&route("claude-sonnet-5-5", "anthropic")));
 }
 
 #[test]
 fn listing_matches_openai_prefixed_wire_name() {
     let registry = ModelRegistry::new(&legacy_key_config());
-    set_listing(&registry, "openai_responses", &["openai/gpt-5.6-sol"]);
-    assert!(registry.route_is_advertised(&route("gpt-5.6-sol", "openai_responses")));
+    set_listing(&registry, "openai_responses", &["openai/gpt-6.2-sol"]);
+    assert!(registry.route_is_advertised(&route("gpt-6.2-sol", "openai_responses")));
     assert!(!registry.route_is_advertised(&route("openai-compatible/custom", "openai_responses")));
 }
 
@@ -547,7 +550,7 @@ fn listing_strips_a_leading_models_segment_from_listed_ids() {
 #[test]
 fn listing_does_not_match_across_backend_plans() {
     let registry = ModelRegistry::new(&legacy_key_config());
-    set_listing(&registry, "anthropic", &["claude-sonnet-5"]);
+    set_listing(&registry, "anthropic", &["claude-sonnet-5-5"]);
     set_listing(
         &registry,
         "openai_responses",
@@ -584,7 +587,7 @@ async fn cached_helper(command: &str) -> Arc<crate::CredentialHelper> {
 
 #[tokio::test]
 async fn legacy_listing_does_not_start_idle_credential_helper() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
     let helper =
         crate::CredentialHelper::new("echo test-token".to_owned(), Duration::from_hours(1));
     let registry = ModelRegistry::new(&LlmConfig {
@@ -606,7 +609,7 @@ async fn legacy_listing_does_not_start_idle_credential_helper() {
 
 #[tokio::test]
 async fn legacy_listing_uses_cached_helper_token_at_derived_url() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
     let registry = ModelRegistry::new(&LlmConfig {
         credential_helper: Some(cached_helper("echo test-token").await),
         anthropic_base_url: Some(format!("{}/v1/messages", mock.base)),
@@ -620,7 +623,7 @@ async fn legacy_listing_uses_cached_helper_token_at_derived_url() {
 
 #[tokio::test]
 async fn legacy_listing_uses_static_provider_keys_per_backend() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5", "gpt-5.6-sol"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5", "gpt-6.2-sol"])).await;
     let registry = ModelRegistry::new(&LlmConfig {
         anthropic_api_key: Some("anthropic-key".to_owned()),
         openai_api_key: Some("openai-key".to_owned()),
@@ -650,8 +653,8 @@ async fn legacy_listing_uses_static_provider_keys_per_backend() {
 
 #[tokio::test]
 async fn legacy_listing_skips_backend_without_credentials() {
-    let stale = MockListing::start(&listed(&["claude-sonnet-5"])).await;
-    let proxy = MockListing::start(&listed(&["gpt-5.6-sol"])).await;
+    let stale = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
+    let proxy = MockListing::start(&listed(&["gpt-6.2-sol"])).await;
     let registry = ModelRegistry::new(&LlmConfig {
         anthropic_base_url: Some(format!("{}/v1/messages", stale.base)),
         openai_api_key: Some("openai-key".to_owned()),
@@ -669,7 +672,7 @@ async fn legacy_listing_skips_backend_without_credentials() {
 
 #[tokio::test]
 async fn legacy_listing_prefers_cached_helper_over_static_key() {
-    let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+    let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
     let registry = ModelRegistry::new(&LlmConfig {
         credential_helper: Some(cached_helper("echo helper-token").await),
         anthropic_api_key: Some("static-key".to_owned()),
@@ -688,7 +691,7 @@ async fn legacy_listing_preserves_bearer_for_helper_and_static_anthropic_key() {
         (Some("echo bearer-token"), None, "bearer-token"),
         (None, Some("static-bearer"), "static-bearer"),
     ] {
-        let mock = MockListing::start(&listed(&["claude-sonnet-5"])).await;
+        let mock = MockListing::start(&listed(&["claude-sonnet-5-5"])).await;
         let credential_helper = match helper {
             Some(command) => Some(cached_helper(command).await),
             None => None,

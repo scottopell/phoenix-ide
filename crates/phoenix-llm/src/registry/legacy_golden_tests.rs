@@ -55,8 +55,8 @@ fn gateway_config() -> LlmConfig {
 fn request_models(specs: &[crate::ModelSpec]) -> RequestModelOverrides {
     RequestModelOverrides::parse(
         r#"{
-            "anthropic":{"claude-sonnet-5":"anthropic/claude-sonnet-5","claude-haiku-4-5":"anthropic/claude-haiku-4-5-20251001"},
-            "openai_responses":{"gpt-6.1-sol":"gateway/gpt-sol","gpt-6-luna":"openai/gpt-6-luna"},
+            "anthropic":{"claude-sonnet-5-5":"anthropic/claude-sonnet-5-5","claude-haiku-5-5":"anthropic/claude-haiku-5-5-gw"},
+            "openai_responses":{"gpt-6.2-sol":"gateway/gpt-sol","gpt-6-luna":"openai/gpt-6-luna"},
             "openai_chat_completions":{"google/gemini-4-neon":"gemini-4-neon"}
         }"#,
         specs,
@@ -99,7 +99,7 @@ fn scenarios(codex_dir: &tempfile::TempDir) -> Vec<(&'static str, ModelRegistry)
             ModelRegistry::new(&LlmConfig {
                 anthropic_api_key: Some("anthropic-key".into()),
                 openai_api_key: Some("openai-key".into()),
-                default_model: Some("claude-sonnet-5".into()),
+                default_model: Some("claude-sonnet-5-5".into()),
                 ..Default::default()
             }),
         ),

@@ -2599,10 +2599,10 @@ mod tests {
             .into_iter()
             .find(|spec| spec.id == "claude-opus-5-5")
             .unwrap();
-        let old = crate::models::all_models()
-            .into_iter()
-            .find(|spec| spec.id == "claude-sonnet-5")
-            .unwrap();
+        // A configured route reusing a retired built-in id gets no
+        // built-in thinking binding or Fast mode.
+        let mut old = sonnet.clone();
+        old.id = "claude-sonnet-5".into();
         let fable = crate::models::all_models()
             .into_iter()
             .find(|spec| spec.id == "claude-fable-5-2")

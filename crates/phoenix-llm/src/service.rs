@@ -671,8 +671,8 @@ mod tests {
     ) -> LlmServiceImpl {
         let spec = all_models()
             .into_iter()
-            .find(|s| s.id == "claude-sonnet-5")
-            .expect("claude-sonnet-5 must be in the model registry");
+            .find(|s| s.id == "claude-sonnet-5-5")
+            .expect("claude-sonnet-5-5 must be in the model registry");
         let auth = LlmAuth::new(Arc::new(StaticCredential::new("k")), AuthStyle::ApiKey);
         LlmServiceImpl::new(
             spec,
@@ -825,8 +825,8 @@ mod tests {
     fn unsupported_codex_model_attempt_transport_is_http_sse() {
         let mut spec = all_models()
             .into_iter()
-            .find(|model| model.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol must be in the model registry");
+            .find(|model| model.id == "gpt-6.2-sol")
+            .expect("gpt-6.2-sol must be in the model registry");
         spec.backend = crate::ModelBackend::OpenAIResponses;
         spec.id = "unsupported-codex-model".into();
         let mut service = LlmServiceImpl::new(
@@ -850,8 +850,8 @@ mod tests {
     async fn unsupported_codex_auth_failure_records_http_sse_transport() {
         let mut spec = all_models()
             .into_iter()
-            .find(|model| model.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol must be in the model registry");
+            .find(|model| model.id == "gpt-6.2-sol")
+            .expect("gpt-6.2-sol must be in the model registry");
         spec.backend = crate::ModelBackend::OpenAIResponses;
         spec.id = "unsupported-codex-model".into();
         let mut service = LlmServiceImpl::new(
@@ -885,8 +885,8 @@ mod tests {
     async fn unsupported_codex_deadline_before_adapter_records_http_sse_transport() {
         let mut spec = all_models()
             .into_iter()
-            .find(|model| model.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol must be in the model registry");
+            .find(|model| model.id == "gpt-6.2-sol")
+            .expect("gpt-6.2-sol must be in the model registry");
         spec.backend = crate::ModelBackend::OpenAIResponses;
         spec.id = "unsupported-codex-model".into();
         let mut service = LlmServiceImpl::new(
@@ -923,8 +923,8 @@ mod tests {
     async fn local_auth_failure_finalizes_the_service_dispatched_attempt() {
         let spec = all_models()
             .into_iter()
-            .find(|model| model.id == "claude-sonnet-5")
-            .expect("claude-sonnet-5 must be in the model registry");
+            .find(|model| model.id == "claude-sonnet-5-5")
+            .expect("claude-sonnet-5-5 must be in the model registry");
         let service: Arc<dyn LlmService> = Arc::new(LlmServiceImpl::new(
             spec,
             LlmAuth::new(Arc::new(MissingCredential), AuthStyle::ApiKey),
@@ -977,7 +977,7 @@ mod tests {
             );
             let spec = all_models()
                 .into_iter()
-                .find(|spec| spec.id == "gpt-6-astra")
+                .find(|spec| spec.id == "gpt-6.2-astra")
                 .unwrap();
             let auth = LlmAuth::new(
                 Arc::clone(&bound) as Arc<dyn CredentialSource>,
@@ -1025,9 +1025,9 @@ mod tests {
             Arc::new(AccountBoundCodexCredential::new(credential, account_id.unwrap()).unwrap());
         let mut spec = all_models()
             .into_iter()
-            .find(|spec| spec.id == "gpt-6-astra")
+            .find(|spec| spec.id == "gpt-6.2-astra")
             .unwrap();
-        spec.default_request_name = "gpt-6-astra".into();
+        spec.default_request_name = "gpt-6.2-astra".into();
         let auth = LlmAuth::new(
             Arc::clone(&bound) as Arc<dyn CredentialSource>,
             AuthStyle::PlainBearer,
@@ -1043,7 +1043,7 @@ mod tests {
         assert!(!headers
             .iter()
             .any(|(name, _)| name.eq_ignore_ascii_case("provider")));
-        assert!(service.continuation_route_key().contains(":gpt-6-astra:"));
+        assert!(service.continuation_route_key().contains(":gpt-6.2-astra:"));
         assert_eq!(
             service.attempt_transport(true),
             crate::LlmTransport::Websocket
@@ -1057,9 +1057,9 @@ mod tests {
     fn astra_codex_continuation_reserves_responses_lite_prefix() {
         let mut spec = all_models()
             .into_iter()
-            .find(|spec| spec.id == "gpt-6-astra")
+            .find(|spec| spec.id == "gpt-6.2-astra")
             .expect("Astra spec");
-        spec.default_request_name = "gpt-6-astra".into();
+        spec.default_request_name = "gpt-6.2-astra".into();
         let auth = LlmAuth::new(Arc::new(StaticCredential::new("k")), AuthStyle::PlainBearer);
         let service = LlmServiceImpl {
             request_name: spec.default_request_name.clone(),
@@ -1084,8 +1084,8 @@ mod tests {
     }
 
     #[test]
-    fn gpt6_sol_luna_codex_use_websocket_and_responses_lite_limits() {
-        for model in ["gpt-6.1-sol", "gpt-6-sol", "gpt-6-luna"] {
+    fn gpt6_codex_models_use_websocket_and_responses_lite_limits() {
+        for model in ["gpt-6.2-sol", "gpt-6.1-terra", "gpt-6-luna"] {
             let spec = all_models()
                 .into_iter()
                 .find(|spec| spec.id == model)
@@ -1120,8 +1120,8 @@ mod tests {
     fn chat_gateway_service_with_api_name(api_name: &str) -> LlmServiceImpl {
         let mut spec = all_models()
             .into_iter()
-            .find(|s| s.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol must be in the model registry");
+            .find(|s| s.id == "gpt-6.2-sol")
+            .expect("gpt-6.2-sol must be in the model registry");
         spec.backend = crate::ModelBackend::OpenAIChatCompletions;
         spec.default_request_name = api_name.into();
         let auth = LlmAuth::new(Arc::new(StaticCredential::new("k")), AuthStyle::PlainBearer);
@@ -1173,8 +1173,12 @@ mod tests {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         for (id, path, alias) in [
-            ("claude-sonnet-5-5", "messages", "anthropic/claude-sonnet-5"),
-            ("gpt-6.1-sol", "responses", "gateway/gpt-sol"),
+            (
+                "claude-sonnet-5-5",
+                "messages",
+                "anthropic/claude-sonnet-5-5",
+            ),
+            ("gpt-6.2-sol", "responses", "gateway/gpt-sol"),
         ] {
             let spec = all_models().into_iter().find(|s| s.id == id).unwrap();
             let before = spec.effort_capabilities.clone();
@@ -1326,8 +1330,8 @@ mod tests {
     fn openai_format_base_urls_are_isolated() {
         let mut responses_spec = all_models()
             .into_iter()
-            .find(|s| s.id == "gpt-5.6-sol")
-            .expect("gpt-5.6-sol must be in the model registry");
+            .find(|s| s.id == "gpt-6.2-sol")
+            .expect("gpt-6.2-sol must be in the model registry");
         responses_spec.backend = crate::ModelBackend::OpenAIResponses;
         let mut chat_spec = responses_spec.clone();
         chat_spec.backend = crate::ModelBackend::OpenAIChatCompletions;

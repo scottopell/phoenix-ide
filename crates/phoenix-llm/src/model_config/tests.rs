@@ -127,9 +127,9 @@ fn access_is_validated_against_builtin_and_external_models() {
 #[test]
 fn access_and_llm_cannot_be_combined_and_error_names_replacements() {
     let with_llm = format!(
-        "version = 1\n[llm]\napi_key_helper = 'x'\ndefault_model = 'claude-sonnet-5'\n\
+        "version = 1\n[llm]\napi_key_helper = 'x'\ndefault_model = 'claude-sonnet-5-5'\n\
          anthropic_base_url = 'https://gw.test/v1/messages'\n\
-         [llm.custom_headers]\nX = 'y'\n[llm.request_models.anthropic]\n'claude-sonnet-5' = 'x'\n{ACCESS}"
+         [llm.custom_headers]\nX = 'y'\n[llm.request_models.anthropic]\n'claude-sonnet-5-5' = 'x'\n{ACCESS}"
     );
     let error = parse_user_config(&with_llm).err().unwrap();
     for expected in [

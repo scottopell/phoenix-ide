@@ -37,7 +37,7 @@ openai_chat_completions = "https://gateway.example.test/v1/chat/completions"
 
 [access.gateway.names]
 add_prefix = { anthropic = "anthropic/", openai_responses = "openai/" }
-overrides = { "claude-haiku-4-5" = "anthropic/claude-haiku-4-5-20251001" }
+overrides = { "claude-haiku-5-5" = "claude-haiku-5-5" }
 
 [access.gateway.max_output_caps]
 "claude-opus-5-5" = 64000
@@ -49,7 +49,7 @@ endpoints = { anthropic = "https://other.example.test/v1/messages" }
 
 [routing]
 default = ["gateway", "other"]
-models = { "claude-haiku-4-5" = ["other", "gateway"] }
+models = { "claude-haiku-5-5" = ["other", "gateway"] }
 "#;
 
 fn env_of(pairs: &'static [(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -137,7 +137,7 @@ fn home_example_routes_gpt_through_codex_then_openai() {
         .unavailable_reason
         .unwrap()
         .contains("ANTHROPIC_API_KEY"));
-    assert!(registry.get("claude-sonnet-5").is_none());
+    assert!(registry.get("claude-sonnet-5-5").is_none());
 }
 
 #[test]
@@ -226,15 +226,12 @@ fn gateway_names_headers_tags_caps_and_shared_helpers() {
         Some("anthropic/claude-opus-5-5")
     );
     let haiku = registry
-        .get_execution_service("claude-haiku-4-5", "gateway")
+        .get_execution_service("claude-haiku-5-5", "gateway")
         .unwrap();
-    assert_eq!(
-        haiku.outbound_model_name(),
-        Some("anthropic/claude-haiku-4-5-20251001")
-    );
+    assert_eq!(haiku.outbound_model_name(), Some("claude-haiku-5-5"));
     // Routing precedence: models list beats default order.
     assert_eq!(
-        names(&registry.plans_for_model("claude-haiku-4-5")),
+        names(&registry.plans_for_model("claude-haiku-5-5")),
         ["other", "gateway"]
     );
     assert_eq!(
@@ -298,7 +295,7 @@ endpoints = { anthropic = "https://b.example.test/v1/messages" }
 [routing]
 default = ["a", "b"]
 families = { Anthropic = ["b"] }
-models = { "claude-haiku-4-5" = ["a"] }
+models = { "claude-haiku-5-5" = ["a"] }
 "#;
     let registry = ModelRegistry::new(&declared(toml, &[("A_KEY", "a"), ("B_KEY", "b")], None));
     let family = registry.specs.read().unwrap()["claude-opus-5-5"]
@@ -313,7 +310,7 @@ models = { "claude-haiku-4-5" = ["a"] }
         ["b", "a"]
     );
     assert_eq!(
-        names(&registry.plans_for_model("claude-haiku-4-5")),
+        names(&registry.plans_for_model("claude-haiku-5-5")),
         ["a", "b"]
     );
 }
