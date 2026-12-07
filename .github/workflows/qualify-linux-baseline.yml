@@ -24,13 +24,15 @@ jobs:
       CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
       CARGO_PROFILE_RELEASE_MIN_DEBUG: limited
       CARGO_PROFILE_RELEASE_MIN_STRIP: none
-      CARGO_TARGET_DIR: ${{ runner.temp }}/baseline-linux-target
-      CANDIDATE_DIR: ${{ runner.temp }}/baseline-linux-candidate
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           ref: ${{ env.HEAD_SHA }}
           persist-credentials: false
+      - name: Select private scratch outputs
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/baseline-linux-target" >> "$GITHUB_ENV"
+          echo "CANDIDATE_DIR=$RUNNER_TEMP/baseline-linux-candidate" >> "$GITHUB_ENV"
       - name: Verify exact clean source
         shell: bash
         run: |
@@ -66,4 +68,18 @@ jobs:
           name: baseline-linux-candidate-${{ env.HEAD_SHA }}
           path: ${{ env.CANDIDATE_DIR }}/
           if-no-files-found: error
+          retention-days: 14
+      - name: Retain incomplete build diagnostics (not an admitted candidate)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: baseline-linux-INCOMPLETE-${{ env.HEAD_SHA }}
+          path: |
+            ${{ runner.temp }}/baseline-linux-candidate/
+            ${{ runner.temp }}/baseline-text-hashes
+            ${{ runner.temp }}/baseline-sections
+            ${{ runner.temp }}/baseline-symbols
+            ${{ runner.temp }}/baseline-addresses
+            ${{ runner.temp }}/baseline-lines
+          if-no-files-found: warn
           retention-days: 14
