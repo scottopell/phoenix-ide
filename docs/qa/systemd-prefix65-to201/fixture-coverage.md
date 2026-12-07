@@ -43,7 +43,20 @@ assertions, complete target ledger, `integrity_check=ok`, and
 
 ## Boundaries and residuals
 
-`fixture65_close.py` adds one admitted pending schema65 close obligation with captured root/member/scope relationships under enabled constraints. It asserts removal of the populated obligation/member/scope tables by196 while retaining the conversation and work scope. It does **not** populate retirement resources, sealed inventories or repair/inspection proofs, or establish leftover logging. Those remain a material lifecycle-coverage gap.
+`fixture65_close.py` now adds both the admitted pending schema65 obligation and a separate constraint-valid `needs_repair` obligation. The latter has exact root/member/scope captures, an allocated-worktree identity and locator, a real inspection row and its generation/fingerprint aggregate, a sealed inventory, and exact expected/proven resource joins: one residual worktree (`removal_failed`) and one retired browser-session negative control. Assertions verify those seeded relationships before migration, then absence of **all Close relations** after migration196 and preservation of both root conversations and scopes, open/active state, cwd and worktree path. No filesystem resource is created or removed.
+
+The exact target's `open_database_with_migrations` calls `reconcile_worktree_identities` after migrations. The synthetic worktree path deliberately does not exist, so its historical `worktree_id` and `worktree_fingerprint` are asserted NULL, not preserved: filesystem continuity must not be fabricated (REQ-PROJ-028a). The initial identity-preservation assertion failed because it mismatched that contract; correcting the assertion resolved it, with no product bug found. This reconciliation is separate from Close retirement and is not cleanup evidence.
+
+The authentic native macOS arm64 full-chain pass is recorded in `/tmp/prefix65-resources-worker.json` (local harness pointer, not a portable GitHub artifact), SHA-256 `072aa1b323e036b5db0e18825782f78ed1571fc3a6ea05ee6bc6ce96fc867aff`, created `2026-12-07T14:18:40.283033+00:00`. It reports qualification commit `c383bf5b411a3f3f1c766ce993d3c63361bbcf61`; the receipt's exact fixture-source hashes, rather than that commit alone, bind this expanded coverage:
+
+| Source | SHA-256 |
+|---|---|
+| `rehearse.py` | `29b740f8e3f95d41b8280a7ffb6bcc62baed88aa0985703df1fb43dd9042a524` |
+| `fixture65.py` | `c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b` |
+| `fixture65_close.py` | `547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045` |
+| `fixture65_failure.py` | `52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019` |
+
+The receipt also verifies the complete198-entry target ledger, integrity/FK checks and both migration68 failure attempts. Tracked `evidence.json` remains the older minimal receipt. Leftover logging is **not observable** through migrate-only, which installs no tracing subscriber; SQL retirement is proved separately. Quarantine/admin fixtures remain intermediate-schema-only because those tables postdate65, not missing historical65 seeds.
 
 `fixture65_failure.py` adds a separately isolated, intentionally malformed pending review that sorts after the valid review. Two actual candidate attempts must fail decoding it at68;66/67 remain committed, while both review states/messages remain unchanged and68's settlement schema remains absent. This tests custom68 transaction rollback after earlier review work, not whole-startup rollback or operational recovery.
 

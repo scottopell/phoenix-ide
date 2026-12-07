@@ -332,7 +332,7 @@ def main() -> None:
             "sqlite_integrity_check": "ok",
             "sqlite_foreign_key_check": "ok",
             "migration68_failure_atomicity": failure_case,
-            "semantic_rows": "conversation, work scope, ordered messages, four fork-proposal lifecycle states with pending intentionally dismissed197, pending commission-review state retired68 with linked terminal transcript and unique settlement69, admitted pending close obligation/member/scope rows retired196 with root/scope preserved asserted",
+            "semantic_rows": "conversation, work scope, ordered messages, four fork-proposal lifecycle states with pending intentionally dismissed197, pending commission-review state retired68 with linked terminal transcript and unique settlement69, pending and needs-repair Close with actual inspection, sealed inventory, residual worktree and retired browser retired196; open roots/scopes/paths preserved and missing-worktree identities reconciled to NULL",
             "fixture_source_sha256": {
                 name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
                 for name in ("rehearse.py", "fixture65.py", "fixture65_close.py", "fixture65_failure.py")
