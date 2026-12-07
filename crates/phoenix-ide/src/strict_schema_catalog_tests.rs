@@ -117,6 +117,27 @@ async fn explore_catalog_uses_supported_schema_composition() {
     }
 }
 
+/// `runtime.rs`'s ordinary branch attaches `slack_gateway_reply` to whichever
+/// base registry `ordinary_parent_registry` produced, regardless of
+/// `ConvMode` -- an Explore-mode conversation on a Slack-bound product is a
+/// structurally reachable combination distinct from the Direct-mode fixture
+/// above, since `try_with_host_bound_tool` only checks name collisions and
+/// appends without transforming the base registry's schemas.
+#[tokio::test]
+async fn explore_catalog_with_slack_gateway_reply_uses_supported_schema_composition() {
+    let db = Database::open_in_memory().await.unwrap();
+    let product = ProductConversationId::parse("test-product").unwrap();
+    let registry = ToolRegistry::explore_no_sandbox("tasks", vec![])
+        .try_with_host_bound_tool(crate::slack_gateway::reply::tool(db, product.to_string()))
+        .unwrap();
+    let definitions = registry.definitions();
+    assert!(
+        definitions.iter().any(|d| d.name == "slack_gateway_reply"),
+        "fixture must include slack_gateway_reply to exercise the regression"
+    );
+    assert_catalog_strict_schema_compatible(&definitions);
+}
+
 #[tokio::test]
 async fn subagent_catalogs_use_supported_schema_composition() {
     for registry in [
