@@ -104,3 +104,13 @@ The local macOS arm64 host's ARM Lima/wrapper harness cannot qualify this payloa
 4. Independent review, required hosted checks on the selected exact head and Ember's separate final host admission remain necessary. No Homelab or installed-instance operation is authorized by this evidence.
 
 Do not spend the live upgrade on RC4 as an intermediate hop: no qualified128→201 onward route was found. Unavailable infrastructure and unrun candidate builds are blockers, not skipped passing tests.
+
+### Additional disposable coverage awaiting guest receipts
+
+The eight-case extension adds `migration68-repair-replay` and `postmarker-cli-recovery`. The former injects the existing malformed review fixture **after** the durable live migration marker, requires the actual frozen candidate to fail at migration68 with exact prefix67, reboots with unchanged stopped DB/ledger, explicitly deletes only the labelled fixture conversation/scope, then replays forward. This is deliberate test-data repair, not evidence of recovery from arbitrary unchanged data or power loss.
+
+Both new cases execute `recover-current --manifest` in a fresh process from the transaction's exact staged `helper.py`. Before staging, a separate TEST ONLY helper copy has precisely the frozen candidate source/hash constants rebound; reports retain original/copy/staged hashes, rebound names, argv and CLI output. The CLI itself must release its terminal claim; the harness does not assist these cases. This qualifies a test-only retained CLI path, never production published provenance.
+
+Interrupted cases also send real TCP traffic while fenced at checkpoint and after reboot. The stopped installed listener must reject connections. A temporary test-only socket targets the installed service; accepted TCP traffic must cause a fresh false service condition evaluation while MainPID stays0 and production units remain stopped. The probe retains before/after monotonic condition timestamps and verifies the effective unit source has the exact persistent false condition; structured `systemctl show Conditions` formatting is not assumed. Temporary trigger units are removed. This is actual dependency activation against the inhibited service, not traffic received by the stopped production socket.
+
+Local tests and hosted receipts must be reported separately. Production helper/admission is unchanged; the published incompatible rc38 route is still not shippable. The earlier six-case receipts do not prove these additions.

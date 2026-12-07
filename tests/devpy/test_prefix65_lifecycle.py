@@ -54,6 +54,45 @@ class TestInputBindingTests(unittest.TestCase):
                      'source_prefix', 'candidate_registry', 'run_current_migration'):
             self.assertIs(scoped.__dict__[name], before[name])
 
+    def test_materialized_cli_helper_rebinds_only_two_constants_and_is_hash_bound(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory) / 'production-helper.py'
+            destination = Path(directory) / 'retained-test-helper.py'
+            source.write_bytes(HELPER.read_bytes())
+            before = source.read_bytes()
+            provenance = qa.materialize_test_helper(source, destination)
+            self.assertEqual(source.read_bytes(), before)
+            self.assertEqual(provenance['source_sha256'], qa.sha256(source))
+            self.assertEqual(provenance['test_copy_sha256'], qa.sha256(destination))
+            self.assertEqual(provenance['scope'], 'TEST ONLY; materialized helper copy; no production admission')
+            source_lines = before.decode().splitlines()
+            copy_lines = destination.read_text().splitlines()
+            self.assertEqual(sum(left != right for left, right in zip(source_lines, copy_lines)), 2)
+            self.assertEqual(provenance['rebound_constants'], [
+                'PUBLISHED_SCHEMA65_TO201_COMMIT', 'PUBLISHED_SCHEMA65_TO201_ASSET_SHA256'])
+            test_helper = load('prefix65_materialized_cli_test', destination)
+            self.assertEqual(test_helper.PUBLISHED_SCHEMA65_TO201_COMMIT, qa.CANDIDATE_COMMIT)
+            self.assertEqual(test_helper.PUBLISHED_SCHEMA65_TO201_ASSET_SHA256, qa.CANDIDATE_HASH)
+            self.assertEqual(test_helper.PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256,
+                             '2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0')
+
+    def test_retained_cli_recovery_runs_a_fresh_helper_process(self):
+        with tempfile.TemporaryDirectory() as directory:
+            retained = Path(directory) / 'helper.py'
+            retained.write_text('# test helper copy')
+            state = {'helper': str(retained), 'helper_sha256': qa.sha256(retained),
+                     'retained_helper': str(retained), 'manifest': str(Path(directory) / 'manifest.json'), 'test_helper_provenance': {'scope': 'TEST ONLY'}}
+            helper = SimpleNamespace()
+            completed = SimpleNamespace(returncode=0, stdout='committed\n', stderr='')
+            with mock.patch.object(qa.subprocess, 'run', return_value=completed) as run_cli, \
+                    mock.patch.object(qa, 'save'):
+                self.assertEqual(qa.run_retained_helper_cli(helper, state), 'committed')
+            self.assertEqual(run_cli.call_args.args[0], [
+                sys.executable, str(retained), 'recover-current', '--manifest', str(Path(directory) / 'manifest.json')])
+            self.assertEqual(run_cli.call_args.kwargs, {'capture_output': True, 'text': True, 'timeout': 900})
+            self.assertEqual(state['recovery_cli']['helper_sha256'], qa.sha256(retained))
+            self.assertEqual(state['recovery_cli']['scope'], 'TEST ONLY')
+
     def test_exact_pinned_payload_matches_retained_baseline_manifest(self):
         import json
         path = HARNESS.parent / 'receipts/baseline-2da55e5c/candidate-build-manifest.json'
@@ -125,6 +164,10 @@ class PostmarkerFaultTests(unittest.TestCase):
         })
         self.assertTrue(set(qa.POSTMARKER_FAULTS).issubset(qa.CASES))
         self.assertEqual(qa.CASES[:3], ('cutover', 'premarker', 'postmarker'))
+        self.assertEqual(qa.CASES[3:5], ('postmarker-cli-recovery', 'migration68-repair-replay'))
+        self.assertEqual(qa.PARTIAL_PREFIX_CASES, {'migration68-repair-replay'})
+        self.assertEqual(qa.CLI_RECOVERY_CASES,
+                         {'postmarker-cli-recovery', 'migration68-repair-replay'})
 
     def test_fault_injection_changes_only_the_selected_retained_input(self):
         with tempfile.TemporaryDirectory() as directory:

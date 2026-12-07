@@ -46,8 +46,8 @@ class LifecycleTransportTests(unittest.TestCase):
         self.assertIn("fcntl.ioctl(fd, 0xAE00, 0)", self.source)
         self.assertIn('free_kib >= 10 * 1024 * 1024', self.source)
 
-    def test_six_sequential_fresh_guests_are_networkless_and_rebootable(self):
-        cases = 'cutover premarker postmarker postmarker-helper-tamper postmarker-config-tamper postmarker-lsof-unavailable'
+    def test_eight_sequential_fresh_guests_are_networkless_and_rebootable(self):
+        cases = 'cutover premarker postmarker postmarker-cli-recovery migration68-repair-replay postmarker-helper-tamper postmarker-config-tamper postmarker-lsof-unavailable'
         self.assertIn(f'for case_name in {cases}; do', self.source)
         loop = self.source.split(f'for case_name in {cases}; do', 1)[1]
         self.assertLess(loop.index('qemu-img create'), loop.index('qemu-system-x86_64 -machine'))
@@ -128,8 +128,9 @@ class LifecycleTransportTests(unittest.TestCase):
         self.assertNotIn('build_baseline_candidate.sh', self.workflow)
         self.assertIn('PHOENIX_PREFIX65_GUEST_INPUT', self.workflow)
         self.assertIn('if: always()', self.workflow)
-        lifecycle_step = self.workflow.split('- name: Six sequential', 1)[1].split('- name: Retain', 1)[0]
-        self.assertIn('timeout-minutes: 140', self.workflow)
+        lifecycle_step = self.workflow.split('- name: Eight sequential', 1)[1].split('- name: Retain', 1)[0]
+        self.assertIn('timeout-minutes: 180', self.workflow)
+        self.assertIn('Eight sequential disposable', self.workflow)
         self.assertIn('20-minute hard limit', self.workflow)
         self.assertNotIn('GH_TOKEN', lifecycle_step)
 
@@ -142,10 +143,33 @@ class LifecycleTransportTests(unittest.TestCase):
             'postmarker-lsof-unavailable': 'lsof',
         }
         report = dict(phase='passed', case=case, controller_commit='c' * 40,
+                      manifest='/var/lib/phoenix-prefix65-qa/manifest.json',
                       initial_boot_id='00000000-0000-0000-0000-000000000001',
                       final_boot_id='00000000-0000-0000-0000-000000000001' if case == 'cutover' else '00000000-0000-0000-0000-000000000002',
                       result='activation_failed_rolled_back' if case == 'premarker' else
                              'current_forward_failed' if case in fault_kinds else 'committed')
+        if case in {'postmarker-cli-recovery', 'migration68-repair-replay'}:
+            test_hash = 'f' * 64
+            report['test_helper_provenance'] = dict(source_sha256='e' * 64, test_copy_sha256=test_hash,
+                rebound_constants=['PUBLISHED_SCHEMA65_TO201_COMMIT', 'PUBLISHED_SCHEMA65_TO201_ASSET_SHA256'],
+                scope='TEST ONLY; materialized helper copy; no production admission')
+            report['recovery_cli'] = dict(argv=['/usr/bin/python3', '/var/lib/phoenix-prefix65-qa/helper.py',
+                'recover-current', '--manifest', report['manifest']], returncode=0, stdout='committed\n',
+                stderr='', helper_sha256=test_hash)
+        if case == 'postmarker-cli-recovery':
+            report['checkpoint_ledger'] = [[v, f'migration_{v}'] for v in range(1, 202) if v not in {99,154,157}]
+        if case == 'migration68-repair-replay':
+            report['checkpoint_ledger'] = [[v, f'migration_{v}'] for v in range(1, 68)]
+            report['partial_failure'] = {'returncode': 1, 'stderr': 'migration68 malformed PR review', 'argv': ['candidate', '--migrate-only']}
+            report['fixture_repair'] = dict(deleted_conversation='fixture-review-pending-zz-malformed-65',
+                deleted_scope='fixture-review-pending-scope-zz-65', ledger_before_replay=report['checkpoint_ledger'],
+                scope='TEST ONLY; explicit labeled fixture-data repair')
+        if case != 'cutover':
+            traffic = dict(production_listener=dict(attempts=[dict(connected=False)]),
+                controlled_dependency_activation=dict(attempts=[dict(connected=True)], claim='test-only dependency activation trigger', condition_before={'condition_timestamp_monotonic': 1}, condition_after={'condition_timestamp_monotonic': 2, 'condition_result': 'no', 'conditions': '[unprintable]', 'inhibit_condition': 'ConditionPathExists=!/'}),
+                unit_state=dict(service_active=False, socket_active=False, main_pid=0))
+            report['checkpoint_traffic'] = traffic
+            report['reboot_traffic'] = traffic
         if case in fault_kinds:
             fault_kind = fault_kinds[case]
             fault = dict(kind=fault_kind, path='/var/lib/phoenix-ide/test-fault',
@@ -175,12 +199,13 @@ class LifecycleTransportTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp)
             (path / 'serial-normalized.log').write_text(extra + 'PHOENIX_LIFECYCLE_REPORT=' + json.dumps(report) + '\n')
-            proc = subprocess.run([sys.executable, '-c', parser, tmp, case, 'c' * 40, result],
+            proc = subprocess.run([sys.executable, '-c', parser, tmp, case, 'c' * 40, result, 'e' * 64, 'f' * 64],
                                   capture_output=True, text=True)
             return proc.returncode, (path / 'report.json').exists()
 
     def test_receipts_accept_three_normal_and_three_exact_refusal_cases(self):
-        cases = ('cutover', 'premarker', 'postmarker', 'postmarker-helper-tamper',
+        cases = ('cutover', 'premarker', 'postmarker', 'postmarker-cli-recovery',
+                 'migration68-repair-replay', 'postmarker-helper-tamper',
                  'postmarker-config-tamper', 'postmarker-lsof-unavailable')
         for case in cases:
             with self.subTest(case=case):
@@ -202,6 +227,20 @@ class LifecycleTransportTests(unittest.TestCase):
         ):
             code, emitted = self.run_receipt(case, refusal_mutation=refusal_mutation)
             with self.subTest(refusal_mutation=refusal_mutation):
+                self.assertNotEqual(code, 0)
+                self.assertFalse(emitted)
+
+    def test_new_case_receipts_reject_bad_cli_provenance_partial_ledger_and_traffic(self):
+        for case, mutation in (
+            ('postmarker-cli-recovery', {'recovery_cli': {'returncode': 1}}),
+            ('postmarker-cli-recovery', {'test_helper_provenance': {'source_sha256': '0' * 64}}),
+            ('postmarker-cli-recovery', {'test_helper_provenance': {'test_copy_sha256': '0' * 64}}),
+            ('migration68-repair-replay', {'checkpoint_ledger': [[65, 'wrong'], [66, 'wrong'], [68, 'wrong']]}),
+            ('migration68-repair-replay', {'fixture_repair': {'deleted_scope': 'unrelated'}}),
+            ('postmarker-cli-recovery', {'checkpoint_traffic': {'production_listener': {'attempts': [{'connected': True}]}}}),
+        ):
+            code, emitted = self.run_receipt(case, mutate=mutation)
+            with self.subTest(case=case, mutation=mutation):
                 self.assertNotEqual(code, 0)
                 self.assertFalse(emitted)
 

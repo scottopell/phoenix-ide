@@ -84,9 +84,25 @@ install -m 700 "$candidate_dir/phoenix_ide-x86_64-unknown-linux-musl" "$payload/
 install -m 700 "$input_dir/phoenix_ide_old" "$payload/predecessor-binary"
 install -m 600 "$input_dir/schema65.sqlite" "$input_dir/manifest.json" "$payload/"
 install -m 600 "$repo/scripts/systemd_deploy_helper.py" "$payload/helper.py"
-for name in guest_lifecycle.py guest_candidate_validate.py fixture65.py fixture65_close.py; do
+for name in guest_lifecycle.py guest_candidate_validate.py fixture65.py fixture65_close.py guest_socket_probe.py fixture65_failure.py; do
   install -m 600 "$script_dir/$name" "$payload/$name"
 done
+helper_sha256=$(sha256sum "$payload/helper.py" | awk '{print $1}')
+test_copy_expected_sha256=$(python3 - "$payload/helper.py" <<'PY'
+import hashlib, pathlib, sys
+raw = pathlib.Path(sys.argv[1]).read_text()
+pairs = (
+    ('PUBLISHED_SCHEMA65_TO201_COMMIT = "0518de34141f3e7184c96f896b36eca8670a3eab"',
+     'PUBLISHED_SCHEMA65_TO201_COMMIT = "2da55e5c055614903922e43ead6c277839c1de60"'),
+    ('PUBLISHED_SCHEMA65_TO201_ASSET_SHA256 = "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc"',
+     'PUBLISHED_SCHEMA65_TO201_ASSET_SHA256 = "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704"'),
+)
+for before, after in pairs:
+    assert raw.count(before) == 1, 'retained helper identity anchor mismatch'
+    raw = raw.replace(before, after, 1)
+print(hashlib.sha256(raw.encode()).hexdigest())
+PY
+)
 # TEST-ONLY binding of the exact immutable 2da binary to a newly exported synthetic
 # database. Not prepare(), whose source-HEAD assertion correctly rejects controllers
 # built from another commit. No production identity or admission code is changed.
@@ -207,7 +223,7 @@ mkdir -p /mnt /root/qa-inputs /var/log/journal
 mount -o ro,exec /dev/disk/by-label/PHOENIX_PAYLOAD /mnt
 (cd /mnt && sha256sum --check payload.sha256)
 # Every payload file is allowlisted by the host-generated ISO, never a host mount.
-cp /mnt/{candidate-binary,predecessor-binary,migrations.rs,schema65.sqlite,manifest.json,candidate-metadata.json,guest_lifecycle.py,guest_candidate_validate.py,fixture65.py,fixture65_close.py,helper.py} /root/qa-inputs/
+cp /mnt/{candidate-binary,predecessor-binary,migrations.rs,schema65.sqlite,manifest.json,candidate-metadata.json,guest_lifecycle.py,guest_candidate_validate.py,fixture65.py,fixture65_close.py,guest_socket_probe.py,fixture65_failure.py,helper.py} /root/qa-inputs/
 chmod 700 /root/qa-inputs
 chmod 600 /root/qa-inputs/*
 chmod 700 /root/qa-inputs/{candidate-binary,predecessor-binary}
@@ -245,7 +261,7 @@ printf '%s\n' "$controller" > "$payload/controller-commit"
   printf 'kvm_api=%s\nrunner_os=%s\ncpus=%s\n' "$kvm_api" "$PRETTY_NAME" "$cpus"
 } > "$evidence_dir/transport-metadata.txt"
 all_passed=true
-for case_name in cutover premarker postmarker postmarker-helper-tamper postmarker-config-tamper postmarker-lsof-unavailable; do
+for case_name in cutover premarker postmarker postmarker-cli-recovery migration68-repair-replay postmarker-helper-tamper postmarker-config-tamper postmarker-lsof-unavailable; do
   case_dir="$evidence_dir/$case_name"
   mkdir "$case_dir"
   printf '%s\n' "$case_name" > "$payload/case-name"
@@ -286,9 +302,9 @@ CLOUD
   printf '%s\n' "$result" > "$case_dir/qemu-exit.txt"
   # Keep the console separate; normalize only the dedicated evidence channel.
   sed 's/\r$//' "$case_dir/evidence.log" > "$case_dir/serial-normalized.log"
-  if ! python3 - "$case_dir" "$case_name" "$controller" "$result" <<'PY'
+  if ! python3 - "$case_dir" "$case_name" "$controller" "$result" "$helper_sha256" "$test_copy_expected_sha256" <<'PY'
 import json, pathlib, sys, uuid
-path, case, controller, result = sys.argv[1:]
+path, case, controller, result, source_helper_sha256, expected_test_copy_sha256 = sys.argv[1:]
 path = pathlib.Path(path)
 lines = (path / 'serial-normalized.log').read_text(errors='replace').splitlines()
 assert result == '0', 'QEMU timeout or failure: ' + result
@@ -349,6 +365,49 @@ if case in fault_kinds:
 else:
     assert report['result'] == ('activation_failed_rolled_back' if case == 'premarker' else 'committed')
     assert 'recovery_refusal' not in report, 'unexpected refusal report on normal lifecycle case'
+    if case in {'postmarker-cli-recovery', 'migration68-repair-replay'}:
+        provenance = report.get('test_helper_provenance')
+        cli = report.get('recovery_cli')
+        assert isinstance(provenance, dict), 'missing TEST ONLY retained-helper provenance'
+        assert provenance.get('source_sha256') == source_helper_sha256, 'original helper SHA does not match staged payload helper'
+        assert provenance.get('rebound_constants') == ['PUBLISHED_SCHEMA65_TO201_COMMIT', 'PUBLISHED_SCHEMA65_TO201_ASSET_SHA256'], 'unexpected test-copy identity rebound'
+        assert provenance.get('scope') == 'TEST ONLY; materialized helper copy; no production admission'
+        test_copy_sha256 = provenance.get('test_copy_sha256')
+        assert test_copy_sha256 == expected_test_copy_sha256, 'test-copy hash does not match exact expected identity rebound'
+        assert isinstance(cli, dict) and cli.get('helper_sha256') == test_copy_sha256, 'staged test-copy hash mismatch'
+        assert cli.get('returncode') == 0 and cli.get('stdout', '').strip() == 'committed', 'retained helper CLI did not commit'
+        argv = cli.get('argv')
+        assert isinstance(argv, list) and len(argv) == 5 and argv[1] == str(pathlib.Path(report['manifest']).parent / 'helper.py') and argv[2:] == ['recover-current', '--manifest', report.get('manifest')], 'unexpected recovery CLI provenance'
+    if case == 'postmarker-cli-recovery':
+        assert [row[0] for row in report.get('checkpoint_ledger', [])] == [v for v in range(1, 202) if v not in {99, 154, 157}], 'postmarker CLI case did not checkpoint exact target ledger'
+    if case == 'migration68-repair-replay':
+        failure = report['partial_failure']
+        assert failure['returncode'] != 0 and 'migration68 malformed PR review' in failure['stderr'], 'actual candidate migration68 failure missing'
+        assert '--migrate-only' in failure['argv'], 'failure was not the actual migration command'
+        repair = report.get('fixture_repair')
+        assert isinstance(repair, dict), 'missing explicit malformed-fixture repair receipt'
+        assert repair.get('deleted_conversation') == 'fixture-review-pending-zz-malformed-65'
+        assert repair.get('deleted_scope') == 'fixture-review-pending-scope-zz-65'
+        assert repair.get('scope') == 'TEST ONLY; explicit labeled fixture-data repair'
+        assert repair.get('ledger_before_replay') == report.get('checkpoint_ledger'), 'fixture repair changed partial prefix67 ledger'
+        assert [row[0] for row in report.get('checkpoint_ledger', [])] == list(range(1, 68)), 'repair case did not checkpoint exact schema prefix67'
+    for boundary in ('checkpoint_traffic', 'reboot_traffic'):
+        if case != 'cutover':
+            traffic = report.get(boundary)
+            assert isinstance(traffic, dict), f'missing {boundary} receipt'
+            assert isinstance(traffic.get('production_listener'), dict), f'{boundary}: missing production listener evidence'
+            listener = traffic['production_listener']
+            attempts = listener.get('attempts')
+            assert isinstance(attempts, list) and attempts and all(row.get('connected') is False for row in attempts), f'{boundary}: production listener accepted traffic or lacks attempts'
+            dependency = traffic.get('controlled_dependency_activation')
+            assert isinstance(dependency, dict) and dependency.get('attempts'), f'{boundary}: missing controlled dependency result'
+            assert any(row.get('connected') is True for row in dependency['attempts']), f'{boundary}: test-only dependency trigger saw no traffic'
+            assert 'test-only' in dependency.get('claim', '').lower(), f'{boundary}: dependency-trigger scope missing'
+            before, after = dependency['condition_before'], dependency['condition_after']
+            assert after['condition_timestamp_monotonic'] > before['condition_timestamp_monotonic'] and after['condition_result'] == 'no', f'{boundary}: missing fresh failed condition evaluation'
+            assert after['inhibit_condition'] == 'ConditionPathExists=!/', f'{boundary}: wrong failed condition'
+            units = traffic.get('unit_state')
+            assert isinstance(units, dict) and units.get('service_active') is False and units.get('socket_active') is False and units.get('main_pid') == 0, f'{boundary}: traffic activated production service/socket'
 (path / 'report.json').write_text(json.dumps(report, sort_keys=True, indent=2) + '\n')
 PY
   then

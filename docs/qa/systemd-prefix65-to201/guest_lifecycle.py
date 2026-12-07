@@ -3,8 +3,9 @@
 
 This tests lifecycle, NOT production admission or release qualification. The
 pinned 2da55 PR artifact is TEST INPUT ONLY, not the published RC38 candidate.
-Only this process's imported helper has its published201 commit/hash rebound;
-no helper source, installed admission policy, registry or lifecycle is rewritten.
+Normal cases rebind only the private imported helper's published201 identity.
+CLI cases materialize a separately hash-bound TEST ONLY helper copy with the same
+two pins rebound before staging. Production helper/admission and registry remain unchanged.
 
 Use a fresh guest overlay for EACH normal or fault-injection case. Parent
 owns transport/CPU masking and must remove external networking/default routes.
@@ -35,12 +36,14 @@ without unwinding activation, retaining the durable interrupted state/fences.
 
 premarker interrupts AFTER real install_candidate (backup/rehearsal complete,
 no live marker), then restores ONLY unchanged predecessor. postmarker interrupts
-AFTER real run_current_migration exits zero, before startup authorization; it
-proves exact-target finalization without another migrate-only invocation. The
-postmarker-helper-tamper, postmarker-config-tamper, and
-postmarker-lsof-unavailable cases use the same completed-target reboot boundary,
-then fault one retained input and require fenced current_forward_failed refusal.
-They do not claim partial-migration replay or power-loss atomicity.
+AFTER real run_current_migration exits zero, before startup authorization. The
+postmarker-cli-recovery case uses the same boundary but performs recovery through
+the retained TEST ONLY helper's fresh-process CLI. migration68-repair-replay adds
+the malformed review fixture only after rehearsal, proves real migration 68 fails
+with the live marker durable and prefix67 retained, reboots, explicitly repairs
+only the labeled fixture rows, then replays forward through that same CLI. Neither
+case claims production admission or power-loss atomicity. The three postmarker
+fault cases retain their completed-target recovery-refusal coverage.
 Python 3.10 can import this helper (no managed 3.13 requirement); SQLite version
 and any schema-read incompatibility are reported, not bypassed.
 """
@@ -49,6 +52,7 @@ from __future__ import annotations
 import argparse
 import dataclasses
 import importlib.util
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -79,7 +83,10 @@ POSTMARKER_FAULTS = {
     'postmarker-config-tamper': 'config',
     'postmarker-lsof-unavailable': 'lsof',
 }
-CASES = ('cutover', 'premarker', 'postmarker', *POSTMARKER_FAULTS)
+CLI_RECOVERY_CASES = {'postmarker-cli-recovery', 'migration68-repair-replay'}
+PARTIAL_PREFIX_CASES = {'migration68-repair-replay'}
+CASES = ('cutover', 'premarker', 'postmarker', 'postmarker-cli-recovery',
+         'migration68-repair-replay', *POSTMARKER_FAULTS)
 
 
 def require(condition, message):
@@ -103,6 +110,127 @@ def bind_test_input(helper):
     """Rebind identity only on a private import; retain every lifecycle check."""
     helper.PUBLISHED_SCHEMA65_TO201_COMMIT = CANDIDATE_COMMIT
     helper.PUBLISHED_SCHEMA65_TO201_ASSET_SHA256 = CANDIDATE_HASH
+
+
+def materialize_test_helper(source, destination):
+    """Make a separately hash-bound helper copy with exactly two test identity pins."""
+    raw = Path(source).read_text()
+    pairs = (
+        ('PUBLISHED_SCHEMA65_TO201_COMMIT = "0518de34141f3e7184c96f896b36eca8670a3eab"',
+         f'PUBLISHED_SCHEMA65_TO201_COMMIT = "{CANDIDATE_COMMIT}"'),
+        ('PUBLISHED_SCHEMA65_TO201_ASSET_SHA256 = "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc"',
+         f'PUBLISHED_SCHEMA65_TO201_ASSET_SHA256 = "{CANDIDATE_HASH}"'),
+    )
+    for original, replacement in pairs:
+        require(raw.count(original) == 1, 'production helper identity anchor is not unique')
+        raw = raw.replace(original, replacement, 1)
+    Path(destination).write_text(raw)
+    Path(destination).chmod(0o600)
+    return {'source_sha256': hashlib.sha256(Path(source).read_bytes()).hexdigest(),
+            'test_copy_sha256': hashlib.sha256(Path(destination).read_bytes()).hexdigest(),
+            'rebound_constants': ['PUBLISHED_SCHEMA65_TO201_COMMIT',
+                                  'PUBLISHED_SCHEMA65_TO201_ASSET_SHA256'],
+            'scope': 'TEST ONLY; materialized helper copy; no production admission'}
+
+
+def partial_prefix_checkpoint(helper, state, manifest):
+    checkpoint(helper, state, manifest, partial_prefix=True)
+
+
+def wrap_partial_migration(helper, state):
+    """Inject malformed fixture data only after the live irreversible marker is durable."""
+    real_atomic_write = helper.atomic_write
+    fixture = load_module('prefix65_migration68_failure_fixture',
+                          Path(__file__).with_name('fixture65_failure.py'))
+    injected = False
+
+    def atomic_write_then_inject(path, *args, **kwargs):
+        nonlocal injected
+        result = real_atomic_write(path, *args, **kwargs)
+        if Path(path).name == 'migration_started' and not injected:
+            require(state['case'] in PARTIAL_PREFIX_CASES,
+                    'malformed fixture injection is restricted to its TEST ONLY case')
+            fixture._add_late_malformed_review(DB)
+            injected = True
+        return result
+
+    real_migrate = helper.run_current_migration
+
+    def capture_real_migration_failure(*args, **kwargs):
+        try:
+            return real_migrate(*args, **kwargs)
+        except subprocess.CalledProcessError as exc:
+            require(exc.returncode != 0 and fixture.EXPECTED_FAILURE in (exc.stderr or ''),
+                    'candidate did not fail for the exact migration68 fixture error')
+            state['partial_failure'] = {'returncode': exc.returncode, 'argv': exc.cmd,
+                                        'stdout': exc.stdout, 'stderr': exc.stderr,
+                                        'expected_error': fixture.EXPECTED_FAILURE,
+                                        'scope': 'TEST ONLY; actual frozen candidate migration68 data failure'}
+            raise
+
+    helper.run_current_migration = capture_real_migration_failure
+    helper.atomic_write = atomic_write_then_inject
+    return real_atomic_write
+
+
+def wrap_partial_failure_checkpoint(helper, state):
+    real_status = helper.write_status
+
+    def checkpoint_after_durable_failure(manifest, status, *args, **kwargs):
+        result = real_status(manifest, status, *args, **kwargs)
+        if status == 'current_forward_failed' and state['case'] in PARTIAL_PREFIX_CASES:
+            partial_prefix_checkpoint(helper, state, manifest)
+        return result
+
+    helper.write_status = checkpoint_after_durable_failure
+    return real_status
+
+
+def run_retained_helper_cli(helper, state):
+    helper_path = Path(state['retained_helper'])
+    require(helper_path == Path(state['manifest']).parent / 'helper.py',
+            'CLI must execute the exact staged retained helper')
+    require(sha256(helper_path) == state['helper_sha256'],
+            'retained test helper changed after staging')
+    command = [sys.executable, str(helper_path), 'recover-current', '--manifest', state['manifest']]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=900)
+    state['recovery_cli'] = {'argv': command, 'returncode': result.returncode,
+                             'stdout': result.stdout, 'stderr': result.stderr,
+                             'helper_sha256': sha256(helper_path),
+                             'scope': state.get('test_helper_provenance', {}).get('scope')}
+    save(helper, state)
+    require(result.returncode == 0 and result.stdout.strip() == 'committed',
+            'retained helper recover-current CLI failed: ' + (result.stderr + result.stdout)[-4000:])
+    return 'committed'
+
+
+def repair_migration68_fixture(helper, state, manifest):
+    """Delete only fixture-labelled malformed conversation and its owned scope."""
+    import sqlite3
+    fixture = load_module('prefix65_migration68_failure_fixture',
+                          Path(__file__).with_name('fixture65_failure.py'))
+    before_ledger, _ = helper.database_evidence(DB)
+    require(before_ledger == helper.candidate_registry(manifest)[:67],
+            'fixture repair must start from exact schema prefix67')
+    with sqlite3.connect(DB) as db:
+        db.execute('PRAGMA foreign_keys=ON')
+        rows = db.execute('SELECT id, work_scope_id FROM conversations WHERE id=?',
+                          (fixture.MALFORMED_REVIEW_ID,)).fetchall()
+        require(len(rows) == 1 and rows[0][1] == fixture.MALFORMED_SCOPE_ID,
+                'malformed review fixture ownership changed; refusing repair')
+        db.execute('DELETE FROM conversations WHERE id=?', (fixture.MALFORMED_REVIEW_ID,))
+        db.execute('DELETE FROM work_scopes WHERE id=?', (fixture.MALFORMED_SCOPE_ID,))
+        db.commit()
+        require(db.execute('PRAGMA foreign_key_check').fetchall() == [],
+                'fixture-only repair introduced foreign-key violations')
+    repaired_ledger, repaired_digest = helper.database_evidence(DB)
+    require(repaired_ledger == before_ledger,
+            'explicit fixture-data repair changed the migration ledger')
+    state['fixture_repair'] = {'deleted_conversation': fixture.MALFORMED_REVIEW_ID,
+                               'deleted_scope': fixture.MALFORMED_SCOPE_ID,
+                               'ledger_before_replay': [list(row) for row in repaired_ledger],
+                               'database_sha256_after_repair': repaired_digest,
+                               'scope': 'TEST ONLY; explicit labeled fixture-data repair'}
 
 
 def secure(path):
@@ -254,12 +382,13 @@ def stage(helper, state):
     manifest = helper.Manifest.load(path)
     helper.validate_manifest(path, manifest, policy)
     require(helper.candidate_registry(manifest) == tuple(tuple(row) for row in metadata['ledger']), 'metadata/real registry mismatch')
-    state.update(manifest=str(path), predecessor=dataclasses.asdict(old), phase='activating')
+    state.update(manifest=str(path), retained_helper=manifest.controller_helper.path,
+                 predecessor=dataclasses.asdict(old), phase='activating')
     save(helper, state)
     return manifest
 
 
-def assert_fenced(helper, manifest):
+def assert_fenced(helper, manifest, partial_prefix=False):
     helper.verify_start_inhibit_files(manifest)
     ctl = helper.Systemctl(manifest)
     ctl.verify_protected_configuration()
@@ -271,18 +400,32 @@ def assert_fenced(helper, manifest):
         attempts[unit] = {'returncode': result.returncode, 'stdout': result.stdout, 'stderr': result.stderr}
         ctl.assert_inactive()
     status = helper.retained_status(manifest)
-    require(status['state'] == 'activating', 'unexpected interrupted status')
+    expected_states = {'activating', 'current_forward_failed'} if partial_prefix else {'activating'}
+    require(status['state'] in expected_states, 'unexpected interrupted status')
     require(status['migration_started'] == helper.migration_marker_present(Path(manifest.candidate.binary.path).parent),
             'interrupted status/marker disagreement')
     return attempts
 
 
-def checkpoint(helper, state, manifest):
-    post = state['case'] == 'postmarker' or state['case'] in POSTMARKER_FAULTS
+def checkpoint(helper, state, manifest, partial_prefix=False):
+    post = state['case'] == 'postmarker' or state['case'] in POSTMARKER_FAULTS or state['case'] in CLI_RECOVERY_CASES
     require(helper.migration_marker_present(Path(state['manifest']).parent) == post, 'wrong marker boundary')
     ledger, digest = helper.database_evidence(DB)
-    require(ledger == (helper.candidate_registry(manifest) if post else helper.source_prefix(manifest)), 'wrong checkpoint ledger')
-    attempts = assert_fenced(helper, manifest)
+    if partial_prefix:
+        expected_ledger = helper.candidate_registry(manifest)[:67]
+        require(ledger == expected_ledger, 'failed migration 68 did not leave exact candidate prefix67')
+        status = helper.retained_status(manifest)
+        fixture = load_module('prefix65_migration68_failure_fixture',
+                              Path(__file__).with_name('fixture65_failure.py'))
+        require(status['state'] == 'current_forward_failed' and status['migration_started'] is True
+                and fixture.EXPECTED_FAILURE in state.get('partial_failure', {}).get('stderr', ''),
+                'migration68 failure was not durably recorded after the marker')
+    else:
+        expected_ledger = helper.candidate_registry(manifest) if post else helper.source_prefix(manifest)
+        require(ledger == expected_ledger, 'wrong checkpoint ledger')
+    attempts = assert_fenced(helper, manifest, partial_prefix=partial_prefix)
+    traffic = load_module('prefix65_socket_traffic', Path(__file__).with_name('guest_socket_probe.py'))
+    state['checkpoint_traffic'] = traffic.assert_fenced_traffic(helper, manifest)
     state.update(phase='awaiting-reboot', checkpoint_boot_id=boot_id(), checkpoint_digest=digest,
                  checkpoint_attempts=attempts, checkpoint_ledger=ledger)
     save(helper, state)
@@ -442,16 +585,29 @@ def resume_faulted_postmarker(helper, state, manifest):
 def resume_recovery(helper, state, manifest):
     require(boot_id() != state['checkpoint_boot_id'], 'actual guest reboot did not occur')
     state['recovery_boot_id'] = boot_id()
-    post = state['case'] == 'postmarker' or state['case'] in POSTMARKER_FAULTS
+    post = state['case'] == 'postmarker' or state['case'] in POSTMARKER_FAULTS or state['case'] in CLI_RECOVERY_CASES
     require(helper.migration_marker_present(Path(state['manifest']).parent) == post,
             'marker changed across reboot')
-    state['reboot_attempts'] = assert_fenced(helper, manifest)
+    state['reboot_attempts'] = assert_fenced(helper, manifest,
+                                             partial_prefix=state['case'] in PARTIAL_PREFIX_CASES)
     ledger, digest = helper.database_evidence(DB)
     require(digest == state['checkpoint_digest'], 'database changed across fenced reboot')
     require([list(row) for row in ledger] == state['checkpoint_ledger'], 'ledger changed across reboot')
     save(helper, state)
+    traffic = load_module('prefix65_socket_traffic_reboot', Path(__file__).with_name('guest_socket_probe.py'))
+    state['reboot_traffic'] = traffic.assert_fenced_traffic(helper, manifest)
     if state['case'] in POSTMARKER_FAULTS:
         return resume_faulted_postmarker(helper, state, manifest)
+    if state['case'] in PARTIAL_PREFIX_CASES:
+        require(ledger == helper.candidate_registry(manifest)[:67],
+                'partial-prefix recovery did not resume from exact prefix67')
+        repair_migration68_fixture(helper, state, manifest)
+        return run_retained_helper_cli(helper, state)
+    if state['case'] in CLI_RECOVERY_CASES:
+        if state['case'] == 'postmarker-cli-recovery':
+            require(ledger == helper.candidate_registry(manifest),
+                    'postmarker CLI case requires completed exact target ledger')
+        return run_retained_helper_cli(helper, state)
     if state['case'] == 'postmarker':
         def forbidden_migration(*args, **kwargs):
             raise AssertionError('exact-target finalization reran migration')
@@ -502,7 +658,9 @@ def finish(helper, state, manifest, result):
     require(Path(manifest.targets.deployed_sha).read_text().strip() == expected_sha, 'deployed SHA mismatch')
     status = json.loads(Path(manifest.status_path).read_text())
     require(status['state'] == result, 'terminal durable status mismatch')
-    if Path(manifest.active_path).exists():
+    if state['case'] in CLI_RECOVERY_CASES:
+        require(not Path(manifest.active_path).exists(), 'retained CLI did not release its terminal claim')
+    elif Path(manifest.active_path).exists():
         require(helper.release_claim(manifest), 'exact terminal claim not released')
     require(not Path(manifest.active_path).exists(), 'claim remains')
     report = {**state, 'phase': 'passed', 'result': result, 'final_boot_id': boot_id(),
@@ -529,9 +687,13 @@ def resume():
         validate_inputs(helper, Path(state['inputs']))
         if state['phase'] == 'new':
             manifest = stage(helper, state)
-            if state['case'] != 'cutover':
-                boundary = 'install_candidate' if state['case'] == 'premarker' else 'run_current_migration'
-                wrap_after_real(helper, boundary, lambda m: checkpoint(helper, state, m))
+            if state['case'] == 'premarker':
+                wrap_after_real(helper, 'install_candidate', lambda m: checkpoint(helper, state, m))
+            elif state['case'] in PARTIAL_PREFIX_CASES:
+                wrap_partial_migration(helper, state)
+                wrap_partial_failure_checkpoint(helper, state)
+            elif state['case'] in {'postmarker', *CLI_RECOVERY_CASES, *POSTMARKER_FAULTS}:
+                wrap_after_real(helper, 'run_current_migration', lambda m: checkpoint(helper, state, m))
             result = helper.activate(manifest)
         elif state['phase'] == 'awaiting-reboot':
             manifest = helper.Manifest.load(Path(state['manifest']))
@@ -552,18 +714,29 @@ def start(args):
     require(re.fullmatch('[0-9a-f]{40}', args.controller_commit) is not None
             and args.controller_commit != CANDIDATE_COMMIT, 'separate full controller commit required')
     script = Path(__file__).resolve()
-    helper_path = args.helper.resolve() if args.helper else script.parents[3] / 'scripts/systemd_deploy_helper.py'
-    for path in (script, helper_path, Path(sys.executable).resolve()):
+    source_helper_path = args.helper.resolve() if args.helper else script.parents[3] / 'scripts/systemd_deploy_helper.py'
+    for path in (script, source_helper_path, Path(sys.executable).resolve()):
         secure(path)
         require(re.fullmatch(r'/[A-Za-z0-9_./-]+', str(path)) is not None, 'unsafe systemd ExecStart path')
     require(not ROOT.exists(), 'fresh guest overlay required; harness state already exists')
     require(not Path('/etc/systemd/system/' + UNIT).exists(), 'harness unit already exists')
-    helper = load_module('prefix65_test_controller', helper_path)
     ROOT.mkdir(mode=0o700)
-    save(helper, {'phase': 'new', 'case': args.case, 'inputs': str(args.inputs.resolve()),
-                  'helper': str(helper_path), 'helper_sha256': helper.sha256(helper_path),
-                  'harness_sha256': helper.sha256(script),
-                  'controller_commit': args.controller_commit, 'initial_boot_id': boot_id()})
+    test_helper_provenance = None
+    helper_path = source_helper_path
+    if args.case in CLI_RECOVERY_CASES:
+        helper_path = ROOT / 'retained-test-controller.py'
+        test_helper_provenance = materialize_test_helper(source_helper_path, helper_path)
+        secure(helper_path)
+    helper = load_module('prefix65_test_controller', helper_path)
+    state = {'phase': 'new', 'case': args.case, 'inputs': str(args.inputs.resolve()),
+             'helper': str(helper_path), 'helper_sha256': helper.sha256(helper_path),
+             'harness_sha256': helper.sha256(script),
+             'controller_commit': args.controller_commit, 'initial_boot_id': boot_id()}
+    if test_helper_provenance is not None:
+        require(test_helper_provenance['test_copy_sha256'] == helper.sha256(helper_path),
+                'materialized retained helper hash mismatch')
+        state['test_helper_provenance'] = test_helper_provenance
+    save(helper, state)
     helper.atomic_write(Path('/etc/systemd/system/' + UNIT), (
         '[Unit]\nDescription=TEST ONLY Phoenix prefix65 lifecycle\nAfter=network.target phoenix-ide.service phoenix-ide.socket\n'
         f'[Service]\nType=oneshot\nExecStart={Path(sys.executable).resolve()} {script} resume\n'
