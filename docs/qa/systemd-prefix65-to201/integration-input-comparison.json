@@ -1,0 +1,341 @@
+{
+  "tested_controller": "7b4329de18bc24f3c6e7ae85be500b5681adb7b9",
+  "integration_main": "e92e26418bfff0112fd5df9e0935e042ecb7943b",
+  "controller_helper_harness_workflow_comparison": [
+    {
+      "path": ".github/workflows/bash-launch.yml",
+      "tested_sha256": "bf82e18b86a5fb70edbbe0996856f7666e5600eef2fd2235d3cf8564ed3cfa8e",
+      "integrated_sha256": "bf82e18b86a5fb70edbbe0996856f7666e5600eef2fd2235d3cf8564ed3cfa8e",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/ci.yml",
+      "tested_sha256": "f3de997bbce187f426d85bb78fbbbbd6db708e92b6ca69b1a4dd181986b7dc97",
+      "integrated_sha256": "f3de997bbce187f426d85bb78fbbbbd6db708e92b6ca69b1a4dd181986b7dc97",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/history-geometry-repro.yml",
+      "tested_sha256": "fbeba5ac083b450346e74a039e58c6d9cc94c77dcc03f6870bd5477461304b27",
+      "integrated_sha256": "fbeba5ac083b450346e74a039e58c6d9cc94c77dcc03f6870bd5477461304b27",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/ios-testflight.yml",
+      "tested_sha256": "e50a3e8335c7e156b74608f3db3f64b9b841eeaadd2c3f7f59f7071bb40d61d6",
+      "integrated_sha256": "e50a3e8335c7e156b74608f3db3f64b9b841eeaadd2c3f7f59f7071bb40d61d6",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/ios.yml",
+      "tested_sha256": "f89cff20c8b7a4bf6fb85c1875354e2b9116866b93cb73e61831d1a288328736",
+      "integrated_sha256": "f89cff20c8b7a4bf6fb85c1875354e2b9116866b93cb73e61831d1a288328736",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/macos-app.yml",
+      "tested_sha256": "7908b7aba56f6eea40e076fcdd0077a68abc5e235ab4b6a55cb392df58a6f371",
+      "integrated_sha256": "7908b7aba56f6eea40e076fcdd0077a68abc5e235ab4b6a55cb392df58a6f371",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/main-failure-issue.yml",
+      "tested_sha256": "20167a4fdc4e29d54322fba7ef55aef30a414c8c8683272df470b0fb47018acc",
+      "integrated_sha256": "20167a4fdc4e29d54322fba7ef55aef30a414c8c8683272df470b0fb47018acc",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/qualify-linux-baseline.yml",
+      "tested_sha256": "15378d96a5c57429fa6979e3987526083ad38810be1c447fee67dfd67feba376",
+      "integrated_sha256": "15378d96a5c57429fa6979e3987526083ad38810be1c447fee67dfd67feba376",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/qualify-systemd-lifecycle.yml",
+      "tested_sha256": "8c256649845dbff6a8e28d439cd3b73731885c3651225553704319dbf9764694",
+      "integrated_sha256": "8c256649845dbff6a8e28d439cd3b73731885c3651225553704319dbf9764694",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/question-loading-qa.yml",
+      "tested_sha256": "c54bd9919040ccdde17ba72392c0f2f1a6048e9b7cfaf2083018798ccf8d7e33",
+      "integrated_sha256": "c54bd9919040ccdde17ba72392c0f2f1a6048e9b7cfaf2083018798ccf8d7e33",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/release.yml",
+      "tested_sha256": "875a7d792e798c1d6ca7e8a29670c650d8b2ffc3aab73e5eedaab9db06aad069",
+      "integrated_sha256": "875a7d792e798c1d6ca7e8a29670c650d8b2ffc3aab73e5eedaab9db06aad069",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/settled-reading-qa.yml",
+      "tested_sha256": "2c1d6cfc06ce3b5fd7bd827f8ab0c6a440b6c344753c338907c9b406d6191e1f",
+      "integrated_sha256": "2c1d6cfc06ce3b5fd7bd827f8ab0c6a440b6c344753c338907c9b406d6191e1f",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/sidebar-visual-qa.yml",
+      "tested_sha256": "1f45dbf56852cadb494e9a10fb6b41ced16d15520aade4bd2d367fb5610f982c",
+      "integrated_sha256": "1f45dbf56852cadb494e9a10fb6b41ced16d15520aade4bd2d367fb5610f982c",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/tool-results-qa.yml",
+      "tested_sha256": "4eb44fb20387f37660944177519045cb1832ed58ea07b4bac7867e7994725d39",
+      "integrated_sha256": "4eb44fb20387f37660944177519045cb1832ed58ea07b4bac7867e7994725d39",
+      "unchanged": true
+    },
+    {
+      "path": "dev.py",
+      "tested_sha256": "80dd53d6f313a5e274609561a4821f74b64580929e8b32d364ddda15f7e739a4",
+      "integrated_sha256": "80dd53d6f313a5e274609561a4821f74b64580929e8b32d364ddda15f7e739a4",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/build_baseline_candidate.sh",
+      "tested_sha256": "e6b1b15242a56b2ee87ca2a556a50cf12864eadbdfc19d359dffe1855a8475d4",
+      "integrated_sha256": "e6b1b15242a56b2ee87ca2a556a50cf12864eadbdfc19d359dffe1855a8475d4",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/fixture65.py",
+      "tested_sha256": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b",
+      "integrated_sha256": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/fixture65_close.py",
+      "tested_sha256": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045",
+      "integrated_sha256": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/fixture65_failure.py",
+      "tested_sha256": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019",
+      "integrated_sha256": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/guest_candidate_validate.py",
+      "tested_sha256": "8cb6535726240e84ed796141aab6f16041db0cdf03f1c9422741c50249c5dfd8",
+      "integrated_sha256": "8cb6535726240e84ed796141aab6f16041db0cdf03f1c9422741c50249c5dfd8",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+      "tested_sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7",
+      "integrated_sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/guest_socket_probe.py",
+      "tested_sha256": "7270f538139e424a6e4fa49458489a73c7f0f7b461341098dd5fba6de4a3f9ed",
+      "integrated_sha256": "7270f538139e424a6e4fa49458489a73c7f0f7b461341098dd5fba6de4a3f9ed",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/kvm_cpu_probe.sh",
+      "tested_sha256": "dfadd056936c9d4d611bdede562e5e7c1dc4a1c0453aa9a77fdbe69f733297a8",
+      "integrated_sha256": "dfadd056936c9d4d611bdede562e5e7c1dc4a1c0453aa9a77fdbe69f733297a8",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh",
+      "tested_sha256": "0105bc2078559c14045e21b16ab1676d853eb3094337d0c987b2629e9b368f3a",
+      "integrated_sha256": "0105bc2078559c14045e21b16ab1676d853eb3094337d0c987b2629e9b368f3a",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/kvm_preflight.py",
+      "tested_sha256": "c5bba83ac07ff07b03b5497cf41c2361bc04c7b56dad883e6696a6125474c989",
+      "integrated_sha256": "c5bba83ac07ff07b03b5497cf41c2361bc04c7b56dad883e6696a6125474c989",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/rehearse.py",
+      "tested_sha256": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c",
+      "integrated_sha256": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c",
+      "unchanged": true
+    },
+    {
+      "path": "scripts/systemd_deploy_helper.py",
+      "tested_sha256": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7",
+      "integrated_sha256": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7",
+      "unchanged": true
+    }
+  ],
+  "frozen_candidate_source": "2da55e5c055614903922e43ead6c277839c1de60",
+  "candidate_binary_sha256": {
+    "build-identity.json": "2675603c6effa8f580d320c198e1830c9b9417d74cc9d67d7855fa11c2c7796d",
+    "phoenix_ide-x86_64-unknown-linux-musl": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+    "phoenix_ide-x86_64-unknown-linux-musl-debug": "66059539ae9cac941f437bf75700afdb763accd2d03e3e3469f8a91aafa0af9a"
+  },
+  "candidate_build_inputs": [
+    {
+      "path": ".cargo/config.toml",
+      "frozen_sha256": "a9bdc95e73e109009424d3f5616b13e0121e028a9052b8710ae7d6ab22008818",
+      "integrated_sha256": "a9bdc95e73e109009424d3f5616b13e0121e028a9052b8710ae7d6ab22008818",
+      "unchanged": true
+    },
+    {
+      "path": ".github/workflows/qualify-linux-baseline.yml",
+      "frozen_sha256": "15378d96a5c57429fa6979e3987526083ad38810be1c447fee67dfd67feba376",
+      "integrated_sha256": "15378d96a5c57429fa6979e3987526083ad38810be1c447fee67dfd67feba376",
+      "unchanged": true
+    },
+    {
+      "path": "Cargo.lock",
+      "frozen_sha256": "df62526789f58b4489ecefccecf84f369584126c55760b7eaf12b1b4cac14d57",
+      "integrated_sha256": "df62526789f58b4489ecefccecf84f369584126c55760b7eaf12b1b4cac14d57",
+      "unchanged": true
+    },
+    {
+      "path": "Cargo.toml",
+      "frozen_sha256": "e77d6ecada3ce9375fef6423f0a4abeafba9752d567d620ac8e56cee46ed43b5",
+      "integrated_sha256": "e77d6ecada3ce9375fef6423f0a4abeafba9752d567d620ac8e56cee46ed43b5",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-agents/Cargo.toml",
+      "frozen_sha256": "4bc7c3057ef6e2dfdf410daa935b7f7f63b115d134bfe1e6a1670d53c5b6d062",
+      "integrated_sha256": "4bc7c3057ef6e2dfdf410daa935b7f7f63b115d134bfe1e6a1670d53c5b6d062",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-bash-display/Cargo.toml",
+      "frozen_sha256": "8f11f797a3250ccdd1afc886ef6cee43f8b24d7d2e3b6ef75d58e0eb59e1813b",
+      "integrated_sha256": "8f11f797a3250ccdd1afc886ef6cee43f8b24d7d2e3b6ef75d58e0eb59e1813b",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-browser/Cargo.toml",
+      "frozen_sha256": "09027e597cedbba4a8c6bcc3bf30923a5c247a38b474fc7c460228a51eddf1ef",
+      "integrated_sha256": "09027e597cedbba4a8c6bcc3bf30923a5c247a38b474fc7c460228a51eddf1ef",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-core/Cargo.toml",
+      "frozen_sha256": "9c79a62399a7e3ad6238123fe9297aaaea6e692334b3abe7272f6c136ff18672",
+      "integrated_sha256": "9c79a62399a7e3ad6238123fe9297aaaea6e692334b3abe7272f6c136ff18672",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-db/Cargo.toml",
+      "frozen_sha256": "a5d9cb77c26cfe5ba14853653d606a51c50d22978cf674cae7d29b8f9b6b81a5",
+      "integrated_sha256": "a5d9cb77c26cfe5ba14853653d606a51c50d22978cf674cae7d29b8f9b6b81a5",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-drive-turn/Cargo.toml",
+      "frozen_sha256": "4b05f5d669972679cdbcb9061c8d22cc6dd9cba350b3b10f46945f342352c102",
+      "integrated_sha256": "4b05f5d669972679cdbcb9061c8d22cc6dd9cba350b3b10f46945f342352c102",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-ide/Cargo.toml",
+      "frozen_sha256": "cf3fdef9796d1e95056e86fa7b6040a84ebcdb3d45df87ffb30df77976c32ac8",
+      "integrated_sha256": "cf3fdef9796d1e95056e86fa7b6040a84ebcdb3d45df87ffb30df77976c32ac8",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-llm/Cargo.toml",
+      "frozen_sha256": "34d4c92f3aeff989a9e973950ef4e3c8dcdd3a5be8e862a22fa42b907f772c8d",
+      "integrated_sha256": "34d4c92f3aeff989a9e973950ef4e3c8dcdd3a5be8e862a22fa42b907f772c8d",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-markdown-ffi/Cargo.toml",
+      "frozen_sha256": "6ca41aa469dc964d02e90121db4cdc7e60a0b2e97a6bfe46863daf9b09cb4cf6",
+      "integrated_sha256": "6ca41aa469dc964d02e90121db4cdc7e60a0b2e97a6bfe46863daf9b09cb4cf6",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-markdown/Cargo.toml",
+      "frozen_sha256": "b01446fad2408b5753091948b801d419b1ef17cd8cbd75d2a7175f36899e6e2a",
+      "integrated_sha256": "b01446fad2408b5753091948b801d419b1ef17cd8cbd75d2a7175f36899e6e2a",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-mcp/Cargo.toml",
+      "frozen_sha256": "df0ed2a482f340edbb8e2527a202a0f24a934f0fe18478ff96cc729f0ab1def8",
+      "integrated_sha256": "df0ed2a482f340edbb8e2527a202a0f24a934f0fe18478ff96cc729f0ab1def8",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-skills/Cargo.toml",
+      "frozen_sha256": "832daed5e4a5cf395614bc36a76d23c73d8a96cff758a4618449f3c5c8d1e402",
+      "integrated_sha256": "832daed5e4a5cf395614bc36a76d23c73d8a96cff758a4618449f3c5c8d1e402",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-state-machine/Cargo.toml",
+      "frozen_sha256": "301455249e5b91e38ef54e36074d071c2a77e7a402a53e922aa45849921fc934",
+      "integrated_sha256": "301455249e5b91e38ef54e36074d071c2a77e7a402a53e922aa45849921fc934",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-svg/Cargo.toml",
+      "frozen_sha256": "31891d8b468ec1bcf9c5e74f2926153b44647b12f46888247490c44f2228715a",
+      "integrated_sha256": "31891d8b468ec1bcf9c5e74f2926153b44647b12f46888247490c44f2228715a",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-terminal/Cargo.toml",
+      "frozen_sha256": "7e2ad08ee866e5dbe5db56c7186ec5274a2dbb97055e812fdd4d7fa4a22980d1",
+      "integrated_sha256": "7e2ad08ee866e5dbe5db56c7186ec5274a2dbb97055e812fdd4d7fa4a22980d1",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-tls/Cargo.toml",
+      "frozen_sha256": "6c4d9642e2cde038f0ff113f247e13f38337e5b5bccee8151a5e747ca827665b",
+      "integrated_sha256": "6c4d9642e2cde038f0ff113f247e13f38337e5b5bccee8151a5e747ca827665b",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-tools/Cargo.toml",
+      "frozen_sha256": "993edca2155bb8ff9ee265cc5ad9f09cde5109c16a2a648916ff32a37a4f391f",
+      "integrated_sha256": "993edca2155bb8ff9ee265cc5ad9f09cde5109c16a2a648916ff32a37a4f391f",
+      "unchanged": true
+    },
+    {
+      "path": "crates/phoenix-workflow/Cargo.toml",
+      "frozen_sha256": "3d3b2191114505b17c24dddc81c605d870dbdeeaa6a417790a9d9b0478efab59",
+      "integrated_sha256": "3d3b2191114505b17c24dddc81c605d870dbdeeaa6a417790a9d9b0478efab59",
+      "unchanged": true
+    },
+    {
+      "path": "docs/qa/systemd-prefix65-to201/build_baseline_candidate.sh",
+      "frozen_sha256": "e6b1b15242a56b2ee87ca2a556a50cf12864eadbdfc19d359dffe1855a8475d4",
+      "integrated_sha256": "e6b1b15242a56b2ee87ca2a556a50cf12864eadbdfc19d359dffe1855a8475d4",
+      "unchanged": true
+    },
+    {
+      "path": "rust-toolchain.toml",
+      "frozen_sha256": "5ff615064e57b1c896cb0919342844aff202f5d83b5b3b82122b570864e18588",
+      "integrated_sha256": "5ff615064e57b1c896cb0919342844aff202f5d83b5b3b82122b570864e18588",
+      "unchanged": true
+    },
+    {
+      "path": "ui/package.json",
+      "frozen_sha256": "2aacce2437bfe9407b71ec62699f863a4751fcf2fa951115286277bace9bbd3a",
+      "integrated_sha256": "2aacce2437bfe9407b71ec62699f863a4751fcf2fa951115286277bace9bbd3a",
+      "unchanged": true
+    },
+    {
+      "path": "ui/pnpm-lock.yaml",
+      "frozen_sha256": "1ec761c9c984fb0ab84562d2769c9d054cecd2b57640c714c5a7f7957b5a9287",
+      "integrated_sha256": "1ec761c9c984fb0ab84562d2769c9d054cecd2b57640c714c5a7f7957b5a9287",
+      "unchanged": true
+    }
+  ],
+  "runtime_source_changes": [
+    "crates/phoenix-db/src/lib.rs",
+    "crates/phoenix-db/src/migrations.rs",
+    "crates/phoenix-db/src/migrations/subagent_successor_parent_access.sql",
+    "crates/phoenix-db/src/sub_agent_lifecycle.rs",
+    "crates/phoenix-ide/src/runtime.rs",
+    "crates/phoenix-ide/src/runtime/executor/native_spawn/tests.rs"
+  ],
+  "receipt_tree_unchanged_since_retention": true
+}
