@@ -19,6 +19,8 @@ import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 
+from fixture65 import populate_historical_rows, validate_historical_rows
+
 OWNER_REPO = "scottopell/phoenix-ide"
 OLD_TAG = "v0.12.0"
 OLD_ASSET = "phoenix_ide-aarch64-apple-darwin"
@@ -149,6 +151,7 @@ def populate_fixture(db_path: Path, old_ledger: list[tuple[int, str]]) -> None:
                 "2025-01-01T00:00:01Z",
             ),
         )
+        populate_historical_rows(db, EXPECTED_FIXTURE)
         db.commit()
 
 
@@ -183,6 +186,7 @@ def validate_result(db_path: Path, expected_ledger: list[tuple[int, str]]) -> li
         scope = db.execute("SELECT id, authority_kind FROM work_scopes WHERE id=?", (EXPECTED_FIXTURE["scope_id"],)).fetchone()
         if scope != (EXPECTED_FIXTURE["scope_id"], "work"):
             raise RuntimeError(f"work-scope fixture changed or disappeared: {scope!r}")
+        validate_historical_rows(db)
         return versions
 
 
@@ -233,11 +237,11 @@ def main() -> None:
             "missing_migration_versions": sorted(MISSING_VERSIONS),
             "sqlite_integrity_check": "ok",
             "sqlite_foreign_key_check": "ok",
-            "semantic_rows": "conversation, message content, and work scope preserved",
+            "semantic_rows": "conversation, work scope, three ordered messages, and four fork-proposal lifecycle rows asserted; pending proposal intentionally dismissed by migration 197",
             "migration_only": True,
             "scope_note": "Authentic macOS release binaries; not a Linux/systemd asset rehearsal.",
         }
-        output = Path(__file__).with_name("evidence.json")
+        output = Path(os.environ.get("PHOENIX_PREFIX65_EVIDENCE", Path(__file__).with_name("evidence.json")))
         output.write_text(json.dumps(evidence, indent=2) + "\n")
         print(json.dumps(evidence, indent=2))
 
