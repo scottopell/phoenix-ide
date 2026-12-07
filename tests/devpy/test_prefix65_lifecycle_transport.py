@@ -65,7 +65,10 @@ class LifecycleTransportTests(unittest.TestCase):
         exporter = self.source.split('cat > "$payload/guest-export.sh"', 1)[1].split('\nGUEST\n', 1)[0]
         self.assertIn('tick<600', exporter)
         self.assertIn('"$phase" == failed || "$phase" == passed', exporter)
-        self.assertNotIn('trap ', '\n'.join(line for line in exporter.splitlines() if not line.startswith('#')))
+        traps = [line for line in exporter.splitlines() if line.startswith('trap ')]
+        self.assertEqual(len(traps), 1)
+        self.assertTrue(traps[0].endswith(' ERR'))
+        self.assertNotIn('poweroff', traps[0])
         self.assertLess(exporter.index('terminal_state_timeout'), exporter.index('systemctl poweroff'))
         self.assertIn('if [[ "$terminal" == true ]]; then systemctl poweroff; fi', exporter)
         self.assertIn('journalctl -b -1', exporter)
