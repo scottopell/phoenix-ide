@@ -206,5 +206,20 @@ class WorkflowBoundaryTests(unittest.TestCase):
             self.assertIn("needs.gate.result == 'success'", section.split("steps:", 1)[0])
 
 
+class LinuxReleaseBaselineTests(unittest.TestCase):
+    def test_linux_native_baseline_exists_before_cache_and_excludes_native_objects(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        linux = workflow.split("  build-linux:\n", 1)[1].split("  build-", 1)[0]
+        self.assertIn("runner: ubuntu-24.04\n            target: x86_64-unknown-linux-musl", linux)
+        self.assertNotIn("runner: ubuntu-latest", linux)
+        self.assertIn("runner: ubuntu-24.04-arm", linux)
+        cache = linux.index("- uses: Swatinem/rust-cache@")
+        for variable in ("CFLAGS_x86_64_unknown_linux_musl", "CXXFLAGS_x86_64_unknown_linux_musl"):
+            self.assertIn(variable + ": -march=x86-64 -mtune=generic", linux[:cache])
+        self.assertIn("cache-targets: false", linux[cache:].split("- run:", 1)[0])
+        self.assertNotIn("CFLAGS:", linux)
+        self.assertNotIn("CXXFLAGS:", linux)
+
+
 if __name__ == "__main__":
     unittest.main()
