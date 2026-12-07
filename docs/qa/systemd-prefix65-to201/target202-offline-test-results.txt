@@ -1,0 +1,26 @@
+Offline target202 preparation — source tests only
+Base source: 52495d0051d2c97a3753eab205ebe24a997ad29f
+rustc 1.95.0 (59807616e 2026-04-14)
+cargo 1.95.0 (f2d3ce0bd 2026-03-21)
+
+Commands: CARGO_NET_OFFLINE=true CARGO_BUILD_JOBS=1 cargo test --offline -p phoenix-db <exact-test-name> -- --exact
+
+/tmp/migration202-offline-test.log:test migrations::tests::migration_202_preserves_201_runs_and_admits_successor_parent ... ok
+/tmp/migration202-offline-test.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1496 filtered out; finished in 1.40s
+/tmp/migration202-reuse-offline-tests.log:test sub_agent_lifecycle::tests::repeated_parent_handoffs_keep_spawn_provenance_and_exact_delivery ... ok
+/tmp/migration202-reuse-offline-tests.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1496 filtered out; finished in 1.36s
+/tmp/migration202-reuse-offline-tests.log:test sub_agent_lifecycle::tests::ordinary_successor_needs_the_exact_active_owned_scope ... ok
+/tmp/migration202-reuse-offline-tests.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1496 filtered out; finished in 1.38s
+/tmp/migration202-reuse-offline-tests.log:test sub_agent_lifecycle::tests::coordinator_head_inherits_its_filesystem_free_research_child ... ok
+/tmp/migration202-reuse-offline-tests.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1496 filtered out; finished in 1.35s
+/tmp/migration202-reuse-offline-tests.log:test sub_agent_lifecycle::tests::restart_answers_inherited_run_at_the_successor_call_and_resumes_it ... ok
+/tmp/migration202-reuse-offline-tests.log:test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1496 filtered out; finished in 1.33s
+
+Exact tested source SHA256:
+373f43bd58de91a7f765bd44a222c4d3466e6b3774b2cd590950c9fa4d584e3d  crates/phoenix-db/src/migrations.rs
+4c243449904d5278d8cf6232ca8d2fc16f4d868e000b5ef4e6faadf0eb589938  crates/phoenix-db/src/migrations/subagent_successor_parent_access.sql
+d1a5a46fd4c9db6fc069e8a1a0d7f080e58042f6e7f1affeffff4422db8de468  crates/phoenix-db/src/sub_agent_lifecycle.rs
+
+All five invocations passed (1 selected test each); existing ts-rs serde-attribute warnings occurred.
+Cargo fmt --check -p phoenix-db and git diff --check passed. An initial standalone rustfmt check used the wrong edition2024 and failed on existing formatting; no source was modified by that check.
+No network/VM/CI/server/release/production access. Runtime delivery test not run; real asset/CPU/migration/systemd/reopen journey pending.

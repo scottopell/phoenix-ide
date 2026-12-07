@@ -13964,6 +13964,214 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn migration_202_preserves_201_runs_and_admits_successor_parent() {
+        use phoenix_core::domain::sm_state::ConvState;
+
+        let db = crate::Database::open_in_memory_prefix_for_test(201)
+            .await
+            .unwrap();
+        let pool = db.pool();
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _migrations")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            201
+        );
+        for (id, parent) in [
+            ("parent", None),
+            ("child", Some("parent")),
+            ("foreign", None),
+        ] {
+            db.create_conversation(id, id, "/tmp", parent.is_none(), parent, None)
+                .await
+                .unwrap();
+        }
+        let completed = ConvState::Completed {
+            result: "synthetic initial result".into(),
+        };
+        db.update_conversation_state("child", &completed)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO sub_agent_batches
+                 (batch_id, parent_conversation_id, parallel_work_qualified, admitted_at_unix_micros)
+             VALUES ('initial', 'parent', 0, 10);
+             INSERT INTO sub_agent_runs
+                 (child_conversation_id, batch_id, ordinal, execution_authority,
+                  max_turns, timeout_millis, terminal_cause, terminal_at_unix_micros,
+                  parent_accepted_at_unix_micros)
+             VALUES ('child', 'initial', 0, 'read_only', 5, 1000, 'submit_result', 20, 30);",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        db.update_conversation_state(
+            "parent",
+            &ConvState::ContextExhausted {
+                summary: "synthetic parent handoff".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let crate::ContinueOutcome::Created(successor) =
+            db.continue_conversation("parent").await.unwrap()
+        else {
+            panic!("expected a parent successor");
+        };
+        for (batch, parent) in [("follow-up", successor.id.as_str()), ("invalid", "foreign")] {
+            sqlx::query(
+                "INSERT INTO sub_agent_batches
+                     (batch_id, parent_conversation_id, parallel_work_qualified,
+                      admitted_at_unix_micros, origin_assistant_message_id, origin_tool_use_id)
+                 VALUES (?1, ?2, 0, 40, 'follow-up-assistant', 'follow-up-call')",
+            )
+            .bind(batch)
+            .bind(parent)
+            .execute(pool)
+            .await
+            .unwrap();
+        }
+        sqlx::query(
+            "UPDATE sub_agent_runs SET superseded_terminal_state = ?1 WHERE run_id = 'child'",
+        )
+        .bind(serde_json::to_string(&completed).unwrap())
+        .execute(pool)
+        .await
+        .unwrap();
+
+        let insert = "INSERT INTO sub_agent_runs
+             (child_conversation_id, batch_id, predecessor_run_id, instruction_supplied,
+              ordinal, execution_authority, max_turns, timeout_millis)
+             VALUES ('child', ?1, 'child', 1, 0, 'read_only', 7, 2000)";
+        for batch in ["follow-up", "invalid"] {
+            let error = sqlx::query(insert)
+                .bind(batch)
+                .execute(pool)
+                .await
+                .unwrap_err();
+            assert!(error
+                .to_string()
+                .contains("sub-agent run is not admissible"));
+        }
+        let snapshots = [
+            "SELECT json_group_array(json_array(id, parent_conversation_id,
+                 product_conversation_id, work_scope_id, continued_in_conv_id, state))
+             FROM (SELECT * FROM conversations ORDER BY id)",
+            "SELECT json_group_array(json_array(batch_id, parent_conversation_id,
+                 parallel_work_qualified, admitted_at_unix_micros,
+                 origin_assistant_message_id, origin_tool_use_id))
+             FROM (SELECT * FROM sub_agent_batches ORDER BY batch_id)",
+            "SELECT json_group_array(json_array(child_conversation_id, batch_id,
+                 predecessor_run_id, run_id, instruction_supplied, superseded_terminal_state,
+                 ordinal, execution_authority, max_turns, timeout_millis,
+                 cancellation_requested_at_unix_micros, cancellation_cause,
+                 initial_dispatch_claimed_at_unix_micros, terminal_cause,
+                 terminal_at_unix_micros, parent_accepted_at_unix_micros))
+             FROM (SELECT * FROM sub_agent_runs ORDER BY run_id)",
+        ];
+        let mut before = Vec::new();
+        for query in snapshots {
+            before.push(
+                sqlx::query_scalar::<_, String>(query)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap(),
+            );
+        }
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 1);
+        for (query, expected) in snapshots.into_iter().zip(before) {
+            assert_eq!(
+                sqlx::query_scalar::<_, String>(query)
+                    .fetch_one(pool)
+                    .await
+                    .unwrap(),
+                expected
+            );
+        }
+        for (kind, name) in [
+            ("view", "sub_agent_continuation_parents"),
+            ("trigger", "sub_agent_runs_validate_insert"),
+        ] {
+            let count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM sqlite_schema WHERE type = ?1 AND name = ?2",
+            )
+            .bind(kind)
+            .bind(name)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(count, 1);
+        }
+        let authorized: Vec<String> = sqlx::query_scalar(
+            "SELECT parent_conversation_id FROM sub_agent_continuation_parents
+             WHERE child_conversation_id = 'child'",
+        )
+        .fetch_all(pool)
+        .await
+        .unwrap();
+        assert_eq!(authorized, vec![successor.id.clone()]);
+        let error = sqlx::query(insert)
+            .bind("invalid")
+            .execute(pool)
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("sub-agent run is not admissible"));
+        assert_eq!(
+            sqlx::query(insert)
+                .bind("follow-up")
+                .execute(pool)
+                .await
+                .unwrap()
+                .rows_affected(),
+            1
+        );
+        let delivery: (String, String, String, String) = sqlx::query_as(
+            "SELECT run.run_id, run.predecessor_run_id, batch.parent_conversation_id,
+                    child.parent_conversation_id
+             FROM sub_agent_runs run
+             JOIN sub_agent_batches batch ON batch.batch_id = run.batch_id
+             JOIN conversations child ON child.id = run.child_conversation_id
+             WHERE run.run_id = 'follow-up'",
+        )
+        .fetch_one(pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            delivery,
+            (
+                "follow-up".into(),
+                "child".into(),
+                successor.id,
+                "parent".into()
+            )
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            "ok"
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("PRAGMA foreign_keys")
+                .fetch_one(pool)
+                .await
+                .unwrap(),
+            1
+        );
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(pool)
+            .await
+            .unwrap()
+            .is_empty());
+        assert_eq!(run_pending_migrations(pool).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn migration_193_is_visible_to_pool_connections_opened_before_it() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("sub-agent-origin.db");
