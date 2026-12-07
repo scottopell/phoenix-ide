@@ -40,11 +40,11 @@ describe('reconcileSubscribedModelSelection', () => {
     });
     const next = reconcileSubscribedModelSelection(
       {
-        default: 'gpt-6-sol',
+        default: 'gpt-6-luna',
         llm_configured: true,
         credential_status: 'valid',
         models: [{
-          id: 'gpt-6-sol',
+          id: 'gpt-6-luna',
           provider: 'openai',
           recommended: true,
           description: '',
@@ -54,12 +54,12 @@ describe('reconcileSubscribedModelSelection', () => {
           access_plans: [plan('codex', ['low']), plan('openai', ['none', 'low'])],
         }],
       },
-      'gpt-6-sol',
+      'gpt-6-luna',
       'none',
       'openai',
     );
 
-    expect(next).toEqual({ selectedModel: 'gpt-6-sol', selectedEffort: 'none' });
+    expect(next).toEqual({ selectedModel: 'gpt-6-luna', selectedEffort: 'none' });
   });
 
   it('clears effort when the resolved replacement model does not support it', () => {
@@ -86,10 +86,10 @@ describe('reconcileSubscribedModelSelection', () => {
 
   it('uses the server default only when no valid remembered selection exists', () => {
     const data = {
-      default: 'gpt-6.1-sol',
+      default: 'gpt-6.2-sol',
       llm_configured: true,
       credential_status: 'valid' as const,
-      models: ['gpt-6.1-sol', 'gpt-6-astra'].map(id => ({
+      models: ['gpt-6.2-sol', 'gpt-6.2-astra'].map(id => ({
         id, provider: 'openai', recommended: true, description: '', context_window: 272_000,
         effort_capabilities: {
           support: 'supported' as const,
@@ -99,9 +99,9 @@ describe('reconcileSubscribedModelSelection', () => {
       })),
     };
     expect(reconcileSubscribedModelSelection(data, null, null))
-      .toEqual({ selectedModel: 'gpt-6.1-sol', selectedEffort: null });
-    expect(reconcileSubscribedModelSelection(data, 'gpt-6-astra', 'high'))
-      .toEqual({ selectedModel: 'gpt-6-astra', selectedEffort: 'high' });
+      .toEqual({ selectedModel: 'gpt-6.2-sol', selectedEffort: null });
+    expect(reconcileSubscribedModelSelection(data, 'gpt-6.2-astra', 'high'))
+      .toEqual({ selectedModel: 'gpt-6.2-astra', selectedEffort: 'high' });
   });
 
 });

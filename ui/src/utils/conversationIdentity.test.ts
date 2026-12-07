@@ -195,7 +195,7 @@ describe('conversationIdentity', () => {
       branch_name: 'task-78001-redesign-state-bar',
       base_branch: 'main',
       conv_mode_label: 'wOrK',
-      model: 'claude-sonnet-5',
+      model: 'claude-sonnet-5-5',
       cwd: '/Users/scott/projects/phoenix-ide',
     }))).toEqual({
       title: 'Readable task title',
@@ -210,7 +210,7 @@ describe('conversationIdentity', () => {
         detail: 'Task branch',
         desktopDetail: 'task branch',
       },
-      modelLabel: 'claude-sonnet-5',
+      modelLabel: 'claude-sonnet-5-5',
     });
   });
 

@@ -71,7 +71,7 @@ function FixtureConversation({ scenario }: { scenario: CoordinatorScenario }) {
   const conversation: Conversation = {
     id: transcript.conversationId,
     slug: transcript.slug,
-    model: 'claude-sonnet-5',
+    model: 'claude-sonnet-5-5',
     cwd: '/work/phoenix',
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',

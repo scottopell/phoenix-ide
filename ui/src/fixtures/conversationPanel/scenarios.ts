@@ -19,7 +19,7 @@ function conv(id: string, slug: string, overrides: Partial<Conversation> = {}): 
   return {
     id,
     slug,
-    model: 'claude-sonnet-4-6',
+    model: 'claude-sonnet-5-5',
     cwd: `/home/dev/phoenix/${slug}`,
     created_at: isoAgo(720),
     updated_at: isoAgo(30),

@@ -1862,7 +1862,7 @@ final class ServerManagerHelpersTests: XCTestCase {
                 "LLM_AUTH_HEADER": "bearer",
                 "PHOENIX_LLM_MODELS": "[{\"id\":\"custom\"}]",
                 "PHOENIX_LLM_REQUEST_MODELS": "{\"claude\":\"custom\"}",
-                "DEFAULT_MODEL": "claude-sonnet-4-6",
+                "DEFAULT_MODEL": "claude-sonnet-5-5",
                 "SECRET_TOKEN": "nope",
             ],
             userHome: URL(fileURLWithPath: "/Users/public"),
@@ -1888,7 +1888,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertEqual(environment["LLM_AUTH_HEADER"], "bearer")
         XCTAssertEqual(environment["PHOENIX_LLM_MODELS"], "[{\"id\":\"custom\"}]")
         XCTAssertEqual(environment["PHOENIX_LLM_REQUEST_MODELS"], "{\"claude\":\"custom\"}")
-        XCTAssertEqual(environment["DEFAULT_MODEL"], "claude-sonnet-4-6")
+        XCTAssertEqual(environment["DEFAULT_MODEL"], "claude-sonnet-5-5")
         XCTAssertNil(environment["SECRET_TOKEN"])
         XCTAssertEqual(environment["ANTHROPIC_API_KEY"], "secret")
 
@@ -2260,7 +2260,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         Line two with no equals sign.
         \"\"\"
         execution = [
-          { model = "gpt-5.6-sol", connection = "codex", reasoning_effort = "high" },
+          { model = "gpt-6.2-sol", connection = "codex", reasoning_effort = "high" },
         ]
         """
 
@@ -2293,7 +2293,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertTrue(merged.contains("[llm]\napi_key_helper = \"new-helper\""))
         XCTAssertTrue(merged.contains("[agents.reviewer]"))
         XCTAssertTrue(merged.contains("fake-inside-string"))
-        XCTAssertTrue(merged.contains("gpt-5.6-sol"))
+        XCTAssertTrue(merged.contains("gpt-6.2-sol"))
 
         let loadedAfter = try XCTUnwrap(try UserConfigStore.loadExistingLLMConfig(at: fileURL))
         XCTAssertEqual(loadedAfter, updated)
@@ -2440,16 +2440,16 @@ final class ServerManagerHelpersTests: XCTestCase {
 
         let helperAndEndpoint = UserLLMConfig(
             apiKeyHelper: "ddtool auth token",
-            defaultModel: "claude-sonnet-4-6",
+            defaultModel: "claude-sonnet-5-5",
             anthropicBaseURL: "https://gateway.example.test/v1/messages"
         )
         let keptEndpoint = OnboardingAuthHelperConflict.configAfterChoosingAPIKeys(existing: helperAndEndpoint)
         XCTAssertTrue(keptEndpoint.shouldWrite)
         XCTAssertNil(keptEndpoint.updated?.apiKeyHelper)
-        XCTAssertEqual(keptEndpoint.updated?.defaultModel, "claude-sonnet-4-6")
+        XCTAssertEqual(keptEndpoint.updated?.defaultModel, "claude-sonnet-5-5")
         XCTAssertEqual(keptEndpoint.updated?.anthropicBaseURL, "https://gateway.example.test/v1/messages")
 
-        let noHelper = UserLLMConfig(defaultModel: "claude-sonnet-4-6")
+        let noHelper = UserLLMConfig(defaultModel: "claude-sonnet-5-5")
         let untouched = OnboardingAuthHelperConflict.configAfterChoosingAPIKeys(existing: noHelper)
         XCTAssertFalse(untouched.shouldWrite)
     }
@@ -2682,7 +2682,7 @@ final class ServerManagerHelpersTests: XCTestCase {
           },
           request_models = {
             anthropic = {
-              "claude-sonnet-5" = "claude-sonnet-5",
+              "claude-sonnet-5-5" = "claude-sonnet-5-5",
             },
           },
         }
@@ -2695,7 +2695,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertEqual(extracted.apiKeyHelper, "ddtool auth token")
         XCTAssertEqual(extracted.authHeader, .bearer)
         XCTAssertEqual(extracted.customHeaders, ["X-Org": "eng"])
-        XCTAssertEqual(extracted.requestModels["anthropic"]?["claude-sonnet-5"], "claude-sonnet-5")
+        XCTAssertEqual(extracted.requestModels["anthropic"]?["claude-sonnet-5-5"], "claude-sonnet-5-5")
 
         let onDiskCurlyBeforeLLM = """
         version = 1

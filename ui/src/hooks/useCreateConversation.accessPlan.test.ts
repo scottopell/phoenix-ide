@@ -12,7 +12,7 @@ const { apiMock, modelsData } = vi.hoisted(() => ({
   },
   modelsData: {
     models: [{
-      id: 'gpt-5.6-sol', provider: 'OpenAI', description: '', context_window: 272_000, recommended: true,
+      id: 'gpt-6.2-sol', provider: 'OpenAI', description: '', context_window: 272_000, recommended: true,
       effort_capabilities: { support: 'supported', levels: ['low', 'high'] },
       service_tier_capabilities: 'supported',
       default_access_plan: 'codex',
@@ -21,7 +21,7 @@ const { apiMock, modelsData } = vi.hoisted(() => ({
         { plan: 'openai', context_window: 1_000_000, effort_capabilities: { support: 'supported', levels: ['low'] }, service_tier_capabilities: 'unsupported' },
       ],
     }],
-    default: 'gpt-5.6-sol',
+    default: 'gpt-6.2-sol',
     llm_configured: true,
     credential_status: 'valid',
   } as ModelsResponse,
@@ -73,7 +73,7 @@ describe('useCreateConversation access plan', () => {
     const hook = await prepare();
     act(() => { hook.result.current.setSelectedAccessPlan('openai'); });
     await act(async () => { await hook.result.current.handleSend(); });
-    expect(apiMock.createProductConversation.mock.calls[0]![0]).toMatchObject({ model: 'gpt-5.6-sol', access_plan: 'openai' });
+    expect(apiMock.createProductConversation.mock.calls[0]![0]).toMatchObject({ model: 'gpt-6.2-sol', access_plan: 'openai' });
   });
 
   it('drops effort the selected plan does not support', async () => {

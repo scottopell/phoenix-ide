@@ -66,7 +66,7 @@ function makeConversation(overrides: Partial<Conversation> = {}): Conversation {
   return {
     id: 'conv-1',
     slug: 'track-pr-status',
-    model: 'claude-sonnet-5',
+    model: 'claude-sonnet-5-5',
     cwd: '/repo/.phoenix/worktrees/conv-1',
     created_at: '2026-01-01T00:00:00Z',
     updated_at: '2026-01-01T00:00:00Z',
@@ -570,10 +570,10 @@ function setMobileViewport(matches = true) {
 }
 
 const pickerModels: ModelInfo[] = [
-  { id: 'claude-sonnet-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'], native_default: { known: 'high' } }, service_tier_capabilities: 'unsupported' },
-  { id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'GPT-5.6 Sol (frontier)', context_window: 272_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } }, service_tier_capabilities: 'supported' },
-  { id: 'claude-sonnet-4-6', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: false, effort_capabilities: { support: 'unsupported' } },
-  { id: 'claude-opus-4-7', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'unknown' } },
+  { id: 'claude-sonnet-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'], native_default: { known: 'high' } }, service_tier_capabilities: 'unsupported' },
+  { id: 'gpt-6.2-sol', provider: 'OpenAI', description: 'GPT-6.2 Sol (frontier)', context_window: 272_000, recommended: true, effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } }, service_tier_capabilities: 'supported' },
+  { id: 'claude-haiku-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: false, effort_capabilities: { support: 'unsupported' } },
+  { id: 'claude-opus-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'unknown' } },
 ];
 
 function makeSelection(overrides: Partial<AssociatedPrStatusEnvelope> = {}): AssociatedPrStatusEnvelope {
@@ -1105,9 +1105,9 @@ describe('StateBar PR badge', () => {
 
 describe('StateBar model picker enablement (task 02713)', () => {
   const models: ModelInfo[] = [
-    { id: 'claude-sonnet-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true },
-    { id: 'claude-sonnet-4-6', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: false },
-    { id: 'claude-opus-4-7', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true },
+    { id: 'claude-sonnet-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true },
+    { id: 'claude-haiku-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: false },
+    { id: 'claude-opus-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true },
   ];
 
   function openDetails() {
@@ -1162,14 +1162,14 @@ describe('StateBar model picker enablement (task 02713)', () => {
   it('keeps Fast status visible while the mobile configuration is locked', () => {
     setMobileViewport(true);
     renderStateBar({
-      conversation: makeConversation({ model: 'gpt-5.6-sol', service_tier: 'fast' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol', service_tier: 'fast' }),
       convState: { type: 'llm_requesting', attempt: 1 },
       availableModels: pickerModels,
       onUpgradeModel: vi.fn(),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-    expect(screen.getByText(/gpt-5.6-sol/i).closest('.conv-model')).toHaveTextContent('Fast');
+    expect(screen.getByText(/gpt-6.2-sol/i).closest('.conv-model')).toHaveTextContent('Fast');
     expect(screen.getByText(/locked until the current operation settles/i)).toBeInTheDocument();
   });
 
@@ -1204,8 +1204,8 @@ describe('StateBar model picker enablement (task 02713)', () => {
     const { rerender } = renderWithState({ type: 'idle' });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5/i));
-    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-4-7/i }));
+    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5-5/i));
+    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-5-5/i }));
 
     rerender(
       <MemoryRouter>
@@ -2120,7 +2120,7 @@ describe('StateBar mobile layout', () => {
 
     expect(screen.getByTitle(/Explore mode/i)).toHaveTextContent('Explore');
     expect(screen.getByText('Approval-scoped access')).toBeInTheDocument();
-    expect(screen.getByText('claude-sonnet-5')).toBeInTheDocument();
+    expect(screen.getByText('claude-sonnet-5-5')).toBeInTheDocument();
     expect(screen.getByText('…/projects/phoenix-ide')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /copy full working directory .*phoenix-ide/i })).toBeInTheDocument();
     expect(screen.queryByText('Phoenix IDE')).not.toBeInTheDocument();
@@ -2175,7 +2175,7 @@ describe('StateBar mobile layout', () => {
     expect(screen.getByText('task-123-pr-status')).toBeInTheDocument();
     expect(screen.getByRole('link', { name: /#12 checks ✓/i })).toBeInTheDocument();
     expect(screen.getByText('170k / 200k')).toBeInTheDocument();
-    expect(screen.getByText('claude-sonnet-5')).toBeInTheDocument();
+    expect(screen.getByText('claude-sonnet-5-5')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /copy full working directory/i })).toBeInTheDocument();
     expect(screen.queryByText('main')).not.toBeInTheDocument();
   });
@@ -2346,9 +2346,9 @@ describe('StateBar mobile layout', () => {
     expect(onOpenFiles).toHaveBeenCalledTimes(1);
 
     fireEvent.keyDown(screen.getAllByRole('button', { name: /expand status bar/i })[0]!, { key: 'Enter' });
-    expect(screen.getByTitle(/Model: claude-sonnet-5/i)).toBeInTheDocument();
+    expect(screen.getByTitle(/Model: claude-sonnet-5-5/i)).toBeInTheDocument();
 
-    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5/i));
+    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5-5/i));
     const dialog = screen.getByRole('dialog', { name: /model, effort, and speed/i });
     expect(dialog.parentElement).toBe(document.body);
     expect(screen.getByRole('radiogroup', { name: /select model/i })).toBeInTheDocument();
@@ -2358,16 +2358,16 @@ describe('StateBar mobile layout', () => {
   it('uses one tab stop per radio group and moves it with arrow selection', () => {
     renderStateBar({
       availableModels: pickerModels,
-      conversation: makeConversation({ model: 'gpt-5.6-sol' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol' }),
       onUpgradeModel: vi.fn(),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     const modelGroup = screen.getByRole('radiogroup', { name: /select model/i });
     const modelRadios = within(modelGroup).getAllByRole('radio');
     expect(modelRadios.filter((radio) => radio.tabIndex === 0)).toHaveLength(1);
-    const selectedModel = within(modelGroup).getByRole('radio', { name: /gpt-5.6-sol/i });
+    const selectedModel = within(modelGroup).getByRole('radio', { name: /gpt-6.2-sol/i });
     expect(selectedModel).toHaveAttribute('tabindex', '0');
 
     for (const label of [/select effort/i, /select speed/i]) {
@@ -2384,12 +2384,12 @@ describe('StateBar mobile layout', () => {
     const updateCompactLayout = setMobileViewport(true);
     renderStateBar({
       availableModels: pickerModels,
-      conversation: makeConversation({ model: 'gpt-5.6-sol' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol' }),
       onUpgradeModel: vi.fn(),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    const compactTrigger = screen.getByTitle(/Model: gpt-5.6-sol/i);
+    const compactTrigger = screen.getByTitle(/Model: gpt-6.2-sol/i);
     fireEvent.click(compactTrigger);
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
     const dialog = screen.getByRole('dialog', { name: /model, effort, and speed/i });
@@ -2414,13 +2414,13 @@ describe('StateBar mobile layout', () => {
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5/i));
+    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5-5/i));
     fireEvent.click(screen.getByRole('radio', { name: 'High' }));
     expect(onUpgradeModel).not.toHaveBeenCalled();
     expect(screen.getByRole('radio', { name: 'High' })).toHaveAttribute('aria-checked', 'true');
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
-    expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5', 'high', 'standard');
+    expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5-5', 'high', 'standard');
   });
 
   it('stages Fast independently and applies model, effort, and speed once', () => {
@@ -2428,11 +2428,11 @@ describe('StateBar mobile layout', () => {
     renderStateBar({
       availableModels: pickerModels,
       onUpgradeModel,
-      conversation: makeConversation({ model: 'gpt-5.6-sol' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol' }),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     const speedGroup = screen.getByRole('radiogroup', { name: /select speed/i });
     expect(speedGroup).toBeInTheDocument();
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
@@ -2441,7 +2441,7 @@ describe('StateBar mobile layout', () => {
     expect(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i })).toHaveAttribute('aria-checked', 'true');
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
     expect(onUpgradeModel).toHaveBeenCalledTimes(1);
-    expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'fast');
+    expect(onUpgradeModel).toHaveBeenCalledWith('gpt-6.2-sol', null, 'fast');
   });
 
   it('resets staged Fast to Standard when switching to an unsupported model', () => {
@@ -2449,17 +2449,17 @@ describe('StateBar mobile layout', () => {
     renderStateBar({
       availableModels: pickerModels,
       onUpgradeModel,
-      conversation: makeConversation({ model: 'gpt-5.6-sol', service_tier: 'fast' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol', service_tier: 'fast' }),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     expect(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i })).toHaveAttribute('aria-checked', 'true');
-    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-4-7/i }));
+    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-5-5/i }));
 
     expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    expect(onUpgradeModel).toHaveBeenCalledWith('claude-opus-4-7', null, 'standard');
+    expect(onUpgradeModel).toHaveBeenCalledWith('claude-opus-5-5', null, 'standard');
   });
 
   it('cancels staged model and effort without mutation', async () => {
@@ -2467,9 +2467,9 @@ describe('StateBar mobile layout', () => {
     renderStateBar({ availableModels: pickerModels, onUpgradeModel });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    const trigger = screen.getByTitle(/Model: claude-sonnet-5/i);
+    const trigger = screen.getByTitle(/Model: claude-sonnet-5-5/i);
     fireEvent.click(trigger);
-    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-4-7/i }));
+    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-5-5/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
 
     expect(onUpgradeModel).not.toHaveBeenCalled();
@@ -2482,18 +2482,18 @@ describe('StateBar mobile layout', () => {
     const { rerender } = renderStateBar({
       availableModels: pickerModels,
       onUpgradeModel,
-      conversation: makeConversation({ id: 'conversation-a', model: 'gpt-5.6-sol' }),
+      conversation: makeConversation({ id: 'conversation-a', model: 'gpt-6.2-sol' }),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
     const stateBar = (id: string) => (
       <MemoryRouter>
         <StateBar
-          conversation={makeConversation({ id, model: 'gpt-5.6-sol' })}
+          conversation={makeConversation({ id, model: 'gpt-6.2-sol' })}
           convState={{ type: 'idle' }}
           connectionState="connected"
           connectionAttempt={0}
@@ -2526,16 +2526,16 @@ describe('StateBar mobile layout', () => {
 
     const modelGroup = screen.getByRole('radiogroup', { name: /select model/i });
     const selected = within(modelGroup).getByRole('radio', { checked: true });
-    expect(selected).toHaveAccessibleName(/claude-sonnet-5/i);
+    expect(selected).toHaveAccessibleName(/claude-sonnet-5-5/i);
     expect(selected).toHaveAttribute('tabindex', '0');
     expect(within(modelGroup).queryByText('removed-model')).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5', null, 'standard');
+    expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5-5', null, 'standard');
   });
 
   it('reconciles the staged tuple when the model catalog refreshes', async () => {
     const onUpgradeModel = vi.fn();
-    const conversation = makeConversation({ model: 'gpt-5.6-sol', effort: 'high', service_tier: 'fast' });
+    const conversation = makeConversation({ model: 'gpt-6.2-sol', effort: 'high', service_tier: 'fast' });
     const stateBar = (models: ModelInfo[]) => (
       <MemoryRouter>
         <StateBar
@@ -2554,25 +2554,25 @@ describe('StateBar mobile layout', () => {
     const { rerender } = render(stateBar(pickerModels));
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     expect(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i })).toHaveAttribute('aria-checked', 'true');
 
-    const refreshedModels = pickerModels.filter((model) => model.id !== 'gpt-5.6-sol');
+    const refreshedModels = pickerModels.filter((model) => model.id !== 'gpt-6.2-sol');
     act(() => rerender(stateBar(refreshedModels)));
 
     const modelGroup = screen.getByRole('radiogroup', { name: /select model/i });
     const selected = await within(modelGroup).findByRole('radio', { checked: true });
-    expect(selected).toHaveAccessibleName(/claude-sonnet-5/i);
+    expect(selected).toHaveAccessibleName(/claude-sonnet-5-5/i);
     expect(selected).toHaveAttribute('tabindex', '0');
     expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5', 'high', 'standard');
+    expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5-5', 'high', 'standard');
   });
 
   it('reconciles staged effort and speed when catalog capabilities change', () => {
     const onUpgradeModel = vi.fn();
-    const conversation = makeConversation({ model: 'gpt-5.6-sol', effort: 'high', service_tier: 'fast' });
+    const conversation = makeConversation({ model: 'gpt-6.2-sol', effort: 'high', service_tier: 'fast' });
     const stateBar = (models: ModelInfo[]) => (
       <MemoryRouter>
         <StateBar
@@ -2591,9 +2591,9 @@ describe('StateBar mobile layout', () => {
     const { rerender } = render(stateBar(pickerModels));
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
 
-    const refreshedModels = pickerModels.map((model) => model.id === 'gpt-5.6-sol'
+    const refreshedModels = pickerModels.map((model) => model.id === 'gpt-6.2-sol'
       ? {
           ...model,
           effort_capabilities: { support: 'supported' as const, levels: ['low' as const], native_default: { known: 'low' as const } },
@@ -2602,19 +2602,19 @@ describe('StateBar mobile layout', () => {
       : model);
     act(() => rerender(stateBar(refreshedModels)));
 
-    expect(screen.getByRole('radio', { name: /gpt-5.6-sol/i })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /gpt-6.2-sol/i })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('radio', { name: /Effort: default \(Low\)/i })).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByRole('radio', { name: 'High' })).not.toBeInTheDocument();
     expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard');
+    expect(onUpgradeModel).toHaveBeenCalledWith('gpt-6.2-sol', null, 'standard');
   });
 
   it('keeps the submitted tuple frozen until a pending update settles', async () => {
     let rejectUpdate!: (error: Error) => void;
     const onUpgradeModel = vi.fn(() => new Promise<void>((_resolve, reject) => { rejectUpdate = reject; }));
-    const conversation = makeConversation({ model: 'gpt-5.6-sol', effort: null, service_tier: 'standard' });
+    const conversation = makeConversation({ model: 'gpt-6.2-sol', effort: null, service_tier: 'standard' });
     const stateBar = (models: ModelInfo[]) => (
       <MemoryRouter>
         <StateBar
@@ -2633,19 +2633,19 @@ describe('StateBar mobile layout', () => {
     const { rerender } = render(stateBar(pickerModels));
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
-    const refreshedModels = pickerModels.filter((model) => model.id !== 'gpt-5.6-sol');
+    const refreshedModels = pickerModels.filter((model) => model.id !== 'gpt-6.2-sol');
     act(() => rerender(stateBar(refreshedModels)));
 
-    expect(screen.getByRole('radio', { name: /gpt-5.6-sol/i })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /gpt-6.2-sol/i })).toHaveAttribute('aria-checked', 'true');
     expect(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i })).toHaveAttribute('aria-checked', 'true');
 
     rejectUpdate(new Error('Update failed'));
     expect(await screen.findByRole('alert')).toHaveTextContent('Update failed');
-    expect(screen.getByRole('radio', { name: /claude-sonnet-5/i })).toHaveAttribute('aria-checked', 'true');
+    expect(screen.getByRole('radio', { name: /claude-sonnet-5-5/i })).toHaveAttribute('aria-checked', 'true');
     expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
   });
 
@@ -2653,7 +2653,7 @@ describe('StateBar mobile layout', () => {
     const onUpgradeModel = vi.fn();
     const initialConversation = makeConversation({
       id: 'same-conversation',
-      model: 'gpt-5.6-sol',
+      model: 'gpt-6.2-sol',
       effort: 'high',
       service_tier: 'standard',
     });
@@ -2675,12 +2675,12 @@ describe('StateBar mobile layout', () => {
     const { rerender } = render(renderPicker(initialConversation));
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
 
     act(() => rerender(renderPicker({
       ...initialConversation,
-      model: 'claude-sonnet-5',
+      model: 'claude-sonnet-5-5',
       effort: 'low',
       service_tier: 'standard',
     })));
@@ -2694,11 +2694,11 @@ describe('StateBar mobile layout', () => {
     const { rerender } = renderStateBar({
       availableModels: pickerModels,
       onUpgradeModel,
-      conversation: makeConversation({ id: 'conversation-a', model: 'gpt-5.6-sol' }),
+      conversation: makeConversation({ id: 'conversation-a', model: 'gpt-6.2-sol' }),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
 
     const legacyConversation = makeConversation({ id: 'conversation-b' });
@@ -2733,18 +2733,18 @@ describe('StateBar mobile layout', () => {
     renderStateBar({
       availableModels: pickerModels,
       onUpgradeModel,
-      conversation: makeConversation({ model: 'gpt-5.6-sol' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol' }),
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: gpt-5.6-sol/i));
+    fireEvent.click(screen.getByTitle(/Model: gpt-6.2-sol/i));
     fireEvent.click(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
     expect(screen.getByRole('dialog', { name: /model, effort, and speed/i })).toHaveAttribute('aria-busy', 'true');
     expect(screen.getByRole('radio', { name: /Fast Approximately 1.5x speed, increased usage/i })).toBeDisabled();
     expect(screen.getByRole('checkbox', { name: /show all models/i })).toBeDisabled();
-    expect(screen.getByRole('radio', { name: /claude-opus-4-7/i })).toBeDisabled();
+    expect(screen.getByRole('radio', { name: /claude-opus-5-5/i })).toBeDisabled();
 
     resolveUpdate();
     await waitFor(() => expect(screen.queryByRole('dialog', { name: /model, effort, and speed/i })).not.toBeInTheDocument());
@@ -2755,8 +2755,8 @@ describe('StateBar mobile layout', () => {
     renderStateBar({ availableModels: pickerModels, onUpgradeModel });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5/i));
-    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-4-7/i }));
+    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5-5/i));
+    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-5-5/i }));
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent('Model update failed');
@@ -2787,7 +2787,7 @@ describe('StateBar mobile layout', () => {
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5/i));
+    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5-5/i));
     fireEvent.click(screen.getByRole('radio', { name: /claude-opus-compatible/i }));
     expect(onUpgradeModel).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
@@ -2804,12 +2804,12 @@ describe('StateBar mobile layout', () => {
     });
 
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5/i));
-    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-4-7/i }));
+    fireEvent.click(screen.getByTitle(/Model: claude-sonnet-5-5/i));
+    fireEvent.click(screen.getByRole('radio', { name: /claude-opus-5-5/i }));
     expect(screen.getByText(/Effort controls are unavailable because this model's effort capabilities are unknown/i)).toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
 
-    expect(onUpgradeModel).toHaveBeenCalledWith('claude-opus-4-7', null, 'standard');
+    expect(onUpgradeModel).toHaveBeenCalledWith('claude-opus-5-5', null, 'standard');
   });
 });
 
@@ -2817,7 +2817,7 @@ describe('StateBar access plans', () => {
   const effort = { support: 'supported', levels: ['low', 'medium', 'high'] } as const;
   const planModels: ModelInfo[] = [
     {
-      id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'Multi-plan', context_window: 272_000, recommended: true,
+      id: 'gpt-6.2-sol', provider: 'OpenAI', description: 'Multi-plan', context_window: 272_000, recommended: true,
       effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'] },
       service_tier_capabilities: 'supported',
       default_access_plan: 'codex',
@@ -2827,7 +2827,7 @@ describe('StateBar access plans', () => {
       ],
     },
     {
-      id: 'claude-sonnet-5', provider: 'Anthropic', description: 'Single-plan', context_window: 200_000, recommended: true,
+      id: 'claude-sonnet-5-5', provider: 'Anthropic', description: 'Single-plan', context_window: 200_000, recommended: true,
       effort_capabilities: { support: 'supported', levels: ['low', 'high'] },
       service_tier_capabilities: 'unsupported',
       default_access_plan: 'anthropic',
@@ -2849,38 +2849,38 @@ describe('StateBar access plans', () => {
     const first = renderStateBar({
       availableModels: planModels,
       onUpgradeModel,
-      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'codex', effort: null }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol', access_plan: 'codex', effort: null }),
     });
-    openPicker('gpt-5.6-sol');
+    openPicker('gpt-6.2-sol');
     const planSelect = screen.getByRole('combobox', { name: 'Access plan' });
     expect(planSelect).toHaveValue('codex');
     fireEvent.change(planSelect, { target: { value: 'openai' } });
     expect(screen.queryByRole('radiogroup', { name: /select speed/i })).not.toBeInTheDocument();
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard', 'openai'));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-6.2-sol', null, 'standard', 'openai'));
     first.unmount();
 
     onUpgradeModel.mockClear();
     renderStateBar({
       availableModels: planModels,
       onUpgradeModel,
-      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'openai', effort: null }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol', access_plan: 'openai', effort: null }),
     });
-    openPicker('gpt-5.6-sol');
+    openPicker('gpt-6.2-sol');
     const nextSelect = screen.getByRole('combobox', { name: 'Access plan' });
     expect(nextSelect).toHaveValue('openai');
     fireEvent.change(nextSelect, { target: { value: 'codex' } });
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-5.6-sol', null, 'standard', 'codex'));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('gpt-6.2-sol', null, 'standard', 'codex'));
   });
 
   it('resets effort the plan does not support', () => {
     renderStateBar({
       availableModels: planModels,
       onUpgradeModel: vi.fn(),
-      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'codex', effort: 'high' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol', access_plan: 'codex', effort: 'high' }),
     });
-    openPicker('gpt-5.6-sol');
+    openPicker('gpt-6.2-sol');
     expect(screen.getByRole('radio', { name: 'High' })).toHaveAttribute('aria-checked', 'true');
     fireEvent.change(screen.getByRole('combobox', { name: 'Access plan' }), { target: { value: 'openai' } });
     expect(screen.queryByRole('radio', { name: 'High' })).not.toBeInTheDocument();
@@ -2892,23 +2892,23 @@ describe('StateBar access plans', () => {
       availableModels: planModels,
       onUpgradeModel,
       conversation: makeConversation({
-        model: 'claude-sonnet-5', access_plan: 'company', effort: 'high', service_tier: 'fast',
+        model: 'claude-sonnet-5-5', access_plan: 'company', effort: 'high', service_tier: 'fast',
       }),
     });
-    openPicker('claude-sonnet-5');
+    openPicker('claude-sonnet-5-5');
     expect(screen.getByRole('combobox', { name: 'Access plan' })).toHaveValue('company');
     fireEvent.click(screen.getByRole('radio', { name: 'Low' }));
     fireEvent.click(screen.getByRole('button', { name: 'Apply' }));
-    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5', 'low', 'fast'));
+    await waitFor(() => expect(onUpgradeModel).toHaveBeenCalledWith('claude-sonnet-5-5', 'low', 'fast'));
   });
 
   it('hides the plan select for single-plan models', () => {
     renderStateBar({
       availableModels: planModels,
       onUpgradeModel: vi.fn(),
-      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
+      conversation: makeConversation({ model: 'claude-sonnet-5-5', access_plan: 'anthropic' }),
     });
-    openPicker('claude-sonnet-5');
+    openPicker('claude-sonnet-5-5');
     expect(screen.queryByRole('combobox', { name: 'Access plan' })).not.toBeInTheDocument();
   });
 
@@ -2916,25 +2916,25 @@ describe('StateBar access plans', () => {
     const multi = renderStateBar({
       availableModels: planModels,
       onUpgradeModel: vi.fn(),
-      conversation: makeConversation({ model: 'gpt-5.6-sol', access_plan: 'openai' }),
+      conversation: makeConversation({ model: 'gpt-6.2-sol', access_plan: 'openai' }),
     });
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    expect(screen.getByTitle(/Model: gpt-5.6-sol/i)).toHaveTextContent('via openai');
+    expect(screen.getByTitle(/Model: gpt-6.2-sol/i)).toHaveTextContent('via openai');
     multi.unmount();
 
     const single = renderStateBar({
       availableModels: planModels,
       onUpgradeModel: vi.fn(),
-      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'anthropic' }),
+      conversation: makeConversation({ model: 'claude-sonnet-5-5', access_plan: 'anthropic' }),
     });
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
-    expect(screen.getByTitle(/Model: claude-sonnet-5/i)).toHaveTextContent('via anthropic');
+    expect(screen.getByTitle(/Model: claude-sonnet-5-5/i)).toHaveTextContent('via anthropic');
     single.unmount();
 
     renderStateBar({
       availableModels: planModels,
       onUpgradeModel: vi.fn(),
-      conversation: makeConversation({ model: 'claude-sonnet-5', access_plan: 'retired' }),
+      conversation: makeConversation({ model: 'claude-sonnet-5-5', access_plan: 'retired' }),
     });
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i })[0]!);
     const plan = document.querySelector('.conv-model-plan--unlisted');

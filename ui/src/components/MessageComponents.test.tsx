@@ -217,7 +217,7 @@ function userMessage(messageId: string, text: string, options: { sequenceId?: nu
 const baseConversation = {
   id: 'agent-1',
   slug: 'agent-1-slug',
-  model: 'claude-haiku-4-5',
+  model: 'claude-haiku-5-5',
   cwd: '/tmp',
   created_at: '2026-01-01T00:00:00Z',
   updated_at: '2026-01-01T00:00:00Z',
@@ -2438,7 +2438,7 @@ describe('markdown table rendering', () => {
     '| Model | Completed | Failed | Min | Median | Max |',
     '| --- | ---: | ---: | ---: | ---: | ---: |',
     '| gpt-5.4-mini | 159 | 0 | 5 s | 30.2 s | 43.1 s |',
-    '| gpt-5.6-sol | 138 | 2 | 8 s | 55.2 s | 84.4 s |',
+    '| gpt-6.2-sol | 138 | 2 | 8 s | 55.2 s | 84.4 s |',
     '',
     '| Status | Detail |',
     '| --- | --- |',
