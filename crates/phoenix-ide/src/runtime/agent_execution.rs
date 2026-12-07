@@ -99,11 +99,19 @@ impl SpawnCatalog {
         let Some(replacement) = legacy_model_replacement(&candidate.model) else {
             return Ok(None);
         };
-        if self.route(replacement, &candidate.connection).is_none() {
+        let Some(replacement_route) = self.route(replacement, &candidate.connection) else {
             return Err(self.execution_error(&format!(
                 "Retired model '{}' requires replacement '{}' through '{}', but that route is unavailable",
                 candidate.model, replacement, candidate.connection
             )));
+        };
+        if let Some(effort) = candidate.reasoning_effort {
+            if !replacement_route.supported_efforts.supports(effort) {
+                return Err(self.execution_error(&format!(
+                    "Retired model '{}' requires replacement '{}' through '{}', which does not support effort '{effort}'; choose a supported effort or remove it",
+                    candidate.model, replacement, candidate.connection
+                )));
+            }
         }
         let mut resolved = candidate.clone();
         resolved.model = replacement.to_string();
@@ -589,6 +597,37 @@ execution = [{model = "gpt-5.4-mini", connection = "codex", reasoning_effort = "
             .select(Some("legacy"), None, "gpt-6-luna", Some("codex"), None)
             .unwrap();
         assert_eq!(named.execution.model, "gpt-6-luna");
+    }
+
+    #[test]
+    fn retired_named_pin_with_effort_unsupported_by_replacement_requires_reselection() {
+        let config = phoenix_agents::parse_config(
+            r#"
+version = 1
+[agents.legacy]
+description = "Legacy worker"
+instructions = "Review."
+execution = [
+ {model = "gpt-6-sol", connection = "codex", reasoning_effort = "none"},
+ {model = "gpt-6-luna", connection = "codex"}
+]
+"#,
+        )
+        .unwrap();
+        let catalog = SpawnCatalog::resolve(
+            &config,
+            vec![route("gpt-6.2-sol", "codex"), route("gpt-6-luna", "codex")],
+        );
+        let Err(error) = catalog.select(Some("legacy"), None, "gpt-6-luna", Some("codex"), None)
+        else {
+            panic!("an effort the replacement cannot represent must not be dropped");
+        };
+        assert!(
+            error.contains(
+                "Retired model 'gpt-6-sol' requires replacement 'gpt-6.2-sol' through 'codex', which does not support effort 'none'"
+            ),
+            "{error}"
+        );
     }
 
     #[test]

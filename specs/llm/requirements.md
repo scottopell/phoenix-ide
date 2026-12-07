@@ -83,6 +83,8 @@ AND SHALL map `claude-opus-4-6`, `claude-opus-4-7`, and `claude-opus-4-8` to `cl
 AND SHALL map `claude-sonnet-4-6` and `claude-sonnet-5` to `claude-sonnet-5-5`
 AND SHALL map `claude-haiku-4-5` to `claude-haiku-5-5`
 AND SHALL require the mapped replacement to be available instead of falling back to the deployment default
+AND SHALL NOT drop or substitute an explicit reasoning-effort override the replacement cannot represent
+AND SHALL instead fail the turn or worker selection with an error that names the unsupported effort and asks for a supported effort or a reset (REQ-LLM-004c)
 
 THE SYSTEM SHALL preserve the original model identity on historical turns and requests or runtimes whose model was already resolved
 AND SHALL NOT use catalog family or version ordering to infer orchestration qualification for an unlisted model

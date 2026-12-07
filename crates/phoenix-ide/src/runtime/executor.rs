@@ -650,6 +650,7 @@ const CANCELLATION_DEADLINE: Duration = Duration::from_secs(3);
 /// real cancelled result wins the race in the common case, leaving this 6s as a
 /// true last resort for a sub-agent runtime that has genuinely vanished.
 const CANCELLING_SUBAGENTS_DEADLINE: Duration = Duration::from_secs(6);
+const PERSISTED_EFFORT_RESELECTION: &str = "choose a supported effort or reset it to continue";
 const BASH_WAIT_DEFAULT_SECONDS: u64 = 30;
 const BASH_WAIT_EXECUTION_GRACE: Duration = Duration::from_secs(1);
 const BASH_WAIT_SETTLEMENT_GRACE: Duration = Duration::from_secs(5);
@@ -10123,7 +10124,7 @@ where
             };
             if !supported {
                 return Err(format!(
-                    "Persisted effort '{effort}' is not supported by model '{model_id}'"
+                    "Persisted effort '{effort}' is not supported by model '{model_id}'; {PERSISTED_EFFORT_RESELECTION}"
                 ));
             }
         }
@@ -12183,8 +12184,9 @@ where
                 None => self.llm_registry.supports_effort(&model_id, effort),
             };
             if !supported {
-                let error =
-                    format!("Persisted effort '{effort}' is not supported by model '{model_id}'");
+                let error = format!(
+                    "Persisted effort '{effort}' is not supported by model '{model_id}'; {PERSISTED_EFFORT_RESELECTION}"
+                );
                 return Ok(Some(Event::ContinuationFailed {
                     operation_id,
                     error,
@@ -29470,7 +29472,7 @@ mod steer_drain_detector_tests {
                 .await
                 .expect("committed state"),
             ConvState::Error {
-                message: "Persisted effort 'high' is not supported by model 'test-model'"
+                message: "Persisted effort 'high' is not supported by model 'test-model'; choose a supported effort or reset it to continue"
                     .to_string(),
                 error_kind: crate::db::ErrorKind::InvalidRequest,
                 resets_at: None,
@@ -29647,7 +29649,7 @@ mod steer_drain_detector_tests {
                 .await
                 .expect("settled state"),
             ConvState::Error {
-                message: "Persisted effort 'high' is not supported by model 'test-model'"
+                message: "Persisted effort 'high' is not supported by model 'test-model'; choose a supported effort or reset it to continue"
                     .to_string(),
                 error_kind: crate::db::ErrorKind::InvalidRequest,
                 resets_at: None,
@@ -29694,7 +29696,7 @@ mod steer_drain_detector_tests {
             .expect("synchronous dispatch failure settles");
 
         let expected = ConvState::Error {
-            message: "Persisted effort 'high' is not supported by model 'test-model'".to_string(),
+            message: "Persisted effort 'high' is not supported by model 'test-model'; choose a supported effort or reset it to continue".to_string(),
             error_kind: crate::db::ErrorKind::InvalidRequest,
             resets_at: None,
         };

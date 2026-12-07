@@ -68,6 +68,11 @@ Option 3.
   to get parallel Work. They now resolve to `gpt-6.2-astra` or
   `gpt-6.1-terra`, which are unqualified, so they fall back to a single Work
   writer until those models are probed.
+- **Negative:** `gpt-6.2-sol` has no `none` reasoning effort, but
+  `gpt-5.6-sol` and `gpt-6-sol` did. A conversation or named worker pinned to
+  one of those with an explicit `none` effort now fails at the replacement
+  with a request to choose a supported effort or reset it. Phoenix does not
+  drop or substitute the override (REQ-LLM-004c).
 - **Neutral:** an operator-configured route that reuses a retired ID keeps
   that exact route and its verified Responses request shape (Responses Lite and
   explicit cache markers). Official-route Fast stays limited to the built-in
