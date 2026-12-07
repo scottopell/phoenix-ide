@@ -12,8 +12,9 @@ process-wide sandbox support gates only whether Explore parents and spawned
 Explore sub-agents receive sandboxed bash. Without sandbox support, delegation
 still works with read/browser/submit tools and no bash. Work, Branch, and Direct
 parents can spawn either. The normative target qualifies the parent's resolved
-model by exact identifier: GPT-5.6 Sol/Terra, GPT-6 Astra/Sol, and GPT-6.1 Sol may admit parallel Work children;
-Luna and every unlisted model remain sequential. Child execution choices do not
+model by exact identifier: only GPT-6.2 Sol may admit parallel Work children
+(live probe recorded in `specs/llm/executive.md`); every other built-in,
+retired, or unlisted model remains sequential. Child execution choices do not
 change that decision. Admitted Work children intentionally share the parent's
 exact `WorkScope` as trusted collaborators. When the parent owns a worktree (Work
 or Branch mode), a Work sub-agent's effective cwd — including any `task.cwd`
@@ -138,7 +139,7 @@ ProductConversation after a context handoff. Ordinary successors need the
 child's exact active WorkScope. Inline Coordinator children resolve against
 the current Coordinator transcript. Each run answers its invoking call.
 Native tests cover repeated handoffs, and database tests cover rejected scope
-changes and restart before activation. See [ADR-364](../adrs/364_child-access-follows-the-delegating-conversation.md).
+changes and restart before activation. See [ADR-365](../adrs/364_child-access-follows-the-delegating-conversation.md).
 
 ## Open product questions
 

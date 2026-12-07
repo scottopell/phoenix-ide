@@ -18,7 +18,68 @@ Provider defaults are preserved by omitting an unset effort override.
 Model-contract, registry-registration, and provider-wire fixtures cover these
 additions; they do not establish account entitlement or live provider acceptance.
 
+## Built-in catalog prune and GPT-6.2 Sol parallel Work qualification (2026-12-07)
+
+The built-in catalog is down to 13 frontier models plus `mock`:
+
+- Anthropic: Claude Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5
+- Google: Gemini 4 Neon, Hydrogen, Carbon and Argon, and Gemini 3.8 Flash
+- OpenAI: GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra and GPT-6 Luna
+
+Twelve superseded models were removed. A persisted pin to one of them resolves
+to its explicit replacement (REQ-LLM-003).
+
+Catalog entries and every internal model reference now come from the typed
+`BuiltinModelId` / `RetiredModelId` sets ([ADR-365](../adrs/365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md)).
+That covers the default, mid-tier and cheap preferences, the coordinator scan
+model, the Responses and Anthropic capability gates, usage pricing, parallel
+Work qualification and legacy replacement targets. Invariant tests cover:
+
+- catalog membership
+- retired-ID absence
+- replacement targets
+- helper preference membership
+
+Parallel Work qualification is now exactly `gpt-6.2-sol`. None of the
+previously qualified IDs survive the prune. The live probe below passed.
+
+**Probe setup:** the branch's `phoenix_ide` debug binary ran as a disposable
+server with a temporary data directory, a temporary user config and a loopback
+port. The config had one helper-authenticated gateway access plan for OpenAI
+Responses that served only `gpt-6.2-sol`. Everything was deleted afterwards.
+
+**What happened:** the parent conversation
+`00282fbc-0a66-43a6-95d0-25dd37bae263` was a Direct conversation on
+`gpt-6.2-sol`. It made one `spawn_agents` call with two `mode: "work"` tasks,
+recorded as batch `9802fe0b-78e5-49ab-849f-aaad4ee1fb99` with
+`parallel_work_qualified = 1`, admitted at 19:00:43.281Z.
+
+| Child | Dispatched (UTC) | Command window (from file) | Terminal (UTC) | File written |
+| --- | --- | --- | --- | --- |
+| `2c41f65c-52f0-4547-b7a6-8acec21426f0` (ordinal 0) | 19:00:43.298 | 19:00:46.716 to 19:01:16.725 | 19:01:19.176 | `alpha.txt` (`child-alpha`) |
+| `7c19b1ef-aecc-42ca-a040-2fc4fecfe8fd` (ordinal 1) | 19:00:43.299 | 19:00:46.553 to 19:01:16.562 | 19:01:18.634 | `beta.txt` (`child-beta`) |
+
+- Both runs were `write_capable`, ended with `submit_result`, and were
+  accepted by the parent.
+- Their 30-second write commands overlapped for about 29.8 seconds.
+- Each child's transcript references only its own file.
+- The parent's stored `spawn_agents` description says Work sub-agents may run
+  in parallel for this qualified parent model.
+
+Unit tests check that the effective description, the input schema and runtime
+batch admission agree:
+
+- `gpt-6.2-sol` admits multiple Work children.
+- `gpt-6.2-astra`, `gpt-6-luna`, the Anthropic and Google built-ins, and every
+  retired ID keep the single-Work-writer limit.
+
+Behavior change: conversations pinned to `gpt-6-astra` or `gpt-5.6-terra`
+used to get parallel Work. They now resolve to `gpt-6.2-astra` or
+`gpt-6.1-terra` and run with a single Work writer.
+
 ## Added-model parallel Work review (2026-11-23)
+
+Superseded for `gpt-6.2-sol` by the 2026-12-07 qualification above.
 
 All added model IDs deliberately retain the unqualified single-Work-writer
 parent policy. No new parallel Work qualification is granted by model-family
@@ -27,7 +88,7 @@ or version similarity, including for the new default GPT-6.2 Sol.
 | Exact resolved parent model ID | Review decision |
 | --- | --- |
 | `gpt-6.2-astra` | Single Work writer; parallel Work unqualified |
-| `gpt-6.2-sol` | Single Work writer; parallel Work unqualified |
+| `gpt-6.2-sol` | Qualified for parallel Work (2026-12-07 probe) |
 | `gpt-6.1-terra` | Single Work writer; parallel Work unqualified |
 | `claude-fable-5-2` | Single Work writer; parallel Work unqualified |
 | `claude-haiku-5-5` | Single Work writer; parallel Work unqualified |

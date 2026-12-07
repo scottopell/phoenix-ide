@@ -926,8 +926,7 @@ invariant UnqualifiedParentsHaveSequentialWorkAdmission {
 invariant QualificationIsExplicitAndFailClosed {
     for p in bedrock.Conversation:
         parallel_work_qualified(p.resolved_model_id)
-            = (p.resolved_model_id in {
-                "gpt-5.6-sol", "gpt-5.6-terra", "gpt-6-astra", "gpt-6-sol", "gpt-6.1-sol" })
+            = (p.resolved_model_id in { "gpt-6.2-sol" })
 }
 
 invariant AdmittedRunStartsAtMostOnce {
@@ -1116,8 +1115,8 @@ surface NativeSpawnAdoptionBoundary {
 --   ownership was established and before cancellation won.
 -- fresh_run_id() -> String: unique across every sub-agent admission.
 -- parallel_work_qualified(model_id: String) -> Boolean
---   True exactly for gpt-5.6-sol, gpt-5.6-terra, gpt-6-astra, gpt-6-sol, and gpt-6.1-sol.
---   False for gpt-5.6-luna, gpt-6-luna, every Anthropic identifier in the supported catalog, custom
+--   True exactly for gpt-6.2-sol.
+--   False for every other built-in identifier, every retired built-in identifier, custom
 --   routes, unknown identifiers, and newly introduced identifiers.
 -- pending_work_admissions(parent: Conversation) -> Integer
 --   Counts durable write-capable admissions whose parent_terminal_disposition is owed.
