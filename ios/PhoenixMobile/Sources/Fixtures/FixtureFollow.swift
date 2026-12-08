@@ -10,6 +10,9 @@ struct FixtureFollowScreen: View {
     /// Messages queued below the reply: twelve, taller than half the view, or the
     /// number after the flag.
     static let queueFlag = "-fixture-follow-queue"
+    /// The queue is there before the transcript first appears, as a queue kept on disk
+    /// is when its conversation opens.
+    static let queueAtLoadFlag = "-fixture-follow-queue-at-load"
 
     @State private var reply = "The reply starts here."
     @State private var typed = ""
@@ -20,6 +23,7 @@ struct FixtureFollowScreen: View {
     @State private var messages = (0..<30).map { Self.message($0, "Message \($0), long enough that it takes up more than a single line of the screen.") }
 
     private let timed = ProcessInfo.processInfo.arguments.contains(Self.timerFlag)
+    private let queueAtLoad = ProcessInfo.processInfo.arguments.contains(Self.queueAtLoadFlag)
 
     var body: some View {
         VStack(spacing: 0) {
@@ -36,10 +40,14 @@ struct FixtureFollowScreen: View {
             }
             .buttonStyle(.bordered)
             .padding(6)
-            ConversationTranscriptView(
-                messages: messages, toolIndex: [:], streamingText: reply,
-                streamingRequestId: "fixture-follow", outboxSession: session,
-                streamStartSequence: streamStart)
+            if queueAtLoad && session == nil {
+                Spacer()
+            } else {
+                ConversationTranscriptView(
+                    messages: messages, toolIndex: [:], streamingText: reply,
+                    streamingRequestId: "fixture-follow", outboxSession: session,
+                    streamStartSequence: streamStart)
+            }
         }
         .navigationTitle("Follow")
         .navigationBarTitleDisplayMode(.inline)

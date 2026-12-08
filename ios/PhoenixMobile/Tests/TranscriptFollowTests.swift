@@ -6,13 +6,6 @@ import XCTest
 /// Where the transcript is while a reply arrives.
 @MainActor
 final class TranscriptFollowTests: XCTestCase {
-    /// Tests of this class run so far in this process.
-    private static var started = 0
-
-    override func setUp() async throws {
-        Self.started += 1
-    }
-
     @Observable
     final class Model {
         var text: String
@@ -462,13 +455,14 @@ final class TranscriptFollowTests: XCTestCase {
 
     func testReadingTheQueueBelowTheReplyIsNotMoved() async throws {
         let session = session()
-        await queue(session, 40)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
-        if Self.started == 1, !all(view).contains(where: { $0 is UITextView && $0.window != nil }) {
-            throw XCTSkip("No rows drawn at load, first in the process: tasks/42013")
-        }
+        // Queued once the transcript is shown, as the app's queue is drawn. Hosted here,
+        // a transcript first laid out with this tall a queue draws no rows when it is the
+        // process's first test (tasks/42013); in the app it draws them
+        // (testATallQueueAtLoadIsDrawn).
+        await queue(session, 40)
+        settle()
         // The bubble's end is above the top edge, and this is not the very bottom.
         read { view.contentOffset.y -= 300 }
         settle()
