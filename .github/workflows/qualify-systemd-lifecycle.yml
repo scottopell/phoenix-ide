@@ -4,6 +4,13 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
   workflow_dispatch:
+    inputs:
+      qualification:
+        description: Exact candidate route (historical201 requires its frozen controller)
+        type: choice
+        options: [published202, historical201]
+        default: published202
+        required: true
 
 permissions:
   contents: read
@@ -14,12 +21,21 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  published202:
+    if: >-
+      github.event_name == 'workflow_dispatch' &&
+      inputs.qualification == 'published202' &&
+      github.ref == 'refs/heads/qualify/systemd-prefix65-to201'
+    uses: ./.github/workflows/qualify-published-systemd202.yml
   lifecycle:
     if: >-
       (github.event_name == 'pull_request' &&
        github.event.pull_request.head.ref == 'qualify/systemd-prefix65-to201' &&
-       github.event.pull_request.head.repo.full_name == github.repository) ||
+       github.event.pull_request.head.repo.full_name == github.repository &&
+       github.event.pull_request.head.sha == '7b4329de18bc24f3c6e7ae85be500b5681adb7b9') ||
       (github.event_name == 'workflow_dispatch' &&
+       inputs.qualification == 'historical201' &&
+       github.sha == '7b4329de18bc24f3c6e7ae85be500b5681adb7b9' &&
        github.ref == 'refs/heads/qualify/systemd-prefix65-to201')
     runs-on: ubuntu-24.04
     # Eight sequential guests retain the per-guest 20-minute hard limit; 180 minutes

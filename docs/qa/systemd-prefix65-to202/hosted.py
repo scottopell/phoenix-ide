@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import importlib.util
 import json
 import os
@@ -90,6 +91,22 @@ def download(destination):
     (destination / binding.ASSET).chmod(0o700)
 
 
+def fixture_subprocess(destination, stage, operation, *args, **kwargs):
+    try:
+        return operation(*args, **kwargs)
+    except subprocess.CalledProcessError as error:
+        receipt = {'format': 'phoenix-fixture-preparation-failure-v1', 'status': 'failed',
+                   'stage': stage, 'command': error.cmd, 'returncode': error.returncode}
+        for name, value in (('stdout', error.stdout), ('stderr', error.stderr)):
+            receipt[name] = value.decode('utf-8', errors='replace') if isinstance(value, bytes) else value
+            if isinstance(value, bytes):
+                receipt[name + '_base64'] = base64.b64encode(value).decode('ascii')
+        path = destination / 'fixture-preparation.json'
+        path.write_text(json.dumps(receipt, indent=2) + '\n')
+        path.chmod(0o600)
+        raise
+
+
 def fixtures(destination):
     """Create source65 using only the frozen predecessor; never execute rc38/PR input."""
     data = admission()
@@ -103,10 +120,12 @@ def fixtures(destination):
         binary = root / 'old' / rehearse.LINUX_ASSET
         db = destination / 'schema65.sqlite'
         env = rehearse.isolated_env(root / 'environment', db)
-        identity = rehearse.assert_identity(binary, env, rehearse.OLD_IDENTITY)
+        identity = fixture_subprocess(destination, 'historical_identity', rehearse.assert_identity,
+                                      binary, env, rehearse.OLD_IDENTITY)
         ledger, registry_sha = rehearse.registry(rehearse.OLD_COMMIT)
         binding.require([list(row) for row in ledger] == data['ledger'][:65], 'prefix65 registry disagreement')
-        rehearse.run([str(binary), '--migrate-only'], env=env, cwd=root)
+        fixture_subprocess(destination, 'historical_migration', rehearse.run,
+                           [str(binary), '--migrate-only'], env=env, cwd=root)
         rehearse.populate_fixture(db, ledger)
         db.chmod(0o600)
         shutil.copyfile(binary, destination / 'phoenix_ide_old')
@@ -125,7 +144,7 @@ def fixtures(destination):
 
 
 # Runs inside the existing exporter, on its private virtio evidence channel.
-CPU_EXPORT = '''python3 - <<'CPU202'
+CPU_EXPORT = '''if python3 - <<'CPU202'
 import hashlib, json, pathlib, subprocess
 root = pathlib.Path('/root/qa-inputs')
 binding = json.loads((root / 'release-binding.json').read_text())
@@ -137,6 +156,12 @@ identity = json.loads(subprocess.check_output([str(binary), '--build-identity'],
 assert identity.get('git_sha') == binding['git_sha'] and identity.get('version') == binding['version']
 print('PHOENIX_CPU202=' + json.dumps({'cpu_flags': [sorted(row) for row in flags], 'identity': identity, 'binary_sha256': binding['asset_sha256']}, sort_keys=True), flush=True)
 CPU202
+then
+  :
+else
+  cpu_status=$?
+  printf 'PHOENIX_CPU202_FAILURE={"status":"failed","returncode":%s}\\n' "$cpu_status"
+fi
 '''
 
 
@@ -144,6 +169,10 @@ def render(data):
     text = transport.render(data)
     text = transport.replace_once(text, "printf '\\n===== LIFECYCLE JOURNAL BEGIN =====\\n'", CPU_EXPORT + "printf '\\n===== LIFECYCLE JOURNAL BEGIN =====\\n'")
     text = transport.replace_once(text, "assert report['controller_commit'] == controller", """cpu = [json.loads(line.split('=', 1)[1]) for line in lines if line.startswith('PHOENIX_CPU202=')]
+cpu_failures = [json.loads(line.split('=', 1)[1]) for line in lines if line.startswith('PHOENIX_CPU202_FAILURE=')]
+if cpu_failures:
+    (path / 'cpu202.json').write_text(json.dumps({'status': 'failed', 'failures': cpu_failures}, sort_keys=True, indent=2) + '\\n')
+assert not cpu_failures, 'guest noAVX CPU export failed; see cpu202.json and evidence.log'
 assert len(cpu) == 1, 'missing or duplicate noAVX CPU receipt'
 (path / 'cpu202.json').write_text(json.dumps(cpu[0], sort_keys=True, indent=2) + '\\n')
 assert report['controller_commit'] == controller""")

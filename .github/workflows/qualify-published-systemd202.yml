@@ -1,6 +1,7 @@
 name: Qualify published rc39 systemd202 (pending runtime gate)
 
 on:
+  workflow_call:
   workflow_dispatch:
 
 permissions:

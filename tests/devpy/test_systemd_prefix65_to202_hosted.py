@@ -1,5 +1,6 @@
 """Offline orchestration tests. No download, candidate, provider or VM execution."""
 import copy
+import base64
 import importlib.util
 import io
 import json
@@ -8,6 +9,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -83,6 +85,79 @@ class HostedTests(unittest.TestCase):
         self.assertIn("{'avx', 'avx2', 'bmi1', 'bmi2'}", code)
         self.assertIn("hashlib.sha256(binary.read_bytes())", code)
         self.assertIn("identity.get('git_sha')", code)
+
+    def test_fixture_subprocess_failure_survives_temporary_cleanup(self):
+        for stage in ('historical_identity', 'historical_migration'):
+            with self.subTest(stage=stage), tempfile.TemporaryDirectory() as directory:
+                destination = Path(directory) / 'uploaded-input'
+                transient_roots = []
+                output, stderr = b'failure stdout\xff\n', b'failure stderr\xfe\n'
+                def fetch(tag, asset, target, digest, size):
+                    transient_roots.append(target.parent)
+                    target.mkdir()
+                    (target / asset).write_bytes(b'historical fixture generator')
+                    return {}
+                def identity(binary, env, expected):
+                    if stage == 'historical_identity':
+                        raise subprocess.CalledProcessError(23, [str(binary), '--build-identity'], output, stderr)
+                    return '{}'
+                def migrate(command, **kwargs):
+                    raise subprocess.CalledProcessError(31, command, output, stderr)
+                fake = types.SimpleNamespace(
+                    OLD_TAG='test-only-predecessor', LINUX_ASSET='historical-binary',
+                    OLD_LINUX_SHA256='a' * 64, OLD_LINUX_SIZE=1, OLD_IDENTITY={}, OLD_COMMIT='old',
+                    fetch_asset=fetch, isolated_env=lambda *args: {}, assert_identity=identity,
+                    registry=lambda *args: (data()['ledger'][:65], 'b' * 64), run=migrate)
+                with patch.object(hosted, 'admission', return_value=data()), patch.dict(sys.modules, {'rehearse': fake}), patch.object(sys, 'path', sys.path.copy()):
+                    with self.assertRaises(subprocess.CalledProcessError) as failure:
+                        hosted.fixtures(destination)
+                self.assertFalse(transient_roots[0].exists())
+                receipt_path = destination / 'fixture-preparation.json'
+                self.assertEqual(receipt_path.stat().st_mode & 0o777, 0o600)
+                receipt = json.loads(receipt_path.read_text())
+                self.assertEqual(receipt['stage'], stage)
+                self.assertEqual(receipt['status'], 'failed')
+                self.assertEqual(receipt['command'], failure.exception.cmd)
+                self.assertEqual(receipt['returncode'], failure.exception.returncode)
+                self.assertEqual(base64.b64decode(receipt['stdout_base64']), output)
+                self.assertEqual(base64.b64decode(receipt['stderr_base64']), stderr)
+                self.assertIn('failure stdout', receipt['stdout'])
+                self.assertIn('failure stderr', receipt['stderr'])
+
+    def test_fixture_subprocess_text_output_and_success(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            self.assertEqual(hosted.fixture_subprocess(root, 'identity', lambda: 'identity'), 'identity')
+            self.assertFalse((root / 'fixture-preparation.json').exists())
+            def fail():
+                raise subprocess.CalledProcessError(7, ['old', '--migrate-only'], 'combined stdout/stderr', None)
+            with self.assertRaises(subprocess.CalledProcessError):
+                hosted.fixture_subprocess(root, 'migration', fail)
+            receipt = json.loads((root / 'fixture-preparation.json').read_text())
+            self.assertEqual(receipt['stdout'], 'combined stdout/stderr')
+            self.assertIsNone(receipt['stderr'])
+            self.assertNotIn('stdout_base64', receipt)
+
+    def test_cpu_failure_preserves_exporter_tail_under_errexit(self):
+        script = ('set -euo pipefail\n'
+                  'python3() { printf "synthetic CPU traceback\\n" >&2; return 19; }\n'
+                  + hosted.CPU_EXPORT
+                  + 'printf "JOURNAL\\nSTATUS\\nPOWEROFF\\n"\n')
+        result = subprocess.run(['bash', '-c', script], capture_output=True, text=True, check=True)
+        self.assertIn('synthetic CPU traceback', result.stderr)
+        marker = [line for line in result.stdout.splitlines() if line.startswith('PHOENIX_CPU202_FAILURE=')]
+        self.assertEqual(len(marker), 1)
+        self.assertEqual(json.loads(marker[0].split('=', 1)[1]), {'status': 'failed', 'returncode': 19})
+        self.assertTrue(result.stdout.endswith('JOURNAL\nSTATUS\nPOWEROFF\n'))
+        rendered = hosted.render(data())
+        start = rendered.index("cpu = [json.loads")
+        end = rendered.index("assert report['controller_commit']", start)
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(AssertionError, 'CPU export failed'):
+                exec(rendered[start:end], {'json': json, 'path': root, 'lines': marker})
+            receipt = json.loads((root / 'cpu202.json').read_text())
+            self.assertEqual(receipt, {'status': 'failed', 'failures': [{'status': 'failed', 'returncode': 19}]})
 
     def receipts(self, root, valid):
         for case in hosted.CASES:
@@ -163,9 +238,24 @@ class HostedTests(unittest.TestCase):
             self.assertEqual(selected, list(hosted.ASSETS))
             self.assertEqual(calls.call_count, 2)
 
+    def test_registered_route_calls_same_revision_without_historical_candidate_execution(self):
+        workflow = (ROOT / '.github/workflows/qualify-systemd-lifecycle.yml').read_text()
+        published = workflow.split('  published202:\n', 1)[1].split('  lifecycle:\n', 1)[0]
+        self.assertIn("github.event_name == 'workflow_dispatch'", published)
+        self.assertIn("inputs.qualification == 'published202'", published)
+        self.assertIn("github.ref == 'refs/heads/qualify/systemd-prefix65-to201'", published)
+        self.assertIn('uses: ./.github/workflows/qualify-published-systemd202.yml', published)
+        self.assertNotIn('secrets:', published)
+        historical = workflow.split('  lifecycle:\n', 1)[1].split('    runs-on:', 1)[0]
+        self.assertIn("inputs.qualification == 'historical201'", historical)
+        frozen = '7b4329de18bc24f3c6e7ae85be500b5681adb7b9'
+        self.assertIn("github.event.pull_request.head.sha == '" + frozen + "'", historical)
+        self.assertIn("github.sha == '" + frozen + "'", historical)
+
     def test_workflow_dispatch_only_and_no_candidate_artifact_substitution(self):
         workflow = (ROOT / '.github/workflows/qualify-published-systemd202.yml').read_text()
         self.assertIn('  workflow_dispatch:', workflow)
+        self.assertIn('  workflow_call:', workflow)
         self.assertNotIn('pull_request:', workflow)
         self.assertNotIn('actions: write', workflow)
         self.assertNotIn('download-artifact', workflow)
