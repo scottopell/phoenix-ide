@@ -1,0 +1,31 @@
+{
+  "base_commit": "259791e33667eccdebf741d3d3f7ffdf54b77a09",
+  "base_tree": "b91c6948afa6eb6fd546979e94c88ae625c63e0d",
+  "pristine_tree_matches_git_ls_tree": true,
+  "archive_sha256": "5762a76a7d9133d4fff1d656175b088d53abed39e4ce0c12194a864cbaad318a",
+  "git_cat_file_batch_distinct_blobs": 4356,
+  "regular_members_byte_verified": 4388,
+  "directory_members": 446,
+  "symlink_members": 15,
+  "symlink_targets_match_git_blobs": true,
+  "symlink_targets_lexically_inside_archive": true,
+  "symlink_targets_are_archived_directories": true,
+  "unsafe_or_duplicate_member_paths": [],
+  "missing_git_leaf_paths": [],
+  "unexpected_leaf_members": [],
+  "regular_executable_modes_match": true,
+  "archive_extracted_or_executed": false,
+  "test_delta_paths": [
+    "crates/phoenix-ide/src/runtime.rs",
+    "crates/phoenix-ide/src/runtime/native_spawn.rs"
+  ],
+  "supplemental_patch_sha256": "c412c4f4f6c4dc12c42ffa0133cc4ca3f3e6d8fa1b47a5ed6e32459c90e74d27",
+  "supplemental_patch_exactly_matches_current_delta_with_i_w_prefixes": true,
+  "test_only_cfg_isolation_manually_verified": true,
+  "attempt3_final_result_observed_by_reviewer": false,
+  "execution_pass_claimed_by_reviewer": false,
+  "retention_write_blocked_by_os_sandbox": true,
+  "retained_by": "Parent transcription of independent reviewer result",
+  "reviewer": "7c969bf4-b473-4e5d-afaf-0962774932de",
+  "scope": "Exact base source archive and separate supplemental test delta; static adversarial review, no build/server/VM/network."
+}

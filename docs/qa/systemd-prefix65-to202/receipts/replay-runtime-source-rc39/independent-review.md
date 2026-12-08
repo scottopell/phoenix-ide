@@ -1,0 +1,27 @@
+# Independent adversarial source review
+
+Reviewer: separate read-only agent `7c969bf4-b473-4e5d-afaf-0962774932de`, initial run and follow-up `continued-run:tool-result:36:76588c78-b501-4db0-83be-5e48cf573fc7:call_069fbbaa8a8d4eeb99229c2d2eab4fa3`. Parent transcribed this report because the reviewer's Explore sandbox denied its attempted receipt-file write. The reviewer did not run Cargo, a server, VM, network request or hosted run. It observed attempt3 compilation in progress, not a final test result; execution evidence is separate.
+
+**Static verdict: no concrete blocker found.** Compared against exact base `259791e33667eccdebf741d3d3f7ffdf54b77a09`.
+
+- Fixture creates a real persisted context-continuation successor of a Coordinator predecessor and asserts successor continuation authority and predecessor loss of that authority. The Explore/NoFilesystem child was admitted through existing fixture code, budget-exhausted and parent-accepted. The successor has a persisted assistant ToolUse and matching selected ToolExecuting state before first native continuation admission.
+- First native admission is genuine and non-replayed with exactly the expected instruction; it intentionally stops before child activation. Both nonterminal/unactivated and directly persisted terminal states are exercised. Same origin/input with fresh proposed batch token must yield the existing run, Explore mode, replayed=true, and respectively None or literal BudgetExhausted outcome. The receipt itself is not mocked.
+- Changed additional_turns at the same identity must return the specific changed-argument rejection in both states.
+- Each retry compares all current database table rows before/after and checks no write-issue attempt, no try_activate attempt, no child-run kick, empty runtime registry, and closed ownership control. Activation permission is pre-released, so a replay accidentally falling through cannot be hidden by withholding it.
+- Native source resolves exact-origin DB replay before dispatch lock, environment validation, sequence reservation or write issuance. Handler returns its receipt and closes control before activation/kick; conflict errors publish NotAdmitted and return. Consistent with REQ-SA-012 and ParentAdmitsOneContinuation guidance.
+- Every new production-site counter/initializer/increment/accessor is cfg(test); helper/test are in an existing cfg(test) module. No production route, dependency or behavior delta identified.
+- Attempt2's test query failed SQLx's dynamic SQL safety compile gate. The corrected AssertSqlSafe(sql) in the snapshot helper is appropriate: identifiers come from SQLite schema and identifier quotes are doubled, not interpolated user input. No safety bypass was added to production code.
+
+## Limits
+
+This is internal handler replay, not the full parent state machine, real child execution, process restart or shipped binary acceptance. Initial admission is deliberately unactivated; terminal state is established via DB API. Only changed turn budget and one terminal outcome are tested. Sequential row snapshots establish committed row equality at observation boundaries, not absence of transient reverted writes, schema/physical-WAL identity, external effects or concurrent-writer safety. SQLite quote() has general embedded-NUL limitations, not encountered in these values. Counters cover the canonical activation/kick entries, not every imaginable future dispatch mechanism; source inspection and complementary assertions bound the claim. Calling control.activated() to close replay ownership is not child activation.
+
+The separate archive audit verifies exact base source and separately retained test patch. It does not upgrade this supplemental regression into a test present in the published release. Final raw execution result belongs to the parent, not this static review.
+
+## Execution correction and final independent result review
+
+Follow-ups `continued-run:tool-result:36:56198c6f-dece-4b2b-b2c2-1051f4928104:call_b27c138980d44cb19b325c1d6a1e46f2` and `continued-run:tool-result:36:6c212e21-26a3-4412-9b4e-2bd84478ff5d:call_82bc8554acf24e2db1bab97d394109d2` independently revisited the actual failure and final output.
+
+**Reviewer correction:** the original static expectation of `Some(BudgetExhausted { report: None })` was wrong. Attempt3 reached execution and exposed this missed test assertion. The fixture stores a nonempty failure text and terminalizes with BudgetExhausted; exact `terminal_sub_agent_outcome` returns that text in `report: Some(...)`. The final patch changes only that expected literal to `Some("fixture turn budget exhausted")`. This is not a runtime product fix or a weakening of the expected outcome; the expectation remains independently literal rather than computed via the tested reader. Original failed output and patch survive.
+
+**Final bounded source-level verdict: PASS.** Reviewer directly read attempt4: named test executed `... ok`, 1 passed, 0 failed, 2755 filtered, EXIT_STATUS=0. Not a zero-test/filter trap. fmt-check.log exits0. Final saved patch exactly matches current test-only worktree delta, SHA256 `9a529be3c5e43c6220b88fc912cfb3e07ce214195e22e69b5476d1a3e25d7b9a`; two test-only files remain. All earlier scope limits apply. The earlier audit JSON records the prior attempt3 patch hash and pending-execution observation, not the final patch; this append supplies the reviewed final transition without rewriting history.

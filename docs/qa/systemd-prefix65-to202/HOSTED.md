@@ -123,10 +123,14 @@ exact-origin admission replay seam was found in the inspected exact-RC39 route,
 CLI and startup paths; this is a bounded inspection result, not universal proof
 of impossibility. Three exact-source database tests pass, but neither those tests
 nor real restart receipt settlement re-dispatches the same admitted origin through
-the shipped runtime. A narrow internal runtime test preserving transcript,
-assistant-message/tool-use IDs and arguments could strengthen source-level proof
-without modifying the candidate; it would still not prove shipped external replay.
-See `receipts/replay-source-rc39/`. Duplicate HTTP chat or an idle restart is not
+the shipped runtime. A separately commissioned test-only internal native-handler regression now passes
+on exact published RC39 source while preserving transcript/assistant/tool identity
+and input. It checks same-receipt replay without observed new durable effects or
+activation/kick and changed-budget rejection in live/unactivated and terminal
+states. `receipts/replay-runtime-source-rc39/` retains pristine source/tree separately
+from the test patch, raw results and independent review. This strengthens only
+source-level proof; neither the release nor shipped external replay gate changed.
+See also `receipts/replay-source-rc39/`. Duplicate HTTP chat or an idle restart is not
 equivalent; substituting a modified candidate or stamping simulated results would
 not satisfy the contract.
 

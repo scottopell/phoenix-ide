@@ -45,9 +45,14 @@ Exact assistant-message/tool-origin admission replay remains unproven for the
 unmodified shipped executable. The bounded route/source inspection and three
 passing exact-RC39 database tests are documented in `receipts/replay-source-rc39/`;
 source tests are not shipped-binary proof. No supported external replay entry
-point was found among the inspected routes. A focused internal exact-source
-runtime test is the narrowest further source-level proof, not a substitute for
-external admission evidence. This is an evidence/control boundary, **not a
+point was found among the inspected routes. A supplemental exact-source native-handler regression now passes with separately
+retained pristine source/tree and test-only patch in
+`receipts/replay-runtime-source-rc39/`. Same persisted successor origin/input
+returns the existing run receipt without new observed durable effects or native
+activation/kick; changed turn budget is rejected. It covers unactivated and
+persisted terminal states, not an external running-child journey. Independent
+review and raw failed/corrected attempts are retained. This is source-level proof,
+not a substitute for external admission evidence. This is an evidence/control boundary, **not a
 runner-admission blocker or a passing full qualification**.
 Separate restored-copy/on-host admission is also outstanding. No deployment,
 merge, release retry, Homelab or production-data access occurred. Historical201

@@ -1,0 +1,12 @@
+source_commit=259791e33667eccdebf741d3d3f7ffdf54b77a09
+source_tree=b91c6948afa6eb6fd546979e94c88ae625c63e0d
+ M crates/phoenix-ide/src/runtime.rs
+ M crates/phoenix-ide/src/runtime/native_spawn.rs
+rustc 1.95.0 (59807616e 2026-04-14)
+cargo 1.95.0 (f2d3ce0bd 2026-03-21)
+Darwin arm64
+Filesystem   1024-blocks      Used Available Capacity iused     ifree %iused  Mounted on
+/dev/disk3s5   971350180 860443208  68078580    93% 8813473 680785800    1%   /System/Volumes/Data
+supplemental_test_tree=d4e19544ee3a55642f899273b7b1f3db9202a81e
+test_patch_sha256=9a529be3c5e43c6220b88fc912cfb3e07ce214195e22e69b5476d1a3e25d7b9a
+worktree_head=259791e33667eccdebf741d3d3f7ffdf54b77a09
