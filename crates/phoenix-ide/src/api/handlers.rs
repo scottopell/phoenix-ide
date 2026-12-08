@@ -34,8 +34,8 @@ use super::types::{
     AcceptedMessageDisposition, AcceptedMessageReconciliation, AccessPlanStatusApi,
     AttachmentUploadResponse, CancelResponse, ChatRequest, ChatResponse, CodeSearchEntry,
     CodeSearchQuery, CodeSearchResponse, ConflictErrorResponse, ConnectivityCheckResponse,
-    ConnectivityCheckStatus, ContinueConversationRequest, ContinueConversationResponse,
-    ConversationListResponse, ConversationMessageRangeResponse, ConversationMessageSliceResponse,
+    ContinueConversationRequest, ContinueConversationResponse, ConversationListResponse,
+    ConversationMessageRangeResponse, ConversationMessageSliceResponse,
     ConversationMessagesAroundResponse, ConversationResponse, ConversationRouteResponse,
     ConversationSearchQuery, ConversationSearchResponse, ConversationWithMessagesResponse,
     CreateConversationRequest, CreateProductConversationRequest, CredentialStatusApi,
@@ -8404,19 +8404,14 @@ async fn check_plan_connectivity(
             .into_response();
     }
     let response = match state.llm_registry.connectivity_checker_for_plan(&plan) {
-        None => ConnectivityCheckResponse {
-            status: ConnectivityCheckStatus::NotConfigured,
-            message: None,
-        },
+        None => ConnectivityCheckResponse::NotConfigured,
         Some(checker) => match checker.check(phoenix_llm::CheckFreshness::Fresh).await {
-            phoenix_llm::ProbeOutcome::Reachable => ConnectivityCheckResponse {
-                status: ConnectivityCheckStatus::Reachable,
-                message: None,
-            },
-            phoenix_llm::ProbeOutcome::Unreachable(failure) => ConnectivityCheckResponse {
-                status: ConnectivityCheckStatus::Unreachable,
-                message: Some(checker.user_message(&failure)),
-            },
+            phoenix_llm::ProbeOutcome::Reachable => ConnectivityCheckResponse::Reachable,
+            phoenix_llm::ProbeOutcome::Unreachable(failure) => {
+                ConnectivityCheckResponse::Unreachable {
+                    message: checker.user_message(&failure),
+                }
+            }
         },
     };
     Json(response).into_response()
@@ -16426,10 +16421,7 @@ default = ["down", "up", "plain"]
 
         let (status, body) = connectivity_check(&state, "up").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            serde_json::json!({ "status": "reachable", "message": null })
-        );
+        assert_eq!(body, serde_json::json!({ "status": "reachable" }));
 
         let (status, body) = connectivity_check(&state, "down").await;
         assert_eq!(status, StatusCode::OK);
@@ -16440,10 +16432,7 @@ default = ["down", "up", "plain"]
 
         let (status, body) = connectivity_check(&state, "plain").await;
         assert_eq!(status, StatusCode::OK);
-        assert_eq!(
-            body,
-            serde_json::json!({ "status": "not_configured", "message": null })
-        );
+        assert_eq!(body, serde_json::json!({ "status": "not_configured" }));
 
         let (status, _) = connectivity_check(&state, "missing").await;
         assert_eq!(status, StatusCode::NOT_FOUND);
