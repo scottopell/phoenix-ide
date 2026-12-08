@@ -1111,8 +1111,11 @@ THE SYSTEM SHALL move accessibility focus to the chip, or to the composer when
 no annotations remain, without scrolling the transcript
 
 WHEN the user requests a jump to a passage
-THE SYSTEM SHALL close the sheet only if the passage is found
-AND otherwise keep it open and explain that the passage is unavailable
+THE SYSTEM SHALL close the sheet only if the passage is found and the transcript
+draws it
+AND otherwise keep it open and explain why the passage is unavailable: that it
+is no longer in the conversation, or that it is in a part of a table that is not
+shown
 
 WHEN an annotation's quotation no longer matches the text at its anchor, or its
 message is not present

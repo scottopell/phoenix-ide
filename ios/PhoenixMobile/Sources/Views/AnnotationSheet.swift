@@ -68,9 +68,9 @@ struct AnnotationSheet: View {
     @Bindable var draft: ComposerDraft
     /// Whether notes can be changed: the conversation accepts chat.
     let isEditable: Bool
-    /// Asks to bring a passage into view. False, with the sheet left open, when the
-    /// passage is not in the transcript.
-    let jump: (DraftTextAnchor, Int) -> Bool
+    /// Asks to bring a passage into view. Where it is not drawn, the sheet is left open
+    /// and says why.
+    let jump: (DraftTextAnchor, Int) -> PassagePlace
     /// The annotations whose passages are set apart while the sheet is shown.
     @Binding var emphasized: Set<Int>
     let close: () -> Void
@@ -78,7 +78,7 @@ struct AnnotationSheet: View {
     @State private var rows: [AnnotationSheetRow] = []
     @State private var path: [Int] = []
     @State private var visible: Set<Int> = []
-    @State private var unavailable: Int?
+    @State private var unavailable: (number: Int, why: String)?
     /// Each live row's height, so that its placeholder keeps its place exactly.
     @State private var rowHeights: [Int: CGFloat] = [:]
     @AccessibilityFocusState private var focus: Focus?
@@ -104,7 +104,7 @@ struct AnnotationSheet: View {
                     if let row = rows.first(where: { $0.number == number }) {
                         AnnotationDetail(
                             draft: draft, row: row, isEditable: isEditable && row.state == .editable,
-                            unavailable: unavailable == number,
+                            unavailable: unavailable?.number == number ? unavailable?.why : nil,
                             jump: { tryJump(row) },
                             remove: {
                                 draft.removeAnnotation(number: number)
@@ -194,8 +194,8 @@ struct AnnotationSheet: View {
                                     .font(.caption.weight(.medium))
                                     .foregroundStyle(.orange)
                             }
-                            if unavailable == row.number {
-                                Text("This passage is no longer in the conversation.")
+                            if let unavailable, unavailable.number == row.number {
+                                Text(unavailable.why)
                                     .font(.caption)
                                     .foregroundStyle(.red)
                             }
@@ -245,11 +245,11 @@ struct AnnotationSheet: View {
     }
 
     private func tryJump(_ row: AnnotationSheetRow) {
-        if jump(row.anchor, row.number) {
-            unavailable = nil
+        if let why = jump(row.anchor, row.number).unavailable {
+            unavailable = (row.number, why)
+            AccessibilityNotification.Announcement("Note \(row.number): \(why)").post()
         } else {
-            unavailable = row.number
-            AccessibilityNotification.Announcement("The passage of note \(row.number) is no longer in the conversation").post()
+            unavailable = nil
         }
     }
 
@@ -267,7 +267,8 @@ struct AnnotationDetail: View {
     @Bindable var draft: ComposerDraft
     let row: AnnotationSheetRow
     let isEditable: Bool
-    let unavailable: Bool
+    /// Why Jump could not show the passage, once it was asked to.
+    let unavailable: String?
     let jump: () -> Void
     let remove: () -> Void
 
@@ -282,8 +283,8 @@ struct AnnotationDetail: View {
                         .frame(minHeight: 44)
                 }
                 .accessibilityIdentifier("annotation.jump")
-                if unavailable {
-                    Text("This passage is no longer in the conversation.")
+                if let unavailable {
+                    Text(unavailable)
                         .font(.caption)
                         .foregroundStyle(.red)
                 }

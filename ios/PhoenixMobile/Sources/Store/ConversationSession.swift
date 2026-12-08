@@ -452,6 +452,24 @@ final class ConversationSession {
             in: MarkdownMessage.contents(AgentMessageView.texts(message.content)))
     }
 
+    /// Where an annotation's passage is: drawn in the transcript, in a part of a table
+    /// that the transcript does not draw at these metrics, or gone.
+    func passagePlace(_ anchor: DraftTextAnchor, _ metrics: MarkdownMetrics) -> PassagePlace {
+        guard findsPassage(anchor),
+              let message = messages.first(where: { $0.message_id == anchor.message_id })
+        else { return .gone }
+        let index = UInt32(clamping: anchor.block_index)
+        for content in MarkdownMessage.contents(AgentMessageView.texts(message.content)) {
+            for row in content.rows {
+                guard case .table(let table) = row.kind,
+                      table.rows.joined().contains(where: { $0.blockIndex == index })
+                else { continue }
+                return table.draws(blockIndex: index, upTo: anchor.utf16_end, metrics) ? .drawn : .notDrawn
+            }
+        }
+        return .drawn
+    }
+
     /// Whether an annotation's passage is still in the transcript: its agent message is
     /// here, and the text at its anchor is its quotation.
     func findsPassage(_ anchor: DraftTextAnchor) -> Bool {
@@ -1373,4 +1391,22 @@ final class ConversationSession {
 struct ToolUseRef: Equatable {
     var name: String
     var input: JSONValue?
+}
+
+/// Where an annotation's passage is, for Jump to passage.
+enum PassagePlace: Equatable {
+    case drawn
+    /// In a part of a table that the transcript does not draw.
+    case notDrawn
+    /// Its message is not here, or its text changed.
+    case gone
+
+    /// Why Jump cannot show it.
+    var unavailable: String? {
+        switch self {
+        case .drawn: nil
+        case .notDrawn: "This passage is in a part of the table that is not shown."
+        case .gone: "This passage is no longer in the conversation."
+        }
+    }
 }

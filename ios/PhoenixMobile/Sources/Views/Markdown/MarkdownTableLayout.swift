@@ -292,6 +292,13 @@ extension MarkdownTable {
             ? MarkdownTable(alignments: Array(alignments.prefix(columns)), rows: kept) : nil
     }
 
+    /// Whether the transcript draws a cell's text up to `end` (UTF-16): a table drawn in
+    /// part leaves out rows, columns and the ends of long cells.
+    func draws(blockIndex: UInt32, upTo end: Int, _ metrics: MarkdownMetrics) -> Bool {
+        guard let part = bounded(metrics) else { return true }
+        return part.rows.joined().contains { $0.blockIndex == blockIndex && $0.string.utf16.count >= end }
+    }
+
     /// What VoiceOver says before a body cell: its column's and its row's header.
     func label(row: Int, column: Int) -> String? {
         guard row > 0, let header = rows.first, header.indices.contains(column) else { return nil }

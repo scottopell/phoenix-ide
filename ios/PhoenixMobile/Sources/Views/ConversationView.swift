@@ -11,6 +11,9 @@ struct ConversationView: View {
     @State private var showsNotes = false
     @State private var jump: MarkdownJump?
     @State private var pendingJump: MarkdownJump?
+    /// What the transcript's tables are drawn at, which decides how much of one is drawn.
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
+    @Environment(\.legibilityWeight) private var legibilityWeight
     /// Notes whose passages are set apart: in the sheet, and after a jump while the chip
     /// has focus.
     @State private var emphasized: Set<Int> = []
@@ -75,9 +78,10 @@ struct ConversationView: View {
         session.draft.annotations.count + (session.draft.submission?.annotations.count ?? 0)
     }
 
-    /// Brings a note's passage into view and closes the sheet, if the passage is here.
-    private func jumpToPassage(_ anchor: DraftTextAnchor, number: Int) -> Bool {
-        guard session.findsPassage(anchor) else { return false }
+    /// Brings a note's passage into view and closes the sheet, if the passage is drawn.
+    private func jumpToPassage(_ anchor: DraftTextAnchor, number: Int) -> PassagePlace {
+        let place = session.passagePlace(anchor, MarkdownMetrics(dynamicTypeSize, legibility: legibilityWeight))
+        guard place == .drawn else { return place }
         session.revealPassage(anchor)
         // Once the sheet has closed: a Show all sheet may have to open for it.
         pendingJump = MarkdownJump(
@@ -85,7 +89,7 @@ struct ConversationView: View {
             range: NSRange(location: anchor.utf16_start, length: anchor.utf16_end - anchor.utf16_start))
         emphasized = [number]
         showsNotes = false
-        return true
+        return .drawn
     }
 
     /// Focus goes to the chip, or to the composer when no notes are left; the
