@@ -91,6 +91,7 @@ struct FixtureScenario: Identifiable {
         case patch
         case readFile = "read-file"
         case images
+        case subAgents = "subagents"
     }
 
     enum Payload {
@@ -134,6 +135,7 @@ struct FixtureScenario: Identifiable {
         .patchScenario,
         .readFileScenario,
         .imagesScenario,
+        .subAgentsScenario,
         .offlineScenario,
         .cachedScenario,
         .readOnlyScenario,
