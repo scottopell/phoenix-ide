@@ -97,7 +97,7 @@ targets:
     sources:
       - path: UITests
         excludes:
-          - PhoenixMobileFixtureUITests.swift
+          - "PhoenixMobileFixtureUITests*.swift"
     dependencies:
       - target: PhoenixMobile
     settings:
@@ -111,7 +111,7 @@ targets:
     sources:
       - path: UITests
         includes:
-          - PhoenixMobileFixtureUITests.swift
+          - "PhoenixMobileFixtureUITests*.swift"
     dependencies:
       - target: PhoenixMobile
     settings:
