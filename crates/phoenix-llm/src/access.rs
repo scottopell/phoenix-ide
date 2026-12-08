@@ -1154,16 +1154,14 @@ fn validate_probe(raw: RawProbe, plan_path: &str) -> Result<ConnectivityProbe, S
     })
 }
 
-fn validate_plan(
-    name: AccessPlanName,
-    raw: RawPlan,
+fn validate_filter(
+    include: Option<Vec<String>>,
+    exclude: Vec<String>,
+    path: &str,
     catalog: &[ModelSpec],
-) -> Result<DeclaredPlan, String> {
-    let path = format!("access.{name}");
-    let headers = validate_headers(raw.headers, &path)?;
-    let filter = ModelFilter {
-        include: raw
-            .include
+) -> Result<ModelFilter, String> {
+    Ok(ModelFilter {
+        include: include
             .map(|patterns| {
                 if patterns.is_empty() {
                     return Err(format!(
@@ -1180,8 +1178,18 @@ fn validate_plan(
                 Ok(include)
             })
             .transpose()?,
-        exclude: validate_patterns(raw.exclude, &format!("{path}.exclude"), catalog)?,
-    };
+        exclude: validate_patterns(exclude, &format!("{path}.exclude"), catalog)?,
+    })
+}
+
+fn validate_plan(
+    name: AccessPlanName,
+    raw: RawPlan,
+    catalog: &[ModelSpec],
+) -> Result<DeclaredPlan, String> {
+    let path = format!("access.{name}");
+    let headers = validate_headers(raw.headers, &path)?;
+    let filter = validate_filter(raw.include, raw.exclude, &path, catalog)?;
     let max_output_caps = validate_caps(raw.max_output_caps, &path, catalog)?;
     let connectivity_probe = raw
         .connectivity_probe
