@@ -1,0 +1,10 @@
+{
+  "kind": "audit reconstruction, not original guest report",
+  "source": "guest/baseline-candidate-kvm-evidence/kvm-cpu-probe-serial.log",
+  "source_sha256": "0a524037d36b7172341d713c3a8da73c6a1ba72ef96746b4edbf3fe5f061d272",
+  "prefix_line_1based": 835,
+  "prefix_rule": "after CANDIDATE_SEMANTIC_REPORT= and before first literal [ESC",
+  "suffix_line_1based": 864,
+  "suffix_rule": "whole line beginning atch\"], [190,",
+  "transform": "concatenate prefix and suffix, JSON parse; pretty-print separately; originals unchanged"
+}

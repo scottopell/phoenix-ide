@@ -1,0 +1,10 @@
+{
+  "spawning_parent": "synthetic-runtime-parent",
+  "successor": "synthetic-runtime-successor",
+  "child": "synthetic-runtime-child",
+  "prior_run": "synthetic-runtime-child",
+  "instruction": "Synthetic continuation instruction: return the marker result.",
+  "kickoff": "Synthetic successor parent kickoff marker.",
+  "result": "Synthetic accepted child result marker.",
+  "call_id": "synthetic-runtime-continue-call"
+}

@@ -87,7 +87,10 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [361](361_enforce-owner-browser-origin.md) | Enforce the owner browser origin at admission | Accepted | REQ-AUTH-012 |
 | [362](362_model-access-plans-separate-catalog-access-and-routing.md) | Model access plans separate catalog, access, and routing | Accepted | REQ-LLM-015, REQ-LLM-016, REQ-LLM-017, REQ-LLM-018, REQ-AG-012 |
 | [364](364_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
+| [367](367_qualify-published-linux-systemd-prefix65-to201.md) | Qualify the published Linux systemd prefix65-to-201 route as a sibling mode | Candidate/target selection superseded by ADR-366; body retained as history | REQ-PD-033, REQ-COMP-024 |
+| [366](366_replace-cpu-incompatible-rc38-with-exact-official-rc39.md) | Replace CPU-incompatible RC38 pins with exact official RC39 | Accepted; runtime qualification pending | REQ-PD-025/033, REQ-COMP-024 |
 | [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md) | Prune superseded built-in models and qualify GPT-6.2 Sol for parallel Work | Accepted | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
+
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -551,4 +554,8 @@ A model's catalog entry, the access plans that reach it, and the routing order b
 
 The instance-owned Coordinator home supplies one bounded live workflow playbook, independent of saved Authority and historical files: [363](363_coordinator-home-playbook-is-live-workflow-guidance.md), implementing REQ-GR-017.
 
+
+The exact published Linux systemd prefix65-to-202 sibling selection is governed by [ADR-366](366_replace-cpu-incompatible-rc38-with-exact-official-rc39.md), affecting REQ-PD-025/033 and REQ-COMP-024. It supersedes [ADR-367](367_qualify-published-linux-systemd-prefix65-to201.md)'s CPU-incompatible RC38/201 selection without broadening either fixed-128 route. ADR-367 remains immutable history; RC39 runtime qualification remains pending.
+
 Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and exact GPT-6.2 Sol is the only parallel Work parent after a live overlapping-Work probe: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md), implementing REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
+

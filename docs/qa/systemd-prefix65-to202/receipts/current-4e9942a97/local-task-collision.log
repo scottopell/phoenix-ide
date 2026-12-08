@@ -1,0 +1,4 @@
+✗ 1 task validation error(s) (taskmd unknown):
+  - duplicate task id 99014: 99014-p1-blocked--qualify-exact-systemd-prefix65-current-target.md, 99014-p1-done--prune-models-qualify-gpt-6-2-sol.md — run 'taskmd fix' to auto-renumber
+
+Run './dev.py tasks fix' to auto-fix (legacy IDs, duplicate IDs).

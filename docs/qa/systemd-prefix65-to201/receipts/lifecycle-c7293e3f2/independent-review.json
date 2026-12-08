@@ -1,0 +1,31 @@
+{
+  "scope": "Independent static receipt review, not a workflow pass or production admission",
+  "raw_inventory_entries": 78,
+  "raw_files_including_inventory": 79,
+  "raw_inventory_sha256": "7c64d3897815d247e90a640839476c58a882f0bbc38ed194b3648e8a54d2b139",
+  "before_after_all_files_equal": true,
+  "source_bindings_verified": {
+    "scripts/systemd_deploy_helper.py": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7",
+    "docs/qa/systemd-prefix65-to201/guest_lifecycle.py": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7",
+    "fixture65.py": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b",
+    "fixture65_close.py": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045",
+    "fixture65_failure.py": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019",
+    "rehearse.py": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c"
+  },
+  "candidate_manifest_source_files_verified": 26,
+  "terminal_report_count": 1,
+  "target_ledger_rows": 198,
+  "target_ledger_max_version": 201,
+  "target_ledger_absent_versions": [
+    99,
+    154,
+    157
+  ],
+  "initial_boot_id": "a1dfeeaf-32f9-4eae-83d2-636c20b47cfa",
+  "final_boot_id": "4e4c0b6e-f0e0-4442-9a7f-ad1766d6981f",
+  "supplemental_raw_sha256": {
+    "lifecycle-host-evidence.json": "a6d8478d2efdeac5501d8bd986d3cabe22f4722e6b7e82ab9a108aef7993af82",
+    "candidate-artifact-list.json": "4bc9ad7815bf8ef2f3683c9f32cc69793b9ce925aec7cb0d27b11b733048b5fa"
+  },
+  "retained_test_helper_reconstructed_sha256": "ddec2bd10c53470b3a4eac3feb841aa6f32e9a8b9af001eaeb13497c75237bda"
+}

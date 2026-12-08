@@ -30,6 +30,7 @@ entity DeployTransaction {
     backend: BackendKind
     kind: LocalHeadDeployment | PublishedReleaseDeployment
         | ProtectedSystemdReleaseDeployment | ProtectedSystemdPreparedDeployment
+        | ProtectedSystemdSchema65To202Deployment
     source_commit: String
     expected: RuntimeIdentity
     previous: RuntimeIdentity?
@@ -69,6 +70,14 @@ variant PublishedReleaseDeployment : DeployTransaction {
 
 -- REQ-PD-023–025 / REQ-COMP-014: a separate published-release mode, not prepared.
 variant ProtectedSystemdReleaseDeployment : DeployTransaction {
+    release_tag: String
+    controller_source_commit: String
+    controller_helper_hash: String
+    database_path: String
+}
+
+-- REQ-PD-033 / REQ-COMP-024: exact published 65-to-202 sibling qualification.
+variant ProtectedSystemdSchema65To202Deployment : DeployTransaction {
     release_tag: String
     controller_source_commit: String
     controller_helper_hash: String
@@ -220,18 +229,23 @@ rule PreserveRollbackFailure {
     ensures: active_claim_retained(transaction)
 }
 
--- Protected systemd helpers (REQ-PD-023–029 / REQ-COMP-014, REQ-COMP-016)
+-- Protected systemd helpers (REQ-PD-023–029, REQ-PD-033 / REQ-COMP-014,
+-- REQ-COMP-016, REQ-COMP-024)
 -- protected_systemd_deployment(transaction) -> Boolean
---   True only for ProtectedSystemdReleaseDeployment or
---   ProtectedSystemdPreparedDeployment.
+--   True only for ProtectedSystemdReleaseDeployment,
+--   ProtectedSystemdPreparedDeployment, or
+--   ProtectedSystemdSchema65To202Deployment.
 -- protected_systemd_preflight_valid(transaction) -> Boolean
 --   True for other kinds. ProtectedSystemdReleaseDeployment requires systemd on
 --   Linux x86_64 and the exact published tag/version/full commit/asset/hash/registry
---   bytes in REQ-PD-023. ProtectedSystemdPreparedDeployment instead requires the
---   exact candidate, Linux target, closed receipt/payload hashes and registry bytes
---   in REQ-PD-029, with receipt controller identity equal to the independently
---   selected different controller commit/helper hash and no release evidence.
---   Both require complete ordered registry prefix through65, existing predecessor,
+--   bytes in REQ-PD-023. ProtectedSystemdSchema65To202Deployment instead requires
+--   the exact published tag/version/commit/asset/hash and registry bytes in REQ-PD-033.
+--   ProtectedSystemdPreparedDeployment instead requires the exact candidate,
+--   Linux target, closed receipt/payload hashes and registry bytes in REQ-PD-029,
+--   with receipt controller identity equal to the independently selected different
+--   controller commit/helper hash and no release evidence. Each mode requires its
+--   separately selected different controller/helper identity. All require complete
+--   ordered source-registry prefix through65, existing predecessor,
 --   preserved installed env/service/socket/canonical DB path and absent live marker.
 --   Root staging binds both retained health URLs to exactly one preserved TCP
 --   ListenStream: bare port (IPv6), IPv4/bracketed IPv6 wildcard, or explicit
@@ -323,7 +337,9 @@ rule PreserveRollbackFailure {
 --   state. Retained manifest/controller/helper/rollback hashes and predecessor
 --   identity/config valid. Stop both units; resolve/probe lsof after stop;
 --   unavailable dependency stays stopped/fenced. Exclusive live DB integrity/FK
---   and exact source-prefix65 are required. Before a stopped snapshot exists,
+--   and the mode's exact source-prefix65 are required. Target ledger is mode-specific:
+--   the fixed registry128 for REQ-PD-023/029 and registry202 for REQ-PD-033. Before
+--   a stopped snapshot exists,
 --   normal pre-stop data writes are allowed; no stale preflight digest equality.
 --   Any present snapshot evidence must be complete/valid and its logical digest
 --   must equal live data. No snapshot replay. Prepared/no-disruption refuses;
@@ -332,8 +348,9 @@ rule PreserveRollbackFailure {
 --   Explicit recover-systemd-current request; exact retained candidate/controller/
 --   helper, matching claim and valid durable marker, intact inhibit and
 --   backup/rehearsal proofs, preserved configuration, exclusive inactive
---   service/socket with no DB/WAL/SHM users, complete ledger
---   exactly a same-registry prefix through65..128. No substitutions or restore.
+--   service/socket with no DB/WAL/SHM users, complete ledger exactly a same-registry
+--   prefix from 65 to the selected mode's target (128 for REQ-PD-023/029; 202 for
+--   REQ-PD-033). No substitutions or restore.
 -- systemd_staging_retirement_valid(transaction) -> Boolean
 --   Global lock excludes a live stager/activator; exact staging status shape has
 --   migration_started=false, exact owner/claim or no claim, absent irreversible
@@ -522,8 +539,9 @@ rule ProtectedSystemdForwardRecovery {
         -- After detailed retained-evidence and stopped-ledger admission, durably
         -- write activating with migration_started=true before either migration
         -- rerun or exact-target candidate startup authorization.
-        -- Rerun only the exact retained candidate on a same-registry prefix
-        -- through65..128; at exact target, skip rerun and verify target. Then
+        -- Rerun only the exact retained candidate on a same-registry prefix from
+        -- migration 65 through the selected mode's exact target; at exact target,
+        -- skip rerun and verify target. Then
         -- Remove matching persistent inhibits only immediately before exclusively
         -- verified exact-target candidate startup; reload and verify config.
         -- Then candidate-only startup, exact identity, durable publication/commit.

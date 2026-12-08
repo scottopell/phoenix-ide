@@ -18,9 +18,22 @@ justify renewed compatibility machinery.
 Linux REQ-COMP-014 and REQ-COMP-016 remain unchanged: exact protected systemd
 published/prepared candidates retain preserved configuration, pristine backup,
 isolated rehearsal, durable live marker, persistent both-unit inhibits and the
-specified candidate-only recovery. Ordinary Linux recovery is runtime-artifact
-rollback and does not restore a database or promise candidate-mutated data works
-with the predecessor. The in-app UI states this limitation explicitly.
+specified candidate-only recovery. REQ-COMP-024 pins only the official RC39
+prefix65-to-202 published sibling route, replacing the CPU-incompatible RC38
+201-target pins (ADR-366), not broadening either fixed-128 qualification.
+Official workflow run `47967451269`, attempt 2, success, source
+`259791e33667eccdebf741d3d3f7ffdf54b77a09`, tag `v0.13.2-rc.39`, payload
+and registry identities in REQ-PD-033, and the independent official ELF/debug
+pair are verified. The registry has exactly 199 entries spanning 1–202, holes
+99/154/157, terminal `(202, subagent_successor_parent_access)`; the deployment
+executive records the payload/debug digests and BuildID. Provenance is not
+execution evidence. No actual RC39 202-target migration, target-CPU execution,
+Linux systemd activation, or reboot results exist; REQ-COMP-024 is **not
+live-ready**. Historical RC38/macOS fixture evidence and source-level tests do
+not qualify this replacement. Ordinary Linux recovery is
+runtime-artifact rollback and does not restore a database or promise
+candidate-mutated data works with the predecessor. The in-app UI states this
+limitation explicitly.
 
 ## Requirement coverage
 
@@ -32,6 +45,7 @@ with the predecessor. The in-app UI states this limitation explicitly.
 | REQ-COMP-008 | Exact Kache 1.2.2 strict local-only selection is qualified on macOS arm64 (ADR-225) and Linux x86_64 (ADR-289); remote caching and other architectures remain outside its contract. The development doctor reports the effective request, read-only backend selection, executable, version, scope and fallback reasons without starting a daemon or leaving probe-created cache state. Runtime readiness is checked when Cargo starts; unusable explicit selections fail actionably and `RUSTC_WRAPPER` remains authoritative. |
 | REQ-COMP-012/013/015/017/018/019 | Withdrawn macOS qualifications; IDs reserved |
 | REQ-COMP-014/016 | Existing exact protected Linux systemd qualification remains active |
+| REQ-COMP-024 | Exact RC39 identity and eight no-AVX disposable migration/systemd/reboot/recovery cases verified in run47980601645; full successor-runtime/retry/refusal and separate host gates pending; not live-ready |
 | REQ-COMP-020 | Goals lineage validation remains candidate-owned; see below |
 | REQ-COMP-022 | Exact canonical 158-high post-129 tail with only migration 156 absent is admitted for ordinary forward migration; every other post-129 registered-predecessor gap remains rejected |
 

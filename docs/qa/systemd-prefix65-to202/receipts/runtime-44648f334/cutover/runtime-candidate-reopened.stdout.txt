@@ -1,0 +1,98 @@
+{"timestamp":"2026-12-08T07:19:31.959068Z","level":"INFO","fields":{"message":"Startup phase started","phase":"process_setup"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.959251Z","level":"DEBUG","fields":{"message":"lifetime maximum RSS, host pressure and SQLite codes have no supported recorder source","code":"recorder_metric_gap"},"target":"phoenix_ide::resource_flight_recorder::sampling"}
+{"timestamp":"2026-12-08T07:19:31.963844Z","level":"INFO","fields":{"message":"Phoenix IDE starting","exe":"/root/qa-inputs/candidate-binary","pid":2093,"mode":"development","git_sha":"259791e33667eccdebf741d3d3f7ffdf54b77a09","version":"0.13.2-rc.39"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:31.963891Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"process_setup","duration_ms":4},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.963900Z","level":"INFO","fields":{"message":"Startup phase started","phase":"extract_builtin_skills"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.970414Z","level":"INFO","fields":{"message":"extracted built-in skills","path":"/var/lib/phoenix-prefix65-qa/runtime/home/.phoenix-ide/builtin-skills"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:31.970442Z","level":"INFO","fields":{"message":"Opening database","path":"/var/lib/phoenix-prefix65-qa/runtime/runtime.sqlite"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:31.970455Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"extract_builtin_skills","duration_ms":6},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.970465Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.975676Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database/connect_and_configure_pool"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.988582Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database/connect_and_configure_pool","duration_ms":12},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:31.988640Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database/lineage_preflight"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.018936Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database/lineage_preflight","duration_ms":30},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.018967Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database/base_schema"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.019697Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database/base_schema","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.019709Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database/backfill_typed_state"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.019932Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database/backfill_typed_state","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.019943Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database/legacy_schema_bootstrap"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.030546Z","level":"INFO","fields":{"message":"Startup phase started","phase":"open_database/legacy_schema_bootstrap/backfill_error_kind"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.030754Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database/legacy_schema_bootstrap/backfill_error_kind","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.031394Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database/legacy_schema_bootstrap","duration_ms":11},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.031458Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"open_database","duration_ms":60,"counts":"database_bytes=3424256 wal_bytes=1524432"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.031467Z","level":"INFO","fields":{"message":"Startup phase started","phase":"database_migrations"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.031476Z","level":"INFO","fields":{"message":"Startup phase started","phase":"database_migrations/lineage_preflight"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.038277Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"database_migrations/lineage_preflight","duration_ms":6},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.038619Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"database_migrations","duration_ms":7,"counts":"applied=0"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.038630Z","level":"INFO","fields":{"message":"Startup phase started","phase":"reconcile_worktree_identities"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.038923Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"reconcile_worktree_identities","duration_ms":0,"counts":"work_scopes=1"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.038933Z","level":"INFO","fields":{"message":"Startup phase started","phase":"restrict_database_permissions"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.039058Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"restrict_database_permissions","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.039066Z","level":"INFO","fields":{"message":"Startup phase started","phase":"coordinator_home"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040185Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"coordinator_home","duration_ms":1},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040199Z","level":"INFO","fields":{"message":"Startup phase started","phase":"clear_direct_turn_retirements"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040299Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"clear_direct_turn_retirements","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040307Z","level":"INFO","fields":{"message":"Startup phase started","phase":"load_terminal_obligations"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040680Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"load_terminal_obligations","duration_ms":0,"counts":"conversations=0"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040690Z","level":"INFO","fields":{"message":"Startup phase started","phase":"abandon_unactivated_sub_agent_batches"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.040964Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"abandon_unactivated_sub_agent_batches","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.041028Z","level":"INFO","fields":{"message":"Startup phase started","phase":"recover_conversation_state"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.041047Z","level":"INFO","fields":{"message":"Startup phase started","phase":"recover_conversation_state/materialize_in_flight_tool_rounds"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.041738Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"recover_conversation_state/materialize_in_flight_tool_rounds","duration_ms":0,"counts":"conversations=0"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.041751Z","level":"INFO","fields":{"message":"Startup phase started","phase":"recover_conversation_state/repair_orphaned_tool_use"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.042805Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"recover_conversation_state/repair_orphaned_tool_use","duration_ms":1,"counts":"conversations=5 conversations_scanned=5 full_pass=0 messages_scanned=7"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.042825Z","level":"INFO","fields":{"message":"Startup phase started","phase":"recover_conversation_state/reset_awaiting_recovery"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.042927Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"recover_conversation_state/reset_awaiting_recovery","duration_ms":0,"counts":"conversations=0"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.042937Z","level":"INFO","fields":{"message":"Startup phase started","phase":"recover_conversation_state/reset_restartable_conversations"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043292Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"recover_conversation_state/reset_restartable_conversations","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043304Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"recover_conversation_state","duration_ms":2},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043312Z","level":"INFO","fields":{"message":"Startup phase started","phase":"reconcile_worktrees"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043637Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"reconcile_worktrees","duration_ms":0,"counts":"terminalized=0"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043648Z","level":"INFO","fields":{"message":"Startup phase started","phase":"backfill_project_main_refs"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043777Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"backfill_project_main_refs","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043785Z","level":"INFO","fields":{"message":"Startup phase started","phase":"sweep_chain_qa"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043877Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"sweep_chain_qa","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.043884Z","level":"INFO","fields":{"message":"Startup phase started","phase":"llm_model_discovery"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.044055Z","level":"INFO","fields":{"message":"LLM registry initialized","models":"claude-fable-5-2, claude-haiku-4-5, claude-haiku-5-5, claude-opus-4-6, claude-opus-4-7, claude-opus-4-8, claude-opus-5-5, claude-sonnet-4-6, claude-sonnet-5, claude-sonnet-5-5","default":"claude-sonnet-5"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.044071Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"llm_model_discovery","duration_ms":0,"counts":"models=10"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.044079Z","level":"INFO","fields":{"message":"Startup phase started","phase":"platform_and_tmux_probe"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.045851Z","level":"INFO","fields":{"message":"Platform capability detected","platform":"None { details: \"Landlock available (Landlock V1, features: Basic filesystem access control); process isolation unavailable for Explore bash\" }"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.045906Z","level":"INFO","fields":{"message":"tmux binary detected on PATH; in-app terminals will attach to per-conversation tmux sessions"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.054279Z","level":"INFO","fields":{"message":"tmux version","version":"tmux 3.2a"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.054300Z","level":"WARN","fields":{"message":"tmux version below Phoenix's declared minimum (3.3); send-keys and other client-context commands may emit benign \"no current client\" warnings that agents misread as failures. Upgrade to tmux 3.3+.","version":"tmux 3.2a"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.054327Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"platform_and_tmux_probe","duration_ms":10},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054337Z","level":"INFO","fields":{"message":"Startup phase started","phase":"mcp_setup"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054546Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"mcp_setup","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054555Z","level":"INFO","fields":{"message":"Startup phase started","phase":"tls_and_listener_bind"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054564Z","level":"INFO","fields":{"message":"Resolved fallback bind address","fallback_addr":"127.0.0.1:19082"},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.054579Z","level":"DEBUG","fields":{"message":"Binding fresh listener (no socket activation)","addr":"127.0.0.1:19082"},"target":"phoenix_ide::hot_restart"}
+{"timestamp":"2026-12-08T07:19:32.054619Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"tls_and_listener_bind","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054627Z","level":"INFO","fields":{"message":"Startup phase started","phase":"deployment_config"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054663Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"deployment_config","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054671Z","level":"INFO","fields":{"message":"Startup phase started","phase":"build_runtime"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054732Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"build_runtime","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.054739Z","level":"INFO","fields":{"message":"Startup phase started","phase":"reconcile_continuations"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.055010Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"reconcile_continuations","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.055019Z","level":"INFO","fields":{"message":"Startup phase started","phase":"start_runtime_bridges"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.055033Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"start_runtime_bridges","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.055041Z","level":"INFO","fields":{"message":"Startup phase started","phase":"load_startup_obligations"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.055545Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"load_startup_obligations","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.055555Z","level":"INFO","fields":{"message":"Startup phase started","phase":"start_direct_turn_worker"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.094076Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"start_direct_turn_worker","duration_ms":38},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.094104Z","level":"INFO","fields":{"message":"Startup phase started","phase":"start_creation_worker"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.094781Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"start_creation_worker","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.094794Z","level":"INFO","fields":{"message":"Startup phase started","phase":"settle_persisted_llm_requests"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134514Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"settle_persisted_llm_requests","duration_ms":39},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134556Z","level":"INFO","fields":{"message":"Startup phase started","phase":"start_coordinator_scanner_and_index_reconcile"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134576Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"start_coordinator_scanner_and_index_reconcile","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134584Z","level":"INFO","fields":{"message":"Startup phase started","phase":"build_app_state"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134610Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"build_app_state","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134618Z","level":"INFO","fields":{"message":"Startup phase started","phase":"start_background_services"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134638Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"start_background_services","duration_ms":0},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.134645Z","level":"INFO","fields":{"message":"Startup phase started","phase":"build_router"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.144337Z","level":"INFO","fields":{"message":"Startup phase complete","phase":"build_router","duration_ms":9},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.144367Z","level":"INFO","fields":{"message":"Startup complete","total_ms":185,"phases":30,"slowest":"open_database=60ms settle_persisted_llm_requests=39ms start_direct_turn_worker=38ms open_database/lineage_preflight=30ms open_database/connect_and_configure_pool=12ms open_database/legacy_schema_bootstrap=11ms platform_and_tmux_probe=10ms build_router=9ms database_migrations=7ms database_migrations/lineage_preflight=6ms"},"target":"phoenix_ide::startup"}
+{"timestamp":"2026-12-08T07:19:32.144412Z","level":"INFO","fields":{"message":"Phoenix IDE server listening","addr":"127.0.0.1:19082","socket_activated":false},"target":"phoenix_ide"}
+{"timestamp":"2026-12-08T07:19:32.145383Z","level":"INFO","fields":{"message":"conversation retrieval index reconciled","indexed":0,"reindexed":0,"pruned":0},"target":"phoenix_ide::api"}
+{"timestamp":"2026-12-08T07:19:34.202909Z","level":"INFO","fields":{"message":"Shutting down (likely deploy or manual stop)","uptime_secs":2,"signal":"SIGTERM"},"target":"phoenix_ide::hot_restart"}
+{"timestamp":"2026-12-08T07:19:34.207508Z","level":"INFO","fields":{"message":"Graceful shutdown complete"},"target":"phoenix_ide::hot_restart"}

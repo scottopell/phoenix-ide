@@ -1,0 +1,13 @@
+{
+  "format": "phoenix-published202-hosted-summary-v1",
+  "status": "pending",
+  "full_qualification": false,
+  "published_lifecycle": true,
+  "noavx_exact_binary": true,
+  "successor_runtime_delivery": false,
+  "release_run": 47967451269,
+  "release_attempt": 2,
+  "release_binding_sha256": "c81760aaf607b9fe075d48ef251ded7819a669875ae1166765cd231eb5aa97da",
+  "runtime_blocker": "No integrated genuine201 benign parent/child/successor fixture with authentic migration provenance, candidate reopen/provider continuation, exact-origin retry deduplication and foreign/scope/archive refusal receipts. runtime_probe.py is component-only and cannot establish full qualification.",
+  "failures": []
+}

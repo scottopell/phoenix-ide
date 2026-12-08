@@ -1,0 +1,1 @@
+CANDIDATE_IDENTITY={"git_sha": "2da55e5c055614903922e43ead6c277839c1de60", "version": "0.13.2-rc.38"}

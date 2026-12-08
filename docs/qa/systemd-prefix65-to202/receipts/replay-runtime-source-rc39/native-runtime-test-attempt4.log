@@ -1,0 +1,67 @@
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+   Compiling phoenix-db v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-db)
+   Compiling phoenix_ide v0.13.2-rc.39 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-ide)
+warning: failed to parse serde attribute
+  | 
+  | deny_unknown_fields 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 05s
+     Running unittests src/lib.rs (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/target/debug/deps/phoenix_ide-fa9a8750faf69c3c)
+
+running 1 test
+test runtime::scope_liveness_tests::native_continuation_handler_replays_successor_origin_without_effects ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2755 filtered out; finished in 1.84s
+
+
+EXIT_STATUS=0

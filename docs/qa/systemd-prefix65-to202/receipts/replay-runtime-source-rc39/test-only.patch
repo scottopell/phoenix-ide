@@ -1,0 +1,323 @@
+diff --git i/crates/phoenix-ide/src/runtime.rs w/crates/phoenix-ide/src/runtime.rs
+index c73d33a7d..01cd76be9 100644
+--- i/crates/phoenix-ide/src/runtime.rs
++++ w/crates/phoenix-ide/src/runtime.rs
+@@ -738,6 +738,8 @@ pub struct RuntimeManager {
+     conversation_admissions: AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>,
+     subagent_dispatch: ConversationMutexGates,
+     #[cfg(test)]
++    subagent_run_kicks: std::sync::atomic::AtomicUsize,
++    #[cfg(test)]
+     runtime_materialization_panics: AsyncMutex<HashSet<String>>,
+     #[cfg(test)]
+     #[cfg(test)]
+@@ -2696,6 +2698,8 @@ impl RuntimeManager {
+             conversation_admissions: AsyncMutex::new(HashMap::new()),
+             subagent_dispatch: ConversationMutexGates::default(),
+             #[cfg(test)]
++            subagent_run_kicks: std::sync::atomic::AtomicUsize::new(0),
++            #[cfg(test)]
+             runtime_materialization_panics: AsyncMutex::new(HashSet::new()),
+             #[cfg(test)]
+             #[cfg(test)]
+@@ -5240,6 +5244,8 @@ impl RuntimeManager {
+         run_id: String,
+         parent_turn_link: opentelemetry::trace::SpanContext,
+     ) {
++        #[cfg(test)]
++        self.subagent_run_kicks.fetch_add(1, Ordering::Relaxed);
+         let manager = Arc::clone(self);
+         tokio::spawn(async move {
+             if let Err(error) = manager
+@@ -10875,6 +10881,246 @@ mod scope_liveness_tests {
+         (manager, parent, specs)
+     }
+ 
++    #[tokio::test]
++    #[allow(clippy::too_many_lines)]
++    async fn native_continuation_handler_replays_successor_origin_without_effects() {
++        use phoenix_core::domain::db_schema::ErrorKind;
++        use phoenix_core::domain::llm_types::ContentBlock;
++        use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall, ToolInput};
++
++        async fn durable_rows(db: &Database) -> Vec<(String, Vec<String>)> {
++            let tables: Vec<String> = sqlx::query_scalar(
++                "SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name",
++            )
++            .fetch_all(db.pool())
++            .await
++            .unwrap();
++            let mut snapshot = Vec::new();
++            for table in tables {
++                let columns: Vec<String> =
++                    sqlx::query_scalar("SELECT name FROM pragma_table_info(?1) ORDER BY cid")
++                        .bind(&table)
++                        .fetch_all(db.pool())
++                        .await
++                        .unwrap();
++                let quoted = columns
++                    .iter()
++                    .map(|column| format!("quote(\"{}\")", column.replace('"', "\"\"")))
++                    .collect::<Vec<_>>()
++                    .join(" || ',' || ");
++                let sql = format!(
++                    "SELECT {quoted} FROM \"{}\" ORDER BY 1",
++                    table.replace('"', "\"\"")
++                );
++                let rows = sqlx::query_scalar::<_, String>(sqlx::AssertSqlSafe(sql))
++                    .fetch_all(db.pool())
++                    .await
++                    .unwrap();
++                snapshot.push((table, rows));
++            }
++            snapshot
++        }
++
++        let child_id = "native-replay-child";
++        let (manager, predecessor, _) = cancellation_boundary_fixture(&[child_id]).await;
++        let db = manager.db();
++        let now = Utc::now();
++        let exhausted = ConvState::Failed {
++            error: "fixture turn budget exhausted".into(),
++            error_kind: ErrorKind::TurnLimitExhausted,
++        };
++        db.update_child_state_and_record_sub_agent_terminal(
++            child_id,
++            &exhausted,
++            now,
++            phoenix_db::SubAgentTerminalCause::TurnLimit,
++            now,
++        )
++        .await
++        .established()
++        .unwrap()
++        .unwrap();
++        db.accept_sub_agent_terminal(child_id, now).await.unwrap();
++        db.update_conversation_state(
++            &predecessor.id,
++            &ConvState::ContextExhausted {
++                summary: "handoff to successor".into(),
++            },
++        )
++        .await
++        .unwrap();
++        let phoenix_db::ContinueOutcome::Created(successor) =
++            db.continue_conversation(&predecessor.id).await.unwrap()
++        else {
++            panic!("fixture must create a successor");
++        };
++        assert!(db
++            .is_sub_agent_continuation_parent(&successor.id, child_id)
++            .await
++            .unwrap());
++        assert!(!db
++            .is_sub_agent_continuation_parent(&predecessor.id, child_id)
++            .await
++            .unwrap());
++        let invocation = phoenix_db::SubAgentSpawnInvocation {
++            parent_conversation_id: successor.id.clone(),
++            assistant_message_id: "successor-continue-assistant".into(),
++            tool_use_id: "successor-continue-call".into(),
++            batch_id: "native-replay-run".into(),
++        };
++        let input = ContinueSubagentInput {
++            child_id: child_id.into(),
++            after_run_id: child_id.into(),
++            additional_turns: 5,
++            instruction: Some("continue the assigned research".into()),
++        };
++        let assistant_blocks = vec![ContentBlock::ToolUse {
++            id: invocation.tool_use_id.clone(),
++            name: "continue_subagent".into(),
++            input: serde_json::to_value(&input).unwrap(),
++        }];
++        db.add_message(
++            &invocation.assistant_message_id,
++            &successor.id,
++            &crate::db::MessageContent::Agent(assistant_blocks.clone()),
++            None,
++            None,
++        )
++        .await
++        .unwrap();
++        db.update_conversation_state(
++            &successor.id,
++            &ConvState::ToolExecuting {
++                current_tool: ToolCall::new(
++                    &invocation.tool_use_id,
++                    ToolInput::ContinueSubagent(input.clone()),
++                ),
++                remaining_tools: vec![],
++                completed_results: vec![],
++                pending_sub_agents: vec![],
++                assistant_message: AssistantMessage::new(
++                    invocation.assistant_message_id.clone(),
++                    assistant_blocks,
++                    None,
++                    None,
++                ),
++            },
++        )
++        .await
++        .unwrap();
++        let (closure_tx, _closure_rx) = oneshot::channel();
++        let admission_control = Arc::new(NativeSpawnControl::new(invocation.clone(), closure_tx));
++        let mut admission_lifecycle =
++            native_spawn::NativeSpawnLifecycleOwner::new(Arc::clone(&admission_control));
++        let admission = manager
++            .admit_sub_agent_continuation(
++                &invocation,
++                &input,
++                successor.attached_work_scope_id.as_ref(),
++                false,
++                &mut admission_lifecycle,
++            )
++            .await
++            .unwrap();
++        assert!(!admission.replayed);
++        assert_eq!(admission.run_id, invocation.batch_id);
++        let messages = db.get_messages(child_id).await.unwrap();
++        assert_eq!(messages.len(), 2);
++        let instruction_id = format!("sub-agent-continuation:{}", admission.run_id);
++        assert_eq!(
++            messages
++                .iter()
++                .find(|message| message.message_id == instruction_id)
++                .unwrap()
++                .content,
++            crate::db::MessageContent::user("continue the assigned research"),
++        );
++
++        for terminal in [false, true] {
++            let expected_outcome = if terminal {
++                let now = Utc::now();
++                db.update_child_state_and_record_sub_agent_terminal(
++                    &admission.run_id,
++                    &exhausted,
++                    now,
++                    phoenix_db::SubAgentTerminalCause::BudgetExhausted,
++                    now,
++                )
++                .await
++                .established()
++                .unwrap()
++                .unwrap();
++                Some(SubAgentOutcome::BudgetExhausted {
++                    report: Some("fixture turn budget exhausted".into()),
++                })
++            } else {
++                None
++            };
++            for changed in [false, true] {
++                let before = durable_rows(db).await;
++                let mut retry = invocation.clone();
++                retry.batch_id = format!("unused-retry-{terminal}-{changed}");
++                let mut retry_input = input.clone();
++                if changed {
++                    retry_input.additional_turns += 1;
++                }
++                let (response_tx, response_rx) = oneshot::channel();
++                let (activation_tx, activation_rx) = oneshot::channel();
++                activation_tx.send(()).unwrap();
++                let (closure_tx, _closure_rx) = oneshot::channel();
++                let control = Arc::new(NativeSpawnControl::new(retry.clone(), closure_tx));
++                let issued = control.subscribe_issue_attempt();
++                manager
++                    .handle_continue_request(SubAgentSpawnRequest {
++                        invocation: retry.clone(),
++                        kind: SubAgentAdmissionKind::Continue(retry_input),
++                        parent_scope: successor.attached_work_scope_id.clone(),
++                        parallel_work_qualified: false,
++                        parent_turn_link: opentelemetry::trace::SpanContext::NONE,
++                        response_tx,
++                        activation_rx,
++                        control: Arc::clone(&control),
++                    })
++                    .await;
++                let receipt = response_rx.await.unwrap();
++                assert_eq!(receipt.invocation.parent_conversation_id, successor.id);
++                assert_eq!(
++                    receipt.invocation.assistant_message_id,
++                    invocation.assistant_message_id
++                );
++                assert_eq!(receipt.invocation.tool_use_id, invocation.tool_use_id);
++                assert_eq!(receipt.invocation.batch_id, retry.batch_id);
++                if changed {
++                    assert!(matches!(
++                        receipt.outcome,
++                        SubAgentAdmissionResponse::Rejected(error)
++                            if error.contains("already admitted with different arguments")
++                    ));
++                } else {
++                    let SubAgentAdmissionResponse::Continued {
++                        run_id,
++                        mode,
++                        replayed,
++                        outcome,
++                    } = receipt.outcome
++                    else {
++                        panic!("exact-origin replay must return Continued");
++                    };
++                    assert_eq!(run_id, admission.run_id);
++                    assert_eq!(mode, SubAgentMode::Explore);
++                    assert!(replayed);
++                    assert_eq!(outcome, expected_outcome);
++                }
++                assert_eq!(*issued.borrow(), None);
++                assert_eq!(control.activation_attempt_count(), 0);
++                assert!(control.is_closed());
++                assert_eq!(manager.subagent_run_kicks.load(Ordering::Relaxed), 0);
++                assert!(manager.runtimes.read().await.is_empty());
++                assert_eq!(durable_rows(db).await, before);
++            }
++        }
++    }
++
+     async fn insert_cancellation_boundary_handle(
+         manager: &RuntimeManager,
+         conversation_id: &str,
+diff --git i/crates/phoenix-ide/src/runtime/native_spawn.rs w/crates/phoenix-ide/src/runtime/native_spawn.rs
+index 91e8aa0e7..d1251d22c 100644
+--- i/crates/phoenix-ide/src/runtime/native_spawn.rs
++++ w/crates/phoenix-ide/src/runtime/native_spawn.rs
+@@ -22,6 +22,8 @@ pub struct NativeSpawnControl {
+     batch_admitted: tokio::sync::watch::Sender<bool>,
+     #[cfg(test)]
+     publications: std::sync::atomic::AtomicUsize,
++    #[cfg(test)]
++    activation_attempts: std::sync::atomic::AtomicUsize,
+ }
+ 
+ impl NativeSpawnControl {
+@@ -39,6 +41,8 @@ impl NativeSpawnControl {
+             batch_admitted: tokio::sync::watch::channel(false).0,
+             #[cfg(test)]
+             publications: std::sync::atomic::AtomicUsize::new(0),
++            #[cfg(test)]
++            activation_attempts: std::sync::atomic::AtomicUsize::new(0),
+         }
+     }
+ 
+@@ -109,6 +113,9 @@ impl NativeSpawnControl {
+     }
+ 
+     pub(super) fn try_activate(&self) -> bool {
++        #[cfg(test)]
++        self.activation_attempts
++            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+         let mut gate = self.gate.lock().expect("native spawn gate poisoned");
+         if self.cancellation.is_cancelled() || !matches!(*gate, NativeSpawnAdmissionGate::Issued(_))
+         {
+@@ -170,6 +177,12 @@ impl NativeSpawnControl {
+             NativeSpawnAdmissionGate::Closed
+         )
+     }
++    #[cfg(test)]
++    pub(super) fn activation_attempt_count(&self) -> usize {
++        self.activation_attempts
++            .load(std::sync::atomic::Ordering::Relaxed)
++    }
++
+     #[cfg(test)]
+     pub(super) fn publication_count(&self) -> usize {
+         self.publications.load(std::sync::atomic::Ordering::Relaxed)

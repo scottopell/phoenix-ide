@@ -1,0 +1,110 @@
+name: Qualify Linux baseline candidate
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    if: >-
+      (github.event_name == 'pull_request' &&
+       github.event.pull_request.head.ref == 'qualify/systemd-prefix65-to201') ||
+      (github.event_name == 'workflow_dispatch' &&
+       github.ref == 'refs/heads/qualify/systemd-prefix65-to201')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      CFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+      CXXFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+      CC_x86_64_unknown_linux_musl: x86_64-linux-musl-gcc
+      CARGO_PROFILE_RELEASE_MIN_DEBUG: limited
+      CARGO_PROFILE_RELEASE_MIN_STRIP: none
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.HEAD_SHA }}
+          persist-credentials: false
+          fetch-depth: 0
+      - name: Select private scratch outputs
+        run: |
+          echo "CARGO_TARGET_DIR=$RUNNER_TEMP/baseline-linux-target" >> "$GITHUB_ENV"
+          echo "CANDIDATE_DIR=$RUNNER_TEMP/baseline-linux-candidate" >> "$GITHUB_ENV"
+      - name: Verify exact clean source
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+          test -z "$(git status --porcelain)"
+      - name: Install musl compiler
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
+        with:
+          package_json_file: ui/package.json
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: 26
+      - uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable; source rust-toolchain.toml pins version
+      - name: Install and verify Rust target
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          rustup target list --installed | grep -Fx x86_64-unknown-linux-musl
+      - run: pnpm install --frozen-lockfile && pnpm run build
+        working-directory: ui
+      - name: Restore tracked UI placeholder and verify clean source
+        run: |
+          git restore ui/dist/.gitkeep
+          test -z "$(git status --porcelain)"
+      - name: Build and record qualification candidate (no deployment)
+        shell: bash
+        run: bash docs/qa/systemd-prefix65-to201/build_baseline_candidate.sh
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: baseline-linux-candidate-${{ env.HEAD_SHA }}
+          path: ${{ env.CANDIDATE_DIR }}/
+          if-no-files-found: error
+          retention-days: 14
+      - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
+      - name: Export authentic synthetic prefix65 input
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PHOENIX_PREFIX65_EVIDENCE: ${{ runner.temp }}/prefix65-candidate-host-evidence.json
+          PHOENIX_PREFIX65_GUEST_INPUT: ${{ runner.temp }}/prefix65-candidate-guest-input
+        run: uv run --script docs/qa/systemd-prefix65-to201/rehearse.py
+      - name: Verify baseline candidate migration in one isolated no-AVX KVM guest
+        env:
+          IMAGE_URL: https://cloud-images.ubuntu.com/releases/jammy/release-20261109/ubuntu-22.04-server-cloudimg-amd64.img
+          IMAGE_SHA256: 77d19e53656f87c95f1f6c6be59c789083b3f77fa08f9d88011ee04085c61f87
+          PHOENIX_BASELINE_CANDIDATE_DIR: ${{ runner.temp }}/baseline-linux-candidate
+          PHOENIX_BASELINE_EXPECTED_TIP: '202'
+        run: bash docs/qa/systemd-prefix65-to201/kvm_cpu_probe.sh "$RUNNER_TEMP/prefix65-candidate-guest-input" "$RUNNER_TEMP/baseline-candidate-kvm-evidence"
+      - name: Retain guest results (migration only, not protected lifecycle)
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: baseline-linux-guest-${{ env.HEAD_SHA }}
+          path: |
+            ${{ runner.temp }}/baseline-candidate-kvm-evidence/
+            ${{ runner.temp }}/prefix65-candidate-host-evidence.json
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Retain incomplete build diagnostics (not an admitted candidate)
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: baseline-linux-INCOMPLETE-${{ env.HEAD_SHA }}
+          path: |
+            ${{ runner.temp }}/baseline-linux-candidate/
+            ${{ runner.temp }}/baseline-text-hashes
+            ${{ runner.temp }}/baseline-sections
+            ${{ runner.temp }}/baseline-symbols
+            ${{ runner.temp }}/baseline-addresses
+            ${{ runner.temp }}/baseline-lines
+          if-no-files-found: warn
+          retention-days: 14

@@ -1,0 +1,1059 @@
+{
+  "bounded_component_verdict": "PASS",
+  "checks": {
+    "cases": [
+      {
+        "201_backup_sha256": "5e8112c6ca82e4ed43b8ec202455985c34210ce3dc04430c6b41688ee9b43d7c",
+        "access_rows_before": 0,
+        "case": "foreign",
+        "continuation_dispatch_intents_entire_table_unchanged": true,
+        "continuation_instructions": 0,
+        "entire_sub_agent_runs_table_unchanged": true,
+        "final_messages": 1,
+        "genuine201": {
+          "artifact_id": 16071325040,
+          "artifact_run": 47840947541,
+          "binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+          "database_sha256": "5cf2673e309ec41585663042802222e240d0a09fc65d166576c0924328c5ca70",
+          "evidence": [
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt"
+          ],
+          "source_commit": "2da55e5c055614903922e43ead6c277839c1de60"
+        },
+        "integrity_and_foreign_keys_ok": [
+          "201",
+          "before",
+          "settled"
+        ],
+        "ledger201_rows": 198,
+        "ledger201_tip": [
+          201,
+          "conversation_access_plan"
+        ],
+        "ledger202_rows": 199,
+        "ledger202_tip": [
+          202,
+          "subagent_successor_parent_access"
+        ],
+        "native_result": {
+          "content": "Sub-agent is not available to this parent",
+          "is_error": true,
+          "tool_use_id": "synthetic-runtime-continue-call"
+        },
+        "native_result_messages": 1,
+        "new_runs": 0,
+        "origin_tool_use_messages": 1,
+        "ownership_receipts": {
+          "first_ownership": {
+            "asset_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+            "pid": 1585,
+            "provider": "http://127.0.0.1:19081/v1/messages"
+          }
+        },
+        "parent": "synthetic-foreign-parent",
+        "parent_state": "idle",
+        "preservation": {
+          "conversations": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 35,
+            "rows": 3
+          },
+          "messages": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 17,
+            "rows": 6
+          },
+          "work_scopes": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 14,
+            "rows": 3
+          }
+        },
+        "provider_events": [
+          {
+            "event": "discovery",
+            "step": null
+          },
+          {
+            "event": "inference",
+            "step": 1
+          },
+          {
+            "event": "inference",
+            "step": 2
+          }
+        ],
+        "provider_native_result": {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "content": "Sub-agent is not available to this parent",
+          "is_error": true,
+          "tool_use_id": "synthetic-runtime-continue-call",
+          "type": "tool_result"
+        },
+        "snapshots_sha256": {
+          "before-runtime.sqlite": "4d6b58bdca4ad61f92bfe769d93d701c5b1fff328bcf2d848749e3b8d3150711",
+          "runtime201-before-fixture-seed.sqlite": "5e8112c6ca82e4ed43b8ec202455985c34210ce3dc04430c6b41688ee9b43d7c",
+          "settled.sqlite": "89626089b481165b847726b12980458957184278860767f920446ce15f17222b"
+        },
+        "status": "PASS",
+        "sub_agent_batches_entire_table_unchanged": true,
+        "variant_conversations": [
+          {
+            "archived": 0,
+            "id": "synthetic-foreign-parent",
+            "product_conversation_id": "synthetic-foreign-product",
+            "work_scope_id": "synthetic-other-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-child",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-parent",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          }
+        ]
+      },
+      {
+        "201_backup_sha256": "eb851c0225a0a8c1f305acf90cd90d6cd271bc66629d569fb7a9e05dfa1082b7",
+        "access_rows_before": 0,
+        "case": "scope",
+        "continuation_dispatch_intents_entire_table_unchanged": true,
+        "continuation_instructions": 0,
+        "entire_sub_agent_runs_table_unchanged": true,
+        "final_messages": 1,
+        "genuine201": {
+          "artifact_id": 16071325040,
+          "artifact_run": 47840947541,
+          "binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+          "database_sha256": "19e7f81f06ce172ac4dd154e240f0e0f868c47136d131b916a8bd37a66b0a3cd",
+          "evidence": [
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt"
+          ],
+          "source_commit": "2da55e5c055614903922e43ead6c277839c1de60"
+        },
+        "integrity_and_foreign_keys_ok": [
+          "201",
+          "before",
+          "settled"
+        ],
+        "ledger201_rows": 198,
+        "ledger201_tip": [
+          201,
+          "conversation_access_plan"
+        ],
+        "ledger202_rows": 199,
+        "ledger202_tip": [
+          202,
+          "subagent_successor_parent_access"
+        ],
+        "native_result": {
+          "content": "Sub-agent is not available to this parent",
+          "is_error": true,
+          "tool_use_id": "synthetic-runtime-continue-call"
+        },
+        "native_result_messages": 1,
+        "new_runs": 0,
+        "origin_tool_use_messages": 1,
+        "ownership_receipts": {
+          "first_ownership": {
+            "asset_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+            "pid": 1639,
+            "provider": "http://127.0.0.1:19081/v1/messages"
+          }
+        },
+        "parent": "synthetic-runtime-successor",
+        "parent_state": "idle",
+        "preservation": {
+          "conversations": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 35,
+            "rows": 3
+          },
+          "messages": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 17,
+            "rows": 6
+          },
+          "work_scopes": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 14,
+            "rows": 3
+          }
+        },
+        "provider_events": [
+          {
+            "event": "discovery",
+            "step": null
+          },
+          {
+            "event": "inference",
+            "step": 1
+          },
+          {
+            "event": "inference",
+            "step": 2
+          }
+        ],
+        "provider_native_result": {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "content": "Sub-agent is not available to this parent",
+          "is_error": true,
+          "tool_use_id": "synthetic-runtime-continue-call",
+          "type": "tool_result"
+        },
+        "snapshots_sha256": {
+          "before-runtime.sqlite": "ef659f02058d872419d75db41e3322e5e8ff87e07a7b8e3a4452681ee2317e28",
+          "runtime201-before-fixture-seed.sqlite": "eb851c0225a0a8c1f305acf90cd90d6cd271bc66629d569fb7a9e05dfa1082b7",
+          "settled.sqlite": "f3c810c7e885a21ce8563a0cc45a7b8fc6b36f177d48efedfcb7df7a2ec9ac57"
+        },
+        "status": "PASS",
+        "sub_agent_batches_entire_table_unchanged": true,
+        "variant_conversations": [
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-child",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-parent",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-successor",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-other-scope"
+          }
+        ]
+      },
+      {
+        "201_backup_sha256": "683af87bcb2b6de308db2f9b29c99bf17962ce4b1fb8504685db29f7846173cf",
+        "access_rows_before": 0,
+        "case": "archive",
+        "continuation_dispatch_intents_entire_table_unchanged": true,
+        "continuation_instructions": 0,
+        "entire_sub_agent_runs_table_unchanged": true,
+        "final_messages": 1,
+        "genuine201": {
+          "artifact_id": 16071325040,
+          "artifact_run": 47840947541,
+          "binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+          "database_sha256": "08bf9566ccaa3570e31786de9afb1909cbbdc1fde033ef4d618258850f422d30",
+          "evidence": [
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt"
+          ],
+          "source_commit": "2da55e5c055614903922e43ead6c277839c1de60"
+        },
+        "integrity_and_foreign_keys_ok": [
+          "201",
+          "before",
+          "settled"
+        ],
+        "ledger201_rows": 198,
+        "ledger201_tip": [
+          201,
+          "conversation_access_plan"
+        ],
+        "ledger202_rows": 199,
+        "ledger202_tip": [
+          202,
+          "subagent_successor_parent_access"
+        ],
+        "native_result": {
+          "content": "Sub-agent is not available to this parent",
+          "is_error": true,
+          "tool_use_id": "synthetic-runtime-continue-call"
+        },
+        "native_result_messages": 1,
+        "new_runs": 0,
+        "origin_tool_use_messages": 1,
+        "ownership_receipts": {
+          "first_ownership": {
+            "asset_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+            "pid": 1692,
+            "provider": "http://127.0.0.1:19081/v1/messages"
+          }
+        },
+        "parent": "synthetic-runtime-successor",
+        "parent_state": "idle",
+        "preservation": {
+          "conversations": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 35,
+            "rows": 3
+          },
+          "messages": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 17,
+            "rows": 6
+          },
+          "work_scopes": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 14,
+            "rows": 3
+          }
+        },
+        "provider_events": [
+          {
+            "event": "discovery",
+            "step": null
+          },
+          {
+            "event": "inference",
+            "step": 1
+          },
+          {
+            "event": "inference",
+            "step": 2
+          }
+        ],
+        "provider_native_result": {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "content": "Sub-agent is not available to this parent",
+          "is_error": true,
+          "tool_use_id": "synthetic-runtime-continue-call",
+          "type": "tool_result"
+        },
+        "snapshots_sha256": {
+          "before-runtime.sqlite": "8e41555ab661221b6e143489dfb2bd8cd4d0fce9939a730f84fa019b8b17e780",
+          "runtime201-before-fixture-seed.sqlite": "683af87bcb2b6de308db2f9b29c99bf17962ce4b1fb8504685db29f7846173cf",
+          "settled.sqlite": "9a2e3fdf450af0f3d35454ad17bcaf6ee4295d2b7dbf83929d6fb4422efb6030"
+        },
+        "status": "PASS",
+        "sub_agent_batches_entire_table_unchanged": true,
+        "variant_conversations": [
+          {
+            "archived": 1,
+            "id": "synthetic-runtime-child",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-parent",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-successor",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          }
+        ]
+      },
+      {
+        "201_backup_sha256": "c9ab694438d7f83c0636d577324d6d8415e18fd8154985d7824f682e1d739d55",
+        "access_rows_before": 1,
+        "case": "restart",
+        "child_inference_requests": 1,
+        "child_request_sha256": "9704e566c72cc57b7bb657d6f2d3e04cbab5a7027d9709c2256c91524cea5a1a",
+        "child_state_at_barrier": "llm_requesting",
+        "claim_limit": "One retained dispatch claim and one child provider request; no post-reopen child redispatch observed. This is not a universal exactly-once-dispatch proof or an exact-origin tool-call replay.",
+        "continuation_instructions": 1,
+        "dispatch_claim_identical_after_reopen": true,
+        "final_messages": 1,
+        "genuine201": {
+          "artifact_id": 16071325040,
+          "artifact_run": 47840947541,
+          "binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+          "database_sha256": "59b4ccb7c0cd51140027f42c56df2e05dbc3bfb05f46ba8fbd21b188581185f4",
+          "evidence": [
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+            "/root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt"
+          ],
+          "source_commit": "2da55e5c055614903922e43ead6c277839c1de60"
+        },
+        "inflight_run": {
+          "batch_id": "continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call",
+          "cancellation_cause": null,
+          "cancellation_requested_at_unix_micros": null,
+          "child_conversation_id": "synthetic-runtime-child",
+          "execution_authority": "read_only",
+          "initial_dispatch_claimed_at_unix_micros": 1796720049374415,
+          "instruction_supplied": 1,
+          "max_turns": 1,
+          "ordinal": 0,
+          "parent_accepted_at_unix_micros": null,
+          "predecessor_run_id": "synthetic-runtime-child",
+          "run_id": "continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call",
+          "superseded_terminal_state": null,
+          "terminal_at_unix_micros": null,
+          "terminal_cause": null,
+          "timeout_millis": 1000
+        },
+        "inflight_sha256": "5fb57d5ff7ea6f648ee446da6d5e92790c6bd4cc12c8dbb43ff6b7055062371e",
+        "instruction": {
+          "content": "{\"text\":\"Synthetic continuation instruction: return the marker result.\"}",
+          "message_id": "sub-agent-continuation:continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call"
+        },
+        "integrity_and_foreign_keys_ok": [
+          "201",
+          "before",
+          "settled"
+        ],
+        "interruption_receipt": {
+          "response_released_before_kill": false,
+          "returncode": -9,
+          "signal": "SIGKILL"
+        },
+        "ledger201_rows": 198,
+        "ledger201_tip": [
+          201,
+          "conversation_access_plan"
+        ],
+        "ledger202_rows": 199,
+        "ledger202_tip": [
+          202,
+          "subagent_successor_parent_access"
+        ],
+        "native_result": {
+          "content": "Child: synthetic-runtime-child\nRun: continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call\nFailed: Sub-agent interrupted by server restart",
+          "is_error": false,
+          "tool_use_id": "synthetic-runtime-continue-call"
+        },
+        "native_result_messages": 1,
+        "new_runs": 1,
+        "origin_batch": {
+          "admitted_at_unix_micros": 1796720049365878,
+          "batch_id": "continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call",
+          "origin_assistant_message_id": "8442b92b-3344-41ab-ae52-58c10e776759",
+          "origin_tool_use_id": "synthetic-runtime-continue-call",
+          "parallel_work_qualified": 0,
+          "parent_conversation_id": "synthetic-runtime-successor"
+        },
+        "origin_tool_use_messages": 1,
+        "ownership_receipts": {
+          "first_ownership": {
+            "asset_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+            "pid": 1744,
+            "provider": "http://127.0.0.1:19081/v1/messages"
+          },
+          "prekill_ownership": {
+            "asset_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+            "pid": 1744,
+            "provider": "http://127.0.0.1:19081/v1/messages"
+          },
+          "reopened_ownership": {
+            "asset_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+            "pid": 1769,
+            "provider": "http://127.0.0.1:19081/v1/messages"
+          }
+        },
+        "parent": "synthetic-runtime-successor",
+        "parent_state": "idle",
+        "preservation": {
+          "conversations": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 35,
+            "rows": 3
+          },
+          "messages": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 17,
+            "rows": 6
+          },
+          "work_scopes": {
+            "all_original_rows_identical_in_before_and_settled": true,
+            "columns": 14,
+            "rows": 3
+          }
+        },
+        "provider_events": [
+          {
+            "event": "discovery",
+            "step": null
+          },
+          {
+            "event": "inference",
+            "step": 1
+          },
+          {
+            "event": "inference",
+            "step": 2
+          },
+          {
+            "event": "child_barrier_entered",
+            "step": 2
+          },
+          {
+            "event": "discovery",
+            "step": null
+          },
+          {
+            "event": "inference",
+            "step": 3
+          }
+        ],
+        "provider_native_result": {
+          "cache_control": {
+            "type": "ephemeral"
+          },
+          "content": "Child: synthetic-runtime-child\nRun: continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call\nFailed: Sub-agent interrupted by server restart",
+          "is_error": false,
+          "tool_use_id": "synthetic-runtime-continue-call",
+          "type": "tool_result"
+        },
+        "settled_run": {
+          "batch_id": "continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call",
+          "cancellation_cause": null,
+          "cancellation_requested_at_unix_micros": null,
+          "child_conversation_id": "synthetic-runtime-child",
+          "execution_authority": "read_only",
+          "initial_dispatch_claimed_at_unix_micros": 1796720049374415,
+          "instruction_supplied": 1,
+          "max_turns": 1,
+          "ordinal": 0,
+          "parent_accepted_at_unix_micros": 1796720049633579,
+          "predecessor_run_id": "synthetic-runtime-child",
+          "run_id": "continued-run:tool-result:36:8442b92b-3344-41ab-ae52-58c10e776759:synthetic-runtime-continue-call",
+          "superseded_terminal_state": null,
+          "terminal_at_unix_micros": 1796720049633579,
+          "terminal_cause": "runtime_failure",
+          "timeout_millis": 1000
+        },
+        "snapshots_sha256": {
+          "before-runtime.sqlite": "144b2d106433c8008ca6b18db3798706ff92b49e76b117da03d087d47613a3f1",
+          "runtime201-before-fixture-seed.sqlite": "c9ab694438d7f83c0636d577324d6d8415e18fd8154985d7824f682e1d739d55",
+          "settled.sqlite": "1694c39f845cbf14e7b39ccf7464a50f8ad92324432d776677a474d83d35c792"
+        },
+        "status": "PASS",
+        "variant_conversations": [
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-child",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-parent",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          },
+          {
+            "archived": 0,
+            "id": "synthetic-runtime-successor",
+            "product_conversation_id": "synthetic-runtime-product",
+            "work_scope_id": "synthetic-runtime-work-scope"
+          }
+        ]
+      }
+    ],
+    "exact_source_closure": {
+      "all_archive_files_match_exact_git_blobs": [
+        {
+          "git_blob_oid": "2acb84d9ef2da07dcea1bbdccf4af41aaf30abe1",
+          "path": ".github/workflows/qualify-systemd-lifecycle.yml",
+          "sha256": "f6fa22e94924891a00f5963d1eba7eb594b52506807665202cd49f46ef95772a"
+        },
+        {
+          "git_blob_oid": "7d38e6bdffc4841f38475c5d56311b1995ac1639",
+          "path": "docs/qa/systemd-prefix65-to201/fixture65.py",
+          "sha256": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b"
+        },
+        {
+          "git_blob_oid": "162f03e572067b217d16f9b8f5bf915bc173850e",
+          "path": "docs/qa/systemd-prefix65-to201/fixture65_close.py",
+          "sha256": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045"
+        },
+        {
+          "git_blob_oid": "0ccc6416422caf83de4148bf7aafe255e1cfa30d",
+          "path": "docs/qa/systemd-prefix65-to201/fixture65_failure.py",
+          "sha256": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019"
+        },
+        {
+          "git_blob_oid": "10c34c7c4554b4f314b78946c75c7a498d4fc450",
+          "path": "docs/qa/systemd-prefix65-to201/guest_candidate_validate.py",
+          "sha256": "8cb6535726240e84ed796141aab6f16041db0cdf03f1c9422741c50249c5dfd8"
+        },
+        {
+          "git_blob_oid": "e9bd69db5a48be2cb8cde0ff780b18405fbc22fd",
+          "path": "docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+          "sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7"
+        },
+        {
+          "git_blob_oid": "5d91b2e9093f22354e5b82c06a0b69d978f65aac",
+          "path": "docs/qa/systemd-prefix65-to201/guest_socket_probe.py",
+          "sha256": "7270f538139e424a6e4fa49458489a73c7f0f7b461341098dd5fba6de4a3f9ed"
+        },
+        {
+          "git_blob_oid": "90208ca92080397e4e87d32e0cb11585669dfee5",
+          "path": "docs/qa/systemd-prefix65-to201/kvm_preflight.py",
+          "sha256": "c5bba83ac07ff07b03b5497cf41c2361bc04c7b56dad883e6696a6125474c989"
+        },
+        {
+          "git_blob_oid": "96f9b61a92d5a5b954950b028d9143fe48a0aed0",
+          "path": "docs/qa/systemd-prefix65-to201/rehearse.py",
+          "sha256": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c"
+        },
+        {
+          "git_blob_oid": "e7fc92aebdcc06f61c2e39b0b01ca7bc41522aaf",
+          "path": "docs/qa/systemd-prefix65-to202/binding.py",
+          "sha256": "5da05feec159255b67a3750c10164f10035b8dcdf5079ffb3d56c99a1e2e70a7"
+        },
+        {
+          "git_blob_oid": "fd2b4ae181a858efbb50ceebd2d6c18dcbdca747",
+          "path": "docs/qa/systemd-prefix65-to202/followup_hosted.py",
+          "sha256": "08446f9a7a66606b47c34d4db19a92dbdbbd81574f08642c0027078e8306aae7"
+        },
+        {
+          "git_blob_oid": "7b457d34d1cbb3e445978b83c37e76b7b53f29ca",
+          "path": "docs/qa/systemd-prefix65-to202/guest_lifecycle.py",
+          "sha256": "6aa3554ba23aba24872bba9faf5f0bdc7c0efc4b07eda729f28d16d755b51afa"
+        },
+        {
+          "git_blob_oid": "cf9859ba4cee6530ad6a007c0ee529d40983e7b5",
+          "path": "docs/qa/systemd-prefix65-to202/hosted.py",
+          "sha256": "c56932d1cb40da79b09e8ce32960acccaabc95cc8038187b9f2ebb86d243c7fa"
+        },
+        {
+          "git_blob_oid": "096e57e35165d688acedab56df1df0457db2b48a",
+          "path": "docs/qa/systemd-prefix65-to202/prepare.py",
+          "sha256": "fc0684d16c2008c9f1c1587ed2e32304b7fd494d28478ea54d8feb600f2d9a09"
+        },
+        {
+          "git_blob_oid": "0bdeafbac032542610b9d7b8d3e3dcfd2ee2f111",
+          "path": "docs/qa/systemd-prefix65-to202/release-binding.json",
+          "sha256": "c81760aaf607b9fe075d48ef251ded7819a669875ae1166765cd231eb5aa97da"
+        },
+        {
+          "git_blob_oid": "b1bccdbbcc3b4653fc488456b18c98c019e5f6c1",
+          "path": "docs/qa/systemd-prefix65-to202/runtime-plan.json",
+          "sha256": "238588e9551c4388844a0e1dc8c7cbb6b71768012631f9160f403618e2f95e5e"
+        },
+        {
+          "git_blob_oid": "ff95a21de16bc6e344547c864cedfcb3b8be900e",
+          "path": "docs/qa/systemd-prefix65-to202/runtime_fixture.sql",
+          "sha256": "9abe8f40788a0bd42349103457f8a4ee3d58fee90579977d21606b6d76e5bb92"
+        },
+        {
+          "git_blob_oid": "dfcba3d208fcc267f6372121a7f81297d63e5c72",
+          "path": "docs/qa/systemd-prefix65-to202/runtime_followup.py",
+          "sha256": "8f89011ce6bd08d1954cac65936b1b107d76f66f3485ddbffd6880a861a1cd32"
+        },
+        {
+          "git_blob_oid": "1ed63964c0a0fb3c0ebef71544266e4b866f7ef3",
+          "path": "docs/qa/systemd-prefix65-to202/runtime_guest.py",
+          "sha256": "aaff0cc9b58d6099a020b306a8731db5798e5d96ad9a099ab6a9059e2dda5569"
+        },
+        {
+          "git_blob_oid": "776042ed2bcbc38eeb0348c4c330e1808a3c9a13",
+          "path": "docs/qa/systemd-prefix65-to202/runtime_journey.py",
+          "sha256": "cdd9f87489446618ab2678619a7cdb0477991daf40c869592d2c3162b7772dd2"
+        },
+        {
+          "git_blob_oid": "3ede87838592f1eb57a3ab7e43a82a5a543c19dd",
+          "path": "docs/qa/systemd-prefix65-to202/runtime_probe.py",
+          "sha256": "100270a584329817ffd7464669cba2c0cacb0a1a39514e09390183274ac198ee"
+        },
+        {
+          "git_blob_oid": "06c12f66ce1133629a8beb692f9ca26f2a84f899",
+          "path": "docs/qa/systemd-prefix65-to202/source-registry-verification.json",
+          "sha256": "59c1a2dacd3393efa4a60337ef2bab3a808c76818258fe1ed2b375691a04d9e4"
+        },
+        {
+          "git_blob_oid": "7925ca73696f0debff27367d2fac4b43f6fab4a6",
+          "path": "docs/qa/systemd-prefix65-to202/transport.py",
+          "sha256": "76f252461032907a1120d6b080fb5be0dd7ba9fcda3af4bbf2a34b797a3fa24f"
+        },
+        {
+          "git_blob_oid": "05e3469e88e411b0d9085d8dc55aaa789a102796",
+          "path": "scripts/systemd_deploy_helper.py",
+          "sha256": "d0f2a43b68c0133ff9e66bd0fca0dcbd7e58a1893ba64c54b15de439585e3eba"
+        },
+        {
+          "git_blob_oid": "746cb0c46bf05381da3cb8198480dd7902d71b57",
+          "path": "tests/devpy/test_systemd_prefix65_to202_followup_hosted.py",
+          "sha256": "757f0b48e5e0a23df641397669fb504f71dff779cbb5e4151c1e79b5749fec42"
+        },
+        {
+          "git_blob_oid": "acc178932b2a12da0e8a9091e8a76b9e17eef4f3",
+          "path": "tests/devpy/test_systemd_prefix65_to202_runtime_followup.py",
+          "sha256": "1267c67ffa53c625e0f8c858f8bbf7ab4e962a7eb8a1e1869ba87291850b4096"
+        }
+      ],
+      "closure_limit": "All archived controller files and all 16 staged runtime-source files checked against exact git. Seven runtime provenance inputs are absent from source tar; their payload digests match git blobs, not retained archive bytes. No claim that every staged payload item is retained as bytes; binaries/ISO/image are represented by hash receipts.",
+      "missing_runtime_dependency_git_evidence": [
+        {
+          "git_blob_oid": "952e7e868135415f5a11048a1760ec6963fc992d",
+          "path": "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+          "sha256": "cf5615cd2c540dcd54da2fdefc04712e30332a8dd80479f393530fc3a52451fa"
+        },
+        {
+          "git_blob_oid": "ba59eb1492eae93ab7444bbc63dd45ad2ab8cf0b",
+          "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+          "sha256": "82b90d29f0fdf171d39976094fbb8f073dd8a1e25965c655e2bb8fade79122bf"
+        },
+        {
+          "git_blob_oid": "aa2fa3243b92dbac7f967185a888e8d2172f48fd",
+          "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+          "sha256": "b545fc53e6cf4eaa702fd7176153d9f78bb8c4006f38deb881d4d2959a563c2c"
+        },
+        {
+          "git_blob_oid": "3988b63ed58eaac5f97b181f0280be13e18ca957",
+          "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+          "sha256": "784e1d06f6b97a47ef9ce8ba2ea7f61f41b580522f15cbf322ccf65d934294bd"
+        },
+        {
+          "git_blob_oid": "a3efcc19c7387e94847b3c3d94c0fb343194257f",
+          "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+          "sha256": "545cb11ef4ca93e1814a5f902f3e247c77820773c14cc64f2c1177a99d2b18a9"
+        },
+        {
+          "git_blob_oid": "58e358b63e7a78fd5a33af30de71a975624d89b3",
+          "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+          "sha256": "b7915bd74d47f8733fb85fb577721cc822d099a766f4c8ed7edcddf1afb10bfe"
+        },
+        {
+          "git_blob_oid": "f38471a185a45bb47810df282babfa918e1d1f58",
+          "path": "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+          "sha256": "c014614a8e03ef384d13afa06647ad9b653143838f3e56f656a3172f1b1e0b18"
+        }
+      ],
+      "runtime_dependencies_absent_from_source_tar": [
+        "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json"
+      ],
+      "runtime_payload_closure_count": 16,
+      "runtime_payload_files": [
+        "docs/qa/systemd-prefix65-to202/runtime_guest.py",
+        "docs/qa/systemd-prefix65-to202/runtime_journey.py",
+        "docs/qa/systemd-prefix65-to202/runtime_probe.py",
+        "docs/qa/systemd-prefix65-to202/runtime_fixture.sql",
+        "docs/qa/systemd-prefix65-to202/runtime-plan.json",
+        "docs/qa/systemd-prefix65-to202/binding.py",
+        "docs/qa/systemd-prefix65-to202/release-binding.json",
+        "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+        "docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+        "docs/qa/systemd-prefix65-to202/runtime_followup.py"
+      ],
+      "source_archive_self_contained": false,
+      "source_archive_self_contained_status": "FAIL",
+      "status": "PASS"
+    },
+    "original_retention": {
+      "manifest_sha256_before_audit": "e802696b257ee1fff425c11d2986ed4fca1733d723a44c838cceff0aaa93268c",
+      "status": "PASS",
+      "verified_files": [
+        "artifact-metadata.json",
+        "artifact-zip-receipt.json",
+        "controller-source-file-verification.json",
+        "hosted-job.log",
+        "original-checksum-verification.json",
+        "runtime-controller-source.tar.gz",
+        "runtime-evidence/cutover/evidence.log",
+        "runtime-evidence/cutover/inputs.sha256",
+        "runtime-evidence/cutover/overlay-create.log",
+        "runtime-evidence/cutover/payload.sha256",
+        "runtime-evidence/cutover/qemu-exit.txt",
+        "runtime-evidence/cutover/qemu.log",
+        "runtime-evidence/cutover/runtime-evidence.tar.gz",
+        "runtime-evidence/cutover/runtime-followup-evidence.json",
+        "runtime-evidence/cutover/runtime-followup-report.json",
+        "runtime-evidence/cutover/serial-normalized.log",
+        "runtime-evidence/cutover/serial.log",
+        "runtime-evidence/image-check.txt",
+        "runtime-evidence/jammy-apt-download.log",
+        "runtime-evidence/jammy-apt-update.log",
+        "runtime-evidence/jammy-debs.sha256",
+        "runtime-evidence/published-release-binding.json",
+        "runtime-evidence/receipts.sha256",
+        "runtime-evidence/runtime-followup-summary.json",
+        "runtime-evidence/transport-metadata.txt",
+        "workflow-jobs.json",
+        "workflow-run.json"
+      ]
+    },
+    "original_runtime_manifest": {
+      "status": "PASS",
+      "verified_files": [
+        "./cutover/evidence.log",
+        "./cutover/inputs.sha256",
+        "./cutover/overlay-create.log",
+        "./cutover/payload.sha256",
+        "./cutover/qemu-exit.txt",
+        "./cutover/qemu.log",
+        "./cutover/runtime-evidence.tar.gz",
+        "./cutover/runtime-followup-evidence.json",
+        "./cutover/runtime-followup-report.json",
+        "./cutover/serial-normalized.log",
+        "./cutover/serial.log",
+        "./image-check.txt",
+        "./jammy-apt-download.log",
+        "./jammy-apt-update.log",
+        "./jammy-debs.sha256",
+        "./published-release-binding.json",
+        "./transport-metadata.txt"
+      ]
+    },
+    "serial_and_noavx": {
+      "archive_frame_sha256": "c064706d7c713cdef92b388aa3767d6cfa3f7302afe999a335de5356d4640a2f",
+      "candidate_git_sha": "259791e33667eccdebf741d3d3f7ffdf54b77a09",
+      "candidate_release": "v0.13.2-rc.39",
+      "candidate_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+      "cpu_receipt": {
+        "binary_sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+        "cpu_flags": [
+          [
+            "apic",
+            "clflush",
+            "cmov",
+            "constant_tsc",
+            "cpuid",
+            "cpuid_fault",
+            "cx16",
+            "cx8",
+            "de",
+            "fpu",
+            "fxsr",
+            "ht",
+            "hypervisor",
+            "lahf_lm",
+            "lm",
+            "mca",
+            "mce",
+            "mmx",
+            "msr",
+            "mtrr",
+            "nopl",
+            "nx",
+            "pae",
+            "pat",
+            "pge",
+            "pni",
+            "pse",
+            "pse36",
+            "pti",
+            "sep",
+            "sse",
+            "sse2",
+            "syscall",
+            "tsc",
+            "tsc_known_freq",
+            "x2apic",
+            "xtopology"
+          ],
+          [
+            "apic",
+            "clflush",
+            "cmov",
+            "constant_tsc",
+            "cpuid",
+            "cpuid_fault",
+            "cx16",
+            "cx8",
+            "de",
+            "fpu",
+            "fxsr",
+            "ht",
+            "hypervisor",
+            "lahf_lm",
+            "lm",
+            "mca",
+            "mce",
+            "mmx",
+            "msr",
+            "mtrr",
+            "nopl",
+            "nx",
+            "pae",
+            "pat",
+            "pge",
+            "pni",
+            "pse",
+            "pse36",
+            "pti",
+            "sep",
+            "sse",
+            "sse2",
+            "syscall",
+            "tsc",
+            "tsc_known_freq",
+            "x2apic",
+            "xtopology"
+          ]
+        ],
+        "identity": {
+          "git_sha": "259791e33667eccdebf741d3d3f7ffdf54b77a09",
+          "version": "0.13.2-rc.39"
+        }
+      },
+      "qemu_exit": "0",
+      "report_matches_serial_and_archive": true,
+      "status": "PASS"
+    },
+    "source_archive_completeness": {
+      "additional_known_missing_recipe_dependencies": [
+        ".github/workflows/qualify-published-systemd202.yml",
+        "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh"
+      ],
+      "effect": "Source archive alone is not a reconstruction closure. Exact archived source equality and staged runtime hash agreement remain independently verified against exact locally available Git objects. No runtime case failure inferred.",
+      "runtime_inputs_missing_count": 7,
+      "runtime_missing_paths": [
+        "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+        "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json"
+      ],
+      "status": "FAIL"
+    },
+    "tar_safety": {
+      "archives": [
+        {
+          "expanded_file_bytes": 439076,
+          "members": 35,
+          "path": "runtime-controller-source.tar.gz",
+          "regular_files": 26,
+          "safe_unique_relative_paths_no_links_or_devices": true,
+          "sha256": "200e148cca22067e324dcb5655da4f690ca7c02d9df44771f70558b99b956366"
+        },
+        {
+          "expanded_file_bytes": 64875905,
+          "members": 204,
+          "path": "runtime-evidence/cutover/runtime-evidence.tar.gz",
+          "regular_files": 140,
+          "safe_unique_relative_paths_no_links_or_devices": true,
+          "sha256": "c064706d7c713cdef92b388aa3767d6cfa3f7302afe999a335de5356d4640a2f"
+        }
+      ],
+      "method": "Validated every member, then copied regular-file bytes only to a fresh /tmp directory (no extractall; no execution of archived code). SQLite snapshots read mode=ro&immutable=1; live runtime.sqlite/WAL not used.",
+      "status": "PASS"
+    },
+    "workflow": {
+      "artifact_id": 16150059074,
+      "artifact_zip_bytes_retained": false,
+      "artifact_zip_digest_receipt_agrees_with_metadata": true,
+      "jobs": [
+        {
+          "conclusion": "failure",
+          "name": "runtime202",
+          "steps": [
+            {
+              "conclusion": "success",
+              "name": "Set up job"
+            },
+            {
+              "conclusion": "success",
+              "name": "Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+            },
+            {
+              "conclusion": "success",
+              "name": "Verify exact clean controller source"
+            },
+            {
+              "conclusion": "success",
+              "name": "Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9"
+            },
+            {
+              "conclusion": "success",
+              "name": "Download immutable official candidate and authenticated fixtures"
+            },
+            {
+              "conclusion": "success",
+              "name": "One disposable noAVX runtime-only guest"
+            },
+            {
+              "conclusion": "failure",
+              "name": "Summarize runtime-only evidence without claiming the full gate"
+            },
+            {
+              "conclusion": "success",
+              "name": "Retain runtime-only evidence"
+            },
+            {
+              "conclusion": "skipped",
+              "name": "Post Run astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9"
+            },
+            {
+              "conclusion": "success",
+              "name": "Post Run actions/checkout@11d5960a326750d5838078e36cf38b85af677262"
+            },
+            {
+              "conclusion": "success",
+              "name": "Complete job"
+            }
+          ]
+        },
+        {
+          "conclusion": "skipped",
+          "name": "published202",
+          "steps": []
+        },
+        {
+          "conclusion": "skipped",
+          "name": "lifecycle",
+          "steps": []
+        }
+      ],
+      "status": "PASS",
+      "workflow_conclusion": "failure"
+    }
+  },
+  "controller_commit": "df3ab9b0735907686ea3da659234d06832de069b",
+  "exact_origin_replay": false,
+  "format": "phoenix-independent-retained-followup-audit-v1",
+  "full_qualification": false,
+  "limitations": [
+    "Source tar is not a standalone closure: seven runtime receipt/manifest files are absent, as are the reusable qualify-published-systemd202.yml workflow and historical kvm_lifecycle_probe.sh renderer input. Exact Git objects were available locally and were used read-only to verify staged runtime dependency hashes; this does not fill the retention gap.",
+    "No live re-verification of GitHub API, official release bytes, runner, guest /proc, CPU, or process kill. Independent verification is of retained bytes and exact controller logic; ownership and kill are recorded attestations, not new measurements.",
+    "Artifact ZIP itself, binaries, schema65 source DB, disk image, and payload ISO are not retained here; ZIP digest agreement is metadata/receipt agreement, not a fresh ZIP hash. The 201 backups, provider requests and runtime snapshots are retained and directly inspected.",
+    "Genuine201 provenance is corroborated by frozen201 hash pin, payload receipt, migrate-only exit/output, exact 201 ledger and hashed pre-seed backup. This is a synthetic fixture, not user data; not an independent re-execution of frozen201.",
+    "Preservation checked here is byte-identical retained original conversation/message/work-scope rows over all their old columns (plus ledger prefix), not a full all-table migration-preservation or systemd lifecycle qualification.",
+    "No actual provider response byte log or independent SIGKILL syscall trace is retained. Exact controller code records a child request, blocks before sending HTTP status/body, calls kill/wait(-9), verifies abort is unset, then unblocks by returning None (no inference response). Snapshots corroborate pending and settled states.",
+    "Restart settled an interrupted run as runtime_failure with parent acceptance. Child work did not complete successfully; is_error=false is the native accepted tool-result envelope, not child success.",
+    "No exact-origin duplicate continue_subagent call was deliberately replayed. Origin identity is retained in the batch and result, but restart settlement does not prove the independent exact-origin replay requirement.",
+    "Full gate remains false/pending; runtime-only component is PASS. Retained workflow conclusion is failure because summarize intentionally returns 1 rather than claim full qualification. No new lifecycle/deployment qualification is inferred."
+  ],
+  "run_id": 48023607667,
+  "scope": "Offline retained evidence only; no network, server, dispatch, VM or production data access. Original files preserved.",
+  "source_archive_self_contained_verdict": "FAIL",
+  "supplemental_git_reconstruction": {
+    "candidate_registry_origin": "259791e33667eccdebf741d3d3f7ffdf54b77a09",
+    "combined_semantic_repository_recipe_closure": "PASS",
+    "new_run_evidence": false,
+    "note": "Later read-only exact-Git reconstruction, not originally uploaded run evidence. Existing historical limitations on original archive remain intentionally recorded.",
+    "original_archive_completeness_verdict_unchanged": "FAIL",
+    "receipt": "supplemental-git-reconstruction.json",
+    "status": "PASS"
+  }
+}

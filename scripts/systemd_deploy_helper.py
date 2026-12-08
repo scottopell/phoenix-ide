@@ -357,7 +357,7 @@ def validate_health_url(value: Optional[str], description: str) -> None:
 
 def validate_manifest(manifest_path: Path, manifest: Manifest, policy: ValidationPolicy) -> None:
     expected_protocol = (PREPARED_HANDOFF_PROTOCOL_VERSION if manifest.source_kind == "prepared_artifact"
-                         else PROTECTED_HANDOFF_PROTOCOL_VERSION if manifest.mode == PROTECTED_MODE
+                         else PROTECTED_HANDOFF_PROTOCOL_VERSION if is_protected_mode(manifest)
                          else HANDOFF_PROTOCOL_VERSION)
     if type(manifest.manifest_version) is not int or manifest.manifest_version != expected_protocol:
         raise ValidationError(
@@ -575,7 +575,7 @@ def write_status(manifest: Manifest, state: str, *, failure: Optional[str] = Non
         "state": state,
         "source_kind": manifest.source_kind,
         "mode": manifest.mode,
-        "manifest_sha256": transaction_context(manifest)["manifest_sha256"] if manifest.mode == PROTECTED_MODE else None,
+        "manifest_sha256": transaction_context(manifest)["manifest_sha256"] if is_protected_mode(manifest) else None,
         "migration_started": migration_marker_present(Path(manifest.candidate.binary.path).parent),
         "source_commit": manifest.source_commit,
         "release_tag": manifest.release_tag,
@@ -605,7 +605,7 @@ def write_policy_status(
         "state": state,
         "source_kind": manifest.source_kind,
         "mode": manifest.mode,
-        "manifest_sha256": transaction_context(manifest)["manifest_sha256"] if manifest.mode == PROTECTED_MODE else None,
+        "manifest_sha256": transaction_context(manifest)["manifest_sha256"] if is_protected_mode(manifest) else None,
         "migration_started": migration_marker_present(Path(manifest.candidate.binary.path).parent),
         "source_commit": manifest.source_commit,
         "release_tag": manifest.release_tag,
@@ -921,7 +921,7 @@ def prepare_installs(manifest: Manifest, systemctl: Systemctl, *, allow_inhibit:
 
 def install_candidate(manifest: Manifest, prepared: PreparedInstalls) -> None:
     commit_atomic_install(prepared.candidate_binary, Path(manifest.targets.binary))
-    if manifest.mode == PROTECTED_MODE:
+    if is_protected_mode(manifest):
         return
     commit_atomic_install(prepared.candidate_service, Path(manifest.targets.service))
     commit_atomic_install(prepared.candidate_socket, Path(manifest.targets.socket))
@@ -963,7 +963,7 @@ def restore(
         commit_atomic_install(prepared.rollback_environment, Path(manifest.targets.environment))
     previous_user = service_user_from_unit(Path(manifest.rollback.service.path))
     prepare_data_directory(previous_user, manifest.targets.deployed_sha)
-    if manifest.mode == PROTECTED_MODE:
+    if is_protected_mode(manifest):
         for artifact, target in ((manifest.rollback.binary, manifest.targets.binary),
                                  (manifest.rollback.service, manifest.targets.service),
                                  (manifest.rollback.socket, manifest.targets.socket),
@@ -976,7 +976,7 @@ def restore(
     else:
         systemctl.daemon_reload()
     systemctl.restore_state(previous_state)
-    if manifest.mode == PROTECTED_MODE:
+    if is_protected_mode(manifest):
         observed = systemctl.inspect()
         if any(getattr(observed, field) != getattr(previous_state, field)
                for field in ("service_active", "service_enabled", "socket_active", "socket_enabled")):
@@ -990,7 +990,14 @@ def restore(
 
 
 PROTECTED_MODE = "systemd_schema65_to128"
+PUBLISHED_SCHEMA65_TO202_MODE = "systemd_schema65_to202"
+PROTECTED_MODES = {PROTECTED_MODE, PUBLISHED_SCHEMA65_TO202_MODE}
 PROTECTED_RELEASE_TAG = "v0.13.0-rc.4"
+PUBLISHED_SCHEMA65_TO202_TAG = "v0.13.2-rc.39"
+PUBLISHED_SCHEMA65_TO202_COMMIT = "259791e33667eccdebf741d3d3f7ffdf54b77a09"
+PUBLISHED_SCHEMA65_TO202_VERSION = "0.13.2-rc.39"
+PUBLISHED_SCHEMA65_TO202_ASSET_SHA256 = "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8"
+PUBLISHED_SCHEMA65_TO202_REGISTRY_SHA256 = "114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1"
 PROTECTED_RELEASE_COMMIT = "3f0ba4602faa71ebad5088e1ffc856f4c7d511d9"
 PROTECTED_RELEASE_VERSION = "0.13.0-rc.4"
 PROTECTED_ASSET_NAME = "phoenix_ide-x86_64-unknown-linux-musl"
@@ -1002,10 +1009,36 @@ REQUIRED_MIGRATIONS = {
     127: "coordinator_owned_work_scope_home",
     128: "product_creation_provisioning_stage",
 }
+PUBLISHED_SCHEMA65_TO202_GAPS = (99, 154, 157)
+PUBLISHED_SCHEMA65_TO202_REQUIRED_MIGRATIONS: dict[int, str] = {
+    202: "subagent_successor_parent_access",
+}
+
+
+def is_protected_mode(manifest: Manifest) -> bool:
+    return manifest.mode in PROTECTED_MODES
+
+
+def qualified_release(manifest: Manifest) -> tuple[str, str, str, str, str, tuple[int, ...], dict[int, str]]:
+    if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE:
+        return (PUBLISHED_SCHEMA65_TO202_TAG, PUBLISHED_SCHEMA65_TO202_COMMIT,
+                PUBLISHED_SCHEMA65_TO202_VERSION, PROTECTED_ASSET_NAME,
+                PUBLISHED_SCHEMA65_TO202_ASSET_SHA256, PUBLISHED_SCHEMA65_TO202_GAPS,
+                PUBLISHED_SCHEMA65_TO202_REQUIRED_MIGRATIONS)
+    return (PROTECTED_RELEASE_TAG, PROTECTED_RELEASE_COMMIT, PROTECTED_RELEASE_VERSION,
+            PROTECTED_ASSET_NAME, PROTECTED_ASSET_SHA256, (99,), REQUIRED_MIGRATIONS)
+
+
+def source_prefix(manifest: Manifest) -> tuple[tuple[int, str], ...]:
+    return candidate_registry(manifest)[:65]
+
+
+def target_description(manifest: Manifest) -> str:
+    return f"exact qualified target{candidate_registry(manifest)[-1][0]}"
 
 
 def validate_mode(manifest: Manifest) -> None:
-    if manifest.mode not in {"ordinary", PROTECTED_MODE}:
+    if manifest.mode not in {"ordinary", *PROTECTED_MODES}:
         raise ValidationError("unknown systemd deployment mode")
     if manifest.mode == "ordinary":
         if (manifest.source_kind == "prepared_artifact" or manifest.prepared_artifact_receipt is not None
@@ -1014,7 +1047,7 @@ def validate_mode(manifest: Manifest) -> None:
             raise ValidationError("ordinary/source mode mismatch")
         return
     if manifest.source_kind == "prepared_artifact":
-        if (manifest.previous is None or manifest.manifest_version != PREPARED_HANDOFF_PROTOCOL_VERSION
+        if (manifest.mode != PROTECTED_MODE or manifest.previous is None or manifest.manifest_version != PREPARED_HANDOFF_PROTOCOL_VERSION
                 or manifest.source_commit != PREPARED_COMMIT
                 or manifest.expected != Identity(PREPARED_VERSION, PREPARED_COMMIT)
                 or manifest.release_tag is not None or manifest.release_commit is not None
@@ -1026,35 +1059,39 @@ def validate_mode(manifest: Manifest) -> None:
                 or GIT_SHA_RE.fullmatch(manifest.controller_source_commit) is None
                 or manifest.controller_source_commit == PREPARED_COMMIT):
             raise ValidationError("protected prepared source requires exact receipt and separate controller")
-    elif (manifest.source_kind != "published_release" or manifest.previous is None
-            or manifest.release_commit != manifest.source_commit
-            or not isinstance(manifest.release_tag, str) or not RELEASE_TAG_RE.fullmatch(manifest.release_tag)
-            or not isinstance(manifest.controller_source_commit, str)
-            or not GIT_SHA_RE.fullmatch(manifest.controller_source_commit)
-            or manifest.controller_source_commit == manifest.source_commit
-            or manifest.controller_helper is None or manifest.registry is None
-            or manifest.manifest_version != PROTECTED_HANDOFF_PROTOCOL_VERSION
-            or manifest.release_tag != PROTECTED_RELEASE_TAG
-            or manifest.source_commit != PROTECTED_RELEASE_COMMIT
-            or manifest.expected != Identity(PROTECTED_RELEASE_VERSION, PROTECTED_RELEASE_COMMIT)
-            or manifest.release_asset_name != PROTECTED_ASSET_NAME
-            or manifest.release_asset_sha256 != PROTECTED_ASSET_SHA256
-            or manifest.candidate.binary.sha256 != PROTECTED_ASSET_SHA256
-            or manifest.registry.sha256 != PROTECTED_REGISTRY_SHA256
-            or manifest.prepared_artifact_receipt is not None):
-        raise ValidationError("protected mode requires exact release, separate controller provenance and predecessor")
-    import platform
-    if sys.platform != "linux" or platform.machine().lower() not in {"x86_64", "amd64"}:
-        raise ValidationError("protected mode requires Linux x86_64")
-    if manifest.database_path != str(Path(manifest.targets.deployed_sha).parent / "prod.db"):
-        raise ValidationError("protected database path is not canonical")
+    else:
+        tag, commit, version, asset_name, asset_sha256, _, _ = qualified_release(manifest)
+        registry_sha256 = (PUBLISHED_SCHEMA65_TO202_REGISTRY_SHA256
+                           if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE else PROTECTED_REGISTRY_SHA256)
+        if (manifest.source_kind != "published_release" or manifest.previous is None
+                or manifest.release_commit != manifest.source_commit
+                or not isinstance(manifest.release_tag, str) or not RELEASE_TAG_RE.fullmatch(manifest.release_tag)
+                or not isinstance(manifest.controller_source_commit, str)
+                or not GIT_SHA_RE.fullmatch(manifest.controller_source_commit)
+                or manifest.controller_source_commit == manifest.source_commit
+                or manifest.controller_helper is None or manifest.registry is None
+                or manifest.manifest_version != PROTECTED_HANDOFF_PROTOCOL_VERSION
+                or manifest.release_tag != tag or manifest.source_commit != commit
+                or manifest.expected != Identity(version, commit)
+                or manifest.release_asset_name != asset_name
+                or manifest.release_asset_sha256 != asset_sha256
+                or manifest.candidate.binary.sha256 != asset_sha256
+                or manifest.registry.sha256 != registry_sha256
+                or manifest.prepared_artifact_receipt is not None):
+            raise ValidationError("protected mode requires exact release, separate controller provenance and predecessor")
+    if manifest.mode in PROTECTED_MODES:
+        import platform
+        if sys.platform != "linux" or platform.machine().lower() not in {"x86_64", "amd64"}:
+            raise ValidationError("protected mode requires Linux x86_64")
+        if manifest.database_path != str(Path(manifest.targets.deployed_sha).parent / "prod.db"):
+            raise ValidationError("protected database path is not canonical")
 
 
 def candidate_registry(manifest: Manifest) -> tuple[tuple[int, str], ...]:
     artifact = manifest.registry
     if artifact is None or sha256(Path(artifact.path)) != artifact.sha256:
         raise ActivationError("candidate registry missing or changed")
-    if manifest.mode == PROTECTED_MODE and artifact.sha256 != (PREPARED_REGISTRY_SHA256 if manifest.source_kind == "prepared_artifact" else PROTECTED_REGISTRY_SHA256):
+    if is_protected_mode(manifest) and artifact.sha256 != (PREPARED_REGISTRY_SHA256 if manifest.source_kind == "prepared_artifact" else PUBLISHED_SCHEMA65_TO202_REGISTRY_SHA256 if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE else PROTECTED_REGISTRY_SHA256):
         raise ActivationError("protected candidate registry hash is not the reviewed release")
     source = Path(artifact.path).read_text()
     sections = re.findall(r"const MIGRATIONS: &\[Migration\] = &\[(.*?)\n\];", source, re.S)
@@ -1072,9 +1109,12 @@ def candidate_registry(manifest: Manifest) -> tuple[tuple[int, str], ...]:
     versions = tuple(version for version, _ in entries)
     if not versions or versions != tuple(sorted(set(versions))) or versions[0] < 1:
         raise ActivationError("candidate registry must be nonempty, sorted and unique")
-    if manifest.mode == PROTECTED_MODE and (versions != tuple(v for v in range(1, 129) if v != 99)
-            or any(dict(entries).get(v) != n for v, n in REQUIRED_MIGRATIONS.items())):
-        raise ActivationError("candidate registry is not exact qualified target128")
+    if is_protected_mode(manifest):
+        _, _, _, _, _, gaps, required = qualified_release(manifest)
+        end = 202 if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE else 128
+        if (versions != tuple(v for v in range(1, end + 1) if v not in gaps)
+                or any(dict(entries).get(v) != n for v, n in required.items())):
+            raise ActivationError(f"candidate registry is not exact qualified target{end}")
     return tuple(entries)
 
 
@@ -1121,7 +1161,7 @@ def effective_database(manifest: Manifest, *, installed: bool = False) -> Path:
     if environment is not None:
         values.update(installed_environment(environment))
     path = Path(values.get("PHOENIX_DB_PATH", str(Path(manifest.targets.deployed_sha).parent / "prod.db")))
-    if not path.is_absolute() or ((manifest.mode == PROTECTED_MODE or path.exists()) and path.resolve() != path):
+    if not path.is_absolute() or ((is_protected_mode(manifest) or path.exists()) and path.resolve() != path):
         raise ActivationError("effective database path must be canonical")
     if manifest.database_path is not None and str(path) != manifest.database_path:
         raise ActivationError("effective database path drift")
@@ -1178,7 +1218,7 @@ def database_preflight(manifest: Manifest) -> Optional[tuple[tuple[tuple[int, st
         if installed != path:
             raise ActivationError("installed database path differs from candidate")
     if not path.exists():
-        if (manifest.mode == PROTECTED_MODE or manifest.previous is not None
+        if (is_protected_mode(manifest) or manifest.previous is not None
                 or any(getattr(manifest.rollback, name).path is not None
                        for name in ("binary", "service", "socket", "environment"))):
             raise ActivationError("installed source database missing")
@@ -1187,9 +1227,9 @@ def database_preflight(manifest: Manifest) -> Optional[tuple[tuple[tuple[int, st
         raise ActivationError("existing database without predecessor is not a first install")
     registry = ordinary_candidate_registry(manifest) if manifest.registry is None and manifest.mode == "ordinary" else candidate_registry(manifest)
     evidence = database_evidence(path)
-    if manifest.mode == PROTECTED_MODE:
+    if is_protected_mode(manifest):
         verify_preserved_configuration(manifest)
-        if evidence[0] != registry[:65]:
+        if evidence[0] != source_prefix(manifest):
             raise ActivationError("protected source must equal exact registry prefix65")
     elif evidence[0] != registry:
         raise ActivationError("ordinary systemd pending migration interval is not qualified")
@@ -1318,7 +1358,7 @@ def snapshot_current(manifest: Manifest, controller: Systemctl) -> tuple[tuple[t
     assert_database_exclusive(manifest, controller)
     source = effective_database(manifest, installed=True)
     evidence = database_evidence(source)
-    if evidence[0] != candidate_registry(manifest)[:65]:
+    if evidence[0] != source_prefix(manifest):
         raise ActivationError("stopped source ledger changed")
     root = Path(manifest.candidate.binary.path).parent
     backup = root / "source.sqlite"
@@ -1348,7 +1388,7 @@ def verify_snapshot_proof(manifest: Manifest) -> dict:
     backup = root / "source.sqlite"
     ledger, digest = database_evidence(backup)
     if (sha256(backup) != proof.get("backup_sha256") or digest != proof.get("source_digest")
-            or ledger != candidate_registry(manifest)[:65] or [list(row) for row in ledger] != proof.get("source_ledger")):
+            or ledger != source_prefix(manifest) or [list(row) for row in ledger] != proof.get("source_ledger")):
         raise ActivationError("snapshot proof mismatch")
     return proof
 
@@ -1369,7 +1409,7 @@ def rehearse_current_migration(manifest: Manifest) -> None:
                            check=True, capture_output=True, text=True, timeout=900)
         ledger, digest = database_evidence(rehearsal)
         if ledger != candidate_registry(manifest):
-            raise ActivationError("rehearsal did not reach exact target128")
+            raise ActivationError(f"rehearsal did not reach {target_description(manifest)}")
         verify_snapshot_proof(manifest)
         rehearsal.chmod(0o400)
         with rehearsal.open("rb") as stream:
@@ -1435,14 +1475,14 @@ def activate(manifest: Manifest, systemctl: Optional[Systemctl] = None) -> str:
             raise ConcurrentDeploy("another deployment is already activating") from exc
         controller = systemctl or Systemctl(manifest)
         validate_mode(manifest)
-        if manifest.mode == PROTECTED_MODE:
+        if is_protected_mode(manifest):
             retained = retained_status(manifest)
             if retained["state"] != "prepared" or retained["migration_started"] or migration_marker_present(Path(manifest.candidate.binary.path).parent):
                 raise ValidationError("protected activation is not an untouched prepared transaction")
         prepared = None
         try:
             database_preflight(manifest)
-            if manifest.mode == PROTECTED_MODE:
+            if is_protected_mode(manifest):
                 controller.verify_protected_configuration()
                 preflight_database_exclusivity(controller)
                 environment = {}
@@ -1453,7 +1493,7 @@ def activate(manifest: Manifest, systemctl: Optional[Systemctl] = None) -> str:
                 validate_installed_tls(installed_tls(environment), manifest.service_user)
             prepared = prepare_installs(manifest, controller)
             previous_state = controller.inspect()
-            if manifest.mode == PROTECTED_MODE:
+            if is_protected_mode(manifest):
                 atomic_write(Path(manifest.candidate.binary.path).parent / "predecessor-state.json",
                              (json.dumps({**transaction_context(manifest),
                                           "unit_state": dataclasses.asdict(previous_state)}, sort_keys=True) + "\n").encode())
@@ -1466,22 +1506,22 @@ def activate(manifest: Manifest, systemctl: Optional[Systemctl] = None) -> str:
         write_status(manifest, "activating")
         inhibit_ready = False
         try:
-            if manifest.mode == PROTECTED_MODE:
+            if is_protected_mode(manifest):
                 install_start_inhibit(manifest, controller)
                 inhibit_ready = True
             controller.stop()
-            if manifest.mode == PROTECTED_MODE:
+            if is_protected_mode(manifest):
                 snapshot_current(manifest, controller)
                 rehearse_current_migration(manifest)
             install_candidate(manifest, prepared)
-            if manifest.mode == PROTECTED_MODE:
+            if is_protected_mode(manifest):
                 verify_preserved_configuration(manifest)
                 assert_database_exclusive(manifest, controller)
                 verify_snapshot_proof(manifest)
                 run_current_migration(manifest, controller)
                 if database_evidence(effective_database(manifest, installed=True))[0] != candidate_registry(manifest):
-                    raise ActivationError("candidate did not reach exact target128")
-            if manifest.mode == PROTECTED_MODE:
+                    raise ActivationError(f"candidate did not reach {target_description(manifest)}")
+            if is_protected_mode(manifest):
                 authorize_candidate_start(manifest, controller)
             else:
                 controller.daemon_reload()
@@ -1492,29 +1532,29 @@ def activate(manifest: Manifest, systemctl: Optional[Systemctl] = None) -> str:
             return "committed"
         except Exception as activation_exc:
             failure = str(activation_exc)
-            if manifest.mode == PROTECTED_MODE and not inhibit_ready:
+            if is_protected_mode(manifest) and not inhibit_ready:
                 if any(path.exists() or path.is_symlink() for path in start_inhibit_paths(manifest)):
                     write_status(manifest, "activation_failed_rollback_failed", failure=failure,
                                  rollback_failure="start inhibit setup incomplete; predecessor not stopped")
                     return "activation_failed_rollback_failed"
                 write_status(manifest, "precondition_failed", failure=failure)
                 raise
-            if manifest.mode == PROTECTED_MODE and migration_marker_present(Path(manifest.candidate.binary.path).parent):
+            if is_protected_mode(manifest) and migration_marker_present(Path(manifest.candidate.binary.path).parent):
                 try:
                     retain_failed_start_inhibit(manifest, controller)
                 except Exception:
                     pass
                 write_status(manifest, "current_forward_failed", failure=failure)
                 return "current_forward_failed"
-            if not controller.disruption_started and not (manifest.mode == PROTECTED_MODE and any(
+            if not controller.disruption_started and not (is_protected_mode(manifest) and any(
                     path.exists() or path.is_symlink() for path in start_inhibit_paths(manifest))):
                 write_status(manifest, "precondition_failed", failure=failure)
                 raise
             try:
-                if manifest.mode == PROTECTED_MODE:
+                if is_protected_mode(manifest):
                     assert_database_exclusive(manifest, controller)
                     evidence = database_evidence(effective_database(manifest, installed=True))
-                    if evidence[0] != candidate_registry(manifest)[:65]:
+                    if evidence[0] != source_prefix(manifest):
                         raise ActivationError("source ledger changed; predecessor restart forbidden")
                     root = Path(manifest.candidate.binary.path).parent
                     if any((root / name).exists() or (root / name).is_symlink()
@@ -1527,8 +1567,8 @@ def activate(manifest: Manifest, systemctl: Optional[Systemctl] = None) -> str:
                     shutil.rmtree(cleanup_data_dir)
                 return "activation_failed_rolled_back"
             except Exception as rollback_exc:
-                state = "activation_failed_rollback_failed" if manifest.mode == PROTECTED_MODE else "ordinary_activation_failed_rollback_failed"
-                if manifest.mode == PROTECTED_MODE:
+                state = "activation_failed_rollback_failed" if is_protected_mode(manifest) else "ordinary_activation_failed_rollback_failed"
+                if is_protected_mode(manifest):
                     try:
                         retain_failed_start_inhibit(manifest, controller)
                     except Exception:
@@ -1904,7 +1944,7 @@ def capture_rollback(transaction: Path, policy: ValidationPolicy, manifest_path:
         if environment_path is not None:
             environment.update(installed_environment(Path(environment_path)))
         previous_user = service_user_from_unit(Path(rollback["service"]["path"]))
-        if manifest_raw.get("mode", "ordinary") == PROTECTED_MODE:
+        if manifest_raw.get("mode", "ordinary") in PROTECTED_MODES:
             manifest_raw["service_user"] = previous_user
         manifest_raw["previous_health_url"] = installed_health_url(
             environment, Path(rollback["socket"]["path"]), previous_user
@@ -1913,7 +1953,7 @@ def capture_rollback(transaction: Path, policy: ValidationPolicy, manifest_path:
         manifest_raw["previous"] = None
         manifest_raw["previous_health_url"] = None
     manifest_raw["previous_deployed_sha"] = deployed_sha.read_text().strip() if deployed_sha.is_file() else None
-    if manifest_raw.get("mode", "ordinary") == PROTECTED_MODE:
+    if manifest_raw.get("mode", "ordinary") in PROTECTED_MODES:
         if not installed or rollback["environment"]["path"] is None:
             raise ValidationError("protected upgrade requires complete installed predecessor and environment")
         for name in ("service", "socket", "environment"):
@@ -2061,7 +2101,7 @@ def _stage_handoff_locked(
             copy_handoff_file(Path(item["source"]), transaction / name, item["sha256"], source_uid, allowed[name])
         manifest_path = transaction / "manifest.json"
         manifest = Manifest.load(manifest_path)
-        if manifest.mode not in {"ordinary", PROTECTED_MODE}:
+        if manifest.mode not in {"ordinary", *PROTECTED_MODES}:
             raise ValidationError("unknown systemd deployment mode")
         if manifest.source_kind == "prepared_artifact":
             if expected_bundle_sha256 is None or expected_preparation_receipt_sha256 is None:
@@ -2076,10 +2116,10 @@ def _stage_handoff_locked(
             database = Path(manifest.database_path or str(Path(policy.targets.deployed_sha).parent / "prod.db"))
             if database.exists():
                 raise ValidationError("existing database without predecessor is not a first install")
-        if manifest.mode == PROTECTED_MODE:
+        if is_protected_mode(manifest):
             validate_manifest(manifest_path, manifest, policy)
             database_preflight(manifest)
-        data_directory_preexisting = (True if manifest.mode == PROTECTED_MODE else
+        data_directory_preexisting = (True if is_protected_mode(manifest) else
                                      prepare_data_directory(manifest.service_user, policy.targets.deployed_sha))
         if not isinstance(data_directory_preexisting, bool):
             raise ActivationError("data directory preparation did not return presence state")
@@ -2087,7 +2127,7 @@ def _stage_handoff_locked(
         manifest_raw["data_directory_preexisting"] = data_directory_preexisting
         atomic_write(manifest_path, (json.dumps(manifest_raw, sort_keys=True, indent=2) + "\n").encode())
         manifest = Manifest.load(manifest_path)
-        if manifest.mode == PROTECTED_MODE:
+        if is_protected_mode(manifest):
             os.chmod(manifest_path, 0o400)
             with manifest_path.open("rb") as sealed:
                 os.fsync(sealed.fileno())
@@ -2127,7 +2167,7 @@ def retained_status(manifest: Manifest) -> dict:
             or status.get("release_commit") != manifest.release_commit
             or (status.get("state") == "current_forward_failed" and status.get("migration_started") is not True)
             or (manifest.mode == "ordinary" and status.get("migration_started") is not False)
-            or (manifest.mode == PROTECTED_MODE and status.get("manifest_sha256") != transaction_context(manifest)["manifest_sha256"])
+            or (is_protected_mode(manifest) and status.get("manifest_sha256") != transaction_context(manifest)["manifest_sha256"])
             or type(status.get("migration_started")) is not bool
             or Path(manifest.active_path).read_text().strip() != manifest.transaction_id):
         raise ValidationError("retained status/mode/claim mismatch")
@@ -2156,7 +2196,7 @@ def validate_recovery_request(manifest_path: Path, policy: ValidationPolicy) -> 
             raise ValidationError("unsafe retained pre-marker status")
         status = json.loads(policy.status_path.read_text())
         if (not isinstance(status, dict) or status.get("transaction_id") != transaction_id
-                or status.get("mode") != PROTECTED_MODE or status.get("migration_started") is not False
+                or status.get("mode") not in PROTECTED_MODES or status.get("migration_started") is not False
                 or status.get("state") not in {"activating", "activation_failed_rollback_failed"}):
             raise ValidationError("pre-marker recovery requires disrupted activating status; predecessor left unchanged")
     return transaction_id
@@ -2173,7 +2213,7 @@ def write_undecoded_recovery_failure(transaction_id: str, policy: ValidationPoli
             raise ValidationError("unsafe retained recovery status")
         status = json.loads(policy.status_path.read_text())
         if (not isinstance(status, dict) or status.get("transaction_id") != transaction_id
-                or status.get("mode") != PROTECTED_MODE):
+                or status.get("mode") not in PROTECTED_MODES):
             raise ValidationError("cannot attribute retained recovery status")
         status.update(state="current_forward_failed", migration_started=True,
                       failure=failure, updated_at=utc_now())
@@ -2230,7 +2270,7 @@ def _recover_pre_marker_locked(manifest: Manifest, controller: Optional[Systemct
         validate_recovery_request(root / "manifest.json", policy)
         validate_manifest(root / "manifest.json", manifest, policy)
     status = retained_status(manifest)
-    if (manifest.mode != PROTECTED_MODE or migration_marker_present(root)
+    if (not is_protected_mode(manifest) or migration_marker_present(root)
             or status["migration_started"] is not False
             or status["state"] not in {"activating", "activation_failed_rollback_failed"}):
         raise ValidationError("pre-marker recovery requires disrupted activating status; predecessor left unchanged")
@@ -2245,7 +2285,7 @@ def _recover_pre_marker_locked(manifest: Manifest, controller: Optional[Systemct
         verify_preserved_configuration(manifest)
         assert_database_exclusive(manifest, ctl)
         evidence = database_evidence(effective_database(manifest, installed=True))
-        if evidence[0] != candidate_registry(manifest)[:65]:
+        if evidence[0] != source_prefix(manifest):
             raise ValidationError("pre-marker live database must equal exact source prefix65")
 
         def retained_json(name: str) -> dict:
@@ -2324,7 +2364,7 @@ def _recover_current_locked(manifest: Manifest, controller: Optional[Systemctl],
         preflight_database_exclusivity(ctl)
         if validation_policy is not None:
             validate_manifest(root / "manifest.json", manifest, validation_policy)
-        if manifest.mode != PROTECTED_MODE:
+        if not is_protected_mode(manifest):
             raise ValidationError("recover-current requires protected mode")
         verify_start_inhibit_files(manifest)
         ctl.verify_protected_configuration()
@@ -2347,7 +2387,7 @@ def _recover_current_locked(manifest: Manifest, controller: Optional[Systemctl],
         if ledger != registry:
             run_current_migration(manifest, ctl)
         if database_evidence(effective_database(manifest, installed=True))[0] != candidate_registry(manifest):
-            raise ActivationError("recovery did not reach exact target128")
+            raise ActivationError(f"recovery did not reach {target_description(manifest)}")
         if sha256(Path(manifest.targets.binary)) != manifest.candidate.binary.sha256:
             raise ActivationError("candidate changed before recovery start")
         authorize_candidate_start(manifest, ctl)
@@ -2463,7 +2503,7 @@ def main() -> int:
         manifest = Manifest.load(args.manifest)
         validate_manifest(args.manifest, manifest, policy)
         validated = True
-        if manifest.mode == PROTECTED_MODE and args.action == "activate":
+        if is_protected_mode(manifest) and args.action == "activate":
             status = retained_status(manifest)
             if status["state"] != "prepared" or status["migration_started"] or migration_marker_present(args.manifest.parent):
                 raise ValidationError("protected activation requires untouched prepared status; use recover-current")
@@ -2476,7 +2516,7 @@ def main() -> int:
         print(f"systemd activation helper failed: {exc}", file=sys.stderr)
         return 1
     except Exception as exc:
-        if validated and manifest is not None and manifest.mode == PROTECTED_MODE and args.action == "activate":
+        if validated and manifest is not None and is_protected_mode(manifest) and args.action == "activate":
             try:
                 if (migration_marker_present(args.manifest.parent)
                         or any(path.exists() or path.is_symlink() for path in start_inhibit_paths(manifest))):

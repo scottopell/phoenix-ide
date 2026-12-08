@@ -1,0 +1,13 @@
+b3613e1f38ff780bf47579aba3fa61b581cab6250d97ea3721f492e97cecdae8  ./binaries.sha256
+a5ec52610f3337ca9731c0beca9d012c19761ad7be41140b68b05fdac2ea3493  ./binary-pin-check.txt
+5b99b68d05aae78005e7b97f0ac68fefbc0a79558e81f20ed0cfb3c0517116be  ./candidate-build-manifest.json
+539540be998b7869b6b4d9f805c6c8d3f877a733e39811dfde4ed4e2092e2cbd  ./candidate-identity.txt
+e11a5c3197eddeaf7bab98409c7682790a8b180facec08f2c4dcfb5a19cec548  ./candidate-metadata.json
+889a543bc6bf78e7cba77f69e01b3b4827b692106808a027aa5d8ff57af9d838  ./candidate-semantic-report.txt
+c5a66e96307794bfbd1adb4e3cc0e9f9d836a64aac9417701e06bfbdca35c4f0  ./candidate-sha256.txt
+a3794c12d59fd18afb62b0635697e68196482ce4a145c7892775f7a41131cbe8  ./guest-input-manifest.json
+4642070f7c166baf1f2dbfea3ab679770c28cf22422e2c38564b0eed54435f40  ./inputs.sha256
+8145c0ab988fb569e9964143ee0c2a34c2105df2b8f7894b3fce6ecb034d53d7  ./kvm-cpu-probe-metadata.txt
+0a524037d36b7172341d713c3a8da73c6a1ba72ef96746b4edbf3fe5f061d272  ./kvm-cpu-probe-serial.log
+c97673696ba0d8f888a45b017c588175c83783ce18409b244a111bcea59e34d8  ./payload.sha256
+e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855  ./qemu.log

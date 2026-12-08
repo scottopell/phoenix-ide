@@ -1,0 +1,27 @@
+Preparation only — no published-binary/runtime/systemd qualification
+Base source: 45fc6cfa4cd07722985461fbe4377ba9af8a1c95
+
+Focused offline tests:
+
+----------------------------------------------------------------------
+Ran 39 tests in 0.097s
+
+OK
+
+Final reviewed devpy lane:
+
+Running checks within the shared worker budget...
+
+  ✓ dev.py unit tests  (90.6s)
+
+✓ All 1 checks passed (90.9s)
+
+Source file SHA256:
+5da05feec159255b67a3750c10164f10035b8dcdf5079ffb3d56c99a1e2e70a7  docs/qa/systemd-prefix65-to202/binding.py
+20e3767fed286bcf65a96fd0a0748022b342fd5517919407e59753b30c7565a4  docs/qa/systemd-prefix65-to202/guest_lifecycle.py
+fc0684d16c2008c9f1c1587ed2e32304b7fd494d28478ea54d8feb600f2d9a09  docs/qa/systemd-prefix65-to202/prepare.py
+59d220e0c1f2223349dcd543d39cc51fed732b2edf0833bb9d2040e125531ee4  docs/qa/systemd-prefix65-to202/runtime_probe.py
+07f3d192c0201fb0407d5a8b94f3001fbe50d7cb4f857ad5ac9c3fbc5754c302  docs/qa/systemd-prefix65-to202/transport.py
+4554baa41fa73472e8cc0cf2628c52d27c607e60ff8d6df5dd796106a700b112  docs/qa/systemd-prefix65-to202/kvm_lifecycle_probe.sh
+5af97e7980521535e79e67b33df44907cc6626367aac2c6a0bf47f19c772c66f  tests/devpy/test_systemd_prefix65_to202_runtime_probe.py
+aeb656aaf9933f7fee18c80398ece11a5d6d4bc800ee3434f6f406ba34ba2759  tests/devpy/test_systemd_prefix65_to202.py

@@ -1,0 +1,106 @@
+   Compiling serde v1.0.228
+   Compiling aws-lc-sys v0.41.0
+   Compiling aws-lc-rs v1.17.0
+   Compiling tracing v0.1.44
+   Compiling futures-io v0.3.32
+   Compiling futures-util v0.3.32
+   Compiling rustls-webpki v0.103.13
+   Compiling rustls v0.23.40
+   Compiling chrono v0.4.45
+   Compiling hyper v1.12.0
+   Compiling hyper-util v0.1.20
+   Compiling tower v0.5.3
+   Compiling tokio-rustls v0.26.4
+   Compiling serde_urlencoded v0.7.1
+   Compiling sigstore-types v0.6.6
+   Compiling hyper-rustls v0.27.9
+   Compiling tower-http v0.6.11
+   Compiling rustls-platform-verifier v0.7.0
+   Compiling tokio-util v0.7.18
+   Compiling reqwest v0.13.4
+   Compiling sigstore-crypto v0.6.6
+   Compiling serde_json v1.0.150
+   Compiling schemars v0.8.22
+   Compiling typify-impl v0.6.2
+   Compiling serde_tokenstream v0.2.3
+   Compiling typify-macro v0.6.2
+   Compiling sigstore-merkle v0.6.6
+   Compiling sigstore-rekor v0.6.6
+   Compiling sigstore-tsa v0.6.6
+   Compiling typify v0.6.2
+   Compiling typenum v1.20.1
+   Compiling generic-array v0.14.7
+   Compiling serde_json_canonicalizer v0.3.2
+   Compiling nono v0.53.0
+   Compiling sigstore-bundle v0.6.6
+   Compiling sigstore-trust-root v0.6.3
+   Compiling sigstore-verify v0.6.3
+   Compiling chrono-tz v0.10.4
+   Compiling ts-rs v12.0.1
+   Compiling block-buffer v0.10.4
+   Compiling crypto-common v0.1.7
+   Compiling phoenix-core v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-core)
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+   Compiling digest v0.10.7
+   Compiling futures-executor v0.3.32
+   Compiling cpufeatures v0.2.17
+   Compiling sha2 v0.10.9
+   Compiling futures v0.3.32
+   Compiling flate2 v1.1.9
+   Compiling chromiumoxide_types v0.9.1
+   Compiling zip v0.6.6
+   Compiling chromiumoxide_pdl v0.9.1
+   Compiling rust-embed-utils v8.11.0
+   Compiling toml_datetime v0.6.11
+   Compiling serde_spanned v0.6.9
+   Compiling insta v1.48.0
+   Compiling toml_edit v0.22.27
+   Compiling chromiumoxide_fetcher v0.9.1
+   Compiling rust-embed-impl v8.11.0
+   Compiling chromiumoxide_cdp v0.9.1
+   Compiling async-tungstenite v0.32.1
+   Compiling brush-parser v0.4.0
+   Compiling chromiumoxide v0.9.1
+   Compiling rust-embed v8.11.0
+   Compiling toml v0.8.23
+   Compiling phoenix-svg v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-svg)
+   Compiling tracing-subscriber v0.3.23
+   Compiling phoenix-mcp v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-mcp)
+   Compiling phoenix-terminal v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-terminal)
+   Compiling phoenix-agents v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-agents)
+   Compiling phoenix-skills v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-skills)
+   Compiling phoenix-browser v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-browser)
+   Compiling phoenix-bash-display v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-bash-display)
+   Compiling phoenix-tools v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-tools)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 3m 50s
+     Running unittests src/lib.rs (target/debug/deps/phoenix_tools-61ef23be249cfda2)
+
+running 1 test
+test subagent::tests::schema_guidance_uses_exact_parent_qualification ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 697 filtered out; finished in 0.01s
+

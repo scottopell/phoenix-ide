@@ -1,0 +1,19 @@
+{
+  "verified_count": 14,
+  "files": [
+    "./cutover/evidence.log",
+    "./cutover/inputs.sha256",
+    "./cutover/overlay-create.log",
+    "./cutover/payload.sha256",
+    "./cutover/qemu-exit.txt",
+    "./cutover/qemu.log",
+    "./cutover/serial-normalized.log",
+    "./cutover/serial.log",
+    "./image-check.txt",
+    "./jammy-apt-download.log",
+    "./jammy-apt-update.log",
+    "./jammy-debs.sha256",
+    "./published-release-binding.json",
+    "./transport-metadata.txt"
+  ]
+}

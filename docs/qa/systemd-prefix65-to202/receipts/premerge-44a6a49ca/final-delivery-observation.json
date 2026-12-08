@@ -1,0 +1,13 @@
+{
+  "recorded_at_utc": "2026-12-08T14:37:53.807977+00:00",
+  "main_sha": "52c373353800fc8df10f0f50d58f3169fcfd715c",
+  "newest_returned_release": "v0.13.2-rc.39",
+  "newest_returned_release_source": "259791e33667eccdebf741d3d3f7ffdf54b77a09",
+  "release_runs_matching_main": [],
+  "scope": "bounded five releases and ten release workflow runs; not exhaustive absence proof",
+  "sources": [
+    "main-final-observation.json",
+    "releases-final-observation.json",
+    "release-runs-final-observation.json"
+  ]
+}

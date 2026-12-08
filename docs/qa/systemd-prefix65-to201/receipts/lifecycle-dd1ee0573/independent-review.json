@@ -1,0 +1,536 @@
+{
+  "scope": "Independent static evidence/source review and local parser-only evaluation; not deployment or production admission",
+  "hosted_run": 47892855348,
+  "hosted_conclusion": "success",
+  "controller_commit": "dd1ee05730a5cc07957af7fe8cc5528b2de2145e",
+  "candidate_commit": "2da55e5c055614903922e43ead6c277839c1de60",
+  "candidate_binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+  "candidate_artifact_run": 47840947541,
+  "raw_inventory_entries": 79,
+  "raw_files_including_inventory": 80,
+  "raw_inventory_sha256": "32906ea04568009c32969efa84043b4544dd41fd451d3dac96accaadee2d6b0e",
+  "before_after_all_files_equal": true,
+  "source_bindings": {
+    "scripts/systemd_deploy_helper.py": "72d97880309b985fcf425d654077d8e92889780753e4ab4d214badfe9b36dcc7",
+    "docs/qa/systemd-prefix65-to201/guest_lifecycle.py": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7",
+    "docs/qa/systemd-prefix65-to201/guest_socket_probe.py": "6ed2ab67922864dbe8410e993626087bbbd12825af38818efb817995c2620513",
+    "docs/qa/systemd-prefix65-to201/guest_candidate_validate.py": "8cb6535726240e84ed796141aab6f16041db0cdf03f1c9422741c50249c5dfd8",
+    "docs/qa/systemd-prefix65-to201/fixture65.py": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b",
+    "docs/qa/systemd-prefix65-to201/fixture65_close.py": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045",
+    "docs/qa/systemd-prefix65-to201/fixture65_failure.py": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019",
+    "docs/qa/systemd-prefix65-to201/rehearse.py": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c",
+    "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh": "29f4d0731cd2a8817a72d9055a43b28429396b2e7924dd60cfb59971fd74b4b6"
+  },
+  "candidate_manifest_source_files_verified": 26,
+  "test_only_helper_reconstructed_sha256": "ddec2bd10c53470b3a4eac3feb841aa6f32e9a8b9af001eaeb13497c75237bda",
+  "hosted_shell_sha256": "29f4d0731cd2a8817a72d9055a43b28429396b2e7924dd60cfb59971fd74b4b6",
+  "local_followup_shell_sha256": "0105bc2078559c14045e21b16ab1676d853eb3094337d0c987b2629e9b368f3a",
+  "hosted_inline_parser_sha256": "e9737b0b388433daaa3349d5e2ff1939a6dd8bfdecc4c45488bfca0a93c4348a",
+  "local_followup_inline_parser_sha256": "b726be40966121d0d44d33f228f1eb7c76fbe01c94843bb4210a3af53d37c0e0",
+  "local_followup_only_change": "Dedent traffic checks outside non-fault branch; identical guest/helper sources; this parser revision not hosted",
+  "local_parser_results": {
+    "passed": 8,
+    "failed": 0,
+    "all_logs_temporary_copies": true,
+    "originals_unchanged": true
+  },
+  "cases": {
+    "cutover": {
+      "result": "committed",
+      "phase": "passed",
+      "initial_boot_id": "d07a8799-8e87-4ec2-84b5-d9af9dfd8de8",
+      "final_boot_id": "d07a8799-8e87-4ec2-84b5-d9af9dfd8de8",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "47543c2965798e99c1ea16de93b29be76482b10f405e3590947f13e90d1a17f0",
+      "traffic": {},
+      "semantic": "All198 target version/name pairs through201 match binding; integrity ok; FK []; ordinary/historical/Close verified",
+      "claim_cleanup": "Exact-source finish() requires absent active_path before emitting report; no explicit cleanup field. CLI cases require absent before any harness release."
+    },
+    "migration68-repair-replay": {
+      "result": "committed",
+      "phase": "passed",
+      "initial_boot_id": "0cd4d97f-5a6b-4431-b820-2d2861c7351f",
+      "final_boot_id": "1493a28a-ee80-47bd-bc53-a0068723f701",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "fe1097fed7f80b308bdcc48f684fa7e40a247633f0ade08257ae2d4ae2b44f86",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 46257248,
+          "condition_after_monotonic": 52945964,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6528611,
+          "condition_after_monotonic": 8155489,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "semantic": "All198 target version/name pairs through201 match binding; integrity ok; FK []; ordinary/historical/Close verified",
+      "claim_cleanup": "Exact-source finish() requires absent active_path before emitting report; no explicit cleanup field. CLI cases require absent before any harness release.",
+      "cli": "Fresh retained helper process returned0/committed; reconstructed helper hash matches",
+      "partial_failure": {
+        "argv": [
+          "/opt/phoenix-ide/phoenix-ide",
+          "--migrate-only"
+        ],
+        "expected_error": "migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65",
+        "returncode": 1,
+        "scope": "TEST ONLY; actual frozen candidate migration68 data failure",
+        "stderr": "Error: Serialization(\"migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65: invalid type: integer `7`, expected a string\")\n",
+        "stdout": ""
+      },
+      "fixture_repair": {
+        "database_sha256_after_repair": "b43292ecf0aa488ad3977bea60636712beab4e7285a103a305fb38873813d0db",
+        "deleted_conversation": "fixture-review-pending-zz-malformed-65",
+        "deleted_scope": "fixture-review-pending-scope-zz-65",
+        "ledger_before_replay": [
+          [
+            1,
+            "rewrite_standalone_to_direct"
+          ],
+          [
+            2,
+            "backfill_empty_convmode_fields"
+          ],
+          [
+            3,
+            "add_continued_in_conv_id_column"
+          ],
+          [
+            4,
+            "create_turn_usage_table"
+          ],
+          [
+            5,
+            "add_chain_name_and_chain_qa"
+          ],
+          [
+            6,
+            "archive_partially_archived_chains"
+          ],
+          [
+            7,
+            "backfill_explore_worktree_path"
+          ],
+          [
+            8,
+            "create_notification_settings"
+          ],
+          [
+            9,
+            "rewrite_one_million_context_model_ids_to_base"
+          ],
+          [
+            10,
+            "rewrite_opus_4_5_to_4_6"
+          ],
+          [
+            11,
+            "add_llm_language_and_app_settings"
+          ],
+          [
+            12,
+            "create_work_scope_pr_associations"
+          ],
+          [
+            13,
+            "create_pr_feedback_baselines"
+          ],
+          [
+            14,
+            "backfill_user_content_files"
+          ],
+          [
+            15,
+            "create_sub_agent_personas"
+          ],
+          [
+            16,
+            "create_fork_proposals"
+          ],
+          [
+            17,
+            "add_spawned_from_conversation_id"
+          ],
+          [
+            18,
+            "create_message_fts"
+          ],
+          [
+            19,
+            "rename_chain_qa_snapshot_columns"
+          ],
+          [
+            20,
+            "backfill_awaiting_recovery_resume_target"
+          ],
+          [
+            21,
+            "normalize_explore_taskmd_id_hint"
+          ],
+          [
+            22,
+            "create_mcp_oauth_tables"
+          ],
+          [
+            23,
+            "add_mcp_oauth_registration_redirect_uri"
+          ],
+          [
+            24,
+            "create_auth_sessions"
+          ],
+          [
+            25,
+            "create_message_attachment_tables"
+          ],
+          [
+            26,
+            "strip_message_content_attachments"
+          ],
+          [
+            27,
+            "create_steering_message_tables"
+          ],
+          [
+            28,
+            "add_conv_mode_columns"
+          ],
+          [
+            29,
+            "drop_conv_mode_blob"
+          ],
+          [
+            30,
+            "add_clear_watermark_to_conversations"
+          ],
+          [
+            31,
+            "add_turn_usage_first_byte_at"
+          ],
+          [
+            32,
+            "add_pr_feedback_status_cache"
+          ],
+          [
+            33,
+            "add_transcript_generation_to_conversations"
+          ],
+          [
+            34,
+            "create_global_recall_sessions"
+          ],
+          [
+            35,
+            "create_conversation_creation_jobs"
+          ],
+          [
+            36,
+            "create_conversation_creation_job_files"
+          ],
+          [
+            37,
+            "create_conversation_creation_job_images"
+          ],
+          [
+            38,
+            "add_fenced_creation_protocol"
+          ],
+          [
+            39,
+            "add_creation_resource_reservations"
+          ],
+          [
+            40,
+            "add_creation_cleanup_claims"
+          ],
+          [
+            41,
+            "create_work_scope_observed_branches"
+          ],
+          [
+            42,
+            "create_work_scope_active_pr_selection"
+          ],
+          [
+            43,
+            "normalize_pr_feedback_baselines_by_full_identity"
+          ],
+          [
+            44,
+            "replace_global_recall_with_coordinator"
+          ],
+          [
+            45,
+            "create_continuation_dispatch_intents"
+          ],
+          [
+            46,
+            "create_workflow_foundation_tables"
+          ],
+          [
+            47,
+            "create_wake_bindings"
+          ],
+          [
+            48,
+            "create_wake_terminal_receipts"
+          ],
+          [
+            49,
+            "create_wake_delivery_messages"
+          ],
+          [
+            50,
+            "add_tmux_completion_policy"
+          ],
+          [
+            51,
+            "index_message_fts_row_locations"
+          ],
+          [
+            52,
+            "create_llm_request_metrics"
+          ],
+          [
+            53,
+            "opaque_work_scope_identity"
+          ],
+          [
+            54,
+            "work_scope_owns_environment"
+          ],
+          [
+            55,
+            "create_authoritative_direct_turns"
+          ],
+          [
+            56,
+            "seed_workflow_global_sequences"
+          ],
+          [
+            57,
+            "normalize_direct_turn_attachments"
+          ],
+          [
+            58,
+            "add_model_effort"
+          ],
+          [
+            59,
+            "add_conversation_state_kind_discriminator"
+          ],
+          [
+            60,
+            "enforce_conversation_state_kind_consistency"
+          ],
+          [
+            61,
+            "project_conversation_work_scope_attachments"
+          ],
+          [
+            62,
+            "create_steering_acceptance_receipts"
+          ],
+          [
+            63,
+            "add_conversation_service_tier"
+          ],
+          [
+            64,
+            "create_close_retirement_tables"
+          ],
+          [
+            65,
+            "create_git_repository_shadow_tables"
+          ],
+          [
+            66,
+            "create_direct_turn_terminal_obligations"
+          ],
+          [
+            67,
+            "create_startup_parent_actions"
+          ]
+        ],
+        "scope": "TEST ONLY; explicit labeled fixture-data repair"
+      }
+    },
+    "postmarker": {
+      "result": "committed",
+      "phase": "passed",
+      "initial_boot_id": "033adb71-829a-480c-bc68-c78e3ab37c6a",
+      "final_boot_id": "040188c1-56d7-4407-8194-2feac85aa778",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "d1eee634a8f56e7a7b938d34a6ba2876a79ce53a4738b3541f234fd3e28f0523",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 46053093,
+          "condition_after_monotonic": 55484835,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6415305,
+          "condition_after_monotonic": 8130887,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "semantic": "All198 target version/name pairs through201 match binding; integrity ok; FK []; ordinary/historical/Close verified",
+      "claim_cleanup": "Exact-source finish() requires absent active_path before emitting report; no explicit cleanup field. CLI cases require absent before any harness release."
+    },
+    "postmarker-cli-recovery": {
+      "result": "committed",
+      "phase": "passed",
+      "initial_boot_id": "74303e12-0ea1-4b3d-99b4-f8bf0f81d456",
+      "final_boot_id": "5c357dfd-5032-4620-9444-a356e8d8f6ce",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "99f66db8341411ee3b8c474c027668e267ecba95d51c640ca69e28583a80565e",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 45558598,
+          "condition_after_monotonic": 55021844,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6548233,
+          "condition_after_monotonic": 8169482,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "semantic": "All198 target version/name pairs through201 match binding; integrity ok; FK []; ordinary/historical/Close verified",
+      "claim_cleanup": "Exact-source finish() requires absent active_path before emitting report; no explicit cleanup field. CLI cases require absent before any harness release.",
+      "cli": "Fresh retained helper process returned0/committed; reconstructed helper hash matches"
+    },
+    "postmarker-config-tamper": {
+      "result": "current_forward_failed",
+      "phase": "passed",
+      "initial_boot_id": "d554ad83-d1b4-4c97-9961-bd6921867331",
+      "final_boot_id": "a6a84627-3e27-47be-ad6d-ae6dc4d04ea7",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "8359a708eb2f867f321e71785d5e48f17130432888d99df4a76383697a50578f",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 46247670,
+          "condition_after_monotonic": 55938210,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6435689,
+          "condition_after_monotonic": 8179048,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "claim_retention": "03516cfa97f943a9acdb5d209fcf5789\n",
+      "semantic": "Refusal baseline unchanged: exact target ledger, DB digest, marker/proofs/candidate/deployed SHA/inhibits; reruns0",
+      "diagnostic": "protected installed configuration drift"
+    },
+    "postmarker-helper-tamper": {
+      "result": "current_forward_failed",
+      "phase": "passed",
+      "initial_boot_id": "496c3d80-7aa3-4750-8963-7d56b9a4841d",
+      "final_boot_id": "4ed4b927-3812-480a-bf1a-c7ea2da9bbfb",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "22ca629017d1b84a65a8bdd0375274bc6c4fbfa5b2283248d5d080a345fdfc7b",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 46280571,
+          "condition_after_monotonic": 56012329,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6517634,
+          "condition_after_monotonic": 8175517,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "claim_retention": "747cd9c17620439ea49d5354509a7a59\n",
+      "semantic": "Refusal baseline unchanged: exact target ledger, DB digest, marker/proofs/candidate/deployed SHA/inhibits; reruns0",
+      "diagnostic": "controller helper checksum mismatch"
+    },
+    "postmarker-lsof-unavailable": {
+      "result": "current_forward_failed",
+      "phase": "passed",
+      "initial_boot_id": "a808d6df-79a5-41a5-863d-c917794729c2",
+      "final_boot_id": "2c7f82dc-067b-4d71-9834-f74d040271a3",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "21f515bc60ddda6372fcb9e4113a1b04397e946aabe30ec1115d04a23d7305d3",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 46324695,
+          "condition_after_monotonic": 55828678,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6456147,
+          "condition_after_monotonic": 8088227,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "claim_retention": "a444ac72965b45fda4a2f76e516ae0b6\n",
+      "semantic": "Refusal baseline unchanged: exact target ledger, DB digest, marker/proofs/candidate/deployed SHA/inhibits; reruns0",
+      "diagnostic": "required lsof executable is unavailable"
+    },
+    "premarker": {
+      "result": "activation_failed_rolled_back",
+      "phase": "passed",
+      "initial_boot_id": "9ec47652-9381-44be-83c4-639ea212bf79",
+      "final_boot_id": "a87e0897-8f71-4a89-afb3-5c6388dcce2d",
+      "local_corrected_parser": "passed on temporary copied normalized log",
+      "normalized_log_sha256": "6880b4e66ceccb89a6d5a29546d6eedb111919be61bf8d30dacc1413b03f3a69",
+      "traffic": {
+        "checkpoint": {
+          "condition_before_monotonic": 46369657,
+          "condition_after_monotonic": 52496648,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        },
+        "reboot": {
+          "condition_before_monotonic": 6418816,
+          "condition_after_monotonic": 8148485,
+          "fresh_failed_condition": true,
+          "controlled_test_socket_accepted_traffic": true,
+          "application_listener_refused_all": true
+        }
+      },
+      "semantic": "Unchanged offline source; exact prefix65 checkpoint",
+      "claim_cleanup": "Exact-source finish() requires absent active_path before emitting report; no explicit cleanup field. CLI cases require absent before any harness release."
+    }
+  },
+  "supplemental_raw_sha256": {
+    "lifecycle-host-evidence.json": "3232c4237601e260bac1a8e7f8ec643ac3a85fb1790ef6cf036b06a6b1c5569a",
+    "candidate-artifact-list.json": "4bc9ad7815bf8ef2f3683c9f32cc69793b9ce925aec7cb0d27b11b733048b5fa"
+  },
+  "limits": [
+    "Report consistency, source binding, and parser replay only; not independent SQL inspection or new VM run.",
+    "Binary, ISO, and database bytes absent; inventory references are not payload rehashes.",
+    "Normal terminal claim cleanup is source-enforced without explicit boolean field; fault cases retain claims intentionally.",
+    "Hosted dd1ee parser excluded fault traffic via indentation; local parser-only replay checks all seven interrupted cases."
+  ],
+  "candidate_registry_source_sha256": "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0",
+  "candidate_registry_all198_names_directly_verified": true
+}

@@ -1,0 +1,48 @@
+./candidate-binary: OK
+./candidate-metadata.json: OK
+./case-name: OK
+./controller-commit: OK
+./fixture65.py: OK
+./fixture65_close.py: OK
+./guest-bootstrap.sh: OK
+./guest-export.sh: OK
+./guest_candidate_validate.py: OK
+./guest_lifecycle.py: OK
+./helper.py: OK
+./libtirpc-common_1.3.2-2build1_all.deb: OK
+./libtirpc3_1.3.2-2build1_amd64.deb: OK
+./lsof_4.93.2+dfsg-1.1build2_amd64.deb: OK
+./manifest.json: OK
+./migrations.rs: OK
+./predecessor-binary: OK
+./schema65.sqlite: OK
+./schema65.sqlite-shm: OK
+./schema65.sqlite-wal: OK
+dpkg: warning: downgrading libtirpc-common from 1.3.2-2ubuntu0.1 to 1.3.2-2build1
+(Reading database ... 64698 files and directories currently installed.)
+Preparing to unpack .../libtirpc-common_1.3.2-2build1_all.deb ...
+Unpacking libtirpc-common (1.3.2-2build1) over (1.3.2-2ubuntu0.1) ...
+dpkg: warning: downgrading libtirpc3:amd64 from 1.3.2-2ubuntu0.1 to 1.3.2-2build1
+Preparing to unpack .../libtirpc3_1.3.2-2build1_amd64.deb ...
+Unpacking libtirpc3:amd64 (1.3.2-2build1) over (1.3.2-2ubuntu0.1) ...
+Preparing to unpack .../lsof_4.93.2+dfsg-1.1build2_amd64.deb ...
+Unpacking lsof (4.93.2+dfsg-1.1build2) over (4.93.2+dfsg-1.1build2) ...
+Setting up libtirpc-common (1.3.2-2build1) ...
+Setting up libtirpc3:amd64 (1.3.2-2build1) ...
+Setting up lsof (4.93.2+dfsg-1.1build2) ...
+Processing triggers for man-db (2.10.2-1) ...
+Processing triggers for libc-bin (2.35-0ubuntu3.15) ...
+/usr/bin/lsof
+lsof version information:
+    revision: 4.93.2
+    latest revision: https://github.com/lsof-org/lsof
+    latest FAQ: https://github.com/lsof-org/lsof/blob/master/00FAQ
+    latest (non-formatted) man page: https://github.com/lsof-org/lsof/blob/master/Lsof.8
+    compiler: cc
+    compiler version: 11.2.0 (Ubuntu 11.2.0-19ubuntu1) 
+    compiler flags: -g -O2 -ffile-prefix-map=/build/lsof-uBiEgR/lsof-4.93.2+dfsg=. -flto=auto -ffat-lto-objects -flto=auto -ffat-lto-objects -fstack-protector-strong -Wformat -Werror=format-security -Wdate-time -D_FORTIFY_SOURCE=2 -DLINUXV=515027 -DGLIBCV=235 -DHASIPv6 -DNEEDS_NETINET_TCPH -DHASSELINUX -DHASUXSOCKEPT -DHASPTYEPT -D_FILE_OFFSET_BITS=64 -D_LARGEFILE64_SOURCE -DHAS_STRFTIME -DLSOF_VSTR="5.15.27" -I/usr/include/tirpc -O
+    loader flags: -L./lib -llsof -Wl,-Bsymbolic-functions -flto=auto -ffat-lto-objects -flto=auto -Wl,-z,relro -Wl,-z,now -ltirpc -lselinux
+    Anyone can list all files.
+    /dev warnings are disabled.
+    Kernel ID check is disabled.
+Created symlink /etc/systemd/system/multi-user.target.wants/phoenix-prefix65-export.service → /etc/systemd/system/phoenix-prefix65-export.service.

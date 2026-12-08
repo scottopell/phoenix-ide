@@ -1,0 +1,18 @@
+{
+  "format": "phoenix-frozen201-fixture-exporter-v1",
+  "purpose": "historical fixture exporter only; not target202 or production admission",
+  "source_sha": "2da55e5c055614903922e43ead6c277839c1de60",
+  "artifact_id": 16071325040,
+  "artifact_run": 47840947541,
+  "archive_sha256": "5ed78a289f883e5eadbb8f9e9298f3d3d36aa1043c5811f731be11c539a061a9",
+  "binary_sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704",
+  "binary_member": "phoenix_ide-x86_64-unknown-linux-musl",
+  "build_id": "efc8aeb21834b051444704d9854560d9ca21ce67",
+  "build_identity": {
+    "git_sha": "2da55e5c055614903922e43ead6c277839c1de60",
+    "version": "0.13.2-rc.38"
+  },
+  "historical_manifest_sha256": "82b90d29f0fdf171d39976094fbb8f073dd8a1e25965c655e2bb8fade79122bf",
+  "historical_identity_sha256": "545cb11ef4ca93e1814a5f902f3e247c77820773c14cc64f2c1177a99d2b18a9",
+  "fresh_metadata_sha256": "68c896f8093977eba68be73f03f64370b0fbd20843a755ab0aaf7f86895d9c65"
+}

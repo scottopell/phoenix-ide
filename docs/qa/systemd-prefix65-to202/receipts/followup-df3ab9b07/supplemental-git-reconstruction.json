@@ -1,0 +1,484 @@
+{
+  "combined_source_closure": {
+    "combined_regular_files": 35,
+    "dependency_edges": [
+      {
+        "requires": [
+          ".github/workflows/qualify-published-systemd202.yml",
+          "docs/qa/systemd-prefix65-to202/followup_hosted.py",
+          "docs/qa/systemd-prefix65-to201/kvm_preflight.py"
+        ],
+        "root": ".github/workflows/qualify-systemd-lifecycle.yml"
+      },
+      {
+        "requires": [
+          "hosted.py",
+          "transport.py",
+          "binding.py"
+        ],
+        "root": "followup_hosted.py"
+      },
+      {
+        "requires": [
+          "binding.py",
+          "transport.py",
+          "runtime_guest.py",
+          "prepare.py",
+          "scripts/systemd_deploy_helper.py",
+          "baseline candidate-build-manifest.json",
+          "baseline candidate-identity.txt",
+          "pinned candidate migrations.rs (separate file)"
+        ],
+        "root": "hosted.py"
+      },
+      {
+        "requires": [
+          "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh",
+          "runtime-source staged entries",
+          "guest_lifecycle.py wrappers",
+          "historical guest_lifecycle.py",
+          "historical guest_candidate_validate.py",
+          "historical fixture65_failure.py",
+          "historical guest_socket_probe.py",
+          "fixture65.py",
+          "fixture65_close.py",
+          "scripts/systemd_deploy_helper.py"
+        ],
+        "root": "transport.py"
+      },
+      {
+        "requires": [
+          "binding.py",
+          "runtime_guest.py",
+          "runtime_journey.py",
+          "runtime_probe.py",
+          "runtime_fixture.sql",
+          "runtime-plan.json"
+        ],
+        "root": "runtime_followup.py"
+      },
+      {
+        "requires": [
+          "runtime_probe.py",
+          "binding.py",
+          "release-binding.json",
+          "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+          "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+          "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+          "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+          "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+          "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+          "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json"
+        ],
+        "root": "runtime_guest.py"
+      },
+      {
+        "requires": [
+          "binding.py",
+          "runtime_guest.py",
+          "docs/qa/systemd-prefix65-to201/guest_lifecycle.py"
+        ],
+        "root": "runtime_journey.py / runtime_probe.py"
+      },
+      {
+        "requires": [
+          "rehearse.py",
+          "fixture65.py",
+          "fixture65_close.py",
+          "fixture65_failure.py"
+        ],
+        "root": "historical guest_candidate_validate.py (host prepare path)"
+      }
+    ],
+    "missing_repository_recipe_dependencies": [],
+    "original_regular_files": 26,
+    "review_method": "Read local imports, dynamic import paths, renderer read_text and recipe install paths. Each staged repository source mapped to archive bytes and expected original payload SHA256. Read-only static analysis; recipe not executed.",
+    "scope": "Semantic reconstruction of the repository-controlled runtime-followup/published-wrapper recipe, local imports, renderer template, tracked provenance inputs and staged source files; not runnable Git checkout, full Rust build closure, external downloads, generated payload byte-for-byte reconstruction or additional runtime evidence.",
+    "status": "PASS",
+    "supplemental_regular_files": 9
+  },
+  "controller_commit": "df3ab9b0735907686ea3da659234d06832de069b",
+  "external_or_generated_limit": "External downloads and generated outputs are described by exact recipe and original digest receipts, not retroactively fetched or recreated. Generated frozen201 provenance includes fresh GitHub metadata; no claim to reconstruct its original bytes without those external inputs. Images/ISO/toolchains/Actions are outside Git-source closure.",
+  "external_payload_inputs": [
+    {
+      "path": "candidate-binary",
+      "sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8"
+    },
+    {
+      "path": "frozen201-binary",
+      "sha256": "8aef00f73747a2d05c5e998a9d99b6a162d59eee38bc7e4b359a8445980b1704"
+    },
+    {
+      "path": "libtirpc-common_1.3.2-2build1_all.deb",
+      "sha256": "a2746e8c1ae8b1ced2312304e8bd5e3aaabd504377480e743b0edff7b96da6fa"
+    },
+    {
+      "path": "libtirpc3_1.3.2-2build1_amd64.deb",
+      "sha256": "e5af8cc79ce2cd14a716922f7936d2a7c26d1e90642aaa7810afe4fcdc1cf2dc"
+    },
+    {
+      "path": "lsof_4.93.2+dfsg-1.1build2_amd64.deb",
+      "sha256": "632d3dc415c75a63002e50a4e07a8bfbe83086b4288f21fe9ee43cb39b3d0f42"
+    },
+    {
+      "path": "predecessor-binary",
+      "sha256": "91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c108781293a"
+    },
+    {
+      "path": "schema65.sqlite",
+      "sha256": "b17ea67a296530ecb51818b04d98f79499a121abca2cc569a3bcd2bbb8494818"
+    }
+  ],
+  "format": "phoenix-offline-supplemental-git-reconstruction-v1",
+  "future_workflow_note": "Add these nine explicit dependency paths to the original controller archive, plus retain the candidate-source migrations.rs with its candidate origin (hosted.download currently reads a different commit). Keep external input receipts separate. Do not archive entire receipt trees.",
+  "generated_payload_inputs": [
+    {
+      "path": "candidate-metadata.json",
+      "sha256": "5322fceecc1558c77fb5f23bd2ebffd280f6f9e48ebf4eefcb8b596c8bd05e7f"
+    },
+    {
+      "path": "case-name",
+      "sha256": "eab41383bda71634ec6711f7a2b7eb19699b28f80f2669887dedc1b9bd710ec7"
+    },
+    {
+      "path": "controller-commit",
+      "sha256": "65e412256b816c06c46ca2441e515f0d379b85a740b3fe64139a61e04bfbd113"
+    },
+    {
+      "path": "frozen201-provenance.json",
+      "sha256": "c83ae0d4fd4e1b88ffe580fd46321b7008d653e443b203d59b0157768baf3e83"
+    },
+    {
+      "path": "guest-bootstrap.sh",
+      "sha256": "0d49b288ddcfe38a9ee0a3332ccdfd7dd46455c1e537a5ec0444cc1b5ceb4365"
+    },
+    {
+      "path": "guest-export.sh",
+      "sha256": "66788ee3a0d851e705da2ec5267f0a17156d5329c23ff5add4a267ac3fdd6b81"
+    }
+  ],
+  "missing_paths_for_future_workflow_archive": [
+    ".github/workflows/qualify-published-systemd202.yml",
+    "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh",
+    "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+    "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+    "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+    "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+    "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+    "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+    "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json"
+  ],
+  "new_run_evidence": false,
+  "original_source_tar_complete": false,
+  "original_source_tar_sha256_unchanged": "200e148cca22067e324dcb5655da4f690ca7c02d9df44771f70558b99b956366",
+  "payload_repository_source_mapping": [
+    {
+      "archive": "original",
+      "payload_path": "binding.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/binding.py",
+      "sha256": "5da05feec159255b67a3750c10164f10035b8dcdf5079ffb3d56c99a1e2e70a7"
+    },
+    {
+      "archive": "original",
+      "payload_path": "fixture65.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/fixture65.py",
+      "sha256": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b"
+    },
+    {
+      "archive": "original",
+      "payload_path": "fixture65_close.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/fixture65_close.py",
+      "sha256": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045"
+    },
+    {
+      "archive": "original",
+      "payload_path": "guest_lifecycle.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/guest_lifecycle.py",
+      "sha256": "6aa3554ba23aba24872bba9faf5f0bdc7c0efc4b07eda729f28d16d755b51afa"
+    },
+    {
+      "archive": "original",
+      "payload_path": "helper.py",
+      "repository_source_path": "scripts/systemd_deploy_helper.py",
+      "sha256": "d0f2a43b68c0133ff9e66bd0fca0dcbd7e58a1893ba64c54b15de439585e3eba"
+    },
+    {
+      "archive": "original",
+      "payload_path": "historical_fixture65_failure.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/fixture65_failure.py",
+      "sha256": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019"
+    },
+    {
+      "archive": "original",
+      "payload_path": "historical_guest_candidate_validate.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/guest_candidate_validate.py",
+      "sha256": "8cb6535726240e84ed796141aab6f16041db0cdf03f1c9422741c50249c5dfd8"
+    },
+    {
+      "archive": "original",
+      "payload_path": "historical_guest_lifecycle.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+      "sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7"
+    },
+    {
+      "archive": "original",
+      "payload_path": "historical_guest_socket_probe.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/guest_socket_probe.py",
+      "sha256": "7270f538139e424a6e4fa49458489a73c7f0f7b461341098dd5fba6de4a3f9ed"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "manifest.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+      "sha256": "cf5615cd2c540dcd54da2fdefc04712e30332a8dd80479f393530fc3a52451fa"
+    },
+    {
+      "archive": "original",
+      "payload_path": "release-binding.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/release-binding.json",
+      "sha256": "c81760aaf607b9fe075d48ef251ded7819a669875ae1166765cd231eb5aa97da"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/guest_lifecycle.py",
+      "sha256": "39f3c015eb1db826c29debbcc05a65e160a33226d8032ac942689d2448be2da7"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+      "sha256": "82b90d29f0fdf171d39976094fbb8f073dd8a1e25965c655e2bb8fade79122bf"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+      "sha256": "545cb11ef4ca93e1814a5f902f3e247c77820773c14cc64f2c1177a99d2b18a9"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+      "sha256": "b545fc53e6cf4eaa702fd7176153d9f78bb8c4006f38deb881d4d2959a563c2c"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+      "sha256": "b7915bd74d47f8733fb85fb577721cc822d099a766f4c8ed7edcddf1afb10bfe"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+      "sha256": "784e1d06f6b97a47ef9ce8ba2ea7f61f41b580522f15cbf322ccf65d934294bd"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+      "sha256": "c014614a8e03ef384d13afa06647ad9b653143838f3e56f656a3172f1b1e0b18"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/binding.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/binding.py",
+      "sha256": "5da05feec159255b67a3750c10164f10035b8dcdf5079ffb3d56c99a1e2e70a7"
+    },
+    {
+      "archive": "supplemental",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+      "sha256": "cf5615cd2c540dcd54da2fdefc04712e30332a8dd80479f393530fc3a52451fa"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/release-binding.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/release-binding.json",
+      "sha256": "c81760aaf607b9fe075d48ef251ded7819a669875ae1166765cd231eb5aa97da"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/runtime-plan.json",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/runtime-plan.json",
+      "sha256": "238588e9551c4388844a0e1dc8c7cbb6b71768012631f9160f403618e2f95e5e"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/runtime_fixture.sql",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/runtime_fixture.sql",
+      "sha256": "9abe8f40788a0bd42349103457f8a4ee3d58fee90579977d21606b6d76e5bb92"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/runtime_followup.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/runtime_followup.py",
+      "sha256": "8f89011ce6bd08d1954cac65936b1b107d76f66f3485ddbffd6880a861a1cd32"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/runtime_guest.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/runtime_guest.py",
+      "sha256": "aaff0cc9b58d6099a020b306a8731db5798e5d96ad9a099ab6a9059e2dda5569"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/runtime_journey.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/runtime_journey.py",
+      "sha256": "cdd9f87489446618ab2678619a7cdb0477991daf40c869592d2c3162b7772dd2"
+    },
+    {
+      "archive": "original",
+      "payload_path": "runtime-source/docs/qa/systemd-prefix65-to202/runtime_probe.py",
+      "repository_source_path": "docs/qa/systemd-prefix65-to202/runtime_probe.py",
+      "sha256": "100270a584329817ffd7464669cba2c0cacb0a1a39514e09390183274ac198ee"
+    }
+  ],
+  "pinned_candidate_registry": {
+    "command": [
+      "git",
+      "show",
+      "259791e33667eccdebf741d3d3f7ffdf54b77a09:crates/phoenix-db/src/migrations.rs"
+    ],
+    "controller_blob_substitution_prohibited": "Controller migrations.rs digest is different; retained separately with true origin rather than mislabelling as df3.",
+    "git_blob_oid": "9fdbb196a1ede63c402f277f87634b781461f474",
+    "matches_original_payload_sha256": true,
+    "path": "supplemental-candidate-registry-259791e33.rs",
+    "sha256": "114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1",
+    "source_commit": "259791e33667eccdebf741d3d3f7ffdf54b77a09",
+    "source_path": "crates/phoenix-db/src/migrations.rs"
+  },
+  "supplemental_archive": {
+    "bytes": 45293,
+    "command": [
+      "git",
+      "archive",
+      "--format=tar",
+      "df3ab9b0735907686ea3da659234d06832de069b",
+      ".github/workflows/qualify-published-systemd202.yml",
+      "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh",
+      "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+      "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+      "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+      "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+      "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+      "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+      "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json"
+    ],
+    "compression": "Python gzip.compress(git_archive_stdout, mtime=0)",
+    "files": [
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "f795975010a0b91806d7f34b7a2620a5fa7d2e2c",
+        "path": ".github/workflows/qualify-published-systemd202.yml",
+        "sha256": "20ce7ffd2d64a8916edf859d62685dc8b3d2bfbaf237636e1a79cc126db60e44",
+        "size_bytes": 3995,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:.github/workflows/qualify-published-systemd202.yml"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "a08c1fc285b1b25f4b690e21703efd4e432f4f25",
+        "path": "docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh",
+        "sha256": "0105bc2078559c14045e21b16ab1676d853eb3094337d0c987b2629e9b368f3a",
+        "size_bytes": 26415,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/kvm_lifecycle_probe.sh"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "ba59eb1492eae93ab7444bbc63dd45ad2ab8cf0b",
+        "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json",
+        "sha256": "82b90d29f0fdf171d39976094fbb8f073dd8a1e25965c655e2bb8fade79122bf",
+        "size_bytes": 161437,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "a3efcc19c7387e94847b3c3d94c0fb343194257f",
+        "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt",
+        "sha256": "545cb11ef4ca93e1814a5f902f3e247c77820773c14cc64f2c1177a99d2b18a9",
+        "size_bytes": 102,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "aa2fa3243b92dbac7f967185a888e8d2172f48fd",
+        "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json",
+        "sha256": "b545fc53e6cf4eaa702fd7176153d9f78bb8c4006f38deb881d4d2959a563c2c",
+        "size_bytes": 9157,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "58e358b63e7a78fd5a33af30de71a975624d89b3",
+        "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt",
+        "sha256": "b7915bd74d47f8733fb85fb577721cc822d099a766f4c8ed7edcddf1afb10bfe",
+        "size_bytes": 9049,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "3988b63ed58eaac5f97b181f0280be13e18ca957",
+        "path": "docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt",
+        "sha256": "784e1d06f6b97a47ef9ce8ba2ea7f61f41b580522f15cbf322ccf65d934294bd",
+        "size_bytes": 82,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "f38471a185a45bb47810df282babfa918e1d1f58",
+        "path": "docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json",
+        "sha256": "c014614a8e03ef384d13afa06647ad9b653143838f3e56f656a3172f1b1e0b18",
+        "size_bytes": 14557,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to201/receipts/lifecycle-550f4a833/test-only-binding.json"
+        ]
+      },
+      {
+        "commit": "df3ab9b0735907686ea3da659234d06832de069b",
+        "git_blob_oid": "952e7e868135415f5a11048a1760ec6963fc992d",
+        "path": "docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json",
+        "sha256": "cf5615cd2c540dcd54da2fdefc04712e30332a8dd80479f393530fc3a52451fa",
+        "size_bytes": 6965,
+        "verification_command": [
+          "git",
+          "show",
+          "df3ab9b0735907686ea3da659234d06832de069b:docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json"
+        ]
+      }
+    ],
+    "path": "supplemental-controller-git-source-df3ab9b07.tar.gz",
+    "safe_paths_types_unique_verified": true,
+    "sha256": "6b3aee361b8eca592889d16d430084c2a2e4e62949894147adae27271e6cce13"
+  }
+}

@@ -1,0 +1,162 @@
+{
+  "run_id": 48090736089,
+  "url": "https://github.com/scottopell/phoenix-ide/actions/runs/48090736089",
+  "conclusion": "success",
+  "event": "pull_request",
+  "provenance": {
+    "reported_pr_head_sha": "65bd27f5bb7b18b2153166e3992101d678b06b5a",
+    "actual_checkout_sha": "d8d2da46ef10743c1e9c7e35f03230497a820485",
+    "checkout_evidence": [
+      {
+        "path": ".phoenix/qa-evidence/current65bd-ci/job-147581640696.log",
+        "lines": [
+          "check (rust test 1-4)\tRun actions/checkout@v6\t2026-12-08T15:37:57.7692560Z HEAD is now at d8d2da46e Merge 65bd27f5bb7b18b2153166e3992101d678b06b5a into 52c373353800fc8df10f0f50d58f3169fcfd715c"
+        ]
+      },
+      {
+        "path": ".phoenix/qa-evidence/current65bd-ci/job-147581640710.log",
+        "lines": [
+          "check (rust test 2-4)\tRun actions/checkout@v6\t2026-12-08T15:37:58.1483624Z HEAD is now at d8d2da46e Merge 65bd27f5bb7b18b2153166e3992101d678b06b5a into 52c373353800fc8df10f0f50d58f3169fcfd715c"
+        ]
+      },
+      {
+        "path": ".phoenix/qa-evidence/current65bd-ci/job-147581640720.log",
+        "lines": [
+          "check (rust test 4-4)\tRun actions/checkout@v6\t2026-12-08T15:37:59.0538498Z HEAD is now at d8d2da46e Merge 65bd27f5bb7b18b2153166e3992101d678b06b5a into 52c373353800fc8df10f0f50d58f3169fcfd715c"
+        ]
+      },
+      {
+        "path": ".phoenix/qa-evidence/current65bd-ci/job-147581640732.log",
+        "lines": [
+          "check (rust test 3-4)\tRun actions/checkout@v6\t2026-12-08T15:37:57.3597295Z HEAD is now at d8d2da46e Merge 65bd27f5bb7b18b2153166e3992101d678b06b5a into 52c373353800fc8df10f0f50d58f3169fcfd715c"
+        ]
+      }
+    ],
+    "interpretation": "Hosted tests used the PR merge checkout, not a directly tested head65bd shipping binary. No direct-head binary or deployed behavior claim."
+  },
+  "download_scope": "Only the four specified small rust-evidence ZIPs downloaded; no giant test archive. Run metadata and five job text logs also inspected privately.",
+  "artifacts": [
+    {
+      "id": 16184610779,
+      "name": "rust-evidence-48090736089-1-test-0",
+      "size_bytes": 2478635,
+      "zip_sha256": "f710e932341b65dd32688167282fc6b87668187f8353e2e24f6a456a1b301d57",
+      "receipt": "run=48090736089 attempt=1 sha=d8d2da46ef10743c1e9c7e35f03230497a820485 job=check-rust-split part=test 1-4 started=2026-12-08T15:37:57Z",
+      "test_log": ".phoenix/qa-evidence/current65bd-ci/16184610779/check/processes/invocation-3678-9a5177bfdc714e8e94f5bfb83f159e32.stderr.log",
+      "summary": "Summary [ 124.720s] 1039 tests run: 1039 passed, 3270 skipped",
+      "actual_pass_lines": 1039,
+      "returncode": 0
+    },
+    {
+      "id": 16184073336,
+      "name": "rust-evidence-48090736089-1-test-1",
+      "size_bytes": 2475422,
+      "zip_sha256": "957d5fbb545b37dc600bb42e26221453f6d768b063f6a0cc273957a2f324c89f",
+      "receipt": "run=48090736089 attempt=1 sha=d8d2da46ef10743c1e9c7e35f03230497a820485 job=check-rust-split part=test 2-4 started=2026-12-08T15:37:58Z",
+      "test_log": ".phoenix/qa-evidence/current65bd-ci/16184073336/check/processes/invocation-3415-ff1e65b1dcf44340abd0a9b0602508ca.stderr.log",
+      "summary": "Summary [  99.661s] 1036 tests run: 1036 passed, 3273 skipped",
+      "actual_pass_lines": 1036,
+      "returncode": 0
+    },
+    {
+      "id": 16184860775,
+      "name": "rust-evidence-48090736089-1-test-2",
+      "size_bytes": 2470091,
+      "zip_sha256": "69ffe459f325f986ca5204bfed58d45b0b8607865dcde872f9e5301725dd2f46",
+      "receipt": "run=48090736089 attempt=1 sha=d8d2da46ef10743c1e9c7e35f03230497a820485 job=check-rust-split part=test 3-4 started=2026-12-08T15:37:57Z",
+      "test_log": ".phoenix/qa-evidence/current65bd-ci/16184860775/check/processes/invocation-3613-e0fd4ad859a04e80a6be109d1cb2b96e.stderr.log",
+      "summary": "Summary [ 126.458s] 1033 tests run: 1033 passed, 3276 skipped",
+      "actual_pass_lines": 1033,
+      "returncode": 0
+    },
+    {
+      "id": 16184427031,
+      "name": "rust-evidence-48090736089-1-test-3",
+      "size_bytes": 2463253,
+      "zip_sha256": "5cfcb762a978a797b6a7861cdb6cf281158ed9fa6f4a36f7c0002d1d08276bc0",
+      "receipt": "run=48090736089 attempt=1 sha=d8d2da46ef10743c1e9c7e35f03230497a820485 job=check-rust-split part=test 4-4 started=2026-12-08T15:37:59Z",
+      "test_log": ".phoenix/qa-evidence/current65bd-ci/16184427031/check/processes/invocation-3410-bad45c1479594334a7f68c9fc9769dde.stderr.log",
+      "summary": "Summary [ 110.771s] 1032 tests run: 1032 passed, 3277 skipped",
+      "actual_pass_lines": 1032,
+      "returncode": 0
+    }
+  ],
+  "counts": {
+    "hosted_actual_pass_lines": 4140,
+    "hosted_failures": 0,
+    "skips": "Shard/filter skip counts overlap and must not be summed."
+  },
+  "junit": "No JUnit XML in these four artifacts; proof extracted from nextest stderr and exact per-test stdout/process receipts.",
+  "requested_exact_executor_names": [
+    {
+      "name": "qualified_parent_can_admit_overlapping_work_children",
+      "status": "absent from downloaded evidence and git grep at head65bd; nonexistent at that source revision, not a passing test"
+    },
+    {
+      "name": "unqualified_parent_cannot_admit_second_overlapping_work_child",
+      "status": "absent from downloaded evidence and git grep at head65bd; nonexistent at that source revision, not a passing test"
+    }
+  ],
+  "actual_named_hosted_proof": [
+    {
+      "test": "runtime::executor::work_subagent_cwd_guard_tests::luna_parent_still_rejects_multiple_work_children",
+      "binary": "phoenix_ide",
+      "artifact_id": 16184610779,
+      "pass_line": "PASS [   0.095s] ( 926/1039) phoenix_ide runtime::executor::work_subagent_cwd_guard_tests::luna_parent_still_rejects_multiple_work_children",
+      "process_receipt": ".phoenix/qa-evidence/current65bd-ci/16184610779/check/rust-tests/process-8590-454685e24f574114be4c3ae75e2026f7-rust-phoenix_ide-runtime--executor--work_subagent_cwd_guard_tests--luna_parent_still_rejects_mul-73ccd6284e61.json",
+      "returncode": 0,
+      "stdout_path": ".phoenix/qa-evidence/current65bd-ci/16184610779/check/rust-tests/invocation-8590-12640be1049e4fa28dbf2d6a120e2001.stdout.log",
+      "stdout": "running 1 test\ntest runtime::executor::work_subagent_cwd_guard_tests::luna_parent_still_rejects_multiple_work_children ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2778 filtered out; finished in 0.00s"
+    },
+    {
+      "test": "runtime::executor::work_subagent_cwd_guard_tests::qualified_parent_model_admits_multiple_luna_work_children",
+      "binary": "phoenix_ide",
+      "artifact_id": 16184073336,
+      "pass_line": "PASS [   0.087s] ( 928/1036) phoenix_ide runtime::executor::work_subagent_cwd_guard_tests::qualified_parent_model_admits_multiple_luna_work_children",
+      "process_receipt": ".phoenix/qa-evidence/current65bd-ci/16184073336/check/rust-tests/process-8533-650b719b6efc407bbbc4da36cefeb541-rust-phoenix_ide-runtime--executor--work_subagent_cwd_guard_tests--qualified_parent_model_admits-fbd68fbaf296.json",
+      "returncode": 0,
+      "stdout_path": ".phoenix/qa-evidence/current65bd-ci/16184073336/check/rust-tests/invocation-8533-00a7769073fb4b22b338ce9cce2278cf.stdout.log",
+      "stdout": "running 1 test\ntest runtime::executor::work_subagent_cwd_guard_tests::qualified_parent_model_admits_multiple_luna_work_children ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2778 filtered out; finished in 0.00s"
+    },
+    {
+      "test": "migrations::tests::private_current_catalog_runtime_fixture_migrates_201_to_202_and_preserves_data",
+      "binary": "phoenix-db",
+      "artifact_id": 16184860775,
+      "pass_line": "PASS [   3.779s] ( 146/1033) phoenix-db migrations::tests::private_current_catalog_runtime_fixture_migrates_201_to_202_and_preserves_data",
+      "process_receipt": ".phoenix/qa-evidence/current65bd-ci/16184860775/check/rust-tests/process-4399-eca57bde7d7a4c0fbc997af87405e49a-rust-phoenix-db-migrations--tests--private_current_catalog_runtime_fixture_migrates_201_to_202_a-d005ca1db4ea.json",
+      "returncode": 0,
+      "stdout_path": ".phoenix/qa-evidence/current65bd-ci/16184860775/check/rust-tests/invocation-4399-78bf6c8af5c94076a012febbee1abee5.stdout.log",
+      "stdout": "running 1 test\ntest migrations::tests::private_current_catalog_runtime_fixture_migrates_201_to_202_and_preserves_data ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1499 filtered out; finished in 3.68s"
+    },
+    {
+      "test": "runtime::executor::work_subagent_cwd_guard_tests::unqualified_builtin_parent_models_remain_sequential",
+      "binary": "phoenix_ide",
+      "artifact_id": 16184427031,
+      "pass_line": "PASS [   0.091s] ( 929/1032) phoenix_ide runtime::executor::work_subagent_cwd_guard_tests::unqualified_builtin_parent_models_remain_sequential",
+      "process_receipt": ".phoenix/qa-evidence/current65bd-ci/16184427031/check/rust-tests/process-8169-346a4472ca0e4bcc8af52298cb1b92a7-rust-phoenix_ide-runtime--executor--work_subagent_cwd_guard_tests--unqualified_builtin_parent_mo-3360201d8ed6.json",
+      "returncode": 0,
+      "stdout_path": ".phoenix/qa-evidence/current65bd-ci/16184427031/check/rust-tests/invocation-8169-c06404ebf90349b8a9c7a084d5f90679.stdout.log",
+      "stdout": "running 1 test\ntest runtime::executor::work_subagent_cwd_guard_tests::unqualified_builtin_parent_models_remain_sequential ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 2778 filtered out; finished in 0.01s"
+    }
+  ],
+  "core_tools_hosted_status": "Not covered by these artifacts: nextest filter restricts packages to phoenix-db, phoenix-drive-turn, phoenix_ide and excludes export_bindings. Do not infer core/tools passes from overall CI success.",
+  "separate_local_sol_proof": [
+    {
+      "source": "docs/qa/systemd-prefix65-to202/receipts/current-4e9942a97/local-sol-core.log",
+      "scope": "separately verified local tests, not hosted artifact proof",
+      "named_pass_lines": [
+        "test subagent_qualification::tests::exact_allowlist_fails_closed ... ok",
+        "test subagent_qualification::tests::qualification_is_identical_at_every_supported_effort ... ok"
+      ],
+      "summary": "test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 436 filtered out; finished in 0.00s"
+    },
+    {
+      "source": "docs/qa/systemd-prefix65-to202/receipts/current-4e9942a97/local-sol-tool.log",
+      "scope": "separately verified local tests, not hosted artifact proof",
+      "named_pass_lines": [
+        "test subagent::tests::schema_guidance_uses_exact_parent_qualification ... ok"
+      ],
+      "summary": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 697 filtered out; finished in 0.01s"
+    }
+  ]
+}

@@ -1,0 +1,81 @@
+   Compiling libc v0.2.186
+   Compiling jobserver v0.1.34
+   Compiling cc v1.2.65
+   Compiling cmake v0.1.58
+   Compiling aws-lc-sys v0.41.0
+   Compiling aws-lc-rs v1.17.0
+   Compiling log v0.4.33
+   Compiling tracing-core v0.1.36
+   Compiling tracing v0.1.44
+   Compiling tokio v1.52.3
+   Compiling slab v0.4.12
+   Compiling futures-task v0.3.32
+   Compiling futures-util v0.3.32
+   Compiling serde_json v1.0.150
+   Compiling memchr v2.8.2
+   Compiling schemars v0.8.22
+   Compiling tower v0.5.3
+   Compiling hyper v1.12.0
+   Compiling sigstore-crypto v0.6.6
+   Compiling futures-channel v0.3.32
+   Compiling hyper-util v0.1.20
+   Compiling tower-http v0.6.11
+   Compiling regress v0.11.1
+   Compiling rustls-webpki v0.103.13
+   Compiling typify-impl v0.6.2
+   Compiling reqwest v0.13.4
+   Compiling typify-macro v0.6.2
+   Compiling sigstore-merkle v0.6.6
+   Compiling sigstore-rekor v0.6.6
+   Compiling sigstore-tsa v0.6.6
+   Compiling typify v0.6.2
+   Compiling globset v0.4.18
+   Compiling ppv-lite86 v0.2.21
+   Compiling nono v0.53.0
+   Compiling sigstore-bundle v0.6.6
+   Compiling sigstore-trust-root v0.6.3
+   Compiling rusty-fork v0.3.1
+   Compiling rustls v0.23.40
+   Compiling sigstore-verify v0.6.3
+   Compiling rcgen v0.14.8
+   Compiling ignore v0.4.26
+   Compiling rand_chacha v0.9.0
+   Compiling rand v0.9.4
+   Compiling uuid v1.23.3
+   Compiling proptest v1.11.0
+   Compiling phoenix-tls v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-tls)
+   Compiling phoenix-core v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/crates/phoenix-core)
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 42s
+     Running unittests src/lib.rs (target/debug/deps/phoenix_core-deeb0d8bd09de2da)
+
+running 2 tests
+test subagent_qualification::tests::exact_allowlist_fails_closed ... ok
+test subagent_qualification::tests::qualification_is_identical_at_every_supported_effort ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 436 filtered out; finished in 0.00s
+

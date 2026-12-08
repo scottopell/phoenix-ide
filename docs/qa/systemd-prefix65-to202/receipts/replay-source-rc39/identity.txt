@@ -1,0 +1,6 @@
+worktree_add_exit=0
+source_root=/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-source
+source_commit=259791e33667eccdebf741d3d3f7ffdf54b77a09
+parent_checkout=/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0
+shared_target_dir=/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/target
+CARGO_BUILD_JOBS=1

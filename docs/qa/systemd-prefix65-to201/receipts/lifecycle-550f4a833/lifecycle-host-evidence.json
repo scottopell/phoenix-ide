@@ -1,0 +1,78 @@
+{
+  "result": "passed",
+  "created_at_utc": "2026-12-07T19:02:26.277875+00:00",
+  "host": {
+    "system": "Linux",
+    "machine": "x86_64"
+  },
+  "old_release": {
+    "tag": "v0.12.0",
+    "asset": "phoenix_ide-x86_64-unknown-linux-musl",
+    "sha256": "91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c108781293a",
+    "size": 37852800
+  },
+  "old_build_identity": {
+    "version": "0.12.0",
+    "git_sha": "1055d42c5c28"
+  },
+  "old_full_git_commit_pinned_by_asset": "1055d42c5c28e146676c789e6ddc8fb6486ecba9",
+  "old_prefix_version_count_with_rows": 65,
+  "old_registry_source_sha256": "a12bd2b04cb893ec45a65dfd3d188e1d0dc2fa73bff2cb11fdb7ed9624396d43",
+  "current_registry_source_sha256": "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0",
+  "complete_version_name_ledger_verified": true,
+  "seeded_database_sha256": "f1c1d714b195aa1795c50ed2db1795613d868a07340cbf0b1a563384fdfebdcf",
+  "migrated_database_sha256": "c1e3d8431c341360a6700335f1a9254462db17a2e50b161ab4e72dc114b1fd5d",
+  "current_release": {
+    "tag": "v0.13.2-rc.38",
+    "asset": "phoenix_ide-x86_64-unknown-linux-musl",
+    "sha256": "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc",
+    "size": 51259760
+  },
+  "current_build_identity": {
+    "version": "0.13.2-rc.38",
+    "git_sha": "0518de34141f3e7184c96f896b36eca8670a3eab"
+  },
+  "current_expected_git_commit": "0518de34141f3e7184c96f896b36eca8670a3eab",
+  "current_ledger_versions": 198,
+  "missing_migration_versions": [
+    99,
+    154,
+    157
+  ],
+  "sqlite_integrity_check": "ok",
+  "sqlite_foreign_key_check": "ok",
+  "migration68_failure_atomicity": {
+    "result": "passed",
+    "failure": "migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65",
+    "ledger_after_each_attempt": [
+      65,
+      66,
+      67
+    ],
+    "review_conversations_unchanged": [
+      "fixture-review-pending-65",
+      "fixture-review-pending-zz-malformed-65"
+    ],
+    "attempts": [
+      {
+        "returncode": 1,
+        "error": "migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65"
+      },
+      {
+        "returncode": 1,
+        "error": "migration 68 cannot decode pending commission review state for conversation fixture-review-pending-zz-malformed-65"
+      }
+    ],
+    "settlement_schema_absent": true
+  },
+  "semantic_rows": "conversation, work scope, ordered messages, four fork-proposal lifecycle states with pending intentionally dismissed197, pending commission-review state retired68 with linked terminal transcript and unique settlement69, pending and needs-repair Close with actual inspection, sealed inventory, residual worktree and retired browser retired196; open roots/scopes/paths preserved and missing-worktree identities reconciled to NULL",
+  "fixture_source_sha256": {
+    "rehearse.py": "8c624514f37c392f1252abb68a10cb48a109f16bc1301c3c62a2a68a2095100c",
+    "fixture65.py": "c80820043907977950c36b568109871febbbb53d3550d7e771f2a30b72cd728b",
+    "fixture65_close.py": "547f6837a0f86e2e188474b37e333448d9f1b85c5a52dc5368bd8cf91dbc9045",
+    "fixture65_failure.py": "52c04b70aa56e2eb2feac377e909cd34617a6c834fc23ec85859faa1047d7019"
+  },
+  "qualification_commit": "550f4a83348bbffa9d7fe31d6e8514f9b8212c81",
+  "migration_only": true,
+  "scope_note": "Authentic native release binaries, migration-only synthetic fixtures; no systemd, service/socket fencing, or reboot qualification."
+}

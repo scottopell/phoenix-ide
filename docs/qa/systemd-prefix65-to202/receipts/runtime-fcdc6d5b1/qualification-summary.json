@@ -1,0 +1,47 @@
+{
+  "format": "phoenix-published202-hosted-summary-v1",
+  "status": "pending",
+  "full_qualification": false,
+  "published_lifecycle": false,
+  "noavx_exact_binary": false,
+  "successor_runtime_delivery": false,
+  "release_run": 47967451269,
+  "release_attempt": 2,
+  "release_binding_sha256": "c81760aaf607b9fe075d48ef251ded7819a669875ae1166765cd231eb5aa97da",
+  "runtime_component_receipt": null,
+  "runtime_blocker": "The guarded synthetic runtime component exists in source but is unexecuted; component receipts cannot establish full qualification. Missing: an exact-origin replay callable seam in the unmodified published executable, plus runtime foreign/scope/archive refusal and in-flight restart receipts.",
+  "failures": [
+    {
+      "case": "cutover",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/cutover/report.json'"
+    },
+    {
+      "case": "premarker",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/premarker/report.json'"
+    },
+    {
+      "case": "postmarker",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/postmarker/report.json'"
+    },
+    {
+      "case": "postmarker-cli-recovery",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/postmarker-cli-recovery/report.json'"
+    },
+    {
+      "case": "migration68-repair-replay",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/migration68-repair-replay/report.json'"
+    },
+    {
+      "case": "postmarker-helper-tamper",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/postmarker-helper-tamper/report.json'"
+    },
+    {
+      "case": "postmarker-config-tamper",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/postmarker-config-tamper/report.json'"
+    },
+    {
+      "case": "postmarker-lsof-unavailable",
+      "error": "[Errno 2] No such file or directory: '/home/runner/work/_temp/published202-evidence/postmarker-lsof-unavailable/report.json'"
+    }
+  ]
+}

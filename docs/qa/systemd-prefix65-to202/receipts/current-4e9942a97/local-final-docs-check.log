@@ -1,0 +1,8 @@
+  i  lane filter: [spec-shape]
+  i  check execution: one lane at a time; child worker budget: 2
+
+Running checks within the shared worker budget...
+
+  ✓ spec shape         (0.0s)
+
+✓ All 1 checks passed (0.2s)

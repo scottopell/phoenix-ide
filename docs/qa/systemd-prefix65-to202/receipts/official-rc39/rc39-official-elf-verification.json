@@ -1,0 +1,18 @@
+[
+  {
+    "name": "phoenix_ide-x86_64-unknown-linux-musl-debug",
+    "sha256": "36eb4c3a5ff7cd0d40b74a3db814a69afcbeb9b72ebb50f286ffd4fb76c86da9",
+    "size": 38170784,
+    "build_ids": [
+      "ecb0ae9149a1c38f94fd7a0a80bbab5dff4bbe7e"
+    ]
+  },
+  {
+    "name": "phoenix_ide-x86_64-unknown-linux-musl",
+    "sha256": "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+    "size": 51293112,
+    "build_ids": [
+      "ecb0ae9149a1c38f94fd7a0a80bbab5dff4bbe7e"
+    ]
+  }
+]
