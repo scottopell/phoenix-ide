@@ -584,6 +584,8 @@ struct SelectableTextBlock: UIViewRepresentable {
     /// Whether the text may still grow. Nothing of it is cached then, as its
     /// prefixes would push out texts that are drawn again.
     var isTail = false
+    /// The whole paragraph's direction, when `text` is only its end.
+    var direction: NSWritingDirection?
 
     @Environment(\.dynamicTypeSize) private var size
     @Environment(\.legibilityWeight) private var legibility
@@ -634,7 +636,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         let badges = self.badges
         let content = Coordinator.Content(
             text: text, role: role, metrics: metrics, alignment: alignment, isCached: !isTail,
-            badges: badges)
+            direction: direction, badges: badges)
         view.badges = badges
         // Assigning the text drops a held selection.
         let assigns = coordinator.content?.isSame(as: content) != true
@@ -696,7 +698,7 @@ struct SelectableTextBlock: UIViewRepresentable {
             }
             let content = Coordinator.Content(
                 text: text, role: role, metrics: metrics, alignment: alignment, isCached: !isTail,
-                badges: badges)
+                direction: direction, badges: badges)
             return CGSize(width: width, height: context.coordinator.height(content, width: width))
         }
     }
@@ -709,11 +711,14 @@ struct SelectableTextBlock: UIViewRepresentable {
             var metrics: MarkdownMetrics
             var alignment: NSTextAlignment
             var isCached: Bool
+            /// The whole paragraph's direction, when `text` is only its end.
+            var direction: NSWritingDirection?
             /// Room is made in the line after each badge's character.
             var badges: [MarkdownAnnotationBadge] = []
 
             func isSame(as other: Content) -> Bool {
                 role == other.role && metrics == other.metrics && alignment == other.alignment
+                    && direction == other.direction
                     && badges == other.badges && text.isSame(as: other.text)
             }
 
@@ -740,7 +745,7 @@ struct SelectableTextBlock: UIViewRepresentable {
             @MainActor private var alignedText: NSAttributedString {
                 let shared = isCached
                     ? MarkdownTextCache.attributed(text, role, metrics)
-                    : MarkdownTextCache.build(text, role, metrics)
+                    : MarkdownTextCache.build(text, role, metrics, direction: direction)
                 guard alignment != .natural, shared.length > 0,
                       let base = shared.attribute(.paragraphStyle, at: 0, effectiveRange: nil)
                         as? NSParagraphStyle,

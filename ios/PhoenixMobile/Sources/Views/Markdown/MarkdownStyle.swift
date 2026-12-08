@@ -1,6 +1,6 @@
+import PhoenixICU
 import SwiftUI
 import UIKit
-import os
 
 /// Sizes and fonts of rendered Markdown: the web's ratios (its rem is 16px) over
 /// the Dynamic Type body size.
@@ -245,10 +245,9 @@ enum MarkdownTextCache {
     /// and the Unicode bidirectional algorithm (UAX #9, rules P2 and P3) take it: the
     /// first character of bidi class L, R or AL outside an isolate. Natural with none.
     nonisolated static func writingDirection(_ string: String) -> NSWritingDirection {
-        guard let direction = charDirection else { return .natural }
         var isolates = 0
         for scalar in string.unicodeScalars {
-            switch direction(Int32(bitPattern: scalar.value)) {
+            switch Int32(u_charDirection(Int32(bitPattern: scalar.value))) {
             case BidiClass.firstStrongIsolate, BidiClass.leftToRightIsolate, BidiClass.rightToLeftIsolate:
                 isolates += 1
             case BidiClass.popDirectionalIsolate:
@@ -275,18 +274,6 @@ enum MarkdownTextCache {
         static let popDirectionalIsolate: Int32 = 22
     }
 
-    /// ICU's `u_charDirection`, from the system's ICU library: Foundation does not
-    /// give a character's bidi class.
-    private nonisolated(unsafe) static let charDirection: (@convention(c) (Int32) -> Int32)? = {
-        guard let library = dlopen("/usr/lib/libicucore.A.dylib", RTLD_NOW),
-              let symbol = dlsym(library, "u_charDirection")
-        else {
-            Logger(subsystem: "PhoenixMobile", category: "markdown")
-                .error("No u_charDirection: right-to-left paragraphs are not detected")
-            return nil
-        }
-        return unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Int32).self)
-    }()
 
     /// The web's `inlineCodeTokenKind`.
     static func isShortAtomic(_ code: String) -> Bool {
@@ -295,8 +282,10 @@ enum MarkdownTextCache {
             && !trimmed.unicodeScalars.contains(where: MarkdownColumnKind.isSpace)
     }
 
+    /// `direction`: the whole paragraph's, when `text` is only its end.
     static func build(
-        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics,
+        direction: NSWritingDirection? = nil
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         let font = role.font(metrics)
@@ -313,7 +302,7 @@ enum MarkdownTextCache {
         } else {
             // Natural alignment follows the paragraph's direction only once it is set;
             // left unset, a text view takes it as left to right.
-            paragraph.baseWritingDirection = writingDirection(text.string)
+            paragraph.baseWritingDirection = direction ?? writingDirection(text.string)
             paragraph.alignment = .natural
             paragraph.lineBreakMode = .byWordWrapping
             paragraph.lineSpacing = MarkdownStyleSpacing.line(role, metrics)

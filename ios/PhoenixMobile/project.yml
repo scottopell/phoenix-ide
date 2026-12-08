@@ -17,7 +17,7 @@ settings:
     MARKDOWN_SLICE: "$(SRCROOT)/Frameworks/PhoenixMarkdown.xcframework/ios-arm64"
     "MARKDOWN_SLICE[sdk=iphonesimulator*]": "$(SRCROOT)/Frameworks/PhoenixMarkdown.xcframework/ios-arm64-simulator"
     LIBRARY_SEARCH_PATHS: "$(inherited) \"$(MARKDOWN_SLICE)\""
-    SWIFT_INCLUDE_PATHS: "$(inherited) \"$(MARKDOWN_SLICE)/Headers\""
+    SWIFT_INCLUDE_PATHS: "$(inherited) \"$(MARKDOWN_SLICE)/Headers\" \"$(SRCROOT)/ICU\""
 
 targets:
   PhoenixMobile:
