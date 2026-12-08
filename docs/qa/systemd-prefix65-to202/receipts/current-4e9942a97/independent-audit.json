@@ -1,0 +1,29 @@
+{
+  "result": "PASS bounded migrate-only receipt audit",
+  "run": 48090163609,
+  "artifact_id": 16183186435,
+  "zip_sha256": "aa01900937d0a05279834996faa15b637446d1cf607f8903fd9dbebe75158645",
+  "source_sha": "4e9942a9759de831d0ce50fd7ecdf707acd0adcd",
+  "identity": {
+    "git_sha": "4e9942a9759de831d0ce50fd7ecdf707acd0adcd",
+    "version": "0.13.2-rc.39"
+  },
+  "candidate_sha256": "8e6b87f4ce9463a23d42655cb2d0e5d368bc59f0d8091158a90981a71ac7899f",
+  "build_id": "5edfebea3b9a40f775e221847b9d734c851cfd63",
+  "registry_source_sha256": "ebf27401bf2920f6dea97945dbf406e448ea254180864cccf368eb8fe9b2fdf2",
+  "ledger_rows": 199,
+  "ledger_tip": [
+    202,
+    "subagent_successor_parent_access"
+  ],
+  "frame_sha256": "d447a7d8b6715f3e6730851d36033106cb1b8ca4375685ca74234f042fb9f514",
+  "report_payload_sha256": "f39b1f533b9f00a09513e14e685e175ca48004227db1fa304457555110f75b02",
+  "canonical_report_sha256": "68726961d9582a4d1f5aaa42df5f7c310e826e94d20a2c53723abe2c915b57c7",
+  "receipt_files_verified": 14,
+  "source_file_hashes_verified": 26,
+  "noavx": true,
+  "second_migration_exit": 0,
+  "second_semantic_comparison": "unchanged",
+  "integrity_check": "ok",
+  "foreign_key_check": []
+}

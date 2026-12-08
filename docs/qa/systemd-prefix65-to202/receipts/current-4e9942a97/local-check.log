@@ -1,0 +1,11 @@
+  i  lane filter: [cargo-fmt, devpy, spec-shape]
+  i  check execution: one lane at a time; child worker budget: 2
+  Compiler cache: kache 1.2.2
+
+Running checks within the shared worker budget...
+
+  ✓ cargo fmt          (3.6s)
+  ✓ spec shape         (0.0s)
+  ✓ dev.py unit tests  (192.3s)
+
+✓ All 3 checks passed (196.3s)

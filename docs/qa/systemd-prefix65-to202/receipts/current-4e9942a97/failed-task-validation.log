@@ -1,0 +1,1476 @@
+﻿2026-12-08T15:10:41.8656783Z Current runner version: '2.338.2'
+2026-12-08T15:10:41.8685450Z ##[group]Runner Image Provisioner
+2026-12-08T15:10:41.8686414Z Hosted Compute Agent
+2026-12-08T15:10:41.8687191Z Version: 20261111.635
+2026-12-08T15:10:41.8687873Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-08T15:10:41.8688689Z Build Date: 2026-11-11T01:49:01Z
+2026-12-08T15:10:41.8689847Z Worker ID: {9eba9994-8870-47f1-ab9e-1a7880c15ee8}
+2026-12-08T15:10:41.8690679Z Region: westus
+2026-12-08T15:10:41.8691378Z Cloud: Azure
+2026-12-08T15:10:41.8691995Z ##[endgroup]
+2026-12-08T15:10:41.8693744Z ##[group]Operating System
+2026-12-08T15:10:41.8694467Z Ubuntu
+2026-12-08T15:10:41.8695031Z 26.04.1
+2026-12-08T15:10:41.8695674Z LTS
+2026-12-08T15:10:41.8696233Z ##[endgroup]
+2026-12-08T15:10:41.8696815Z ##[group]Runner Image
+2026-12-08T15:10:41.8697530Z Image: ubuntu-26.04
+2026-12-08T15:10:41.8698143Z Version: 20261129.15.1
+2026-12-08T15:10:41.8700252Z Included Software: https://github.com/actions/runner-images/blob/ubuntu26/20261129.15/images/ubuntu/Ubuntu2604-Readme.md
+2026-12-08T15:10:41.8701868Z Image Release: https://github.com/actions/runner-images/releases/tag/ubuntu26%2F20261129.15
+2026-12-08T15:10:41.8702975Z ##[endgroup]
+2026-12-08T15:10:41.8704256Z ##[group]GITHUB_TOKEN Permissions
+2026-12-08T15:10:41.8707150Z Contents: read
+2026-12-08T15:10:41.8707814Z Metadata: read
+2026-12-08T15:10:41.8708546Z ##[endgroup]
+2026-12-08T15:10:41.8711509Z Secret source: Actions
+2026-12-08T15:10:41.8712626Z Cache mode: write
+2026-12-08T15:10:41.8713433Z Prepare workflow directory
+2026-12-08T15:10:41.9364222Z Prepare all required actions
+2026-12-08T15:10:41.9442280Z Getting action download info
+2026-12-08T15:10:42.3105508Z Download action repository 'actions/checkout@v6' (SHA:d23441a48e516b6c34aea4fa41551a30e30af803)
+2026-12-08T15:10:42.4191285Z Download action repository 'astral-sh/setup-uv@v7' (SHA:37802adc94f370d6bfd71619e3f0bf239e1f3b78)
+2026-12-08T15:10:42.8039253Z Download action repository 'actions/setup-node@v6' (SHA:249970729cb0ef3589644e2896645e5dc5ba9c38)
+2026-12-08T15:10:42.9639796Z Complete job name: check (task validation)
+2026-12-08T15:10:43.0547113Z ##[group]Run actions/checkout@v6
+2026-12-08T15:10:43.0548147Z with:
+2026-12-08T15:10:43.0548662Z   fetch-depth: 0
+2026-12-08T15:10:43.0549390Z   repository: scottopell/phoenix-ide
+2026-12-08T15:10:43.0554046Z   token: ***
+2026-12-08T15:10:43.0554558Z   ssh-strict: true
+2026-12-08T15:10:43.0555059Z   ssh-user: git
+2026-12-08T15:10:43.0555565Z   persist-credentials: true
+2026-12-08T15:10:43.0556118Z   clean: true
+2026-12-08T15:10:43.0556623Z   sparse-checkout-cone-mode: true
+2026-12-08T15:10:43.0557228Z   fetch-tags: false
+2026-12-08T15:10:43.0557751Z   show-progress: true
+2026-12-08T15:10:43.0558255Z   lfs: false
+2026-12-08T15:10:43.0558724Z   submodules: false
+2026-12-08T15:10:43.0559365Z   set-safe-directory: true
+2026-12-08T15:10:43.0559945Z   allow-unsafe-pr-checkout: false
+2026-12-08T15:10:43.0560847Z env:
+2026-12-08T15:10:43.0561352Z   PHOENIX_CHECK_ALL: 
+2026-12-08T15:10:43.0561892Z   PHOENIX_CHECK_BASE: origin/main
+2026-12-08T15:10:43.0562575Z ##[endgroup]
+2026-12-08T15:10:43.3345421Z Syncing repository: scottopell/phoenix-ide
+2026-12-08T15:10:43.3350029Z ##[group]Getting Git version info
+2026-12-08T15:10:43.3351820Z Working directory is '/home/runner/work/phoenix-ide/phoenix-ide'
+2026-12-08T15:10:43.3354769Z [command]/usr/bin/git version
+2026-12-08T15:10:43.3358632Z git version 2.56.1
+2026-12-08T15:10:43.3390473Z ##[endgroup]
+2026-12-08T15:10:43.3409696Z Temporarily overriding HOME='/home/runner/work/_temp/c6979020-7040-4230-aafc-677348fa0526' before making global git config changes
+2026-12-08T15:10:43.3413129Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T15:10:43.3418014Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/phoenix-ide/phoenix-ide
+2026-12-08T15:10:43.3580091Z Deleting the contents of '/home/runner/work/phoenix-ide/phoenix-ide'
+2026-12-08T15:10:43.3592037Z ##[group]Determining repository object format
+2026-12-08T15:10:43.3595861Z ##[endgroup]
+2026-12-08T15:10:43.3598482Z ##[group]Initializing the repository
+2026-12-08T15:10:43.3601386Z [command]/usr/bin/git init /home/runner/work/phoenix-ide/phoenix-ide
+2026-12-08T15:10:43.3731820Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-08T15:10:43.3734474Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-08T15:10:43.3736560Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-08T15:10:43.3738338Z hint: call:
+2026-12-08T15:10:43.3739585Z hint:
+2026-12-08T15:10:43.3740752Z hint: 	git config --global init.defaultBranch <name>
+2026-12-08T15:10:43.3742171Z hint:
+2026-12-08T15:10:43.3743508Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-08T15:10:43.3745374Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-08T15:10:43.3747104Z hint:
+2026-12-08T15:10:43.3748062Z hint: 	git branch -m <name>
+2026-12-08T15:10:43.3749387Z hint:
+2026-12-08T15:10:43.3750987Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-08T15:10:43.3753120Z Initialized empty Git repository in /home/runner/work/phoenix-ide/phoenix-ide/.git/
+2026-12-08T15:10:43.3757268Z [command]/usr/bin/git remote add origin https://github.com/scottopell/phoenix-ide
+2026-12-08T15:10:43.3830754Z ##[endgroup]
+2026-12-08T15:10:43.3832678Z ##[group]Disabling automatic garbage collection
+2026-12-08T15:10:43.3834189Z [command]/usr/bin/git config --local gc.auto 0
+2026-12-08T15:10:43.3890289Z ##[endgroup]
+2026-12-08T15:10:43.3892893Z ##[group]Setting up auth
+2026-12-08T15:10:43.3894332Z Removing SSH command configuration
+2026-12-08T15:10:43.3900341Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T15:10:43.4482528Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T15:10:43.4486637Z Removing HTTP extra header
+2026-12-08T15:10:43.4490976Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T15:10:43.4533284Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T15:10:43.4852250Z Removing includeIf entries pointing to credentials config files
+2026-12-08T15:10:43.4860659Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T15:10:43.4912784Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T15:10:43.5278300Z [command]/usr/bin/git config --file /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-08T15:10:43.5336035Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git.path /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:10:43.5379091Z [command]/usr/bin/git config --local includeIf.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:10:43.5433940Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:10:43.5477150Z [command]/usr/bin/git config --local includeIf.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:10:43.5516613Z ##[endgroup]
+2026-12-08T15:10:43.5519026Z ##[group]Fetching the repository
+2026-12-08T15:10:43.5529064Z [command]/usr/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules origin +refs/heads/*:refs/remotes/origin/* +refs/tags/*:refs/tags/* +bc032584aa64dcaa4a1c21062598d26ee73343cf:refs/remotes/pull/1423/merge
+2026-12-08T15:11:00.3031440Z From https://github.com/scottopell/phoenix-ide
+2026-12-08T15:11:00.3033109Z  * [new branch]          admin/retire-task-92036 -> origin/admin/retire-task-92036
+2026-12-08T15:11:00.3034910Z  * [new branch]          agent-plugins-user-level -> origin/agent-plugins-user-level
+2026-12-08T15:11:00.3037358Z  * [new branch]          agent/goals-report-checkpoint-after-984-6118d83b -> origin/agent/goals-report-checkpoint-after-984-6118d83b
+2026-12-08T15:11:00.3040138Z  * [new branch]          archive/gix-close-history-70004 -> origin/archive/gix-close-history-70004
+2026-12-08T15:11:00.3042297Z  * [new branch]          archive/goals-991-ac8888-before-main -> origin/archive/goals-991-ac8888-before-main
+2026-12-08T15:11:00.3044408Z  * [new branch]          archive/pr-702-consolidated-qa -> origin/archive/pr-702-consolidated-qa
+2026-12-08T15:11:00.3046589Z  * [new branch]          archive/pr-702-original-head -> origin/archive/pr-702-original-head
+2026-12-08T15:11:00.3048398Z  * [new branch]          archive/pr-702-strengthened-browser-oracles -> origin/archive/pr-702-strengthened-browser-oracles
+2026-12-08T15:11:00.3050573Z  * [new branch]          backup/rig-837-pre-main-293ad -> origin/backup/rig-837-pre-main-293ad
+2026-12-08T15:11:00.3052397Z  * [new branch]          bench/conversation-search-prod-snapshot -> origin/bench/conversation-search-prod-snapshot
+2026-12-08T15:11:00.3054206Z  * [new branch]          bench/current-readonly-history-compat -> origin/bench/current-readonly-history-compat
+2026-12-08T15:11:00.3056113Z  * [new branch]          bench/current-task-attribution-f16-ceiling -> origin/bench/current-task-attribution-f16-ceiling
+2026-12-08T15:11:00.3058255Z  * [new branch]          bench/current-task-observation-9ee -> origin/bench/current-task-observation-9ee
+2026-12-08T15:11:00.3151445Z  * [new branch]          bench/current-task-observation-attribution -> origin/bench/current-task-observation-attribution
+2026-12-08T15:11:00.3152916Z  * [new branch]          bench/p1-initial-render-measurement-baseline -> origin/bench/p1-initial-render-measurement-baseline
+2026-12-08T15:11:00.3153736Z  * [new branch]          browser-key-press-modes -> origin/browser-key-press-modes
+2026-12-08T15:11:00.3154390Z  * [new branch]          candidate/rc8-helper-correction -> origin/candidate/rc8-helper-correction
+2026-12-08T15:11:00.3155113Z  * [new branch]          candidate/rc9-helper-qualification -> origin/candidate/rc9-helper-qualification
+2026-12-08T15:11:00.3155963Z  * [new branch]          candidate/verified-backup900-comparator -> origin/candidate/verified-backup900-comparator
+2026-12-08T15:11:00.3156719Z  * [new branch]          chat-completions-backend-v2 -> origin/chat-completions-backend-v2
+2026-12-08T15:11:00.3158015Z  * [new branch]          check-lane-split-ci-pretty -> origin/check-lane-split-ci-pretty
+2026-12-08T15:11:00.3158661Z  * [new branch]          check/lock-wait-telemetry -> origin/check/lock-wait-telemetry
+2026-12-08T15:11:00.3160126Z  * [new branch]          checkpoint/durable-workflow-pr-488-20260717 -> origin/checkpoint/durable-workflow-pr-488-20260717
+2026-12-08T15:11:00.3161682Z  * [new branch]          checkpoint/durable-workflow-pr-489-20260717 -> origin/checkpoint/durable-workflow-pr-489-20260717
+2026-12-08T15:11:00.3163114Z  * [new branch]          chore-main-check-cleanups -> origin/chore-main-check-cleanups
+2026-12-08T15:11:00.3164187Z  * [new branch]          chore/bump-0.10.0       -> origin/chore/bump-0.10.0
+2026-12-08T15:11:00.3165107Z  * [new branch]          chore/bump-0.11.0       -> origin/chore/bump-0.11.0
+2026-12-08T15:11:00.3166010Z  * [new branch]          chore/bump-0.11.1       -> origin/chore/bump-0.11.1
+2026-12-08T15:11:00.3167015Z  * [new branch]          chore/bump-0.11.2       -> origin/chore/bump-0.11.2
+2026-12-08T15:11:00.3168011Z  * [new branch]          chore/bump-0.12.0       -> origin/chore/bump-0.12.0
+2026-12-08T15:11:00.3169522Z  * [new branch]          chore/bump-0.13.0       -> origin/chore/bump-0.13.0
+2026-12-08T15:11:00.3170440Z  * [new branch]          chore/bump-0.13.0-rc.1  -> origin/chore/bump-0.13.0-rc.1
+2026-12-08T15:11:00.3171452Z  * [new branch]          chore/bump-0.13.1       -> origin/chore/bump-0.13.1
+2026-12-08T15:11:00.3172443Z  * [new branch]          chore/bump-0.13.2-rc.1  -> origin/chore/bump-0.13.2-rc.1
+2026-12-08T15:11:00.3173511Z  * [new branch]          chore/bump-0.13.2-rc.2  -> origin/chore/bump-0.13.2-rc.2
+2026-12-08T15:11:00.3174650Z  * [new branch]          chore/bump-0.13.2-rc.28 -> origin/chore/bump-0.13.2-rc.28
+2026-12-08T15:11:00.3175624Z  * [new branch]          chore/bump-0.9.0        -> origin/chore/bump-0.9.0
+2026-12-08T15:11:00.3176646Z  * [new branch]          chore/qa-meta-viewer-task -> origin/chore/qa-meta-viewer-task
+2026-12-08T15:11:00.3177633Z  * [new branch]          chore/remove-lima-backend -> origin/chore/remove-lima-backend
+2026-12-08T15:11:00.3178612Z  * [new branch]          chore/task-58013-done   -> origin/chore/task-58013-done
+2026-12-08T15:11:00.3179770Z  * [new branch]          ci-add-ui-build-lane    -> origin/ci-add-ui-build-lane
+2026-12-08T15:11:00.3180682Z  * [new branch]          ci-speed-cache-crypto   -> origin/ci-speed-cache-crypto
+2026-12-08T15:11:00.3181728Z  * [new branch]          ci/actions-usage-optimization -> origin/ci/actions-usage-optimization
+2026-12-08T15:11:00.3182751Z  * [new branch]          ci/sharded-rust-lane    -> origin/ci/sharded-rust-lane
+2026-12-08T15:11:00.3183948Z  * [new branch]          ci/slim-macos-bash-launch -> origin/ci/slim-macos-bash-launch
+2026-12-08T15:11:00.3185734Z  * [new branch]          claude/actionable-open-tasks-t49vf8 -> origin/claude/actionable-open-tasks-t49vf8
+2026-12-08T15:11:00.3186562Z  * [new branch]          claude/add-caveman-mode-l7el5 -> origin/claude/add-caveman-mode-l7el5
+2026-12-08T15:11:00.3187326Z  * [new branch]          claude/add-openai-pro-support-Jz3fA -> origin/claude/add-openai-pro-support-Jz3fA
+2026-12-08T15:11:00.3188426Z  * [new branch]          claude/agents-md-git-guidance-cP3i2 -> origin/claude/agents-md-git-guidance-cP3i2
+2026-12-08T15:11:00.3189612Z  * [new branch]          claude/agents-md-restructure -> origin/claude/agents-md-restructure
+2026-12-08T15:11:00.3190300Z  * [new branch]          claude/api-hotpath-followups -> origin/claude/api-hotpath-followups
+2026-12-08T15:11:00.3190994Z  * [new branch]          claude/api-http-perf-win-ns9wv2 -> origin/claude/api-http-perf-win-ns9wv2
+2026-12-08T15:11:00.3191654Z  * [new branch]          claude/audit-bedrock    -> origin/claude/audit-bedrock
+2026-12-08T15:11:00.3192259Z  * [new branch]          claude/audit-browser-tool -> origin/claude/audit-browser-tool
+2026-12-08T15:11:00.3193032Z  * [new branch]          claude/audit-correctness-violations-Ifyd6 -> origin/claude/audit-correctness-violations-Ifyd6
+2026-12-08T15:11:00.3193920Z  * [new branch]          claude/audit-correctness-violations-opcrk -> origin/claude/audit-correctness-violations-opcrk
+2026-12-08T15:11:00.3194832Z  * [new branch]          claude/audit-correctness-violations-q6yrB -> origin/claude/audit-correctness-violations-q6yrB
+2026-12-08T15:11:00.3196133Z  * [new branch]          claude/audit-projects   -> origin/claude/audit-projects
+2026-12-08T15:11:00.3197273Z  * [new branch]          claude/audit-specs-prototype -> origin/claude/audit-specs-prototype
+2026-12-08T15:11:00.3198358Z  * [new branch]          claude/base-prompt-depth-decision -> origin/claude/base-prompt-depth-decision
+2026-12-08T15:11:00.3199366Z  * [new branch]          claude/blissful-bardeen-37vi01 -> origin/claude/blissful-bardeen-37vi01
+2026-12-08T15:11:00.3200059Z  * [new branch]          claude/brave-babbage-Pwi16 -> origin/claude/brave-babbage-Pwi16
+2026-12-08T15:11:00.3200747Z  * [new branch]          claude/bug-triage-X9ECC -> origin/claude/bug-triage-X9ECC
+2026-12-08T15:11:00.3201384Z  * [new branch]          claude/chain-qa-agentic-loop -> origin/claude/chain-qa-agentic-loop
+2026-12-08T15:11:00.3202324Z  * [new branch]          claude/chains-on-main   -> origin/claude/chains-on-main
+2026-12-08T15:11:00.3203061Z  * [new branch]          claude/chains-page-redesign-iBVlS -> origin/claude/chains-page-redesign-iBVlS
+2026-12-08T15:11:00.3203836Z  * [new branch]          claude/chains-redesign-audit-dfpbti -> origin/claude/chains-redesign-audit-dfpbti
+2026-12-08T15:11:00.3204638Z  * [new branch]          claude/chatgpt-quota-awareness-YmRtt -> origin/claude/chatgpt-quota-awareness-YmRtt
+2026-12-08T15:11:00.3205448Z  * [new branch]          claude/check-harness-bug-58023-a2wz31 -> origin/claude/check-harness-bug-58023-a2wz31
+2026-12-08T15:11:00.3206170Z  * [new branch]          claude/clever-hopper-0d6dvq -> origin/claude/clever-hopper-0d6dvq
+2026-12-08T15:11:00.3206935Z  * [new branch]          claude/clever-hopper-0d6dvq-compact-rows -> origin/claude/clever-hopper-0d6dvq-compact-rows
+2026-12-08T15:11:00.3207760Z  * [new branch]          claude/code-correctness-audit-jIWqy -> origin/claude/code-correctness-audit-jIWqy
+2026-12-08T15:11:00.3208544Z  * [new branch]          claude/code-correctness-audit-qn6Cr -> origin/claude/code-correctness-audit-qn6Cr
+2026-12-08T15:11:00.3209536Z  * [new branch]          claude/codegen-tmpdir-redirect -> origin/claude/codegen-tmpdir-redirect
+2026-12-08T15:11:00.3210261Z  * [new branch]          claude/codex-lite-parallel-spike -> origin/claude/codex-lite-parallel-spike
+2026-12-08T15:11:00.3210977Z  * [new branch]          claude/codex-oauth-login-dxhae -> origin/claude/codex-oauth-login-dxhae
+2026-12-08T15:11:00.3211988Z  * [new branch]          claude/complete-p2-p3-tasks-3YiDO -> origin/claude/complete-p2-p3-tasks-3YiDO
+2026-12-08T15:11:00.3213563Z  * [new branch]          claude/continuation-process-audit-70oc91 -> origin/claude/continuation-process-audit-70oc91
+2026-12-08T15:11:00.3215132Z  * [new branch]          claude/continuation-user-first-guard -> origin/claude/continuation-user-first-guard
+2026-12-08T15:11:00.3217046Z  * [new branch]          claude/conversation-rendering-bugs-nf2zoj -> origin/claude/conversation-rendering-bugs-nf2zoj
+2026-12-08T15:11:00.3218955Z  * [new branch]          claude/conversation-scroll-ios-safari-7xniq0 -> origin/claude/conversation-scroll-ios-safari-7xniq0
+2026-12-08T15:11:00.3220618Z  * [new branch]          claude/conversation-scrollability-F78li -> origin/claude/conversation-scrollability-F78li
+2026-12-08T15:11:00.3222351Z  * [new branch]          claude/conversation-ui-rename-and-scope -> origin/claude/conversation-ui-rename-and-scope
+2026-12-08T15:11:00.3224078Z  * [new branch]          claude/conversation-virtualization-task-8hbyA -> origin/claude/conversation-virtualization-task-8hbyA
+2026-12-08T15:11:00.3225532Z  * [new branch]          claude/crate-boundary-cleanup -> origin/claude/crate-boundary-cleanup
+2026-12-08T15:11:00.3226863Z  * [new branch]          claude/crate-split-incremental-check -> origin/claude/crate-split-incremental-check
+2026-12-08T15:11:00.3228293Z  * [new branch]          claude/critical-lanes-devpy-check-7k5yi -> origin/claude/critical-lanes-devpy-check-7k5yi
+2026-12-08T15:11:00.3230017Z  * [new branch]          claude/data-loss-token-waste-hunt-3enn9f -> origin/claude/data-loss-token-waste-hunt-3enn9f
+2026-12-08T15:11:00.3231908Z  * [new branch]          claude/datadog-traces-optimization-p6i70h -> origin/claude/datadog-traces-optimization-p6i70h
+2026-12-08T15:11:00.3232965Z  * [new branch]          claude/deny-gate-tmux-bypass -> origin/claude/deny-gate-tmux-bypass
+2026-12-08T15:11:00.3233809Z  * [new branch]          claude/dev-py-allium-check-and-typecheck-script -> origin/claude/dev-py-allium-check-and-typecheck-script
+2026-12-08T15:11:00.3234650Z  * [new branch]          claude/dev-py-efficiency-7t1dah -> origin/claude/dev-py-efficiency-7t1dah
+2026-12-08T15:11:00.3235269Z  * [new branch]          claude/dev-vite-http2   -> origin/claude/dev-vite-http2
+2026-12-08T15:11:00.3235998Z  * [new branch]          claude/devpy-check-lane-performance-mD3hV -> origin/claude/devpy-check-lane-performance-mD3hV
+2026-12-08T15:11:00.3237073Z  * [new branch]          claude/distill-subagents-allium-task -> origin/claude/distill-subagents-allium-task
+2026-12-08T15:11:00.3237880Z  * [new branch]          claude/e2e-test-coverage-review-yLeEA -> origin/claude/e2e-test-coverage-review-yLeEA
+2026-12-08T15:11:00.3238587Z  * [new branch]          claude/ecstatic-mayer-2amzC -> origin/claude/ecstatic-mayer-2amzC
+2026-12-08T15:11:00.3239803Z  * [new branch]          claude/elegant-ride-kduh50 -> origin/claude/elegant-ride-kduh50
+2026-12-08T15:11:00.3241138Z  * [new branch]          claude/ember-code-mode-analysis-a9b43a -> origin/claude/ember-code-mode-analysis-a9b43a
+2026-12-08T15:11:00.3242528Z  * [new branch]          claude/find-code-violations-fWXAe -> origin/claude/find-code-violations-fWXAe
+2026-12-08T15:11:00.3243270Z  * [new branch]          claude/find-ready-tasks-k4bY9 -> origin/claude/find-ready-tasks-k4bY9
+2026-12-08T15:11:00.3244005Z  * [new branch]          claude/fix-1pw-unlock-prompts-Bo7jH -> origin/claude/fix-1pw-unlock-prompts-Bo7jH
+2026-12-08T15:11:00.3244895Z  * [new branch]          claude/fix-alacritty-dependency-tFtPy -> origin/claude/fix-alacritty-dependency-tFtPy
+2026-12-08T15:11:00.3245654Z  * [new branch]          claude/fix-allium-syntax-errors -> origin/claude/fix-allium-syntax-errors
+2026-12-08T15:11:00.3246424Z  * [new branch]          claude/fix-app-state-restoration-Bb2Cw -> origin/claude/fix-app-state-restoration-Bb2Cw
+2026-12-08T15:11:00.3247220Z  * [new branch]          claude/github-issues-access-pssemt -> origin/claude/github-issues-access-pssemt
+2026-12-08T15:11:00.3247967Z  * [new branch]          claude/global-terminal-tmux-86TO6 -> origin/claude/global-terminal-tmux-86TO6
+2026-12-08T15:11:00.3248623Z  * [new branch]          claude/great-dirac-A1dOD -> origin/claude/great-dirac-A1dOD
+2026-12-08T15:11:00.3249684Z  * [new branch]          claude/http-mcp-servers-research-rka3c4 -> origin/claude/http-mcp-servers-research-rka3c4
+2026-12-08T15:11:00.3250766Z  * [new branch]          claude/incremental-test-running-MzhDB -> origin/claude/incremental-test-running-MzhDB
+2026-12-08T15:11:00.3251565Z  * [new branch]          claude/intelligent-ptolemy-0Q46C -> origin/claude/intelligent-ptolemy-0Q46C
+2026-12-08T15:11:00.3252300Z  * [new branch]          claude/ios-04008a-markdown-parser -> origin/claude/ios-04008a-markdown-parser
+2026-12-08T15:11:00.3252965Z  * [new branch]          claude/ios-draft-relations -> origin/claude/ios-draft-relations
+2026-12-08T15:11:00.3253706Z  * [new branch]          claude/ios-phoenix-offline-client-732y4n -> origin/claude/ios-phoenix-offline-client-732y4n
+2026-12-08T15:11:00.3254455Z  * [new branch]          claude/ios-read-file-renderer -> origin/claude/ios-read-file-renderer
+2026-12-08T15:11:00.3255118Z  * [new branch]          claude/ios-subagent-renderer -> origin/claude/ios-subagent-renderer
+2026-12-08T15:11:00.3255782Z  * [new branch]          claude/ios-tall-queue-pin -> origin/claude/ios-tall-queue-pin
+2026-12-08T15:11:00.3256439Z  * [new branch]          claude/ios-terminal-renderers -> origin/claude/ios-terminal-renderers
+2026-12-08T15:11:00.3257061Z  * [new branch]          claude/ios-tool-fallback -> origin/claude/ios-tool-fallback
+2026-12-08T15:11:00.3257642Z  * [new branch]          claude/keen-shannon-NzFHK -> origin/claude/keen-shannon-NzFHK
+2026-12-08T15:11:00.3258255Z  * [new branch]          claude/lucid-carson-wkw5s6 -> origin/claude/lucid-carson-wkw5s6
+2026-12-08T15:11:00.3259097Z  * [new branch]          claude/mark-fork-tasks-done -> origin/claude/mark-fork-tasks-done
+2026-12-08T15:11:00.3259838Z  * [new branch]          claude/mcp-m5-connection-visibility -> origin/claude/mcp-m5-connection-visibility
+2026-12-08T15:11:00.3260605Z  * [new branch]          claude/mcp-oauth-redirect-followups -> origin/claude/mcp-oauth-redirect-followups
+2026-12-08T15:11:00.3261354Z  * [new branch]          claude/mcp-transport-trait-5d4r54 -> origin/claude/mcp-transport-trait-5d4r54
+2026-12-08T15:11:00.3262196Z  * [new branch]          claude/mobile-conversation-scroll-fix-ui1hjd -> origin/claude/mobile-conversation-scroll-fix-ui1hjd
+2026-12-08T15:11:00.3263305Z  * [new branch]          claude/mobile-file-explorer-entrypoint-cHKDS -> origin/claude/mobile-file-explorer-entrypoint-cHKDS
+2026-12-08T15:11:00.3264191Z  * [new branch]          claude/new-composer-inline-refs-0b8q0 -> origin/claude/new-composer-inline-refs-0b8q0
+2026-12-08T15:11:00.3264903Z  * [new branch]          claude/nice-maxwell-341p5d -> origin/claude/nice-maxwell-341p5d
+2026-12-08T15:11:00.3265526Z  * [new branch]          claude/normalize-conv-mode -> origin/claude/normalize-conv-mode
+2026-12-08T15:11:00.3266229Z  * [new branch]          claude/normalize-message-attachments -> origin/claude/normalize-message-attachments
+2026-12-08T15:11:00.3266974Z  * [new branch]          claude/normalize-steering-queue -> origin/claude/normalize-steering-queue
+2026-12-08T15:11:00.3267676Z  * [new branch]          claude/oauth-m4-m5-review-u88yyt -> origin/claude/oauth-m4-m5-review-u88yyt
+2026-12-08T15:11:00.3268426Z  * [new branch]          claude/oauth-native-http-mcp-v2rhgs -> origin/claude/oauth-native-http-mcp-v2rhgs
+2026-12-08T15:11:00.3269388Z  * [new branch]          claude/p1-issues-5nfkje -> origin/claude/p1-issues-5nfkje
+2026-12-08T15:11:00.3270030Z  * [new branch]          claude/p1-issues-review-9x5m3g -> origin/claude/p1-issues-review-9x5m3g
+2026-12-08T15:11:00.3270739Z  * [new branch]          claude/p1-tasks-pierre-diff-A8fbM -> origin/claude/p1-tasks-pierre-diff-A8fbM
+2026-12-08T15:11:00.3271437Z  * [new branch]          claude/p2-task-selection-TkKAS -> origin/claude/p2-task-selection-TkKAS
+2026-12-08T15:11:00.3272080Z  * [new branch]          claude/pensive-volta-cvucO -> origin/claude/pensive-volta-cvucO
+2026-12-08T15:11:00.3272779Z  * [new branch]          claude/phoenix-home-terminal-lxpdj1 -> origin/claude/phoenix-home-terminal-lxpdj1
+2026-12-08T15:11:00.3273550Z  * [new branch]          claude/phoenix-ide-p2-p3-sweep-OLxz3 -> origin/claude/phoenix-ide-p2-p3-sweep-OLxz3
+2026-12-08T15:11:00.3274472Z  * [new branch]          claude/phoenix-minimal-build-26ltql -> origin/claude/phoenix-minimal-build-26ltql
+2026-12-08T15:11:00.3275224Z  * [new branch]          claude/phoenix-p2-p3-sweep-SQt9l -> origin/claude/phoenix-p2-p3-sweep-SQt9l
+2026-12-08T15:11:00.3276037Z  * [new branch]          claude/phoenix-shell-repl-prototype-m60zev -> origin/claude/phoenix-shell-repl-prototype-m60zev
+2026-12-08T15:11:00.3276903Z  * [new branch]          claude/phoenix-terminal-selection-UzBO1 -> origin/claude/phoenix-terminal-selection-UzBO1
+2026-12-08T15:11:00.3277722Z  * [new branch]          claude/phoenix-tool-invocation-t46qcs -> origin/claude/phoenix-tool-invocation-t46qcs
+2026-12-08T15:11:00.3278502Z  * [new branch]          claude/phoenix-voice-explore-FPEgk -> origin/claude/phoenix-voice-explore-FPEgk
+2026-12-08T15:11:00.3279598Z  * [new branch]          claude/phx-tmux-stale-refresh-58035 -> origin/claude/phx-tmux-stale-refresh-58035
+2026-12-08T15:11:00.3280388Z  * [new branch]          claude/pierre-diff-replacement-FcBMD -> origin/claude/pierre-diff-replacement-FcBMD
+2026-12-08T15:11:00.3281125Z  * [new branch]          claude/pr-b-terminal-ui-spec -> origin/claude/pr-b-terminal-ui-spec
+2026-12-08T15:11:00.3281764Z  * [new branch]          claude/pr-c-tasks-skills-ui -> origin/claude/pr-c-tasks-skills-ui
+2026-12-08T15:11:00.3282431Z  * [new branch]          claude/pr-d-notifications-toast -> origin/claude/pr-d-notifications-toast
+2026-12-08T15:11:00.3283050Z  * [new branch]          claude/pr-ios-gating    -> origin/claude/pr-ios-gating
+2026-12-08T15:11:00.3283658Z  * [new branch]          claude/practical-carson-MUXwY -> origin/claude/practical-carson-MUXwY
+2026-12-08T15:11:00.3284292Z  * [new branch]          claude/preexisting-check -> origin/claude/preexisting-check
+2026-12-08T15:11:00.3284954Z  * [new branch]          claude/quick-wins-and-viewer-spec -> origin/claude/quick-wins-and-viewer-spec
+2026-12-08T15:11:00.3285675Z  * [new branch]          claude/quick-wins-toast-routing -> origin/claude/quick-wins-toast-routing
+2026-12-08T15:11:00.3286626Z  * [new branch]          claude/react-perf-improvements-de4qxg -> origin/claude/react-perf-improvements-de4qxg
+2026-12-08T15:11:00.3287427Z  * [new branch]          claude/react-perf-optimization-6PXf4 -> origin/claude/react-perf-optimization-6PXf4
+2026-12-08T15:11:00.3288212Z  * [new branch]          claude/react-perf-optimization-pass2 -> origin/claude/react-perf-optimization-pass2
+2026-12-08T15:11:00.3289302Z  * [new branch]          claude/react-performance-wins-yrl445 -> origin/claude/react-performance-wins-yrl445
+2026-12-08T15:11:00.3290055Z  * [new branch]          claude/refresh-spec-executives -> origin/claude/refresh-spec-executives
+2026-12-08T15:11:00.3290733Z  * [new branch]          claude/relaxed-bardeen-34sB9 -> origin/claude/relaxed-bardeen-34sB9
+2026-12-08T15:11:00.3291440Z  * [new branch]          claude/remove-dead-1m-upgrade-btn -> origin/claude/remove-dead-1m-upgrade-btn
+2026-12-08T15:11:00.3292247Z  * [new branch]          claude/review-high-priority-tasks-4fIbF -> origin/claude/review-high-priority-tasks-4fIbF
+2026-12-08T15:11:00.3293001Z  * [new branch]          claude/review-p1-tasks-vtqXU -> origin/claude/review-p1-tasks-vtqXU
+2026-12-08T15:11:00.3293729Z  * [new branch]          claude/review-tasks-screenshots-VRG1c -> origin/claude/review-tasks-screenshots-VRG1c
+2026-12-08T15:11:00.3294579Z  * [new branch]          claude/review-terminal-selection-tmux-9RBVa -> origin/claude/review-terminal-selection-tmux-9RBVa
+2026-12-08T15:11:00.3295422Z  * [new branch]          claude/right-click-context-menu-Btxin -> origin/claude/right-click-context-menu-Btxin
+2026-12-08T15:11:00.3296208Z  * [new branch]          claude/rust-api-optimization-ij6gyr -> origin/claude/rust-api-optimization-ij6gyr
+2026-12-08T15:11:00.3296916Z  * [new branch]          claude/security-review-e65xnw -> origin/claude/security-review-e65xnw
+2026-12-08T15:11:00.3297658Z  * [new branch]          claude/serde-defaults-migrations-qygb53 -> origin/claude/serde-defaults-migrations-qygb53
+2026-12-08T15:11:00.3298512Z  * [new branch]          claude/sleepy-cray-repZ9 -> origin/claude/sleepy-cray-repZ9
+2026-12-08T15:11:00.3299390Z  * [new branch]          claude/spa-route-fallback-fixes -> origin/claude/spa-route-fallback-fixes
+2026-12-08T15:11:00.3300126Z  * [new branch]          claude/sse-ordering-and-spec-fixups -> origin/claude/sse-ordering-and-spec-fixups
+2026-12-08T15:11:00.3300932Z  * [new branch]          claude/stale-tool-results-research-yxc5go -> origin/claude/stale-tool-results-research-yxc5go
+2026-12-08T15:11:00.3301664Z  * [new branch]          claude/start-p1-task-1WAEy -> origin/claude/start-p1-task-1WAEy
+2026-12-08T15:11:00.3302391Z  * [new branch]          claude/sub-agent-spec-distillation-6AvVR -> origin/claude/sub-agent-spec-distillation-6AvVR
+2026-12-08T15:11:00.3303262Z  * [new branch]          claude/subagent-sidebar-rendering-hBW8G -> origin/claude/subagent-sidebar-rendering-hBW8G
+2026-12-08T15:11:00.3304009Z  * [new branch]          claude/sweep-ready-tasks-IrrJH -> origin/claude/sweep-ready-tasks-IrrJH
+2026-12-08T15:11:00.3304691Z  * [new branch]          claude/sweep-ready-tasks-JDDbx -> origin/claude/sweep-ready-tasks-JDDbx
+2026-12-08T15:11:00.3305358Z  * [new branch]          claude/sweep-ready-tasks-OKSvA -> origin/claude/sweep-ready-tasks-OKSvA
+2026-12-08T15:11:00.3305993Z  * [new branch]          claude/task-00003-mark-done -> origin/claude/task-00003-mark-done
+2026-12-08T15:11:00.3306728Z  * [new branch]          claude/task-27104-native-codex-oauth-login -> origin/claude/task-27104-native-codex-oauth-login
+2026-12-08T15:11:00.3307542Z  * [new branch]          claude/task-58019-read-page-windowing -> origin/claude/task-58019-read-page-windowing
+2026-12-08T15:11:00.3308304Z  * [new branch]          claude/task-58020-work-identity-facet -> origin/claude/task-58020-work-identity-facet
+2026-12-08T15:11:00.3309263Z  * [new branch]          claude/task-file-support-XYYev -> origin/claude/task-file-support-XYYev
+2026-12-08T15:11:00.3310218Z  * [new branch]          claude/task-spec-audit-continuation -> origin/claude/task-spec-audit-continuation
+2026-12-08T15:11:00.3310987Z  * [new branch]          claude/task-terminal-reclaim-mismatch -> origin/claude/task-terminal-reclaim-mismatch
+2026-12-08T15:11:00.3311710Z  * [new branch]          claude/taskmd-1.1-discover-api -> origin/claude/taskmd-1.1-discover-api
+2026-12-08T15:11:00.3312431Z  * [new branch]          claude/taskmd-explore-detection-SM4FQ -> origin/claude/taskmd-explore-detection-SM4FQ
+2026-12-08T15:11:00.3313116Z  * [new branch]          claude/tasks-ui-partials -> origin/claude/tasks-ui-partials
+2026-12-08T15:11:00.3313826Z  * [new branch]          claude/tasks-workscope-review-bugs -> origin/claude/tasks-workscope-review-bugs
+2026-12-08T15:11:00.3314594Z  * [new branch]          claude/terminal-keystroke-bug-15ugrv -> origin/claude/terminal-keystroke-bug-15ugrv
+2026-12-08T15:11:00.3315371Z  * [new branch]          claude/test-coverage-analysis-v8p1v0 -> origin/claude/test-coverage-analysis-v8p1v0
+2026-12-08T15:11:00.3316107Z  * [new branch]          claude/token-waste-bug-fq5i9s -> origin/claude/token-waste-bug-fq5i9s
+2026-12-08T15:11:00.3316885Z  * [new branch]          claude/tool-output-rendering-review-cU3y0 -> origin/claude/tool-output-rendering-review-cU3y0
+2026-12-08T15:11:00.3317728Z  * [new branch]          claude/tooloutput-enum-refactor-o5tfk -> origin/claude/tooloutput-enum-refactor-o5tfk
+2026-12-08T15:11:00.3318457Z  * [new branch]          claude/track-clippy-cache-gap -> origin/claude/track-clippy-cache-gap
+2026-12-08T15:11:00.3319393Z  * [new branch]          claude/track-flaky-browser-test -> origin/claude/track-flaky-browser-test
+2026-12-08T15:11:00.3320078Z  * [new branch]          claude/triage-open-tasks-x1kiU -> origin/claude/triage-open-tasks-x1kiU
+2026-12-08T15:11:00.3320719Z  * [new branch]          claude/triage-ready-tasks-2 -> origin/claude/triage-ready-tasks-2
+2026-12-08T15:11:00.3321358Z  * [new branch]          claude/turbo-explore-research -> origin/claude/turbo-explore-research
+2026-12-08T15:11:00.3322201Z  * [new branch]          claude/wonderful-lovelace-ok0a9v -> origin/claude/wonderful-lovelace-ok0a9v
+2026-12-08T15:11:00.3322988Z  * [new branch]          claude/workflow-state-flash-debug-wsWiV -> origin/claude/workflow-state-flash-debug-wsWiV
+2026-12-08T15:11:00.3323793Z  * [new branch]          cleanup-rust-test-timing-inventory -> origin/cleanup-rust-test-timing-inventory
+2026-12-08T15:11:00.3324510Z  * [new branch]          cleanup-rust-test-timing-mcp -> origin/cleanup-rust-test-timing-mcp
+2026-12-08T15:11:00.3325212Z  * [new branch]          cleanup-rust-test-timing-terminal -> origin/cleanup-rust-test-timing-terminal
+2026-12-08T15:11:00.3325964Z  * [new branch]          client-conversation-open-telemetry -> origin/client-conversation-open-telemetry
+2026-12-08T15:11:00.3326603Z  * [new branch]          clippy-parallel         -> origin/clippy-parallel
+2026-12-08T15:11:00.3327192Z  * [new branch]          close-03004-worktree-nesting -> origin/close-03004-worktree-nesting
+2026-12-08T15:11:00.3327853Z  * [new branch]          close-property-test-boundary -> origin/close-property-test-boundary
+2026-12-08T15:11:00.3328480Z  * [new branch]          codegen-leaf-dtos-wontdo -> origin/codegen-leaf-dtos-wontdo
+2026-12-08T15:11:00.3329670Z  * [new branch]          codex/41006-recover-provider-prompt-rejection-in-app -> origin/codex/41006-recover-provider-prompt-rejection-in-app
+2026-12-08T15:11:00.3330565Z  * [new branch]          codex/45014-coordinator-compaction -> origin/codex/45014-coordinator-compaction
+2026-12-08T15:11:00.3331284Z  * [new branch]          codex/45015-agent-execution-config -> origin/codex/45015-agent-execution-config
+2026-12-08T15:11:00.3331968Z  * [new branch]          codex/annotation-source-links -> origin/codex/annotation-source-links
+2026-12-08T15:11:00.3332574Z  * [new branch]          codex/auq-ux-bug-hunt   -> origin/codex/auq-ux-bug-hunt
+2026-12-08T15:11:00.3333287Z  * [new branch]          codex/browser-accessibility-snapshots -> origin/codex/browser-accessibility-snapshots
+2026-12-08T15:11:00.3334281Z  * [new branch]          codex/browser-cli-dependency-ready -> origin/codex/browser-cli-dependency-ready
+2026-12-08T15:11:00.3334980Z  * [new branch]          codex/browser-cli-ergonomics -> origin/codex/browser-cli-ergonomics
+2026-12-08T15:11:00.3335621Z  * [new branch]          codex/browser-release-assets -> origin/codex/browser-release-assets
+2026-12-08T15:11:00.3336360Z  * [new branch]          codex/carry-forced-cancellation-notice -> origin/codex/carry-forced-cancellation-notice
+2026-12-08T15:11:00.3337173Z  * [new branch]          codex/client-tool-activity-projection -> origin/codex/client-tool-activity-projection
+2026-12-08T15:11:00.3337855Z  * [new branch]          codex/db-test-contracts -> origin/codex/db-test-contracts
+2026-12-08T15:11:00.3338442Z  * [new branch]          codex/deflake-history-init -> origin/codex/deflake-history-init
+2026-12-08T15:11:00.3339293Z  * [new branch]          codex/disk-pressure-safety -> origin/codex/disk-pressure-safety
+2026-12-08T15:11:00.3339906Z  * [new branch]          codex/ember-event-eval  -> origin/codex/ember-event-eval
+2026-12-08T15:11:00.3340449Z  * [new branch]          codex/ember-events      -> origin/codex/ember-events
+2026-12-08T15:11:00.3341004Z  * [new branch]          codex/ember-inline-agents -> origin/codex/ember-inline-agents
+2026-12-08T15:11:00.3341562Z  * [new branch]          codex/ember-memory      -> origin/codex/ember-memory
+2026-12-08T15:11:00.3342164Z  * [new branch]          codex/ember-roadmap-retirement -> origin/codex/ember-roadmap-retirement
+2026-12-08T15:11:00.3342775Z  * [new branch]          codex/ember-scanner     -> origin/codex/ember-scanner
+2026-12-08T15:11:00.3343312Z  * [new branch]          codex/ember-tool-audit  -> origin/codex/ember-tool-audit
+2026-12-08T15:11:00.3343979Z  * [new branch]          codex/fix-cross-client-steering-sse -> origin/codex/fix-cross-client-steering-sse
+2026-12-08T15:11:00.3344711Z  * [new branch]          codex/fix-deploy-failure-status -> origin/codex/fix-deploy-failure-status
+2026-12-08T15:11:00.3345597Z  * [new branch]          codex/fix-dev-py-forward-annotation -> origin/codex/fix-dev-py-forward-annotation
+2026-12-08T15:11:00.3346367Z  * [new branch]          codex/fix-explore-worktree-guidance -> origin/codex/fix-explore-worktree-guidance
+2026-12-08T15:11:00.3347117Z  * [new branch]          codex/fix-floating-reaction-layout -> origin/codex/fix-floating-reaction-layout
+2026-12-08T15:11:00.3347828Z  * [new branch]          codex/inline-message-reactions -> origin/codex/inline-message-reactions
+2026-12-08T15:11:00.3348474Z  * [new branch]          codex/inline-reaction-wrap -> origin/codex/inline-reaction-wrap
+2026-12-08T15:11:00.3349412Z  * [new branch]          codex/investigate-cleanup-lifecycle -> origin/codex/investigate-cleanup-lifecycle
+2026-12-08T15:11:00.3350083Z  * [new branch]          codex/ios-01-offline-core -> origin/codex/ios-01-offline-core
+2026-12-08T15:11:00.3350670Z  * [new branch]          codex/ios-02-state-actions -> origin/codex/ios-02-state-actions
+2026-12-08T15:11:00.3351319Z  * [new branch]          codex/ios-03-media-coordinator -> origin/codex/ios-03-media-coordinator
+2026-12-08T15:11:00.3351986Z  * [new branch]          codex/ios-identity-orientation -> origin/codex/ios-identity-orientation
+2026-12-08T15:11:00.3352613Z  * [new branch]          codex/ios-native-app-icon -> origin/codex/ios-native-app-icon
+2026-12-08T15:11:00.3353238Z  * [new branch]          codex/ios-vnext-organization -> origin/codex/ios-vnext-organization
+2026-12-08T15:11:00.3353967Z  * [new branch]          codex/isolate-native-create-test-cwd -> origin/codex/isolate-native-create-test-cwd
+2026-12-08T15:11:00.3354660Z  * [new branch]          codex/issue-783-global-auq -> origin/codex/issue-783-global-auq
+2026-12-08T15:11:00.3355250Z  * [new branch]          codex/macos-prod-restart -> origin/codex/macos-prod-restart
+2026-12-08T15:11:00.3356003Z  * [new branch]          codex/make-tool-preparation-responsive -> origin/codex/make-tool-preparation-responsive
+2026-12-08T15:11:00.3356983Z  * [new branch]          codex/mcp-automatic-recovery-specs -> origin/codex/mcp-automatic-recovery-specs
+2026-12-08T15:11:00.3357695Z  * [new branch]          codex/optimize-bundled-sqlite -> origin/codex/optimize-bundled-sqlite
+2026-12-08T15:11:00.3358398Z  * [new branch]          codex/p0-false-context-exhaustion -> origin/codex/p0-false-context-exhaustion
+2026-12-08T15:11:00.3359393Z  * [new branch]          codex/phoenix-owned-log-rotation -> origin/codex/phoenix-owned-log-rotation
+2026-12-08T15:11:00.3360129Z  * [new branch]          codex/production-fatal-diagnostics -> origin/codex/production-fatal-diagnostics
+2026-12-08T15:11:00.3360868Z  * [new branch]          codex/provider-rejection-recovery -> origin/codex/provider-rejection-recovery
+2026-12-08T15:11:00.3361635Z  * [new branch]          codex/provider-tool-history-contracts -> origin/codex/provider-tool-history-contracts
+2026-12-08T15:11:00.3362516Z  * [new branch]          codex/reconcile-unactivated-subagent-closure -> origin/codex/reconcile-unactivated-subagent-closure
+2026-12-08T15:11:00.3363376Z  * [new branch]          codex/recover-trusted-skill-receipts -> origin/codex/recover-trusted-skill-receipts
+2026-12-08T15:11:00.3364105Z  * [new branch]          codex/reduce-test-fixture-work -> origin/codex/reduce-test-fixture-work
+2026-12-08T15:11:00.3364770Z  * [new branch]          codex/release-draft-response -> origin/codex/release-draft-response
+2026-12-08T15:11:00.3365438Z  * [new branch]          codex/retire-network-test-probe -> origin/codex/retire-network-test-probe
+2026-12-08T15:11:00.3366163Z  * [new branch]          codex/review-http2-tls-direct-serve -> origin/codex/review-http2-tls-direct-serve
+2026-12-08T15:11:00.3366837Z  * [new branch]          codex/simplify-deployment -> origin/codex/simplify-deployment
+2026-12-08T15:11:00.3367650Z  * [new branch]          codex/slack-configurable-trigger-emojis -> origin/codex/slack-configurable-trigger-emojis
+2026-12-08T15:11:00.3368590Z  * [new branch]          codex/slack-empty-search-envelope -> origin/codex/slack-empty-search-envelope
+2026-12-08T15:11:00.3369498Z  * [new branch]          codex/slack-gateway-public -> origin/codex/slack-gateway-public
+2026-12-08T15:11:00.3370111Z  * [new branch]          codex/slack-oauth-recovery -> origin/codex/slack-oauth-recovery
+2026-12-08T15:11:00.3370750Z  * [new branch]          codex/snowflake-oauth-callback -> origin/codex/snowflake-oauth-callback
+2026-12-08T15:11:00.3371491Z  * [new branch]          codex/specify-tool-dispatch-lifecycle -> origin/codex/specify-tool-dispatch-lifecycle
+2026-12-08T15:11:00.3372250Z  * [new branch]          codex/standalone-phoenix-browser -> origin/codex/standalone-phoenix-browser
+2026-12-08T15:11:00.3373012Z  * [new branch]          codex/task-45010-slow-sqlite-telemetry -> origin/codex/task-45010-slow-sqlite-telemetry
+2026-12-08T15:11:00.3373759Z  * [new branch]          codex/task-78003-sqlite-telemetry -> origin/codex/task-78003-sqlite-telemetry
+2026-12-08T15:11:00.3374413Z  * [new branch]          codex/telemetry-hotfix  -> origin/codex/telemetry-hotfix
+2026-12-08T15:11:00.3374998Z  * [new branch]          codex/toml-external-models -> origin/codex/toml-external-models
+2026-12-08T15:11:00.3375591Z  * [new branch]          codex/tool-execution-slot -> origin/codex/tool-execution-slot
+2026-12-08T15:11:00.3376201Z  * [new branch]          codex/tool-round-completion -> origin/codex/tool-round-completion
+2026-12-08T15:11:00.3376905Z  * [new branch]          codex/validate-tool-round-identities -> origin/codex/validate-tool-round-identities
+2026-12-08T15:11:00.3377802Z  * [new branch]          contribution/coordinator-home-resolution-contract -> origin/contribution/coordinator-home-resolution-contract
+2026-12-08T15:11:00.3378576Z  * [new branch]          crate-test-hardening    -> origin/crate-test-hardening
+2026-12-08T15:11:00.3379421Z  * [new branch]          css-stylelint-setup     -> origin/css-stylelint-setup
+2026-12-08T15:11:00.3380030Z  * [new branch]          deploy-health-startup-timing -> origin/deploy-health-startup-timing
+2026-12-08T15:11:00.3380861Z  * [new branch]          design/coordinator-authority -> origin/design/coordinator-authority
+2026-12-08T15:11:00.3381491Z  * [new branch]          design/slack-saved-capture -> origin/design/slack-saved-capture
+2026-12-08T15:11:00.3382211Z  * [new branch]          diagnostic/question-module-acquisition -> origin/diagnostic/question-module-acquisition
+2026-12-08T15:11:00.3382934Z  * [new branch]          docs-fix-stale-crate-layout -> origin/docs-fix-stale-crate-layout
+2026-12-08T15:11:00.3383566Z  * [new branch]          docs-paired-launchd-adr075 -> origin/docs-paired-launchd-adr075
+2026-12-08T15:11:00.3384205Z  * [new branch]          docs-roadmap-agent-protocol -> origin/docs-roadmap-agent-protocol
+2026-12-08T15:11:00.3384853Z  * [new branch]          docs/agents-vision-reference -> origin/docs/agents-vision-reference
+2026-12-08T15:11:00.3385500Z  * [new branch]          docs/complete-pr979-task44022 -> origin/docs/complete-pr979-task44022
+2026-12-08T15:11:00.3386316Z  * [new branch]          docs/context-capacity-policy -> origin/docs/context-capacity-policy
+2026-12-08T15:11:00.3387304Z  * [new branch]          docs/context-capacity-production-acceptance -> origin/docs/context-capacity-production-acceptance
+2026-12-08T15:11:00.3388363Z  * [new branch]          docs/correct-0.13-release-upgrade-wording -> origin/docs/correct-0.13-release-upgrade-wording
+2026-12-08T15:11:00.3389345Z  * [new branch]          docs/federation-delivered-status -> origin/docs/federation-delivered-status
+2026-12-08T15:11:00.3390036Z  * [new branch]          docs/federation-threat-model -> origin/docs/federation-threat-model
+2026-12-08T15:11:00.3390736Z  * [new branch]          docs/guidance-rediscovery-contract -> origin/docs/guidance-rediscovery-contract
+2026-12-08T15:11:00.3391372Z  * [new branch]          docs/phoenix-vision     -> origin/docs/phoenix-vision
+2026-12-08T15:11:00.3392036Z  * [new branch]          docs/recover-pr979-bookkeeping-44022 -> origin/docs/recover-pr979-bookkeeping-44022
+2026-12-08T15:11:00.3392878Z  * [new branch]          docs/release-skill-v-prefix -> origin/docs/release-skill-v-prefix
+2026-12-08T15:11:00.3393548Z  * [new branch]          docs/remaining-queue-2026-10-19 -> origin/docs/remaining-queue-2026-10-19
+2026-12-08T15:11:00.3394158Z  * [new branch]          docs/saved-goals-api    -> origin/docs/saved-goals-api
+2026-12-08T15:11:00.3394853Z  * [new branch]          docs/view-telemetry-improve-or-neutral -> origin/docs/view-telemetry-improve-or-neutral
+2026-12-08T15:11:00.3395691Z  * [new branch]          durable-turn-acceptance-materialization -> origin/durable-turn-acceptance-materialization
+2026-12-08T15:11:00.3396489Z  * [new branch]          durable-turn-authority-refinement -> origin/durable-turn-authority-refinement
+2026-12-08T15:11:00.3397157Z  * [new branch]          durable-turn-llm-effects -> origin/durable-turn-llm-effects
+2026-12-08T15:11:00.3397742Z  * [new branch]          evidence-watch-wait-red -> origin/evidence-watch-wait-red
+2026-12-08T15:11:00.3398443Z  * [new branch]          evidence/scoped-search-measured-after -> origin/evidence/scoped-search-measured-after
+2026-12-08T15:11:00.3399418Z  * [new branch]          evidence/scoped-search-measured-before -> origin/evidence/scoped-search-measured-before
+2026-12-08T15:11:00.3400142Z  * [new branch]          experiments/watch-spike-v1 -> origin/experiments/watch-spike-v1
+2026-12-08T15:11:00.3400742Z  * [new branch]          feat-codex-quota-headers -> origin/feat-codex-quota-headers
+2026-12-08T15:11:00.3401321Z  * [new branch]          feat-local-reveal-finder -> origin/feat-local-reveal-finder
+2026-12-08T15:11:00.3401992Z  * [new branch]          feat-modern-migration-fail-closed -> origin/feat-modern-migration-fail-closed
+2026-12-08T15:11:00.3402770Z  * [new branch]          feat-release-macos-desktop-artifacts -> origin/feat-release-macos-desktop-artifacts
+2026-12-08T15:11:00.3403485Z  * [new branch]          feat-roadmap-issue-reducer -> origin/feat-roadmap-issue-reducer
+2026-12-08T15:11:00.3404245Z  * [new branch]          feat/ask-user-question  -> origin/feat/ask-user-question
+2026-12-08T15:11:00.3404929Z  * [new branch]          feat/atom-connection-state-tracking -> origin/feat/atom-connection-state-tracking
+2026-12-08T15:11:00.3405665Z  * [new branch]          feat/auq-request-identity-global -> origin/feat/auq-request-identity-global
+2026-12-08T15:11:00.3406380Z  * [new branch]          feat/bash-tmux-job-handle-cascade -> origin/feat/bash-tmux-job-handle-cascade
+2026-12-08T15:11:00.3407102Z  * [new branch]          feat/bounded-markdown-disclosures -> origin/feat/bounded-markdown-disclosures
+2026-12-08T15:11:00.3407762Z  * [new branch]          feat/browser-on-workscope -> origin/feat/browser-on-workscope
+2026-12-08T15:11:00.3408425Z  * [new branch]          feat/browser-profile-perf-tooling -> origin/feat/browser-profile-perf-tooling
+2026-12-08T15:11:00.3409344Z  * [new branch]          feat/browser-scenario-primitives-58cff -> origin/feat/browser-scenario-primitives-58cff
+2026-12-08T15:11:00.3410082Z  * [new branch]          feat/chain-name-regenerate -> origin/feat/chain-name-regenerate
+2026-12-08T15:11:00.3410742Z  * [new branch]          feat/chat-completions-backend -> origin/feat/chat-completions-backend
+2026-12-08T15:11:00.3411504Z  * [new branch]          feat/chat-completions-gateway-hardening -> origin/feat/chat-completions-gateway-hardening
+2026-12-08T15:11:00.3412247Z  * [new branch]          feat/codex-rate-limit-resets -> origin/feat/codex-rate-limit-resets
+2026-12-08T15:11:00.3412930Z  * [new branch]          feat/compact-conversation-events -> origin/feat/compact-conversation-events
+2026-12-08T15:11:00.3413740Z  * [new branch]          feat/compiler-enforced-coordinator-routing -> origin/feat/compiler-enforced-coordinator-routing
+2026-12-08T15:11:00.3414593Z  * [new branch]          feat/continuous-conversation-history -> origin/feat/continuous-conversation-history
+2026-12-08T15:11:00.3415301Z  * [new branch]          feat/conversation-name-slug -> origin/feat/conversation-name-slug
+2026-12-08T15:11:00.3416195Z  * [new branch]          feat/conversation-view-journey-telemetry -> origin/feat/conversation-view-journey-telemetry
+2026-12-08T15:11:00.3416984Z  * [new branch]          feat/coordinator-create-rename -> origin/feat/coordinator-create-rename
+2026-12-08T15:11:00.3417637Z  * [new branch]          feat/coordinator-drive-eval -> origin/feat/coordinator-drive-eval
+2026-12-08T15:11:00.3418260Z  * [new branch]          feat/coordinator-goal-tools -> origin/feat/coordinator-goal-tools
+2026-12-08T15:11:00.3419120Z  * [new branch]          feat/coordinator-provenance-watches -> origin/feat/coordinator-provenance-watches
+2026-12-08T15:11:00.3419898Z  * [new branch]          feat/coordinator-selective-checkins -> origin/feat/coordinator-selective-checkins
+2026-12-08T15:11:00.3420610Z  * [new branch]          feat/denygate-permission-seam -> origin/feat/denygate-permission-seam
+2026-12-08T15:11:00.3421244Z  * [new branch]          feat/deployment-info-page -> origin/feat/deployment-info-page
+2026-12-08T15:11:00.3421830Z  * [new branch]          feat/dev-build-graph    -> origin/feat/dev-build-graph
+2026-12-08T15:11:00.3422346Z  * [new branch]          feat/dev-doctor         -> origin/feat/dev-doctor
+2026-12-08T15:11:00.3422966Z  * [new branch]          feat/ember-conversation-navigation -> origin/feat/ember-conversation-navigation
+2026-12-08T15:11:00.3423596Z  * [new branch]          feat/ember-persona      -> origin/feat/ember-persona
+2026-12-08T15:11:00.3424146Z  * [new branch]          feat/explore-work-tools -> origin/feat/explore-work-tools
+2026-12-08T15:11:00.3424716Z  * [new branch]          feat/extract-phoenix-llm -> origin/feat/extract-phoenix-llm
+2026-12-08T15:11:00.3425341Z  * [new branch]          feat/federation-a-read-resolve -> origin/feat/federation-a-read-resolve
+2026-12-08T15:11:00.3426020Z  * [new branch]          feat/federation-auth-enrollment -> origin/feat/federation-auth-enrollment
+2026-12-08T15:11:00.3426626Z  * [new branch]          feat/federation-e2e     -> origin/feat/federation-e2e
+2026-12-08T15:11:00.3427353Z  * [new branch]          feat/federation-full-scope -> origin/feat/federation-full-scope
+2026-12-08T15:11:00.3427996Z  * [new branch]          feat/federation-peer-transport -> origin/feat/federation-peer-transport
+2026-12-08T15:11:00.3428657Z  * [new branch]          feat/federation-remote-query -> origin/feat/federation-remote-query
+2026-12-08T15:11:00.3429423Z  * [new branch]          feat/file-index-cache   -> origin/feat/file-index-cache
+2026-12-08T15:11:00.3430082Z  * [new branch]          feat/global-coordinator-ui-journeys -> origin/feat/global-coordinator-ui-journeys
+2026-12-08T15:11:00.3430774Z  * [new branch]          feat/launchd-schema128-to129 -> origin/feat/launchd-schema128-to129
+2026-12-08T15:11:00.3431364Z  * [new branch]          feat/llm-request-tags   -> origin/feat/llm-request-tags
+2026-12-08T15:11:00.3432005Z  * [new branch]          feat/log-terminal-relay-exit-cause -> origin/feat/log-terminal-relay-exit-cause
+2026-12-08T15:11:00.3432763Z  * [new branch]          feat/mandatory-close-failure-outbox -> origin/feat/mandatory-close-failure-outbox
+2026-12-08T15:11:00.3433394Z  * [new branch]          feat/mcp-client         -> origin/feat/mcp-client
+2026-12-08T15:11:00.3433987Z  * [new branch]          feat/mobile-markdown-table-wrap -> origin/feat/mobile-markdown-table-wrap
+2026-12-08T15:11:00.3434672Z  * [new branch]          feat/native-scheduled-reminders -> origin/feat/native-scheduled-reminders
+2026-12-08T15:11:00.3435355Z  * [new branch]          feat/native-task-approval-tools -> origin/feat/native-task-approval-tools
+2026-12-08T15:11:00.3436024Z  * [new branch]          feat/ordinary-self-goal-tools -> origin/feat/ordinary-self-goal-tools
+2026-12-08T15:11:00.3436624Z  * [new branch]          feat/phoenix-log-file   -> origin/feat/phoenix-log-file
+2026-12-08T15:11:00.3437251Z  * [new branch]          feat/phoenix-runtime-environment -> origin/feat/phoenix-runtime-environment
+2026-12-08T15:11:00.3438040Z  * [new branch]          feat/process-inspector  -> origin/feat/process-inspector
+2026-12-08T15:11:00.3438937Z  * [new branch]          feat/pure-workflow-engine-main-replacement -> origin/feat/pure-workflow-engine-main-replacement
+2026-12-08T15:11:00.3439808Z  * [new branch]          feat/pure-workflow-engine-wake-profile -> origin/feat/pure-workflow-engine-wake-profile
+2026-12-08T15:11:00.3440639Z  * [new branch]          feat/remaining-17008-terminology-grammar -> origin/feat/remaining-17008-terminology-grammar
+2026-12-08T15:11:00.3441416Z  * [new branch]          feat/resolve-reference-work-scope -> origin/feat/resolve-reference-work-scope
+2026-12-08T15:11:00.3442054Z  * [new branch]          feat/runtime-env-about  -> origin/feat/runtime-env-about
+2026-12-08T15:11:00.3442736Z  * [new branch]          feat/shadow-creation-durable-workflows -> origin/feat/shadow-creation-durable-workflows
+2026-12-08T15:11:00.3443443Z  * [new branch]          feat/slack-private-inbox -> origin/feat/slack-private-inbox
+2026-12-08T15:11:00.3444054Z  * [new branch]          feat/split-phoenix-browser -> origin/feat/split-phoenix-browser
+2026-12-08T15:11:00.3444642Z  * [new branch]          feat/split-phoenix-tools -> origin/feat/split-phoenix-tools
+2026-12-08T15:11:00.3445322Z  * [new branch]          feat/sqlite-contention-observability -> origin/feat/sqlite-contention-observability
+2026-12-08T15:11:00.3446113Z  * [new branch]          feat/standalone-deployment-controller -> origin/feat/standalone-deployment-controller
+2026-12-08T15:11:00.3446805Z  * [new branch]          feat/steering-multi-drain -> origin/feat/steering-multi-drain
+2026-12-08T15:11:00.3447433Z  * [new branch]          feat/systemd-prepared-237100 -> origin/feat/systemd-prepared-237100
+2026-12-08T15:11:00.3448082Z  * [new branch]          feat/trusted-work-children -> origin/feat/trusted-work-children
+2026-12-08T15:11:00.3448637Z  * [new branch]          feat/usage-page         -> origin/feat/usage-page
+2026-12-08T15:11:00.3449282Z  * [new branch]          feat/wake-contracts-spec -> origin/feat/wake-contracts-spec
+2026-12-08T15:11:00.3449996Z  * [new branch]          feat/watch-durable-waits -> origin/feat/watch-durable-waits
+2026-12-08T15:11:00.3450692Z  * [new branch]          feat/workflow-persistence-engine-wake -> origin/feat/workflow-persistence-engine-wake
+2026-12-08T15:11:00.3451431Z  * [new branch]          feat/workscope-load-indicators -> origin/feat/workscope-load-indicators
+2026-12-08T15:11:00.3452193Z  * [new branch]          feature/lightweight-project-coordinator -> origin/feature/lightweight-project-coordinator
+2026-12-08T15:11:00.3453024Z  * [new branch]          fix-address-feedback-button-green-pr -> origin/fix-address-feedback-button-green-pr
+2026-12-08T15:11:00.3453779Z  * [new branch]          fix-bash-retirement-test-oracle -> origin/fix-bash-retirement-test-oracle
+2026-12-08T15:11:00.3454510Z  * [new branch]          fix-causal-bash-output-and-home-qa -> origin/fix-causal-bash-output-and-home-qa
+2026-12-08T15:11:00.3455191Z  * [new branch]          fix-check-gating-on-main -> origin/fix-check-gating-on-main
+2026-12-08T15:11:00.3455888Z  * [new branch]          fix-commission-review-css-import -> origin/fix-commission-review-css-import
+2026-12-08T15:11:00.3456638Z  * [new branch]          fix-commission-review-pipe-deadlock -> origin/fix-commission-review-pipe-deadlock
+2026-12-08T15:11:00.3457471Z  * [new branch]          fix-continuation-sqlite-writer-admission -> origin/fix-continuation-sqlite-writer-admission
+2026-12-08T15:11:00.3458268Z  * [new branch]          fix-conversation-composer-focus -> origin/fix-conversation-composer-focus
+2026-12-08T15:11:00.3459139Z  * [new branch]          fix-cross-conversation-queue-bleed -> origin/fix-cross-conversation-queue-bleed
+2026-12-08T15:11:00.3459867Z  * [new branch]          fix-db-sparse-migration-ledger -> origin/fix-db-sparse-migration-ledger
+2026-12-08T15:11:00.3460519Z  * [new branch]          fix-declared-output-budget -> origin/fix-declared-output-budget
+2026-12-08T15:11:00.3461272Z  * [new branch]          fix-diff-mnemonic-prefix -> origin/fix-diff-mnemonic-prefix
+2026-12-08T15:11:00.3462031Z  * [new branch]          fix-fsmonitor-disable-for-git-subprocesses -> origin/fix-fsmonitor-disable-for-git-subprocesses
+2026-12-08T15:11:00.3462812Z  * [new branch]          fix-host-coupled-check-tests -> origin/fix-host-coupled-check-tests
+2026-12-08T15:11:00.3463456Z  * [new branch]          fix-idempotent-late-cancel -> origin/fix-idempotent-late-cancel
+2026-12-08T15:11:00.3464093Z  * [new branch]          fix-launchd-path-prod-deploy -> origin/fix-launchd-path-prod-deploy
+2026-12-08T15:11:00.3464807Z  * [new branch]          fix-local-deploy-check-portability -> origin/fix-local-deploy-check-portability
+2026-12-08T15:11:00.3465485Z  * [new branch]          fix-mermaid-orphan-nodes -> origin/fix-mermaid-orphan-nodes
+2026-12-08T15:11:00.3466050Z  * [new branch]          fix-node-26-toolchain   -> origin/fix-node-26-toolchain
+2026-12-08T15:11:00.3466722Z  * [new branch]          fix-node-env-prefers-volta-corepack -> origin/fix-node-env-prefers-volta-corepack
+2026-12-08T15:11:00.3467493Z  * [new branch]          fix-openai-assistant-cache-marker -> origin/fix-openai-assistant-cache-marker
+2026-12-08T15:11:00.3468238Z  * [new branch]          fix-product-conversation-sidebar -> origin/fix-product-conversation-sidebar
+2026-12-08T15:11:00.3469111Z  * [new branch]          fix-quarantine-preservation-test -> origin/fix-quarantine-preservation-test
+2026-12-08T15:11:00.3469766Z  * [new branch]          fix-seed-fixture-schema -> origin/fix-seed-fixture-schema
+2026-12-08T15:11:00.3470408Z  * [new branch]          fix-sqlite-native-interleave-ci -> origin/fix-sqlite-native-interleave-ci
+2026-12-08T15:11:00.3471095Z  * [new branch]          fix/17016-search-reconciliation -> origin/fix/17016-search-reconciliation
+2026-12-08T15:11:00.3471709Z  * [new branch]          fix/974-adr-number-58cff -> origin/fix/974-adr-number-58cff
+2026-12-08T15:11:00.3472316Z  * [new branch]          fix/982-candidate-source-root -> origin/fix/982-candidate-source-root
+2026-12-08T15:11:00.3473104Z  * [new branch]          fix/982-prebuilt-local-reuse -> origin/fix/982-prebuilt-local-reuse
+2026-12-08T15:11:00.3473851Z  * [new branch]          fix/99006-context-continuation-default-on -> origin/fix/99006-context-continuation-default-on
+2026-12-08T15:11:00.3474557Z  * [new branch]          fix/adr-numbering-gaps  -> origin/fix/adr-numbering-gaps
+2026-12-08T15:11:00.3475179Z  * [new branch]          fix/api-guidance-best-practices -> origin/fix/api-guidance-best-practices
+2026-12-08T15:11:00.3475895Z  * [new branch]          fix/async-product-creation-worker -> origin/fix/async-product-creation-worker
+2026-12-08T15:11:00.3476623Z  * [new branch]          fix/auq-explicit-keyboard-advance -> origin/fix/auq-explicit-keyboard-advance
+2026-12-08T15:11:00.3477337Z  * [new branch]          fix/bash-fallback-test-lifecycle -> origin/fix/bash-fallback-test-lifecycle
+2026-12-08T15:11:00.3478041Z  * [new branch]          fix/bash-spawn-identity-outcome -> origin/fix/bash-spawn-identity-outcome
+2026-12-08T15:11:00.3478965Z  * [new branch]          fix/bash-verified-launch-recovery -> origin/fix/bash-verified-launch-recovery
+2026-12-08T15:11:00.3479654Z  * [new branch]          fix/breadcrumb-watch-events -> origin/fix/breadcrumb-watch-events
+2026-12-08T15:11:00.3480379Z  * [new branch]          fix/browser-shutdown-fixture-protocol -> origin/fix/browser-shutdown-fixture-protocol
+2026-12-08T15:11:00.3481159Z  * [new branch]          fix/canonical-c-product-navigation -> origin/fix/canonical-c-product-navigation
+2026-12-08T15:11:00.3481877Z  * [new branch]          fix/chain-dock-workscope-scope -> origin/fix/chain-dock-workscope-scope
+2026-12-08T15:11:00.3482519Z  * [new branch]          fix/check-workers-recovery -> origin/fix/check-workers-recovery
+2026-12-08T15:11:00.3483192Z  * [new branch]          fix/chromium-discovery-heap-race -> origin/fix/chromium-discovery-heap-race
+2026-12-08T15:11:00.3483906Z  * [new branch]          fix/ci-native-fixture-cold-budget -> origin/fix/ci-native-fixture-cold-budget
+2026-12-08T15:11:00.3484679Z  * [new branch]          fix/close-fk787-bounded -> origin/fix/close-fk787-bounded
+2026-12-08T15:11:00.3485332Z  * [new branch]          fix/close-startup-active-snapshot -> origin/fix/close-startup-active-snapshot
+2026-12-08T15:11:00.3486117Z  * [new branch]          fix/close-terminal-failure-notification -> origin/fix/close-terminal-failure-notification
+2026-12-08T15:11:00.3486915Z  * [new branch]          fix/close-writer-authority-evidence -> origin/fix/close-writer-authority-evidence
+2026-12-08T15:11:00.3487700Z  * [new branch]          fix/coherent-transcript-finalization -> origin/fix/coherent-transcript-finalization
+2026-12-08T15:11:00.3488467Z  * [new branch]          fix/compact-reminders-fetch-error -> origin/fix/compact-reminders-fetch-error
+2026-12-08T15:11:00.3489321Z  * [new branch]          fix/composer-rejection-ownership -> origin/fix/composer-rejection-ownership
+2026-12-08T15:11:00.3490039Z  * [new branch]          fix/context-exhausted-dot-color -> origin/fix/context-exhausted-dot-color
+2026-12-08T15:11:00.3490783Z  * [new branch]          fix/continuation-standing-directions -> origin/fix/continuation-standing-directions
+2026-12-08T15:11:00.3491509Z  * [new branch]          fix/conversation-access-label -> origin/fix/conversation-access-label
+2026-12-08T15:11:00.3492220Z  * [new branch]          fix/coordinator-c-char-portability -> origin/fix/coordinator-c-char-portability
+2026-12-08T15:11:00.3492948Z  * [new branch]          fix/coordinator-clear-language -> origin/fix/coordinator-clear-language
+2026-12-08T15:11:00.3493656Z  * [new branch]          fix/coordinator-on-demand-evidence -> origin/fix/coordinator-on-demand-evidence
+2026-12-08T15:11:00.3494400Z  * [new branch]          fix/coordinator-outcome-delegation -> origin/fix/coordinator-outcome-delegation
+2026-12-08T15:11:00.3495161Z  * [new branch]          fix/current-repair-persistence-fence -> origin/fix/current-repair-persistence-fence
+2026-12-08T15:11:00.3496108Z  * [new branch]          fix/current-schema-prepared-installer -> origin/fix/current-schema-prepared-installer
+2026-12-08T15:11:00.3496875Z  * [new branch]          fix/cwd-outside-root-test-fixture -> origin/fix/cwd-outside-root-test-fixture
+2026-12-08T15:11:00.3497520Z  * [new branch]          fix/dd-env-version-tags -> origin/fix/dd-env-version-tags
+2026-12-08T15:11:00.3498187Z  * [new branch]          fix/deflake-ripgrep-reap-test -> origin/fix/deflake-ripgrep-reap-test
+2026-12-08T15:11:00.3499039Z  * [new branch]          fix/deflake-timer-microtask-drain -> origin/fix/deflake-timer-microtask-drain
+2026-12-08T15:11:00.3499798Z  * [new branch]          fix/detached-terminal-child-reaping -> origin/fix/detached-terminal-child-reaping
+2026-12-08T15:11:00.3500597Z  * [new branch]          fix/deterministic-deploy-regressions -> origin/fix/deterministic-deploy-regressions
+2026-12-08T15:11:00.3501280Z  * [new branch]          fix/dev-output-buffering -> origin/fix/dev-output-buffering
+2026-12-08T15:11:00.3501987Z  * [new branch]          fix/direct-continuation-retains-scope -> origin/fix/direct-continuation-retains-scope
+2026-12-08T15:11:00.3502647Z  * [new branch]          fix/dup-task-58016      -> origin/fix/dup-task-58016
+2026-12-08T15:11:00.3503231Z  * [new branch]          fix/explicit-local-instance -> origin/fix/explicit-local-instance
+2026-12-08T15:11:00.3503883Z  * [new branch]          fix/extract-subagent-guidance -> origin/fix/extract-subagent-guidance
+2026-12-08T15:11:00.3504589Z  * [new branch]          fix/federation-owner-control-plane -> origin/fix/federation-owner-control-plane
+2026-12-08T15:11:00.3505263Z  * [new branch]          fix/federation-pr990-exact -> origin/fix/federation-pr990-exact
+2026-12-08T15:11:00.3505925Z  * [new branch]          fix/find-finalization-navigation -> origin/fix/find-finalization-navigation
+2026-12-08T15:11:00.3506748Z  * [new branch]          fix/fork-proposal-subdir-offset-canonicalize -> origin/fix/fork-proposal-subdir-offset-canonicalize
+2026-12-08T15:11:00.3507799Z  * [new branch]          fix/fork-resolve-test-canonicalize-tmproot -> origin/fix/fork-resolve-test-canonicalize-tmproot
+2026-12-08T15:11:00.3508553Z  * [new branch]          fix/frozen-rc5-controller -> origin/fix/frozen-rc5-controller
+2026-12-08T15:11:00.3509358Z  * [new branch]          fix/fts-hidden-index-eligibility -> origin/fix/fts-hidden-index-eligibility
+2026-12-08T15:11:00.3510077Z  * [new branch]          fix/geometry-apt-source-isolation -> origin/fix/geometry-apt-source-isolation
+2026-12-08T15:11:00.3510745Z  * [new branch]          fix/global-bottom-activity -> origin/fix/global-bottom-activity
+2026-12-08T15:11:00.3511418Z  * [new branch]          fix/global-expanded-activity-stack -> origin/fix/global-expanded-activity-stack
+2026-12-08T15:11:00.3512069Z  * [new branch]          fix/global-phase-status -> origin/fix/global-phase-status
+2026-12-08T15:11:00.3512682Z  * [new branch]          fix/global-subscription-quiet -> origin/fix/global-subscription-quiet
+2026-12-08T15:11:00.3513369Z  * [new branch]          fix/global-transport-priority -> origin/fix/global-transport-priority
+2026-12-08T15:11:00.3514081Z  * [new branch]          fix/historical-source-fingerprint -> origin/fix/historical-source-fingerprint
+2026-12-08T15:11:00.3514763Z  * [new branch]          fix/history-hidden-geometry -> origin/fix/history-hidden-geometry
+2026-12-08T15:11:00.3515450Z  * [new branch]          fix/incident-237100-linux-artifact -> origin/fix/incident-237100-linux-artifact
+2026-12-08T15:11:00.3516201Z  * [new branch]          fix/incident-arm-stapler-controller -> origin/fix/incident-arm-stapler-controller
+2026-12-08T15:11:00.3516939Z  * [new branch]          fix/inline-product-alias-routing -> origin/fix/inline-product-alias-routing
+2026-12-08T15:11:00.3517738Z  * [new branch]          fix/iphone-keyboard-conversation-spacing -> origin/fix/iphone-keyboard-conversation-spacing
+2026-12-08T15:11:00.3518530Z  * [new branch]          fix/keyword-search-bounded-scope -> origin/fix/keyword-search-bounded-scope
+2026-12-08T15:11:00.3519527Z  * [new branch]          fix/kill-pending-test-flake -> origin/fix/kill-pending-test-flake
+2026-12-08T15:11:00.3520206Z  * [new branch]          fix/launchd-backup-uri-recovery -> origin/fix/launchd-backup-uri-recovery
+2026-12-08T15:11:00.3520892Z  * [new branch]          fix/launchd-evidence-followup -> origin/fix/launchd-evidence-followup
+2026-12-08T15:11:00.3521562Z  * [new branch]          fix/launchd-forward-repair-944 -> origin/fix/launchd-forward-repair-944
+2026-12-08T15:11:00.3522235Z  * [new branch]          fix/launchd-independent-backup -> origin/fix/launchd-independent-backup
+2026-12-08T15:11:00.3522907Z  * [new branch]          fix/list-watch-request-schema -> origin/fix/list-watch-request-schema
+2026-12-08T15:11:00.3523687Z  * [new branch]          fix/llm-retry-spec-drift-and-badge-grammar -> origin/fix/llm-retry-spec-drift-and-badge-grammar
+2026-12-08T15:11:00.3524495Z  * [new branch]          fix/macos-close-descriptor-clippy -> origin/fix/macos-close-descriptor-clippy
+2026-12-08T15:11:00.3525382Z  * [new branch]          fix/macos-mem-cap-and-browser-timeout-diagnostics -> origin/fix/macos-mem-cap-and-browser-timeout-diagnostics
+2026-12-08T15:11:00.3526247Z  * [new branch]          fix/macos-signed-chrome-discovery -> origin/fix/macos-signed-chrome-discovery
+2026-12-08T15:11:00.3526995Z  * [new branch]          fix/mcp-oauth-as-metadata-fallback -> origin/fix/mcp-oauth-as-metadata-fallback
+2026-12-08T15:11:00.3527734Z  * [new branch]          fix/mcp-oauth-slack-and-status-ui -> origin/fix/mcp-oauth-slack-and-status-ui
+2026-12-08T15:11:00.3528471Z  * [new branch]          fix/migration-119-child-fk-indexes -> origin/fix/migration-119-child-fk-indexes
+2026-12-08T15:11:00.3529319Z  * [new branch]          fix/mobile-expanded-tool-spacing -> origin/fix/mobile-expanded-tool-spacing
+2026-12-08T15:11:00.3530074Z  * [new branch]          fix/mobile-web-continuation-liveness -> origin/fix/mobile-web-continuation-liveness
+2026-12-08T15:11:00.3530964Z  * [new branch]          fix/overload-postmerge-boundaries -> origin/fix/overload-postmerge-boundaries
+2026-12-08T15:11:00.3531761Z  * [new branch]          fix/p0-openai-empty-completed-response -> origin/fix/p0-openai-empty-completed-response
+2026-12-08T15:11:00.3532579Z  * [new branch]          fix/p0-openai-empty-message-companion -> origin/fix/p0-openai-empty-message-companion
+2026-12-08T15:11:00.3533376Z  * [new branch]          fix/p0-openai-message-only-quiet-turn -> origin/fix/p0-openai-message-only-quiet-turn
+2026-12-08T15:11:00.3534170Z  * [new branch]          fix/persist-auth-sessions -> origin/fix/persist-auth-sessions
+2026-12-08T15:11:00.3534785Z  * [new branch]          fix/pr-feedback-thread-ids -> origin/fix/pr-feedback-thread-ids
+2026-12-08T15:11:00.3535490Z  * [new branch]          fix/prepare-main-headless-acceptance -> origin/fix/prepare-main-headless-acceptance
+2026-12-08T15:11:00.3536227Z  * [new branch]          fix/prepared-current-schema-128 -> origin/fix/prepared-current-schema-128
+2026-12-08T15:11:00.3536901Z  * [new branch]          fix/prepared-schema-114-941 -> origin/fix/prepared-schema-114-941
+2026-12-08T15:11:00.3537663Z  * [new branch]          fix/process-inspector-test-microtask-drain -> origin/fix/process-inspector-test-microtask-drain
+2026-12-08T15:11:00.3538487Z  * [new branch]          fix/prod-deploy-auth-preconditions -> origin/fix/prod-deploy-auth-preconditions
+2026-12-08T15:11:00.3539378Z  * [new branch]          fix/product-conversation-actions -> origin/fix/product-conversation-actions
+2026-12-08T15:11:00.3540128Z  * [new branch]          fix/product-conversation-mobile-row -> origin/fix/product-conversation-mobile-row
+2026-12-08T15:11:00.3540897Z  * [new branch]          fix/product-list-production-cascade -> origin/fix/product-list-production-cascade
+2026-12-08T15:11:00.3541790Z  * [new branch]          fix/productconversation-mobile-transcript-layout -> origin/fix/productconversation-mobile-transcript-layout
+2026-12-08T15:11:00.3542739Z  * [new branch]          fix/productconversation-post-merge-review -> origin/fix/productconversation-post-merge-review
+2026-12-08T15:11:00.3543734Z  * [new branch]          fix/prompt-tail-statement-shape -> origin/fix/prompt-tail-statement-shape
+2026-12-08T15:11:00.3544501Z  * [new branch]          fix/provenance-source-call-navigation -> origin/fix/provenance-source-call-navigation
+2026-12-08T15:11:00.3545232Z  * [new branch]          fix/pty-descriptor-isolation -> origin/fix/pty-descriptor-isolation
+2026-12-08T15:11:00.3545849Z  * [new branch]          fix/public-literal-chat -> origin/fix/public-literal-chat
+2026-12-08T15:11:00.3546457Z  * [new branch]          fix/publish-frozen-ember-rc7 -> origin/fix/publish-frozen-ember-rc7
+2026-12-08T15:11:00.3547107Z  * [new branch]          fix/pwa-top-edge-compositing -> origin/fix/pwa-top-edge-compositing
+2026-12-08T15:11:00.3547785Z  * [new branch]          fix/pwa-top-safe-area-hit-target -> origin/fix/pwa-top-safe-area-hit-target
+2026-12-08T15:11:00.3548450Z  * [new branch]          fix/rc2-native-qa-isolation -> origin/fix/rc2-native-qa-isolation
+2026-12-08T15:11:00.3549332Z  * [new branch]          fix/rc2-retry-publication-gate -> origin/fix/rc2-retry-publication-gate
+2026-12-08T15:11:00.3550026Z  * [new branch]          fix/release-install-rust-targets -> origin/fix/release-install-rust-targets
+2026-12-08T15:11:00.3550726Z  * [new branch]          fix/release-schema-114-protected -> origin/fix/release-schema-114-protected
+2026-12-08T15:11:00.3551390Z  * [new branch]          fix/rename-operation-schema -> origin/fix/rename-operation-schema
+2026-12-08T15:11:00.3552129Z  * [new branch]          fix/repository-guidance-turn-stability -> origin/fix/repository-guidance-turn-stability
+2026-12-08T15:11:00.3553009Z  * [new branch]          fix/restore-launchd-pre-disruption-validator -> origin/fix/restore-launchd-pre-disruption-validator
+2026-12-08T15:11:00.3553824Z  * [new branch]          fix/review-exit-reading-position -> origin/fix/review-exit-reading-position
+2026-12-08T15:11:00.3554649Z  * [new branch]          fix/review-stale-interactions -> origin/fix/review-stale-interactions
+2026-12-08T15:11:00.3555417Z  * [new branch]          fix/saved-winner-automatic-recovery -> origin/fix/saved-winner-automatic-recovery
+2026-12-08T15:11:00.3556187Z  * [new branch]          fix/self-goal-checkpoint-separation -> origin/fix/self-goal-checkpoint-separation
+2026-12-08T15:11:00.3556951Z  * [new branch]          fix/settled-qualification-readiness -> origin/fix/settled-qualification-readiness
+2026-12-08T15:11:00.3557707Z  * [new branch]          fix/settled-reading-content-anchor -> origin/fix/settled-reading-content-anchor
+2026-12-08T15:11:00.3558443Z  * [new branch]          fix/sidebar-active-conv-on-create -> origin/fix/sidebar-active-conv-on-create
+2026-12-08T15:11:00.3560428Z  * [new branch]          fix/sidebar-image-clickable -> origin/fix/sidebar-image-clickable
+2026-12-08T15:11:00.3561539Z  * [new branch]          fix/sidebar-list-hydration -> origin/fix/sidebar-list-hydration
+2026-12-08T15:11:00.3562310Z  * [new branch]          fix/sidebar-visual-density -> origin/fix/sidebar-visual-density
+2026-12-08T15:11:00.3562992Z  * [new branch]          fix/skill-catalog-turn-stability -> origin/fix/skill-catalog-turn-stability
+2026-12-08T15:11:00.3563696Z  * [new branch]          fix/slack-single-trigger-emoji -> origin/fix/slack-single-trigger-emoji
+2026-12-08T15:11:00.3564334Z  * [new branch]          fix/sqlite-cancelled-read -> origin/fix/sqlite-cancelled-read
+2026-12-08T15:11:00.3565060Z  * [new branch]          fix/stable-finalization-message-chrome -> origin/fix/stable-finalization-message-chrome
+2026-12-08T15:11:00.3565866Z  * [new branch]          fix/startup-regression-input-origins -> origin/fix/startup-regression-input-origins
+2026-12-08T15:11:00.3566631Z  * [new branch]          fix/startup-terminal-recovery-ack -> origin/fix/startup-terminal-recovery-ack
+2026-12-08T15:11:00.3567329Z  * [new branch]          fix/stream-backup-equivalence -> origin/fix/stream-backup-equivalence
+2026-12-08T15:11:00.3568217Z  * [new branch]          fix/streaming-fence-property -> origin/fix/streaming-fence-property
+2026-12-08T15:11:00.3569302Z  * [new branch]          fix/subagent-branch-mode-work-spawning -> origin/fix/subagent-branch-mode-work-spawning
+2026-12-08T15:11:00.3570094Z  * [new branch]          fix/subagent-task-model-display -> origin/fix/subagent-task-model-display
+2026-12-08T15:11:00.3570735Z  * [new branch]          fix/sync-derivation-sweep -> origin/fix/sync-derivation-sweep
+2026-12-08T15:11:00.3571376Z  * [new branch]          fix/systemd-schema-65-protected -> origin/fix/systemd-schema-65-protected
+2026-12-08T15:11:00.3572232Z  * [new branch]          fix/task-99003-conversation-action-tool-contracts -> origin/fix/task-99003-conversation-action-tool-contracts
+2026-12-08T15:11:00.3573113Z  * [new branch]          fix/task-handoff-conversation-name -> origin/fix/task-handoff-conversation-name
+2026-12-08T15:11:00.3573980Z  * [new branch]          fix/terminal-cleanup-source-preservation-final -> origin/fix/terminal-cleanup-source-preservation-final
+2026-12-08T15:11:00.3574870Z  * [new branch]          fix/terminal-osc52-webkit-clipboard -> origin/fix/terminal-osc52-webkit-clipboard
+2026-12-08T15:11:00.3575619Z  * [new branch]          fix/test-git-environment-isolation -> origin/fix/test-git-environment-isolation
+2026-12-08T15:11:00.3576339Z  * [new branch]          fix/transcript-continuity-links -> origin/fix/transcript-continuity-links
+2026-12-08T15:11:00.3577033Z  * [new branch]          fix/transcript-fixture-opening -> origin/fix/transcript-fixture-opening
+2026-12-08T15:11:00.3577737Z  * [new branch]          fix/transcript-touch-release-a469 -> origin/fix/transcript-touch-release-a469
+2026-12-08T15:11:00.3578445Z  * [new branch]          fix/typed-conversation-citation -> origin/fix/typed-conversation-citation
+2026-12-08T15:11:00.3579327Z  * [new branch]          fix/usage-hide-zero-cache-write -> origin/fix/usage-hide-zero-cache-write
+2026-12-08T15:11:00.3580012Z  * [new branch]          fix/vitest-iframe-network-flake -> origin/fix/vitest-iframe-network-flake
+2026-12-08T15:11:00.3580839Z  * [new branch]          fix/worktree-create-rollback -> origin/fix/worktree-create-rollback
+2026-12-08T15:11:00.3581576Z  * [new branch]          fixture/mobile-table-preview-7a42b66 -> origin/fixture/mobile-table-preview-7a42b66
+2026-12-08T15:11:00.3582277Z  * [new branch]          goals-975-db-substrate-a52 -> origin/goals-975-db-substrate-a52
+2026-12-08T15:11:00.3582882Z  * [new branch]          goals-975-domain-types-a52 -> origin/goals-975-domain-types-a52
+2026-12-08T15:11:00.3583574Z  * [new branch]          goals-975-schema-lineage-prereq-a52 -> origin/goals-975-schema-lineage-prereq-a52
+2026-12-08T15:11:00.3584282Z  * [new branch]          goals-988-local-db-writer-a52 -> origin/goals-988-local-db-writer-a52
+2026-12-08T15:11:00.3584922Z  * [new branch]          goals-991-narrow-production -> origin/goals-991-narrow-production
+2026-12-08T15:11:00.3585512Z  * [new branch]          goals-991-on-main-b623  -> origin/goals-991-on-main-b623
+2026-12-08T15:11:00.3586097Z  * [new branch]          goals-local-api-after-989 -> origin/goals-local-api-after-989
+2026-12-08T15:11:00.3586782Z  * [new branch]          goals-report-checkpoint-after-988 -> origin/goals-report-checkpoint-after-988
+2026-12-08T15:11:00.3587485Z  * [new branch]          goals/integration-0ff50891-q1 -> origin/goals/integration-0ff50891-q1
+2026-12-08T15:11:00.3588189Z  * [new branch]          goals/integration-d0c-d9-source-a52 -> origin/goals/integration-d0c-d9-source-a52
+2026-12-08T15:11:00.3589093Z  * [new branch]          goals/local-db-writer-20261027 -> origin/goals/local-db-writer-20261027
+2026-12-08T15:11:00.3589811Z  * [new branch]          hotfix/0.8.1-rustls-crypto-provider -> origin/hotfix/0.8.1-rustls-crypto-provider
+2026-12-08T15:11:00.3590561Z  * [new branch]          hotfix/compact-new-location-picker -> origin/hotfix/compact-new-location-picker
+2026-12-08T15:11:00.3591440Z  * [new branch]          hotfix/productconversation-conversation-first-ui -> origin/hotfix/productconversation-conversation-first-ui
+2026-12-08T15:11:00.3592424Z  * [new branch]          hotfix/rustls-crypto-provider -> origin/hotfix/rustls-crypto-provider
+2026-12-08T15:11:00.3593169Z  * [new branch]          hotfix/rustls-provider-error-handling -> origin/hotfix/rustls-provider-error-handling
+2026-12-08T15:11:00.3594010Z  * [new branch]          instrument-client-conversation-readiness -> origin/instrument-client-conversation-readiness
+2026-12-08T15:11:00.3594829Z  * [new branch]          instrument-sqlite-read-attribution -> origin/instrument-sqlite-read-attribution
+2026-12-08T15:11:00.3595566Z  * [new branch]          integrate/generic-forward-updater -> origin/integrate/generic-forward-updater
+2026-12-08T15:11:00.3596346Z  * [new branch]          integration/durable-workflows-reference -> origin/integration/durable-workflows-reference
+2026-12-08T15:11:00.3597193Z  * [new branch]          integration/pr764-close-retirement-devmbp -> origin/integration/pr764-close-retirement-devmbp
+2026-12-08T15:11:00.3598076Z  * [new branch]          integration/pr764-close-retirement-recovery -> origin/integration/pr764-close-retirement-recovery
+2026-12-08T15:11:00.3599067Z  * [new branch]          integration/v013-history-current-main -> origin/integration/v013-history-current-main
+2026-12-08T15:11:00.3599905Z  * [new branch]          investigate-prod-conversation-connect-lag -> origin/investigate-prod-conversation-connect-lag
+2026-12-08T15:11:00.3600731Z  * [new branch]          investigate/annotation-overlay-idle -> origin/investigate/annotation-overlay-idle
+2026-12-08T15:11:00.3601432Z  * [new branch]          investigate/background-focus -> origin/investigate/background-focus
+2026-12-08T15:11:00.3601982Z  * [new branch]          main                    -> origin/main
+2026-12-08T15:11:00.3602519Z  * [new branch]          model-request-name-boundary -> origin/model-request-name-boundary
+2026-12-08T15:11:00.3603113Z  * [new branch]          modern-seed-fixtures    -> origin/modern-seed-fixtures
+2026-12-08T15:11:00.3603847Z  * [new branch]          p0-llm-request-hang-watchdog -> origin/p0-llm-request-hang-watchdog
+2026-12-08T15:11:00.3604542Z  * [new branch]          perf/conversation-load-benchmark -> origin/perf/conversation-load-benchmark
+2026-12-08T15:11:00.3605257Z  * [new branch]          perf/product-page-late-hydration -> origin/perf/product-page-late-hydration
+2026-12-08T15:11:00.3605961Z  * [new branch]          perf/scoped-conversation-search -> origin/perf/scoped-conversation-search
+2026-12-08T15:11:00.3606654Z  * [new branch]          plan/ember-tracking-consistency -> origin/plan/ember-tracking-consistency
+2026-12-08T15:11:00.3607229Z  * [new branch]          pr/990                  -> origin/pr/990
+2026-12-08T15:11:00.3607788Z  * [new branch]          prep/pr764-linux-proc-relevance -> origin/prep/pr764-linux-proc-relevance
+2026-12-08T15:11:00.3608484Z  * [new branch]          prepare/exact-f16-stock-admission -> origin/prepare/exact-f16-stock-admission
+2026-12-08T15:11:00.3609439Z  * [new branch]          qualification/bash-shutdown-owned-handles -> origin/qualification/bash-shutdown-owned-handles
+2026-12-08T15:11:00.3610260Z  * [new branch]          qualification/cancellation-98021-once -> origin/qualification/cancellation-98021-once
+2026-12-08T15:11:00.3611061Z  * [new branch]          qualification/cancellation-98021-round2 -> origin/qualification/cancellation-98021-round2
+2026-12-08T15:11:00.3611903Z  * [new branch]          qualification/continuation-opening-codegen -> origin/qualification/continuation-opening-codegen
+2026-12-08T15:11:00.3612793Z  * [new branch]          qualification/continuous-history-realserver -> origin/qualification/continuous-history-realserver
+2026-12-08T15:11:00.3613672Z  * [new branch]          qualification/current-task-observation-2702 -> origin/qualification/current-task-observation-2702
+2026-12-08T15:11:00.3614505Z  * [new branch]          qualification/full-message-serial-once -> origin/qualification/full-message-serial-once
+2026-12-08T15:11:00.3615420Z  * [new branch]          qualification/history-bfcache-once -> origin/qualification/history-bfcache-once
+2026-12-08T15:11:00.3616165Z  * [new branch]          qualification/history-geometry-once -> origin/qualification/history-geometry-once
+2026-12-08T15:11:00.3616973Z  * [new branch]          qualification/history-joint-source-06156cc -> origin/qualification/history-joint-source-06156cc
+2026-12-08T15:11:00.3617859Z  * [new branch]          qualification/history-joint-source-0f6b75cfc -> origin/qualification/history-joint-source-0f6b75cfc
+2026-12-08T15:11:00.3618852Z  * [new branch]          qualification/history-joint-source-194e42b -> origin/qualification/history-joint-source-194e42b
+2026-12-08T15:11:00.3619735Z  * [new branch]          qualification/history-joint-source-1adc16f50 -> origin/qualification/history-joint-source-1adc16f50
+2026-12-08T15:11:00.3620611Z  * [new branch]          qualification/history-joint-source-1ef9a57 -> origin/qualification/history-joint-source-1ef9a57
+2026-12-08T15:11:00.3621500Z  * [new branch]          qualification/history-joint-source-26d40cb8d -> origin/qualification/history-joint-source-26d40cb8d
+2026-12-08T15:11:00.3622391Z  * [new branch]          qualification/history-joint-source-2ad41de0b -> origin/qualification/history-joint-source-2ad41de0b
+2026-12-08T15:11:00.3623277Z  * [new branch]          qualification/history-joint-source-2f57bd1 -> origin/qualification/history-joint-source-2f57bd1
+2026-12-08T15:11:00.3624158Z  * [new branch]          qualification/history-joint-source-302a3733e -> origin/qualification/history-joint-source-302a3733e
+2026-12-08T15:11:00.3625037Z  * [new branch]          qualification/history-joint-source-35f7cfbc8 -> origin/qualification/history-joint-source-35f7cfbc8
+2026-12-08T15:11:00.3625917Z  * [new branch]          qualification/history-joint-source-4d57df17 -> origin/qualification/history-joint-source-4d57df17
+2026-12-08T15:11:00.3626780Z  * [new branch]          qualification/history-joint-source-4e615ea -> origin/qualification/history-joint-source-4e615ea
+2026-12-08T15:11:00.3627829Z  * [new branch]          qualification/history-joint-source-52ec18b65 -> origin/qualification/history-joint-source-52ec18b65
+2026-12-08T15:11:00.3628937Z  * [new branch]          qualification/history-joint-source-6bf41ee6 -> origin/qualification/history-joint-source-6bf41ee6
+2026-12-08T15:11:00.3629830Z  * [new branch]          qualification/history-joint-source-77ab7a4 -> origin/qualification/history-joint-source-77ab7a4
+2026-12-08T15:11:00.3630684Z  * [new branch]          qualification/history-joint-source-78f5a75 -> origin/qualification/history-joint-source-78f5a75
+2026-12-08T15:11:00.3631550Z  * [new branch]          qualification/history-joint-source-7906d436d -> origin/qualification/history-joint-source-7906d436d
+2026-12-08T15:11:00.3632424Z  * [new branch]          qualification/history-joint-source-7a36dd2 -> origin/qualification/history-joint-source-7a36dd2
+2026-12-08T15:11:00.3633294Z  * [new branch]          qualification/history-joint-source-7d17bd70 -> origin/qualification/history-joint-source-7d17bd70
+2026-12-08T15:11:00.3634163Z  * [new branch]          qualification/history-joint-source-89a9e8e -> origin/qualification/history-joint-source-89a9e8e
+2026-12-08T15:11:00.3635035Z  * [new branch]          qualification/history-joint-source-8e70ef0d -> origin/qualification/history-joint-source-8e70ef0d
+2026-12-08T15:11:00.3635898Z  * [new branch]          qualification/history-joint-source-9782694 -> origin/qualification/history-joint-source-9782694
+2026-12-08T15:11:00.3636753Z  * [new branch]          qualification/history-joint-source-9ee218d4 -> origin/qualification/history-joint-source-9ee218d4
+2026-12-08T15:11:00.3637632Z  * [new branch]          qualification/history-joint-source-a236ea6eb -> origin/qualification/history-joint-source-a236ea6eb
+2026-12-08T15:11:00.3638507Z  * [new branch]          qualification/history-joint-source-a57b23bc -> origin/qualification/history-joint-source-a57b23bc
+2026-12-08T15:11:00.3639488Z  * [new branch]          qualification/history-joint-source-a7b39c0 -> origin/qualification/history-joint-source-a7b39c0
+2026-12-08T15:11:00.3640504Z  * [new branch]          qualification/history-joint-source-a9c39df6 -> origin/qualification/history-joint-source-a9c39df6
+2026-12-08T15:11:00.3641388Z  * [new branch]          qualification/history-joint-source-aac4d9f05 -> origin/qualification/history-joint-source-aac4d9f05
+2026-12-08T15:11:00.3642265Z  * [new branch]          qualification/history-joint-source-ae5c1c06 -> origin/qualification/history-joint-source-ae5c1c06
+2026-12-08T15:11:00.3643131Z  * [new branch]          qualification/history-joint-source-aff5126e -> origin/qualification/history-joint-source-aff5126e
+2026-12-08T15:11:00.3643994Z  * [new branch]          qualification/history-joint-source-b104ccfb -> origin/qualification/history-joint-source-b104ccfb
+2026-12-08T15:11:00.3644860Z  * [new branch]          qualification/history-joint-source-b778a86c -> origin/qualification/history-joint-source-b778a86c
+2026-12-08T15:11:00.3645755Z  * [new branch]          qualification/history-joint-source-be66e447 -> origin/qualification/history-joint-source-be66e447
+2026-12-08T15:11:00.3646638Z  * [new branch]          qualification/history-joint-source-c115db652 -> origin/qualification/history-joint-source-c115db652
+2026-12-08T15:11:00.3647524Z  * [new branch]          qualification/history-joint-source-c2344bc13 -> origin/qualification/history-joint-source-c2344bc13
+2026-12-08T15:11:00.3648400Z  * [new branch]          qualification/history-joint-source-c466cfb -> origin/qualification/history-joint-source-c466cfb
+2026-12-08T15:11:00.3649458Z  * [new branch]          qualification/history-joint-source-cdcbc6e10 -> origin/qualification/history-joint-source-cdcbc6e10
+2026-12-08T15:11:00.3650335Z  * [new branch]          qualification/history-joint-source-d9f46a5 -> origin/qualification/history-joint-source-d9f46a5
+2026-12-08T15:11:00.3651200Z  * [new branch]          qualification/history-joint-source-debe253 -> origin/qualification/history-joint-source-debe253
+2026-12-08T15:11:00.3652212Z  * [new branch]          qualification/history-joint-source-e34ff8b8 -> origin/qualification/history-joint-source-e34ff8b8
+2026-12-08T15:11:00.3653108Z  * [new branch]          qualification/history-joint-source-e494c38 -> origin/qualification/history-joint-source-e494c38
+2026-12-08T15:11:00.3653966Z  * [new branch]          qualification/history-joint-source-ea2d362 -> origin/qualification/history-joint-source-ea2d362
+2026-12-08T15:11:00.3654834Z  * [new branch]          qualification/history-joint-source-ec710d654 -> origin/qualification/history-joint-source-ec710d654
+2026-12-08T15:11:00.3655763Z  * [new branch]          qualification/history-joint-source-f16afb22 -> origin/qualification/history-joint-source-f16afb22
+2026-12-08T15:11:00.3656650Z  * [new branch]          qualification/history-joint-source-f542a268f -> origin/qualification/history-joint-source-f542a268f
+2026-12-08T15:11:00.3657523Z  * [new branch]          qualification/history-joint-source-f9355ad -> origin/qualification/history-joint-source-f9355ad
+2026-12-08T15:11:00.3680559Z  * [new branch]          qualification/history-joint-source-fc39f4403 -> origin/qualification/history-joint-source-fc39f4403
+2026-12-08T15:11:00.3681639Z  * [new branch]          qualification/history-keepalive-native-probe -> origin/qualification/history-keepalive-native-probe
+2026-12-08T15:11:00.3682540Z  * [new branch]          qualification/history-macos-owned-child -> origin/qualification/history-macos-owned-child
+2026-12-08T15:11:00.3683414Z  * [new branch]          qualification/history-observation-projection -> origin/qualification/history-observation-projection
+2026-12-08T15:11:00.3684311Z  * [new branch]          qualification/history-shared-snapshot-tests -> origin/qualification/history-shared-snapshot-tests
+2026-12-08T15:11:00.3685138Z  * [new branch]          qualify-coordinator-owner-handoffs -> origin/qualify-coordinator-owner-handoffs
+2026-12-08T15:11:00.3685827Z  * [new branch]          qualify/backup-python3131 -> origin/qualify/backup-python3131
+2026-12-08T15:11:00.3686793Z  * [new branch]          qualify/gix-close-history-70004 -> origin/qualify/gix-close-history-70004
+2026-12-08T15:11:00.3687485Z  * [new branch]          qualify/systemd-prefix65-to201 -> origin/qualify/systemd-prefix65-to201
+2026-12-08T15:11:00.3688218Z  * [new branch]          recovery-53003-wake-race-reduction -> origin/recovery-53003-wake-race-reduction
+2026-12-08T15:11:00.3689202Z  * [new branch]          recovery/pr797-pre-restart-rca-20260930 -> origin/recovery/pr797-pre-restart-rca-20260930
+2026-12-08T15:11:00.3689982Z  * [new branch]          refactor-consolidate-llm-strings -> origin/refactor-consolidate-llm-strings
+2026-12-08T15:11:00.3690817Z  * [new branch]          refactor-narrow-durable-compaction-recovery -> origin/refactor-narrow-durable-compaction-recovery
+2026-12-08T15:11:00.3691684Z  * [new branch]          refactor-openai-role-typed-messages -> origin/refactor-openai-role-typed-messages
+2026-12-08T15:11:00.3692430Z  * [new branch]          refactor/git-lifecycle-do-less -> origin/refactor/git-lifecycle-do-less
+2026-12-08T15:11:00.3693090Z  * [new branch]          refactor/remove-durable-wake -> origin/refactor/remove-durable-wake
+2026-12-08T15:11:00.3693758Z  * [new branch]          refactor/virtuoso-migration-task -> origin/refactor/virtuoso-migration-task
+2026-12-08T15:11:00.3694351Z  * [new branch]          refinement2             -> origin/refinement2
+2026-12-08T15:11:00.3694830Z  * [new branch]          release/0.8.0           -> origin/release/0.8.0
+2026-12-08T15:11:00.3695548Z  * [new branch]          release/coordinator-continue-existing-context -> origin/release/coordinator-continue-existing-context
+2026-12-08T15:11:00.3696284Z  * [new branch]          release/frozen-rc5      -> origin/release/frozen-rc5
+2026-12-08T15:11:00.3696800Z  * [new branch]          release/frozen-rc6      -> origin/release/frozen-rc6
+2026-12-08T15:11:00.3697380Z  * [new branch]          release/frozen-rc6-controller -> origin/release/frozen-rc6-controller
+2026-12-08T15:11:00.3698104Z  * [new branch]          release/frozen-rc7      -> origin/release/frozen-rc7
+2026-12-08T15:11:00.3698654Z  * [new branch]          release/rc3-preparation -> origin/release/rc3-preparation
+2026-12-08T15:11:00.3699340Z  * [new branch]          release/rc4-preparation -> origin/release/rc4-preparation
+2026-12-08T15:11:00.3699886Z  * [new branch]          release/v0.13.0-rc.2    -> origin/release/v0.13.0-rc.2
+2026-12-08T15:11:00.3700412Z  * [new branch]          release/v0.13.0-rc.3    -> origin/release/v0.13.0-rc.3
+2026-12-08T15:11:00.3701297Z  * [new branch]          restore-phoenix-adversarial-review-skill -> origin/restore-phoenix-adversarial-review-skill
+2026-12-08T15:11:00.3702118Z  * [new branch]          review/pr1076-annotation-tightening -> origin/review/pr1076-annotation-tightening
+2026-12-08T15:11:00.3702754Z  * [new branch]          sopell/hotfix-task      -> origin/sopell/hotfix-task
+2026-12-08T15:11:00.3703380Z  * [new branch]          spec/unified-durable-workflows -> origin/spec/unified-durable-workflows
+2026-12-08T15:11:00.3704008Z  * [new branch]          specs/history-open-cost -> origin/specs/history-open-cost
+2026-12-08T15:11:00.3704674Z  * [new branch]          specs/predecessor-transcript-recall -> origin/specs/predecessor-transcript-recall
+2026-12-08T15:11:00.3705464Z  * [new branch]          task-00000-scroll-wide-markdown-tables -> origin/task-00000-scroll-wide-markdown-tables
+2026-12-08T15:11:00.3706411Z  * [new branch]          task-00001-introduce-work-scope-bash-watch-foundation -> origin/task-00001-introduce-work-scope-bash-watch-foundation
+2026-12-08T15:11:00.3707295Z  * [new branch]          task-00001-link-host-phoenix-env -> origin/task-00001-link-host-phoenix-env
+2026-12-08T15:11:00.3708195Z  * [new branch]          task-00004-latest-llm-message-expanded-in-compact-mode -> origin/task-00004-latest-llm-message-expanded-in-compact-mode
+2026-12-08T15:11:00.3709332Z  * [new branch]          task-01001-rebase-current-branch-origin-main -> origin/task-01001-rebase-current-branch-origin-main
+2026-12-08T15:11:00.3710280Z  * [new branch]          task-01001-steering-messages -> origin/task-01001-steering-messages
+2026-12-08T15:11:00.3710994Z  * [new branch]          task-01005-stabilize-prod-deploy-e2e -> origin/task-01005-stabilize-prod-deploy-e2e
+2026-12-08T15:11:00.3711897Z  * [new branch]          task-02698-mobile-chain-awareness-sequential-slugs -> origin/task-02698-mobile-chain-awareness-sequential-slugs
+2026-12-08T15:11:00.3712820Z  * [new branch]          task-02700-file-tree-reveal-active-file -> origin/task-02700-file-tree-reveal-active-file
+2026-12-08T15:11:00.3713630Z  * [new branch]          task-02703-smooth-conversation-sidebar -> origin/task-02703-smooth-conversation-sidebar
+2026-12-08T15:11:00.3714493Z  * [new branch]          task-02709-bash-tool-agent-ux-pit-of-success -> origin/task-02709-bash-tool-agent-ux-pit-of-success
+2026-12-08T15:11:00.3715379Z  * [new branch]          task-02709-fix-evict-runtime-sse-stranding -> origin/task-02709-fix-evict-runtime-sse-stranding
+2026-12-08T15:11:00.3716342Z  * [new branch]          task-02709-reorg-into-cargo-workspace-under-crates -> origin/task-02709-reorg-into-cargo-workspace-under-crates
+2026-12-08T15:11:00.3717317Z  * [new branch]          task-02719-image-viewer-pinch-zoom-fullscreen -> origin/task-02719-image-viewer-pinch-zoom-fullscreen
+2026-12-08T15:11:00.3718252Z  * [new branch]          task-02720-preserve-grounding-panel-position -> origin/task-02720-preserve-grounding-panel-position
+2026-12-08T15:11:00.3719309Z  * [new branch]          task-02721-render-conversation-markdown-images -> origin/task-02721-render-conversation-markdown-images
+2026-12-08T15:11:00.3720243Z  * [new branch]          task-02722-compact-mobile-conversation-chrome -> origin/task-02722-compact-mobile-conversation-chrome
+2026-12-08T15:11:00.3721169Z  * [new branch]          task-03005-intercepted-tool-error-back-to-llm -> origin/task-03005-intercepted-tool-error-back-to-llm
+2026-12-08T15:11:00.3722286Z  * [new branch]          task-04002-render-skill-invocations-as-user-messages -> origin/task-04002-render-skill-invocations-as-user-messages
+2026-12-08T15:11:00.3723316Z  * [new branch]          task-04003-fix-mobile-message-header-copy-layout -> origin/task-04003-fix-mobile-message-header-copy-layout
+2026-12-08T15:11:00.3724381Z  * [new branch]          task-04005-fixture-harness-implementation-brief-18268ebd -> origin/task-04005-fixture-harness-implementation-brief-18268ebd
+2026-12-08T15:11:00.3725390Z  * [new branch]          task-04012-pr727-ownership-conflict-rust-ci -> origin/task-04012-pr727-ownership-conflict-rust-ci
+2026-12-08T15:11:00.3726199Z  * [new branch]          task-05001-browser-live-view-panel -> origin/task-05001-browser-live-view-panel
+2026-12-08T15:11:00.3726998Z  * [new branch]          task-06001-fix-context-exhausted-dot-color -> origin/task-06001-fix-context-exhausted-dot-color
+2026-12-08T15:11:00.3727902Z  * [new branch]          task-06002-auto-continue-on-context-exhausted -> origin/task-06002-auto-continue-on-context-exhausted
+2026-12-08T15:11:00.3728985Z  * [new branch]          task-06003-cleanup-stale-p1-task-queue -> origin/task-06003-cleanup-stale-p1-task-queue
+2026-12-08T15:11:00.3729875Z  * [new branch]          task-06004-fix-ios-conversation-scroll-yank -> origin/task-06004-fix-ios-conversation-scroll-yank
+2026-12-08T15:11:00.3730745Z  * [new branch]          task-06006-actionable-global-coordinator -> origin/task-06006-actionable-global-coordinator
+2026-12-08T15:11:00.3731699Z  * [new branch]          task-07001-simplify-scoped-sse-connection-ownership -> origin/task-07001-simplify-scoped-sse-connection-ownership
+2026-12-08T15:11:00.3732558Z  * [new branch]          task-07003-about-disk-worktrees -> origin/task-07003-about-disk-worktrees
+2026-12-08T15:11:00.3733314Z  * [new branch]          task-07004-about-disk-drilldown-actions -> origin/task-07004-about-disk-drilldown-actions
+2026-12-08T15:11:00.3734242Z  * [new branch]          task-07005-restore-file-tree-single-adornment-slot -> origin/task-07005-restore-file-tree-single-adornment-slot
+2026-12-08T15:11:00.3735342Z  * [new branch]          task-07006-reconcile-stale-accepted-messages -> origin/task-07006-reconcile-stale-accepted-messages
+2026-12-08T15:11:00.3736311Z  * [new branch]          task-08686-spec-fix-pending-message-reconciliation -> origin/task-08686-spec-fix-pending-message-reconciliation
+2026-12-08T15:11:00.3737300Z  * [new branch]          task-08689-collapse-completed-chains-by-default -> origin/task-08689-collapse-completed-chains-by-default
+2026-12-08T15:11:00.3738176Z  * [new branch]          task-08690-launchd-socket-activation -> origin/task-08690-launchd-socket-activation
+2026-12-08T15:11:00.3739155Z  * [new branch]          task-08698-flaky-credential-helper-status-race -> origin/task-08698-flaky-credential-helper-status-race
+2026-12-08T15:11:00.3740128Z  * [new branch]          task-08699-fix-ci-gating-and-main-failure-issues -> origin/task-08699-fix-ci-gating-and-main-failure-issues
+2026-12-08T15:11:00.3741127Z  * [new branch]          task-08700-replace-global-recall-with-coordinator -> origin/task-08700-replace-global-recall-with-coordinator
+2026-12-08T15:11:00.3741979Z  * [new branch]          task-09001-tmux-continuation-gap -> origin/task-09001-tmux-continuation-gap
+2026-12-08T15:11:00.3742700Z  * [new branch]          task-09004-react-ui-perf-followups -> origin/task-09004-react-ui-perf-followups
+2026-12-08T15:11:00.3743503Z  * [new branch]          task-09005-split-no-pr-workactions-cleanup -> origin/task-09005-split-no-pr-workactions-cleanup
+2026-12-08T15:11:00.3744446Z  * [new branch]          task-09006-make-repository-lock-test-deterministic -> origin/task-09006-make-repository-lock-test-deterministic
+2026-12-08T15:11:00.3745310Z  * [new branch]          task-10001-coordinator-chat-only -> origin/task-10001-coordinator-chat-only
+2026-12-08T15:11:00.3746033Z  * [new branch]          task-10003-coordinator-readonly-sql -> origin/task-10003-coordinator-readonly-sql
+2026-12-08T15:11:00.3746853Z  * [new branch]          task-10004-mobile-app-links -> origin/task-10004-mobile-app-links
+2026-12-08T15:11:00.3747596Z  * [new branch]          task-10005-clickable-conversation-refs -> origin/task-10005-clickable-conversation-refs
+2026-12-08T15:11:00.3748490Z  * [new branch]          task-11001-fix-pierre-diff-gutter-note-position -> origin/task-11001-fix-pierre-diff-gutter-note-position
+2026-12-08T15:11:00.3749618Z  * [new branch]          task-11002-fix-pr-feedback-freshness-after-address -> origin/task-11002-fix-pr-feedback-freshness-after-address
+2026-12-08T15:11:00.3750593Z  * [new branch]          task-11003-fix-inverted-meta-viewer-split-drag -> origin/task-11003-fix-inverted-meta-viewer-split-drag
+2026-12-08T15:11:00.3751493Z  * [new branch]          task-12001-coordinator-phoenix-api-skill -> origin/task-12001-coordinator-phoenix-api-skill
+2026-12-08T15:11:00.3752478Z  * [new branch]          task-13154-fix-materialize-branch-dirties-main-checkout -> origin/task-13154-fix-materialize-branch-dirties-main-checkout
+2026-12-08T15:11:00.3753441Z  * [new branch]          task-13155-continuation-auth-recovery -> origin/task-13155-continuation-auth-recovery
+2026-12-08T15:11:00.3754325Z  * [new branch]          task-13169-fix-merged-pr-badge-and-statebar-link -> origin/task-13169-fix-merged-pr-badge-and-statebar-link
+2026-12-08T15:11:00.3755243Z  * [new branch]          task-13170-improve-patch-tool-diagnostics -> origin/task-13170-improve-patch-tool-diagnostics
+2026-12-08T15:11:00.3756142Z  * [new branch]          task-13171-open-message-in-sidepanel -> origin/task-13171-open-message-in-sidepanel
+2026-12-08T15:11:00.3756952Z  * [new branch]          task-14002-allow-parallel-work-subagents -> origin/task-14002-allow-parallel-work-subagents
+2026-12-08T15:11:00.3757818Z  * [new branch]          task-14003-parallel-work-subagent-lifecycle -> origin/task-14003-parallel-work-subagent-lifecycle
+2026-12-08T15:11:00.3758667Z  * [new branch]          task-16001-fix-search-results-collapse -> origin/task-16001-fix-search-results-collapse
+2026-12-08T15:11:00.3759877Z  * [new branch]          task-16002-pr-feedback-freshness-indicator -> origin/task-16002-pr-feedback-freshness-indicator
+2026-12-08T15:11:00.3760789Z  * [new branch]          task-16002-sidebar-reveal-active-conversation -> origin/task-16002-sidebar-reveal-active-conversation
+2026-12-08T15:11:00.3761763Z  * [new branch]          task-17001-coordinate-productconversation-delivery -> origin/task-17001-coordinate-productconversation-delivery
+2026-12-08T15:11:00.3762787Z  * [new branch]          task-17002-persist-first-class-productconversation -> origin/task-17002-persist-first-class-productconversation
+2026-12-08T15:11:00.3763817Z  * [new branch]          task-17003-productconversation-fixture-presentation -> origin/task-17003-productconversation-fixture-presentation
+2026-12-08T15:11:00.3764949Z  * [new branch]          task-17003-productconversation-fixture-presentation-cfab454d -> origin/task-17003-productconversation-fixture-presentation-cfab454d
+2026-12-08T15:11:00.3765993Z  * [new branch]          task-17004-retire-commission-review-tool -> origin/task-17004-retire-commission-review-tool
+2026-12-08T15:11:00.3766993Z  * [new branch]          task-17005-productconversation-bounded-prompt-projection -> origin/task-17005-productconversation-bounded-prompt-projection
+2026-12-08T15:11:00.3767976Z  * [new branch]          task-17009-reduce-bash-input-failures -> origin/task-17009-reduce-bash-input-failures
+2026-12-08T15:11:00.3768980Z  * [new branch]          task-17014-stuck-tool-wait-runtime-recovery -> origin/task-17014-stuck-tool-wait-runtime-recovery
+2026-12-08T15:11:00.3769951Z  * [new branch]          task-18001-explicit-continuation-handoff-workflows -> origin/task-18001-explicit-continuation-handoff-workflows
+2026-12-08T15:11:00.3770946Z  * [new branch]          task-19001-fix-streaming-markdown-nested-fences -> origin/task-19001-fix-streaming-markdown-nested-fences
+2026-12-08T15:11:00.3772014Z  * [new branch]          task-19002-fix-mobile-task-approval-overflow -> origin/task-19002-fix-mobile-task-approval-overflow
+2026-12-08T15:11:00.3772930Z  * [new branch]          task-19003-about-disk-drilldown-and-actions -> origin/task-19003-about-disk-drilldown-and-actions
+2026-12-08T15:11:00.3773882Z  * [new branch]          task-19004-debug-transcript-jitter-duplicate-units -> origin/task-19004-debug-transcript-jitter-duplicate-units
+2026-12-08T15:11:00.3774795Z  * [new branch]          task-19004-style-commission-review-ui -> origin/task-19004-style-commission-review-ui
+2026-12-08T15:11:00.3775567Z  * [new branch]          task-19007-first-class-model-effort -> origin/task-19007-first-class-model-effort
+2026-12-08T15:11:00.3776300Z  * [new branch]          task-19008-compact-tool-call-grid -> origin/task-19008-compact-tool-call-grid
+2026-12-08T15:11:00.3777089Z  * [new branch]          task-20001-restore-generic-work-subagents -> origin/task-20001-restore-generic-work-subagents
+2026-12-08T15:11:00.3778138Z  * [new branch]          task-20002-make-git-and-task-approval-find-flakes-impossible -> origin/task-20002-make-git-and-task-approval-find-flakes-impossible
+2026-12-08T15:11:00.3779168Z  * [new branch]          task-21001-ci-pr-smoke-test -> origin/task-21001-ci-pr-smoke-test
+2026-12-08T15:11:00.3780080Z  * [new branch]          task-21002-production-long-conversation-switch-performance -> origin/task-21002-production-long-conversation-switch-performance
+2026-12-08T15:11:00.3781001Z  * [new branch]          task-21004-add-claude-opus-5-5 -> origin/task-21004-add-claude-opus-5-5
+2026-12-08T15:11:00.3781682Z  * [new branch]          task-21007-add-claude-sonnet-5-5 -> origin/task-21007-add-claude-sonnet-5-5
+2026-12-08T15:11:00.3782325Z  * [new branch]          task-21008-add-gpt-6-1-sol -> origin/task-21008-add-gpt-6-1-sol
+2026-12-08T15:11:00.3783173Z  * [new branch]          task-22001-redesign-conversation-grounding-side-panel -> origin/task-22001-redesign-conversation-grounding-side-panel
+2026-12-08T15:11:00.3784172Z  * [new branch]          task-22002-productionize-grounding-panel-qa -> origin/task-22002-productionize-grounding-panel-qa
+2026-12-08T15:11:00.3785291Z  * [new branch]          task-22003-restore-conversation-markdown-file-links -> origin/task-22003-restore-conversation-markdown-file-links
+2026-12-08T15:11:00.3786258Z  * [new branch]          task-23001-bash-inspector-from-tool-output -> origin/task-23001-bash-inspector-from-tool-output
+2026-12-08T15:11:00.3787070Z  * [new branch]          task-24660-terminal-implementation -> origin/task-24660-terminal-implementation
+2026-12-08T15:11:00.3787890Z  * [new branch]          task-24675-evaluate-wezterm-term-migration -> origin/task-24675-evaluate-wezterm-term-migration
+2026-12-08T15:11:00.3788884Z  * [new branch]          task-24697-tool-execution-elapsed-time -> origin/task-24697-tool-execution-elapsed-time
+2026-12-08T15:11:00.3789731Z  * [new branch]          task-24700-terminal-collapsed-by-default -> origin/task-24700-terminal-collapsed-by-default
+2026-12-08T15:11:00.3790513Z  * [new branch]          task-24701-latest-chain-pr-badge -> origin/task-24701-latest-chain-pr-badge
+2026-12-08T15:11:00.3791406Z  * [new branch]          task-24702-plan-conversation-authority-architecture -> origin/task-24702-plan-conversation-authority-architecture
+2026-12-08T15:11:00.3792393Z  * [new branch]          task-24703-replace-derived-workscope-identity -> origin/task-24703-replace-derived-workscope-identity
+2026-12-08T15:11:00.3793251Z  * [new branch]          task-24704-coordinator-sandboxed-bash -> origin/task-24704-coordinator-sandboxed-bash
+2026-12-08T15:11:00.3794080Z  * [new branch]          task-24704-rework-mobile-conversation-list -> origin/task-24704-rework-mobile-conversation-list
+2026-12-08T15:11:00.3794931Z  * [new branch]          task-24705-release-direct-turn-ownership -> origin/task-24705-release-direct-turn-ownership
+2026-12-08T15:11:00.3795769Z  * [new branch]          task-24706-e2e-direct-turn-reacceptance -> origin/task-24706-e2e-direct-turn-reacceptance
+2026-12-08T15:11:00.3796778Z  * [new branch]          task-24707-rich-coordinator-sql-errors -> origin/task-24707-rich-coordinator-sql-errors
+2026-12-08T15:11:00.3797495Z  * [new branch]          task-24708-codex-fast-mode -> origin/task-24708-codex-fast-mode
+2026-12-08T15:11:00.3798279Z  * [new branch]          task-25005-commission-review-v2-status-contract -> origin/task-25005-commission-review-v2-status-contract
+2026-12-08T15:11:00.3799347Z  * [new branch]          task-25006-eliminate-test-git-signing-prompts -> origin/task-25006-eliminate-test-git-signing-prompts
+2026-12-08T15:11:00.3800144Z  * [new branch]          task-25007-grand-vision-review -> origin/task-25007-grand-vision-review
+2026-12-08T15:11:00.3800870Z  * [new branch]          task-25008-reshape-durable-workflows -> origin/task-25008-reshape-durable-workflows
+2026-12-08T15:11:00.3801717Z  * [new branch]          task-25009-recover-failed-context-compaction -> origin/task-25009-recover-failed-context-compaction
+2026-12-08T15:11:00.3802586Z  * [new branch]          task-26001-cmd-p-code-content-search -> origin/task-26001-cmd-p-code-content-search
+2026-12-08T15:11:00.3803355Z  * [new branch]          task-26002-copy-message-file-paths -> origin/task-26002-copy-message-file-paths
+2026-12-08T15:11:00.3804142Z  * [new branch]          task-26003-add-mermaid-diagram-rendering -> origin/task-26003-add-mermaid-diagram-rendering
+2026-12-08T15:11:00.3805095Z  * [new branch]          task-26004-iterate-mobile-conversation-list-fixtures -> origin/task-26004-iterate-mobile-conversation-list-fixtures
+2026-12-08T15:11:00.3806120Z  * [new branch]          task-27002-approve-task-fresh-work-chain-handoff -> origin/task-27002-approve-task-fresh-work-chain-handoff
+2026-12-08T15:11:00.3807004Z  * [new branch]          task-27002-manual-continuation-anytime -> origin/task-27002-manual-continuation-anytime
+2026-12-08T15:11:00.3807826Z  * [new branch]          task-27102-prevent-draft-overwrite-loss -> origin/task-27102-prevent-draft-overwrite-loss
+2026-12-08T15:11:00.3808625Z  * [new branch]          task-27106-inline-subagent-summaries -> origin/task-27106-inline-subagent-summaries
+2026-12-08T15:11:00.3809706Z  * [new branch]          task-27107-browser-desktop-notifications -> origin/task-27107-browser-desktop-notifications
+2026-12-08T15:11:00.3810556Z  * [new branch]          task-27108-fix-breadcrumb-preview-tooltip -> origin/task-27108-fix-breadcrumb-preview-tooltip
+2026-12-08T15:11:00.3811383Z  * [new branch]          task-27108-fix-message-ack-scroll-jump -> origin/task-27108-fix-message-ack-scroll-jump
+2026-12-08T15:11:00.3812163Z  * [new branch]          task-27108-preview-image-path-links -> origin/task-27108-preview-image-path-links
+2026-12-08T15:11:00.3812887Z  * [new branch]          task-27108-refine-new-workflows -> origin/task-27108-refine-new-workflows
+2026-12-08T15:11:00.3813615Z  * [new branch]          task-27109-closed-pr-abandon-cleanup -> origin/task-27109-closed-pr-abandon-cleanup
+2026-12-08T15:11:00.3814370Z  * [new branch]          task-27109-pr-ci-monitoring-autofix -> origin/task-27109-pr-ci-monitoring-autofix
+2026-12-08T15:11:00.3815143Z  * [new branch]          task-27109-spike-pierre-diffs-viewer -> origin/task-27109-spike-pierre-diffs-viewer
+2026-12-08T15:11:00.3815976Z  * [new branch]          task-27110-mobile-conversation-view-cleanup -> origin/task-27110-mobile-conversation-view-cleanup
+2026-12-08T15:11:00.3816886Z  * [new branch]          task-27111-phoenix-client-coverage-expansion -> origin/task-27111-phoenix-client-coverage-expansion
+2026-12-08T15:11:00.3817772Z  * [new branch]          task-28003-fix-stale-sidebar-after-delete -> origin/task-28003-fix-stale-sidebar-after-delete
+2026-12-08T15:11:00.3818618Z  * [new branch]          task-28003-sync-conversation-nav-scroll -> origin/task-28003-sync-conversation-nav-scroll
+2026-12-08T15:11:00.3819537Z  * [new branch]          task-28005-local-service-discovery -> origin/task-28005-local-service-discovery
+2026-12-08T15:11:00.3820324Z  * [new branch]          task-29003-bootstrap-spears-v2-migration -> origin/task-29003-bootstrap-spears-v2-migration
+2026-12-08T15:11:00.3821252Z  * [new branch]          task-29010-conversation-ai-rename -> origin/task-29010-conversation-ai-rename
+2026-12-08T15:11:00.3821931Z  * [new branch]          task-30001-datadog-tracing -> origin/task-30001-datadog-tracing
+2026-12-08T15:11:00.3822667Z  * [new branch]          task-30002-git-status-file-tree-grounding -> origin/task-30002-git-status-file-tree-grounding
+2026-12-08T15:11:00.3823671Z  * [new branch]          task-30003-recover-failed-direct-turn-terminal-settlement -> origin/task-30003-recover-failed-direct-turn-terminal-settlement
+2026-12-08T15:11:00.3824639Z  * [new branch]          task-32001-prevent-subagents-root-cwd -> origin/task-32001-prevent-subagents-root-cwd
+2026-12-08T15:11:00.3825466Z  * [new branch]          task-32003-qa-meta-viewer-visual-scenarios -> origin/task-32003-qa-meta-viewer-visual-scenarios
+2026-12-08T15:11:00.3826359Z  * [new branch]          task-32004-bound-standard-dev-build-artifacts -> origin/task-32004-bound-standard-dev-build-artifacts
+2026-12-08T15:11:00.3827342Z  * [new branch]          task-33001-close-retirement-exact-attempt-incident -> origin/task-33001-close-retirement-exact-attempt-incident
+2026-12-08T15:11:00.3828260Z  * [new branch]          task-34001-nono-readonly-explore-bash -> origin/task-34001-nono-readonly-explore-bash
+2026-12-08T15:11:00.3829321Z  * [new branch]          task-34001-provider-neutral-spawn-agent-model-guidance -> origin/task-34001-provider-neutral-spawn-agent-model-guidance
+2026-12-08T15:11:00.3830327Z  * [new branch]          task-35393-simplify-new-conversation-intents -> origin/task-35393-simplify-new-conversation-intents
+2026-12-08T15:11:00.3831164Z  * [new branch]          task-35396-sidebar-cached-pr-badges -> origin/task-35396-sidebar-cached-pr-badges
+2026-12-08T15:11:00.3832081Z  * [new branch]          task-35397-stabilize-work-actions-pr-feedback-primary -> origin/task-35397-stabilize-work-actions-pr-feedback-primary
+2026-12-08T15:11:00.3833054Z  * [new branch]          task-36001-consolidate-text-viewer-pierre -> origin/task-36001-consolidate-text-viewer-pierre
+2026-12-08T15:11:00.3834009Z  * [new branch]          task-36002-seed-pr-badge-from-cache -> origin/task-36002-seed-pr-badge-from-cache
+2026-12-08T15:11:00.3834821Z  * [new branch]          task-36003-approval-branch-collision-hang -> origin/task-36003-approval-branch-collision-hang
+2026-12-08T15:11:00.3835743Z  * [new branch]          task-36005-investigate-codex-auth-prompt-caching -> origin/task-36005-investigate-codex-auth-prompt-caching
+2026-12-08T15:11:00.3836656Z  * [new branch]          task-36009-project-instruction-snapshots -> origin/task-36009-project-instruction-snapshots
+2026-12-08T15:11:00.3837476Z  * [new branch]          task-36010-hotfix-e2e-keepalive-flake -> origin/task-36010-hotfix-e2e-keepalive-flake
+2026-12-08T15:11:00.3838220Z  * [new branch]          task-36011-audit-e2e-flake-risk -> origin/task-36011-audit-e2e-flake-risk
+2026-12-08T15:11:00.3839104Z  * [new branch]          task-36016-rust-test-aware-timing-lint -> origin/task-36016-rust-test-aware-timing-lint
+2026-12-08T15:11:00.3840045Z  * [new branch]          task-36022-ios-b1-productconversation-api-list-seam -> origin/task-36022-ios-b1-productconversation-api-list-seam
+2026-12-08T15:11:00.3841055Z  * [new branch]          task-37001-normalize-pr-autofix-llm-instructions -> origin/task-37001-normalize-pr-autofix-llm-instructions
+2026-12-08T15:11:00.3841989Z  * [new branch]          task-37004-ui-task-approval-handoff-choice -> origin/task-37004-ui-task-approval-handoff-choice
+2026-12-08T15:11:00.3842858Z  * [new branch]          task-37005-about-managed-resource-monitor -> origin/task-37005-about-managed-resource-monitor
+2026-12-08T15:11:00.3843688Z  * [new branch]          task-37006-fullscreen-mermaid-diagrams -> origin/task-37006-fullscreen-mermaid-diagrams
+2026-12-08T15:11:00.3844537Z  * [new branch]          task-38001-avoid-review-prefix-title-slugs -> origin/task-38001-avoid-review-prefix-title-slugs
+2026-12-08T15:11:00.3845605Z  * [new branch]          task-38002-evaluate-kache-worktree-build-cache -> origin/task-38002-evaluate-kache-worktree-build-cache
+2026-12-08T15:11:00.3846555Z  * [new branch]          task-38009-stop-regressed-automatic-bash-wakes -> origin/task-38009-stop-regressed-automatic-bash-wakes
+2026-12-08T15:11:00.3847403Z  * [new branch]          task-39001-llm-language-prompt-page -> origin/task-39001-llm-language-prompt-page
+2026-12-08T15:11:00.3848159Z  * [new branch]          task-39002-stop-browser-session-ui -> origin/task-39002-stop-browser-session-ui
+2026-12-08T15:11:00.3849113Z  * [new branch]          task-39004-mobile-statebar-selection-dialogs -> origin/task-39004-mobile-statebar-selection-dialogs
+2026-12-08T15:11:00.3849997Z  * [new branch]          task-40001-async-conversation-creation -> origin/task-40001-async-conversation-creation
+2026-12-08T15:11:00.3850839Z  * [new branch]          task-40001-polish-start-from-task-workflow -> origin/task-40001-polish-start-from-task-workflow
+2026-12-08T15:11:00.3851810Z  * [new branch]          task-40002-centralize-git-start-point-resolution -> origin/task-40002-centralize-git-start-point-resolution
+2026-12-08T15:11:00.3852608Z  * [new branch]          task-40012-chain-web-lane-b -> origin/task-40012-chain-web-lane-b
+2026-12-08T15:11:00.3853304Z  * [new branch]          task-41002-clarify-task-feedback-cta -> origin/task-41002-clarify-task-feedback-cta
+2026-12-08T15:11:00.3854111Z  * [new branch]          task-41003-workspace-cargo-yagni-cleanup -> origin/task-41003-workspace-cargo-yagni-cleanup
+2026-12-08T15:11:00.3854971Z  * [new branch]          task-41004-compact-completed-chain-members -> origin/task-41004-compact-completed-chain-members
+2026-12-08T15:11:00.3855794Z  * [new branch]          task-41005-usage-cost-drilldown -> origin/task-41005-usage-cost-drilldown
+2026-12-08T15:11:00.3856611Z  * [new branch]          task-42001-live-runtime-restart-reconciliation -> origin/task-42001-live-runtime-restart-reconciliation
+2026-12-08T15:11:00.3857495Z  * [new branch]          task-43001-fullscreen-conversation-diff -> origin/task-43001-fullscreen-conversation-diff
+2026-12-08T15:11:00.3858494Z  * [new branch]          task-43002-stabilize-explore-task-id-hint -> origin/task-43002-stabilize-explore-task-id-hint
+2026-12-08T15:11:00.3859473Z  * [new branch]          task-43003-fix-file-tree-root-indentation -> origin/task-43003-fix-file-tree-root-indentation
+2026-12-08T15:11:00.3860394Z  * [new branch]          task-43004-stop-streaming-transcript-render-loop -> origin/task-43004-stop-streaming-transcript-render-loop
+2026-12-08T15:11:00.3861273Z  * [new branch]          task-43005-auto-load-earlier-history -> origin/task-43005-auto-load-earlier-history
+2026-12-08T15:11:00.3862135Z  * [new branch]          task-43006-guard-stale-conversation-navigation -> origin/task-43006-guard-stale-conversation-navigation
+2026-12-08T15:11:00.3863042Z  * [new branch]          task-43007-fit-mobile-composer-placeholder -> origin/task-43007-fit-mobile-composer-placeholder
+2026-12-08T15:11:00.3863999Z  * [new branch]          task-44002-stop-remapping-home-in-explore-sandbox -> origin/task-44002-stop-remapping-home-in-explore-sandbox
+2026-12-08T15:11:00.3864892Z  * [new branch]          task-44003-mobile-message-copy-button -> origin/task-44003-mobile-message-copy-button
+2026-12-08T15:11:00.3865637Z  * [new branch]          task-44003-otlp-tracing-exporter -> origin/task-44003-otlp-tracing-exporter
+2026-12-08T15:11:00.3866370Z  * [new branch]          task-44006-mobile-first-coordinator -> origin/task-44006-mobile-first-coordinator
+2026-12-08T15:11:00.3867188Z  * [new branch]          task-44008-stop-incorrect-automatic-wakes -> origin/task-44008-stop-incorrect-automatic-wakes
+2026-12-08T15:11:00.3868155Z  * [new branch]          task-44009-explicit-bash-wait-until -> origin/task-44009-explicit-bash-wait-until
+2026-12-08T15:11:00.3869061Z  * [new branch]          task-44011-wake-authority-model -> origin/task-44011-wake-authority-model
+2026-12-08T15:11:00.3869798Z  * [new branch]          task-44012-explicit-bash-wait-until -> origin/task-44012-explicit-bash-wait-until
+2026-12-08T15:11:00.3870806Z  * [new branch]          task-44014-roadmap-reducer-reaction-lifecycle -> origin/task-44014-roadmap-reducer-reaction-lifecycle
+2026-12-08T15:11:00.3871694Z  * [new branch]          task-45004-prevent-tmux-test-pty-leaks -> origin/task-45004-prevent-tmux-test-pty-leaks
+2026-12-08T15:11:00.3872569Z  * [new branch]          task-45017-inline-message-reactions-to-draft -> origin/task-45017-inline-message-reactions-to-draft
+2026-12-08T15:11:00.3873476Z  * [new branch]          task-47001-sidebar-project-lifecycle-polish -> origin/task-47001-sidebar-project-lifecycle-polish
+2026-12-08T15:11:00.3874396Z  * [new branch]          task-47002-implement-wake-plane-core-bash-tmux -> origin/task-47002-implement-wake-plane-core-bash-tmux
+2026-12-08T15:11:00.3875234Z  * [new branch]          task-47002-virtualized-viewer-find -> origin/task-47002-virtualized-viewer-find
+2026-12-08T15:11:00.3876003Z  * [new branch]          task-47005-typed-searchable-surfaces -> origin/task-47005-typed-searchable-surfaces
+2026-12-08T15:11:00.3876849Z  * [new branch]          task-47009-durable-address-feedback-workflow -> origin/task-47009-durable-address-feedback-workflow
+2026-12-08T15:11:00.3877761Z  * [new branch]          task-48001-compact-prose-collapse-heuristic -> origin/task-48001-compact-prose-collapse-heuristic
+2026-12-08T15:11:00.3878622Z  * [new branch]          task-49001-reliability-papercuts-batch -> origin/task-49001-reliability-papercuts-batch
+2026-12-08T15:11:00.3879592Z  * [new branch]          task-50001-fix-detached-conversation-scroll -> origin/task-50001-fix-detached-conversation-scroll
+2026-12-08T15:11:00.3880443Z  * [new branch]          task-50002-pr-feedback-emoji-reactions -> origin/task-50002-pr-feedback-emoji-reactions
+2026-12-08T15:11:00.3881291Z  * [new branch]          task-50003-reclaim-terminal-chain-worktrees -> origin/task-50003-reclaim-terminal-chain-worktrees
+2026-12-08T15:11:00.3882221Z  * [new branch]          task-50004-compact-mobile-work-actions-fallback -> origin/task-50004-compact-mobile-work-actions-fallback
+2026-12-08T15:11:00.3883374Z  * [new branch]          task-51001-validate-react-rerender-candidates -> origin/task-51001-validate-react-rerender-candidates
+2026-12-08T15:11:00.3884278Z  * [new branch]          task-51008-open-conversation-links-new-tab -> origin/task-51008-open-conversation-links-new-tab
+2026-12-08T15:11:00.3885138Z  * [new branch]          task-51009-fix-mobile-document-overscroll -> origin/task-51009-fix-mobile-document-overscroll
+2026-12-08T15:11:00.3886013Z  * [new branch]          task-51010-stabilize-conversation-nav-jumps -> origin/task-51010-stabilize-conversation-nav-jumps
+2026-12-08T15:11:00.3886854Z  * [new branch]          task-52001-bound-llm-request-liveness -> origin/task-52001-bound-llm-request-liveness
+2026-12-08T15:11:00.3887766Z  * [new branch]          task-53001-profile-check-cpu-and-redundant-coverage -> origin/task-53001-profile-check-cpu-and-redundant-coverage
+2026-12-08T15:11:00.3888973Z  * [new branch]          task-53002-reduce-git-head-observation-stress -> origin/task-53002-reduce-git-head-observation-stress
+2026-12-08T15:11:00.3889985Z  * [new branch]          task-53003-consolidate-hard-delete-ceiling-fixture -> origin/task-53003-consolidate-hard-delete-ceiling-fixture
+2026-12-08T15:11:00.3890978Z  * [new branch]          task-53003-reduce-workflow-wake-race-repetition -> origin/task-53003-reduce-workflow-wake-race-repetition
+2026-12-08T15:11:00.3891963Z  * [new branch]          task-53004-consolidate-browser-lifecycle-fixtures -> origin/task-53004-consolidate-browser-lifecycle-fixtures
+2026-12-08T15:11:00.3892885Z  * [new branch]          task-53005-reduce-e2e-perf-stream-payload -> origin/task-53005-reduce-e2e-perf-stream-payload
+2026-12-08T15:11:00.3893734Z  * [new branch]          task-53007-reduce-patch-boundary-fixture -> origin/task-53007-reduce-patch-boundary-fixture
+2026-12-08T15:11:00.3894551Z  * [new branch]          task-53008-trim-tool-results-fixtures -> origin/task-53008-trim-tool-results-fixtures
+2026-12-08T15:11:00.3895537Z  * [new branch]          task-53009-consolidate-task-reader-corpus -> origin/task-53009-consolidate-task-reader-corpus
+2026-12-08T15:11:00.3896420Z  * [new branch]          task-53010-consolidate-browser-eval-fixture -> origin/task-53010-consolidate-browser-eval-fixture
+2026-12-08T15:11:00.3897308Z  * [new branch]          task-53011-consolidate-browser-type-fixture -> origin/task-53011-consolidate-browser-type-fixture
+2026-12-08T15:11:00.3898265Z  * [new branch]          task-53012-consolidate-browser-wait-fixture -> origin/task-53012-consolidate-browser-wait-fixture
+2026-12-08T15:11:00.3899349Z  * [new branch]          task-53013-consolidate-browser-click-fixture -> origin/task-53013-consolidate-browser-click-fixture
+2026-12-08T15:11:00.3900307Z  * [new branch]          task-53014-consolidate-browser-key-press-fixture -> origin/task-53014-consolidate-browser-key-press-fixture
+2026-12-08T15:11:00.3901302Z  * [new branch]          task-53015-diagnose-cdp-modifier-chord-pathology -> origin/task-53015-diagnose-cdp-modifier-chord-pathology
+2026-12-08T15:11:00.3902200Z  * [new branch]          task-53016-cap-dev-check-at-four-cores -> origin/task-53016-cap-dev-check-at-four-cores
+2026-12-08T15:11:00.3903052Z  * [new branch]          task-53018-split-spec-shape-from-devpy-tests -> origin/task-53018-split-spec-shape-from-devpy-tests
+2026-12-08T15:11:00.3903898Z  * [new branch]          task-54003-drag-drop-file-attachments -> origin/task-54003-drag-drop-file-attachments
+2026-12-08T15:11:00.3904837Z  * [new branch]          task-54005-grounding-panel-context-menu-and-drag-drop -> origin/task-54005-grounding-panel-context-menu-and-drag-drop
+2026-12-08T15:11:00.3905885Z  * [new branch]          task-54005-structured-subagent-turn-limit-outcomes -> origin/task-54005-structured-subagent-turn-limit-outcomes
+2026-12-08T15:11:00.3906845Z  * [new branch]          task-54006-update-sonnet-5-and-gpt-56-models -> origin/task-54006-update-sonnet-5-and-gpt-56-models
+2026-12-08T15:11:00.3907931Z  * [new branch]          task-54009-openai-gpt56-cache-write-accounting -> origin/task-54009-openai-gpt56-cache-write-accounting
+2026-12-08T15:11:00.3908955Z  * [new branch]          task-54010-corpus-derived-phoenix-skills -> origin/task-54010-corpus-derived-phoenix-skills
+2026-12-08T15:11:00.3909770Z  * [new branch]          task-54011-macos-thermal-governor -> origin/task-54011-macos-thermal-governor
+2026-12-08T15:11:00.3910543Z  * [new branch]          task-55001-mobile-new-conversation-ack -> origin/task-55001-mobile-new-conversation-ack
+2026-12-08T15:11:00.3911409Z  * [new branch]          task-55002-dedupe-sidebar-conversation-atoms -> origin/task-55002-dedupe-sidebar-conversation-atoms
+2026-12-08T15:11:00.3912279Z  * [new branch]          task-55003-fix-file-tree-manual-refresh -> origin/task-55003-fix-file-tree-manual-refresh
+2026-12-08T15:11:00.3913165Z  * [new branch]          task-55004-command-palette-conversation-scope -> origin/task-55004-command-palette-conversation-scope
+2026-12-08T15:11:00.3914099Z  * [new branch]          task-55005-simplify-browser-session-teardown -> origin/task-55005-simplify-browser-session-teardown
+2026-12-08T15:11:00.3915002Z  * [new branch]          task-55006-gitrepository-additive-substrate -> origin/task-55006-gitrepository-additive-substrate
+2026-12-08T15:11:00.3916019Z  * [new branch]          task-55006-gitrepository-additive-substrate-continuation -> origin/task-55006-gitrepository-additive-substrate-continuation
+2026-12-08T15:11:00.3916969Z  * [new branch]          task-56004-redesign-mobile-state-bar -> origin/task-56004-redesign-mobile-state-bar
+2026-12-08T15:11:00.3917865Z  * [new branch]          task-56005-multi-pr-workscope-branch-observation -> origin/task-56005-multi-pr-workscope-branch-observation
+2026-12-08T15:11:00.3918905Z  * [new branch]          task-56006-reduce-patch-anchor-failures -> origin/task-56006-reduce-patch-anchor-failures
+2026-12-08T15:11:00.3919717Z  * [new branch]          task-56010-compact-bash-live-output -> origin/task-56010-compact-bash-live-output
+2026-12-08T15:11:00.3920769Z  * [new branch]          task-56011-replace-composer-with-compaction-status -> origin/task-56011-replace-composer-with-compaction-status
+2026-12-08T15:11:00.3921872Z  * [new branch]          task-56012-conversation-content-search-in-command-palette -> origin/task-56012-conversation-content-search-in-command-palette
+2026-12-08T15:11:00.3922896Z  * [new branch]          task-57002-actionable-pr-feedback-freshness -> origin/task-57002-actionable-pr-feedback-freshness
+2026-12-08T15:11:00.3923889Z  * [new branch]          task-57004-implement-proportional-stale-clearing-gate -> origin/task-57004-implement-proportional-stale-clearing-gate
+2026-12-08T15:11:00.3924801Z  * [new branch]          task-57005-integrate-released-kache -> origin/task-57005-integrate-released-kache
+2026-12-08T15:11:00.3925748Z  * [new branch]          task-57005-repair-tmux-test-watchdog-process-containment -> origin/task-57005-repair-tmux-test-watchdog-process-containment
+2026-12-08T15:11:00.3926603Z  * [new branch]          task-57008-default-kache -> origin/task-57008-default-kache
+2026-12-08T15:11:00.3927197Z  * [new branch]          task-57008-default-kache-v1 -> origin/task-57008-default-kache-v1
+2026-12-08T15:11:00.3928000Z  * [new branch]          task-58006-fix-metaviewer-freeze-and-diff-scroll -> origin/task-58006-fix-metaviewer-freeze-and-diff-scroll
+2026-12-08T15:11:00.3929006Z  * [new branch]          task-58014-exhaustive-matching-lints -> origin/task-58014-exhaustive-matching-lints
+2026-12-08T15:11:00.3929898Z  * [new branch]          task-58045-mobile-multi-pr-conversation-fixture -> origin/task-58045-mobile-multi-pr-conversation-fixture
+2026-12-08T15:11:00.3930799Z  * [new branch]          task-58058-predecessor-transcript-recall -> origin/task-58058-predecessor-transcript-recall
+2026-12-08T15:11:00.3931716Z  * [new branch]          task-59001-distinguish-workscope-internal-groups -> origin/task-59001-distinguish-workscope-internal-groups
+2026-12-08T15:11:00.3932903Z  * [new branch]          task-59002-deterministic-message-scroll-state-machine -> origin/task-59002-deterministic-message-scroll-state-machine
+2026-12-08T15:11:00.3933888Z  * [new branch]          task-59002-manual-continuation-live-feedback -> origin/task-59002-manual-continuation-live-feedback
+2026-12-08T15:11:00.3934812Z  * [new branch]          task-59003-coordinator-directed-lifecycle-work -> origin/task-59003-coordinator-directed-lifecycle-work
+2026-12-08T15:11:00.3935798Z  * [new branch]          task-59004-clarify-generic-tool-authority-boundary -> origin/task-59004-clarify-generic-tool-authority-boundary
+2026-12-08T15:11:00.3936713Z  * [new branch]          task-59004-repository-authority-cutover -> origin/task-59004-repository-authority-cutover
+2026-12-08T15:11:00.3937648Z  * [new branch]          task-60412-fix-tool-result-duration-sse-replay-drop -> origin/task-60412-fix-tool-result-duration-sse-replay-drop
+2026-12-08T15:11:00.3938538Z  * [new branch]          task-60413-trace-dev-build-timings -> origin/task-60413-trace-dev-build-timings
+2026-12-08T15:11:00.3939399Z  * [new branch]          task-61011-safe-launchd-self-deploy -> origin/task-61011-safe-launchd-self-deploy
+2026-12-08T15:11:00.3940256Z  * [new branch]          task-61012-cross-platform-transactional-deploy -> origin/task-61012-cross-platform-transactional-deploy
+2026-12-08T15:11:00.3941230Z  * [new branch]          task-61012-production-trace-critical-path-triage -> origin/task-61012-production-trace-critical-path-triage
+2026-12-08T15:11:00.3942176Z  * [new branch]          task-61013-in-app-production-release-updates -> origin/task-61013-in-app-production-release-updates
+2026-12-08T15:11:00.3943001Z  * [new branch]          task-61014-about-deployment-polish -> origin/task-61014-about-deployment-polish
+2026-12-08T15:11:00.3943817Z  * [new branch]          task-61015-about-deployment-identity-access -> origin/task-61015-about-deployment-identity-access
+2026-12-08T15:11:00.3944809Z  * [new branch]          task-61016-about-diagnostics-freshness -> origin/task-61016-about-diagnostics-freshness
+2026-12-08T15:11:00.3945644Z  * [new branch]          task-61028-sqlite-workload-attribution -> origin/task-61028-sqlite-workload-attribution
+2026-12-08T15:11:00.3946686Z  * [new branch]          task-61029-preserve-product-conversation-continuation-handoff -> origin/task-61029-preserve-product-conversation-continuation-handoff
+2026-12-08T15:11:00.3947737Z  * [new branch]          task-62006-remove-auq-decline-autoproceed -> origin/task-62006-remove-auq-decline-autoproceed
+2026-12-08T15:11:00.3948626Z  * [new branch]          task-62011-compact-tool-rendering-summaries -> origin/task-62011-compact-tool-rendering-summaries
+2026-12-08T15:11:00.3949795Z  * [new branch]          task-62012-deterministic-continuation-journey-enablement -> origin/task-62012-deterministic-continuation-journey-enablement
+2026-12-08T15:11:00.3950899Z  * [new branch]          task-62013-deterministic-creation-recovery-enablement -> origin/task-62013-deterministic-creation-recovery-enablement
+2026-12-08T15:11:00.3951905Z  * [new branch]          task-63001-single-endpoint-address-feedback -> origin/task-63001-single-endpoint-address-feedback
+2026-12-08T15:11:00.3952755Z  * [new branch]          task-64002-frontend-tooltipify-pass -> origin/task-64002-frontend-tooltipify-pass
+2026-12-08T15:11:00.3953573Z  * [new branch]          task-65004-fix-streaming-scroll-fighting -> origin/task-65004-fix-streaming-scroll-fighting
+2026-12-08T15:11:00.3954484Z  * [new branch]          task-65005-bound-codex-continuation-input-items -> origin/task-65005-bound-codex-continuation-input-items
+2026-12-08T15:11:00.3955368Z  * [new branch]          task-66001-fix-allium-analyse-findings -> origin/task-66001-fix-allium-analyse-findings
+2026-12-08T15:11:00.3956248Z  * [new branch]          task-66003-global-coordinator-present-svg -> origin/task-66003-global-coordinator-present-svg
+2026-12-08T15:11:00.3957155Z  * [new branch]          task-66003-ui-transcript-tail-authority -> origin/task-66003-ui-transcript-tail-authority
+2026-12-08T15:11:00.3958260Z  * [new branch]          task-66005-atomic-explore-work-capability-transition -> origin/task-66005-atomic-explore-work-capability-transition
+2026-12-08T15:11:00.3959310Z  * [new branch]          task-67006-workscope-pr-association -> origin/task-67006-workscope-pr-association
+2026-12-08T15:11:00.3960138Z  * [new branch]          task-67008-intentional-conversation-chrome -> origin/task-67008-intentional-conversation-chrome
+2026-12-08T15:11:00.3961019Z  * [new branch]          task-67009-per-conversation-terminal-state -> origin/task-67009-per-conversation-terminal-state
+2026-12-08T15:11:00.3961976Z  * [new branch]          task-67010-make-patch-not-found-feedback-actionable -> origin/task-67010-make-patch-not-found-feedback-actionable
+2026-12-08T15:11:00.3962920Z  * [new branch]          task-68001-avoid-false-at-file-expansion -> origin/task-68001-avoid-false-at-file-expansion
+2026-12-08T15:11:00.3963770Z  * [new branch]          task-69444-safer-continuation-progress-ui -> origin/task-69444-safer-continuation-progress-ui
+2026-12-08T15:11:00.3964611Z  * [new branch]          task-70001-expand-wide-markdown-tables -> origin/task-70001-expand-wide-markdown-tables
+2026-12-08T15:11:00.3965535Z  * [new branch]          task-70003-productconversation-staging-lifecycle-co -> origin/task-70003-productconversation-staging-lifecycle-co
+2026-12-08T15:11:00.3966498Z  * [new branch]          task-71001-open-message-directly-fullscreen -> origin/task-71001-open-message-directly-fullscreen
+2026-12-08T15:11:00.3967378Z  * [new branch]          task-71002-federation-owner-control-plane -> origin/task-71002-federation-owner-control-plane
+2026-12-08T15:11:00.3968325Z  * [new branch]          task-72001-fast-check-conversation-scroll-machine -> origin/task-72001-fast-check-conversation-scroll-machine
+2026-12-08T15:11:00.3969535Z  * [new branch]          task-72002-fix-mobile-conversation-list-storage-footer -> origin/task-72002-fix-mobile-conversation-list-storage-footer
+2026-12-08T15:11:00.3970721Z  * [new branch]          task-72003-restore-approved-explore-propose-task -> origin/task-72003-restore-approved-explore-propose-task
+2026-12-08T15:11:00.3971783Z  * [new branch]          task-73001-general-high-effort-cheap-model-coding-agent -> origin/task-73001-general-high-effort-cheap-model-coding-agent
+2026-12-08T15:11:00.3972800Z  * [new branch]          task-73001-revive-generic-macos-phoenix-host -> origin/task-73001-revive-generic-macos-phoenix-host
+2026-12-08T15:11:00.3973616Z  * [new branch]          task-74001-mcp-reload-empty-state -> origin/task-74001-mcp-reload-empty-state
+2026-12-08T15:11:00.3974450Z  * [new branch]          task-75001-rebuild-conversation-scroll-policy -> origin/task-75001-rebuild-conversation-scroll-policy
+2026-12-08T15:11:00.3975355Z  * [new branch]          task-76004-prune-pr-status-manual-fallback -> origin/task-76004-prune-pr-status-manual-fallback
+2026-12-08T15:11:00.3976225Z  * [new branch]          task-77001-stop-tool-timers-after-results -> origin/task-77001-stop-tool-timers-after-results
+2026-12-08T15:11:00.3976995Z  * [new branch]          task-78001-rca-hung-llm-request -> origin/task-78001-rca-hung-llm-request
+2026-12-08T15:11:00.3977959Z  * [new branch]          task-78001-redesign-desktop-conversation-current-state-chrome -> origin/task-78001-redesign-desktop-conversation-current-state-chrome
+2026-12-08T15:11:00.3979148Z  * [new branch]          task-78002-durable-direct-turn-llm-outcomes -> origin/task-78002-durable-direct-turn-llm-outcomes
+2026-12-08T15:11:00.3980013Z  * [new branch]          task-78013-fix-codex-rate-limit-tracking -> origin/task-78013-fix-codex-rate-limit-tracking
+2026-12-08T15:11:00.3980927Z  * [new branch]          task-79001-fix-fullscreen-viewer-takeover-layout -> origin/task-79001-fix-fullscreen-viewer-takeover-layout
+2026-12-08T15:11:00.3981864Z  * [new branch]          task-79002-phoenix-adversarial-review-skill -> origin/task-79002-phoenix-adversarial-review-skill
+2026-12-08T15:11:00.3982862Z  * [new branch]          task-80002-phoenix-global-recall-mvp -> origin/task-80002-phoenix-global-recall-mvp
+2026-12-08T15:11:00.3983795Z  * [new branch]          task-81009-fix-conversation-breadcrumb-jump-alignment -> origin/task-81009-fix-conversation-breadcrumb-jump-alignment
+2026-12-08T15:11:00.3984741Z  * [new branch]          task-81010-mcp-oauth-configured-scopes -> origin/task-81010-mcp-oauth-configured-scopes
+2026-12-08T15:11:00.3985670Z  * [new branch]          task-81011-normalize-conversation-table-font-sizing -> origin/task-81011-normalize-conversation-table-font-sizing
+2026-12-08T15:11:00.3986549Z  * [new branch]          task-81011-plan-multiplayer-mode -> origin/task-81011-plan-multiplayer-mode
+2026-12-08T15:11:00.3987336Z  * [new branch]          task-82001-update-user-spears-skill-to-v2 -> origin/task-82001-update-user-spears-skill-to-v2
+2026-12-08T15:11:00.3988174Z  * [new branch]          task-82002-composer-ux-mobile-steering -> origin/task-82002-composer-ux-mobile-steering
+2026-12-08T15:11:00.3989341Z  * [new branch]          task-82003-show-worktree-checkout-in-workspace-diff -> origin/task-82003-show-worktree-checkout-in-workspace-diff
+2026-12-08T15:11:00.3990324Z  * [new branch]          task-83001-preserve-new-conversation-draft -> origin/task-83001-preserve-new-conversation-draft
+2026-12-08T15:11:00.3991314Z  * [new branch]          task-83002-make-work-disposition-invariants-structural -> origin/task-83002-make-work-disposition-invariants-structural
+2026-12-08T15:11:00.3992252Z  * [new branch]          task-84001-fix-wide-table-background -> origin/task-84001-fix-wide-table-background
+2026-12-08T15:11:00.3993099Z  * [new branch]          task-85001-opportunistic-build-cache-prewarm -> origin/task-85001-opportunistic-build-cache-prewarm
+2026-12-08T15:11:00.3994023Z  * [new branch]          task-85002-fix-new-project-skill-autocomplete -> origin/task-85002-fix-new-project-skill-autocomplete
+2026-12-08T15:11:00.3994951Z  * [new branch]          task-86001-redesign-mobile-conversations-list -> origin/task-86001-redesign-mobile-conversations-list
+2026-12-08T15:11:00.3995963Z  * [new branch]          task-86002-prevent-subagent-sqlite-busy -> origin/task-86002-prevent-subagent-sqlite-busy
+2026-12-08T15:11:00.3996728Z  * [new branch]          task-87001-fix-live-tool-timers -> origin/task-87001-fix-live-tool-timers
+2026-12-08T15:11:00.3997488Z  * [new branch]          task-87002-fix-stale-pr-reaction-status -> origin/task-87002-fix-stale-pr-reaction-status
+2026-12-08T15:11:00.3998241Z  * [new branch]          task-89004-analytics-data-model -> origin/task-89004-analytics-data-model
+2026-12-08T15:11:00.3999193Z  * [new branch]          task-89004-archive-readonly-preserve-worktree -> origin/task-89004-archive-readonly-preserve-worktree
+2026-12-08T15:11:00.4000006Z  * [new branch]          task-90001-css-agent-navigation -> origin/task-90001-css-agent-navigation
+2026-12-08T15:11:00.4000801Z  * [new branch]          task-90001-fix-new-default-branch-validation -> origin/task-90001-fix-new-default-branch-validation
+2026-12-08T15:11:00.4001804Z  * [new branch]          task-90001-split-error-retry-policy-from-user-resume -> origin/task-90001-split-error-retry-policy-from-user-resume
+2026-12-08T15:11:00.4002842Z  * [new branch]          task-90003-polish-mobile-browser-viewer-lifecycle -> origin/task-90003-polish-mobile-browser-viewer-lifecycle
+2026-12-08T15:11:00.4003738Z  * [new branch]          task-91742-react-ui-do-less-perf-pass -> origin/task-91742-react-ui-do-less-perf-pass
+2026-12-08T15:11:00.4004591Z  * [new branch]          task-91743-close-stale-notifications-on-open -> origin/task-91743-close-stale-notifications-on-open
+2026-12-08T15:11:00.4005404Z  * [new branch]          task-91744-commission-review-tool -> origin/task-91744-commission-review-tool
+2026-12-08T15:11:00.4006255Z  * [new branch]          task-91745-comprehensive-tool-result-qa-fixtures -> origin/task-91745-comprehensive-tool-result-qa-fixtures
+2026-12-08T15:11:00.4007153Z  * [new branch]          task-91746-structured-read-file-results -> origin/task-91746-structured-read-file-results
+2026-12-08T15:11:00.4008060Z  * [new branch]          task-92002-enable-terminal-links -> origin/task-92002-enable-terminal-links
+2026-12-08T15:11:00.4008983Z  * [new branch]          task-92004-add-prose-reader-copy-button -> origin/task-92004-add-prose-reader-copy-button
+2026-12-08T15:11:00.4009826Z  * [new branch]          task-92005-implement-pr-tracking-gh-cli -> origin/task-92005-implement-pr-tracking-gh-cli
+2026-12-08T15:11:00.4010683Z  * [new branch]          task-92006-remind-propose-task-after-patch -> origin/task-92006-remind-propose-task-after-patch
+2026-12-08T15:11:00.4011577Z  * [new branch]          task-92007-continuation-summary-budget-retry -> origin/task-92007-continuation-summary-budget-retry
+2026-12-08T15:11:00.4012526Z  * [new branch]          task-92009-deployment-safe-mermaid-module-loading -> origin/task-92009-deployment-safe-mermaid-module-loading
+2026-12-08T15:11:00.4013480Z  * [new branch]          task-92009-directory-first-product-creation -> origin/task-92009-directory-first-product-creation
+2026-12-08T15:11:00.4014438Z  * [new branch]          task-92009-productconversation-aggregate-contract -> origin/task-92009-productconversation-aggregate-contract
+2026-12-08T15:11:00.4015446Z  * [new branch]          task-92009-unify-conversation-workstream-lifecycle -> origin/task-92009-unify-conversation-workstream-lifecycle
+2026-12-08T15:11:00.4015792Z  * [new branch]          task-92011-workscope-only-ownership -> origin/task-92011-workscope-only-ownership
+2026-12-08T15:11:00.4016134Z  * [new branch]          task-92012-close-authority-evidence -> origin/task-92012-close-authority-evidence
+2026-12-08T15:11:00.4016520Z  * [new branch]          task-92012-durable-close-history-delete -> origin/task-92012-durable-close-history-delete
+2026-12-08T15:11:00.4016943Z  * [new branch]          task-92013-product-conversation-presentation -> origin/task-92013-product-conversation-presentation
+2026-12-08T15:11:00.4017443Z  * [new branch]          task-92014-unified-proposal-placement -> origin/task-92014-unified-proposal-placement
+2026-12-08T15:11:00.4017885Z  * [new branch]          task-92031-narrow-mermaid-regression-coverage -> origin/task-92031-narrow-mermaid-regression-coverage
+2026-12-08T15:11:00.4018227Z  * [new branch]          task-92033-active-work-settlement -> origin/task-92033-active-work-settlement
+2026-12-08T15:11:00.4018689Z  * [new branch]          task-92033-close-settlement-workscope-retirement -> origin/task-92033-close-settlement-workscope-retirement
+2026-12-08T15:11:00.4019198Z  * [new branch]          task-92034-workscope-retirement-inventory -> origin/task-92034-workscope-retirement-inventory
+2026-12-08T15:11:00.4019709Z  * [new branch]          task-92036-reconnect-resnapshot-ambiguous-direct-turn -> origin/task-92036-reconnect-resnapshot-ambiguous-direct-turn
+2026-12-08T15:11:00.4020060Z  * [new branch]          task-93001-restore-cmd-p-file-search -> origin/task-93001-restore-cmd-p-file-search
+2026-12-08T15:11:00.4020394Z  * [new branch]          task-93002-task-approval-mermaid -> origin/task-93002-task-approval-mermaid
+2026-12-08T15:11:00.4020727Z  * [new branch]          task-93003-configurable-llm-models -> origin/task-93003-configurable-llm-models
+2026-12-08T15:11:00.4021083Z  * [new branch]          task-93004-fullscreen-markdown-review -> origin/task-93004-fullscreen-markdown-review
+2026-12-08T15:11:00.4021660Z  * [new branch]          task-93005-make-subagent-grace-turn-terminal-by-construction -> origin/task-93005-make-subagent-grace-turn-terminal-by-construction
+2026-12-08T15:11:00.4022284Z  * [new branch]          task-93006-ios-productconversation-session-delegation-composition -> origin/task-93006-ios-productconversation-session-delegation-composition
+2026-12-08T15:11:00.4022555Z  * [new branch]          task-94001-tmux-run-helper -> origin/task-94001-tmux-run-helper
+2026-12-08T15:11:00.4022861Z  * [new branch]          task-94004-new-page-qa-fixtures -> origin/task-94004-new-page-qa-fixtures
+2026-12-08T15:11:00.4023305Z  * [new branch]          task-94005-otlp-tracing-hygiene -> origin/task-94005-otlp-tracing-hygiene
+2026-12-08T15:11:00.4023822Z  * [new branch]          task-95001-fix-chat-acceptance-live-runtime-authority -> origin/task-95001-fix-chat-acceptance-live-runtime-authority
+2026-12-08T15:11:00.4024315Z  * [new branch]          task-96002-shared-resource-monitor-workscope-health -> origin/task-96002-shared-resource-monitor-workscope-health
+2026-12-08T15:11:00.4024764Z  * [new branch]          task-96003-tmux-close-already-absent-retirement -> origin/task-96003-tmux-close-already-absent-retirement
+2026-12-08T15:11:00.4025156Z  * [new branch]          task-97001-durability-fail-stop-doctrine -> origin/task-97001-durability-fail-stop-doctrine
+2026-12-08T15:11:00.4025628Z  * [new branch]          task-97002-enforce-committed-state-and-sqlite-fail -> origin/task-97002-enforce-committed-state-and-sqlite-fail
+2026-12-08T15:11:00.4025945Z  * [new branch]          task-97003-add-gpt6-astra-models -> origin/task-97003-add-gpt6-astra-models
+2026-12-08T15:11:00.4026409Z  * [new branch]          task-98001-redesign-conversation-sync-sequences -> origin/task-98001-redesign-conversation-sync-sequences
+2026-12-08T15:11:00.4026995Z  * [new branch]          task-98002-remove-conversation-connect-critical-path-blockers -> origin/task-98002-remove-conversation-connect-critical-path-blockers
+2026-12-08T15:11:00.4027367Z  * [new branch]          task-98003-sse-owned-conversation-init -> origin/task-98003-sse-owned-conversation-init
+2026-12-08T15:11:00.4027788Z  * [new branch]          task-98003-writing-conversation-global-tools -> origin/task-98003-writing-conversation-global-tools
+2026-12-08T15:11:00.4028277Z  * [new branch]          task-98012-make-codex-catalog-advisory-for-builtins -> origin/task-98012-make-codex-catalog-advisory-for-builtins
+2026-12-08T15:11:00.4028901Z  * [new branch]          task-98015-product-conversation-creation-failure -> origin/task-98015-product-conversation-creation-failure
+2026-12-08T15:11:00.4029432Z  * [new branch]          task-98017-default-gpt-6-1-sol-standard -> origin/task-98017-default-gpt-6-1-sol-standard
+2026-12-08T15:11:00.4029696Z  * [new branch]          task-add-gpt-6-sol-luna -> origin/task-add-gpt-6-sol-luna
+2026-12-08T15:11:00.4030001Z  * [new branch]          task-api-skill-usable-payload -> origin/task-api-skill-usable-payload
+2026-12-08T15:11:00.4030325Z  * [new branch]          task-attachment-markdown-images -> origin/task-attachment-markdown-images
+2026-12-08T15:11:00.4030627Z  * [new branch]          task-authorized-ssh-api-skill -> origin/task-authorized-ssh-api-skill
+2026-12-08T15:11:00.4030960Z  * [new branch]          task-browser-profile-window-flake -> origin/task-browser-profile-window-flake
+2026-12-08T15:11:00.4031320Z  * [new branch]          task-browser-test-session-isolation -> origin/task-browser-test-session-isolation
+2026-12-08T15:11:00.4031563Z  * [new branch]          task-codex-872k-context -> origin/task-codex-872k-context
+2026-12-08T15:11:00.4031967Z  * [new branch]          task-compact-tool-expansion-chronology -> origin/task-compact-tool-expansion-chronology
+2026-12-08T15:11:00.4032281Z  * [new branch]          task-compact-work-actions-rail -> origin/task-compact-work-actions-rail
+2026-12-08T15:11:00.4032681Z  * [new branch]          task-compatibility-guarantees-foundation -> origin/task-compatibility-guarantees-foundation
+2026-12-08T15:11:00.4033157Z  * [new branch]          task-continuation-capacity-incident-rca-20385ef3 -> origin/task-continuation-capacity-incident-rca-20385ef3
+2026-12-08T15:11:00.4033536Z  * [new branch]          task-creation-authoritative-settlement -> origin/task-creation-authoritative-settlement
+2026-12-08T15:11:00.4033843Z  * [new branch]          task-delete-wake-authorities -> origin/task-delete-wake-authorities
+2026-12-08T15:11:00.4034288Z  * [new branch]          task-desktop-active-pr-rail -> origin/task-desktop-active-pr-rail
+2026-12-08T15:11:00.4034617Z  * [new branch]          task-dev-check-roi-plan-72af0707 -> origin/task-dev-check-roi-plan-72af0707
+2026-12-08T15:11:00.4035227Z  * [new branch]          task-direct-turn-authoritative-materialization -> origin/task-direct-turn-authoritative-materialization
+2026-12-08T15:11:00.4035495Z  * [new branch]          task-early-ci-source-gate -> origin/task-early-ci-source-gate
+2026-12-08T15:11:00.4035952Z  * [new branch]          task-evaluate-missing-anchor-repair-witnesses -> origin/task-evaluate-missing-anchor-repair-witnesses
+2026-12-08T15:11:00.4036320Z  * [new branch]          task-global-coordinator-brief-mobile -> origin/task-global-coordinator-brief-mobile
+2026-12-08T15:11:00.4036728Z  * [new branch]          task-global-coordinator-unsandboxed-bash -> origin/task-global-coordinator-unsandboxed-bash
+2026-12-08T15:11:00.4037013Z  * [new branch]          task-kache-doctor-selection -> origin/task-kache-doctor-selection
+2026-12-08T15:11:00.4037491Z  * [new branch]          task-mcp-authoritative-transport-teardown-worker -> origin/task-mcp-authoritative-transport-teardown-worker
+2026-12-08T15:11:00.4037917Z  * [new branch]          task-mcp-tool-call-timeout -> origin/task-mcp-tool-call-timeout
+2026-12-08T15:11:00.4038402Z  * [new branch]          task-mobile-browser-transcript-ux -> origin/task-mobile-browser-transcript-ux
+2026-12-08T15:11:00.4038931Z  * [new branch]          task-owed-baton-restart-recovery -> origin/task-owed-baton-restart-recovery
+2026-12-08T15:11:00.4039462Z  * [new branch]          task-p0-repair-production-deployment-activation -> origin/task-p0-repair-production-deployment-activation
+2026-12-08T15:11:00.4039904Z  * [new branch]          task-product-conversation-detail-performance -> origin/task-product-conversation-detail-performance
+2026-12-08T15:11:00.4040445Z  * [new branch]          task-r1-gitrepository-delivery-authority-brief-2831d6a0 -> origin/task-r1-gitrepository-delivery-authority-brief-2831d6a0
+2026-12-08T15:11:00.4040835Z  * [new branch]          task-repository-cutover-offline-policy -> origin/task-repository-cutover-offline-policy
+2026-12-08T15:11:00.4041439Z  * [new branch]          task-repository-inspection-capability -> origin/task-repository-inspection-capability
+2026-12-08T15:11:00.4041957Z  * [new branch]          task-restart-llm-requesting-rca-boundedfix-20385ef3 -> origin/task-restart-llm-requesting-rca-boundedfix-20385ef3
+2026-12-08T15:11:00.4042244Z  * [new branch]          task-roadmap-owner-hotlinks -> origin/task-roadmap-owner-hotlinks
+2026-12-08T15:11:00.4042605Z  * [new branch]          task-sqlite-live-ownership-followup -> origin/task-sqlite-live-ownership-followup
+2026-12-08T15:11:00.4043255Z  * [new branch]          task-stale-continuation-opening-settlement-source-repair-e87be297 -> origin/task-stale-continuation-opening-settlement-source-repair-e87be297
+2026-12-08T15:11:00.4043631Z  * [new branch]          task-tmux-watchdog-cleanup-diagnostics -> origin/task-tmux-watchdog-cleanup-diagnostics
+2026-12-08T15:11:00.4043907Z  * [new branch]          task-token-efficiency-hunt -> origin/task-token-efficiency-hunt
+2026-12-08T15:11:00.4044283Z  * [new branch]          task/bash-handle-overpromise-feedback -> origin/task/bash-handle-overpromise-feedback
+2026-12-08T15:11:00.4044625Z  * [new branch]          task/close-final-map-lock-deadline -> origin/task/close-final-map-lock-deadline
+2026-12-08T15:11:00.4044920Z  * [new branch]          task/property-driven-deflake -> origin/task/property-driven-deflake
+2026-12-08T15:11:00.4045251Z  * [new branch]          task/reduce-rust-ci-capacity-cliff -> origin/task/reduce-rust-ci-capacity-cliff
+2026-12-08T15:11:00.4045522Z  * [new branch]          task/tier-a-local-inference -> origin/task/tier-a-local-inference
+2026-12-08T15:11:00.4045838Z  * [new branch]          tasks/check-workers-current-main -> origin/tasks/check-workers-current-main
+2026-12-08T15:11:00.4046181Z  * [new branch]          tasks/check-workers-source-complete -> origin/tasks/check-workers-source-complete
+2026-12-08T15:11:00.4046543Z  * [new branch]          tasks/ci-actions-optimization-handoff -> origin/tasks/ci-actions-optimization-handoff
+2026-12-08T15:11:00.4046887Z  * [new branch]          tasks/close-47011       -> origin/tasks/close-47011
+2026-12-08T15:11:00.4047227Z  * [new branch]          tasks/close-coordinator-drive-eval -> origin/tasks/close-coordinator-drive-eval
+2026-12-08T15:11:00.4047487Z  * [new branch]          tasks/close-mobile-actions -> origin/tasks/close-mobile-actions
+2026-12-08T15:11:00.4047817Z  * [new branch]          tasks/close-standalone-controller -> origin/tasks/close-standalone-controller
+2026-12-08T15:11:00.4048270Z  * [new branch]          tasks/global-coordinator-subagents-design-17011 -> origin/tasks/global-coordinator-subagents-design-17011
+2026-12-08T15:11:00.4048584Z  * [new branch]          test-tombstone-writer-boundary -> origin/test-tombstone-writer-boundary
+2026-12-08T15:11:00.4049062Z  * [new branch]          test/fast-check-cleanup -> origin/test/fast-check-cleanup
+2026-12-08T15:11:00.4049295Z  * [new branch]          tmux-backend-seam       -> origin/tmux-backend-seam
+2026-12-08T15:11:00.4049659Z  * [new branch]          tools/coordinator-continue-settings -> origin/tools/coordinator-continue-settings
+2026-12-08T15:11:00.4049933Z  * [new branch]          work/coordinator-home-98020 -> origin/work/coordinator-home-98020
+2026-12-08T15:11:00.4050151Z  * [new branch]          work/devpy-split        -> origin/work/devpy-split
+2026-12-08T15:11:00.4050440Z  * [new branch]          work/durable-goals-m1-storage -> origin/work/durable-goals-m1-storage
+2026-12-08T15:11:00.4050678Z  * [new branch]          work/federated-continue -> origin/work/federated-continue
+2026-12-08T15:11:00.4051106Z  * [new branch]          work/federated-conversation-actions-current -> origin/work/federated-conversation-actions-current
+2026-12-08T15:11:00.4051387Z  * [new branch]          work/federated-goal-commands -> origin/work/federated-goal-commands
+2026-12-08T15:11:00.4051696Z  * [new branch]          work/federation-durable-watches -> origin/work/federation-durable-watches
+2026-12-08T15:11:00.4052212Z  * [new branch]          work/federation-exact-peer-selector -> origin/work/federation-exact-peer-selector
+2026-12-08T15:11:00.4052495Z  * [new branch]          work/federation-goal-writes -> origin/work/federation-goal-writes
+2026-12-08T15:11:00.4052810Z  * [new branch]          work/federation-remote-controls -> origin/work/federation-remote-controls
+2026-12-08T15:11:00.4053064Z  * [new branch]          work/federation-slice1  -> origin/work/federation-slice1
+2026-12-08T15:11:00.4053372Z  * [new branch]          work/federation-unified-query -> origin/work/federation-unified-query
+2026-12-08T15:11:00.4053778Z  * [new branch]          work/sqlite-full-resource-flight-recorder -> origin/work/sqlite-full-resource-flight-recorder
+2026-12-08T15:11:00.4054039Z  * [new branch]          worker-standing-authority -> origin/worker-standing-authority
+2026-12-08T15:11:00.4054363Z  * [new branch]          worktree-agent-a60ac79f1ca578ca5 -> origin/worktree-agent-a60ac79f1ca578ca5
+2026-12-08T15:11:00.4054667Z  * [new branch]          worktree-async-jumping-hearth -> origin/worktree-async-jumping-hearth
+2026-12-08T15:11:00.4054989Z  * [new branch]          worktree-bubbly-sleeping-summit -> origin/worktree-bubbly-sleeping-summit
+2026-12-08T15:11:00.4055327Z  * [new branch]          worktree-cosmic-splashing-blossom -> origin/worktree-cosmic-splashing-blossom
+2026-12-08T15:11:00.4055679Z  * [new branch]          worktree-dazzling-waddling-reef -> origin/worktree-dazzling-waddling-reef
+2026-12-08T15:11:00.4056055Z  * [new branch]          worktree-dynamic-meandering-metcalfe -> origin/worktree-dynamic-meandering-metcalfe
+2026-12-08T15:11:00.4056367Z  * [new branch]          worktree-eager-stirring-cherny -> origin/worktree-eager-stirring-cherny
+2026-12-08T15:11:00.4056682Z  * [new branch]          worktree-elegant-weaving-noodle -> origin/worktree-elegant-weaving-noodle
+2026-12-08T15:11:00.4056983Z  * [new branch]          worktree-golden-honking-charm -> origin/worktree-golden-honking-charm
+2026-12-08T15:11:00.4057339Z  * [new branch]          worktree-goofy-fluttering-avalanche -> origin/worktree-goofy-fluttering-avalanche
+2026-12-08T15:11:00.4057804Z  * [new branch]          worktree-harmonic-spinning-wave -> origin/worktree-harmonic-spinning-wave
+2026-12-08T15:11:00.4058109Z  * [new branch]          worktree-hazy-plotting-anchor -> origin/worktree-hazy-plotting-anchor
+2026-12-08T15:11:00.4058418Z  * [new branch]          worktree-jazzy-drifting-pascal -> origin/worktree-jazzy-drifting-pascal
+2026-12-08T15:11:00.4058724Z  * [new branch]          worktree-parsed-crafting-cake -> origin/worktree-parsed-crafting-cake
+2026-12-08T15:11:00.4059145Z  * [new branch]          worktree-quiet-stargazing-sun -> origin/worktree-quiet-stargazing-sun
+2026-12-08T15:11:00.4059476Z  * [new branch]          worktree-quizzical-weaving-brook -> origin/worktree-quizzical-weaving-brook
+2026-12-08T15:11:00.4060015Z  * [new branch]          worktree-refactored-popping-wigderson -> origin/worktree-refactored-popping-wigderson
+2026-12-08T15:11:00.4060360Z  * [new branch]          worktree-serialized-stirring-lake -> origin/worktree-serialized-stirring-lake
+2026-12-08T15:11:00.4060709Z  * [new branch]          worktree-shimmying-swimming-parrot -> origin/worktree-shimmying-swimming-parrot
+2026-12-08T15:11:00.4061006Z  * [new branch]          worktree-snazzy-jumping-hare -> origin/worktree-snazzy-jumping-hare
+2026-12-08T15:11:00.4061302Z  * [new branch]          worktree-soft-wibbling-wadler -> origin/worktree-soft-wibbling-wadler
+2026-12-08T15:11:00.4061623Z  * [new branch]          worktree-spicy-sparking-whisper -> origin/worktree-spicy-sparking-whisper
+2026-12-08T15:11:00.4061932Z  * [new branch]          worktree-starry-seeking-raccoon -> origin/worktree-starry-seeking-raccoon
+2026-12-08T15:11:00.4062254Z  * [new branch]          worktree-steady-orbiting-parrot -> origin/worktree-steady-orbiting-parrot
+2026-12-08T15:11:00.4062606Z  * [new branch]          worktree-structured-squishing-kite -> origin/worktree-structured-squishing-kite
+2026-12-08T15:11:00.4063024Z  * [new branch]          worktree-warm-snacking-lecun -> origin/worktree-warm-snacking-lecun
+2026-12-08T15:11:00.4063350Z  * [new branch]          worktree-wobbly-sleeping-shore -> origin/worktree-wobbly-sleeping-shore
+2026-12-08T15:11:00.4063687Z  * [new branch]          worktree-woolly-leaping-porcupine -> origin/worktree-woolly-leaping-porcupine
+2026-12-08T15:11:00.4064007Z  * [new branch]          worktree-zesty-prancing-volcano -> origin/worktree-zesty-prancing-volcano
+2026-12-08T15:11:00.4064318Z  * [new branch]          worktree-zippy-tickling-liskov -> origin/worktree-zippy-tickling-liskov
+2026-12-08T15:11:00.4064481Z  * [new tag]             0.8.0                   -> 0.8.0
+2026-12-08T15:11:00.4064639Z  * [new tag]             0.8.1                   -> 0.8.1
+2026-12-08T15:11:00.4064795Z  * [new tag]             v0.1.0                  -> v0.1.0
+2026-12-08T15:11:00.4064962Z  * [new tag]             v0.10.0                 -> v0.10.0
+2026-12-08T15:11:00.4065117Z  * [new tag]             v0.11.0                 -> v0.11.0
+2026-12-08T15:11:00.4065287Z  * [new tag]             v0.11.1                 -> v0.11.1
+2026-12-08T15:11:00.4065445Z  * [new tag]             v0.11.2                 -> v0.11.2
+2026-12-08T15:11:00.4065597Z  * [new tag]             v0.12.0                 -> v0.12.0
+2026-12-08T15:11:00.4065753Z  * [new tag]             v0.13.0                 -> v0.13.0
+2026-12-08T15:11:00.4065924Z  * [new tag]             v0.13.0-rc.1            -> v0.13.0-rc.1
+2026-12-08T15:11:00.4066101Z  * [new tag]             v0.13.0-rc.2            -> v0.13.0-rc.2
+2026-12-08T15:11:00.4066267Z  * [new tag]             v0.13.0-rc.3            -> v0.13.0-rc.3
+2026-12-08T15:11:00.4066434Z  * [new tag]             v0.13.0-rc.4            -> v0.13.0-rc.4
+2026-12-08T15:11:00.4066596Z  * [new tag]             v0.13.1                 -> v0.13.1
+2026-12-08T15:11:00.4066757Z  * [new tag]             v0.13.2-rc.1            -> v0.13.2-rc.1
+2026-12-08T15:11:00.4066933Z  * [new tag]             v0.13.2-rc.10           -> v0.13.2-rc.10
+2026-12-08T15:11:00.4067229Z  * [new tag]             v0.13.2-rc.11           -> v0.13.2-rc.11
+2026-12-08T15:11:00.4067402Z  * [new tag]             v0.13.2-rc.12           -> v0.13.2-rc.12
+2026-12-08T15:11:00.4067574Z  * [new tag]             v0.13.2-rc.13           -> v0.13.2-rc.13
+2026-12-08T15:11:00.4067740Z  * [new tag]             v0.13.2-rc.14           -> v0.13.2-rc.14
+2026-12-08T15:11:00.4067908Z  * [new tag]             v0.13.2-rc.15           -> v0.13.2-rc.15
+2026-12-08T15:11:00.4068071Z  * [new tag]             v0.13.2-rc.16           -> v0.13.2-rc.16
+2026-12-08T15:11:00.4068245Z  * [new tag]             v0.13.2-rc.17           -> v0.13.2-rc.17
+2026-12-08T15:11:00.4068406Z  * [new tag]             v0.13.2-rc.18           -> v0.13.2-rc.18
+2026-12-08T15:11:00.4068573Z  * [new tag]             v0.13.2-rc.19           -> v0.13.2-rc.19
+2026-12-08T15:11:00.4068902Z  * [new tag]             v0.13.2-rc.2            -> v0.13.2-rc.2
+2026-12-08T15:11:00.4069073Z  * [new tag]             v0.13.2-rc.20           -> v0.13.2-rc.20
+2026-12-08T15:11:00.4069253Z  * [new tag]             v0.13.2-rc.21           -> v0.13.2-rc.21
+2026-12-08T15:11:00.4069415Z  * [new tag]             v0.13.2-rc.22           -> v0.13.2-rc.22
+2026-12-08T15:11:00.4069585Z  * [new tag]             v0.13.2-rc.23           -> v0.13.2-rc.23
+2026-12-08T15:11:00.4069754Z  * [new tag]             v0.13.2-rc.24           -> v0.13.2-rc.24
+2026-12-08T15:11:00.4069916Z  * [new tag]             v0.13.2-rc.25           -> v0.13.2-rc.25
+2026-12-08T15:11:00.4070082Z  * [new tag]             v0.13.2-rc.26           -> v0.13.2-rc.26
+2026-12-08T15:11:00.4070243Z  * [new tag]             v0.13.2-rc.27           -> v0.13.2-rc.27
+2026-12-08T15:11:00.4070409Z  * [new tag]             v0.13.2-rc.29           -> v0.13.2-rc.29
+2026-12-08T15:11:00.4070570Z  * [new tag]             v0.13.2-rc.3            -> v0.13.2-rc.3
+2026-12-08T15:11:00.4070738Z  * [new tag]             v0.13.2-rc.30           -> v0.13.2-rc.30
+2026-12-08T15:11:00.4070904Z  * [new tag]             v0.13.2-rc.31           -> v0.13.2-rc.31
+2026-12-08T15:11:00.4071200Z  * [new tag]             v0.13.2-rc.32           -> v0.13.2-rc.32
+2026-12-08T15:11:00.4071372Z  * [new tag]             v0.13.2-rc.33           -> v0.13.2-rc.33
+2026-12-08T15:11:00.4071534Z  * [new tag]             v0.13.2-rc.34           -> v0.13.2-rc.34
+2026-12-08T15:11:00.4071702Z  * [new tag]             v0.13.2-rc.35           -> v0.13.2-rc.35
+2026-12-08T15:11:00.4071870Z  * [new tag]             v0.13.2-rc.37           -> v0.13.2-rc.37
+2026-12-08T15:11:00.4072031Z  * [new tag]             v0.13.2-rc.38           -> v0.13.2-rc.38
+2026-12-08T15:11:00.4072201Z  * [new tag]             v0.13.2-rc.39           -> v0.13.2-rc.39
+2026-12-08T15:11:00.4072363Z  * [new tag]             v0.13.2-rc.4            -> v0.13.2-rc.4
+2026-12-08T15:11:00.4072527Z  * [new tag]             v0.13.2-rc.5            -> v0.13.2-rc.5
+2026-12-08T15:11:00.4072689Z  * [new tag]             v0.13.2-rc.6            -> v0.13.2-rc.6
+2026-12-08T15:11:00.4072862Z  * [new tag]             v0.13.2-rc.7            -> v0.13.2-rc.7
+2026-12-08T15:11:00.4073031Z  * [new tag]             v0.13.2-rc.8            -> v0.13.2-rc.8
+2026-12-08T15:11:00.4073189Z  * [new tag]             v0.2.0                  -> v0.2.0
+2026-12-08T15:11:00.4073346Z  * [new tag]             v0.3.0                  -> v0.3.0
+2026-12-08T15:11:00.4073498Z  * [new tag]             v0.4.0                  -> v0.4.0
+2026-12-08T15:11:00.4073654Z  * [new tag]             v0.5.0                  -> v0.5.0
+2026-12-08T15:11:00.4073803Z  * [new tag]             v0.6.0                  -> v0.6.0
+2026-12-08T15:11:00.4073962Z  * [new tag]             v0.7.0                  -> v0.7.0
+2026-12-08T15:11:00.4074119Z  * [new tag]             v0.9.0                  -> v0.9.0
+2026-12-08T15:11:00.4074267Z  * [new tag]             v0.9.1                  -> v0.9.1
+2026-12-08T15:11:00.4074512Z  * [new ref]             bc032584aa64dcaa4a1c21062598d26ee73343cf -> pull/1423/merge
+2026-12-08T15:11:00.4075854Z ##[endgroup]
+2026-12-08T15:11:00.4076349Z ##[group]Determining the checkout info
+2026-12-08T15:11:00.4076680Z ##[endgroup]
+2026-12-08T15:11:00.4076855Z [command]/usr/bin/git sparse-checkout disable
+2026-12-08T15:11:00.4077466Z [command]/usr/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-08T15:11:00.4078122Z ##[group]Checking out the ref
+2026-12-08T15:11:00.4078394Z [command]/usr/bin/git checkout --progress --force refs/remotes/pull/1423/merge
+2026-12-08T15:11:01.1933969Z Note: switching to 'refs/remotes/pull/1423/merge'.
+2026-12-08T15:11:01.1934477Z 
+2026-12-08T15:11:01.1934785Z You are in 'detached HEAD' state. You can look around, make experimental
+2026-12-08T15:11:01.1935511Z changes and commit them, and you can discard any commits you make in this
+2026-12-08T15:11:01.1936217Z state without impacting any branches by switching back to a branch.
+2026-12-08T15:11:01.1936632Z 
+2026-12-08T15:11:01.1936904Z If you want to create a new branch to retain commits you create, you may
+2026-12-08T15:11:01.1937602Z do so (now or later) by using -c with the switch command. Example:
+2026-12-08T15:11:01.1938013Z 
+2026-12-08T15:11:01.1938331Z   git switch -c <new-branch-name>
+2026-12-08T15:11:01.1938671Z 
+2026-12-08T15:11:01.1939122Z Or undo this operation with:
+2026-12-08T15:11:01.1939414Z 
+2026-12-08T15:11:01.1939573Z   git switch -
+2026-12-08T15:11:01.1939787Z 
+2026-12-08T15:11:01.1940163Z Turn off this advice by setting config variable advice.detachedHead to false
+2026-12-08T15:11:01.1940744Z 
+2026-12-08T15:11:01.1941522Z HEAD is now at bc032584a Merge 4e9942a9759de831d0ce50fd7ecdf707acd0adcd into 52c373353800fc8df10f0f50d58f3169fcfd715c
+2026-12-08T15:11:01.2046885Z ##[endgroup]
+2026-12-08T15:11:01.2103921Z [command]/usr/bin/git log -1 --format=%H
+2026-12-08T15:11:01.2134005Z bc032584aa64dcaa4a1c21062598d26ee73343cf
+2026-12-08T15:11:01.2498188Z ##[group]Run astral-sh/setup-uv@v7
+2026-12-08T15:11:01.2498505Z with:
+2026-12-08T15:11:01.2498925Z   activate-environment: false
+2026-12-08T15:11:01.2499291Z   working-directory: /home/runner/work/phoenix-ide/phoenix-ide
+2026-12-08T15:11:01.2502380Z   github-token: ***
+2026-12-08T15:11:01.2502620Z   enable-cache: auto
+2026-12-08T15:11:01.2503203Z   cache-dependency-glob: **/*requirements*.txt
+**/*requirements*.in
+**/*constraints*.txt
+**/*constraints*.in
+**/pyproject.toml
+**/uv.lock
+**/*.py.lock
+
+2026-12-08T15:11:01.2503829Z   restore-cache: true
+2026-12-08T15:11:01.2504047Z   save-cache: true
+2026-12-08T15:11:01.2504262Z   prune-cache: true
+2026-12-08T15:11:01.2504471Z   cache-python: false
+2026-12-08T15:11:01.2504703Z   ignore-nothing-to-cache: false
+2026-12-08T15:11:01.2504976Z   ignore-empty-workdir: false
+2026-12-08T15:11:01.2505236Z   add-problem-matchers: true
+2026-12-08T15:11:01.2505490Z   resolution-strategy: highest
+2026-12-08T15:11:01.2505729Z env:
+2026-12-08T15:11:01.2505971Z   PHOENIX_CHECK_ALL: 
+2026-12-08T15:11:01.2506204Z   PHOENIX_CHECK_BASE: origin/main
+2026-12-08T15:11:01.2506456Z ##[endgroup]
+2026-12-08T15:11:01.4500506Z Trying to find version for uv in: /home/runner/work/phoenix-ide/phoenix-ide/uv.toml
+2026-12-08T15:11:01.4520484Z Could not find file: /home/runner/work/phoenix-ide/phoenix-ide/uv.toml
+2026-12-08T15:11:01.4559753Z Trying to find version for uv in: /home/runner/work/phoenix-ide/phoenix-ide/pyproject.toml
+2026-12-08T15:11:01.4562377Z Could not find file: /home/runner/work/phoenix-ide/phoenix-ide/pyproject.toml
+2026-12-08T15:11:01.4570704Z Could not determine uv version from uv.toml or pyproject.toml. Falling back to latest.
+2026-12-08T15:11:01.4591285Z Fetching version data from https://raw.githubusercontent.com/astral-sh/versions/main/v1/uv.ndjson ...
+2026-12-08T15:11:01.5485335Z Downloading uv from "https://releases.astral.sh/github/uv/releases/download/0.13.13/uv-x86_64-unknown-linux-gnu.tar.gz" ...
+2026-12-08T15:11:01.7043257Z [command]/usr/bin/tar xz --warning=no-unknown-keyword --overwrite -C /home/runner/work/_temp/4065a71a-d87f-4e61-b85d-098f2224918a -f /home/runner/work/_temp/27f0f65d-86e7-4ca8-899d-a291d6f91556
+2026-12-08T15:11:01.9219221Z Added /home/runner/.local/bin to the path
+2026-12-08T15:11:01.9223140Z Added /opt/hostedtoolcache/uv/0.13.13/x86_64 to the path
+2026-12-08T15:11:01.9224776Z Set UV_PYTHON_INSTALL_DIR to /home/runner/work/_temp/uv-python-dir
+2026-12-08T15:11:01.9227728Z Added /home/runner/work/_temp/uv-python-dir to the path
+2026-12-08T15:11:01.9253190Z Set UV_CACHE_DIR to /home/runner/work/_temp/setup-uv-cache
+2026-12-08T15:11:01.9253669Z Successfully installed uv version 0.13.13
+2026-12-08T15:11:02.0013183Z Searching files using cache dependency glob: /home/runner/work/phoenix-ide/phoenix-ide/**/*requirements*.txt,/home/runner/work/phoenix-ide/phoenix-ide/**/*requirements*.in,/home/runner/work/phoenix-ide/phoenix-ide/**/*constraints*.txt,/home/runner/work/phoenix-ide/phoenix-ide/**/*constraints*.in,/home/runner/work/phoenix-ide/phoenix-ide/**/pyproject.toml,/home/runner/work/phoenix-ide/phoenix-ide/**/uv.lock,/home/runner/work/phoenix-ide/phoenix-ide/**/*.py.lock
+2026-12-08T15:11:02.9063614Z No matches found for glob
+2026-12-08T15:11:02.9098010Z ##[warning]No file matched to [/home/runner/work/phoenix-ide/phoenix-ide/**/*requirements*.txt,/home/runner/work/phoenix-ide/phoenix-ide/**/*requirements*.in,/home/runner/work/phoenix-ide/phoenix-ide/**/*constraints*.txt,/home/runner/work/phoenix-ide/phoenix-ide/**/*constraints*.in,/home/runner/work/phoenix-ide/phoenix-ide/**/pyproject.toml,/home/runner/work/phoenix-ide/phoenix-ide/**/uv.lock,/home/runner/work/phoenix-ide/phoenix-ide/**/*.py.lock]. The cache will never get invalidated. Make sure you have checked out the target repository and configured the cache-dependency-glob input correctly.
+2026-12-08T15:11:02.9155362Z Trying to restore cache from GitHub Actions cache with key: setup-uv-2-x86_64-unknown-linux-gnu-ubuntu-26.04-3.14.4-pruned-no-dependency-glob
+2026-12-08T15:11:03.1663831Z Cache hit for: setup-uv-2-x86_64-unknown-linux-gnu-ubuntu-26.04-3.14.4-pruned-no-dependency-glob
+2026-12-08T15:11:03.7906770Z Received 19280 of 19280 (100.0%), 0.1 MBs/sec
+2026-12-08T15:11:03.7907368Z Cache Size: ~0 MB (19280 B)
+2026-12-08T15:11:03.7943524Z [command]/usr/bin/tar -xf /home/runner/work/_temp/fee08272-e2c5-484f-9f55-8a07acd60a5c/cache.tzst -P -C /home/runner/work/phoenix-ide/phoenix-ide --use-compress-program unzstd
+2026-12-08T15:11:03.8027916Z Cache restored successfully
+2026-12-08T15:11:03.8032474Z cache restored from GitHub Actions cache with key: setup-uv-2-x86_64-unknown-linux-gnu-ubuntu-26.04-3.14.4-pruned-no-dependency-glob
+2026-12-08T15:11:03.8758698Z ##[group]Run actions/setup-node@v6
+2026-12-08T15:11:03.8759351Z with:
+2026-12-08T15:11:03.8759566Z   node-version: 26
+2026-12-08T15:11:03.8759795Z   check-latest: false
+2026-12-08T15:11:03.8762517Z   token: ***
+2026-12-08T15:11:03.8762756Z   package-manager-cache: true
+2026-12-08T15:11:03.8763017Z env:
+2026-12-08T15:11:03.8763214Z   PHOENIX_CHECK_ALL: 
+2026-12-08T15:11:03.8763462Z   PHOENIX_CHECK_BASE: origin/main
+2026-12-08T15:11:03.8763819Z   UV_PYTHON_INSTALL_DIR: /home/runner/work/_temp/uv-python-dir
+2026-12-08T15:11:03.8764237Z   UV_CACHE_DIR: /home/runner/work/_temp/setup-uv-cache
+2026-12-08T15:11:03.8764548Z ##[endgroup]
+2026-12-08T15:11:04.0266660Z Found in cache @ /opt/hostedtoolcache/node/26.13.1/x64
+2026-12-08T15:11:04.0271279Z ##[group]Environment details
+2026-12-08T15:11:04.4580870Z node: v26.13.1
+2026-12-08T15:11:04.4581508Z npm: 11.20.0
+2026-12-08T15:11:04.4581983Z yarn: 1.22.22
+2026-12-08T15:11:04.4583627Z ##[endgroup]
+2026-12-08T15:11:04.4749737Z ##[group]Run ./dev.py check --lanes task
+2026-12-08T15:11:04.4750282Z [36;1m./dev.py check --lanes task[0m
+2026-12-08T15:11:04.4789522Z shell: /usr/bin/bash -e {0}
+2026-12-08T15:11:04.4789821Z env:
+2026-12-08T15:11:04.4790040Z   PHOENIX_CHECK_ALL: 
+2026-12-08T15:11:04.4790432Z   PHOENIX_CHECK_BASE: origin/main
+2026-12-08T15:11:04.4790796Z   UV_PYTHON_INSTALL_DIR: /home/runner/work/_temp/uv-python-dir
+2026-12-08T15:11:04.4791211Z   UV_CACHE_DIR: /home/runner/work/_temp/setup-uv-cache
+2026-12-08T15:11:04.4791533Z ##[endgroup]
+2026-12-08T15:11:04.5893269Z Downloading cpython-3.13.18-linux-x86_64-gnu (download) (34.0MiB)
+2026-12-08T15:11:05.2271044Z  Downloaded cpython-3.13.18-linux-x86_64-gnu (download)
+2026-12-08T15:11:05.4833780Z Downloading taskmd (1.0MiB)
+2026-12-08T15:11:05.5636621Z  Downloaded taskmd
+2026-12-08T15:11:05.5658601Z Installed 1 package in 1ms
+2026-12-08T15:11:06.1062804Z   i  lane filter: [task]
+2026-12-08T15:11:06.1063850Z   i  check execution: one lane at a time; child worker budget: 4
+2026-12-08T15:11:06.1064370Z 
+2026-12-08T15:11:06.1064773Z Running checks within the shared worker budget...
+2026-12-08T15:11:06.1065196Z 
+2026-12-08T15:11:06.1181592Z   ✗ task validation    (0.0s)
+2026-12-08T15:11:06.1182100Z 
+2026-12-08T15:11:06.1182898Z ── task validation ───────────────────────────────────
+2026-12-08T15:11:06.1183787Z ✗ 1 task validation error(s) (taskmd unknown):
+2026-12-08T15:11:06.1186000Z   - duplicate task id 99014: 99014-p1-blocked--qualify-exact-systemd-prefix65-current-target.md, 99014-p1-done--prune-models-qualify-gpt-6-2-sol.md — run 'taskmd fix' to auto-renumber
+2026-12-08T15:11:06.1187557Z 
+2026-12-08T15:11:06.1188273Z Run './dev.py tasks fix' to auto-fix (legacy IDs, duplicate IDs).
+2026-12-08T15:11:06.1188979Z 
+2026-12-08T15:11:06.1189389Z ✗ 1 of 1 checks failed (0.1s)
+2026-12-08T15:11:06.1426448Z ##[error]Process completed with exit code 1.
+2026-12-08T15:11:06.1539497Z Post job cleanup.
+2026-12-08T15:11:06.2498586Z [command]/usr/bin/git version
+2026-12-08T15:11:06.2552183Z git version 2.56.1
+2026-12-08T15:11:06.2604102Z Temporarily overriding HOME='/home/runner/work/_temp/20965da2-754a-4e84-9b65-322447ead48e' before making global git config changes
+2026-12-08T15:11:06.2605427Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T15:11:06.2610919Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/phoenix-ide/phoenix-ide
+2026-12-08T15:11:06.2655820Z Removing SSH command configuration
+2026-12-08T15:11:06.2664375Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T15:11:06.2713945Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T15:11:06.3073062Z Removing HTTP extra header
+2026-12-08T15:11:06.3081384Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T15:11:06.3129245Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T15:11:06.3517675Z Removing includeIf entries pointing to credentials config files
+2026-12-08T15:11:06.3535335Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T15:11:06.3592420Z includeif.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git.path
+2026-12-08T15:11:06.3608124Z includeif.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git/worktrees/*.path
+2026-12-08T15:11:06.3611747Z includeif.gitdir:/github/workspace/.git.path
+2026-12-08T15:11:06.3625083Z includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-08T15:11:06.3627878Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git.path
+2026-12-08T15:11:06.3653918Z /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3671073Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git.path /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3721304Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git/worktrees/*.path
+2026-12-08T15:11:06.3756303Z /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3771004Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/phoenix-ide/phoenix-ide/.git/worktrees/*.path /home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3816805Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-08T15:11:06.3865565Z /github/runner_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3869540Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path /github/runner_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3905458Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-08T15:11:06.3964607Z /github/runner_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.3974552Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path /github/runner_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config
+2026-12-08T15:11:06.4028054Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T15:11:06.4371567Z Removing credentials config '/home/runner/work/_temp/git-credentials-4674b35e-0b24-4a71-bf3a-7453e8c41b3b.config'
+2026-12-08T15:11:06.4564681Z Cleaning up orphan processes

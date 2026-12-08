@@ -1,0 +1,163 @@
+commit 41de8420e95ee5cf3d0c8981f44cab6f9662c6a7
+Merge: 40eb8fff3 52c373353
+Author:     t <t@phoenix>
+AuthorDate: Tue Dec 8 09:58:38 2026 -0500
+Commit:     t <t@phoenix>
+CommitDate: Tue Dec 8 09:58:38 2026 -0500
+
+    merge: integrate current main catalog without changing frozen receipts
+
+ .gitignore                                         |    1 +
+ Cargo.lock                                         |    2 +-
+ README.md                                          |    2 +-
+ crates/phoenix-agents/src/lib.rs                   |   16 +-
+ crates/phoenix-core/src/builtin_models.rs          |  180 +
+ .../phoenix-core/src/domain/strict_tool_schema.rs  |   90 +
+ crates/phoenix-core/src/lib.rs                     |    1 +
+ crates/phoenix-core/src/subagent_qualification.rs  |   71 +-
+ crates/phoenix-db/src/coordinator_scanner.rs       |    2 +-
+ crates/phoenix-db/src/lib.rs                       |   22 +-
+ crates/phoenix-db/src/slack_gateway.rs             |   27 +
+ crates/phoenix-db/src/sub_agent_lifecycle.rs       |    8 +-
+ crates/phoenix-ide/Cargo.toml                      |    2 +-
+ .../src/api/federation_two_instance/query.rs       |    6 +-
+ crates/phoenix-ide/src/api/handlers.rs             |   46 +-
+ crates/phoenix-ide/src/api/types.rs                |    2 +-
+ crates/phoenix-ide/src/api/usage.rs                |  138 +-
+ crates/phoenix-ide/src/chain_qa/tests.rs           |    2 +-
+ .../src/continuation_service/native/tests.rs       |    4 +-
+ .../native/tests/owner_handoff.rs                  |    2 +-
+ .../src/conversation_action_tools/tests.rs         |   14 +-
+ crates/phoenix-ide/src/conversation_actions.rs     |   34 +-
+ .../phoenix-ide/src/coordinator_scanner/tests.rs   |    2 +-
+ crates/phoenix-ide/src/coordinator_tools.rs        |   44 +-
+ crates/phoenix-ide/src/lib.rs                      |   11 +
+ crates/phoenix-ide/src/runtime.rs                  |   36 +-
+ crates/phoenix-ide/src/runtime/agent_execution.rs  |   92 +-
+ crates/phoenix-ide/src/runtime/creation_worker.rs  |    2 +-
+ crates/phoenix-ide/src/runtime/executor.rs         |  125 +-
+ .../src/runtime/executor/native_spawn/tests.rs     |   12 +-
+ .../tracking_context_tests/live/foreground.rs      |    2 +-
+ crates/phoenix-ide/src/runtime/testing.rs          |    6 +-
+ .../src/runtime/tool_surface_recovery.rs           |    2 +-
+ crates/phoenix-ide/src/runtime/traits.rs           |   20 +-
+ crates/phoenix-ide/src/slack_gateway/driver.rs     |    2 +-
+ crates/phoenix-ide/src/slack_gateway/reply.rs      |    4 +-
+ .../phoenix-ide/src/strict_schema_catalog_tests.rs |  150 +
+ crates/phoenix-llm/src/access.rs                   |   54 +-
+ crates/phoenix-llm/src/access/tests.rs             |   68 +-
+ crates/phoenix-llm/src/anthropic.rs                |   29 +-
+ crates/phoenix-llm/src/discovery.rs                |    6 +-
+ crates/phoenix-llm/src/model_config/tests.rs       |    4 +-
+ crates/phoenix-llm/src/models.rs                   |  428 +-
+ crates/phoenix-llm/src/openai.rs                   |  133 +-
+ crates/phoenix-llm/src/proptests.rs                |   16 +-
+ crates/phoenix-llm/src/registry.rs                 |  474 +-
+ .../phoenix-llm/src/registry/access_plan_tests.rs  |   19 +-
+ crates/phoenix-llm/src/registry/legacy_golden.json | 8318 +-------------------
+ .../src/registry/legacy_golden_tests.rs            |    6 +-
+ crates/phoenix-llm/src/registry/listing_tests.rs   |   91 +-
+ crates/phoenix-llm/src/service.rs                  |   52 +-
+ crates/phoenix-llm/tests/user_model_config.rs      |   14 +-
+ crates/phoenix-tools/src/subagent.rs               |   37 +-
+ docs/agents-config.md                              |   10 +-
+ ios/PhoenixMobile/ICU/PhoenixICU.h                 |    5 +
+ ios/PhoenixMobile/ICU/module.modulemap             |    5 +
+ ios/PhoenixMobile/Sources/AppModel.swift           |   88 +-
+ .../Sources/Fixtures/FixtureFollow.swift           |   16 +-
+ .../Sources/Fixtures/FixtureHarness.swift          |  210 +
+ .../Sources/Fixtures/FixtureMarkdown.swift         |   39 +-
+ .../Sources/Fixtures/FixtureNotes.swift            |   21 +
+ .../Sources/Store/ConversationListStore.swift      |  113 +-
+ .../Sources/Store/ConversationSession.swift        |   36 +
+ ios/PhoenixMobile/Sources/Support/Clipboard.swift  |    8 +
+ .../Sources/Views/AnnotationSheet.swift            |   29 +-
+ .../Sources/Views/ConversationListView.swift       |    2 +-
+ .../Sources/Views/ConversationView.swift           |   56 +-
+ .../Sources/Views/ImageResultViews.swift           |  145 +
+ .../Sources/Views/Markdown/MarkdownBounds.swift    |    2 +-
+ .../Sources/Views/Markdown/MarkdownStream.swift    |   50 +-
+ .../Sources/Views/Markdown/MarkdownStyle.swift     |   43 +-
+ .../Views/Markdown/MarkdownTableLayout.swift       |    7 +
+ .../Sources/Views/Markdown/MarkdownTableView.swift |    2 +-
+ .../Sources/Views/Markdown/MarkdownView.swift      |    6 +-
+ .../Views/Markdown/SelectableTextBlock.swift       |   13 +-
+ ios/PhoenixMobile/Sources/Views/MessageViews.swift |    2 +-
+ ios/PhoenixMobile/Sources/Views/PatchViews.swift   |  261 +
+ ios/PhoenixMobile/Sources/Views/ToolCopy.swift     |   36 +
+ ios/PhoenixMobile/Sources/Views/ToolViews.swift    |   22 +
+ .../Views/Transcript/TranscriptScroll.swift        |  151 +-
+ .../Tests/ConversationListStoreTests.swift         |    9 +-
+ .../Tests/DestinationIdentityTests.swift           |    7 +-
+ ios/PhoenixMobile/Tests/DraftAnnotationTests.swift |   34 +
+ .../Tests/ForegroundReconnectTests.swift           |  120 +-
+ ios/PhoenixMobile/Tests/ImageResultTests.swift     |   56 +
+ ios/PhoenixMobile/Tests/MarkdownLayoutTests.swift  |   94 +-
+ ios/PhoenixMobile/Tests/MarkdownStreamTests.swift  |   20 +
+ ios/PhoenixMobile/Tests/MarkdownTableTests.swift   |    7 +-
+ ios/PhoenixMobile/Tests/PatchViewTests.swift       |   94 +
+ ios/PhoenixMobile/Tests/ReadCursorTests.swift      |    5 +
+ .../Tests/TranscriptFollowTests.swift              |   84 +-
+ .../Tests/TranscriptScrollTests.swift              |   98 +
+ .../UITests/PhoenixMobileFixtureUITests.swift      |  169 +
+ ios/PhoenixMobile/project.yml                      |    2 +-
+ .../Phoenix/PhoenixTests/ConfigurationTests.swift  |   18 +-
+ ...-superseded-built-ins-and-qualify-gpt-62-sol.md |   95 +
+ ...u-incompatible-rc38-with-exact-official-rc39.md |    8 +-
+ ...lify-published-linux-systemd-prefix65-to201.md} |    2 +-
+ specs/adrs/README.md                               |    9 +-
+ specs/ios_client/executive.md                      |    4 +-
+ specs/ios_client/requirements.md                   |   48 +-
+ specs/keyword_search/executive.md                  |    2 +-
+ specs/llm/executive.md                             |   67 +-
+ specs/llm/requirements.md                          |   29 +-
+ specs/llm/responses.allium                         |    4 +-
+ specs/subagents/executive.md                       |    5 +-
+ specs/subagents/requirements.md                    |    4 +-
+ specs/subagents/subagents.allium                   |    7 +-
+ ...in-progress--ios-vnext-tool-output-rendering.md |   71 +
+ ...07-p2-ready--ios-vnext-tool-output-rendering.md |   26 -
+ ...1-p3-done--ios-stream-draw-wait-test-flakes.md} |    0
+ ...dy--ios-follow-test-host-draws-no-rows-first.md |   14 +
+ ...18-p3-done--ios-rtl-paragraphs-left-aligned.md} |    0
+ ...42019-p3-done--ios-jump-to-hidden-table-row.md} |    0
+ ...-p3-done--ios-markdown-copy-clipboard-empty.md} |    0
+ ...ce.md => 42021-p2-done--ios-list-one-source.md} |    0
+ ...-p2-done--ios-hosted-tests-reader-detection.md} |    4 +
+ ...3-p2-ready--ios-tall-queue-follow-bottom-pin.md |   72 +
+ ...4-p3-ready--ios-jump-draws-hidden-table-rows.md |    1 +
+ tasks/42025-p2-ready--ios-tool-020-read-file.md    |    1 +
+ ...42026-p2-ready--ios-tool-030-terminal-family.md |    1 +
+ .../42027-p3-ready--ios-tool-040-search-family.md  |    1 +
+ tasks/42028-p2-done--ios-tool-050-image-results.md |    1 +
+ ...42029-p3-ready--ios-tool-060-browser-actions.md |    1 +
+ ...42030-p3-ready--ios-tool-070-browser-profile.md |    1 +
+ tasks/42031-p2-ready--ios-tool-080-subagents.md    |    1 +
+ tasks/42032-p3-ready--ios-tool-090-questions.md    |    1 +
+ tasks/42033-p3-ready--ios-tool-100-present-svg.md  |    1 +
+ tasks/42034-p3-ready--ios-tool-110-planning.md     |    1 +
+ ...35-p3-ready--ios-tool-120-coordinator-family.md |    1 +
+ ...2036-p2-ready--ios-tool-130-unknown-fallback.md |    1 +
+ tasks/42037-p2-done--ios-tool-010-patch.md         |    1 +
+ ...2038-p2-ready--ios-max-height-thumbnail-hang.md |   24 +
+ ...-done--fix-slack-gateway-reply-strict-schema.md |  137 +
+ ...dy--picker-preselects-retired-model-replacem.md |    1 +
+ ...14-p1-done--prune-models-qualify-gpt-6-2-sol.md |   70 +
+ .../CommandPalette/CommandPalette.test.tsx         |    2 +-
+ ui/src/components/MessageComponents.test.tsx       |    4 +-
+ ui/src/components/StateBar.test.tsx                |  172 +-
+ ui/src/components/WorkActions.test.tsx             |    4 +-
+ ui/src/fixtures/conversationPanel/scenarios.ts     |    2 +-
+ ui/src/fixtures/coordinator/renderFixture.tsx      |    2 +-
+ .../fixtures/mobileConversationList/scenarios.ts   |    2 +-
+ .../mobileMultiPrConversation/renderFixture.tsx    |    6 +-
+ .../mobileMultiPrConversation/scenarios.ts         |    2 +-
+ ui/src/fixtures/newConversation/scenarios.ts       |    8 +-
+ ui/src/fixtures/sidebar/scenarios.ts               |    2 +-
+ ui/src/fixtures/statusLine/renderFixture.tsx       |    2 +-
+ .../hooks/useCreateConversation.accessPlan.test.ts |    6 +-
+ ui/src/hooks/useCreateConversation.test.ts         |   18 +-
+ ui/src/pages/UsagePage.test.tsx                    |    4 +-
+ ui/src/stories/subagent-task-details.stories.tsx   |    2 +-
+ ui/src/utils/conversationIdentity.test.ts          |    4 +-
+ 153 files changed, 4122 insertions(+), 9963 deletions(-)
