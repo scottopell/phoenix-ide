@@ -1,12 +1,20 @@
 # Published schema65 → target202 harness preparation
 
-**Official RC39 identity verified; actual target202 guest/runtime qualification
-pending — NO-GO.** `release-binding.json` now records the independently verified
-official release identity and registry, with original official receipts under
-`receipts/official-rc39/`. These are provenance/identity receipts, not CPU,
-migration, systemd/reboot or successor-runtime execution receipts. Historical201
-passes do not transfer to RC39/202. This documentation update performed no guest,
-CI dispatch, merge, release, deployment or production action.
+**Official RC39 identity and eight published202 no-AVX lifecycle cases verified;
+full successor-runtime qualification pending — NO-GO.** `release-binding.json`
+records official identity/registry, with original publication receipts under
+`receipts/official-rc39/`. Disposable run
+[47980601645](https://github.com/scottopell/phoenix-ide/actions/runs/47980601645)
+at controller `f8aa3c73504c44c100f2f82b08ad8ccd1905afc4` passed all eight
+lifecycle cases using exact official bytes. Original execution receipts and
+independent audit scope/limitations are under `receipts/lifecycle-f8aa3c735/`.
+The final workflow step intentionally failed: authentic201 successor-runtime
+fixture/export, candidate reopen/provider journey, exact-origin retry and
+foreign/scope/archive refusal evidence are not integrated. This is missing harness
+coverage, **not a runner-admission blocker or a passing full qualification**.
+Separate restored-copy/on-host admission is also outstanding. No deployment,
+merge, release retry, Homelab or production-data access occurred. Historical201
+passes remain separate and do not transfer to RC39/202.
 
 ## Reuse boundary
 

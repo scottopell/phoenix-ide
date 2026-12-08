@@ -1,6 +1,6 @@
 # Qualify exact protected Linux systemd prefix65 → official RC39/target202
 
-## Current status — official identity verified; execution pending (NO-GO)
+## Current status — official identity and lifecycle verified; runtime pending (NO-GO)
 
 Task remains **BLOCKED**. The verified official replacement is
 `v0.13.2-rc.39` / source `259791e33667eccdebf741d3d3f7ffdf54b77a09`,
@@ -18,18 +18,25 @@ not CPU/runtime qualification.
 The current worktree controller/helper replaces—not aliases—the CPU-incompatible
 RC38/201 admission with exact RC39/202; REQ-PD-033, REQ-COMP-024 and ADR-366
 record the bounded replacement. Published/prepared128 contracts stay separate.
-Actual RC39 no-AVX CPU execution, authentic65→202 migration/data checks,
-real-systemd/reboot/retained-CLI/controller and successor-runtime qualification
-remain pending. Complete/review runtime fixtures and orchestration, select the
-exact controller/helper source, retain new original execution receipts, and
-obtain independent review/exact-head checks plus separate final host admission.
+Published run47980601645 at controller `f8aa3c73504c44c100f2f82b08ad8ccd1905afc4`
+now supplies eight passing real no-AVX KVM/systemd lifecycle cases, authentic65→202
+migration/data reports, fences, reboot, real migration68 failure/prefix67,
+fixture-only repair and retained production-helper CLI forward recovery/refusals.
+Receipts and independent audit limits are retained under
+`docs/qa/systemd-prefix65-to202/receipts/lifecycle-f8aa3c735/`.
+The workflow deliberately failed its final gate: no integrated genuine201 benign
+parent/child/successor fixture/export, published candidate reopen/provider journey,
+exact-origin retry deduplication or foreign/scope/archive refusal receipts.
+The registered runner admitted and executed the lifecycle; this is **missing runtime
+harness coverage, not a runner-admission blocker**. Complete those actual runtime
+journeys and exact-head checks plus separate final host admission.
 **NO-GO for Homelab/deployment.** No historical201 pass transfers to202.
 
 The sections below retain the historical investigation and dated checkpoints.
 Their publication-pending, absent-binding, RC38-current and selector-pending
 statements describe those checkpoints, not current release identity or admission.
-The official identity gate is now closed; actual202 guest/runtime evidence is
-not. This documentation/status cleanup performed no deployment, publication,
+Official identity and disposable lifecycle component gates are now closed; the
+full runtime gate is not. This documentation/status cleanup performed no deployment, publication,
 merge or production access.
 
 ## Commission and boundaries

@@ -45,7 +45,7 @@ limitation explicitly.
 | REQ-COMP-008 | Exact Kache 1.2.2 strict local-only selection is qualified on macOS arm64 (ADR-225) and Linux x86_64 (ADR-289); remote caching and other architectures remain outside its contract. The development doctor reports the effective request, read-only backend selection, executable, version, scope and fallback reasons without starting a daemon or leaving probe-created cache state. Runtime readiness is checked when Cargo starts; unusable explicit selections fail actionably and `RUSTC_WRAPPER` remains authoritative. |
 | REQ-COMP-012/013/015/017/018/019 | Withdrawn macOS qualifications; IDs reserved |
 | REQ-COMP-014/016 | Existing exact protected Linux systemd qualification remains active |
-| REQ-COMP-024 | Exact official RC39 artifact provenance verified; actual 202-target migration, target-CPU execution and Linux systemd/reboot qualification pending; source-level tests are not release qualification; not live-ready |
+| REQ-COMP-024 | Exact RC39 identity and eight no-AVX disposable migration/systemd/reboot/recovery cases verified in run47980601645; full successor-runtime/retry/refusal and separate host gates pending; not live-ready |
 | REQ-COMP-020 | Goals lineage validation remains candidate-owned; see below |
 | REQ-COMP-022 | Exact canonical 158-high post-129 tail with only migration 156 absent is admitted for ordinary forward migration; every other post-129 registered-predecessor gap remains rejected |
 

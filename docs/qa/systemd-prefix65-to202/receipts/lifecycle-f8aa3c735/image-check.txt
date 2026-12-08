@@ -1,0 +1,1 @@
+/home/runner/work/_temp/phoenix-kvm-lifecycle.vLkoO1d0/ubuntu.img: OK

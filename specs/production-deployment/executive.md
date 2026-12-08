@@ -33,10 +33,18 @@ The exact registry SHA-256 is
 ELF/debug pair has debug SHA-256
 `36eb4c3a5ff7cd0d40b74a3db814a69afcbeb9b72ebb50f286ffd4fb76c86da9`
 and BuildID `ecb0ae9149a1c38f94fd7a0a80bbab5dff4bbe7e`.
-These are artifact-provenance checks, not runtime qualification. No actual RC39
-202-target migration, target-CPU execution, Linux systemd activation, or reboot
-results exist; the route is **not live-ready**. Historical RC38/macOS fixture
-results and source-level controller/unit tests do not qualify this replacement.
+Published202 run `47980601645` at controller
+`f8aa3c73504c44c100f2f82b08ad8ccd1905afc4` supplies eight passing disposable
+KVM/qemu64 no-AVX lifecycle cases: exact official candidate identity, synthetic
+65→202 migration/data assertions, both-unit fences, cutover, orderly reboot,
+actual migration68 failure at prefix67, explicit fixture-only repair and retained
+CLI forward recovery/refusals. Original receipts and scope limits are retained in
+`docs/qa/systemd-prefix65-to202/receipts/lifecycle-f8aa3c735/`.
+The workflow deliberately fails its final summary: full successor-runtime delivery,
+reopen/restart, exact-origin retry deduplication and negative-authority journeys
+are missing. Original postmigration DB/proof objects are not retained for independent
+requery. This is **not full qualification or live readiness**; separate host admission
+is also outstanding. Historical RC38/macOS results do not transfer to this candidate.
 Ordinary systemd still rejects pending
 migrations before handoff. Bare Linux retains authenticated supervisor ownership,
 startup digest matching, direct-child identity, stop semantics and reboot guidance.
@@ -48,7 +56,7 @@ startup digest matching, direct-child identity, stop semantics and reboot guidan
 | REQ-PD-001–009,011–017 | Backend selection/source preparation, independent ownership, exact verification and durable status; backend-specific tests and disposable harnesses |
 | REQ-PD-010 | Ordinary Linux runtime-artifact rollback; no database compatibility claim |
 | REQ-PD-021,023–027,029 | Existing exact protected Linux contracts preserved; previously reported systemd focused suite 32 tests passes |
-| REQ-PD-033 | Exact official RC39 artifact provenance verified; actual 202-target migration, target-CPU execution and Linux systemd/reboot qualification pending; source-level tests are not release qualification; not live-ready |
+| REQ-PD-033 | Exact RC39 identity and eight no-AVX disposable migration/systemd/reboot/recovery cases verified in run47980601645; full successor-runtime/retry/refusal and separate host gates pending; not live-ready |
 | REQ-PD-018–020,022,028,030 | Withdrawn macOS routes; ADR-230 |
 | REQ-PD-032 | `TimeoutStopSec` from `SERVICE_STOP_TIMEOUT_SECS` (45) in the generated unit; systemd helper transition default 60 s; `test_service_managers_allow_shutdown_its_drain_and_helpers_outwait_them`. Applies from the next deploy. |
 | REQ-PD-031 | Protocol-2 launchd helper, 21 helper and 60 installer tests; explicit manual recovery and 32 UI tests |
