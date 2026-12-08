@@ -192,8 +192,11 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
   };
   const actedRef = useRef(false);
   const actionSeqAtMountRef = useRef(userActionSeq?.current ?? 0);
+  // Set once this banner has sent its "continue", by any path.
+  const retriedRef = useRef(false);
   const handleRetry = () => {
     actedRef.current = true;
+    retriedRef.current = true;
     onRetry?.();
   };
   const handleDismiss = () => {
@@ -204,8 +207,12 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
     actedRef.current || (!!userActionSeq && userActionSeq.current !== actionSeqAtMountRef.current);
   const resumeAfterRecovery = () => {
     if (userAlreadyActed()) return;
-    actedRef.current = true;
-    onRetry?.();
+    handleRetry();
+  };
+  // A user's own check click may follow an earlier plan switch, so only an
+  // earlier retry from this banner suppresses it.
+  const retryAfterCheck = () => {
+    if (!retriedRef.current) handleRetry();
   };
   const recheckPlan = canUserResume && errorKind === 'connectivity_unavailable' ? accessPlan?.name : undefined;
 
@@ -274,7 +281,7 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
             {(canSignIn || alternatives.length > 0 || recheckPlan) && (
               <div className="error-recovery-actions">
                 {recheckPlan && (
-                  <ConnectivityRecheck plan={recheckPlan} onResume={resumeAfterRecovery} isStale={userAlreadyActed} />
+                  <ConnectivityRecheck plan={recheckPlan} onResume={resumeAfterRecovery} onRetryNow={retryAfterCheck} isStale={userAlreadyActed} />
                 )}
                 {canSignIn && (
                   <button

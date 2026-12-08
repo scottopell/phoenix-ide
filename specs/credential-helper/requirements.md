@@ -143,7 +143,10 @@ THE SYSTEM SHALL join that run instead of starting another
 
 WHEN the provider rejects a helper credential while the helper has no valid
 cached credential (expired or cleared)
-THE SYSTEM SHALL start one helper run, recorded as a refresh after rejection
+THE SYSTEM SHALL start one helper run, recorded as a refresh after rejection,
+unless the rejected credential is an expired credential that was itself
+obtained by a refresh after rejection, which ends the request with a terminal
+authentication error like any other rejected refreshed credential
 
 WHEN the provider rejects a helper credential while the helper is failed
 THE SYSTEM SHALL end the request with a terminal authentication error and

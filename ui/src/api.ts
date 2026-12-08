@@ -1705,6 +1705,7 @@ export const api = {
     const resp = await fetch(`/api/access-plans/${encodeURIComponent(plan)}/connectivity-check`, {
       method: 'POST',
     });
+    if (resp.status === 404) throw new NotFoundError(`Unknown access plan '${plan}'`);
     if (!resp.ok) throw new Error(`Connectivity check failed (${resp.status})`);
     return resp.json() as Promise<ConnectivityCheckResponse>;
   },

@@ -46,10 +46,14 @@ export function CodexLoginPanel({ onDismiss, onSignedIn }: CodexLoginPanelProps)
     setPkceStart(null);
     setError(null);
     void refreshModels().catch(() => {});
+    // Resume only once the new credential is live; a sign-in that needs a
+    // restart keeps the panel (and its restart notice) on screen.
     api.codexLoginPreflight()
-      .then((p) => setPreflight(p))
-      .catch(() => {});
-    onSignedInRef.current?.();
+      .then((p) => {
+        setPreflight(p);
+        if (!p.restart_required_after_login) onSignedInRef.current?.();
+      })
+      .catch(() => onSignedInRef.current?.());
   }, []);
 
   // Single-click browser sign-in: open a popup synchronously inside the user

@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, fireEvent, render, screen } from '@testing-library/react';
 import { ErrorBanner } from './ErrorBanner';
 import { getErrorPresentation } from '../errorPresentation';
+import { NotFoundError } from '../api';
 
 vi.mock('../codexQuota', () => ({
   useCodexQuota: () => null,
@@ -10,6 +11,7 @@ vi.mock('../codexQuota', () => ({
 const { checkPlanConnectivity } = vi.hoisted(() => ({ checkPlanConnectivity: vi.fn() }));
 
 vi.mock('../api', () => ({
+  NotFoundError: class NotFoundError extends Error {},
   api: { codexResetCredits: async () => ({ type: 'signed_out' }), checkPlanConnectivity },
   credentialHelperRunUrl: (plan?: string | null) =>
     plan ? `/api/credential-helper/run?plan=${encodeURIComponent(plan)}` : '/api/credential-helper/run',
@@ -428,6 +430,86 @@ describe('ErrorBanner connectivity re-check', () => {
     await advance(60_000);
     expect(checkPlanConnectivity).toHaveBeenCalledOnce();
     expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('does not resume when the banner unmounts during a manual check', async () => {
+    let resolveCheck: (value: { status: 'reachable' }) => void = () => {};
+    checkPlanConnectivity.mockReturnValue(new Promise((resolve) => { resolveCheck = resolve; }));
+    const onRetry = vi.fn();
+    const { unmount } = render(
+      <ErrorBanner
+        message="Connect the VPN."
+        error={getErrorPresentation('connectivity_unavailable')}
+        accessPlan={{ name: 'gateway', authKind: 'helper' }}
+        onRetry={onRetry}
+        onDismiss={vi.fn()}
+      />,
+    );
+    fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+    unmount();
+    await act(async () => { resolveCheck({ status: 'reachable' }); });
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('a manual check still retries after a plan switch that failed', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const onRetry = vi.fn();
+    const onSwitch = vi.fn<(plan: string) => Promise<void>>().mockRejectedValue(new Error('nope'));
+    render(
+      <ErrorBanner
+        message="Connect the VPN."
+        error={getErrorPresentation('connectivity_unavailable')}
+        accessPlan={{ name: 'gateway', authKind: 'env' }}
+        planSwitch={{ plans: ['direct'], onSwitch }}
+        onRetry={onRetry}
+        onDismiss={vi.fn()}
+      />,
+    );
+    await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Switch to direct' })); });
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+    });
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('a manual check does not send a second retry after an automatic resume', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    await advance(5_000);
+    expect(onRetry).toHaveBeenCalledOnce();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+    });
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('hides the check when the plan no longer exists', async () => {
+    checkPlanConnectivity.mockRejectedValue(new NotFoundError('gone'));
+    renderConnectivityBanner();
+    await advance(5_000);
+    expect(screen.queryByRole('button', { name: 'Check connection & retry' })).not.toBeInTheDocument();
+    await advance(60_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledOnce();
+  });
+
+  it('reports a check request that failed', async () => {
+    checkPlanConnectivity.mockRejectedValue(new Error('offline'));
+    renderConnectivityBanner();
+    await advance(5_000);
+    expect(screen.getByText(/Check failed · checked \d\d:\d\d:\d\d/)).toBeInTheDocument();
+  });
+
+  it('bounds background checking by time even when checks are slow', async () => {
+    checkPlanConnectivity.mockImplementation(
+      () => new Promise((resolve) => setTimeout(() => resolve({ status: 'unreachable', message: 'VPN down' }), 10_000)),
+    );
+    renderConnectivityBanner();
+    await advance(10 * 60_000 + 10_000);
+    const calls = checkPlanConnectivity.mock.calls.length;
+    expect(calls).toBeLessThanOrEqual(41);
+    expect(screen.getByText('Stopped checking automatically')).toBeInTheDocument();
+    await advance(60_000);
+    expect(checkPlanConnectivity.mock.calls.length).toBe(calls);
   });
 
   it('keeps checking after a failed request', async () => {
