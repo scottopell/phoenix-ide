@@ -111,6 +111,9 @@ pub struct LlmServiceImpl {
     attempt_deadline: LlmAttemptDeadline,
     /// Declared access plan; appended to the continuation route key.
     route_key_access: Option<crate::AccessPlanName>,
+    /// The declared plan's connectivity checker; consulted when a request
+    /// fails with a network error.
+    connectivity_checker: Option<Arc<crate::connectivity::ConnectivityChecker>>,
     pub(crate) codex_ws_sessions: Arc<Mutex<openai::CodexWsSessions>>,
 }
 
@@ -140,6 +143,7 @@ impl LlmServiceImpl {
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
             route_key_access: None,
+            connectivity_checker: None,
         }
     }
 
@@ -170,6 +174,7 @@ impl LlmServiceImpl {
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
             route_key_access: None,
+            connectivity_checker: None,
         }
     }
 
@@ -183,6 +188,48 @@ impl LlmServiceImpl {
     pub(crate) fn with_declared_access_plan(mut self, plan: crate::AccessPlanName) -> Self {
         self.route_key_access = Some(plan);
         self
+    }
+
+    #[must_use]
+    pub fn with_connectivity_checker(
+        mut self,
+        checker: Arc<crate::connectivity::ConnectivityChecker>,
+    ) -> Self {
+        self.connectivity_checker = Some(checker);
+        self
+    }
+
+    /// Reclassify a network failure as `ConnectivityUnavailable` when the
+    /// plan's connectivity probe reports the plan unreachable.
+    async fn classify_network_failure<T>(
+        &self,
+        result: Result<T, LlmError>,
+    ) -> Result<T, LlmError> {
+        let error = match result {
+            Err(error) if error.kind == crate::LlmErrorKind::Network => error,
+            other => return other,
+        };
+        let Some(checker) = self.connectivity_checker.as_ref() else {
+            return Err(error);
+        };
+        match checker
+            .check(crate::connectivity::CheckFreshness::ReuseRecent)
+            .await
+        {
+            crate::connectivity::ProbeOutcome::Reachable => Err(error),
+            crate::connectivity::ProbeOutcome::Unreachable(failure) => {
+                tracing::warn!(
+                    model = %self.spec.id,
+                    plan = %checker.plan(),
+                    probe_failure = %failure,
+                    original_error = %error.message,
+                    "Network error on a plan whose connectivity probe reports it unreachable"
+                );
+                Err(LlmError::connectivity_unavailable(
+                    checker.user_message(&failure),
+                ))
+            }
+        }
     }
 
     #[must_use]
@@ -256,29 +303,33 @@ impl LlmService for LlmServiceImpl {
             self.attempt_deadline,
             request,
             async {
-                let auth = self.resolve_auth().await?;
-                let error = match self.complete_inner(request, &auth).await {
-                    Ok(response) => return Ok(response),
-                    Err(error) => error,
-                };
-                match self.recover_rejected_auth(&error, &auth).await {
-                    None => Err(error),
-                    Some(RejectionRecovery::RetryNow) => {
-                        tracing::warn!(
-                            model = %self.spec.id,
-                            "Auth failure; credential cache invalidated, retrying"
-                        );
-                        let refreshed = self.resolve_auth().await?;
-                        let retry = self.complete_inner(request, &refreshed).await;
-                        if let Err(ref error) = retry {
-                            if self.codex_credential.is_some() {
-                                self.recover_rejected_auth(error, &refreshed).await;
+                let result = async {
+                    let auth = self.resolve_auth().await?;
+                    let error = match self.complete_inner(request, &auth).await {
+                        Ok(response) => return Ok(response),
+                        Err(error) => error,
+                    };
+                    match self.recover_rejected_auth(&error, &auth).await {
+                        None => Err(error),
+                        Some(RejectionRecovery::RetryNow) => {
+                            tracing::warn!(
+                                model = %self.spec.id,
+                                "Auth failure; credential cache invalidated, retrying"
+                            );
+                            let refreshed = self.resolve_auth().await?;
+                            let retry = self.complete_inner(request, &refreshed).await;
+                            if let Err(ref error) = retry {
+                                if self.codex_credential.is_some() {
+                                    self.recover_rejected_auth(error, &refreshed).await;
+                                }
                             }
+                            retry
                         }
-                        retry
+                        Some(recovery) => Err(self.unretried_rejection(error, recovery)),
                     }
-                    Some(recovery) => Err(self.unretried_rejection(error, recovery)),
                 }
+                .await;
+                self.classify_network_failure(result).await
             },
         ))
         .await
@@ -291,6 +342,7 @@ impl LlmService for LlmServiceImpl {
     ) -> Result<LlmResponse, LlmError> {
         self.begin_provider_attempt(request, self.attempt_transport(true));
         Box::pin(enforce_attempt_deadline(self.attempt_deadline, request, async {
+            let result = async {
             let auth = self.resolve_auth().await?;
             let error = match self.complete_streaming_inner(request, chunk_tx, &auth).await {
                 Ok(response) => return Ok(response),
@@ -309,6 +361,9 @@ impl LlmService for LlmServiceImpl {
                 }
                 Some(recovery) => Err(self.unretried_rejection(error, recovery)),
             }
+            }
+            .await;
+            self.classify_network_failure(result).await
         }))
         .await
     }
@@ -1122,6 +1177,7 @@ mod tests {
             codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
             attempt_deadline: LlmAttemptDeadline::default(),
             route_key_access: None,
+            connectivity_checker: None,
         };
 
         assert_eq!(
@@ -1152,6 +1208,7 @@ mod tests {
                 codex_ws_sessions: Arc::new(Mutex::new(openai::CodexWsSessions::default())),
                 attempt_deadline: LlmAttemptDeadline::default(),
                 route_key_access: None,
+                connectivity_checker: None,
             };
             assert_eq!(
                 service.attempt_transport(true),
@@ -1617,5 +1674,68 @@ mod tests {
                 .is_empty(),
             "OpenAI call must not inherit Anthropic's base-URL gate"
         );
+    }
+
+    async fn closed_local_url() -> String {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    fn command_checker(command: &str) -> Arc<crate::connectivity::ConnectivityChecker> {
+        let probe = crate::access::parse_probe_for_test(&format!(
+            "kind = \"command\"\ncommand = \"{command}\"\nmessage = \"Connect the VPN.\"\n"
+        ))
+        .unwrap();
+        Arc::new(crate::connectivity::ConnectivityChecker::new(
+            crate::AccessPlanName::parse("gateway").unwrap(),
+            probe,
+        ))
+    }
+
+    async fn network_failure_kinds(
+        checker: Option<Arc<crate::connectivity::ConnectivityChecker>>,
+    ) -> [LlmError; 2] {
+        let url = closed_local_url().await;
+        let mut service = make_service(Some(&url), None, BTreeMap::new());
+        if let Some(checker) = checker {
+            service = service.with_connectivity_checker(checker);
+        }
+        let (request, _) = request_with_capture();
+        let complete = service.complete(&request).await.expect_err("closed port");
+        let (request, _) = request_with_capture();
+        let (chunk_tx, _chunk_rx) = mpsc::channel(8);
+        let streaming = service
+            .complete_streaming(&request, &chunk_tx)
+            .await
+            .expect_err("closed port");
+        [complete, streaming]
+    }
+
+    #[tokio::test]
+    async fn network_error_on_unreachable_plan_becomes_connectivity_unavailable() {
+        for error in network_failure_kinds(Some(command_checker("exit 1"))).await {
+            assert_eq!(error.kind, crate::LlmErrorKind::ConnectivityUnavailable);
+            assert!(
+                error.message.starts_with("Connect the VPN.\n\nConnectivity check: "),
+                "{}",
+                error.message
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn network_error_on_reachable_plan_stays_network() {
+        for error in network_failure_kinds(Some(command_checker("exit 0"))).await {
+            assert_eq!(error.kind, crate::LlmErrorKind::Network, "{}", error.message);
+        }
+    }
+
+    #[tokio::test]
+    async fn network_error_without_checker_stays_network() {
+        for error in network_failure_kinds(None).await {
+            assert_eq!(error.kind, crate::LlmErrorKind::Network, "{}", error.message);
+        }
     }
 }

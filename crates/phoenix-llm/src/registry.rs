@@ -1160,6 +1160,7 @@ impl ModelRegistry {
                         &bound,
                         plan_headers(plan),
                         Some(plan.name().clone()),
+                        config.plan_probes.get(plan.name()).map(Arc::clone),
                     ),
                 )
             })
@@ -1223,7 +1224,7 @@ impl ModelRegistry {
                 ModelBackend::OpenAIResponses => (None, base, None),
                 ModelBackend::OpenAIChatCompletions | ModelBackend::Mock => (None, None, base),
             };
-            let service = LlmServiceImpl::new(
+            let mut service = LlmServiceImpl::new(
                 spec.clone(),
                 LlmAuth::new(Arc::clone(&source), style),
                 anthropic,
@@ -1234,6 +1235,9 @@ impl ModelRegistry {
             )
             .with_request_name(plan.request_name(spec))
             .with_declared_access_plan(plan.name().clone());
+            if let Some(checker) = config.plan_probes.get(plan.name()) {
+                service = service.with_connectivity_checker(Arc::clone(checker));
+            }
             let service: Arc<dyn LlmService> = Arc::new(LoggingService::new(
                 Arc::new(service),
                 spec.backend.header_value(),
@@ -1563,6 +1567,7 @@ impl ModelRegistry {
                 &Arc::new(bound_cred),
                 config.custom_headers.clone(),
                 None,
+                None,
             ));
         }
 
@@ -1574,6 +1579,7 @@ impl ModelRegistry {
         bound_cred: &Arc<AccountBoundCodexCredential>,
         headers: Vec<(String, String)>,
         declared_plan: Option<AccessPlanName>,
+        connectivity_checker: Option<Arc<crate::ConnectivityChecker>>,
     ) -> Arc<dyn LlmService> {
         let auth = LlmAuth::new(
             Arc::clone(bound_cred) as Arc<dyn CredentialSource>,
@@ -1587,6 +1593,9 @@ impl ModelRegistry {
         );
         if let Some(plan) = declared_plan {
             service = service.with_declared_access_plan(plan);
+        }
+        if let Some(checker) = connectivity_checker {
+            service = service.with_connectivity_checker(checker);
         }
         Arc::new(LoggingService::new(
             Arc::new(service),
@@ -2510,12 +2519,14 @@ impl ModelRegistry {
                         &bound_cred,
                         self.config.custom_headers.clone(),
                         None,
+                        None,
                     ),
                     Some(plan) => Self::codex_service(
                         &spec,
                         &bound_cred,
                         plan_headers(plan),
                         Some(plan.name().clone()),
+                        self.config.plan_probes.get(plan.name()).map(Arc::clone),
                     ),
                 };
                 new_codex_services.insert(spec.id.clone(), service);
