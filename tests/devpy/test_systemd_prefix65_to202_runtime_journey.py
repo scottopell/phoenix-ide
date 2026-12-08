@@ -100,17 +100,58 @@ class JourneyTests(unittest.TestCase):
                                         'content': 'synthetic-result'}]}]})
         self.assertIn(journey.FINAL_TEXT.encode(), response)
 
+    def provider_inferences(self):
+        return [{'step': n, 'request': {'model': 'claude-sonnet-4-6', 'stream': True},
+                 'method': 'POST', 'path': '/v1/messages'} for n in (1, 2, 3)]
+
     def test_provider_log_requires_exactly_three_successes(self):
+        inference = self.provider_inferences()
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / 'provider.jsonl'
-            for records in ([{'step': 1}], [{'step': n} for n in (1, 2, 3, 3)],
-                            [{'step': 1}, {'step': 2}, {'step': 3, 'error': 'failed'}]):
+            for records in (inference[:1], inference + [inference[-1]],
+                            list(reversed(inference))):
                 log.write_text(''.join(json.dumps(row) + '\n' for row in records))
                 with self.assertRaisesRegex(RuntimeError, 'three successful'):
                     journey.provider_records(log)
-            records = [{'step': n} for n in (1, 2, 3)]
-            log.write_text(''.join(json.dumps(row) + '\n' for row in records))
-            self.assertEqual(journey.provider_records(log), records)
+            log.write_text(''.join(json.dumps(row) + '\n' for row in inference))
+            self.assertEqual(journey.provider_records(log), inference)
+
+    def test_discovery_is_validated_but_not_counted_and_raw_log_is_preserved(self):
+        discovery = {'event': 'model_discovery', 'method': 'GET', 'path': '/v1/models',
+                     'models': ['claude-sonnet-4-6']}
+        inference = self.provider_inferences()
+        records = [discovery, inference[0], discovery, inference[1], inference[2], discovery]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'provider.jsonl'
+            raw = ''.join(json.dumps(row) + '\n' for row in records)
+            log.write_text(raw)
+            observed = journey.provider_records(log)
+            self.assertEqual(observed, inference)
+            self.assertEqual(log.read_text(), raw)
+            with log.open('a') as output:
+                output.write((json.dumps(discovery) + '\n') * 2)
+            self.assertEqual(journey.provider_records(log), observed)
+            self.assertEqual(log.read_text(), raw + (json.dumps(discovery) + '\n') * 2)
+
+    def test_provider_log_rejects_errors_unknown_events_and_malformed_records(self):
+        discovery = {'event': 'model_discovery', 'method': 'GET', 'path': '/v1/models',
+                     'models': ['claude-sonnet-4-6']}
+        inference = self.provider_inferences()
+        invalid = [None, [], {'event': 'unknown'}, {'step': 1},
+                   {**discovery, 'error': 'failed'}, {**discovery, 'step': 0},
+                   {**discovery, 'request': {}}, {**discovery, 'method': 'POST'},
+                   {**discovery, 'path': '/models'}, {**discovery, 'models': []},
+                   {**inference[0], 'error': 'failed'}, {**inference[0], 'event': 'unknown'},
+                   {**inference[0], 'method': 'GET'}, {**inference[0], 'path': '/wrong'},
+                   {**inference[0], 'step': True}, {**inference[0], 'request': None}]
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'provider.jsonl'
+            for record in invalid:
+                with self.subTest(record=record):
+                    records = [inference[0], record, *inference[1:]]
+                    log.write_text(''.join(json.dumps(row) + '\n' for row in records))
+                    with self.assertRaisesRegex(RuntimeError, 'provider record'):
+                        journey.provider_records(log)
 
     def test_final_text_must_be_exact_durable_agent_text_and_idle(self):
         with tempfile.TemporaryDirectory() as tmp:

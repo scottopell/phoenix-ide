@@ -25,7 +25,7 @@ INSERT INTO conversations (
     'Synthetic runtime parent', NULL,
     1, '{"type":"context_exhausted","summary":"Synthetic handoff"}',
     'context_exhausted', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
-    '2026-01-01T00:00:00Z', 0, 1, 'claude-sonnet-4-5', 'phoenix-native',
+    '2026-01-01T00:00:00Z', 0, 1, 'claude-sonnet-4-6', 'phoenix-native',
     'direct', 'user', 'synthetic-runtime-work-scope'
 );
 
@@ -51,7 +51,7 @@ INSERT INTO conversations (
     'Synthetic runtime successor', NULL,
     1, '{"type":"idle"}', 'idle', '2026-01-01T00:00:00Z',
     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 1,
-    'claude-sonnet-4-5', 'phoenix-native', 'direct', 'user',
+    'claude-sonnet-4-6', 'phoenix-native', 'direct', 'user',
     'synthetic-runtime-work-scope'
 ),
 (
@@ -60,7 +60,7 @@ INSERT INTO conversations (
     'synthetic-runtime-parent', 0,
     '{"type":"completed","result":"Synthetic accepted child result marker."}',
     'completed', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z',
-    '2026-01-01T00:00:00Z', 0, 1, 'claude-sonnet-4-5', 'phoenix-native',
+    '2026-01-01T00:00:00Z', 0, 1, 'claude-sonnet-4-6', 'phoenix-native',
     'explore', 'sub_agent', 'synthetic-runtime-work-scope'
 );
 

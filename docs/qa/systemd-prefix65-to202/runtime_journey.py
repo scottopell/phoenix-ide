@@ -76,9 +76,22 @@ def provider_records(path):
     probe.require(path.exists(), 'provider log not yet created')
     payload = path.read_text()
     probe.require(not payload or payload.endswith('\n'), 'provider log write in progress')
-    records = [json.loads(line) for line in payload.splitlines()]
-    probe.require(len(records) == 3 and [r.get('step') for r in records] == [1, 2, 3]
-                  and all('error' not in r for r in records), 'expected exactly three successful provider requests')
+    records = []
+    discovery = {'event': 'model_discovery', 'method': 'GET', 'path': '/v1/models',
+                 'models': ['claude-sonnet-4-6']}
+    for line in payload.splitlines():
+        record = json.loads(line)
+        if record == discovery:
+            continue
+        probe.require(isinstance(record, dict)
+                      and set(record) == {'step', 'request', 'method', 'path'}
+                      and type(record['step']) is int
+                      and isinstance(record['request'], dict)
+                      and record['method'] == 'POST' and record['path'] == '/v1/messages',
+                      'unexpected or unsuccessful provider record')
+        records.append(record)
+    probe.require(len(records) == 3 and [r['step'] for r in records] == [1, 2, 3],
+                  'expected exactly three successful provider requests')
     return records
 
 

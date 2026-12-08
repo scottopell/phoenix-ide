@@ -28,7 +28,7 @@ SCHEMA65_SHA256 = "91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c1087812
 SCHEMA65_SOURCE = "1055d42c5c28e146676c789e6ddc8fb6486ecba9"
 FORMAT = "phoenix-synthetic-runtime-fixture-v1"
 MARKER_FORMAT = "phoenix-disposable-synthetic-runtime-v1"
-SEED_SQL_SHA256 = "0dcdb182cb469bd59b58c71ef44a47900867e7ba13e15c3a534e8d1c2e4d25d3"
+SEED_SQL_SHA256 = "140f2460f2a4a2a7f9c1422ba81b8b71afe84716177d962cde87d708cb29fb49"
 # Standalone DELETE-journal export in authenticated lifecycle artifact 16131654519.
 SOURCE65_SHA256 = "b17ea67a296530ecb51818b04d98f79499a121abca2cc569a3bcd2bbb8494818"
 SOURCE65_MANIFEST = HERE / "receipts" / "runtime-source-f8aa3c735" / "fixture-manifest.json"

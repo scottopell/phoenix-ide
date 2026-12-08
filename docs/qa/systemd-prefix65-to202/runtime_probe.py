@@ -32,7 +32,10 @@ acknowledgement marker and no IPv4/IPv6 default routes.
 
 The integration owner must export the genuine201 fixture and prove the candidate
 migration/reopen; this component does not generate a source DB or forge a ledger.
-The provider emits only continue_subagent, submit_result, then a final text turn.
+The provider lists only claude-sonnet-4-6 at GET /v1/models (RC39 listing shape),
+logged separately from inference. The fixture must use that candidate-supported
+model; discovery does not make a removed model valid. Inference emits only
+continue_subagent, submit_result, then a final text turn.
 It never forwards requests. An unexpected request fails closed. Provider logs
 contain complete SYNTHETIC prompts; never point this at a real user database.
 
@@ -58,6 +61,7 @@ import stat
 import sys
 import time
 from urllib.parse import quote, urlsplit
+from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_opener
 
 import binding
@@ -246,6 +250,30 @@ def serve(plan, log, port, *, database, data_dir, receipt):
     require(Path(log) == Path(data_dir) / 'provider.jsonl', 'unexpected provider log path')
     script = Script(plan)
     class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            try:
+                require(script.failed is None, 'provider is permanently failed: ' + str(script.failed))
+                require(self.path == '/v1/models', 'unexpected provider discovery path')
+                require(self.headers.get('Content-Length', '0') == '0'
+                        and self.headers.get('Transfer-Encoding') is None, 'unexpected discovery body')
+                # RC39 259791e: discovery::fetch_model_listing reads data[].id.
+                record = {'event': 'model_discovery', 'method': self.command, 'path': self.path,
+                          'models': ['claude-sonnet-4-6']}
+                response = json.dumps({'data': [{'id': model} for model in record['models']]}).encode()
+                status = 200
+            except Exception as error:
+                script.failed = script.failed or str(error)
+                record = {'error': str(error), 'step': script.step,
+                          'method': self.command, 'path': self.path}
+                response = json.dumps(record).encode()
+                status = 400
+            output.write(json.dumps(record, sort_keys=True) + '\n')
+            output.flush()
+            self.send_response(status)
+            self.send_header('Content-Type', 'application/json')
+            self.send_header('Content-Length', str(len(response)))
+            self.end_headers()
+            self.wfile.write(response)
         def do_POST(self):
             try:
                 require(self.path == '/v1/messages', 'unexpected provider path')
@@ -253,11 +281,13 @@ def serve(plan, log, port, *, database, data_dir, receipt):
                 require(0 < size <= 8 * 1024 * 1024, 'unbounded request')
                 request = json.loads(self.rfile.read(size))
                 response = script.respond(request)
-                record = {'step': script.step, 'request': request}
+                record = {'step': script.step, 'request': request,
+                          'method': self.command, 'path': self.path}
                 status = 200
             except Exception as error:
                 script.failed = script.failed or str(error)
-                record = {'error': str(error), 'step': script.step}
+                record = {'error': str(error), 'step': script.step,
+                          'method': self.command, 'path': self.path}
                 response = json.dumps(record).encode()
                 status = 400
             output.write(json.dumps(record, sort_keys=True) + '\n')
@@ -269,7 +299,8 @@ def serve(plan, log, port, *, database, data_dir, receipt):
             self.wfile.write(response)
         def send_error(self, code, message=None, explain=None):
             script.failed = script.failed or f'unexpected HTTP request: {code} {message}'
-            output.write(json.dumps({'error': script.failed, 'step': script.step}) + '\n')
+            output.write(json.dumps({'error': script.failed, 'step': script.step,
+                                     'method': self.command, 'path': self.path}) + '\n')
             output.flush()
             super().send_error(code, message, explain)
         def log_message(self, *args):
@@ -387,8 +418,16 @@ def drive(database, plan, url, pid, approved, *, data_dir, receipt, timeout=30):
     request = Request(url.rstrip('/') + '/api/conversations/' + quote(plan['successor'], safe='') + '/chat',
                       data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'}, method='POST')
     opener = build_opener(ProxyHandler({}), NoRedirect())
-    with opener.open(request, timeout=5) as response:
-        require(200 <= response.status < 300, 'chat was not accepted')
+    try:
+        with opener.open(request, timeout=5) as response:
+            require(200 <= response.status < 300, 'chat was not accepted')
+    except HTTPError as error:
+        with error:
+            body = error.read(4097)
+        diagnostic = body[:4096].decode('utf-8', errors='replace')
+        if len(body) > 4096:
+            diagnostic += ' [truncated]'
+        raise RuntimeError(f'chat was not accepted: HTTP {error.code}; response={diagnostic!r}') from error
     deadline = time.monotonic() + timeout
     last = None
     while time.monotonic() < deadline:

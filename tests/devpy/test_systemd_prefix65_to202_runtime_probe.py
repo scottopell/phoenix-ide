@@ -1,16 +1,21 @@
-"""Offline unit tests only: no sockets, candidate, model, server or ledger fabrication.
+"""Unit tests only: loopback stdlib HTTP, no candidate, model or ledger fabrication.
 
 Small SQLite stand-ins below test verifier rejection/encoding, NOT migrations or
 runtime delivery. They deliberately are not authentic201 exports or receipts.
 """
-from contextlib import closing
+from contextlib import closing, contextmanager
 import importlib.util
 import hashlib
+from http.client import HTTPConnection
+from http.server import HTTPServer
+from io import BytesIO
 import json
 from pathlib import Path
+from queue import Queue
 import sqlite3
 import sys
 import tempfile
+from threading import Thread
 import unittest
 from unittest.mock import patch
 
@@ -110,6 +115,97 @@ class ProtocolTests(unittest.TestCase):
             path.write_text(json.dumps(dict(PLAN, child=PLAN['successor'])))
             with self.assertRaisesRegex(RuntimeError, 'distinct'):
                 probe.plan_load(path)
+
+
+class ProviderHTTPTests(unittest.TestCase):
+    @contextmanager
+    def provider(self):
+        ready = Queue()
+        failures = []
+
+        class TestServer(HTTPServer):
+            def serve_forever(self):
+                ready.put(self)
+                super().serve_forever(poll_interval=0.01)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(probe, 'disposable_fixture_guard'), \
+                patch.object(probe, 'HTTPServer', TestServer):
+            root = Path(tmp)
+            log = root / 'provider.jsonl'
+
+            def run():
+                try:
+                    probe.serve(PLAN, log, 0, database=root / 'runtime.sqlite',
+                                data_dir=root, receipt=root / 'unit-receipt')
+                except Exception as error:
+                    failures.append(error)
+                    ready.put(None)
+
+            thread = Thread(target=run, daemon=True)
+            thread.start()
+            server = ready.get(timeout=5)
+            self.assertIsNotNone(server, failures)
+
+            def exchange(method, path, body=None, headers=None):
+                with closing(HTTPConnection(*server.server_address, timeout=5)) as client:
+                    client.request(method, path, body=body, headers=headers or {})
+                    response = client.getresponse()
+                    return response.status, response.getheader('Content-Type'), response.read()
+
+            try:
+                yield exchange, lambda: [json.loads(line) for line in log.read_text().splitlines()]
+            finally:
+                server.shutdown()
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+                self.assertEqual(failures, [])
+
+    def test_real_discovery_and_three_inferences_are_separate(self):
+        with self.provider() as (exchange, records):
+            for _ in range(2):
+                status, content_type, body = exchange('GET', '/v1/models')
+                self.assertEqual((status, content_type), (200, 'application/json'))
+                self.assertEqual(json.loads(body), {'data': [{'id': 'claude-sonnet-4-6'}]})
+            triplet = [request(PLAN['kickoff'], ['continue_subagent']),
+                       request(PLAN['instruction'], ['submit_result']),
+                       request([{'type': 'tool_result', 'tool_use_id': PLAN['call_id'],
+                                 'content': PLAN['result']}])]
+            for payload in triplet:
+                status, content_type, body = exchange('POST', '/v1/messages', json.dumps(payload))
+                self.assertEqual((status, content_type), (200, 'text/event-stream'))
+                self.assertIn(b'event: message_stop', body)
+            log = records()
+            self.assertEqual([row['event'] for row in log[:2]], ['model_discovery'] * 2)
+            self.assertTrue(all('step' not in row and 'request' not in row for row in log[:2]))
+            self.assertEqual([row['step'] for row in log[2:]], [1, 2, 3])
+            self.assertEqual([row['request'] for row in log[2:]], triplet)
+            self.assertEqual(exchange('POST', '/v1/messages', json.dumps(triplet[-1]))[0], 400)
+            self.assertEqual(records()[-1]['step'], 3)
+            self.assertEqual(exchange('GET', '/v1/models')[0], 400)
+
+    def test_other_methods_paths_and_discovery_bodies_poison_script(self):
+        for method, path, body, headers in (
+                ('GET', '/v1/messages', None, {}),
+                ('GET', '/v1/models?limit=1', None, {}),
+                ('GET', '/v1/models/', None, {}),
+                ('GET', '/health', None, {}),
+                ('GET', '/v1/models', 'x', {}),
+                ('GET', '/v1/models', None, {'Transfer-Encoding': 'chunked'}),
+                ('HEAD', '/v1/models', None, {}),
+                ('PUT', '/v1/models', None, {}),
+                ('POST', '/v1/models', '{}', {})):
+            with self.subTest(method=method, path=path, body=body, headers=headers), \
+                    self.provider() as (exchange, records):
+                self.assertGreaterEqual(exchange(method, path, body, headers)[0], 400)
+                self.assertEqual(records()[0]['step'], 0)
+                self.assertEqual(records()[0]['method'], method)
+                self.assertEqual(records()[0]['path'], path)
+                self.assertEqual(exchange('GET', '/v1/models')[0], 400)
+                status, _, response = exchange('POST', '/v1/messages',
+                                              json.dumps(request(PLAN['kickoff'], ['continue_subagent'])))
+                self.assertEqual(status, 400)
+                self.assertIn('permanently failed', json.loads(response)['error'])
+                self.assertEqual(records()[-1]['step'], 0)
 
 
 class DisposableGuardTests(unittest.TestCase):
@@ -335,6 +431,31 @@ class DeliveryTests(unittest.TestCase):
             self.assertTrue(report['component_passed'])
             self.assertFalse(report['full_provider_journey_verified'])
             self.assertFalse(report['qualification']['successor_runtime_delivery'])
+
+    def test_driver_reports_bounded_http_error_body_and_does_not_poll(self):
+        self.db.execute('CREATE TABLE _migrations(version INTEGER,name TEXT)')
+        self.db.execute('DELETE FROM sub_agent_runs')
+        self.db.commit()
+        for body, expected, truncated in (
+                (b'{"error":"Model has no declared output-token maximum"}', 'output-token maximum', False),
+                (b'x' * 4096 + b'NEVER-READ-TAIL', 'xxxx', True)):
+            stream = BytesIO(body)
+            error = probe.HTTPError('http://127.0.0.1:1234/chat', 400, 'Bad Request', {}, stream)
+            with self.subTest(truncated=truncated), \
+                    patch.object(probe, 'disposable_fixture_guard'), \
+                    patch.object(probe, 'process_check'), patch.object(probe, 'fixture_check'), \
+                    patch.object(probe, 'build_opener') as opener, patch.object(probe, 'delivery') as delivery:
+                opener.return_value.open.side_effect = error
+                with self.assertRaises(RuntimeError) as caught:
+                    probe.drive(self.path, PLAN, 'http://127.0.0.1:1234', 123, {'ledger': []},
+                                data_dir=self.path.parent, receipt=self.path.parent / 'unit-receipt')
+                self.assertIn('HTTP 400', str(caught.exception))
+                self.assertIn(expected, str(caught.exception))
+                self.assertEqual('[truncated]' in str(caught.exception), truncated)
+                self.assertNotIn('NEVER-READ-TAIL', str(caught.exception))
+                self.assertLess(len(str(caught.exception)), 4200)
+                self.assertTrue(stream.closed)
+                delivery.assert_not_called()
 
     def test_duplicate_continuation_refused(self):
         self.db.execute('INSERT INTO sub_agent_runs SELECT * FROM sub_agent_runs')

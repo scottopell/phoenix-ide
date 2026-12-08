@@ -2,7 +2,9 @@ from contextlib import closing
 import hashlib
 import importlib.util
 import json
+import re
 import sqlite3
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -15,6 +17,32 @@ spec.loader.exec_module(guest)
 
 
 class ApprovedPinsRealInputTests(unittest.TestCase):
+    def test_fixture_models_have_declared_output_limit_in_exact_rc39_source(self):
+        rc39 = "259791e33667eccdebf741d3d3f7ffdf54b77a09"
+        binding = json.loads(SCRIPT.with_name("release-binding.json").read_text())
+        self.assertEqual(binding["git_sha"], rc39)
+        self.assertEqual(binding["version"], "0.13.2-rc.39")
+        source = subprocess.run(
+            ["git", "show", f"{rc39}:crates/phoenix-llm/src/models.rs"],
+            cwd=SCRIPT.parents[3], check=True, capture_output=True, text=True,
+        ).stdout
+        seed = guest.approved_seed(SCRIPT.with_name("runtime_fixture.sql")).decode()
+        models = re.findall(r"'([^']+)',\s*'phoenix-native'", seed)
+        self.assertEqual(models, ["claude-sonnet-4-6"] * 3)
+        for model in set(models):
+            with self.subTest(model=model):
+                declarations = re.findall(
+                    r'ModelSpec\s*\{\s*id:\s*"' + re.escape(model)
+                    + r'"\.into\(\),(.*?)\n        \},', source, re.DOTALL)
+                self.assertEqual(len(declarations), 1)
+                declaration = declarations[0]
+                self.assertIn("backend: ModelBackend::Anthropic,", declaration)
+                self.assertIn("source: ModelSource::BuiltIn,", declaration)
+                self.assertIn(f'default_request_name: "{model}".into(),', declaration)
+                limit = re.search(r"max_output_tokens:\s*([\d_]+),", declaration)
+                self.assertIsNotNone(limit)
+                self.assertEqual(int(limit[1].replace("_", "")), 128_000)
+
     def test_checked_in_binding_and_retained_manifests_supply_exact_genuine201_ledger(self):
         binary_sha, approved, prefix65, prefix201 = guest.approved_pins(
             SCRIPT.with_name("release-binding.json"))
