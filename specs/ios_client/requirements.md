@@ -1395,14 +1395,29 @@ AND keep it in view when the view's width or the text size changes
 WHEN what is queued grows past half the view during a reply
 THE SYSTEM SHALL keep only the reply's end in view for the rest of that reply
 
-WHEN the reader moves the transcript so that the end of what is followed is
-more than 100 points from the bottom edge
+WHEN the reader, by a gesture on the transcript or its scroll indicator, moves it
+so that the end of what is followed is more than 100 points from the bottom edge
 THE SYSTEM SHALL stop following
 AND move nothing the reader sees as the reply grows or a message arrives
 
-WHEN the reader lets go of the transcript, or moves it without a gesture, with the
-end of what is followed within 100 points of the bottom edge
+WHEN the transcript moves to its top without a gesture, as by a tap on the status
+bar, with the end of what is followed more than 100 points from the bottom edge
+THE SYSTEM SHALL stop following
+
+WHEN the transcript moves without a gesture in any other way
+THE SYSTEM SHALL treat the move as the transcript's own and keep following or
+reading as before
+
+WHEN the reader's gesture has stopped, the finger off the transcript and no flick
+coasting, with the end of what is followed within 100 points of the bottom edge
 THE SYSTEM SHALL follow the tail again
+AND, if the content or the view changed size during the gesture, show the tail
+at once; otherwise keep the transcript where the gesture left it
+
+WHILE VoiceOver runs
+THE SYSTEM SHALL NOT scroll the transcript to what grows or arrives, since
+VoiceOver moves it without a gesture
+AND offer the "New messages" control for what arrives instead
 
 WHEN a message is sent from this device
 THE SYSTEM SHALL show it and follow the tail again
@@ -1431,4 +1446,7 @@ Whether the transcript follows is changed only by what the reader does and by
 sending, never worked out from where the view is when content arrives: growing
 content moves the tail away, and a position test at that moment would take a
 follower for a reader. Where a gesture ends decides, not each movement during it:
-a flick and the bounce back from past the end move the view both ways.
+a flick and the bounce back from past the end move the view both ways. A move
+without a gesture is never told apart from the layout's own by its timing: the
+layout moves the view without any signal, so only a gesture, or arriving at the
+top, which no layout of a long transcript does, is the reader's.

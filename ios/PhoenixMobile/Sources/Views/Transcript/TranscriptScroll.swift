@@ -21,8 +21,9 @@ struct TranscriptScroll: Equatable {
     }
 
     enum Event: Equatable {
-        /// The reader moved the transcript without a gesture. `atTail`: the end of
-        /// what is followed is near the bottom edge.
+        /// The reader moved the transcript without a gesture: to its top, by a tap on
+        /// the status bar, or to a passage they asked for. `atTail`: the end of what is
+        /// followed is near the bottom edge.
         case readerSettled(atTail: Bool)
         /// The reader let go of the transcript and it stopped. A gesture that never
         /// left the tail keeps following, however far the content grew meanwhile.
@@ -80,8 +81,9 @@ struct TranscriptScroll: Equatable {
     static let tailDistance: CGFloat = 100
 }
 
-/// Watches the transcript's scroll view and tells what the reader did from what
-/// moved by itself. Read only: the transcript scrolls, and says when it does.
+/// Watches the transcript's scroll view and tells what the reader did. Only a gesture
+/// on the scroll view is the reader's, and a move to its top: every other change of the
+/// offset is this transcript's or its layout's. Read only: the transcript scrolls itself.
 @MainActor
 final class TranscriptScrollBridge: NSObject {
     private static let log = Logger(subsystem: "PhoenixMobile", category: "transcript")
@@ -92,8 +94,23 @@ final class TranscriptScrollBridge: NSObject {
     private var lastViewSize = CGSize.zero
     private var lastInsets = UIEdgeInsets.zero
     private var lastWidth: CGFloat = 0
-    private var ownMoves = 0
-    private var settling = false
+    /// A gesture of the reader's has moved the transcript, and it has not stopped yet.
+    private var readerMoving = false
+    /// `layoutChanges` as of the commit before the reader's gesture first moved the transcript.
+    private var layoutChangesBeforeGesture = 0
+    /// The content or the view changed size while the reader's last gesture moved the
+    /// transcript: what grew meanwhile was not followed.
+    private(set) var laidOutDuringGesture = false
+    /// Changes of the content's or the view's size, all of them and as of the last commit:
+    /// SwiftUI can report the offset of a layout before its size.
+    private var layoutChanges = 0
+    private var layoutChangesAtCommit = 0
+    private var idle: CFRunLoopObserver?
+
+    #if DEBUG
+    /// Moves made while set are taken as made by the reader's finger.
+    static var readerGestureForTesting = false
+    #endif
 
     /// What the reader did.
     var reader: (TranscriptScroll.Event) -> Void = { _ in }
@@ -106,8 +123,8 @@ final class TranscriptScrollBridge: NSObject {
 
     func attach(_ view: UIScrollView) {
         guard view !== scrollView else { return }
-        scrollView?.panGestureRecognizer.removeTarget(self, action: #selector(panned(_:)))
         scrollView = view
+        readerMoving = false
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
         lastInsets = view.adjustedContentInset
@@ -117,8 +134,35 @@ final class TranscriptScrollBridge: NSObject {
                 guard let old = change.oldValue?.y, let new = change.newValue?.y, old != new else { return }
                 MainActor.assumeIsolated { self?.offsetChanged(view, from: old, to: new) }
             },
+            view.observe(\.contentSize, options: [.old, .new]) { [weak self] view, change in
+                guard change.oldValue != change.newValue else { return }
+                MainActor.assumeIsolated {
+                    self?.layoutChanges += 1
+                    self?.lastContentSize = view.contentSize
+                }
+            },
+            view.observe(\.bounds, options: [.old, .new]) { [weak self] view, change in
+                guard change.oldValue?.size != change.newValue?.size else { return }
+                MainActor.assumeIsolated {
+                    self?.layoutChanges += 1
+                    self?.lastViewSize = view.bounds.size
+                }
+            },
         ]
-        view.panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
+        if idle == nil {
+            // Each time the main run loop has done its work, after Core Animation's commit.
+            let observer = CFRunLoopObserverCreateWithHandler(
+                nil, CFRunLoopActivity.beforeWaiting.rawValue, true, Self.afterCommit
+            ) { [weak self] observer, _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return CFRunLoopObserverInvalidate(observer) }
+                    self.layoutChangesAtCommit = self.layoutChanges
+                    self.letGoIfStopped()
+                }
+            }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+            idle = observer
+        }
     }
 
     /// No scroll view to watch: the transcript follows and never sees a reader.
@@ -133,28 +177,55 @@ final class TranscriptScrollBridge: NSObject {
         if lastWidth > 0 { widthChanged() }
     }
 
-    /// A change of the offset is the reader's unless this transcript made it, or the
-    /// content, the view or its insets changed with it: a lazy stack corrects the offset as it
-    /// measures rows, and the keyboard and rotation resize the view. During a gesture
-    /// only leaving the tail counts; where the reader lets go decides the rest.
+    /// The reader's finger is on the transcript, on it or on its scroll indicator, or it
+    /// still coasts after a flick.
+    private func gesture(_ view: UIScrollView) -> Bool {
+        #if DEBUG
+        if Self.readerGestureForTesting { return true }
+        #endif
+        return view.isTracking || view.isDragging || view.isDecelerating
+    }
+
+    /// During a gesture, a move that leaves the tail is the reader's, unless the content,
+    /// the view or its insets changed with it: a finger held still while the reply grows
+    /// moves nothing itself. Without one, only a move to the top is: a tap on the status
+    /// bar, as nothing of the transcript's or of its layout takes it there with the end
+    /// away from the edge.
     private func offsetChanged(_ view: UIScrollView, from old: CGFloat, to new: CGFloat) {
         // The keyboard changes the insets, and the offset with them.
-        let resized = view.contentSize != lastContentSize || view.bounds.size != lastViewSize
+        let resized = layoutChanges != layoutChangesAtCommit
+            || view.contentSize != lastContentSize || view.bounds.size != lastViewSize
             || view.adjustedContentInset != lastInsets
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
         lastInsets = view.adjustedContentInset
         laidOut()
-        guard !beyondContent(view) else { return }
-        if view.isTracking || view.isDragging || view.isDecelerating {
-            // A finger held still while the reply grows moves nothing itself: the offset
-            // the content's growth corrects is not the reader's.
+        if gesture(view) {
+            if !readerMoving { layoutChangesBeforeGesture = layoutChangesAtCommit }
+            readerMoving = true
+            guard !beyondContent(view) else { return }
             if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
                 reader(.readerLeftTail)
             }
-        } else if ownMoves == 0, !resized, !settling {
-            reader(.readerSettled(atTail: TranscriptScroll.atTail(below: targetBelow())))
+        } else if new < old, abs(new + view.adjustedContentInset.top) < 0.5,
+                  !TranscriptScroll.atTail(below: targetBelow())
+        {
+            reader(.readerSettled(atTail: false))
         }
+    }
+
+    /// Where the reader's gesture stopped decides: the finger is off the transcript and
+    /// it no longer coasts.
+    private func letGoIfStopped() {
+        guard readerMoving else { return }
+        guard let view = scrollView else {
+            readerMoving = false
+            return
+        }
+        guard !gesture(view) else { return }
+        readerMoving = false
+        laidOutDuringGesture = layoutChanges != layoutChangesBeforeGesture
+        reader(.readerLetGo(atTail: TranscriptScroll.atTail(below: targetBelow())))
     }
 
     /// Pulled past either end: the bounce back is not the reader's.
@@ -164,46 +235,8 @@ final class TranscriptScrollBridge: NSObject {
         return view.contentOffset.y < top - 0.5 || view.contentOffset.y > max(top, bottom) + 0.5
     }
 
-    @objc private func panned(_ gesture: UIPanGestureRecognizer) {
-        switch gesture.state {
-        case .ended, .cancelled, .failed:
-            settling = true
-            settle()
-        default:
-            break
-        }
-    }
-
-    /// Decides from where the view is once it has stopped after the reader let go.
-    /// Looks again every 50 ms while it coasts.
-    private func settle(after delay: TimeInterval = 0) {
-        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
-            guard let self else { return }
-            guard let view = self.scrollView else {
-                self.settling = false
-                return
-            }
-            if view.isDecelerating, !view.isTracking { return self.settle(after: 0.05) }
-            self.settling = false
-            if view.isTracking { return }
-            self.reader(.readerLetGo(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
-        }
-    }
-
-    /// Runs `move` as this transcript's own: offset changes until the layouts after it
-    /// are done are not the reader's, nor, for an animated move, those until 0.3 s
-    /// later, as it reaches its end.
-    func own(animated: Bool = false, _ move: () -> Void) {
-        ownMoves += 1
-        move()
-        if animated {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.ownMoves -= 1 }
-        } else {
-            DispatchQueue.main.async {
-                DispatchQueue.main.async { self.ownMoves -= 1 }
-            }
-        }
-    }
+    /// Core Animation's own observer has 2,000,000.
+    private static let afterCommit = 3_000_000
 
     /// The reader's finger is on the transcript.
     var isTracking: Bool { scrollView?.isTracking ?? false }

@@ -520,6 +520,50 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
 
+    /// REQ-IOS-028: the scroll indicator dragged is the reader's gesture as a drag of the
+    /// content is. Dragged up from the tail, the reader reads and is not followed.
+    func testDraggingTheScrollIndicatorReads() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let grow = element("fixture.follow.grow")
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        func growAndWait(_ times: Int) {
+            for _ in 0..<times {
+                grow.tap()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            }
+        }
+        growAndWait(3)
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed at the start")
+
+        // A short push past the end shows the indicator, at the right edge near the
+        // bottom; held there it takes hold, and dragged up it moves the content toward its
+        // start, where a drag of the content up would move it toward its end.
+        let middle = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -30)),
+                     withVelocity: .fast, thenHoldForDuration: 0)
+        let edge = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.9))
+        edge.press(forDuration: 0.5, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: -150)),
+                   withVelocity: .slow, thenHoldForDuration: 0.2)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertFalse(reply.exists && reply.frame.maxY < transcript.frame.maxY + 200, "moved toward the start")
+        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
+        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a message is on screen")
+        let name = read?.value as? String ?? ""
+        let place = read?.frame.minY ?? 0
+        growAndWait(3)
+        let again = app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch
+        XCTAssertTrue(again.exists, "the message read is still drawn")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not followed while reading")
+        // A message that arrives is offered to a reader, and shown to a follower.
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "nothing moved")
+    }
+
     /// REQ-IOS-028: a message that arrives while the reader reads moves nothing and is
     /// offered; the offer shows it, and coming back to the tail by hand clears it.
     func testAMessageThatArrivesWhileReadingIsOffered() {
