@@ -377,11 +377,12 @@ final class MarkdownLayoutTests: XCTestCase {
     func testCopyIsPlainTextAndPasteIsNotOffered() throws {
         let (_, view) = try textView("plain **bold** [link](https://x.y)")
         view.selectedRange = NSRange(location: 6, length: 9)
-        UIPasteboard.general.items = []
-        view.copy(nil)
-        XCTAssertEqual(UIPasteboard.general.string, "bold link")
-        for type in UIPasteboard.general.types {
-            XCTAssertFalse(type.contains("rtf") || type.contains("html"), type)
+        withOwnPasteboard { pasteboard in
+            view.copy(nil)
+            XCTAssertEqual(pasteboard.string, "bold link")
+            for type in pasteboard.types {
+                XCTAssertFalse(type.contains("rtf") || type.contains("html"), type)
+            }
         }
         view.isEditable = true
         XCTAssertFalse(view.canPerformAction(#selector(UIResponderStandardEditActions.paste(_:)), withSender: nil))
@@ -605,4 +606,18 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertEqual(gaps("a\n\n---\n\nb"), [0, 16, 16])
         XCTAssertEqual(gaps("> a\n>\n> b\n\nc"), [0, 0, 12])
     }
+}
+
+/// A pasteboard of the test's own for `Clipboard`, which no other app or host writes.
+@MainActor
+func withOwnPasteboard(_ body: (UIPasteboard) throws -> Void) rethrows {
+    let name = UIPasteboard.Name("phoenix-tests-\(UUID().uuidString)")
+    let own = UIPasteboard(name: name, create: true)!
+    let previous = Clipboard.pasteboard
+    Clipboard.pasteboard = own
+    defer {
+        Clipboard.pasteboard = previous
+        UIPasteboard.remove(withName: name)
+    }
+    try body(own)
 }

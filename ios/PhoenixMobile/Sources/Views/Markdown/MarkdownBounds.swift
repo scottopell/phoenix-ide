@@ -189,7 +189,7 @@ struct MarkdownShowAllButton: View {
                         .navigationBarTitleDisplayMode(.inline)
                         .toolbar {
                             ToolbarItem(placement: .cancellationAction) {
-                                Button("Copy all") { UIPasteboard.general.string = text.string }
+                                Button("Copy all") { Clipboard.pasteboard.string = text.string }
                             }
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("Done") { isShown = false }
