@@ -58,3 +58,9 @@
   opacity: 0.55;
   cursor: default;
 }
+
+.error-sign-in__hint {
+  margin-block-end: 6px;
+  color: var(--text-muted);
+  font-size: 12px;
+}

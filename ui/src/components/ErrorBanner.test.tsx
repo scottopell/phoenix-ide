@@ -1,5 +1,5 @@
-import { describe, expect, it, vi } from 'vitest';
-import { fireEvent, render, screen } from '@testing-library/react';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { act, fireEvent, render, screen } from '@testing-library/react';
 import { ErrorBanner } from './ErrorBanner';
 import { getErrorPresentation } from '../errorPresentation';
 
@@ -7,8 +7,12 @@ vi.mock('../codexQuota', () => ({
   useCodexQuota: () => null,
 }));
 
+const { checkPlanConnectivity } = vi.hoisted(() => ({ checkPlanConnectivity: vi.fn() }));
+
 vi.mock('../api', () => ({
-  api: { codexResetCredits: async () => ({ type: 'signed_out' }) },
+  api: { codexResetCredits: async () => ({ type: 'signed_out' }), checkPlanConnectivity },
+  credentialHelperRunUrl: (plan?: string | null) =>
+    plan ? `/api/credential-helper/run?plan=${encodeURIComponent(plan)}` : '/api/credential-helper/run',
 }));
 
 vi.mock('../modelsPoller', () => ({
@@ -16,8 +20,11 @@ vi.mock('../modelsPoller', () => ({
 }));
 
 vi.mock('./CodexLoginPanel', () => ({
-  CodexLoginPanel: ({ onDismiss }: { onDismiss: () => void }) => (
-    <button onClick={onDismiss}>Close test sign-in</button>
+  CodexLoginPanel: ({ onDismiss, onSignedIn }: { onDismiss: () => void; onSignedIn?: () => void }) => (
+    <>
+      <button onClick={onDismiss}>Close test sign-in</button>
+      <button onClick={() => onSignedIn?.()}>Finish test sign-in</button>
+    </>
   ),
 }));
 
@@ -191,5 +198,242 @@ describe('ErrorBanner', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Switch to api' }));
     expect(onSwitch).toHaveBeenCalledExactlyOnceWith('api');
     expect(onRetry).not.toHaveBeenCalled();
+  });
+});
+
+class FakeStream extends EventTarget {
+  static streams: FakeStream[] = [];
+  close = vi.fn();
+  onerror: (() => void) | null = null;
+
+  constructor(readonly url: string) {
+    super();
+    FakeStream.streams.push(this);
+  }
+
+  emit(data: object) {
+    act(() => {
+      this.dispatchEvent(new MessageEvent('message', { data: JSON.stringify(data) }));
+    });
+  }
+}
+
+function renderAuthBanner(
+  authKind: 'codex_oauth' | 'helper',
+  overrides: { userActionSeq?: { current: number }; onSwitch?: (plan: string) => Promise<void> } = {},
+) {
+  const onRetry = vi.fn();
+  const onDismiss = vi.fn();
+  render(
+    <ErrorBanner
+      message="Authentication failed: token rejected"
+      error={getErrorPresentation('auth')}
+      accessPlan={{ name: 'gateway', authKind }}
+      planSwitch={{ plans: ['openai'], onSwitch: overrides.onSwitch ?? vi.fn().mockResolvedValue(undefined) }}
+      userActionSeq={overrides.userActionSeq}
+      onRetry={onRetry}
+      onDismiss={onDismiss}
+    />,
+  );
+  return { onRetry, onDismiss };
+}
+
+describe('ErrorBanner sign-in recovery', () => {
+  beforeEach(() => {
+    FakeStream.streams = [];
+    vi.stubGlobal('EventSource', FakeStream);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  async function openHelper() {
+    fireEvent.click(screen.getByRole('button', { name: 'Run sign-in helper' }));
+    expect(screen.getByText('Continues automatically after sign-in.')).toBeInTheDocument();
+    await screen.findByText(/Connecting/);
+    return FakeStream.streams[0]!;
+  }
+
+  it('resumes exactly once when the sign-in helper completes', async () => {
+    const { onRetry } = renderAuthBanner('helper');
+    const stream = await openHelper();
+    expect(stream.url).toContain('plan=gateway');
+    stream.emit({ type: 'complete' });
+    stream.emit({ type: 'complete' });
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('resumes exactly once when Codex sign-in succeeds', async () => {
+    const { onRetry } = renderAuthBanner('codex_oauth');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Codex' }));
+    const finish = await screen.findByRole('button', { name: 'Finish test sign-in' });
+    fireEvent.click(finish);
+    fireEvent.click(finish);
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('does not resume when the helper fails', async () => {
+    const { onRetry } = renderAuthBanner('helper');
+    const stream = await openHelper();
+    stream.emit({ type: 'error', exit_code: 1, stderr: 'x', connectivity_message: 'Connect the VPN.' });
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('does not resume after the sign-in panel is closed', async () => {
+    const { onRetry } = renderAuthBanner('codex_oauth');
+    fireEvent.click(screen.getByRole('button', { name: 'Sign in with Codex' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'Close test sign-in' }));
+    expect(screen.queryByRole('button', { name: 'Finish test sign-in' })).not.toBeInTheDocument();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['Retry', () => fireEvent.click(screen.getByRole('button', { name: /retry.*continue/i }))],
+    ['Dismiss', () => fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))],
+    ['a plan switch', () => fireEvent.click(screen.getByRole('button', { name: 'Switch to openai' }))],
+    ['a user send', (seq: { current: number }) => { seq.current += 1; }],
+  ])('does not resume on helper success after %s', async (_label, act_) => {
+    const seq = { current: 0 };
+    const onSwitch = vi.fn<(plan: string) => Promise<void>>(() => new Promise(() => {}));
+    const { onRetry, onDismiss } = renderAuthBanner('helper', { userActionSeq: seq, onSwitch });
+    const stream = await openHelper();
+    act_(seq);
+    const retriesBefore = onRetry.mock.calls.length;
+    stream.emit({ type: 'complete' });
+    expect(onRetry.mock.calls.length).toBe(retriesBefore);
+    expect(onRetry.mock.calls.length + onDismiss.mock.calls.length + onSwitch.mock.calls.length).toBe(_label === 'a user send' ? 0 : 1);
+  });
+});
+
+describe('ErrorBanner connectivity re-check', () => {
+  let hasFocus: ReturnType<typeof vi.spyOn>;
+  beforeEach(() => {
+    vi.useFakeTimers();
+    checkPlanConnectivity.mockReset();
+    hasFocus = vi.spyOn(document, 'hasFocus').mockReturnValue(true);
+  });
+  afterEach(() => {
+    hasFocus.mockRestore();
+    vi.useRealTimers();
+  });
+
+  function renderConnectivityBanner(userActionSeq?: { current: number }) {
+    const onRetry = vi.fn();
+    const onDismiss = vi.fn();
+    render(
+      <ErrorBanner
+        message="Connect the VPN."
+        error={getErrorPresentation('connectivity_unavailable')}
+        accessPlan={{ name: 'gateway', authKind: 'helper' }}
+        userActionSeq={userActionSeq}
+        onRetry={onRetry}
+        onDismiss={onDismiss}
+      />,
+    );
+    return { onRetry, onDismiss };
+  }
+
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+
+  it('offers a check and resumes once when the plan is reachable', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    expect(screen.getByText("Can't reach access plan")).toBeInTheDocument();
+    expect(screen.getByText('… Checking again every 5s')).toBeInTheDocument();
+    hasFocus.mockReturnValue(false);
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+    });
+    expect(checkPlanConnectivity).toHaveBeenCalledExactlyOnceWith('gateway');
+    expect(onRetry).toHaveBeenCalledOnce();
+    await advance(5_000);
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('reports a failed check inline', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'unreachable', message: 'VPN down' });
+    const { onRetry } = renderConnectivityBanner();
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+    });
+    expect(screen.getByText(/Still unreachable · checked \d\d:\d\d:\d\d/)).toBeInTheDocument();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('resumes from a background check when the window has focus', async () => {
+    checkPlanConnectivity
+      .mockResolvedValueOnce({ status: 'unreachable', message: 'VPN down' })
+      .mockResolvedValueOnce({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    await advance(4_999);
+    expect(checkPlanConnectivity).not.toHaveBeenCalled();
+    await advance(1);
+    expect(checkPlanConnectivity).toHaveBeenCalledOnce();
+    expect(onRetry).not.toHaveBeenCalled();
+    await advance(5_000);
+    expect(onRetry).toHaveBeenCalledOnce();
+    await advance(20_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledTimes(2);
+  });
+
+  it('waits for window focus before resuming from a background check', async () => {
+    hasFocus.mockReturnValue(false);
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    await advance(5_000);
+    expect(screen.getByText(/Connection restored/)).toBeInTheDocument();
+    expect(onRetry).not.toHaveBeenCalled();
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(onRetry).toHaveBeenCalledOnce();
+  });
+
+  it('does not resume on focus after the user retried', async () => {
+    hasFocus.mockReturnValue(false);
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const { onRetry, onDismiss } = renderConnectivityBanner();
+    await advance(5_000);
+    fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+    act(() => { window.dispatchEvent(new Event('focus')); });
+    expect(onDismiss).toHaveBeenCalledOnce();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('stops checking once the user acts elsewhere', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'unreachable', message: 'VPN down' });
+    const seq = { current: 0 };
+    const { onRetry } = renderConnectivityBanner(seq);
+    await advance(5_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledOnce();
+    seq.current += 1;
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    await advance(60_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledOnce();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('stops checking after 10 minutes', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'unreachable', message: 'VPN down' });
+    renderConnectivityBanner();
+    await advance(10 * 60_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledTimes(120);
+    expect(screen.getByText('Stopped checking automatically')).toBeInTheDocument();
+    await advance(60_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledTimes(120);
+  });
+
+  it('stops checking when the plan has no connectivity check', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'not_configured' });
+    const { onRetry } = renderConnectivityBanner();
+    await advance(5_000);
+    expect(screen.queryByText('… Checking again every 5s')).not.toBeInTheDocument();
+    await advance(60_000);
+    expect(checkPlanConnectivity).toHaveBeenCalledOnce();
+    expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('keeps checking after a failed request', async () => {
+    checkPlanConnectivity.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    await advance(10_000);
+    expect(onRetry).toHaveBeenCalledOnce();
   });
 });

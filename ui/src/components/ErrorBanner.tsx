@@ -5,6 +5,7 @@ import type { AccessPlanInfo } from '../api';
 import type { ErrorKind } from '../generated/ErrorKind';
 import type { ErrorPresentation } from '../errorPresentation';
 import { CodexResetAction } from './CodexResetAction';
+import { ConnectivityRecheck } from './ConnectivityRecheck';
 import './ErrorBanner.css';
 
 const CodexLoginPanel = lazy(() =>
@@ -22,7 +23,7 @@ interface ErrorBannerProps {
   /** Identity of the errored conversation; scopes the reset action to it. */
   conversationId?: string | undefined;
   /** Counts user sends/dismissals on this conversation; any change since this
-   * banner mounted means the user already acted, so a redemption must not resume. */
+   * banner mounted means the user already acted, so a recovery must not resume. */
   userActionSeq?: { readonly current: number } | undefined;
   accessPlan?: { name: string; authKind?: AccessPlanInfo['auth_kind'] | undefined } | undefined;
   planSwitch?: { plans: readonly string[]; onSwitch: (plan: string) => Promise<void> } | undefined;
@@ -199,12 +200,14 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
     actedRef.current = true;
     onDismiss?.();
   };
-  const resumeAfterRedemption = () => {
-    if (actedRef.current) return;
-    if (userActionSeq && userActionSeq.current !== actionSeqAtMountRef.current) return;
+  const userAlreadyActed = () =>
+    actedRef.current || (!!userActionSeq && userActionSeq.current !== actionSeqAtMountRef.current);
+  const resumeAfterRecovery = () => {
+    if (userAlreadyActed()) return;
     actedRef.current = true;
     onRetry?.();
   };
+  const recheckPlan = canUserResume && errorKind === 'connectivity_unavailable' ? accessPlan?.name : undefined;
 
   const { title, details } = humanizeError(message, errorKind);
   const switchButton = (plan: string) => (
@@ -233,18 +236,24 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
           )}
           {details && <div className="error-body-details">{linkify(details)}</div>}
           {canUserResume && errorKind === 'usage_limit_reached' && (
-            <CodexResetAction key={conversationId} surface="error" onRedeemed={resumeAfterRedemption} />
+            <CodexResetAction key={conversationId} surface="error" onRedeemed={resumeAfterRecovery} />
           )}
         </div>
       </div>
 
       {canSignIn && signInOpen && (
         <div id={signInId} className="error-sign-in" ref={signInPanel} tabIndex={-1} role="region" aria-label={`Sign in for ${accessPlan?.name}`}>
+          <div className="error-sign-in__hint">Continues automatically after sign-in.</div>
           <Suspense fallback={<span role="status">Loading sign-in…</span>}>
             {signInKind === 'codex_oauth' ? (
-              <CodexLoginPanel onDismiss={closeSignIn} />
+              <CodexLoginPanel onDismiss={closeSignIn} onSignedIn={resumeAfterRecovery} />
             ) : (
-              <CredentialHelperPanel active plan={accessPlan?.name} onDismiss={closeSignIn} />
+              <CredentialHelperPanel
+                active
+                plan={accessPlan?.name}
+                onDismiss={closeSignIn}
+                onComplete={resumeAfterRecovery}
+              />
             )}
           </Suspense>
         </div>
@@ -262,8 +271,11 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
             <button className="error-dismiss-btn error-dismiss-action" onClick={handleDismiss} disabled={switchingPlan !== null} title="Dismiss error">
               Dismiss
             </button>
-            {(canSignIn || alternatives.length > 0) && (
+            {(canSignIn || alternatives.length > 0 || recheckPlan) && (
               <div className="error-recovery-actions">
+                {recheckPlan && (
+                  <ConnectivityRecheck plan={recheckPlan} onResume={resumeAfterRecovery} isStale={userAlreadyActed} />
+                )}
                 {canSignIn && (
                   <button
                     ref={signInTrigger}
