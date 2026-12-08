@@ -58,3 +58,15 @@ five full-class runs of TranscriptFollowTests failed twice, both in
 -96, the view at the content's end past the reply; and 50, then "the next reply
 keeps the short queue in view": 89). Not Catalyst-only: this goes ahead of 42021.
 Not yet checked on a device or with a live server.
+
+## Diagnosis (in-memory trace, dumped only on failure)
+
+- `testAQueueThatGrowsPastHalfIsNotFollowedAgainInThatReply`, the simulator and CI
+  failure (1 in 8 simulator runs): not the bottom anchor. A false reader: SwiftUI
+  moved the offset for the shrinking queue before reporting the content's size, the
+  bridge took it for the reader's and stopped following, and the test's own return
+  was then ignored against a stale size. Fixed in #1431 (the bridge observes sizes
+  and decides moves without a gesture after the commit).
+- `testWithATallQueueAReplyEndingAtTheEdgeIsFollowedAndNotPassed`: the bottom-anchor
+  jump described above, seen only in Mac Catalyst full-class runs so far; it did not
+  fail in 8 simulator full-class runs. What remains of this task is that case.
