@@ -262,7 +262,8 @@ if [[ -f /mnt/candidate-metadata.json ]]; then
     XDG_CONFIG_HOME=/run/phoenix-candidate/home/.config XDG_DATA_HOME=/run/phoenix-candidate/home/.local/share \
     PHOENIX_STATE_DIR=/run/phoenix-candidate/state PHOENIX_DATA_DIR=/run/phoenix-candidate/data \
     PHOENIX_DB_PATH=/run/phoenix-candidate/schema65.sqlite PHOENIX_TMP_DIR=/run/phoenix-candidate/tmp \
-    python3 /mnt/guest_candidate_validate.py guest /mnt/candidate-metadata.json /run/phoenix-candidate/schema65.sqlite || {
+    python3 /mnt/guest_candidate_validate.py guest /mnt/candidate-metadata.json /run/phoenix-candidate/schema65.sqlite \
+      --report-output /dev/virtio-ports/phoenix.qa || {
       echo 'guest_failure=candidate_validation'; exit 98;
     }
 fi
@@ -303,6 +304,15 @@ if [[ -n "$candidate_dir" ]]; then
   printf 'candidate_probe=masked_qemu64_migrate_only\ncandidate_metadata=candidate-metadata.json\nserver_startup_tested=false\n' >>"$metadata"
 fi
 : >"$serial_log"
+# Same isolated non-TTY transport as kvm_lifecycle_probe.sh; never mix the
+# canonical semantic receipt with systemd's ttyS0 shutdown output.
+candidate_channel=()
+if [[ -n "$candidate_dir" ]]; then
+  : >"$evidence_dir/candidate-semantic-report.frame"
+  candidate_channel=(-device virtio-serial-pci
+    -chardev "file,id=qa,path=$evidence_dir/candidate-semantic-report.frame"
+    -device virtserialport,chardev=qa,name=phoenix.qa)
+fi
 (cd "$tmp" && sha256sum ubuntu.img nocloud.iso payload.iso guest-probe.sh) >"$evidence_dir/inputs.sha256"
 cp "$tmp/binaries.sha256" "$evidence_dir/binaries.sha256"
 # sudo applies only to the KVM supervisor/QEMU, not downloads or image creation.
@@ -313,6 +323,7 @@ sudo -n env -i PATH=/usr/sbin:/usr/bin:/sbin:/bin HOME="$tmp" LANG=C \
   timeout --signal=TERM --kill-after=15s 300s \
   qemu-system-x86_64 -machine q35,accel=kvm -cpu qemu64 -smp 2 -m 2G \
     -nodefaults -no-reboot -display none -monitor none -serial "file:$serial_log" \
+    "${candidate_channel[@]}" \
     -drive "if=virtio,format=qcow2,file=$tmp/overlay.qcow2" \
     -drive "if=virtio,format=raw,readonly=on,file=$tmp/nocloud.iso" \
     -drive "if=virtio,format=raw,readonly=on,file=$tmp/payload.iso" \
@@ -342,7 +353,9 @@ if [[ -n "$candidate_dir" ]]; then
   done
   grep '^CANDIDATE_IDENTITY=' "$serial_log" >"$evidence_dir/candidate-identity.txt"
   grep '^CANDIDATE_SHA256=' "$serial_log" >"$evidence_dir/candidate-sha256.txt"
-  grep '^CANDIDATE_SEMANTIC_REPORT=' "$serial_log" >"$evidence_dir/candidate-semantic-report.txt"
+  python3 "$script_dir/guest_candidate_validate.py" export-report \
+    "$evidence_dir/candidate-semantic-report.frame" "$tmp/candidate-metadata.json" \
+    "$evidence_dir/candidate-semantic-report.txt"
   echo 'Candidate migrate-only validation complete; no server startup or protected lifecycle/reboot was tested.'
 fi
 printf 'Evidence: %s\n' "$serial_log"

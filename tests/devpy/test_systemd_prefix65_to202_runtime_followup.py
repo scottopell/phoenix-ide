@@ -43,6 +43,18 @@ class FollowupTests(unittest.TestCase):
     def provider(self, mode):
         return followup.FollowupProvider(self.plan, mode, self.root / 'provider.jsonl')
 
+    def test_private_catalog_refusal_uses_exact_current_anthropic_model(self):
+        self.plan['catalog'] = 'current-main'
+        p = self.provider('scope')
+        self.assertEqual(p.model, 'claude-sonnet-5-5')
+        with self.assertRaisesRegex(RuntimeError, 'model/stream'):
+            p.choose(self.request(1))
+        for step in (1, 2):
+            request = self.request(step, 'scope')
+            request['model'] = p.model
+            block = p.choose(request)
+            self.assertEqual(block['type'], 'tool_use' if step == 1 else 'text')
+
     def test_refusal_requires_exact_native_error_result_and_no_third_request(self):
         p = self.provider('foreign')
         self.assertEqual(p.choose(self.request(1))['name'], 'continue_subagent')

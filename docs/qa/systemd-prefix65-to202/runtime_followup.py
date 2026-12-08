@@ -70,6 +70,7 @@ def post_chat(url, conversation, message_id, text, timeout=10):
 class FollowupProvider:
     def __init__(self, plan, mode, log):
         self.plan, self.mode, self.log = plan, mode, log
+        self.model = probe.catalog_model(plan)
         self.step = 0
         self.lock = threading.Lock()
         self.arrived, self.abort = threading.Event(), threading.Event()
@@ -83,7 +84,7 @@ class FollowupProvider:
 
     def choose(self, request):
         p = self.plan
-        probe.require(request.get('model') == 'claude-sonnet-4-6' and request.get('stream') is True,
+        probe.require(request.get('model') == self.model and request.get('stream') is True,
                       'unexpected inference model/stream')
         messages = request.get('messages', [])
         probe.require(messages and messages[-1].get('role') == 'user', 'missing latest user/tool message')
@@ -131,7 +132,7 @@ def provider_server(script, port):
                 self.send_error(404)
                 script.failed = 'unexpected discovery path'
                 return
-            payload = json.dumps({'data': [{'id': 'claude-sonnet-4-6'}]}).encode()
+            payload = json.dumps({'data': [{'id': script.model}]}).encode()
             script.record({'event': 'discovery', 'path': self.path})
             self.send_response(200)
             self.send_header('Content-Type', 'application/json')
@@ -151,7 +152,7 @@ def provider_server(script, port):
                 self.send_header('Content-Type', 'text/event-stream')
                 self.send_header('Connection', 'close')
                 self.end_headers()
-                self.wfile.write(probe.sse(block, 'claude-sonnet-4-6', script.step))
+                self.wfile.write(probe.sse(block, script.model, script.step))
                 self.wfile.flush()
                 self.close_connection = True
             except Exception as error:

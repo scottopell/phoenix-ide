@@ -32,9 +32,12 @@ acknowledgement marker and no IPv4/IPv6 default routes.
 
 The integration owner must export the genuine201 fixture and prove the candidate
 migration/reopen; this component does not generate a source DB or forge a ledger.
-The provider lists only claude-sonnet-4-6 at GET /v1/models (RC39 listing shape),
-logged separately from inference. The fixture must use that candidate-supported
-model; discovery does not make a removed model valid. Inference emits only
+The provider lists only claude-sonnet-4-6 by default (published RC39). A private
+plan with catalog=current-main selects claude-sonnet-5-5 for both discovery and
+exact inference checks. Use runtime_guest.py private-seed to render its SQL;
+the RC39-bound journey/export does not become a private-main qualification.
+Neither deterministic Messages profile qualifies GPT-6.2 Sol parallel Work.
+Discovery does not make a removed model valid. Inference emits only
 continue_subagent, submit_result, then a final text turn.
 It never forwards requests. An unexpected request fails closed. Provider logs
 contain complete SYNTHETIC prompts; never point this at a real user database.
@@ -170,8 +173,17 @@ def compare_migration(path, before, approved):
     return after
 
 
+def catalog_model(plan):
+    here = str(Path(__file__).resolve().parent)
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    from runtime_guest import catalog_model as model_for_plan
+    return model_for_plan(plan)
+
+
 def plan_load(path):
     plan = json.loads(Path(path).read_text())
+    catalog_model(plan)
     keys = ('spawning_parent', 'successor', 'child', 'prior_run', 'instruction', 'kickoff', 'result', 'call_id')
     require(all(isinstance(plan.get(k), str) and plan[k].strip() for k in keys), 'incomplete synthetic plan')
     require(len({plan[k] for k in keys[:3]}) == 3, 'fixture requires distinct parent/successor/child')
@@ -204,6 +216,7 @@ class Script:
     """Single serialized journey; protocol retries are rejected, never hidden."""
     def __init__(self, plan):
         self.plan = plan
+        self.model = catalog_model(plan)
         self.step = 0
         self.failed = None
 
@@ -217,7 +230,8 @@ class Script:
 
     def _respond(self, request):
         p = self.plan
-        require(request.get('stream') is True, 'streaming Anthropic request required')
+        require(request.get('model') == self.model and request.get('stream') is True,
+                'unexpected inference model/stream')
         messages = request.get('messages', [])
         require(messages and messages[-1].get('role') == 'user', 'expected final user/tool-result message')
         latest = json.dumps(messages[-1], sort_keys=True)
@@ -258,7 +272,7 @@ def serve(plan, log, port, *, database, data_dir, receipt):
                         and self.headers.get('Transfer-Encoding') is None, 'unexpected discovery body')
                 # RC39 259791e: discovery::fetch_model_listing reads data[].id.
                 record = {'event': 'model_discovery', 'method': self.command, 'path': self.path,
-                          'models': ['claude-sonnet-4-6']}
+                          'models': [script.model]}
                 response = json.dumps({'data': [{'id': model} for model in record['models']]}).encode()
                 status = 200
             except Exception as error:
@@ -389,6 +403,8 @@ def fixture_check(database, plan):
         successor = db.execute('SELECT * FROM conversations WHERE id=?', (p['successor'],)).fetchone()
         child = db.execute('SELECT * FROM conversations WHERE id=?', (p['child'],)).fetchone()
         require(parent and successor and child, 'synthetic fixture rows missing')
+        require(all(row['model'] == catalog_model(plan) for row in (parent, successor, child)),
+                'fixture models differ from the selected synthetic catalog')
         require(parent['continued_in_conv_id'] == p['successor']
                 and parent['product_conversation_id'] == successor['product_conversation_id']
                 and child['product_conversation_id'] == parent['product_conversation_id']

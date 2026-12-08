@@ -14039,6 +14039,103 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_current_catalog_runtime_fixture_migrates_201_to_202_and_preserves_data() {
+        let frozen = include_str!("../../../docs/qa/systemd-prefix65-to202/runtime_fixture.sql");
+        assert_eq!(frozen.matches("'claude-sonnet-4-6'").count(), 3);
+        let seed = frozen.replace("'claude-sonnet-4-6'", "'claude-sonnet-5-5'");
+        assert_eq!(seed.matches("'claude-sonnet-5-5'").count(), 3);
+        assert!(!seed.contains("claude-sonnet-4-6"));
+        assert!(!seed.contains("_migrations"));
+        let db = crate::Database::open_in_memory_prefix_for_test(201)
+            .await
+            .unwrap();
+        sqlx::raw_sql(sqlx::AssertSqlSafe(seed))
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        let mut original = Vec::new();
+        for (stage, pending) in [(201, None), (202, Some(1)), (202, Some(0))] {
+            if let Some(pending) = pending {
+                assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), pending);
+            }
+            let ledger: Vec<(i64, String)> =
+                sqlx::query_as("SELECT version, name FROM _migrations ORDER BY version")
+                    .fetch_all(db.pool())
+                    .await
+                    .unwrap();
+            let expected: Vec<_> = MIGRATIONS
+                .iter()
+                .filter(|migration| migration.version <= stage)
+                .map(|migration| (i64::from(migration.version), migration.name.to_owned()))
+                .collect();
+            assert_eq!(ledger, expected);
+            assert_eq!(ledger.len(), if stage == 201 { 198 } else { 199 });
+            assert_eq!(ledger.last().unwrap().0, i64::from(stage));
+
+            let mut snapshot = Vec::new();
+            for id in [
+                "synthetic-runtime-parent",
+                "synthetic-runtime-successor",
+                "synthetic-runtime-child",
+            ] {
+                let conversation = db.get_conversation(id).await.unwrap();
+                assert_eq!(conversation.id, id);
+                assert_eq!(
+                    conversation.model.as_deref(),
+                    Some(phoenix_core::builtin_models::BuiltinModelId::ClaudeSonnet55.as_str())
+                );
+                snapshot.push(serde_json::to_string(&conversation).unwrap());
+                snapshot.push(serde_json::to_string(&db.get_messages(id).await.unwrap()).unwrap());
+            }
+            for query in [
+                "SELECT json_group_array(json_array(batch_id, parent_conversation_id,
+                     parallel_work_qualified, admitted_at_unix_micros,
+                     origin_assistant_message_id, origin_tool_use_id))
+                 FROM (SELECT * FROM sub_agent_batches ORDER BY batch_id)",
+                "SELECT json_group_array(json_array(child_conversation_id, batch_id,
+                     predecessor_run_id, run_id, instruction_supplied, superseded_terminal_state,
+                     ordinal, execution_authority, max_turns, timeout_millis,
+                     cancellation_requested_at_unix_micros, cancellation_cause,
+                     initial_dispatch_claimed_at_unix_micros, terminal_cause,
+                     terminal_at_unix_micros, parent_accepted_at_unix_micros))
+                 FROM (SELECT * FROM sub_agent_runs ORDER BY run_id)",
+            ] {
+                snapshot.push(
+                    sqlx::query_scalar::<_, String>(query)
+                        .fetch_one(db.pool())
+                        .await
+                        .unwrap(),
+                );
+            }
+            if stage == 201 {
+                original = snapshot;
+            } else {
+                assert_eq!(snapshot, original);
+            }
+            assert_eq!(
+                sqlx::query_scalar::<_, String>("PRAGMA integrity_check")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap(),
+                "ok"
+            );
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>("PRAGMA foreign_keys")
+                    .fetch_one(db.pool())
+                    .await
+                    .unwrap(),
+                1
+            );
+            assert!(sqlx::query("PRAGMA foreign_key_check")
+                .fetch_all(db.pool())
+                .await
+                .unwrap()
+                .is_empty());
+        }
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn migration_202_preserves_201_runs_and_admits_successor_parent() {
         use phoenix_core::domain::sm_state::ConvState;

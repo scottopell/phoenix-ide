@@ -40,11 +40,50 @@ PLAN = {'spawning_parent': 'original', 'successor': 'successor', 'child': 'child
 
 
 def request(text, tools=()):
-    return {'model': 'synthetic-model', 'stream': True,
+    return {'model': 'claude-sonnet-4-6', 'stream': True,
             'messages': [{'role': 'user', 'content': text}], 'tools': [{'name': t} for t in tools]}
 
 
 class ProtocolTests(unittest.TestCase):
+    def test_fixture_model_pins_must_match_selected_catalog(self):
+        plan = dict(PLAN, catalog='current-main')
+        rows = [dict(model='claude-sonnet-5-5', product_conversation_id='product',
+                     continued_in_conv_id=PLAN['successor'], parent_conversation_id=PLAN['spawning_parent'])
+                for _ in range(3)]
+        prior = dict(child_conversation_id=PLAN['child'], terminal_cause='submit_result',
+                     parent_accepted_at_unix_micros=1)
+        for bad_index in (None, 0, 1, 2):
+            actual = [dict(row) for row in rows]
+            if bad_index is not None:
+                actual[bad_index]['model'] = 'claude-sonnet-4-6'
+            with patch.object(probe, 'read_db') as read:
+                db = read.return_value.__enter__.return_value
+                db.execute.return_value.fetchone.side_effect = [*actual, prior, (1,)]
+                if bad_index is None:
+                    probe.fixture_check('unused', plan)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'fixture models'):
+                        probe.fixture_check('unused', plan)
+
+    def test_catalog_is_explicit_and_wrong_model_permanently_fails(self):
+        self.assertEqual(probe.catalog_model(PLAN), 'claude-sonnet-4-6')
+        private = dict(PLAN, catalog='current-main')
+        self.assertEqual(probe.catalog_model(private), 'claude-sonnet-5-5')
+        for bad in ('gpt-6.2-sol', 'latest', None, []):
+            with self.subTest(bad=bad), self.assertRaisesRegex(RuntimeError, 'catalog'):
+                probe.Script(dict(PLAN, catalog=bad))
+        for plan, wrong in ((PLAN, 'claude-sonnet-5-5'), (private, 'claude-sonnet-4-6'),
+                            (private, 'gpt-6.2-sol')):
+            script = probe.Script(plan)
+            payload = request(PLAN['kickoff'], ['continue_subagent'])
+            payload['model'] = wrong
+            with self.assertRaisesRegex(RuntimeError, 'model/stream'):
+                script.respond(payload)
+            self.assertEqual(script.step, 0)
+            payload['model'] = probe.catalog_model(plan)
+            with self.assertRaisesRegex(RuntimeError, 'permanently failed'):
+                script.respond(payload)
+
     def test_full_script_and_no_hidden_fourth_request(self):
         script = probe.Script(PLAN)
         parent = script.respond(request(PLAN['kickoff'], ['continue_subagent'])).decode()
@@ -119,7 +158,7 @@ class ProtocolTests(unittest.TestCase):
 
 class ProviderHTTPTests(unittest.TestCase):
     @contextmanager
-    def provider(self):
+    def provider(self, plan=PLAN):
         ready = Queue()
         failures = []
 
@@ -135,7 +174,7 @@ class ProviderHTTPTests(unittest.TestCase):
 
             def run():
                 try:
-                    probe.serve(PLAN, log, 0, database=root / 'runtime.sqlite',
+                    probe.serve(plan, log, 0, database=root / 'runtime.sqlite',
                                 data_dir=root, receipt=root / 'unit-receipt')
                 except Exception as error:
                     failures.append(error)
@@ -159,6 +198,23 @@ class ProviderHTTPTests(unittest.TestCase):
                 thread.join(timeout=5)
                 self.assertFalse(thread.is_alive())
                 self.assertEqual(failures, [])
+
+    def test_private_current_catalog_discovery_matches_all_inferences(self):
+        plan = dict(PLAN, catalog='current-main')
+        with self.provider(plan) as (exchange, records):
+            status, _, body = exchange('GET', '/v1/models')
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {'data': [{'id': 'claude-sonnet-5-5'}]})
+            triplet = [request(PLAN['kickoff'], ['continue_subagent']),
+                       request(PLAN['instruction'], ['submit_result']),
+                       request([{'type': 'tool_result', 'tool_use_id': PLAN['call_id'],
+                                 'content': PLAN['result']}])]
+            for payload in triplet:
+                payload['model'] = 'claude-sonnet-5-5'
+                status, _, body = exchange('POST', '/v1/messages', json.dumps(payload))
+                self.assertEqual(status, 200)
+                self.assertIn(b'claude-sonnet-5-5', body)
+            self.assertEqual(len(records()), 4)
 
     def test_real_discovery_and_three_inferences_are_separate(self):
         with self.provider() as (exchange, records):

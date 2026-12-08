@@ -95,7 +95,7 @@ class JourneyTests(unittest.TestCase):
     def test_final_marker_agrees_with_exact_provider_script(self):
         script = probe.Script({'call_id': 'call', 'result': 'synthetic-result'})
         script.step = 2
-        response = script.respond({'stream': True, 'model': 'synthetic-model', 'messages': [
+        response = script.respond({'stream': True, 'model': 'claude-sonnet-4-6', 'messages': [
             {'role': 'user', 'content': [{'type': 'tool_result', 'tool_use_id': 'call',
                                         'content': 'synthetic-result'}]}]})
         self.assertIn(journey.FINAL_TEXT.encode(), response)
@@ -103,6 +103,24 @@ class JourneyTests(unittest.TestCase):
     def provider_inferences(self):
         return [{'step': n, 'request': {'model': 'claude-sonnet-4-6', 'stream': True},
                  'method': 'POST', 'path': '/v1/messages'} for n in (1, 2, 3)]
+
+    def test_private_catalog_log_checks_discovery_and_inference_identity(self):
+        plan = {'catalog': 'current-main'}
+        inference = self.provider_inferences()
+        for record in inference:
+            record['request']['model'] = 'claude-sonnet-5-5'
+        discovery = {'event': 'model_discovery', 'method': 'GET', 'path': '/v1/models',
+                     'models': ['claude-sonnet-5-5']}
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / 'provider.jsonl'
+            log.write_text(''.join(json.dumps(r) + '\n' for r in [discovery, *inference]))
+            self.assertEqual(journey.provider_records(log, plan), inference)
+            with self.assertRaises(RuntimeError):
+                journey.provider_records(log)
+            inference[0]['request']['model'] = 'claude-sonnet-4-6'
+            log.write_text(''.join(json.dumps(r) + '\n' for r in [discovery, *inference]))
+            with self.assertRaisesRegex(RuntimeError, 'model/stream'):
+                journey.provider_records(log, plan)
 
     def test_provider_log_requires_exactly_three_successes(self):
         inference = self.provider_inferences()

@@ -4,6 +4,16 @@
 This is fixture preparation only. It never starts Phoenix, a VM, systemd, or a
 provider. Its only child process is the exact pinned frozen201 binary with the
 historical --migrate-only CLI, against a fresh isolated database.
+
+Offline private current-catalog preparation (no guest, process or database access):
+  runtime_guest.py private-seed --plan PRIVATE_PLAN.json --output PRIVATE_SEED.sql
+PRIVATE_PLAN must set "catalog": "current-main". Output is exclusive mode0600.
+It changes only the three model pins to claude-sonnet-5-5, retaining the pinned
+lifecycle SQL. It neither validates a current-main schema nor issues a receipt;
+that candidate's migration/fixture admission remains the private integration
+owner's obligation. The original export/journey remains RC39-bound. This is
+not the real-provider gpt-6.2-sol parallel Work probe described in
+specs/llm/executive.md.
 """
 from __future__ import annotations
 
@@ -173,6 +183,34 @@ def validate_seed(database: Path, plan: dict):
         # validates that target-created view after migration.
 
 
+def catalog_model(plan: dict) -> str:
+    """Explicit deterministic Anthropic profile; never parallel Work evidence.
+
+    Omitted catalog preserves the published RC39 route. A private plan may set
+    catalog=current-main for Sonnet 5.5. GPT-6.2 Sol requires a separate real
+    Responses provider probe (specs/llm/executive.md), not this Messages script.
+    """
+    catalog = plan.get("catalog", "rc39")
+    require(isinstance(catalog, str) and catalog in ("rc39", "current-main"),
+            "unsupported synthetic catalog")
+    return "claude-sonnet-5-5" if catalog == "current-main" else "claude-sonnet-4-6"
+
+
+def private_seed(plan: dict) -> bytes:
+    """Render only SQL for a private stopped synthetic DB; no migration/receipt claim.
+
+    Lifecycle SQL remains the pinned RC39 seed. Only its three exact model
+    literals change. The private candidate owner must migrate and validate its
+    own schema; the published binding/export is deliberately not reused.
+    """
+    require(plan.get("catalog") == "current-main", "private seed requires catalog=current-main")
+    model = catalog_model(plan)
+    payload = approved_seed(HERE / "runtime_fixture.sql")
+    old = b"'claude-sonnet-4-6'"
+    require(payload.count(old) == 3, "expected exactly three pinned fixture model literals")
+    return payload.replace(old, ("'" + model + "'").encode())
+
+
 def approved_seed(seed_sql: Path) -> bytes:
     payload = seed_sql.read_bytes()
     require(hashlib.sha256(payload).hexdigest() == SEED_SQL_SHA256,
@@ -228,6 +266,8 @@ def export_fixture(source65: Path, binary: Path, data_dir: Path, plan_path: Path
     require(source65.is_file(), "synthetic schema65 source required")
     require(binary.is_file() and os.access(binary, os.X_OK), "frozen201 executable required")
     plan = json.loads(plan_path.read_text())
+    require(catalog_model(plan) == "claude-sonnet-4-6",
+            "published frozen201 export is RC39-only; use private-seed for current-main")
     keys = ("spawning_parent", "successor", "child", "prior_run", "instruction", "kickoff", "result", "call_id")
     require(all(isinstance(plan.get(k), str) and plan[k].strip() for k in keys), "incomplete synthetic runtime plan")
     require(len({plan[k] for k in ("spawning_parent", "successor", "child")}) == 3,
@@ -305,6 +345,14 @@ def export_fixture(source65: Path, binary: Path, data_dir: Path, plan_path: Path
 
 
 def main():
+    if sys.argv[1:2] == ["private-seed"]:
+        parser = argparse.ArgumentParser(description="Offline current-main deterministic Anthropic SQL only; no Sol Work qualification")
+        parser.add_argument("command", choices=["private-seed"])
+        parser.add_argument("--plan", required=True, type=Path)
+        parser.add_argument("--output", required=True, type=Path)
+        args = parser.parse_args()
+        private_write(args.output, private_seed(json.loads(args.plan.read_text())))
+        return
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--source65", required=True, type=Path,
                         help="exact archived hosted schema65.sqlite beside manifest.json; fresh/self-labelled exports rejected")

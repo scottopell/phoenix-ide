@@ -17,6 +17,39 @@ spec.loader.exec_module(guest)
 
 
 class ApprovedPinsRealInputTests(unittest.TestCase):
+    def test_private_seed_changes_only_three_models_and_matches_typed_main_catalog(self):
+        original = guest.approved_seed(SCRIPT.with_name('runtime_fixture.sql'))
+        private = guest.private_seed({'catalog': 'current-main'})
+        self.assertEqual(private.count(b"'claude-sonnet-5-5'"), 3)
+        self.assertEqual(private.replace(b"'claude-sonnet-5-5'", b"'claude-sonnet-4-6'"), original)
+        self.assertEqual(hashlib.sha256(original).hexdigest(), guest.SEED_SQL_SHA256)
+        root = SCRIPT.parents[3]
+        ids = (root / 'crates/phoenix-core/src/builtin_models.rs').read_text()
+        source = (root / 'crates/phoenix-llm/src/models.rs').read_text()
+        self.assertIn('ClaudeSonnet55 => "claude-sonnet-5-5"', ids)
+        declaration = source.split('BuiltinModelId::ClaudeSonnet55 => ModelSpec {', 1)[1].split('\n        },', 1)[0]
+        self.assertIn('backend: ModelBackend::Anthropic,', declaration)
+        self.assertIn('max_output_tokens: 128_000,', declaration)
+        self.assertIn('default_request_name: model.as_str().into(),', declaration)
+        for plan in ({}, {'catalog': 'rc39'}, {'catalog': 'gpt-6.2-sol'}):
+            with self.assertRaisesRegex(RuntimeError, 'current-main'):
+                guest.private_seed(plan)
+
+    def test_private_seed_cli_is_offline_exclusive_and_private(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            plan, output = Path(tmp) / 'plan.json', Path(tmp) / 'seed.sql'
+            plan.write_text(json.dumps({'catalog': 'current-main'}))
+            argv = ['runtime_guest.py', 'private-seed', '--plan', str(plan), '--output', str(output)]
+            with patch.object(guest.sys, 'argv', argv), patch.object(guest, 'guest_guard') as guard, \
+                    patch.object(guest.subprocess, 'run') as process:
+                guest.main()
+                self.assertEqual(output.read_bytes(), guest.private_seed({'catalog': 'current-main'}))
+                self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+                with self.assertRaises(FileExistsError):
+                    guest.main()
+                guard.assert_not_called()
+                process.assert_not_called()
+
     def test_fixture_models_have_declared_output_limit_in_exact_rc39_source(self):
         rc39 = "259791e33667eccdebf741d3d3f7ffdf54b77a09"
         binding = json.loads(SCRIPT.with_name("release-binding.json").read_text())
@@ -394,6 +427,17 @@ class RuntimeFixtureExporterTests(unittest.TestCase):
             with tracking, self.assertRaises(error):
                 reader()
             self.assert_closed(connections)
+
+    def test_current_main_cannot_silently_retarget_published_export(self):
+        process = self.configure()
+        self.plan.write_text(json.dumps(dict(self.plan_obj, catalog='current-main')))
+        with self.assertRaisesRegex(RuntimeError, 'RC39-only'):
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, SCRIPT.with_name('release-binding.json'))
+        self.assertFalse(self.data_dir.exists())
+        guest.guest_guard.assert_called_once_with()
+        guest.approved_seed.assert_not_called()
+        process.assert_not_called()
 
     def test_approved_seed_is_exact_checked_in_bytes(self):
         payload = SCRIPT.with_name("runtime_fixture.sql").read_bytes()

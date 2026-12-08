@@ -1,3 +1,5 @@
+Latest branch increment: [current-catalog/private requalification matrix](REQUALIFICATION.md). Historical receipts below retain their original source/candidate scope.
+
 # Published schema65 → target202 harness preparation
 
 See [PREMERGE.md](PREMERGE.md) for the narrowly scoped acceptance of combined

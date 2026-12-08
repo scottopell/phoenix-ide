@@ -72,13 +72,13 @@ def tcp_ready(port):
         return True
 
 
-def provider_records(path):
+def provider_records(path, plan=None):
     probe.require(path.exists(), 'provider log not yet created')
     payload = path.read_text()
     probe.require(not payload or payload.endswith('\n'), 'provider log write in progress')
     records = []
     discovery = {'event': 'model_discovery', 'method': 'GET', 'path': '/v1/models',
-                 'models': ['claude-sonnet-4-6']}
+                 'models': [probe.catalog_model(plan or {})]}
     for line in payload.splitlines():
         record = json.loads(line)
         if record == discovery:
@@ -89,6 +89,9 @@ def provider_records(path):
                       and isinstance(record['request'], dict)
                       and record['method'] == 'POST' and record['path'] == '/v1/messages',
                       'unexpected or unsuccessful provider record')
+        probe.require(record['request'].get('model') == probe.catalog_model(plan or {})
+                      and record['request'].get('stream') is True,
+                      'unexpected inference model/stream')
         records.append(record)
     probe.require(len(records) == 3 and [r['step'] for r in records] == [1, 2, 3],
                   'expected exactly three successful provider requests')
@@ -112,7 +115,7 @@ def final_state(database, plan):
 
 
 def completed(database, plan, log):
-    records = provider_records(log)
+    records = provider_records(log, plan)
     return {'provider_requests': records, 'delivery': probe.delivery(database, plan),
             'final': final_state(database, plan)}
 
