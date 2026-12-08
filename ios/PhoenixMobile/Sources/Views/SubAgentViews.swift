@@ -144,6 +144,7 @@ extension SubAgentOutcome {
 /// A `spawn_agents` call: each task, with its mode and agent type.
 struct SpawnAgentsUseCard: View {
     let tasks: [SubAgentTask]
+    @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -154,7 +155,7 @@ struct SpawnAgentsUseCard: View {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
                     Text(task.task)
                         .font(.callout)
-                        .lineLimit(2)
+                        .lineLimit(expanded ? nil : 2)
                     Spacer(minLength: 4)
                     if let tag = [task.agentType, task.mode].compactMap({ $0 }).first {
                         Text(tag)
@@ -164,7 +165,10 @@ struct SpawnAgentsUseCard: View {
                 }
             }
         }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "" : "Shows each task in full")
         .accessibilityIdentifier("tool.subagents.use")
     }
 }
@@ -196,7 +200,7 @@ struct SubAgentResultRow: View {
                     .foregroundStyle(result.outcome.color)
                 Text(result.task)
                     .font(.callout)
-                    .lineLimit(2)
+                    .lineLimit(expanded ? nil : 2)
             }
             Text(result.outcome.label)
                 .font(.caption.weight(.semibold))
@@ -213,7 +217,7 @@ struct SubAgentResultRow: View {
         .contentShape(Rectangle())
         .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
-        .accessibilityHint(expanded ? "" : "Shows all of what it said")
+        .accessibilityHint(expanded ? "" : "Shows its task and what it said in full")
     }
 }
 
@@ -290,6 +294,7 @@ struct ContinueSubagentUseCard: View {
 /// A `spawn_agents` result without a summary: each task, as started.
 struct SubAgentStartedCard: View {
     let tasks: [SubAgentTask]
+    @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -300,7 +305,7 @@ struct SubAgentStartedCard: View {
                             .foregroundStyle(.secondary)
                         Text(task.task)
                             .font(.callout)
-                            .lineLimit(2)
+                            .lineLimit(expanded ? nil : 2)
                     }
                     Text("Started")
                         .font(.caption.weight(.semibold))
@@ -309,7 +314,10 @@ struct SubAgentStartedCard: View {
                 .subAgentRow()
             }
         }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "" : "Shows each task in full")
         .accessibilityIdentifier("tool.subagents.started")
     }
 }
