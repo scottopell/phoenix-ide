@@ -1,0 +1,96 @@
+   Compiling phoenix-core v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-core)
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+warning: failed to parse serde attribute
+  | 
+  | transparent 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+   Compiling phoenix-svg v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-svg)
+   Compiling phoenix-agents v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-agents)
+   Compiling phoenix-db v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-db)
+   Compiling phoenix-bash-display v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-bash-display)
+   Compiling phoenix-terminal v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-terminal)
+   Compiling phoenix-skills v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-skills)
+   Compiling phoenix-browser v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-browser)
+   Compiling phoenix-mcp v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-mcp)
+   Compiling phoenix-workflow v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-workflow)
+   Compiling phoenix_ide v0.13.2-rc.39 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-ide)
+   Compiling phoenix-tools v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-tools)
+   Compiling phoenix-tls v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-tls)
+   Compiling phoenix-llm v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-llm)
+   Compiling phoenix-state-machine v0.1.0 (/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/rc39-runtime-source/crates/phoenix-state-machine)
+warning: failed to parse serde attribute
+  | 
+  | deny_unknown_fields 
+  | 
+  = note: ts-rs failed to parse this attribute. It will be ignored.
+error[E0277]: dynamic SQL strings should be audited for possible injections
+     --> crates/phoenix-ide/src/runtime.rs:10915:60
+      |
+10915 |                 let rows = sqlx::query_scalar::<_, String>(&sql)
+      |                            ------------------------------- ^^^^ dynamic SQL string
+      |                            |
+      |                            required by a bound introduced by this call
+      |
+      = help: the trait `SqlSafeStr` is not implemented for `&std::string::String`
+      = note: prefer literal SQL strings with bind parameters or `QueryBuilder` to add dynamic data to a query.
+              
+              To bypass this error, manually audit for potential injection vulnerabilities and wrap with `AssertSqlSafe()`.
+              For details, see the docs for `SqlSafeStr`.
+              
+      = note: this trait is only implemented for `&'static str`, not all `&str` like the compiler error may suggest
+note: required by a bound in `sqlx::query_scalar`
+     --> /kache/.cargo/registry/src/index.crates.io-1949cf8c6b5b557f/sqlx-core-0.9.0/src/query_scalar.rs:322:0
+help: consider dereferencing here
+      |
+10915 |                 let rows = sqlx::query_scalar::<_, String>(&*sql)
+      |                                                             +
+
+For more information about this error, try `rustc --explain E0277`.
+error: could not compile `phoenix_ide` (lib test) due to 1 previous error
+
+EXIT_STATUS=101

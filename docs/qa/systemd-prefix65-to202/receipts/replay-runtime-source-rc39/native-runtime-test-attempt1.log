@@ -1,0 +1,5 @@
+error: package ID specification `phoenix-ide` did not match any packages
+
+help: a package with a similar name exists: `phoenix_ide`
+
+EXIT_STATUS=101
