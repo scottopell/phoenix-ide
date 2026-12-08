@@ -197,13 +197,35 @@ final class TranscriptScrollBridge: NSObject {
         ownMoves += 1
         move()
         if animated {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.ownMoves -= 1 }
-        } else {
-            DispatchQueue.main.async {
-                DispatchQueue.main.async { self.ownMoves -= 1 }
+            let timer = Timer(timeInterval: 0.3, repeats: false) { [weak self] _ in
+                MainActor.assumeIsolated { self?.ownMoves -= 1 }
             }
+            RunLoop.main.add(timer, forMode: .common)
+        } else {
+            Self.afterCommits(2) { [weak self] in self?.ownMoves -= 1 }
         }
     }
+
+    /// Runs `done` once Core Animation has committed `count` times from now, in an
+    /// observer of the run loop: also while a task on the main actor runs the run loop
+    /// itself, which does not serve the main queue.
+    private static func afterCommits(_ count: Int, _ done: @escaping @MainActor () -> Void) {
+        let observer = CFRunLoopObserverCreateWithHandler(
+            nil, CFRunLoopActivity.beforeWaiting.rawValue, false, afterCommit
+        ) { _, _ in
+            MainActor.assumeIsolated {
+                if count > 1 { afterCommits(count - 1, done) } else { done() }
+            }
+        }
+        CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+    }
+
+    /// Core Animation's own observer has 2,000,000.
+    private static let afterCommit = 3_000_000
+
+    #if DEBUG
+    var ownMovesForTesting: Int { ownMoves }
+    #endif
 
     /// The reader's finger is on the transcript.
     var isTracking: Bool { scrollView?.isTracking ?? false }
