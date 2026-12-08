@@ -145,6 +145,26 @@ describe('ErrorBanner', () => {
     expect(screen.queryByRole('button', { name: /switch to/i })).not.toBeInTheDocument();
   });
 
+  it('names an unreachable access plan, keeps manual retry and offers a plan switch', () => {
+    const onRetry = vi.fn();
+    const onSwitch = vi.fn<(plan: string) => Promise<void>>().mockResolvedValue(undefined);
+    render(
+      <ErrorBanner
+        message={"Connect the VPN.\n\nConnectivity check: command exited with status 1"}
+        error={getErrorPresentation('connectivity_unavailable')}
+        onRetry={onRetry}
+        onDismiss={vi.fn()}
+        planSwitch={{ plans: ['openai'], onSwitch }}
+      />,
+    );
+    expect(screen.getByText("Can't reach access plan")).toBeInTheDocument();
+    expect(screen.getByText(/Connect the VPN\./)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole('button', { name: /retry.*continue/i }));
+    expect(onRetry).toHaveBeenCalledOnce();
+    fireEvent.click(screen.getByRole('button', { name: 'Switch to openai' }));
+    expect(onSwitch).toHaveBeenCalledExactlyOnceWith('openai');
+  });
+
   it('opens Codex sign-in for the pinned plan and waits for an explicit retry or switch', async () => {
     const onRetry = vi.fn();
     const onSwitch = vi.fn<(plan: string) => Promise<void>>().mockResolvedValue(undefined);

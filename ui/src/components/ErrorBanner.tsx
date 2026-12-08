@@ -28,7 +28,12 @@ interface ErrorBannerProps {
   planSwitch?: { plans: readonly string[]; onSwitch: (plan: string) => Promise<void> } | undefined;
 }
 
-const PLAN_SWITCH_ERROR_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>(['auth', 'rate_limit', 'usage_limit_reached']);
+const PLAN_SWITCH_ERROR_KINDS: ReadonlySet<ErrorKind> = new Set<ErrorKind>([
+  'auth',
+  'rate_limit',
+  'usage_limit_reached',
+  'connectivity_unavailable',
+]);
 
 /**
  * Parse and humanize an error message from the backend.
@@ -49,6 +54,9 @@ function humanizeError(
   }
   if (errorKind === 'usage_limit_reached') {
     return { title: 'Usage limit reached', details: message };
+  }
+  if (errorKind === 'connectivity_unavailable') {
+    return { title: "Can't reach access plan", details: message };
   }
 
   if (errorKind === 'invalid_response') {

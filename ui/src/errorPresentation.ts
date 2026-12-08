@@ -22,6 +22,9 @@ export function getErrorPresentation(errorKind?: ErrorKind): ErrorPresentation |
     case 'prompt_rejected':
     case 'invalid_request':
     case 'output_tokens_exhausted':
+    // connectivity_unavailable: retrying can't succeed until the user restores
+    // network/VPN access, so it waits for the user rather than auto-retrying.
+    case 'connectivity_unavailable':
       return { kind: errorKind, can_auto_retry: false, can_user_resume: true };
     case 'cancelled':
     case 'sub_agent_error':
