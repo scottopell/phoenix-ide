@@ -62,6 +62,13 @@ struct ToolResultMessageView: View {
                 // degrade to the generic card, never to nothing.
                 GenericToolResultCard(content: content)
             }
+        case "read_file":
+            // An error has no display data; data that is not a read_file's is shown as it is.
+            if !isError, let display = ReadFileDisplay(displayData) {
+                ReadFileResultCard(display: display, text: ReadFileText(resultText))
+            } else {
+                GenericToolResultCard(content: content)
+            }
         case "patch":
             // A failed patch has no diff; data that is not a patch's, as from an older
             // server, is shown as it is.
