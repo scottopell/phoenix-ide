@@ -1,0 +1,305 @@
+import SwiftUI
+
+// The terminal family: tmux, tmux_run, terminal_last_command and
+// terminal_command_history. Shapes are those of crates/phoenix-core/src/domain/tool_wire.rs
+// (TmuxToolResponse, TmuxErrorResponse) and of the tools themselves.
+
+/// Decodes a terminal tool's payload: its display data, else its result text as JSON.
+private func decodeTerminal<T: Decodable>(_ type: T.Type, displayData: JSONValue?, text: String) -> T? {
+    if let displayData, let data = try? JSONEncoder().encode(displayData),
+       let decoded = try? JSONDecoder().decode(T.self, from: data)
+    {
+        return decoded
+    }
+    guard let data = text.data(using: .utf8) else { return nil }
+    return try? JSONDecoder().decode(T.self, from: data)
+}
+
+/// A `tmux` result (`TmuxToolResponse`).
+struct TmuxResult: Decodable, Equatable {
+    /// `ok`, `timed_out` or `cancelled`.
+    let status: String
+    let exit_code: Int?
+    let duration_ms: Int
+    let stdout: String
+    let stderr: String
+    let truncated: Bool
+
+    static func decode(displayData: JSONValue?, text: String) -> TmuxResult? {
+        decodeTerminal(TmuxResult.self, displayData: displayData, text: text)
+    }
+}
+
+/// A `tmux_run` result.
+struct TmuxRunResult: Decodable, Equatable {
+    struct Output: Decodable, Equatable {
+        let stdout: String
+        let stderr: String
+        let truncated: Bool
+    }
+
+    /// `started`, `exited`, `ready`, `readiness_timed_out` or `start_failed`.
+    let status: String
+    let window_name: String
+    let window_id: String
+    let cwd: String
+    let command: String
+    let exit_code: Int?
+    let captured_output: Output
+
+    static func decode(displayData: JSONValue?, text: String) -> TmuxRunResult? {
+        decodeTerminal(TmuxRunResult.self, displayData: displayData, text: text)
+    }
+}
+
+/// A tmux or tmux_run failure (`TmuxErrorResponse`): a stable id and a message.
+struct TerminalError: Decodable, Equatable {
+    let error: String
+    let message: String
+
+    static func decode(displayData: JSONValue?, text: String) -> TerminalError? {
+        decodeTerminal(TerminalError.self, displayData: displayData, text: text)
+    }
+}
+
+/// One command from the in-app terminal, as `terminal_last_command` and
+/// `terminal_command_history` return them.
+struct TerminalCommandRecord: Decodable, Equatable {
+    let command: String
+    let output: String
+    let exit_code: Int?
+    let duration_ms: Int
+    let started_at: Int
+
+    /// The records of a result: one object, or an array of them.
+    static func all(_ text: String) -> [TerminalCommandRecord]? {
+        guard let data = text.data(using: .utf8) else { return nil }
+        if let one = try? JSONDecoder().decode(TerminalCommandRecord.self, from: data) { return [one] }
+        if let many = try? JSONDecoder().decode([TerminalCommandRecord].self, from: data), !many.isEmpty {
+            return many
+        }
+        return nil
+    }
+}
+
+/// How long something took, as a short figure.
+func terminalDuration(_ milliseconds: Int) -> String {
+    milliseconds < 1_000
+        ? "\(milliseconds) ms"
+        : String(format: "%.1f s", Double(milliseconds) / 1_000)
+}
+
+/// Output, monospaced, collapsed to a few lines, saying when the tool cut it.
+struct TerminalOutputBlock: View {
+    let text: String
+    var isError = false
+    var truncated = false
+    @State private var expanded = false
+
+    static let collapsedLines = 8
+
+    var body: some View {
+        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        VStack(alignment: .leading, spacing: 4) {
+            ScrollView(.horizontal, showsIndicators: false) {
+                Text(expanded ? text : lines.prefix(Self.collapsedLines).joined(separator: "\n"))
+                    .font(.caption.monospaced())
+                    .foregroundStyle(isError ? .red : .primary)
+                    .textSelection(.enabled)
+                    .padding(6)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(Color(.secondarySystemBackground))
+            .clipShape(RoundedRectangle(cornerRadius: 6))
+            if lines.count > Self.collapsedLines {
+                Button(expanded ? "Show less" : "Show all \(lines.count) lines") {
+                    withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                }
+                .font(.caption)
+                .frame(minHeight: 44)
+            }
+            if truncated {
+                Text("Output was cut by the tool.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+}
+
+/// A one-line header: what ran and how it ended.
+private struct TerminalHeader: View {
+    let title: String
+    let outcome: String
+    let outcomeColor: Color
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Text(title)
+                .font(.caption.monospaced())
+                .lineLimit(2)
+                .truncationMode(.middle)
+            Spacer(minLength: 4)
+            Text(outcome)
+                .font(.caption2.weight(.semibold))
+                .foregroundStyle(outcomeColor)
+        }
+        .accessibilityElement(children: .combine)
+    }
+}
+
+/// A `tmux` call: `tmux <args>`.
+struct TmuxUseCard: View {
+    let block: JSONValue
+
+    var body: some View {
+        let args = block["input"]?["args"]?.arrayValue?.compactMap(\.stringValue) ?? []
+        Label("tmux \(args.joined(separator: " "))", systemImage: "rectangle.split.3x1")
+            .font(.callout.monospaced())
+            .lineLimit(2)
+            .accessibilityIdentifier("tool.tmux.use")
+    }
+}
+
+/// A `tmux_run` call: the command, and the window it runs in when named.
+struct TmuxRunUseCard: View {
+    let block: JSONValue
+
+    var body: some View {
+        let input = block["input"]
+        VStack(alignment: .leading, spacing: 2) {
+            Text("$ \(input?["cmd"]?.stringValue ?? "")")
+                .font(.callout.monospaced())
+                .lineLimit(3)
+            if let name = input?["name"]?.stringValue, !name.isEmpty {
+                Text("in tmux window \(name)")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("tool.tmuxRun.use")
+    }
+}
+
+/// A `tmux` result: how it ended, then its output and errors.
+struct TmuxResultCard: View {
+    let result: TmuxResult
+
+    private var outcome: (String, Color) {
+        switch result.status {
+        case "ok":
+            let code = result.exit_code ?? 0
+            return (code == 0 ? "exited 0" : "exited \(code)", code == 0 ? .green : .red)
+        case "timed_out": return ("timed out", .orange)
+        case "cancelled": return ("cancelled", .secondary)
+        default: return (result.status, .secondary)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TerminalHeader(
+                title: "tmux · \(terminalDuration(result.duration_ms))",
+                outcome: outcome.0, outcomeColor: outcome.1)
+            if !result.stdout.isEmpty {
+                TerminalOutputBlock(text: result.stdout, truncated: result.truncated && result.stderr.isEmpty)
+            }
+            if !result.stderr.isEmpty {
+                TerminalOutputBlock(text: result.stderr, isError: true, truncated: result.truncated)
+            }
+            if result.stdout.isEmpty && result.stderr.isEmpty {
+                Text("No output")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tool.tmux.result")
+    }
+}
+
+/// A `tmux_run` result: its window, how far it got, then what it printed.
+struct TmuxRunResultCard: View {
+    let result: TmuxRunResult
+
+    private var outcome: (String, Color) {
+        switch result.status {
+        case "started": return ("running", .blue)
+        case "ready": return ("ready", .green)
+        case "exited":
+            let code = result.exit_code ?? 0
+            return ("exited \(code)", code == 0 ? .green : .red)
+        case "readiness_timed_out": return ("not ready in time", .orange)
+        case "start_failed": return ("failed to start", .red)
+        default: return (result.status, .secondary)
+        }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            TerminalHeader(title: "$ \(result.command)", outcome: outcome.0, outcomeColor: outcome.1)
+            Text("window \(result.window_name) (\(result.window_id)) · \(result.cwd)")
+                .font(.caption2.monospaced())
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.head)
+                .textSelection(.enabled)
+            let output = result.captured_output
+            if !output.stdout.isEmpty {
+                TerminalOutputBlock(text: output.stdout, truncated: output.truncated && output.stderr.isEmpty)
+            }
+            if !output.stderr.isEmpty {
+                TerminalOutputBlock(text: output.stderr, isError: true, truncated: output.truncated)
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tool.tmuxRun.result")
+    }
+}
+
+/// A tmux or tmux_run failure: its id and message.
+struct TerminalErrorCard: View {
+    let error: TerminalError
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Label(error.error, systemImage: "xmark.octagon")
+                .font(.caption.weight(.semibold).monospaced())
+                .foregroundStyle(.red)
+            Text(error.message)
+                .font(.caption)
+                .textSelection(.enabled)
+        }
+        .padding(8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.red.opacity(0.08))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("tool.terminal.error")
+    }
+}
+
+/// Commands from the in-app terminal: each with how it ended and its output.
+struct TerminalCommandsCard: View {
+    let records: [TerminalCommandRecord]
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            ForEach(Array(records.enumerated()), id: \.offset) { _, record in
+                VStack(alignment: .leading, spacing: 4) {
+                    let code = record.exit_code
+                    TerminalHeader(
+                        title: "$ \(record.command)",
+                        outcome: code.map { "exited \($0) · \(terminalDuration(record.duration_ms))" } ?? terminalDuration(record.duration_ms),
+                        outcomeColor: code.map { $0 == 0 ? .green : .red } ?? .secondary)
+                    if !record.output.isEmpty {
+                        TerminalOutputBlock(text: record.output)
+                    }
+                }
+            }
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("tool.terminal.commands")
+    }
+}
