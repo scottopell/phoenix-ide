@@ -282,9 +282,8 @@ struct ConversationTranscriptView: View {
             if !withQueue, let replyEnd { bridge.below(contentY: replyEnd) } else { bridge.endBelow }
         }
 
-        func show(_ target: TranscriptScroll.Target, animated: Bool = false) {
-            guard let proxy else { return }
-            bridge.own(animated: animated) { proxy.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom) }
+        func show(_ target: TranscriptScroll.Target) {
+            proxy?.scrollTo(target == .end ? "bottom" : "streaming", anchor: .bottom)
         }
 
         /// The reply's end at the bottom edge. A scroll to the bubble that also corrects
@@ -305,19 +304,33 @@ struct ConversationTranscriptView: View {
                 #if DEBUG
                 ConversationTranscriptView.replyEndCorrectionsForTesting += 1
                 #endif
-                bridge.own { view.contentOffset.y += below }
+                view.contentOffset.y += below
             }
         }
 
         /// The transcript's end, by this transcript: the reader follows it from here.
-        func showEnd(animated: Bool = false) {
+        func showEnd() {
             scroll.apply(.shownEnd)
-            show(.end, animated: animated)
+            show(.end)
         }
 
         func keepTail() {
-            if let target, !bridge.isMovedByReader { show(target) }
+            guard let target, !bridge.isMovedByReader, Self.followMoves else { return }
+            if target == .replyEnd { showReplyEnd() } else { show(target) }
         }
+
+        /// What arrives moves the view to it unless VoiceOver runs: its reader moves
+        /// without a gesture, which would not stop the follow. It is told instead.
+        static var followMoves: Bool {
+            #if DEBUG
+            if let voiceOverRunningForTesting { return !voiceOverRunningForTesting }
+            #endif
+            return !UIAccessibility.isVoiceOverRunning
+        }
+
+        #if DEBUG
+        static var voiceOverRunningForTesting: Bool?
+        #endif
     }
 
     /// REQ-IOS-028: while a reply streams, a message that arrived after it started,
@@ -361,7 +374,7 @@ struct ConversationTranscriptView: View {
                             // Not under the reader's finger, nor while a flick coasts: where
                             // it ends decides.
                             follow: { [seen] target in
-                                guard !seen.bridge.isMovedByReader else { return }
+                                guard !seen.bridge.isMovedByReader, Seen.followMoves else { return }
                                 if target == .replyEnd { seen.showReplyEnd() } else { seen.show(target) }
                             },
                             drawn: { [seen] viewport, below, withQueue in
@@ -399,7 +412,7 @@ struct ConversationTranscriptView: View {
                 if newBelow {
                     Button {
                         newBelow = false
-                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { seen.showEnd(animated: !reduceMotion) }
+                        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.2)) { seen.showEnd() }
                     } label: {
                         Label("New messages", systemImage: "arrow.down")
                             .font(.footnote.weight(.semibold))
@@ -429,8 +442,11 @@ struct ConversationTranscriptView: View {
                     guard seen.scroll.mode == .following else { return }
                     if newBelow.wrappedValue { newBelow.wrappedValue = false }
                     // A gesture that never left the tail: what grew meanwhile is shown at
-                    // once, though the reply may not grow again for a while.
-                    if case .readerLetGo = event, wasFollowing { seen.keepTail() }
+                    // once, though the reply may not grow again for a while. Where nothing
+                    // grew, the reader's place within the tail is kept.
+                    if case .readerLetGo = event, wasFollowing, seen.bridge.laidOutDuringGesture {
+                        seen.keepTail()
+                    }
                 }
                 seen.bridge.targetBelow = { [weak seen] in seen?.targetBelow ?? 0 }
                 // Rows are laid out again at another width: rotation, or a window that
@@ -484,11 +500,11 @@ struct ConversationTranscriptView: View {
 
     /// A reply or a message arrived: a follower is shown it, a reader is told of it.
     private func arrived(animated: Bool) {
-        if seen.scroll.mode == .following {
+        if seen.scroll.mode == .following, Seen.followMoves {
             // Not animated under the reader's finger.
             let animates = animated && !reduceMotion && !seen.bridge.isTracking
             guard !streamingText.isEmpty else {
-                withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd(animated: animates) }
+                withAnimation(animates ? .easeOut(duration: 0.2) : nil) { seen.showEnd() }
                 return
             }
             // During a reply it is drawn below the reply, with what is queued: once it is
@@ -503,7 +519,7 @@ struct ConversationTranscriptView: View {
                         seen.withQueue = false
                     }
                     withAnimation(animates ? .easeOut(duration: 0.2) : nil) {
-                        seen.show(seen.withQueue ? .end : .replyEnd, animated: animates)
+                        seen.show(seen.withQueue ? .end : .replyEnd)
                     }
                 }
             }
