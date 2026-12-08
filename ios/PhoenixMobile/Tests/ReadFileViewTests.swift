@@ -38,5 +38,7 @@ final class ReadFileViewTests: XCTestCase {
     func testALongReadIsBounded() {
         let body = (1...(ReadFileText.lineBound + 10)).map { "\($0)\tx" }.joined(separator: "\n")
         XCTAssertEqual(ReadFileText(body).lines.count, ReadFileText.lineBound)
+        XCTAssertEqual(ReadFileText(body).omitted, 10, "and what is left out is counted, to be said")
+        XCTAssertEqual(ReadFileText("1\ta").omitted, 0)
     }
 }

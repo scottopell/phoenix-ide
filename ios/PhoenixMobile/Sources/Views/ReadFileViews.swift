@@ -42,10 +42,13 @@ struct ReadFileText: Equatable {
 
     let lines: [Line]
     let notes: [String]
+    /// Lines the tool returned past the bound, not drawn.
+    let omitted: Int
 
     init(_ text: String) {
         var lines: [Line] = []
         var notes: [String] = []
+        var omitted = 0
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false) {
             let row = String(raw)
             guard !row.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
@@ -55,6 +58,8 @@ struct ReadFileText: Equatable {
             {
                 if lines.count < Self.lineBound {
                     lines.append(Line(number: number, text: String(row[row.index(after: tab)...])))
+                } else {
+                    omitted += 1
                 }
             } else if row != "(empty file)" {
                 notes.append(row)
@@ -62,6 +67,7 @@ struct ReadFileText: Equatable {
         }
         self.lines = lines
         self.notes = notes
+        self.omitted = omitted
     }
 }
 
@@ -119,6 +125,12 @@ struct ReadFileResultCard: View {
                     .frame(minHeight: 44)
                     .accessibilityIdentifier("tool.readFile.expand")
                 }
+            }
+            if text.omitted > 0 {
+                Text("\(text.omitted) more lines were returned and are not shown here.")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .accessibilityIdentifier("tool.readFile.omitted")
             }
             ForEach(text.notes, id: \.self) { note in
                 Text(note)
