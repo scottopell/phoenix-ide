@@ -7,6 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::num::{NonZeroU32, NonZeroU64};
+use std::ops::RangeInclusive;
+use std::time::Duration;
 
 use serde::Deserialize;
 
@@ -18,6 +20,14 @@ use phoenix_core::builtin_models::RetiredModelId;
 pub const DEFAULT_HELPER_TTL_MS: u64 = 2 * 60 * 60 * 1000;
 
 const MOCK_PLAN: &str = "mock";
+
+/// `connectivity_probe.timeout_ms` when omitted.
+pub const DEFAULT_PROBE_TIMEOUT_MS: u64 = 3_000;
+/// Accepted `connectivity_probe.timeout_ms` values.
+pub const PROBE_TIMEOUT_MS_RANGE: RangeInclusive<u64> = 100..=10_000;
+/// Maximum `connectivity_probe.message` length in characters.
+pub const PROBE_MESSAGE_MAX_CHARS: usize = 500;
+const PROBE_STATUS_RANGE: RangeInclusive<u16> = 100..=599;
 
 /// Access plan name: `^[a-z][a-z0-9_-]{0,63}$`.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize)]
@@ -370,6 +380,97 @@ impl ProviderRoute {
     }
 }
 
+/// What a connectivity probe contacts. Holds no credential: URLs with
+/// userinfo are rejected during validation.
+#[derive(Clone, PartialEq, Eq)]
+pub enum ProbeTarget {
+    /// Bare `GET`; reachable on any response, or on a listed status.
+    Http {
+        url: reqwest::Url,
+        expect_status: Option<BTreeSet<u16>>,
+    },
+    /// `host` is unbracketed, also for IPv6 literals.
+    Tcp { host: String, port: u16 },
+    /// Run with `sh -c`; exit 0 means reachable.
+    Command { command: String },
+}
+
+impl ProbeTarget {
+    /// `scheme://host[:port]`, `host:port`, or the word `command`. Never a
+    /// URL path, query or command text.
+    #[must_use]
+    pub fn display_target(&self) -> String {
+        match self {
+            Self::Http { url, .. } => {
+                let host = url.host_str().unwrap_or_default();
+                match url.port() {
+                    Some(port) => format!("{}://{host}:{port}", url.scheme()),
+                    None => format!("{}://{host}", url.scheme()),
+                }
+            }
+            Self::Tcp { host, port } if host.contains(':') => format!("[{host}]:{port}"),
+            Self::Tcp { host, port } => format!("{host}:{port}"),
+            Self::Command { .. } => "command".to_owned(),
+        }
+    }
+
+    /// `http`, `tcp` or `command`.
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::Http { .. } => "http",
+            Self::Tcp { .. } => "tcp",
+            Self::Command { .. } => "command",
+        }
+    }
+}
+
+/// URL paths, queries and command text may carry tokens; Debug shows the
+/// display target only.
+impl std::fmt::Debug for ProbeTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = f.debug_struct("ProbeTarget");
+        debug
+            .field("kind", &self.kind())
+            .field("target", &self.display_target());
+        if let Self::Http {
+            expect_status: Some(statuses),
+            ..
+        } = self
+        {
+            debug.field("expect_status", statuses);
+        }
+        debug.finish_non_exhaustive()
+    }
+}
+
+/// Validated `[access.<name>.connectivity_probe]`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectivityProbe {
+    target: ProbeTarget,
+    timeout: Duration,
+    message: Option<String>,
+}
+
+impl ConnectivityProbe {
+    #[must_use]
+    pub const fn target(&self) -> &ProbeTarget {
+        &self.target
+    }
+
+    /// Bound on one whole check, within [`PROBE_TIMEOUT_MS_RANGE`].
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Trimmed, non-blank, at most [`PROBE_MESSAGE_MAX_CHARS`] characters.
+    #[must_use]
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+}
+
 /// One validated `[access.<name>]` table.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeclaredPlan {
@@ -378,6 +479,7 @@ pub struct DeclaredPlan {
     headers: BTreeMap<String, String>,
     filter: ModelFilter,
     max_output_caps: BTreeMap<String, NonZeroU32>,
+    connectivity_probe: Option<ConnectivityProbe>,
 }
 
 /// Header values can carry organisation tokens; Debug shows names only.
@@ -389,6 +491,7 @@ impl std::fmt::Debug for DeclaredPlan {
             .field("headers", &self.headers.keys().collect::<Vec<_>>())
             .field("filter", &self.filter)
             .field("max_output_caps", &self.max_output_caps)
+            .field("connectivity_probe", &self.connectivity_probe)
             .finish_non_exhaustive()
     }
 }
@@ -433,6 +536,11 @@ impl DeclaredPlan {
     #[must_use]
     pub const fn max_output_caps(&self) -> &BTreeMap<String, NonZeroU32> {
         &self.max_output_caps
+    }
+
+    #[must_use]
+    pub const fn connectivity_probe(&self) -> Option<&ConnectivityProbe> {
+        self.connectivity_probe.as_ref()
     }
 
     /// Whether the plan can reach `spec` at all: an endpoint for its protocol
@@ -561,6 +669,28 @@ pub(crate) struct RawPlan {
     exclude: Vec<String>,
     #[serde(default)]
     max_output_caps: BTreeMap<String, u32>,
+    connectivity_probe: Option<RawProbe>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum RawProbe {
+    Http {
+        url: String,
+        expect_status: Option<Vec<u16>>,
+        timeout_ms: Option<u64>,
+        message: Option<String>,
+    },
+    Tcp {
+        address: String,
+        timeout_ms: Option<u64>,
+        message: Option<String>,
+    },
+    Command {
+        command: String,
+        timeout_ms: Option<u64>,
+        message: Option<String>,
+    },
 }
 
 #[derive(Debug, Deserialize)]
@@ -890,6 +1020,140 @@ fn validate_provider_auth(raw: RawAuth, path: &str) -> Result<Option<ProviderAut
     }
 }
 
+fn validate_probe_url(raw: &str, path: &str) -> Result<reqwest::Url, String> {
+    let field = format!("{path}.url");
+    let trimmed = nonblank(raw, &field)?;
+    let url = reqwest::Url::parse(&trimmed)
+        .map_err(|error| format!("{field} is not a valid URL: {error}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("{field} must use http or https"));
+    }
+    if url.host_str().is_none_or(str::is_empty) {
+        return Err(format!("{field} must include a host"));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(format!(
+            "{field} must not contain user:password@; a connectivity probe carries no credential"
+        ));
+    }
+    Ok(url)
+}
+
+fn validate_expect_status(raw: Vec<u16>, path: &str) -> Result<BTreeSet<u16>, String> {
+    let field = format!("{path}.expect_status");
+    if raw.is_empty() {
+        return Err(format!(
+            "{field} must not be empty; omit it to accept any HTTP response"
+        ));
+    }
+    let mut statuses = BTreeSet::new();
+    for status in raw {
+        if !PROBE_STATUS_RANGE.contains(&status) {
+            return Err(format!(
+                "{field}: {status} is not an HTTP status (expected {}-{})",
+                PROBE_STATUS_RANGE.start(),
+                PROBE_STATUS_RANGE.end()
+            ));
+        }
+        if !statuses.insert(status) {
+            return Err(format!("{field}: duplicate status {status}"));
+        }
+    }
+    Ok(statuses)
+}
+
+fn validate_probe_address(raw: &str, path: &str) -> Result<(String, u16), String> {
+    let field = format!("{path}.address");
+    let address = nonblank(raw, &field)?;
+    let expected = || format!("{field} must be host:port or [ipv6]:port");
+    let (host, port) = if let Some(rest) = address.strip_prefix('[') {
+        let (host, port) = rest.split_once("]:").ok_or_else(expected)?;
+        host.parse::<std::net::Ipv6Addr>()
+            .map_err(|_| format!("{field}: '{}' is not an IPv6 address", label(host)))?;
+        (host, port)
+    } else {
+        let (host, port) = address.rsplit_once(':').ok_or_else(expected)?;
+        if host.contains(':') {
+            return Err(format!("{field}: write IPv6 addresses as [ipv6]:port"));
+        }
+        (host, port)
+    };
+    if host.trim().is_empty() {
+        return Err(format!("{field}: host must not be blank"));
+    }
+    let port = port
+        .parse::<u16>()
+        .ok()
+        .filter(|port| *port != 0)
+        .ok_or_else(|| format!("{field}: port must be a number from 1 to 65535"))?;
+    Ok((host.to_owned(), port))
+}
+
+fn validate_probe(raw: RawProbe, plan_path: &str) -> Result<ConnectivityProbe, String> {
+    let path = format!("{plan_path}.connectivity_probe");
+    let (target, timeout_ms, message) = match raw {
+        RawProbe::Http {
+            url,
+            expect_status,
+            timeout_ms,
+            message,
+        } => (
+            ProbeTarget::Http {
+                url: validate_probe_url(&url, &path)?,
+                expect_status: expect_status
+                    .map(|raw| validate_expect_status(raw, &path))
+                    .transpose()?,
+            },
+            timeout_ms,
+            message,
+        ),
+        RawProbe::Tcp {
+            address,
+            timeout_ms,
+            message,
+        } => {
+            let (host, port) = validate_probe_address(&address, &path)?;
+            (ProbeTarget::Tcp { host, port }, timeout_ms, message)
+        }
+        RawProbe::Command {
+            command,
+            timeout_ms,
+            message,
+        } => (
+            ProbeTarget::Command {
+                command: nonblank(&command, &format!("{path}.command"))?,
+            },
+            timeout_ms,
+            message,
+        ),
+    };
+    let timeout_ms = timeout_ms.unwrap_or(DEFAULT_PROBE_TIMEOUT_MS);
+    if !PROBE_TIMEOUT_MS_RANGE.contains(&timeout_ms) {
+        return Err(format!(
+            "{path}.timeout_ms must be between {} and {}",
+            PROBE_TIMEOUT_MS_RANGE.start(),
+            PROBE_TIMEOUT_MS_RANGE.end()
+        ));
+    }
+    let message = message
+        .map(|message| {
+            let field = format!("{path}.message");
+            let message = nonblank(&message, &field)?;
+            if message.chars().count() > PROBE_MESSAGE_MAX_CHARS {
+                return Err(format!(
+                    "{field} must be at most {PROBE_MESSAGE_MAX_CHARS} characters"
+                ));
+            }
+            Ok(message)
+        })
+        .transpose()?;
+    Ok(ConnectivityProbe {
+        target,
+        timeout: Duration::from_millis(timeout_ms),
+        message,
+    })
+}
+
 fn validate_plan(
     name: AccessPlanName,
     raw: RawPlan,
@@ -919,6 +1183,10 @@ fn validate_plan(
         exclude: validate_patterns(raw.exclude, &format!("{path}.exclude"), catalog)?,
     };
     let max_output_caps = validate_caps(raw.max_output_caps, &path, catalog)?;
+    let connectivity_probe = raw
+        .connectivity_probe
+        .map(|probe| validate_probe(probe, &path))
+        .transpose()?;
     let route = if let Some(auth) = validate_provider_auth(raw.auth, &path)? {
         let endpoints = validate_endpoints(raw.endpoints, &path)?;
         if endpoints.iter().next().is_none() {
@@ -980,6 +1248,7 @@ fn validate_plan(
         headers,
         filter,
         max_output_caps,
+        connectivity_probe,
     };
     if let Some(id) = plan
         .max_output_caps
@@ -1288,4 +1557,12 @@ pub(crate) fn parse_declared_access_for_test(content: &str) -> Result<DeclaredAc
         doc.routing,
         &crate::all_models(),
     )
+}
+
+/// Validate one probe table (`kind = ...` at the document root) as if it
+/// belonged to plan `test`.
+#[cfg(test)]
+pub(crate) fn parse_probe_for_test(content: &str) -> Result<ConnectivityProbe, String> {
+    let raw: RawProbe = toml::from_str(content).map_err(|error| error.message().to_owned())?;
+    validate_probe(raw, "access.test")
 }
