@@ -120,6 +120,10 @@ final class TranscriptScrollTests: XCTestCase {
         view.contentOffset.y = 300
         RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertEqual(events, [.readerSettled(atTail: false)], "the reader's, after a size changed alone")
+        // Down toward an end below the edge, as a scroll of the transcript's that lands late.
+        view.contentOffset.y = 350
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(events, [.readerSettled(atTail: false)], "not a leaving")
     }
 
     func testTheQueueFitsInHalfTheView() {

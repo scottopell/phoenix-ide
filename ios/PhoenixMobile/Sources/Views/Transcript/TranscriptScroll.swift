@@ -186,14 +186,19 @@ final class TranscriptScrollBridge: NSObject {
             }
         } else if ownMoves == 0, !resized, !settling {
             // Decided once the layout is committed: a move that a change of the content or
-            // the view comes with is the layout's.
+            // the view comes with is the layout's. One toward an end below the edge does not
+            // leave the tail, as during a gesture: a scroll of this transcript's can land
+            // after the commits its own move is counted for.
             let changes = layoutChanges
+            let leaves = TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow())
             Self.afterCommits(1) { [weak self] in
                 guard let self, let view = self.scrollView, self.ownMoves == 0, !self.settling,
                       self.layoutChanges == changes,
                       !view.isTracking, !view.isDragging, !view.isDecelerating
                 else { return }
-                self.reader(.readerSettled(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
+                let atTail = TranscriptScroll.atTail(below: self.targetBelow())
+                guard atTail || leaves else { return }
+                self.reader(.readerSettled(atTail: atTail))
             }
         }
     }
