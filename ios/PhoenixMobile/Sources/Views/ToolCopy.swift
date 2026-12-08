@@ -5,6 +5,8 @@ struct ToolCopyButton: View {
     /// Spoken: what is copied.
     let label: String
     let text: String
+    /// Copies made: each one bounces the icon, which says it was done.
+    @State private var copies = 0
 
     static func copy(_ text: String) {
         Clipboard.pasteboard.string = text
@@ -13,8 +15,11 @@ struct ToolCopyButton: View {
     var body: some View {
         Button {
             Self.copy(text)
+            copies += 1
+            AccessibilityNotification.Announcement("Copied").post()
         } label: {
             Image(systemName: "doc.on.doc")
+                .symbolEffect(.bounce, value: copies)
                 .frame(minWidth: 44, minHeight: 44)
         }
         .buttonStyle(.borderless)

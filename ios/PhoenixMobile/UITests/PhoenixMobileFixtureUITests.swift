@@ -103,6 +103,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
             XCTAssertTrue(element("tool.patch.warning").exists, "the receipt's warning is shown")
             attachScreenshot(named: "fixture-patch-\(name)-top")
+            let copy = app.buttons.matching(identifier: "tool.copy").firstMatch
+            XCTAssertTrue(copy.exists, "the diff can be copied")
+            XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
             app.swipeUp(velocity: .slow)
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
             let expand = element("tool.patch.expand")
