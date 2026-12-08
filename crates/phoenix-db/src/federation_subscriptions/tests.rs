@@ -1,4 +1,6 @@
 use super::*;
+
+mod waits;
 use crate::workflow::AcceptAuthoritativeTurn;
 use phoenix_core::domain::federation_subscription::{
     FederatedTerminalFact, SubscriptionDelivery, SubscriptionReplay, TerminalFactOccurrence,
@@ -155,6 +157,10 @@ struct Fixture {
 }
 impl Fixture {
     async fn new() -> Self {
+        Self::with_profile(EventProfile::TerminalV1, NOW).await
+    }
+
+    async fn with_profile(event_profile: EventProfile, now: i64) -> Self {
         let db = Database::open_in_memory().await.unwrap();
         let source = db
             .create_conversation("federated-source", "source", "/tmp", true, None, None)
@@ -173,11 +179,12 @@ impl Fixture {
         let enrollment = active_enrollment_id(&db, caller).await;
         let authority = send_authority(caller, verifier);
         let subscription = Uuid::new_v4();
-        db.create_v1(
+        db.create_federation_subscription(
             &authority,
             subscription,
             &source.product_conversation_id,
-            NOW,
+            event_profile,
+            now,
         )
         .await
         .unwrap();
