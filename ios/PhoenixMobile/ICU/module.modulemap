@@ -1,0 +1,5 @@
+module PhoenixICU [system] {
+    header "PhoenixICU.h"
+    link "icucore"
+    export *
+}
