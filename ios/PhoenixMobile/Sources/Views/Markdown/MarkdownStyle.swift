@@ -1,3 +1,4 @@
+import PhoenixICU
 import SwiftUI
 import UIKit
 
@@ -240,6 +241,40 @@ enum MarkdownTextCache {
         return widest
     }
 
+    /// A text's direction from its first strong character, as the web's `dir="auto"`
+    /// and the Unicode bidirectional algorithm (UAX #9, rules P2 and P3) take it: the
+    /// first character of bidi class L, R or AL outside an isolate. Natural with none.
+    nonisolated static func writingDirection(_ string: String) -> NSWritingDirection {
+        var isolates = 0
+        for scalar in string.unicodeScalars {
+            switch Int32(u_charDirection(Int32(bitPattern: scalar.value))) {
+            case BidiClass.firstStrongIsolate, BidiClass.leftToRightIsolate, BidiClass.rightToLeftIsolate:
+                isolates += 1
+            case BidiClass.popDirectionalIsolate:
+                isolates = max(0, isolates - 1)
+            case BidiClass.leftToRight where isolates == 0:
+                return .leftToRight
+            case BidiClass.rightToLeft where isolates == 0, BidiClass.arabicLetter where isolates == 0:
+                return .rightToLeft
+            default:
+                continue
+            }
+        }
+        return .natural
+    }
+
+    /// ICU's `UCharDirection` values.
+    private enum BidiClass {
+        static let leftToRight: Int32 = 0
+        static let rightToLeft: Int32 = 1
+        static let arabicLetter: Int32 = 13
+        static let leftToRightIsolate: Int32 = 20
+        static let rightToLeftIsolate: Int32 = 21
+        static let firstStrongIsolate: Int32 = 19
+        static let popDirectionalIsolate: Int32 = 22
+    }
+
+
     /// The web's `inlineCodeTokenKind`.
     static func isShortAtomic(_ code: String) -> Bool {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -247,8 +282,10 @@ enum MarkdownTextCache {
             && !trimmed.unicodeScalars.contains(where: MarkdownColumnKind.isSpace)
     }
 
+    /// `direction`: the whole paragraph's, when `text` is only its end.
     static func build(
-        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics
+        _ text: MarkdownText, _ role: MarkdownRole, _ metrics: MarkdownMetrics,
+        direction: NSWritingDirection? = nil
     ) -> NSAttributedString {
         let paragraph = NSMutableParagraphStyle()
         let font = role.font(metrics)
@@ -263,7 +300,9 @@ enum MarkdownTextCache {
             paragraph.tabStops = []
             paragraph.defaultTabInterval = MarkdownCodeSize.advance(metrics) * 8
         } else {
-            paragraph.baseWritingDirection = .natural
+            // Natural alignment follows the paragraph's direction only once it is set;
+            // left unset, a text view takes it as left to right.
+            paragraph.baseWritingDirection = direction ?? writingDirection(text.string)
             paragraph.alignment = .natural
             paragraph.lineBreakMode = .byWordWrapping
             paragraph.lineSpacing = MarkdownStyleSpacing.line(role, metrics)

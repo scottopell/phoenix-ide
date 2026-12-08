@@ -154,6 +154,24 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// Right-to-left blocks beside left-to-right ones and code, in each appearance.
+    func testRightToLeftMarkdownCapturesEachAppearance() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.markdown, ["-fixture-markdown-rtl"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.markdown.rtl").waitForExistence(timeout: 10))
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            attachScreenshot(named: "fixture-markdown-rtl-\(name)")
+            // The rest, on a small screen.
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            attachScreenshot(named: "fixture-markdown-rtl-\(name)-below")
+            let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
+            XCTAssertEqual(brightness < 0.5, dark, "\(name) brightness \(brightness)")
+        }
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),
@@ -630,6 +648,21 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         element("fixture.follow.arrive").tap()
         XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
         XCTAssertEqual(again.frame.minY, place, accuracy: 2, "nothing moved")
+    }
+
+    /// A conversation that opens with a tall queue, kept on disk, shows the reply and
+    /// the queue below it at once, in each appearance.
+    func testATallQueueAtLoadIsDrawn() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.follow, ["-fixture-follow-queue", "40", "-fixture-follow-queue-at-load"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+            let last = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS 'queued 39'")).firstMatch
+            XCTAssertTrue(last.waitForExistence(timeout: 10), "the last queued message is drawn")
+            XCTAssertTrue(last.isHittable, "and on screen")
+            attachScreenshot(named: "tall-queue-at-load-\(name)")
+        }
     }
 
     /// REQ-IOS-028: a message that arrives while the reader reads moves nothing and is
