@@ -45,6 +45,9 @@ struct ReadFileText: Equatable {
     /// Lines the tool returned past the bound, not drawn.
     let omitted: Int
 
+    /// The lines kept, as the file has them, without their numbers.
+    var contents: String { lines.map(\.text).joined(separator: "\n") }
+
     init(_ text: String) {
         var lines: [Line] = []
         var notes: [String] = []
@@ -103,6 +106,7 @@ struct ReadFileResultCard: View {
                                     .foregroundStyle(.tertiary)
                                     .frame(width: CGFloat(digits) * 8, alignment: .trailing)
                                 Text(line.text.isEmpty ? " " : line.text)
+                                    .textSelection(.enabled)
                             }
                             .font(.caption.monospaced())
                             .padding(.horizontal, 6)
@@ -154,8 +158,18 @@ struct ReadFileResultCard: View {
             Text(summary)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
+            if !text.lines.isEmpty {
+                Button {
+                    Clipboard.pasteboard.string = text.contents
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                        .frame(minWidth: 44, minHeight: 44)
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Copy the lines read")
+                .accessibilityIdentifier("tool.readFile.copy")
+            }
         }
-        .accessibilityElement(children: .combine)
     }
 
     /// "12 lines · 1–12 of 40", or of a single line, "line 7 of 40".

@@ -33,6 +33,7 @@ final class ReadFileViewTests: XCTestCase {
         XCTAssertEqual(text.lines.map(\.text), ["import Foundation", "", "\tlet x = 1"], "a tab inside a line is kept")
         XCTAssertEqual(text.notes, ["[7 more lines not shown (total: 10 lines)]"])
         XCTAssertEqual(ReadFileText("(empty file)"), ReadFileText(""), "the empty marker is not a note")
+        XCTAssertEqual(text.contents, "import Foundation\n\n\tlet x = 1", "what Copy copies: the lines, without numbers")
     }
 
     func testALongReadIsBounded() {
