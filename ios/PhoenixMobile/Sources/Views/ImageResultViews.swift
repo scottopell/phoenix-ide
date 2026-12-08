@@ -66,7 +66,8 @@ struct ImageResultCard: View {
                             shown = ShownImage(id: index)
                         } label: {
                             // One height whether decoded or not: the card does not change
-                            // size when the image arrives.
+                            // size when the image arrives. A maximum height hung the main
+                            // thread on iPhone SE (tasks/42038).
                             Base64ImageView(base64: image.data)
                                 .frame(height: Self.thumbnailHeight)
                                 .clipShape(RoundedRectangle(cornerRadius: 8))
