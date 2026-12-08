@@ -198,7 +198,7 @@ Shown for `connectivity_unavailable` when the user can resume:
   - Fix stale text in sections I touch: "exactly one instance", the `REQ-BED-030` → REQ-BED-006 labels, and "automatic re-auth: out of scope".
   - Refresh `executive.md` rows. Do not add to the v1 `design.md`.
 - **`specs/bedrock` (REQ-BED-006 and the Active Recovery section of `bedrock.allium`):** the recovery-pending entry condition, `CredentialHelperFailed.cause`, and `connectivity_unavailable` in the error-kind policy lists.
-- **ADR-366:** "Helper plans refresh a rejected credential once; connectivity probes diagnose unreachable plans". Record the alternatives: an inline stream retry, a server-side connectivity wait, and probing before every request. Add a README row.
+- **ADR-367:** "Helper plans refresh a rejected credential once; connectivity probes diagnose unreachable plans". Record the alternatives: an inline stream retry, a server-side connectivity wait, and probing before every request. Add a README row.
 - **`docs/agents-config.md`:** plan-fields table row, an example, and a short troubleshooting note.
 - **Codegen:** `ErrorKind.ts` and `ConnectivityCheckResponse.ts`. `ERROR_KIND_OPTIONS` in `sseSchemas.ts` and `getErrorPresentation` change by hand.
 - **iOS:** add `ConversationErrorKind.connectivityUnavailable` (resumable). Without it the iOS app would show the error as non-resumable `unknown`.

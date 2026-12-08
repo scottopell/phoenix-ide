@@ -1,4 +1,4 @@
-# ADR-366: Helper plans refresh a rejected credential once; connectivity probes diagnose unreachable plans
+# ADR-367: Helper plans refresh a rejected credential once; connectivity probes diagnose unreachable plans
 
 - **Status:** Accepted
 - **Date:** 2026-12-08

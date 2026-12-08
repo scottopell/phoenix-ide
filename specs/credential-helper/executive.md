@@ -52,4 +52,4 @@ failed) with the `origin` of each run, the rejection rules
 `HelperFailureReportsConnectivity`, and invariants (one run per helper
 instance, no credential when failed).
 
-Design rationale: ADR-366.
+Design rationale: ADR-367.
