@@ -13,6 +13,8 @@ struct FixtureNotesScreen: View {
     static let missingFlag = "-fixture-notes-missing"
     /// A collapsed disclosure in the reply, with a note on the passage inside it.
     static let disclosureFlag = "-fixture-notes-disclosure"
+    /// A table too long to be drawn whole in the reply, with a note on a row it leaves out.
+    static let tableFlag = "-fixture-notes-table"
 
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -51,6 +53,13 @@ struct FixtureNotesScreen: View {
             messages[1].content = .array([.object(["type": .string("text"), "text": .string(
                 "Ship the release on Friday at noon, after the migration has run on staging.\n\n<details><summary>Rollback steps</summary>\n\nKeep the old build available for a day.\n\n</details>")])])
         }
+        let table = ProcessInfo.processInfo.arguments.contains(Self.tableFlag)
+        if table {
+            let rows = (1...150).map { "| Host \($0) | ready |" }
+            messages[1].content = .array([.object(["type": .string("text"), "text": .string(
+                (["Ship the release on Friday at noon.", "", "| Host | State |", "|---|---|"] + rows)
+                    .joined(separator: "\n"))])])
+        }
         session.receive(.initSnapshot(.init(
             conversation: conversation, messages: messages, agentWorking: false,
             presentationMode: "idle", lastSequenceId: 2,
@@ -81,6 +90,18 @@ struct FixtureNotesScreen: View {
                 message_id: "fixture-notes-agent", sequence_id: 2, block_index: 2,
                 utf16_start: 9, utf16_end: 18, quotation: "old build"))
             session.draft.editUnfinishedNote("Which one is old?")
+            session.draft.addUnfinishedNote()
+        }
+        if table, let cell = MarkdownMessage.contents(AgentMessageView.texts(messages[1].content))
+            .flatMap(\.rows).lazy.compactMap({ row -> MarkdownText? in
+                guard case .table(let table) = row.kind else { return nil }
+                return table.rows[140][0]
+            }).first, let index = cell.blockIndex
+        {
+            session.draft.startNote(at: DraftTextAnchor(
+                message_id: "fixture-notes-agent", sequence_id: 2, block_index: Int(index),
+                utf16_start: 0, utf16_end: (cell.string as NSString).length, quotation: cell.string))
+            session.draft.editUnfinishedNote("Is this host in the first wave?")
             session.draft.addUnfinishedNote()
         }
         if arguments.contains(Self.missingFlag) {

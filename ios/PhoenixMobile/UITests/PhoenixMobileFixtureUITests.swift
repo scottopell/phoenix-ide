@@ -953,6 +953,25 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// A jump to a passage in a table row the transcript does not draw keeps the sheet
+    /// open and says so, in each appearance.
+    func testAJumpIntoATableRowThatIsNotDrawnSaysSo() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-table"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let chip = element("annotations.chip")
+            XCTAssertTrue(chip.waitForExistence(timeout: 5))
+            chip.tap()
+            XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+            element("annotations.jump.1").tap()
+            XCTAssertTrue(app.staticTexts["This passage is in a part of the table that is not shown."]
+                .waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.done").exists, "the sheet stays open")
+            attachScreenshot(named: "jump-table-not-shown-\(name)")
+        }
+    }
+
     /// A jump to a passage inside a collapsed disclosure opens it and shows the passage.
     func testAJumpIntoACollapsedDisclosureShowsThePassage() {
         launchFixture(.notes, ["-fixture-notes-disclosure"])
