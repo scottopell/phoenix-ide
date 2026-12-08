@@ -363,6 +363,9 @@ pub struct LlmConfig {
     pub access: Option<super::DeclaredAccess>,
     /// Declared provider plans' startup-resolved credentials.
     pub plan_credentials: BTreeMap<AccessPlanName, PlanCredential>,
+    /// Connectivity checkers of declared plans with a `connectivity_probe`;
+    /// plans with equal probes share one run.
+    pub plan_probes: BTreeMap<AccessPlanName, Arc<crate::ConnectivityChecker>>,
 }
 
 impl std::fmt::Debug for LlmConfig {
@@ -396,6 +399,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("runtime_env", &self.runtime_env)
             .field("access", &self.access)
             .field("plan_credentials", &self.plan_credentials)
+            .field("plan_probes", &self.plan_probes)
             .finish()
     }
 }
@@ -422,6 +426,7 @@ impl Clone for LlmConfig {
             runtime_env: self.runtime_env.clone(),
             access: self.access.clone(),
             plan_credentials: self.plan_credentials.clone(),
+            plan_probes: self.plan_probes.clone(),
         }
     }
 }
@@ -448,6 +453,7 @@ impl Default for LlmConfig {
             runtime_env: Arc::new(PhoenixRuntimeEnvironment::detect()),
             access: None,
             plan_credentials: BTreeMap::new(),
+            plan_probes: BTreeMap::new(),
         }
     }
 }
@@ -631,6 +637,9 @@ impl LlmConfig {
             plan_credentials: access.as_ref().map_or_else(BTreeMap::new, |access| {
                 resolve_plan_credentials(access, |name| std::env::var(name).ok())
             }),
+            plan_probes: access
+                .as_ref()
+                .map_or_else(BTreeMap::new, crate::connectivity::build_plan_checkers),
             access,
         }
     }
@@ -1300,6 +1309,15 @@ impl ModelRegistry {
             });
         }
         out
+    }
+
+    /// Connectivity checker of declared plan `plan`, if it has a probe.
+    #[must_use]
+    pub fn connectivity_checker_for_plan(
+        &self,
+        plan: &str,
+    ) -> Option<Arc<crate::ConnectivityChecker>> {
+        self.config.plan_probes.get(plan).map(Arc::clone)
     }
 
     /// Credential helper used by `plan`, if any.
@@ -2160,6 +2178,7 @@ impl ModelRegistry {
                     .find(|(key, _)| *key == name)
                     .map(|(_, value)| (*value).to_owned())
             }),
+            plan_probes: crate::connectivity::build_plan_checkers(&access),
             access: Some(access),
             ..LlmConfig::default()
         };

@@ -367,3 +367,25 @@ fn codex_reload_in_declared_mode_only_touches_codex_plan() {
         .get_execution_service("google/gemini-4-neon", "google")
         .is_some());
 }
+
+#[test]
+fn connectivity_checkers_are_built_once_per_plan_with_a_probe() {
+    let probe = "connectivity_probe = { kind = \"tcp\", address = \"gw.example.test:443\" }\n";
+    let toml = format!(
+        "[access.codex]\nauth = {{ kind = \"codex_oauth\" }}\n{probe}\n\
+         [access.gateway]\nauth = {{ kind = \"env\", var = \"GW_KEY\" }}\n\
+         endpoints = {{ anthropic = \"https://gw.example.test/v1/messages\" }}\n"
+    );
+    let registry = ModelRegistry::for_test_declared(&toml, &[("GW_KEY", "k")]);
+    let first = registry
+        .connectivity_checker_for_plan("codex")
+        .expect("codex has a probe");
+    let again = registry.connectivity_checker_for_plan("codex").unwrap();
+    assert!(Arc::ptr_eq(&first, &again));
+    assert_eq!(first.plan().as_str(), "codex");
+    assert!(registry.connectivity_checker_for_plan("gateway").is_none());
+    assert!(registry.connectivity_checker_for_plan("missing").is_none());
+
+    let legacy = ModelRegistry::new(&LlmConfig::default());
+    assert!(legacy.connectivity_checker_for_plan("codex").is_none());
+}
