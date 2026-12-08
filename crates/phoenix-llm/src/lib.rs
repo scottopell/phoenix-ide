@@ -43,6 +43,7 @@ pub use anthropic::render_anthropic_request_for_test;
 pub mod codex_credential;
 pub mod codex_login;
 pub mod codex_reset_credits;
+pub mod connectivity;
 pub mod credential_helper;
 mod discovery;
 mod error;
@@ -59,9 +60,13 @@ mod retry_guidance;
 mod service;
 pub(crate) mod sse;
 
-pub use access::{AccessPlanName, DeclaredAccess};
+pub use access::{AccessPlanName, ConnectivityProbe, DeclaredAccess, ProbeTarget};
 pub use codex_credential::{
     CodexCredential, CODEX_BACKEND_URL, CODEX_BRIDGE_CONTEXT_WINDOW, CODEX_USAGE_URL,
+};
+pub use connectivity::{
+    CheckFreshness, ConnectivityChecker, ProbeFailure, ProbeFailureReason, ProbeOutcome,
+    TransportFailure,
 };
 pub use credential_helper::{CredentialHelper, CredentialStatus};
 pub use discovery::discover_codex_models;
