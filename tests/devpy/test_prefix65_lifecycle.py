@@ -2,10 +2,17 @@
 
 No VM, server, fake systemctl, fabricated ledger, or migration runs here. Real
 lifecycle evidence is produced only by guest_lifecycle.py's persistent report.
+
+These are historical 65-to-201 contracts, not current production admission.
+The unchanged guest recipe still needs the historical helper staged as its
+helper input for a historical-only rerun; it cannot qualify a newer candidate.
 """
+import atexit
 import ast
 import importlib.util
+import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 from types import SimpleNamespace
@@ -14,7 +21,23 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 HARNESS = ROOT / 'docs/qa/systemd-prefix65-to201/guest_lifecycle.py'
-HELPER = ROOT / 'scripts/systemd_deploy_helper.py'
+HISTORICAL_HELPER_REF = '7b4329de18bc24f3c6e7ae85be500b5681adb7b9:scripts/systemd_deploy_helper.py'
+
+
+def materialize_historical_helper(destination):
+    # Disable partial-clone lazy fetching: missing local history must fail closed.
+    source = subprocess.run(
+        ['git', '-C', str(ROOT), 'show', HISTORICAL_HELPER_REF],
+        check=True, capture_output=True,
+        env={**os.environ, 'GIT_NO_LAZY_FETCH': '1'},
+    ).stdout
+    destination.write_bytes(source)
+    return destination
+
+
+_helper_directory = tempfile.TemporaryDirectory(prefix='prefix65-historical-helper-')
+atexit.register(_helper_directory.cleanup)
+HELPER = materialize_historical_helper(Path(_helper_directory.name) / 'systemd_deploy_helper.py')
 
 
 def load(name, path):
@@ -29,6 +52,19 @@ qa = load('prefix65_lifecycle_unit_test', HARNESS)
 
 
 class TestInputBindingTests(unittest.TestCase):
+    def test_missing_historical_object_fails_without_materializing_a_helper(self):
+        with tempfile.TemporaryDirectory() as directory:
+            destination = Path(directory) / 'helper.py'
+            failure = subprocess.CalledProcessError(128, ['git', 'show'])
+            with mock.patch.object(subprocess, 'run', side_effect=failure) as read_object:
+                with self.assertRaises(subprocess.CalledProcessError):
+                    materialize_historical_helper(destination)
+            self.assertFalse(destination.exists())
+            self.assertEqual(read_object.call_args.args[0],
+                             ['git', '-C', str(ROOT), 'show', HISTORICAL_HELPER_REF])
+            self.assertEqual(read_object.call_args.kwargs['env']['GIT_NO_LAZY_FETCH'], '1')
+            self.assertTrue(read_object.call_args.kwargs['check'])
+
     def test_import_has_no_host_or_guest_side_effects(self):
         with mock.patch('subprocess.run', side_effect=AssertionError('subprocess at import')), \
                 mock.patch.object(Path, 'mkdir', side_effect=AssertionError('mkdir at import')), \

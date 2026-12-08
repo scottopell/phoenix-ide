@@ -1,4 +1,10 @@
-"""Offline transport contracts; never boot QEMU or fetch release/image payloads."""
+"""Historical 65-to-201 transport contracts; never boot QEMU or fetch payloads.
+
+The unchanged hosted recipe copies scripts/systemd_deploy_helper.py from its
+clean controller checkout. A real historical-only rerun therefore needs a
+historical controller with that helper, not current production HEAD. These
+parser/transport checks do not qualify current production admission.
+"""
 import json
 import os
 from pathlib import Path
@@ -17,6 +23,12 @@ class LifecycleTransportTests(unittest.TestCase):
     def setUp(self):
         self.source = SCRIPT.read_text()
         self.workflow = WORKFLOW.read_text()
+
+    def test_historical_recipe_still_copies_its_controller_helper(self):
+        self.assertIn('clean controller checkout required', self.source)
+        self.assertIn('install -m 600 "$repo/scripts/systemd_deploy_helper.py" "$payload/helper.py"',
+                      self.source)
+        self.assertIn('retained helper identity anchor mismatch', self.source)
 
     def test_shell_and_embedded_python_parse_without_execution(self):
         subprocess.run(['bash', '-n', str(SCRIPT)], check=True)

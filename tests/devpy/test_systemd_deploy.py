@@ -381,55 +381,70 @@ class SystemdDeployCommandTests(unittest.TestCase):
         values.update(changes)
         return self.dev.ProdDeployControllerOptions(**values)
 
-    def schema65_to201_options(self, **changes):
-        values = dict(enabled=True, backend="systemd", exact_release_tag=self.dev.SYSTEMD_SCHEMA65_TO201_TAG,
-                      expected_full_commit=self.dev.SYSTEMD_SCHEMA65_TO201_COMMIT,
-                      expected_asset_name=self.dev.SYSTEMD_SCHEMA65_TO201_ASSET,
-                      expected_asset_sha256=self.dev.SYSTEMD_SCHEMA65_TO201_ASSET_SHA256,
+    def schema65_to202_options(self, **changes):
+        values = dict(enabled=True, backend="systemd", exact_release_tag=self.dev.SYSTEMD_SCHEMA65_TO202_TAG,
+                      expected_full_commit=self.dev.SYSTEMD_SCHEMA65_TO202_COMMIT,
+                      expected_asset_name=self.dev.SYSTEMD_SCHEMA65_TO202_ASSET,
+                      expected_asset_sha256=self.dev.SYSTEMD_SCHEMA65_TO202_ASSET_SHA256,
                       controller_source_commit="c" * 40, systemd_current_schema_upgrade=True)
         values.update(changes)
         return self.dev.ProdDeployControllerOptions(**values)
 
     def test_published_schema_routes_require_their_own_exact_pins(self):
         import platform
-        self.assertEqual("v0.13.2-rc.38", self.dev.SYSTEMD_SCHEMA65_TO201_TAG)
-        self.assertEqual("0518de34141f3e7184c96f896b36eca8670a3eab", self.dev.SYSTEMD_SCHEMA65_TO201_COMMIT)
-        self.assertEqual("0.13.2-rc.38", self.dev.SYSTEMD_SCHEMA65_TO201_VERSION)
-        self.assertEqual("phoenix_ide-x86_64-unknown-linux-musl", self.dev.SYSTEMD_SCHEMA65_TO201_ASSET)
-        self.assertEqual("fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc",
-                         self.dev.SYSTEMD_SCHEMA65_TO201_ASSET_SHA256)
-        self.assertEqual("2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0",
-                         self.dev.SYSTEMD_SCHEMA65_TO201_REGISTRY_SHA256)
-        new = self.schema65_to201_options()
+        self.assertEqual("v0.13.2-rc.39", self.dev.SYSTEMD_SCHEMA65_TO202_TAG)
+        self.assertEqual("259791e33667eccdebf741d3d3f7ffdf54b77a09", self.dev.SYSTEMD_SCHEMA65_TO202_COMMIT)
+        self.assertEqual("0.13.2-rc.39", self.dev.SYSTEMD_SCHEMA65_TO202_VERSION)
+        self.assertEqual("phoenix_ide-x86_64-unknown-linux-musl", self.dev.SYSTEMD_SCHEMA65_TO202_ASSET)
+        self.assertEqual("f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8",
+                         self.dev.SYSTEMD_SCHEMA65_TO202_ASSET_SHA256)
+        self.assertEqual("114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1",
+                         self.dev.SYSTEMD_SCHEMA65_TO202_REGISTRY_SHA256)
+        new = self.schema65_to202_options()
         with mock.patch.object(sys, "platform", "linux"), \
              mock.patch.object(platform, "machine", return_value="x86_64"):
-            new.require_systemd_current(self.dev.SYSTEMD_SCHEMA65_TO201_TAG)
+            new.require_systemd_current(self.dev.SYSTEMD_SCHEMA65_TO202_TAG)
             for changes in (
                 {"expected_full_commit": self.dev.SYSTEMD_PROTECTED_COMMIT},
                 {"expected_asset_sha256": self.dev.SYSTEMD_PROTECTED_ASSET_SHA256},
                 {"expected_asset_name": "different-asset"},
             ):
                 with self.subTest(changes=changes), self.assertRaisesRegex(SystemExit, "exact tag/commit/asset/SHA pins"):
-                    self.schema65_to201_options(**changes).require_systemd_current(self.dev.SYSTEMD_SCHEMA65_TO201_TAG)
+                    self.schema65_to202_options(**changes).require_systemd_current(self.dev.SYSTEMD_SCHEMA65_TO202_TAG)
             old = self.protected_options()
             for mixed in (
-                self.schema65_to201_options(expected_full_commit=old.expected_full_commit),
-                self.schema65_to201_options(expected_asset_sha256=old.expected_asset_sha256),
-                self.schema65_to201_options(exact_release_tag=old.exact_release_tag),
+                self.schema65_to202_options(expected_full_commit=old.expected_full_commit),
+                self.schema65_to202_options(expected_asset_sha256=old.expected_asset_sha256),
+                self.schema65_to202_options(exact_release_tag=old.exact_release_tag),
             ):
                 with self.subTest(mixed=mixed), self.assertRaises(SystemExit):
-                    mixed.require_systemd_current(self.dev.SYSTEMD_SCHEMA65_TO201_TAG)
+                    mixed.require_systemd_current(self.dev.SYSTEMD_SCHEMA65_TO202_TAG)
 
-    def test_schema65_to201_published_candidate_handoff_uses_exact_route_manifest(self):
+    def test_published_schema65_to201_rc38_is_no_longer_admitted(self):
+        import platform
+        with mock.patch.object(sys, "platform", "linux"), \
+             mock.patch.object(platform, "machine", return_value="x86_64"):
+            with self.assertRaisesRegex(SystemExit, "exact qualified published release tags"):
+                self.dev._systemd_published_route("v0.13.2-rc.38")
+            old = self.schema65_to202_options(
+                exact_release_tag="v0.13.2-rc.38",
+                expected_full_commit="0518de34141f3e7184c96f896b36eca8670a3eab",
+                expected_asset_sha256="fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc",
+            )
+            with self.assertRaises(SystemExit):
+                old.require_systemd_current("v0.13.2-rc.38")
+        self.assertFalse(hasattr(self.dev, "SYSTEMD_SCHEMA65_TO201_MODE"))
+
+    def test_schema65_to202_published_candidate_handoff_uses_exact_route_manifest(self):
         import platform
         with tempfile.TemporaryDirectory() as temporary:
             binary = Path(temporary) / "release"
             binary.write_text("published binary")
-            options = self.schema65_to201_options(expected_asset_sha256=self.dev._file_sha256(binary))
-            commit, tag = self.dev.SYSTEMD_SCHEMA65_TO201_COMMIT, self.dev.SYSTEMD_SCHEMA65_TO201_TAG
+            options = self.schema65_to202_options(expected_asset_sha256=self.dev._file_sha256(binary))
+            commit, tag = self.dev.SYSTEMD_SCHEMA65_TO202_COMMIT, self.dev.SYSTEMD_SCHEMA65_TO202_TAG
             candidate = self.dev.PreparedCandidate(
                 binary, self.dev.ProdSourceKind.PUBLISHED_RELEASE, commit,
-                self.dev.RuntimeIdentity(self.dev.SYSTEMD_SCHEMA65_TO201_VERSION, commit),
+                self.dev.RuntimeIdentity(self.dev.SYSTEMD_SCHEMA65_TO202_VERSION, commit),
                 release_tag=tag, release_commit=commit,
             )
             captured = {}
@@ -442,8 +457,8 @@ class SystemdDeployCommandTests(unittest.TestCase):
                 return self.dev.SYSTEMD_TRANSACTION_ROOT / tx / "manifest.json"
             with mock.patch.object(sys, "platform", "linux"), \
                  mock.patch.object(platform, "machine", return_value="x86_64"), \
-                 mock.patch.object(self.dev, "SYSTEMD_SCHEMA65_TO201_ASSET_SHA256", options.expected_asset_sha256), \
-                 mock.patch.object(self.dev, "SYSTEMD_SCHEMA65_TO201_REGISTRY_SHA256", self.dev._file_sha256(ROOT / "crates/phoenix-db/src/migrations.rs")), \
+                 mock.patch.object(self.dev, "SYSTEMD_SCHEMA65_TO202_ASSET_SHA256", options.expected_asset_sha256), \
+                 mock.patch.object(self.dev, "SYSTEMD_SCHEMA65_TO202_REGISTRY_SHA256", self.dev._file_sha256(ROOT / "crates/phoenix-db/src/migrations.rs")), \
                  mock.patch.object(self.dev, "_require_noninteractive_sudo_ready"), \
                  mock.patch.object(self.dev, "_read_systemd_installed_env", return_value={}), \
                  mock.patch.object(self.dev, "_preflight_prod_bind_auth"), \
@@ -458,12 +473,12 @@ class SystemdDeployCommandTests(unittest.TestCase):
                 mock.call("c" * 40, "scripts/systemd_deploy_helper.py", mock.ANY, "published_release"),
                 mock.call(commit, "crates/phoenix-db/src/migrations.rs", mock.ANY, "published_release"),
             ])
-            self.assertEqual("systemd_schema65_to201", captured["mode"])
+            self.assertEqual("systemd_schema65_to202", captured["mode"])
             self.assertEqual(2, captured["manifest_version"])
             self.assertEqual(commit, captured["source_commit"])
             import hashlib
             self.assertEqual("c" * 40, captured["controller_source_commit"])
-            self.assertEqual(self.dev.SYSTEMD_SCHEMA65_TO201_REGISTRY_SHA256,
+            self.assertEqual(self.dev.SYSTEMD_SCHEMA65_TO202_REGISTRY_SHA256,
                              self.dev._systemd_published_route(tag)["registry_sha256"])
             self.assertEqual(hashlib.sha256(captured["helper_contents"]).hexdigest(), captured["controller_helper"]["sha256"])
             self.assertEqual(hashlib.sha256(captured["registry_contents"]).hexdigest(), captured["registry"]["sha256"])

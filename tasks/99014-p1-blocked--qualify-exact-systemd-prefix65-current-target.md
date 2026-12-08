@@ -1,4 +1,36 @@
-# Qualify one exact protected Linux systemd upgrade from prefix65 to a fresh main target
+# Qualify exact protected Linux systemd prefix65 → official RC39/target202
+
+## Current status — official identity verified; execution pending (NO-GO)
+
+Task remains **BLOCKED**. The verified official replacement is
+`v0.13.2-rc.39` / source `259791e33667eccdebf741d3d3f7ffdf54b77a09`,
+from successful official Release run47967451269 attempt2. The checked-in
+`docs/qa/systemd-prefix65-to202/release-binding.json` and
+`receipts/official-rc39/` bind the release/tag/source, executable SHA256
+`f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8`,
+debug SHA256 `36eb4c3a5ff7cd0d40b74a3db814a69afcbeb9b72ebb50f286ffd4fb76c86da9`,
+matching BuildID `ecb0ae9149a1c38f94fd7a0a80bbab5dff4bbe7e` and registry SHA256
+`114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1`.
+The exact registry has199 entries through202, holes99/154/157, terminal
+`subagent_successor_parent_access`. These establish official artifact identity,
+not CPU/runtime qualification.
+
+The current worktree controller/helper replaces—not aliases—the CPU-incompatible
+RC38/201 admission with exact RC39/202; REQ-PD-033, REQ-COMP-024 and ADR-366
+record the bounded replacement. Published/prepared128 contracts stay separate.
+Actual RC39 no-AVX CPU execution, authentic65→202 migration/data checks,
+real-systemd/reboot/retained-CLI/controller and successor-runtime qualification
+remain pending. Complete/review runtime fixtures and orchestration, select the
+exact controller/helper source, retain new original execution receipts, and
+obtain independent review/exact-head checks plus separate final host admission.
+**NO-GO for Homelab/deployment.** No historical201 pass transfers to202.
+
+The sections below retain the historical investigation and dated checkpoints.
+Their publication-pending, absent-binding, RC38-current and selector-pending
+statements describe those checkpoints, not current release identity or admission.
+The official identity gate is now closed; actual202 guest/runtime evidence is
+not. This documentation/status cleanup performed no deployment, publication,
+merge or production access.
 
 ## Commission and boundaries
 Own qualification, not Homelab operations. Ember owns the live host. Do not SSH to Homelab, read keys/secrets, move production data, change installed instances, deploy, publish releases, merge, expose networks, change privileges, or do unrelated lifecycle work. Approval permits implementation and isolated tests in this worktree, not those excluded operations.
@@ -39,9 +71,9 @@ Still required before host admission: an authenticated exact CPU-compatible Linu
 ## Inferences and stop conditions
 A direct hop appears structurally compatible because the historical ledger is an exact prefix; real migration/data evidence can falsify this. The immutable rc38 artifact and its native AVX-runner migration result are established, but a CPU-compatible replacement and disposable real-systemd qualification are not. Raise unavailable infrastructure promptly while continuing independent source/tests/review work. If the direct hop requires materially new migration policy, unsupported data-loss semantics, privilege/security changes, or a broader framework, stop and report the concrete decision instead of silently expanding scope.
 
-## Execution result and remaining blocker
+## Historical RC38 execution result and blockers at that checkpoint
 
-The exact published application target remains `0518de34141f3e7184c96f896b36eca8670a3eab` / `v0.13.2-rc.38`, Linux asset SHA256 `fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc`, registry-source SHA256 `2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0`. These pins are immutable, not moving-main admission. Application/asset/registry, fixture source and final clean controller/helper provenance remain separate identities. Published128, prepared128 and ordinary refusal behavior remain intact.
+The exact published application target at this historical checkpoint was `0518de34141f3e7184c96f896b36eca8670a3eab` / `v0.13.2-rc.38`, Linux asset SHA256 `fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc`, registry-source SHA256 `2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0`. These pins are immutable, not moving-main admission. Application/asset/registry, fixture source and final clean controller/helper provenance remain separate identities. Published128, prepared128 and ordinary refusal behavior remain intact.
 
 At exact qualification source `5bd1bea8ed58837235a95e62924f9f5b6b494902`, [hosted run47833037152/job146676879446](https://github.com/scottopell/phoenix-ide/actions/runs/47833037152/job/146676879446) passed expanded authentic historical65→201 migration-only fixtures on a native AVX-capable Linux runner. Assertions covered complete ledger/integrity/FK, ordinary ordered historical message payloads, conversation/scope preservation, pending review retirement68 and linked transcript, unique settlement69, proposal lifecycle transformation197, and bounded pending-close obligation/member/scope retirement196 with root/scope preservation. Two actual failure68 attempts confirmed prefix67 committed, review states/messages unchanged and68 settlement schema absent. This is custom migration transaction atomicity, not whole-startup rollback or operational recovery. The uploaded source-hashed Linux receipt is distinct from tracked `evidence.json`, which remains the older minimal macOS receipt and must not be overwritten/relabelled.
 

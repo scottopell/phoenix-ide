@@ -990,14 +990,14 @@ def restore(
 
 
 PROTECTED_MODE = "systemd_schema65_to128"
-PUBLISHED_SCHEMA65_TO201_MODE = "systemd_schema65_to201"
-PROTECTED_MODES = {PROTECTED_MODE, PUBLISHED_SCHEMA65_TO201_MODE}
+PUBLISHED_SCHEMA65_TO202_MODE = "systemd_schema65_to202"
+PROTECTED_MODES = {PROTECTED_MODE, PUBLISHED_SCHEMA65_TO202_MODE}
 PROTECTED_RELEASE_TAG = "v0.13.0-rc.4"
-PUBLISHED_SCHEMA65_TO201_TAG = "v0.13.2-rc.38"
-PUBLISHED_SCHEMA65_TO201_COMMIT = "0518de34141f3e7184c96f896b36eca8670a3eab"
-PUBLISHED_SCHEMA65_TO201_VERSION = "0.13.2-rc.38"
-PUBLISHED_SCHEMA65_TO201_ASSET_SHA256 = "fe72904d95bbf61514070355b450a7b352708a4acd7897a8dea9ab989f8f39fc"
-PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256 = "2ba4569ccc530a2f610e28f2299c182779287fbfaee1c2f77193db2bc2ba3cf0"
+PUBLISHED_SCHEMA65_TO202_TAG = "v0.13.2-rc.39"
+PUBLISHED_SCHEMA65_TO202_COMMIT = "259791e33667eccdebf741d3d3f7ffdf54b77a09"
+PUBLISHED_SCHEMA65_TO202_VERSION = "0.13.2-rc.39"
+PUBLISHED_SCHEMA65_TO202_ASSET_SHA256 = "f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8"
+PUBLISHED_SCHEMA65_TO202_REGISTRY_SHA256 = "114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1"
 PROTECTED_RELEASE_COMMIT = "3f0ba4602faa71ebad5088e1ffc856f4c7d511d9"
 PROTECTED_RELEASE_VERSION = "0.13.0-rc.4"
 PROTECTED_ASSET_NAME = "phoenix_ide-x86_64-unknown-linux-musl"
@@ -1009,8 +1009,10 @@ REQUIRED_MIGRATIONS = {
     127: "coordinator_owned_work_scope_home",
     128: "product_creation_provisioning_stage",
 }
-PUBLISHED_SCHEMA65_TO201_GAPS = (99, 154, 157)
-PUBLISHED_SCHEMA65_TO201_REQUIRED_MIGRATIONS: dict[int, str] = {}
+PUBLISHED_SCHEMA65_TO202_GAPS = (99, 154, 157)
+PUBLISHED_SCHEMA65_TO202_REQUIRED_MIGRATIONS: dict[int, str] = {
+    202: "subagent_successor_parent_access",
+}
 
 
 def is_protected_mode(manifest: Manifest) -> bool:
@@ -1018,11 +1020,11 @@ def is_protected_mode(manifest: Manifest) -> bool:
 
 
 def qualified_release(manifest: Manifest) -> tuple[str, str, str, str, str, tuple[int, ...], dict[int, str]]:
-    if manifest.mode == PUBLISHED_SCHEMA65_TO201_MODE:
-        return (PUBLISHED_SCHEMA65_TO201_TAG, PUBLISHED_SCHEMA65_TO201_COMMIT,
-                PUBLISHED_SCHEMA65_TO201_VERSION, PROTECTED_ASSET_NAME,
-                PUBLISHED_SCHEMA65_TO201_ASSET_SHA256, PUBLISHED_SCHEMA65_TO201_GAPS,
-                PUBLISHED_SCHEMA65_TO201_REQUIRED_MIGRATIONS)
+    if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE:
+        return (PUBLISHED_SCHEMA65_TO202_TAG, PUBLISHED_SCHEMA65_TO202_COMMIT,
+                PUBLISHED_SCHEMA65_TO202_VERSION, PROTECTED_ASSET_NAME,
+                PUBLISHED_SCHEMA65_TO202_ASSET_SHA256, PUBLISHED_SCHEMA65_TO202_GAPS,
+                PUBLISHED_SCHEMA65_TO202_REQUIRED_MIGRATIONS)
     return (PROTECTED_RELEASE_TAG, PROTECTED_RELEASE_COMMIT, PROTECTED_RELEASE_VERSION,
             PROTECTED_ASSET_NAME, PROTECTED_ASSET_SHA256, (99,), REQUIRED_MIGRATIONS)
 
@@ -1059,8 +1061,8 @@ def validate_mode(manifest: Manifest) -> None:
             raise ValidationError("protected prepared source requires exact receipt and separate controller")
     else:
         tag, commit, version, asset_name, asset_sha256, _, _ = qualified_release(manifest)
-        registry_sha256 = (PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256
-                           if manifest.mode == PUBLISHED_SCHEMA65_TO201_MODE else PROTECTED_REGISTRY_SHA256)
+        registry_sha256 = (PUBLISHED_SCHEMA65_TO202_REGISTRY_SHA256
+                           if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE else PROTECTED_REGISTRY_SHA256)
         if (manifest.source_kind != "published_release" or manifest.previous is None
                 or manifest.release_commit != manifest.source_commit
                 or not isinstance(manifest.release_tag, str) or not RELEASE_TAG_RE.fullmatch(manifest.release_tag)
@@ -1089,7 +1091,7 @@ def candidate_registry(manifest: Manifest) -> tuple[tuple[int, str], ...]:
     artifact = manifest.registry
     if artifact is None or sha256(Path(artifact.path)) != artifact.sha256:
         raise ActivationError("candidate registry missing or changed")
-    if is_protected_mode(manifest) and artifact.sha256 != (PREPARED_REGISTRY_SHA256 if manifest.source_kind == "prepared_artifact" else PUBLISHED_SCHEMA65_TO201_REGISTRY_SHA256 if manifest.mode == PUBLISHED_SCHEMA65_TO201_MODE else PROTECTED_REGISTRY_SHA256):
+    if is_protected_mode(manifest) and artifact.sha256 != (PREPARED_REGISTRY_SHA256 if manifest.source_kind == "prepared_artifact" else PUBLISHED_SCHEMA65_TO202_REGISTRY_SHA256 if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE else PROTECTED_REGISTRY_SHA256):
         raise ActivationError("protected candidate registry hash is not the reviewed release")
     source = Path(artifact.path).read_text()
     sections = re.findall(r"const MIGRATIONS: &\[Migration\] = &\[(.*?)\n\];", source, re.S)
@@ -1109,7 +1111,7 @@ def candidate_registry(manifest: Manifest) -> tuple[tuple[int, str], ...]:
         raise ActivationError("candidate registry must be nonempty, sorted and unique")
     if is_protected_mode(manifest):
         _, _, _, _, _, gaps, required = qualified_release(manifest)
-        end = 201 if manifest.mode == PUBLISHED_SCHEMA65_TO201_MODE else 128
+        end = 202 if manifest.mode == PUBLISHED_SCHEMA65_TO202_MODE else 128
         if (versions != tuple(v for v in range(1, end + 1) if v not in gaps)
                 or any(dict(entries).get(v) != n for v, n in required.items())):
             raise ActivationError(f"candidate registry is not exact qualified target{end}")

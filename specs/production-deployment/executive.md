@@ -19,16 +19,25 @@ Linux ordinary runtime-artifact rollback is unchanged. Exact protected systemd
 published/prepared admission under REQ-PD-023–027/029 retains fixed candidate and
 registry/receipt pins, preserved installed configuration, persistent both-unit
 inhibits, offline pristine backup and isolated rehearsal, durable live marker and
-candidate-only post-marker recovery. REQ-PD-033 adds a separately pinned
-published RC38 prefix65-to-201 sibling route; it leaves RC4 and prepared pins and
-protocols unchanged. Available candidate evidence is limited to a parent-reported
-macOS run against an authentic schema-65 fixture: migration reached 201 with
-integrity/foreign-key checks and representative conversation, message, and
-work-scope row preservation checks. This is neither exhaustive data-shape coverage
-nor Linux x86_64 evidence. No exact candidate run on Linux, real systemd activation,
-or reboot rehearsal has occurred; the route is **not live-ready**. The available
-Lima inventory contains only a stopped ARM Ubuntu VM. Controller/unit tests do not
-substitute for those missing gates. Ordinary systemd still rejects pending
+candidate-only post-marker recovery. REQ-PD-033 replaces the CPU-incompatible
+RC38 prefix65-to-201 sibling pins with the exact official RC39 prefix65-to-202
+candidate (ADR-366); RC4 and prepared pins and protocols remain unchanged.
+Official release provenance is verified: workflow run `47967451269`, attempt 2,
+success, source `259791e33667eccdebf741d3d3f7ffdf54b77a09`, tag
+`v0.13.2-rc.39`, Linux payload SHA-256
+`f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8`.
+The exact registry SHA-256 is
+`114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1`:
+199 entries spanning 1–202, holes 99/154/157, terminal
+`(202, subagent_successor_parent_access)`. The independently verified official
+ELF/debug pair has debug SHA-256
+`36eb4c3a5ff7cd0d40b74a3db814a69afcbeb9b72ebb50f286ffd4fb76c86da9`
+and BuildID `ecb0ae9149a1c38f94fd7a0a80bbab5dff4bbe7e`.
+These are artifact-provenance checks, not runtime qualification. No actual RC39
+202-target migration, target-CPU execution, Linux systemd activation, or reboot
+results exist; the route is **not live-ready**. Historical RC38/macOS fixture
+results and source-level controller/unit tests do not qualify this replacement.
+Ordinary systemd still rejects pending
 migrations before handoff. Bare Linux retains authenticated supervisor ownership,
 startup digest matching, direct-child identity, stop semantics and reboot guidance.
 
@@ -39,7 +48,7 @@ startup digest matching, direct-child identity, stop semantics and reboot guidan
 | REQ-PD-001–009,011–017 | Backend selection/source preparation, independent ownership, exact verification and durable status; backend-specific tests and disposable harnesses |
 | REQ-PD-010 | Ordinary Linux runtime-artifact rollback; no database compatibility claim |
 | REQ-PD-021,023–027,029 | Existing exact protected Linux contracts preserved; previously reported systemd focused suite 32 tests passes |
-| REQ-PD-033 | Exact RC38 admission/controller tests are qualification evidence only; parent-reported macOS fixture migration is partial evidence; no Linux candidate/systemd/reboot rehearsal, not live-ready |
+| REQ-PD-033 | Exact official RC39 artifact provenance verified; actual 202-target migration, target-CPU execution and Linux systemd/reboot qualification pending; source-level tests are not release qualification; not live-ready |
 | REQ-PD-018–020,022,028,030 | Withdrawn macOS routes; ADR-230 |
 | REQ-PD-032 | `TimeoutStopSec` from `SERVICE_STOP_TIMEOUT_SECS` (45) in the generated unit; systemd helper transition default 60 s; `test_service_managers_allow_shutdown_its_drain_and_helpers_outwait_them`. Applies from the next deploy. |
 | REQ-PD-031 | Protocol-2 launchd helper, 21 helper and 60 installer tests; explicit manual recovery and 32 UI tests |

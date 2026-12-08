@@ -1,10 +1,12 @@
 # Published schema65 → target202 harness preparation
 
-**Preparation only; no qualification receipts.** No replacement release identity is
-invented here. `release-binding.json` is deliberately absent until the parent
-independently verifies and checks in the approved published asset. No network,
-guest, CI dispatch, merge, release or production action was performed for this
-preparation.
+**Official RC39 identity verified; actual target202 guest/runtime qualification
+pending — NO-GO.** `release-binding.json` now records the independently verified
+official release identity and registry, with original official receipts under
+`receipts/official-rc39/`. These are provenance/identity receipts, not CPU,
+migration, systemd/reboot or successor-runtime execution receipts. Historical201
+passes do not transfer to RC39/202. This documentation update performed no guest,
+CI dispatch, merge, release, deployment or production action.
 
 ## Reuse boundary
 
@@ -34,7 +36,8 @@ script is not a receipt and rendering does not execute it.
 
 ## Binding contract for the release-verification owner
 
-Supply a reviewed, checked-in JSON object at `release-binding.json`, with:
+The checked-in `release-binding.json` supplies the verified official RC39 identity.
+Its required contract is:
 
 | Key | Required value |
 | --- | --- |
@@ -111,7 +114,11 @@ Neither a lifecycle `passed` report nor SQL view existence closes that gap. Do
 not use this preparation to authorize production or claim full target202
 qualification until the split is implemented and independently reviewed.
 
-## Observed dependency and offline validation (2026-12-08)
+## Historical publication wait and offline validation (2026-12-08)
+
+The observations below describe the earlier preparation checkpoint, not the
+current release/admission state. The official release and binding now exist;
+the current verification and remaining execution gates follow this history.
 
 Official Release run47967451269 is still waiting in its exact-source ordinary-CI qualification step for source259791e33667eccdebf741d3d3f7ffdf54b77a09. At02:27UTC, neither Git tag `v0.13.2-rc.39` nor its GitHub release exists (API404 / release not found). Source CI47967451277 has a failed dev.py job147145042040: fetching canonical sccache asset671951070 returned HTTP500 before tests began. Four Rust shards are still running. This is a substantive upstream publication dependency, not a candidate-test pass. No duplicate source CI or Release was dispatched and no asset binding was created.
 
@@ -119,4 +126,33 @@ The source object itself is available and independently inspected without buildi
 
 After independent review corrections, all39 focused target202 tests pass. `PHOENIX_CHECK_WORKERS=1 ./dev.py check --all --lanes devpy` passes on the reviewed source (90.9s). No candidate, provider server, VM or network probe was started. Runtime tests use explicit verifier-only SQLite stand-ins and protocol/unit assertions, not candidate runtime receipts. Historical201 recipes/receipts, production helper/admission,65→128 routes and workflows are unchanged. Obsolete RC38 is still present in the production selector; its removal/replacement is an outstanding implementation gate, not concealed as finished or made safe by documentation. It must not be used for Homelab.
 
-Before actual hosted execution: independently authenticate completed official tag/source/assets/debug/BuildIDs; bind the reviewed registry and original unmodified production helper; replace—not alias—the CPU-incompatible201 admission while preserving128 contracts and explicitly decouple historical-only201 harness tests from current admission; add reviewed normative202 contract/ADR updates; supply genuine201 synthetic fixture provenance and orchestration; integrate the guarded runtime component and its missing refusal/retry/reopen checks; add a single approved published-candidate hosted workflow. Then run new candidate CPU/migration/runtime/controller/systemd tests and retain new original receipts. None of those pending results may inherit the frozen201 pass.
+## Verified official identity and remaining NO-GO gates
+
+Official [Release run47967451269, attempt2](https://github.com/scottopell/phoenix-ide/actions/runs/47967451269/attempts/2)
+completed successfully for `v0.13.2-rc.39`, source
+`259791e33667eccdebf741d3d3f7ffdf54b77a09`. The annotated tag resolves to
+that commit (the tag is unsigned; verification here is not a signature claim).
+`release-binding.json` and the official release/run/tag/ELF/checksum receipts record:
+
+| Identity | Verified value |
+| --- | --- |
+| Linux x86_64 musl executable SHA256 | `f1b6f4ad2b19513918c6fcdc5a79bd1746fea7fdce09bf824b4637c36f6107c8` |
+| Debug asset SHA256 | `36eb4c3a5ff7cd0d40b74a3db814a69afcbeb9b72ebb50f286ffd4fb76c86da9` |
+| Matching ELF/debug BuildID | `ecb0ae9149a1c38f94fd7a0a80bbab5dff4bbe7e` |
+| Registry SHA256 | `114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1` |
+| Complete ledger | 199 entries, versions1–202 excluding99/154/157; terminal `subagent_successor_parent_access` |
+
+The current controller/helper selects exact RC39/202 and rejects obsolete RC38;
+REQ-PD-033, REQ-COMP-024 and ADR-366 describe that bounded replacement. The128
+contracts remain separate. This supersedes the earlier release-absent,
+binding-absent and RC38-selector observations, not their historical evidence.
+`source-registry-verification.json` remains source-only evidence; it is not the
+release binding.
+
+Actual RC39 no-AVX CPU execution, authentic65→202 migration/data checks, real
+systemd/reboot/retained-CLI/controller qualification and successor-runtime
+reopen/delivery/refusal/retry evidence remain pending. Complete and independently
+review the genuine201 fixture provenance, runtime integration and hosted
+orchestration, select the exact controller/helper source, then retain new original
+candidate execution receipts. No such results may inherit the frozen201 pass.
+Separate final host admission is still required: **NO-GO for Homelab/deployment**.
