@@ -49,3 +49,12 @@ approach and needs a decision first. No timer or retry as a safety net.
 - With a tall queue, a reply ending at the edge stays followed over many growths
   in full-class hosted runs on Catalyst and the simulator, and in the fixture UI
   tests.
+
+## Priority check: answered
+
+On the iPhone 17 Pro simulator (iOS 26.5), with 42022's working reader detection,
+five full-class runs of TranscriptFollowTests failed twice, both in
+`testAQueueThatGrowsPastHalfIsNotFollowedAgainInThatReply` ("still the reply's end":
+-96, the view at the content's end past the reply; and 50, then "the next reply
+keeps the short queue in view": 89). Not Catalyst-only: this goes ahead of 42021.
+Not yet checked on a device or with a live server.
