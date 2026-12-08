@@ -93,6 +93,9 @@ final class MarkdownStreamTests: XCTestCase {
         let start = Date()
         stream.update("a")
         stream.update("a b")
+        // A run of the run loop that does not wait, as when it handled a source under
+        // load: it draws as it ends, not before waiting.
+        RunLoop.main.run(until: Date())
         while stream.parseCount < 2, -start.timeIntervalSinceNow < 3 { settle(0.005) }
         // Drawn after 0.2 s, and as long is left free.
         XCTAssertGreaterThanOrEqual(-start.timeIntervalSinceNow, 0.38)
