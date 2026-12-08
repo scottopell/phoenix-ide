@@ -13,7 +13,9 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("fixture.catalog").waitForExistence(timeout: 10))
         attachScreenshot(named: "fixture-catalog")
 
-        element("fixture.catalog.offline").tap()
+        let offline = element("fixture.catalog.offline")
+        for _ in 0..<8 where !(offline.exists && offline.isHittable) { app.swipeUp() }
+        offline.tap()
         XCTAssertTrue(element("fixture.ready.offline").waitForExistence(timeout: 10))
         XCTAssertTrue(element("fixture.offlineBanner").exists)
         XCTAssertTrue(element("fixture.stateDetail").exists)
