@@ -44,7 +44,7 @@ Every tool the server installs, by the renderer family it gets on iOS. Sources: 
 | `think` | all | thoughts in input | **done** (native) |
 | `patch` | standard, direct; Explore (task-proposal drafts) | `display_data {path, diff}` | **42037 ios-tool-010-patch** (first) |
 | `read_file` | all | `display_data {type:"read_file", path, line range, totals}` | 42025 ios-tool-020-read-file |
-| `tmux`, `tmux_run`, `terminal_last_command`, `terminal_command_history` | standard (terminal: parent only) | `tmux`, `tmux_run`: the same JSON object in `display_data` and the text (run status, window, captured output); terminal tools: JSON command records in the text, plain-text errors | 42026 ios-tool-030-terminal-family |
+| `tmux`, `tmux_run`, `terminal_last_command`, `terminal_command_history` | standard (terminal: parent only) | `tmux`, `tmux_run`: one JSON object in `display_data` and another in the text, with the same fields (`tmux`: status, exit code, duration, stdout, stderr; `tmux_run`: run status, window, cwd, command, exit code, captured output) but measured separately (a live `tmux` call gave `duration_ms` 42 in one and 7 in the other); terminal tools: JSON command records in the text, plain-text errors | 42026 ios-tool-030-terminal-family |
 | `search`, `keyword_search`, `tool_search` | all | text | 42027 ios-tool-040-search-family |
 | `read_image`, `browser_take_screenshot` | all | image content blocks | 42028 ios-tool-050-image-results |
 | `browser_navigate`, `_click`, `_type`, `_key_press`, `_resize`, `_wait_for_selector`, `_eval`, `_recent_console_logs`, `_clear_console_logs`, `_snapshot` | all | text | 42029 ios-tool-060-browser-actions |
