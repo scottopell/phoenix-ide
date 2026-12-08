@@ -1025,7 +1025,7 @@ AND SHALL NOT resume when the user closes the sign-in flow or the sign-in fails.
 WHEN an access plan declares `[access.<name>.connectivity_probe]`
 THE SYSTEM SHALL accept exactly one of three kinds, each rejecting unknown fields:
 - `http` with `url` (http or https, with a host, and no `user:password@`) and optional `expect_status`, a non-empty list of distinct status codes from 100 to 599
-- `tcp` with `address` as `host:port` or `[ipv6]:port`, a non-blank host, and a port from 1 to 65535
+- `tcp` with `address` as `host:port` or `[ipv6]:port`, with no scheme, path or spaces, a non-blank host, and a port from 1 to 65535
 - `command` with a non-blank shell command
 AND SHALL accept an optional `timeout_ms` from 100 to 10,000, defaulting to 3,000
 AND SHALL accept an optional non-blank `message` of at most 500 characters
@@ -1044,7 +1044,7 @@ AND SHALL NOT run a check at startup or before a request
 WHEN running a check
 THE SYSTEM SHALL send no credential, plan header, or request tag
 AND SHALL treat an `http` check as reachable when any response arrives, or a listed status when `expect_status` is set, without following redirects or reading the body
-AND SHALL treat a `tcp` check as reachable when a connection is established
+AND SHALL treat a `tcp` check as reachable when a connection to any resolved address is established, trying every resolved address at once
 AND SHALL treat a `command` check as reachable when the command exits 0, with no stdin, and without capturing its output
 AND SHALL bound every check by its timeout, kill a timed-out command, and treat a timeout as unreachable
 AND SHALL name the probe in logs and messages only by `scheme://host[:port]`, `host:port`, or the word `command`, never by URL path, query, or command text
@@ -1071,7 +1071,7 @@ AND SHALL return 404 for an unknown plan
 
 THE SYSTEM SHALL NOT report probe outcomes in the model list
 
-WHERE the web client shows a user-resumable `connectivity_unavailable` error on a pinned access plan
+WHERE the web client shows a user-resumable `connectivity_unavailable` conversation error (not a failed continuation summary, which keeps its own retry) on a pinned access plan
 THE SYSTEM SHALL name the plan, show the server's message, and offer "Check connection & retry", Retry, Dismiss, and any same-model plan switch
 AND SHALL resume the conversation when the user's check reports the plan reachable and otherwise show the failed check time inline
 AND SHALL discard a user's check result when the user retried, dismissed, switched plans, or sent a message while it ran

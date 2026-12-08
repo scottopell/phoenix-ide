@@ -212,7 +212,9 @@ THE SYSTEM SHALL end any conversation waiting on that recovery with a
 `connectivity_unavailable` error whose message is the plan's connectivity
 message, instead of an authentication error
 AND SHALL add that message as `connectivity_message` to the `error` event of
-a `GET /api/credential-helper/run?plan=<name>` stream
+a `GET /api/credential-helper/run?plan=<name>` stream, or of a plan-less run
+of the only helper, using the first of that helper's plans that declares a
+probe
 
 WHEN the auth panel receives an `error` event carrying `connectivity_message`
 THE SYSTEM SHALL show that message

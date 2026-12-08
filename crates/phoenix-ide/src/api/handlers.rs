@@ -8474,6 +8474,23 @@ async fn credential_helper_event_json(
     }
 }
 
+/// Probe checker for a helper run: the named plan's, or, for a plan-less run
+/// of the only helper, the first plan using that helper that declares a probe.
+fn helper_run_checker(
+    registry: &phoenix_llm::ModelRegistry,
+    plan: Option<&str>,
+    helper: &std::sync::Arc<phoenix_llm::CredentialHelper>,
+) -> Option<std::sync::Arc<phoenix_llm::ConnectivityChecker>> {
+    if let Some(plan) = plan {
+        return registry.connectivity_checker_for_plan(plan);
+    }
+    registry
+        .credential_helpers()
+        .into_iter()
+        .filter(|(_, candidate)| std::sync::Arc::ptr_eq(candidate, helper))
+        .find_map(|(name, _)| registry.connectivity_checker_for_plan(name.as_str()))
+}
+
 async fn run_credential_helper(
     State(state): State<AppState>,
     Query(query): Query<CredentialHelperQuery>,
@@ -8487,10 +8504,7 @@ async fn run_credential_helper(
         Err(response) => return response,
     };
 
-    let checker = query
-        .plan
-        .as_deref()
-        .and_then(|plan| state.llm_registry.connectivity_checker_for_plan(plan));
+    let checker = helper_run_checker(&state.llm_registry, query.plan.as_deref(), &hs);
     let event_stream = hs.run_and_stream().await.then(move |ev| {
         let checker = checker.clone();
         async move {
@@ -16366,11 +16380,11 @@ default = ["down", "up", "plain"]
         .await
     }
 
-    async fn helper_run_error_event(state: &AppState, plan: &str) -> serde_json::Value {
+    async fn helper_run_error_event(state: &AppState, plan: Option<&str>) -> serde_json::Value {
         let response = run_credential_helper(
             State(state.clone()),
             Query(CredentialHelperQuery {
-                plan: Some(plan.to_string()),
+                plan: plan.map(str::to_string),
             }),
         )
         .await
@@ -16393,14 +16407,24 @@ default = ["down", "up", "plain"]
     #[tokio::test]
     async fn credential_helper_error_names_unreachable_plan_probe() {
         let state = probe_state().await;
-        let down = helper_run_error_event(&state, "down").await;
+        let down = helper_run_error_event(&state, Some("down")).await;
         let message = down["connectivity_message"]
             .as_str()
             .expect("unreachable probe adds connectivity_message");
         assert!(message.starts_with("Connect to the VPN"), "{message}");
 
-        let up = helper_run_error_event(&state, "up").await;
+        let up = helper_run_error_event(&state, Some("up")).await;
         assert!(up.get("connectivity_message").is_none(), "{up}");
+
+        // "down" and "up" share one helper, so a plan-less run selects it and
+        // reports the first of its plans that declares a probe.
+        let plan_less = helper_run_error_event(&state, None).await;
+        assert!(
+            plan_less["connectivity_message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Connect to the VPN")),
+            "{plan_less}"
+        );
     }
 
     async fn connectivity_check(state: &AppState, plan: &str) -> (StatusCode, serde_json::Value) {

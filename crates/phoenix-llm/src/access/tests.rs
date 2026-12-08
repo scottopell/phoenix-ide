@@ -1000,6 +1000,9 @@ fn connectivity_probe_tcp_and_command_bounds() {
         ("h.test:http", "port must be a number from 1 to 65535"),
         ("::1:443", "write IPv6 addresses as [ipv6]:port"),
         ("[::1]443", "must be host:port or [ipv6]:port"),
+        ("https://gw.test:443", "without a scheme, path or spaces"),
+        ("gw.test/x:443", "without a scheme, path or spaces"),
+        ("gw test:443", "without a scheme, path or spaces"),
         ("[nope]:443", "'nope' is not an IPv6 address"),
     ] {
         probe_err(

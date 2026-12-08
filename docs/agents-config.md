@@ -136,7 +136,7 @@ The inline form works too:
 
 | Field | Meaning |
 | --- | --- |
-| `kind` (required) | `"http"`: a plain `GET` to `url`; any HTTP response means reachable. `"tcp"`: connect to `address`. `"command"`: run `command` with `sh -c`; exit 0 means reachable. |
+| `kind` (required) | `"http"`: a plain `GET` to `url`; any HTTP response means reachable. `"tcp"`: connect to `address` (every resolved address is tried at once). `"command"`: run `command` with `sh -c`; exit 0 means reachable. |
 | `url` (`http`) | `http` or `https` URL with a host; `user:password@` is rejected. Redirects are not followed and the body is not read. |
 | `expect_status` (`http`, optional) | Non-empty list of status codes (100–599) that count as reachable, e.g. `[200, 204]`. |
 | `address` (`tcp`) | `host:port` or `[ipv6]:port`. |

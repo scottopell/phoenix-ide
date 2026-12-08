@@ -1066,6 +1066,11 @@ fn validate_probe_address(raw: &str, path: &str) -> Result<(String, u16), String
     let field = format!("{path}.address");
     let address = nonblank(raw, &field)?;
     let expected = || format!("{field} must be host:port or [ipv6]:port");
+    if address.contains("://") || address.contains('/') || address.contains(char::is_whitespace) {
+        return Err(format!(
+            "{field} must be host:port or [ipv6]:port, without a scheme, path or spaces"
+        ));
+    }
     let (host, port) = if let Some(rest) = address.strip_prefix('[') {
         let (host, port) = rest.split_once("]:").ok_or_else(expected)?;
         host.parse::<std::net::Ipv6Addr>()
