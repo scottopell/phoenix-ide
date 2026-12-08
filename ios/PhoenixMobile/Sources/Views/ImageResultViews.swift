@@ -44,6 +44,8 @@ struct ToolResultImage: Decodable, Equatable {
 struct ImageResultCard: View {
     let images: [ToolResultImage]
     let caption: String
+    /// The result's text, such as where a screenshot was saved: kept, and copyable.
+    var detail = ""
     @State private var shown: ShownImage?
 
     static let thumbnailHeight: CGFloat = 160
@@ -59,6 +61,14 @@ struct ImageResultCard: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
+            if !detail.isEmpty {
+                Text(detail)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+                    .lineLimit(3)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("tool.image.detail")
+            }
             ScrollView(.horizontal, showsIndicators: false) {
                 HStack(spacing: 6) {
                     ForEach(Array(images.enumerated()), id: \.offset) { index, image in
@@ -114,6 +124,12 @@ private struct FullScreenToolImage: View {
 }
 
 extension ImageResultCard {
+    /// The result's text, unless it is the image itself, as an older row's JSON is.
+    static func detail(_ resultText: String) -> String {
+        let text = resultText.trimmingCharacters(in: .whitespacesAndNewlines)
+        return text.hasPrefix("{") && text.contains("\"type\"") ? "" : text
+    }
+
     /// What the image is of: the file read, or the page or element captured.
     static func caption(toolName: String, input: JSONValue?) -> String {
         switch toolName {

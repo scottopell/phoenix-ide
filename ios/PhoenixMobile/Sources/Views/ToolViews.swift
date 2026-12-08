@@ -75,7 +75,8 @@ struct ToolResultMessageView: View {
             if !isError, !images.isEmpty {
                 ImageResultCard(
                     images: images,
-                    caption: ImageResultCard.caption(toolName: toolUse?.name ?? "", input: toolUse?.input))
+                    caption: ImageResultCard.caption(toolName: toolUse?.name ?? "", input: toolUse?.input),
+                    detail: ImageResultCard.detail(resultText))
             } else {
                 GenericToolResultCard(content: content)
             }

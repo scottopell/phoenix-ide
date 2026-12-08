@@ -819,7 +819,7 @@ private extension FixtureScenario {
                       "images": .array([image(picture("diagram.png", .systemBlue, size: CGSize(width: 480, height: 300)))])]),
              nil),
             ("tool-image-shot", "browser_take_screenshot", .object(["selector": .string("#checkout")]),
-             .object(["content": .string("Screenshot taken"),
+             .object(["content": .string("Screenshot taken (saved as /tmp/screenshot.png)"),
                       "images": .array([image(picture("#checkout", .systemTeal, size: CGSize(width: 390, height: 600)))])]),
              .object(["artifact_path": .string("/tmp/screenshot.png")])),
             ("tool-image-legacy", "read_image", .object(["path": .string("old/photo.png")]),

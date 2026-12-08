@@ -36,6 +36,16 @@ final class ImageResultTests: XCTestCase {
             [])
     }
 
+    /// The result's text is kept, as where a screenshot was saved; an older row's image
+    /// as JSON text is not shown as text.
+    func testTheResultTextIsKeptUnlessItIsTheImage() {
+        XCTAssertEqual(
+            ImageResultCard.detail("Screenshot taken (saved as /tmp/shot-1.png)"),
+            "Screenshot taken (saved as /tmp/shot-1.png)")
+        XCTAssertEqual(ImageResultCard.detail(#"{"type":"image","media_type":"image/png","data":"y"}"#), "")
+        XCTAssertEqual(ImageResultCard.detail("  "), "")
+    }
+
     func testTheCaptionNamesWhatTheImageIsOf() {
         XCTAssertEqual(ImageResultCard.caption(toolName: "read_image", input: .object(["path": .string("docs/a.png")])), "docs/a.png")
         XCTAssertEqual(
