@@ -1,6 +1,8 @@
 """Offline orchestration tests. No download, candidate, provider or VM execution."""
 import copy
 import base64
+from contextlib import closing
+import sqlite3
 import importlib.util
 import io
 import json
@@ -85,6 +87,55 @@ class HostedTests(unittest.TestCase):
         self.assertIn("{'avx', 'avx2', 'bmi1', 'bmi2'}", code)
         self.assertIn("hashlib.sha256(binary.read_bytes())", code)
         self.assertIn("identity.get('git_sha')", code)
+
+    def test_export_fixture_captures_wal_rows_and_hash_survives_source_close(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source, target = root / 'source.sqlite', root / 'schema65.sqlite'
+            ledger = [(1, 'first'), (65, 'last')]
+            with closing(sqlite3.connect(source)) as writer:
+                writer.execute('PRAGMA journal_mode=WAL')
+                writer.execute('PRAGMA wal_autocheckpoint=0')
+                writer.execute('CREATE TABLE _migrations (version INTEGER PRIMARY KEY, name TEXT NOT NULL)')
+                writer.executemany('INSERT INTO _migrations VALUES (?, ?)', ledger)
+                writer.execute('CREATE TABLE populated (id INTEGER PRIMARY KEY, value TEXT NOT NULL)')
+                writer.execute("INSERT INTO populated VALUES (1, 'committed in WAL')")
+                writer.commit()
+                self.assertGreater(Path(str(source) + '-wal').stat().st_size, 0)
+                before_close = binding.digest(source)
+                # An immutable reader sees only the main file, not the committed WAL pages.
+                with closing(sqlite3.connect(source.as_uri() + '?immutable=1', uri=True)) as main_only:
+                    self.assertEqual(main_only.execute("SELECT name FROM sqlite_master").fetchall(), [])
+                digest = hosted.export_fixture(source, target, ledger)
+                with closing(sqlite3.connect(target)) as exported:
+                    self.assertEqual(exported.execute('SELECT * FROM populated').fetchall(),
+                                     [(1, 'committed in WAL')])
+                    self.assertEqual(exported.execute('PRAGMA journal_mode').fetchone(), ('delete',))
+                    self.assertEqual(exported.execute('PRAGMA integrity_check').fetchall(), [('ok',)])
+                    self.assertEqual(exported.execute('PRAGMA foreign_key_check').fetchall(), [])
+                self.assertEqual(binding.digest(target), digest)
+            self.assertNotEqual(binding.digest(source), before_close)
+            self.assertEqual(binding.digest(target), digest)
+            self.assertEqual(target.stat().st_mode & 0o777, 0o600)
+            self.assertFalse(Path(str(target) + '-wal').exists())
+            self.assertFalse(Path(str(target) + '-shm').exists())
+
+    def test_export_fixture_rejects_wrong_ledger_and_foreign_key_violations(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / 'source.sqlite'
+            with closing(sqlite3.connect(source)) as writer:
+                writer.executescript('CREATE TABLE _migrations (version INTEGER, name TEXT);'
+                                     "INSERT INTO _migrations VALUES (65, 'last');"
+                                     'CREATE TABLE parent (id INTEGER PRIMARY KEY);'
+                                     'CREATE TABLE child (parent_id INTEGER REFERENCES parent(id));'
+                                     'INSERT INTO child VALUES (99);')
+            with patch.object(binding, 'digest') as digest:
+                with self.assertRaisesRegex(RuntimeError, 'ledger disagreement'):
+                    hosted.export_fixture(source, root / 'wrong-ledger.sqlite', [(65, 'wrong')])
+                with self.assertRaisesRegex(RuntimeError, 'foreign_key_check failed'):
+                    hosted.export_fixture(source, root / 'invalid-fk.sqlite', [(65, 'last')])
+                digest.assert_not_called()
 
     def test_fixture_subprocess_failure_survives_temporary_cleanup(self):
         for stage in ('historical_identity', 'historical_migration'):

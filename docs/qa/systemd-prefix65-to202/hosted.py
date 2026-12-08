@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import base64
+from contextlib import closing
+import sqlite3
 import importlib.util
 import json
 import os
@@ -107,6 +109,23 @@ def fixture_subprocess(destination, stage, operation, *args, **kwargs):
         raise
 
 
+def export_fixture(source, target, ledger):
+    with closing(sqlite3.connect(source.resolve().as_uri() + '?mode=ro', uri=True)) as reader:
+        with closing(sqlite3.connect(target)) as writer:
+            reader.backup(writer)
+            binding.require(writer.execute('PRAGMA journal_mode=DELETE').fetchone() == ('delete',),
+                            'fixture export must be a standalone database')
+            actual = writer.execute('SELECT version, name FROM _migrations ORDER BY version').fetchall()
+            binding.require([list(row) for row in actual] == [list(row) for row in ledger],
+                            'exported fixture ledger disagreement')
+            binding.require(writer.execute('PRAGMA integrity_check').fetchall() == [('ok',)],
+                            'exported fixture integrity_check failed')
+            binding.require(writer.execute('PRAGMA foreign_key_check').fetchall() == [],
+                            'exported fixture foreign_key_check failed')
+    target.chmod(0o600)
+    return binding.digest(target)
+
+
 def fixtures(destination):
     """Create source65 using only the frozen predecessor; never execute rc38/PR input."""
     data = admission()
@@ -118,22 +137,23 @@ def fixtures(destination):
         record = rehearse.fetch_asset(rehearse.OLD_TAG, rehearse.LINUX_ASSET, root / 'old',
                                       rehearse.OLD_LINUX_SHA256, rehearse.OLD_LINUX_SIZE)
         binary = root / 'old' / rehearse.LINUX_ASSET
+        source = root / 'source65.sqlite'
         db = destination / 'schema65.sqlite'
-        env = rehearse.isolated_env(root / 'environment', db)
+        env = rehearse.isolated_env(root / 'environment', source)
         identity = fixture_subprocess(destination, 'historical_identity', rehearse.assert_identity,
                                       binary, env, rehearse.OLD_IDENTITY)
         ledger, registry_sha = rehearse.registry(rehearse.OLD_COMMIT)
         binding.require([list(row) for row in ledger] == data['ledger'][:65], 'prefix65 registry disagreement')
         fixture_subprocess(destination, 'historical_migration', rehearse.run,
                            [str(binary), '--migrate-only'], env=env, cwd=root)
-        rehearse.populate_fixture(db, ledger)
-        db.chmod(0o600)
+        rehearse.populate_fixture(source, ledger)
+        database_sha256 = export_fixture(source, db, ledger)
         shutil.copyfile(binary, destination / 'phoenix_ide_old')
         (destination / 'phoenix_ide_old').chmod(0o700)
         manifest = {'format': 'phoenix-prefix65-guest-input-v1', 'synthetic_fixture': True,
                     'source_commit': run('git', 'rev-parse', 'HEAD', cwd=ROOT, text=True).strip(),
                     'releases': {'phoenix_ide_old': dict(record, build_identity=json.loads(identity))},
-                    'database': {'file': db.name, 'sha256': binding.digest(db),
+                    'database': {'file': db.name, 'sha256': database_sha256,
                                  'ledger': [dict(version=v, name=n) for v, n in ledger]},
                     'historical_registry_sha256': registry_sha,
                     'fixture_source_sha256': {name: binding.digest(Path(rehearse.__file__).with_name(name))
