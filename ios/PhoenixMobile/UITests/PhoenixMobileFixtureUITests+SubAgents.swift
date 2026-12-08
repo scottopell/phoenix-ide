@@ -41,5 +41,18 @@ extension PhoenixMobileFixtureUITests {
         RunLoop.current.run(until: Date().addingTimeInterval(0.5))
         XCTAssertTrue(continuation.label.contains("Sub-agent run-2"), continuation.label)
         attachScreenshot(named: "fixture-subagents-dark-continue-opened")
+
+        // A task longer than two lines opens in full on a tap.
+        let started = element("tool.subagents.started")
+        for _ in 0..<16 where !(started.exists && started.isHittable) {
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+        }
+        XCTAssertTrue(started.isHittable)
+        let closed = started.frame.height
+        started.tap()
+        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertGreaterThan(started.frame.height, closed + 20, "the long task opened")
+        attachScreenshot(named: "fixture-subagents-dark-task-opened")
     }
 }

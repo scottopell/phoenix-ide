@@ -65,7 +65,10 @@ extension FixtureScenario {
                 ("Draft the migration", .object(["type": .string("budget_exhausted"), "report": .string("The schema change is written; the backfill is not.")])),
              ])),
             ("tool-spawn-started", "spawn_agents",
-             tasks([("Review the patch for races", "explore"), ("Write the missing test", "work")]),
+             tasks([
+                ("Review the patch for races: read each change to the transcript's scroll bridge and the conversation view, list every place two tasks touch the same state, and say for each whether the main actor or a lock protects it", "explore"),
+                ("Write the missing test", "work"),
+             ]),
              "Spawning 2 sub-agent(s): run-0, run-1", nil),
             ("tool-spawn-unreadable", "spawn_agents",
              tasks([("Check the build", "explore")]),
