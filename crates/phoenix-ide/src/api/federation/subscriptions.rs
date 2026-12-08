@@ -855,8 +855,19 @@ async fn enroll_remote_subscription(
     caller: InstanceId,
     reference: &SubscriptionReference,
     subscription_id: Uuid,
-    profile: EventProfile,
 ) -> Result<SubscriptionSnapshot, FederationClientError> {
+    // One enrollment at a time, so the bound profile read below cannot be rebound by a
+    // concurrent enrollment of the same retry identity before this create crosses the network.
+    static ENROLLMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _enrolling = ENROLLMENT.lock().await;
+    let profile = db
+        .remote_subscription_by_id(reference.instance_id, subscription_id)
+        .await?
+        .filter(|row| row.reference == *reference)
+        .ok_or_else(|| {
+            phoenix_db::DbError::Serialization("remote subscription unavailable".into())
+        })?
+        .event_profile;
     let request = SubscriptionV2Request {
         caller_instance_id: caller,
         reference: reference.clone(),
@@ -910,13 +921,7 @@ pub(crate) async fn create_saved_peer_subscription(
         .await
         .map_err(|error| error.to_string())?;
     let caller = db.instance_id().await.map_err(|error| error.to_string())?;
-    let profile = db
-        .remote_subscription_by_id(reference.instance_id, id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "remote subscription unavailable".to_string())?
-        .event_profile;
-    let snapshot = enroll_remote_subscription(db, resolved, caller, &reference, id, profile)
+    let snapshot = enroll_remote_subscription(db, resolved, caller, &reference, id)
         .await
         .map_err(|error| error.to_string())?;
     let subscription = db
@@ -1028,16 +1033,9 @@ pub(crate) async fn sync_once(
     let remote = if remote.enrolled {
         remote
     } else {
-        enroll_remote_subscription(
-            db,
-            &peer,
-            caller,
-            &remote.reference,
-            remote.subscription_id,
-            remote.event_profile,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
+        enroll_remote_subscription(db, &peer, caller, &remote.reference, remote.subscription_id)
+            .await
+            .map_err(|error| error.to_string())?;
         db.remote_subscription_by_id(remote.reference.instance_id, remote.subscription_id)
             .await
             .map_err(|error| error.to_string())?

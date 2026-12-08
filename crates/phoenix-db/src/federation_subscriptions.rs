@@ -148,7 +148,7 @@ pub(crate) async fn append_wait_tx(
     transcript_id: &str,
     occurred_at_us: i64,
 ) -> DbResult<()> {
-    let product: Option<String> = sqlx::query_scalar("SELECT c.product_conversation_id FROM conversations c JOIN product_conversations p ON p.id = c.product_conversation_id WHERE c.id = ?1 AND c.parent_conversation_id IS NULL AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open'")
+    let product: Option<String> = sqlx::query_scalar("SELECT c.product_conversation_id FROM conversations c JOIN product_conversations p ON p.id = c.product_conversation_id WHERE c.id = ?1 AND c.parent_conversation_id IS NULL AND c.continued_in_conv_id IS NULL AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open'")
         .bind(transcript_id).fetch_optional(&mut **tx).await?;
     let Some(product) = product else {
         return Ok(());
