@@ -77,6 +77,27 @@ struct SubAgentTask: Equatable {
     }
 }
 
+/// What a `spawn_agents` result shows. Its sub-agents' summary once the server writes
+/// it there; before that, and when the server writes the summary elsewhere (as when
+/// the call shared a batch with other tools, or was cancelled), the result has no
+/// display data, and only says the tasks were started. An error, or other data, is
+/// shown as it is.
+enum SpawnAgentsResult: Equatable {
+    case summary(SubAgentSummary)
+    case started([SubAgentTask])
+    case asIs
+
+    init(isError: Bool, displayData: JSONValue?, input: JSONValue?) {
+        if !isError, let summary = SubAgentSummary(displayData) {
+            self = .summary(summary)
+        } else if !isError, displayData == nil, let tasks = SubAgentTask.all(input) {
+            self = .started(tasks)
+        } else {
+            self = .asIs
+        }
+    }
+}
+
 extension SubAgentOutcome {
     var label: String {
         switch self {
@@ -200,6 +221,7 @@ struct SubAgentResultRow: View {
 struct SubmitUseCard: View {
     let toolName: String
     let block: JSONValue
+    @State private var expanded = false
 
     private var title: String {
         switch toolName {
@@ -221,10 +243,13 @@ struct SubmitUseCard: View {
                 .foregroundStyle(toolName == "submit_error" ? .red : .secondary)
             Text(text)
                 .font(.callout)
-                .lineLimit(6)
+                .lineLimit(expanded ? nil : 6)
                 .textSelection(.enabled)
         }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "" : "Shows all of it")
         .accessibilityIdentifier("tool.subagents.submit")
     }
 }
@@ -232,10 +257,17 @@ struct SubmitUseCard: View {
 /// A `continue_subagent` call: which sub-agent goes on, for how long, and why.
 struct ContinueSubagentUseCard: View {
     let block: JSONValue
+    @State private var expanded = false
+
+    /// The call's turns, when they are a whole number above zero. A call the server
+    /// rejected keeps what the model sent, which may be neither.
+    static func turns(_ input: JSONValue?) -> Int? {
+        input?["additional_turns"]?.numberValue.flatMap { Int(exactly: $0) }.flatMap { $0 > 0 ? $0 : nil }
+    }
 
     var body: some View {
         let input = block["input"]
-        let turns = input?["additional_turns"]?.numberValue.map { Int($0) }
+        let turns = Self.turns(input)
         VStack(alignment: .leading, spacing: 3) {
             Label(
                 "Continue a sub-agent\(turns.map { " for \($0) more turn\($0 == 1 ? "" : "s")" } ?? "")",
@@ -245,17 +277,18 @@ struct ContinueSubagentUseCard: View {
             if let instruction = input?["instruction"]?.stringValue, !instruction.isEmpty {
                 Text(instruction)
                     .font(.callout)
-                    .lineLimit(4)
+                    .lineLimit(expanded ? nil : 4)
             }
         }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
         .accessibilityIdentifier("tool.subagents.continue")
     }
 }
 
-/// A `spawn_agents` call whose sub-agents have not all finished: its result has no
-/// summary yet, so each task is shown as running.
-struct SubAgentRunningCard: View {
+/// A `spawn_agents` result without a summary: each task, as started.
+struct SubAgentStartedCard: View {
     let tasks: [SubAgentTask]
 
     var body: some View {
@@ -269,7 +302,7 @@ struct SubAgentRunningCard: View {
                             .font(.callout)
                             .lineLimit(2)
                     }
-                    Text("Running")
+                    Text("Started")
                         .font(.caption.weight(.semibold))
                         .foregroundStyle(.secondary)
                 }
@@ -277,7 +310,7 @@ struct SubAgentRunningCard: View {
             }
         }
         .accessibilityElement(children: .combine)
-        .accessibilityIdentifier("tool.subagents.running")
+        .accessibilityIdentifier("tool.subagents.started")
     }
 }
 

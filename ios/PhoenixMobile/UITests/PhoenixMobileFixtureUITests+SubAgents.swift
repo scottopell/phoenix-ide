@@ -5,7 +5,7 @@ extension PhoenixMobileFixtureUITests {
     /// from the end of the transcript up to its top.
     func testSubAgentResultsCaptureEachAppearance() throws {
         let expected = [
-            "tool.subagents.use", "tool.subagents.result", "tool.subagents.running",
+            "tool.subagents.use", "tool.subagents.result", "tool.subagents.started",
             "tool.subagents.continue", "tool.subagents.submit", "tool.genericResult",
         ]
         for (name, dark) in [("light", false), ("dark", true)] {

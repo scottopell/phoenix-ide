@@ -50,6 +50,19 @@ final class SubAgentViewTests: XCTestCase {
         XCTAssertEqual(SubAgentOutcome.unknown("x").detail, "")
     }
 
+    /// What a model sent is kept when the server rejects the call, so the turns may be
+    /// anything; only a whole number above zero is shown.
+    func testOnlyAWholeNumberOfTurnsIsShown() {
+        func turns(_ value: JSONValue) -> Int? { ContinueSubagentUseCard.turns(.object(["additional_turns": value])) }
+        XCTAssertEqual(turns(.number(3)), 3)
+        XCTAssertNil(turns(.number(1e20)), "too large for Int")
+        XCTAssertNil(turns(.number(2.5)))
+        XCTAssertNil(turns(.number(0)))
+        XCTAssertNil(turns(.number(-4)))
+        XCTAssertNil(turns(.string("3")))
+        XCTAssertNil(ContinueSubagentUseCard.turns(nil))
+    }
+
     func testACallsTasksAreRead() {
         let input = JSONValue.object(["tasks": .array([
             .object(["task": .string("Review the diff"), "mode": .string("explore")]),

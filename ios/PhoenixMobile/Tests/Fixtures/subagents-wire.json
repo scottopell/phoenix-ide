@@ -1,0 +1,188 @@
+{
+  "_about": "Phoenix API messages as a dev server sent them (GET /api/conversations/{id}), for one spawn_agents call on a real model with one sub-agent left one turn, then continue_subagent on it. invalid_spawn_result is the mock model's spawn_agents, which the server rejected. Long result texts are cut; no key is removed.",
+  "spawn_call": {
+    "message_id": "7355dd16-63e4-48b2-9b08-2902d7040b53",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "cf3c4431-e6a5-4b4d-b1ba-06a56de2e86e",
+    "sequence_id": 7,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_f8e9e91a496f4c90bf2fe2b96db9286e",
+        "name": "spawn_agents",
+        "input": {
+          "tasks": [
+            {
+              "task": "List the files in the current directory and report their names",
+              "mode": "explore",
+              "max_turns": 4
+            },
+            {
+              "task": "Read every file in the current directory one at a time with separate tool calls, then summarize each",
+              "mode": "explore",
+              "max_turns": 1
+            }
+          ]
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 8756,
+      "output_tokens": 76,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 0
+    },
+    "created_at": "2026-12-08T22:18:12.417232Z"
+  },
+  "spawn_result_in_flight": {
+    "message_id": "tool-result:36:7355dd16-63e4-48b2-9b08-2902d7040b53:call_f8e9e91a496f4c90bf2fe2b96db9286e",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "cf3c4431-e6a5-4b4d-b1ba-06a56de2e86e",
+    "sequence_id": 8,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_f8e9e91a496f4c90bf2fe2b96db9286e",
+      "content": "Spawning 2 sub-agent(s): 8ab7c957-519e-4825-a209-0acd3ed8d30d, 9a486081-3594-423e-a4d1-8bc33657a6b4",
+      "is_error": false
+    },
+    "display_data": null,
+    "usage_data": null,
+    "created_at": "2026-12-08T22:18:12.433128Z"
+  },
+  "spawn_result_final": {
+    "message_id": "tool-result:36:7355dd16-63e4-48b2-9b08-2902d7040b53:call_f8e9e91a496f4c90bf2fe2b96db9286e",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "cf3c4431-e6a5-4b4d-b1ba-06a56de2e86e",
+    "sequence_id": 8,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_f8e9e91a496f4c90bf2fe2b96db9286e",
+      "content": "Sub-agent results (2 completed):\n\nTask: \"Read every file in the current directory one at a time with separate tool calls, then summarize each\"\nChild: 9a48608...",
+      "is_error": false
+    },
+    "display_data": {
+      "type": "subagent_summary",
+      "results": [
+        {
+          "agent_id": "9a486081-3594-423e-a4d1-8bc33657a6b4",
+          "child_id": null,
+          "task": "Read every file in the current directory one at a time with separate tool calls, then summarize each",
+          "outcome": {
+            "type": "budget_exhausted",
+            "report": null
+          }
+        },
+        {
+          "agent_id": "8ab7c957-519e-4825-a209-0acd3ed8d30d",
+          "child_id": null,
+          "task": "List the files in the current directory and report their names",
+          "outcome": {
+            "type": "success",
+            "result": "Files in the current directory:\n- a.txt\n- b.txt"
+          }
+        }
+      ]
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:18:12.433128Z"
+  },
+  "continue_call": {
+    "message_id": "b3ee0003-83b1-4051-98c4-bdafef68c43c",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "cf3c4431-e6a5-4b4d-b1ba-06a56de2e86e",
+    "sequence_id": 33,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_4713c8bbbaae43a7912f724c75306b9d",
+        "name": "continue_subagent",
+        "input": {
+          "child_id": "9a486081-3594-423e-a4d1-8bc33657a6b4",
+          "after_run_id": "9a486081-3594-423e-a4d1-8bc33657a6b4",
+          "additional_turns": 3,
+          "instruction": "Report what you found so far"
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 443,
+      "output_tokens": 86,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 8576
+    },
+    "created_at": "2026-12-08T22:18:21.283225Z"
+  },
+  "continue_result": {
+    "message_id": "tool-result:36:b3ee0003-83b1-4051-98c4-bdafef68c43c:call_4713c8bbbaae43a7912f724c75306b9d",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "cf3c4431-e6a5-4b4d-b1ba-06a56de2e86e",
+    "sequence_id": 34,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_4713c8bbbaae43a7912f724c75306b9d",
+      "content": "Child: 9a486081-3594-423e-a4d1-8bc33657a6b4\nRun: continued-run:tool-result:36:b3ee0003-83b1-4051-98c4-bdafef68c43c:call_4713c8bbbaae43a7912f724c75306b9d\nComp...",
+      "is_error": false
+    },
+    "display_data": {
+      "type": "subagent_summary",
+      "results": [
+        {
+          "agent_id": "continued-run:tool-result:36:b3ee0003-83b1-4051-98c4-bdafef68c43c:call_4713c8bbbaae43a7912f724c75306b9d",
+          "child_id": "9a486081-3594-423e-a4d1-8bc33657a6b4",
+          "task": "Continue sub-agent",
+          "outcome": {
+            "type": "success",
+            "result": "The current directory contains two files: `a.txt` and `b.txt`. I have not read their contents yet, so I can’t summarize each file."
+          }
+        }
+      ]
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:18:23.359925Z"
+  },
+  "invalid_spawn_result": {
+    "message_id": "tool-result:36:1db29a16-f155-47c5-b5f8-ce47a8703ac1:mock_toolu_ba8330ae87b41011",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "2b9432ae-e8d1-471b-a2ee-4e69961d38ad",
+    "sequence_id": 17,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "mock_toolu_ba8330ae87b41011",
+      "content": "Invalid input: unknown field `model`, expected one of `task`, `cwd`, `mode`, `execution`, `max_turns`, `agent_type`",
+      "is_error": true
+    },
+    "display_data": null,
+    "usage_data": null,
+    "created_at": "2026-12-08T22:14:50.291246Z"
+  }
+}

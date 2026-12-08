@@ -132,13 +132,12 @@ struct ToolResultMessageView: View {
                 GenericToolResultCard(content: content)
             }
         case .spawnAgents:
-            // While its sub-agents run, the result has no display data; once they
-            // finish, it holds their summary. Other data is shown as it is.
-            if !isError, let summary = SubAgentSummary(displayData) {
+            switch SpawnAgentsResult(isError: isError, displayData: displayData, input: toolUse?.input) {
+            case .summary(let summary):
                 SubAgentSummaryCard(summary: summary)
-            } else if !isError, displayData == nil, let tasks = SubAgentTask.all(toolUse?.input) {
-                SubAgentRunningCard(tasks: tasks)
-            } else {
+            case .started(let tasks):
+                SubAgentStartedCard(tasks: tasks)
+            case .asIs:
                 GenericToolResultCard(content: content)
             }
         case .continueSubagent:
