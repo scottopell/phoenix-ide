@@ -28,7 +28,7 @@ Existing subscriptions remain `terminal_v1`; there is no in-place upgrade. A v1 
 ## Consequences
 
 - **Positive:** Older and newer peers continue to deliver terminal facts in both directions. Remote Coordinators wake on remote waits with the same occurrence identity as local watches. Waits reuse the existing backlog bounds, gap, authorization, settlement, and unsubscribe machinery.
-- **Negative:** Two endpoint families and two wire type families must be maintained. Watches created before both peers support v2 stay terminal-only until unwatched and watched again. Every create to a pre-v2 peer costs one extra round trip.
+- **Negative:** Two endpoint families and two wire type families must be maintained. Watches created before both peers support v2 stay terminal-only until unwatched and watched again; this includes a retry identity rebound to v1 after a 404/405 whose v1 create had not yet succeeded when the peer upgraded. Every create to a pre-v2 peer costs one extra round trip.
 - **Neutral:** Snapshots still report a waiting conversation as nonterminal. Any later event class needs a new profile. A watcher downgraded while holding v2 subscriptions stays unsupported and requires a database restore under the compatibility contract.
 
 ## References

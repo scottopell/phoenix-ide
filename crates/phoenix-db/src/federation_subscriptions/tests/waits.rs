@@ -484,14 +484,34 @@ async fn profiles_reject_cross_protocol_calls_and_identity_reuse() {
 #[tokio::test]
 async fn waits_count_toward_backlog_bounds_and_expire_with_gap_evidence() {
     let f = Fixture::v2_at(NOW).await;
-    let held = approval("held");
+    // Production order: the wait is appended before its state write, while the persisted
+    // projection still classifies the source as terminally completed.
     sqlx::query("UPDATE conversations SET state = ?1, state_kind = ?3 WHERE id = ?2")
-        .bind(serde_json::to_string(&held).unwrap())
+        .bind(serde_json::to_string(&ConvState::Idle).unwrap())
         .bind(&f.source.id)
-        .bind(crate::conv_state_kind(&held))
+        .bind(crate::conv_state_kind(&ConvState::Idle))
         .execute(f.db.pool())
         .await
         .unwrap();
+    sqlx::query("INSERT INTO federation_terminal_current(product_id, source_transcript_id, outcome) VALUES (?1, ?2, 'completed')")
+        .bind(f.source.product_conversation_id.as_str())
+        .bind(&f.source.id)
+        .execute(f.db.pool())
+        .await
+        .unwrap();
+    let mut probe = f.db.pool.begin().await.unwrap();
+    let persisted =
+        crate::federation_subscriptions::snapshot_tx(&mut probe, &f.source.product_conversation_id)
+            .await
+            .unwrap();
+    probe.rollback().await.unwrap();
+    assert_eq!(
+        persisted.state,
+        SubscriptionCurrentState::Terminal {
+            outcome: TerminalFactOutcome::Completed
+        },
+        "the persisted projection alone would report completion"
+    );
     let mut tx = f.db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
     for n in 0..1025 {
         let kind = if n % 2 == 0 {

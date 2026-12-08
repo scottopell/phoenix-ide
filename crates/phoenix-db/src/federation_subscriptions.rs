@@ -122,7 +122,13 @@ pub(crate) async fn append_terminal_tx(
             sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,?2,?3,?4,?5,?6)")
                 .bind(event).bind(fact.transcript_id).bind(fact.outcome.as_str()).bind(fact.context_exhausted).bind(fact.occurred_at_us).bind(payload_bytes(fact.transcript_id, fact.outcome.as_str())?).execute(&mut **tx).await?;
         }
-        retain_tx(tx, &subscription, fact.occurred_at_us).await?;
+        retain_tx(
+            tx,
+            &subscription,
+            fact.occurred_at_us,
+            GapSnapshotSource::Persisted,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -177,7 +183,13 @@ pub(crate) async fn append_wait_tx(
             sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,?2,?3,0,?4,?5)")
                 .bind(event).bind(transcript_id).bind(stored.outcome).bind(occurred_at_us).bind(payload_bytes(transcript_id, stored.outcome)?).execute(&mut **tx).await?;
         }
-        retain_tx(tx, &subscription, occurred_at_us).await?;
+        retain_tx(
+            tx,
+            &subscription,
+            occurred_at_us,
+            GapSnapshotSource::EnteringWait,
+        )
+        .await?;
     }
     Ok(())
 }
@@ -207,7 +219,21 @@ async fn publish_tx(tx: &mut Transaction<'_, Sqlite>, subscription: &str) -> DbR
     Ok(())
 }
 
-async fn retain_tx(tx: &mut Transaction<'_, Sqlite>, subscription: &str, now: i64) -> DbResult<()> {
+/// Which conversation state a gap created by `retain_tx` snapshots.
+#[derive(Clone, Copy)]
+enum GapSnapshotSource {
+    /// The persisted projection.
+    Persisted,
+    /// A wait entry: the source is entering a wait, so it is nonterminal whatever the projection says.
+    EnteringWait,
+}
+
+async fn retain_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    subscription: &str,
+    now: i64,
+    source: GapSnapshotSource,
+) -> DbResult<()> {
     publish_tx(tx, subscription).await?;
     let row = sqlx::query("SELECT product_id, acknowledged_through, last_sequence, last_contact_at_us FROM federation_subscriptions WHERE id = ?1 AND state = 'active'")
         .bind(subscription).fetch_optional(&mut **tx).await?;
@@ -246,7 +272,10 @@ async fn retain_tx(tx: &mut Transaction<'_, Sqlite>, subscription: &str, now: i6
         .ok_or_else(|| invalid("terminal evidence expiry overflow"))?;
     let product = ProductConversationId::parse(row.try_get::<String, _>("product_id")?)
         .map_err(|error| invalid(&error.to_string()))?;
-    let snapshot = snapshot_tx(tx, &product).await?;
+    let mut snapshot = snapshot_tx(tx, &product).await?;
+    if matches!(source, GapSnapshotSource::EnteringWait) {
+        snapshot.state = SubscriptionCurrentState::Nonterminal;
+    }
     let outcome = match snapshot.state {
         SubscriptionCurrentState::Nonterminal => None,
         SubscriptionCurrentState::Terminal { outcome } => Some(outcome.as_str()),
@@ -461,7 +490,7 @@ impl Database {
                 reason: end(&state)?,
             });
         }
-        retain_tx(&mut tx, &id, now).await?;
+        retain_tx(&mut tx, &id, now, GapSnapshotSource::Persisted).await?;
         let row = sqlx::query(
             "SELECT state, acknowledged_through FROM federation_subscriptions WHERE id = ?1",
         )

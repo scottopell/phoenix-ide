@@ -283,6 +283,16 @@ async fn migration_203_preserves_v1_rows_and_marks_them_terminal_v1() {
     }
 }
 
+/// The write was refused by a kind/outcome/generation pairing rule, not by an unrelated
+/// foreign-key or uniqueness failure.
+fn assert_pairing_rejection(error: &str, case: &str) {
+    assert!(
+        error.contains("CHECK constraint failed")
+            || error.contains("does not match its occurrence kind"),
+        "{case}: {error}"
+    );
+}
+
 async fn rejects(db: &Database, sql: &str, message: &str) {
     let error = sqlx::raw_sql(sqlx::AssertSqlSafe(sql.to_owned()))
         .execute(db.pool())
@@ -340,11 +350,13 @@ async fn migrated_tables_pair_wait_kinds_with_profiles_and_keep_foreign_keys() {
         let result = sqlx::query("INSERT INTO federation_terminal_identities(event_id,subscription_id,occurrence_kind,occurrence_id,generation,continuation_state) VALUES (?1,'wait-sub',?2,'occ',?3,?4)")
             .bind(format!("{kind}-{generation}-{state}")).bind(kind).bind(generation).bind(state)
             .execute(db.pool()).await;
-        assert_eq!(
-            result.is_ok(),
-            ok,
-            "{kind} {generation} {state}: {result:?}"
-        );
+        match result {
+            Ok(_) => assert!(ok, "{kind} {generation} {state} was admitted"),
+            Err(error) => {
+                assert!(!ok, "{kind} {generation} {state}: {error}");
+                assert_pairing_rejection(&error.to_string(), kind);
+            }
+        }
     }
     let wait = "task_approval_wait-0-none";
     for (outcome, exhausted) in [
@@ -352,8 +364,9 @@ async fn migrated_tables_pair_wait_kinds_with_profiles_and_keep_foreign_keys() {
         ("awaiting_user_response", 0),
         ("awaiting_task_approval", 1),
     ] {
-        assert!(sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,'t',?2,?3,1,1)")
-            .bind(wait).bind(outcome).bind(exhausted).execute(db.pool()).await.is_err(), "{outcome}");
+        let error = sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,'t',?2,?3,1,1)")
+            .bind(wait).bind(outcome).bind(exhausted).execute(db.pool()).await.unwrap_err().to_string();
+        assert_pairing_rejection(&error, outcome);
     }
     sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,'t','awaiting_task_approval',0,1,1)")
         .bind(wait).execute(db.pool()).await.unwrap();
@@ -408,8 +421,9 @@ async fn migrated_tables_pair_wait_kinds_with_profiles_and_keep_foreign_keys() {
         ("task_approval_wait", 1, "awaiting_task_approval"),
         ("direct_turn", 0, "awaiting_user_response"),
     ] {
-        assert!(sqlx::query("INSERT INTO federation_received_facts(admission_id,destination_instance_id,event_id,occurrence_kind,occurrence_id,occurrence_generation,source_transcript_id,outcome,occurred_at_us) VALUES ('federation:bad','peer','remote-bad',?1,'x',?2,'t',?3,1)")
-            .bind(kind).bind(generation).bind(outcome).execute(db.pool()).await.is_err(), "{kind} {outcome}");
+        let error = sqlx::query("INSERT INTO federation_received_facts(admission_id,destination_instance_id,event_id,occurrence_kind,occurrence_id,occurrence_generation,source_transcript_id,outcome,occurred_at_us) VALUES ('federation:bad','peer','remote-bad',?1,'x',?2,'t',?3,1)")
+            .bind(kind).bind(generation).bind(outcome).execute(db.pool()).await.unwrap_err().to_string();
+        assert_pairing_rejection(&error, &format!("{kind} {generation} {outcome}"));
     }
 
     sqlx::query("DELETE FROM federation_subscriptions WHERE id = 'source-sub'")

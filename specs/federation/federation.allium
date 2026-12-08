@@ -2307,6 +2307,13 @@ invariant WaitEventsRequireWaitProfile {
         e.subscription.event_profile = terminal_and_waits_v2
 }
 
+invariant WaitOutcomesPairWithWaitOccurrences {
+    for e in RemoteEvents:
+        (e.outcome = awaiting_task_approval implies e.occurrence_kind = "task_approval_wait" and e.occurrence_generation = 0)
+        and (e.outcome = awaiting_user_response implies e.occurrence_kind = "question_request" and e.occurrence_generation = 0)
+        and ((e.occurrence_kind = "task_approval_wait" or e.occurrence_kind = "question_request") implies (e.outcome = awaiting_task_approval or e.outcome = awaiting_user_response))
+}
+
 invariant UnauthorizedFactsAreNeverAdmitted {
     for e in ConsumerEvents where e.state = admitted or e.state = acknowledged:
         e.source_authorized
