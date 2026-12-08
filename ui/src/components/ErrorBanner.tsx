@@ -175,6 +175,7 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
   const handlePlanSwitch = async (plan: string) => {
     if (!planSwitch || switchingPlan) return;
     actedRef.current = true;
+    actionCountRef.current += 1;
     setSwitchingPlan(plan);
     setSignInOpen(false);
     try {
@@ -191,16 +192,20 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
     signInTrigger.current?.focus();
   };
   const actedRef = useRef(false);
+  // Counts Retry, Dismiss and plan-switch clicks on this banner.
+  const actionCountRef = useRef(0);
   const actionSeqAtMountRef = useRef(userActionSeq?.current ?? 0);
   // Set once this banner has sent its "continue", by any path.
   const retriedRef = useRef(false);
   const handleRetry = () => {
     actedRef.current = true;
+    actionCountRef.current += 1;
     retriedRef.current = true;
     onRetry?.();
   };
   const handleDismiss = () => {
     actedRef.current = true;
+    actionCountRef.current += 1;
     onDismiss?.();
   };
   const userAlreadyActed = () =>
@@ -215,6 +220,12 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
     if (retriedRef.current) return false;
     handleRetry();
     return true;
+  };
+  // A manual check's result is dropped if the user acted after it started.
+  const beginManualCheck = () => {
+    const count = actionCountRef.current;
+    const seq = userActionSeq?.current;
+    return () => count === actionCountRef.current && seq === userActionSeq?.current;
   };
   const recheckPlan = canUserResume && errorKind === 'connectivity_unavailable' ? accessPlan?.name : undefined;
 
@@ -283,7 +294,7 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
             {(canSignIn || alternatives.length > 0 || recheckPlan) && (
               <div className="error-recovery-actions">
                 {recheckPlan && (
-                  <ConnectivityRecheck plan={recheckPlan} onResume={resumeAfterRecovery} onRetryNow={retryAfterCheck} isStale={userAlreadyActed} />
+                  <ConnectivityRecheck plan={recheckPlan} onResume={resumeAfterRecovery} onRetryNow={retryAfterCheck} beginManualCheck={beginManualCheck} isStale={userAlreadyActed} />
                 )}
                 {canSignIn && (
                   <button

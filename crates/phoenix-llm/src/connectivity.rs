@@ -386,21 +386,22 @@ fn classify_http_error(error: &reqwest::Error) -> TransportFailure {
 }
 
 async fn check_tcp(host: &str, port: u16) -> Result<(), ProbeFailureReason> {
+    use futures::stream::{FuturesUnordered, StreamExt};
     let addresses = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| ProbeFailureReason::Transport(TransportFailure::Dns))?;
-    let mut resolved = false;
-    for address in addresses {
-        resolved = true;
-        if tokio::net::TcpStream::connect(address).await.is_ok() {
+    // Every resolved address is tried at once, so one that silently drops
+    // connections cannot use up the timeout before a working one is tried.
+    let mut attempts: FuturesUnordered<_> = addresses.map(tokio::net::TcpStream::connect).collect();
+    if attempts.is_empty() {
+        return Err(ProbeFailureReason::Transport(TransportFailure::Dns));
+    }
+    while let Some(attempt) = attempts.next().await {
+        if attempt.is_ok() {
             return Ok(());
         }
     }
-    Err(ProbeFailureReason::Transport(if resolved {
-        TransportFailure::Connect
-    } else {
-        TransportFailure::Dns
-    }))
+    Err(ProbeFailureReason::Transport(TransportFailure::Connect))
 }
 
 async fn check_command(command: &str) -> Result<(), ProbeFailureReason> {

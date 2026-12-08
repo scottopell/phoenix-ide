@@ -1074,6 +1074,8 @@ THE SYSTEM SHALL NOT report probe outcomes in the model list
 WHERE the web client shows a user-resumable `connectivity_unavailable` error on a pinned access plan
 THE SYSTEM SHALL name the plan, show the server's message, and offer "Check connection & retry", Retry, Dismiss, and any same-model plan switch
 AND SHALL resume the conversation when the user's check reports the plan reachable and otherwise show the failed check time inline
+AND SHALL discard a user's check result when the user retried, dismissed, switched plans, or sent a message while it ran
+AND SHALL report a reachable plan without sending a second retry when this error already sent one
 AND SHALL check again every 5 seconds without overlapping checks, for at most 10 minutes
 AND SHALL stop checking when the error is replaced, the user retries, dismisses, switches plans, or sends a message, a check reports `not_configured`, or a check resumes the conversation
 

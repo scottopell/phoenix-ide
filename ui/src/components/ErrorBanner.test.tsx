@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { act, fireEvent, render, screen } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react';
 import { ErrorBanner } from './ErrorBanner';
 import { getErrorPresentation } from '../errorPresentation';
 import { NotFoundError } from '../api';
@@ -449,6 +449,22 @@ describe('ErrorBanner connectivity re-check', () => {
     unmount();
     await act(async () => { resolveCheck({ status: 'reachable' }); });
     expect(onRetry).not.toHaveBeenCalled();
+  });
+
+  it('drops a manual check result after the user dismisses or sends meanwhile', async () => {
+    for (const act_ of ['dismiss', 'send'] as const) {
+      let resolveCheck: (value: { status: 'reachable' }) => void = () => {};
+      checkPlanConnectivity.mockReturnValue(new Promise((resolve) => { resolveCheck = resolve; }));
+      const seq = { current: 0 };
+      const { onRetry, onDismiss } = renderConnectivityBanner(seq);
+      fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+      if (act_ === 'dismiss') fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }));
+      else seq.current += 1;
+      await act(async () => { resolveCheck({ status: 'reachable' }); });
+      expect(onRetry).not.toHaveBeenCalled();
+      if (act_ === 'dismiss') expect(onDismiss).toHaveBeenCalledOnce();
+      cleanup();
+    }
   });
 
   it('a manual check still retries after a plan switch that failed', async () => {

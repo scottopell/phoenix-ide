@@ -14,6 +14,9 @@ interface ConnectivityRecheckProps {
   onRetryNow: () => boolean;
   /** True once the user acted on the banner, so checking must stop. */
   isStale: () => boolean;
+  /** Called as a manual check starts; the returned probe reports whether
+   * the user has done nothing since. */
+  beginManualCheck: () => () => boolean;
 }
 
 type CheckResult = ConnectivityCheckResponse | { status: 'unknown_plan' } | { status: 'failed' };
@@ -37,7 +40,7 @@ async function check(plan: string): Promise<CheckResult> {
 const uncheckable = (result: CheckResult) =>
   result.status === 'not_configured' || result.status === 'unknown_plan';
 
-export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale }: ConnectivityRecheckProps) {
+export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale, beginManualCheck }: ConnectivityRecheckProps) {
   const [polling, setPolling] = useState<Polling>('active');
   const [last, setLast] = useState<LastResult>(null);
   const [restored, setRestored] = useState(false);
@@ -123,11 +126,13 @@ export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale }: Con
 
   const handleCheck = async () => {
     if (checking) return;
+    const stillCurrent = beginManualCheck();
     setChecking(true);
     const result = await check(plan);
     // The banner may have unmounted (conversation or plan switched) meanwhile.
     if (!mountedRef.current) return;
     setChecking(false);
+    if (!stillCurrent()) return;
     if (result.status === 'reachable') {
       if (!onRetryNowRef.current()) {
         setReachableUnsent(true);
