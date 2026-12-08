@@ -2704,6 +2704,8 @@ where
     /// Credential helper for recovery settlement (REQ-BED-030).
     /// When the state is `AwaitingRecovery`, the select loop awaits `settled.notified()`.
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
+    /// Probe of the pinned access plan, consulted when the helper fails.
+    connectivity_checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
     agent_config: phoenix_agents::AgentConfig,
     spawn_catalog: Option<super::agent_execution::SpawnCatalog>,
     spawn_parent_parallel_work_qualified: Option<bool>,
@@ -2904,6 +2906,7 @@ where
             direct_turn_cancellation_initiated: false,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
+            connectivity_checker: None,
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
             spawn_parent_parallel_work_qualified: None,
@@ -3012,6 +3015,14 @@ where
         helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     ) -> Self {
         self.credential_helper = helper;
+        self
+    }
+
+    pub fn with_connectivity_checker(
+        mut self,
+        checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
+    ) -> Self {
+        self.connectivity_checker = checker;
         self
     }
 
@@ -3442,6 +3453,7 @@ where
                 if let Err(error) = self
                     .process_startup_event(Event::CredentialHelperFailed {
                         message: "Credential helper not available after restart".to_string(),
+                        cause: crate::state_machine::event::CredentialFailureCause::HelperFailed,
                     })
                     .await
                 {
@@ -3895,11 +3907,40 @@ where
                     ?status,
                     "Credential helper settled without valid credential"
                 );
-                Event::CredentialHelperFailed {
-                    message: "Authentication failed — click Retry to try again".to_string(),
-                }
+                self.credential_failure_event(status).await
             };
         Box::pin(self.process_event_with_authority(event, authority)).await
+    }
+
+    /// `CredentialHelperFailed` for a helper that settled with `status`,
+    /// naming the access plan's probe when it is unreachable.
+    async fn credential_failure_event(
+        &self,
+        status: phoenix_llm::credential_helper::CredentialStatus,
+    ) -> Event {
+        use crate::state_machine::event::CredentialFailureCause;
+        if status == phoenix_llm::credential_helper::CredentialStatus::Failed {
+            if let Some(checker) = &self.connectivity_checker {
+                if let phoenix_llm::ProbeOutcome::Unreachable(failure) = checker
+                    .check(phoenix_llm::CheckFreshness::ReuseRecent)
+                    .await
+                {
+                    tracing::info!(
+                        target = failure.target(),
+                        reason = failure.reason().category(),
+                        "Credential helper failed and access plan probe is unreachable"
+                    );
+                    return Event::CredentialHelperFailed {
+                        message: checker.user_message(&failure),
+                        cause: CredentialFailureCause::ConnectivityUnavailable,
+                    };
+                }
+            }
+        }
+        Event::CredentialHelperFailed {
+            message: "Authentication failed — click Retry to try again".to_string(),
+            cause: CredentialFailureCause::HelperFailed,
+        }
     }
 
     /// Broadcast `ConversationBecameTerminal`.
@@ -33577,6 +33618,60 @@ mod retry_timer_epoch_tests {
                 ..
             }
         ));
+    }
+
+    fn command_probe_checker(command: &str) -> Arc<phoenix_llm::ConnectivityChecker> {
+        let toml = format!(
+            "[access.gateway]\nauth = {{ kind = \"env\", var = \"GW_KEY\" }}\n\
+             endpoints = {{ anthropic = \"https://gw.example.test/v1/messages\" }}\n\
+             connectivity_probe = {{ kind = \"command\", command = \"{command}\", \
+             message = \"Connect to the VPN\" }}\n"
+        );
+        phoenix_llm::ModelRegistry::for_test_declared(&toml, &[("GW_KEY", "k")])
+            .connectivity_checker_for_plan("gateway")
+            .expect("gateway declares a probe")
+    }
+
+    #[tokio::test]
+    async fn credential_helper_failure_with_unreachable_probe_is_connectivity_error() {
+        let helper =
+            phoenix_llm::CredentialHelper::new("exit 1".to_string(), Duration::from_secs(60));
+        let stream = Arc::clone(&helper).run_and_stream().await;
+        let _events: Vec<_> = tokio_stream::StreamExt::collect(stream).await;
+        helper.wait_for_settlement().await;
+
+        for (probe, expected_kind) in [
+            ("exit 3", crate::db::ErrorKind::ConnectivityUnavailable),
+            ("true", crate::db::ErrorKind::Auth),
+        ] {
+            let mut rt = runtime_requesting()
+                .with_credential_helper(Some(Arc::clone(&helper)))
+                .with_connectivity_checker(Some(command_probe_checker(probe)));
+            rt.state = ConvState::AwaitingRecovery {
+                message: "Waiting for authentication".into(),
+                error_kind: crate::db::ErrorKind::Auth,
+                recovery_kind: phoenix_core::domain::sm_state::RecoveryKind::Credential,
+                resume: phoenix_core::domain::sm_state::RecoveryResumeTarget::ConversationTurn,
+            };
+
+            rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+                .await
+                .unwrap();
+
+            match &rt.state {
+                ConvState::Error {
+                    error_kind,
+                    message,
+                    ..
+                } => {
+                    assert_eq!(*error_kind, expected_kind, "probe {probe}");
+                    if expected_kind == crate::db::ErrorKind::ConnectivityUnavailable {
+                        assert!(message.contains("Connect to the VPN"), "{message}");
+                    }
+                }
+                other => panic!("probe {probe}: expected Error, got {other:?}"),
+            }
+        }
     }
 
     /// Credential helper printing `tok-N` for its Nth run, already holding `tok-1`.

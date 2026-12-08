@@ -735,6 +735,7 @@ pub enum Event {
     // Constructed by executor in Phase 2 (credential helper settlement wiring)
     CredentialHelperFailed {
         message: String,
+        cause: CredentialFailureCause,
     },
 
     // Task resolution events (REQ-BED-029)
@@ -852,6 +853,15 @@ pub enum CancelCause {
     #[default]
     UserRequested,
     Timeout,
+}
+
+/// Why a credential helper run left an `AwaitingRecovery` conversation failed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialFailureCause {
+    /// The helper itself failed; the stored recovery error kind stands.
+    HelperFailed,
+    /// The helper failed and the plan's connectivity probe was unreachable.
+    ConnectivityUnavailable,
 }
 
 /// Events handled by the core transition function (shared by both parent and sub-agent).
@@ -987,6 +997,7 @@ pub enum ParentOnlyEvent {
     },
     CredentialHelperFailed {
         message: String,
+        cause: CredentialFailureCause,
     },
     TaskResolved {
         system_message: String,
@@ -1254,8 +1265,8 @@ impl TryFrom<Event> for ParentEvent {
             Event::CredentialBecameAvailable { observed_at } => Ok(ParentEvent::Parent(
                 ParentOnlyEvent::CredentialBecameAvailable { observed_at },
             )),
-            Event::CredentialHelperFailed { message } => Ok(ParentEvent::Parent(
-                ParentOnlyEvent::CredentialHelperFailed { message },
+            Event::CredentialHelperFailed { message, cause } => Ok(ParentEvent::Parent(
+                ParentOnlyEvent::CredentialHelperFailed { message, cause },
             )),
             Event::TaskResolved {
                 system_message,

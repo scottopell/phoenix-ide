@@ -816,6 +816,11 @@ mod random_walk {
                 },
                 1 => Event::CredentialHelperFailed {
                     message: random_string(rng, 15),
+                    cause: if rng.random_bool(0.5) {
+                        crate::event::CredentialFailureCause::HelperFailed
+                    } else {
+                        crate::event::CredentialFailureCause::ConnectivityUnavailable
+                    },
                 },
                 _ => Event::UserCancel {
                     reason: None,

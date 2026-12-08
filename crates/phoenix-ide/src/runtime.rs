@@ -7057,6 +7057,11 @@ impl RuntimeManager {
                     .and_then(|plan| self.llm_registry.credential_helper_for_plan(plan))
                     .or_else(|| self.credential_helper.clone()),
             )
+            .with_connectivity_checker(
+                access_plan
+                    .as_deref()
+                    .and_then(|plan| self.llm_registry.connectivity_checker_for_plan(plan)),
+            )
             .with_agent_config(agent_config);
         let runtime = if !is_sub_agent && !is_coordinator {
             runtime.with_previous_transcripts(
