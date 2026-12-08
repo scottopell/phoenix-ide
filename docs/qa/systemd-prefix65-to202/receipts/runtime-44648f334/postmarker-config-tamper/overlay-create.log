@@ -1,0 +1,1 @@
+Formatting '/home/runner/work/_temp/phoenix-kvm-lifecycle.VUwTrFom/overlay.qcow2', fmt=qcow2 cluster_size=65536 extended_l2=off compression_type=zlib size=8589934592 backing_file=/home/runner/work/_temp/phoenix-kvm-lifecycle.VUwTrFom/ubuntu.img backing_fmt=qcow2 lazy_refcounts=off refcount_bits=16

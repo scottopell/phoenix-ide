@@ -58,8 +58,8 @@ SOURCE65_MEMBERS = {
 CASES = ('cutover', 'premarker', 'postmarker', 'postmarker-cli-recovery',
          'migration68-repair-replay', 'postmarker-helper-tamper',
          'postmarker-config-tamper', 'postmarker-lsof-unavailable')
-RUNTIME_BLOCKER = ('The guarded synthetic runtime component exists in source but is unexecuted; '
-                   'component receipts cannot establish full qualification. Missing: an exact-origin '
+RUNTIME_BLOCKER = ('Synthetic runtime component receipts, including a component pass, '
+                   'cannot establish full qualification. Missing: an exact-origin '
                    'replay callable seam in the unmodified published executable, plus runtime '
                    'foreign/scope/archive refusal and in-flight restart receipts.')
 

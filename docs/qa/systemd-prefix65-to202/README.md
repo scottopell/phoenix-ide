@@ -15,9 +15,17 @@ candidate API but failed on synthetic model/provider contract defects; it did no
 pass the runtime component. Controller `556860053` in
 [run48004144427](https://github.com/scottopell/phoenix-ide/actions/runs/48004144427)
 passed discovery/first inference but failed continuation: the synthetic prior child
-had no persisted submit_result call. The candidate correctly refused it; component
-and full qualification remain false. Original evidence is retained under
-`receipts/runtime-556860053/`.
+had no persisted submit_result call. The candidate correctly refused it. Original
+evidence is retained under `receipts/runtime-556860053/`.
+
+Corrected controller `44648f33444a79d05bc06968c35427ac343a9bdb` in
+[run48009354116](https://github.com/scottopell/phoenix-ide/actions/runs/48009354116)
+passed all eight lifecycle cases and the synthetic runtime component: native
+successor continuation, delivered child result, stable durable identities and idle
+state after graceful reopen, with exactly three inference POSTs. Original archives,
+87 verified receipt hashes, exact source equality and independent audit limits are
+under `receipts/runtime-44648f334/`. Exact-controller ordinary CI48009574272
+succeeded. The workflow still intentionally fails its full-qualification gate.
 Exact-origin retry, in-flight restart settlement and foreign/scope/archive runtime
 refusals remain unverified regardless of the component result.
 These are qualification gaps, **not a runner-admission
