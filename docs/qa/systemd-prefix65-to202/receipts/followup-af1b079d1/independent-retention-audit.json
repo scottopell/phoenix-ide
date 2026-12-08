@@ -1,0 +1,25 @@
+{
+  "artifact_zip_digest_and_size_match": true,
+  "retained_runtime_files_match_original_zip": true,
+  "original_receipt_checksums_verified": 17,
+  "source_regular_files_match_exact_git_blobs": 26,
+  "source_controller": "af1b079d17393f1bff9661c285950e01c1002a55",
+  "source_archive_executed": false,
+  "source_tar": {
+    "members": 35,
+    "regular_files": 26,
+    "safe_relative_paths_only": true,
+    "no_links_or_special_members": true,
+    "no_duplicate_paths": true,
+    "extracted_or_executed": false
+  },
+  "inner_evidence_tar": {
+    "members": 197,
+    "regular_files": 133,
+    "safe_relative_paths_only": true,
+    "no_links_or_special_members": true,
+    "no_duplicate_paths": true,
+    "extracted_or_executed": false
+  },
+  "source_archive_matches_original_zip": true
+}

@@ -1,0 +1,10 @@
+{
+  "artifact_zip_digest_and_size_match": true,
+  "retained_runtime_files_match_original_zip": true,
+  "original_receipt_checksums_verified": 14,
+  "protected_source_archive_digest_and_size_match": true,
+  "source_regular_files_match_exact_git_blobs": 5613,
+  "source_controller": "9469d989029d4083be5f8c27911d0ee2bae259f4",
+  "source_archive_executed": false,
+  "source_archive_matches_original_zip": true
+}

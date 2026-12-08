@@ -1,0 +1,6 @@
+{
+  "server_local_path": "/Users/scottopell/dev/phoenix-ide/.phoenix/worktrees/6eecc360-b4e9-4674-b33e-851c2154b5c0/.phoenix/qa-evidence/runtime-9469d9890-controller-source.tar.gz",
+  "sha256": "644b36ee8660b50fa413e58bffca1d121be9ed99fa3f9644c4516ae3326753ed",
+  "size_bytes": 125070419,
+  "reason": "Original oversized source archive retained locally; not discarded or placed in build output."
+}
