@@ -8,10 +8,13 @@ records official identity/registry, with original publication receipts under
 at controller `f8aa3c73504c44c100f2f82b08ad8ccd1905afc4` passed all eight
 lifecycle cases using exact official bytes. Original execution receipts and
 independent audit scope/limitations are under `receipts/lifecycle-f8aa3c735/`.
-The final workflow step intentionally failed: authentic201 successor-runtime
-fixture/export, candidate reopen/provider journey, exact-origin retry and
-foreign/scope/archive refusal evidence are not integrated. This is missing harness
-coverage, **not a runner-admission blocker or a passing full qualification**.
+The final workflow step intentionally failed because full successor-runtime
+qualification was absent. The source now integrates a guarded genuine201 fixture
+export, candidate migration/provider/delivery/reopen component, and bounded
+runtime evidence transport; that integration has not yet executed in a guest.
+Exact-origin retry, in-flight restart settlement and foreign/scope/archive runtime
+refusal evidence remain absent. These are qualification gaps, **not a runner-admission
+blocker or a passing full qualification**.
 Separate restored-copy/on-host admission is also outstanding. No deployment,
 merge, release retry, Homelab or production-data access occurred. Historical201
 passes remain separate and do not transfer to RC39/202.
@@ -157,10 +160,53 @@ binding-absent and RC38-selector observations, not their historical evidence.
 `source-registry-verification.json` remains source-only evidence; it is not the
 release binding.
 
-Actual RC39 no-AVX CPU execution, authentic65→202 migration/data checks, real
-systemd/reboot/retained-CLI/controller qualification and successor-runtime
-reopen/delivery/refusal/retry evidence remain pending. Complete and independently
-review the genuine201 fixture provenance, runtime integration and hosted
-orchestration, select the exact controller/helper source, then retain new original
-candidate execution receipts. No such results may inherit the frozen201 pass.
-Separate final host admission is still required: **NO-GO for Homelab/deployment**.
+The retained `f8aa3c735` run verifies RC39 no-AVX CPU execution, synthetic65→202
+migration/data checks and eight systemd/reboot/recovery cases. It does not verify
+the new runtime component or the full successor-runtime journey. No such results
+may inherit the frozen201 pass. Separate final host admission is still required:
+**NO-GO for Homelab/deployment**.
+
+## Guarded runtime component and evidence boundary
+
+The runtime fixture uses the exact standalone synthetic65 database retained in
+successful lifecycle artifact `16131654519`, not the earlier incomplete WAL export
+and not a newly generated database relabelled as historical. Hosted preparation
+checks fresh artifact metadata, archive digest and three exact regular members
+before staging the database, its original manifest and historical predecessor.
+The archived source database is pinned to
+`b17ea67a296530ecb51818b04d98f79499a121abca2cc569a3bcd2bbb8494818`.
+See `receipts/runtime-source-f8aa3c735/` for the original manifest, fresh artifact
+metadata, and verification scope. Artifact expiry or identity changes fail closed.
+
+The separately pinned frozen201 executable is a fixture exporter only. In the
+networkless disposable guest it applies genuine migrations to201; the exact
+checked-in SQL adds only synthetic parent/successor/child rows. A Rust regression
+executes that SQL against the real201 schema, decodes all three Conversation
+values, checks the generated prior-run identity, then applies202 and checks the
+authority view. This is fixture/schema evidence, not published-asset runtime evidence.
+
+The component then runs the official RC39 executable, compares migration data,
+uses an allowlisted loopback-only synthetic provider, requires the native
+continuation result and exact durable final text, and checks stable identities
+and provider-request counts after graceful reopen. The migration comparison
+measures observable state preservation, not an independently observed zero-applied
+migration count. Bounded runtime archives are closed against the cutover report
+and revalidated by the host summary. All full-qualification flags remain false.
+
+Exact candidate source `259791e33667eccdebf741d3d3f7ffdf54b77a09` distinguishes
+same-origin retry (retained assistant-message ID plus tool-use ID) from startup
+settlement or a new chat. `ConversationRuntime::admit_sub_agent_continuation` and
+`handle_continue_request` own this internal native seam. The published CLI has no
+private command exposing it, and ordinary chat creates a new origin. A source-built
+Rust test could provide supplemental native-seam evidence, but cannot silently
+replace qualification of the unmodified published executable. The present component
+therefore makes no exact-origin replay claim. Fresh-origin foreign/scope/archive
+refusals and an interrupted in-flight restart also remain unverified.
+
+Local validation of the repaired source: the focused real Rust fixture regression
+passed; `./dev.py check --lanes devpy,spec-shape,cargo-fmt` passed all three lanes.
+Offline staging using the actual authenticated retained ZIP passed without executing
+any binary. Independent review found and then cleared the fresh-export/archived-pin
+mismatch. An earlier broad Rust lane failed on the since-fixed seed and timed out;
+that broad lane is not claimed green. Guest execution and normal CI must be tied to
+the new exact controller commit, not inherited from the earlier lifecycle run.

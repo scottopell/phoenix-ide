@@ -87,7 +87,13 @@ def configure(data):
                  HERE / 'fixture65.py', HERE / 'fixture65_close.py')
         for path in paths:
             legacy.secure(path)
-        return {str(path.name): binding.digest(path) for path in paths}
+        result = {str(path.name): binding.digest(path) for path in paths}
+        runtime = HERE / 'runtime-source'
+        extra = tuple(path for path in runtime.rglob('*') if path.is_file() and '__pycache__' not in path.parts)
+        for path in extra + (HERE / 'frozen201-provenance.json',):
+            legacy.secure(path)
+            result[str(path.relative_to(HERE))] = binding.digest(path)
+        return result
 
     def resume():
         legacy.guest_guard()
@@ -107,6 +113,20 @@ def configure(data):
 
     def finish(helper, state, manifest, result):
         binding.require('test_helper_provenance' not in state, 'identity-rebound helper is forbidden')
+        if state['case'] == 'cutover':
+            legacy.require(result == 'committed', 'runtime probe requires successful cutover')
+            inputs = Path(state['inputs'])
+            runtime_dir = inputs / 'runtime-source/docs/qa/systemd-prefix65-to202'
+            sys.path.insert(0, str(runtime_dir))
+            journey = module('published202_runtime_journey', runtime_dir / 'runtime_journey.py')
+            (Path('/tmp') / 'phoenix-runtime-synthetic').mkdir(mode=0o700, exist_ok=False)
+            provenance = json.loads((inputs / 'frozen201-provenance.json').read_text())
+            legacy.require(provenance['binary_sha256'] == binding.digest(inputs / 'frozen201-binary'),
+                           'fixture exporter transport digest mismatch')
+            state['runtime_component'] = journey.journey(
+                inputs / 'schema65.sqlite', inputs / 'frozen201-binary', inputs / 'candidate-binary',
+                legacy.ROOT / 'runtime', runtime_dir / 'runtime-plan.json', runtime_dir / 'release-binding.json')
+            legacy.require(state['runtime_component']['component_passed'], 'runtime component failed')
         state['published_release'] = data
         state['qualification'] = {'published_lifecycle': True, 'successor_runtime_delivery': False}
         state['scope'] = 'published target202 lifecycle; runtime successor delivery not qualified'

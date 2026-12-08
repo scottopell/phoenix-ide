@@ -1,0 +1,338 @@
+from contextlib import closing
+import hashlib
+import importlib.util
+import json
+import sqlite3
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+SCRIPT = Path(__file__).resolve().parents[2] / "docs/qa/systemd-prefix65-to202/runtime_guest.py"
+spec = importlib.util.spec_from_file_location("runtime_guest", SCRIPT)
+guest = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(guest)
+
+
+class RuntimeFixtureExporterTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name).resolve()
+        self.data_dir = self.root / "isolated"
+        self.plan = self.root / "plan.json"
+        self.plan_obj = {
+            "spawning_parent": "parent", "successor": "successor", "child": "child",
+            "prior_run": "prior-run", "instruction": "synthetic instruction",
+            "kickoff": "synthetic kickoff", "result": "synthetic result", "call_id": "continue-call",
+        }
+        self.plan.write_text(json.dumps(self.plan_obj))
+        self.seed = self.root / "seed.sql"
+        self.seed.write_text("""
+          INSERT INTO conversations (id, product_conversation_id, parent_conversation_id)
+            VALUES ('parent','product',NULL);
+          BEGIN;
+          PRAGMA defer_foreign_keys=ON;
+          INSERT INTO conversations (id, product_conversation_id, parent_conversation_id)
+            VALUES ('successor','product',NULL);
+          INSERT INTO conversations (id, product_conversation_id, parent_conversation_id)
+            VALUES ('child','product','parent');
+          UPDATE conversations SET continued_in_conv_id='successor' WHERE id='parent';
+          COMMIT;
+          INSERT INTO sub_agent_batches
+            (batch_id, parent_conversation_id, parallel_work_qualified, admitted_at_unix_micros)
+            VALUES ('prior-batch','parent',0,10);
+          INSERT INTO sub_agent_runs
+            (child_conversation_id, run_id, batch_id, ordinal, execution_authority,
+             max_turns, timeout_millis, terminal_cause, terminal_at_unix_micros,
+             parent_accepted_at_unix_micros)
+            VALUES ('child','prior-run','prior-batch',0,'read_only',5,1000,
+                    'submit_result',20,30);
+        """)
+        self.source_dir = self.root / "source65"
+        self.source_dir.mkdir()
+        self.source65 = self.source_dir / "schema65.sqlite"
+        self.prefix65 = [[v, f"migration_{v}"] for v in range(1, 66)]
+        with closing(sqlite3.connect(self.source65)) as db, db:
+            db.execute("CREATE TABLE _migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)")
+            db.executemany("INSERT INTO _migrations VALUES (?, ?)", self.prefix65)
+            db.execute("""CREATE TABLE conversations (
+                id TEXT PRIMARY KEY,
+                product_conversation_id TEXT NOT NULL,
+                parent_conversation_id TEXT REFERENCES conversations(id),
+                continued_in_conv_id TEXT REFERENCES conversations(id),
+                state TEXT NOT NULL DEFAULT '{}'
+            )""")
+            db.execute("""CREATE TABLE sub_agent_batches (
+                batch_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL REFERENCES conversations(id),
+                parallel_work_qualified INTEGER NOT NULL,
+                admitted_at_unix_micros INTEGER NOT NULL
+            )""")
+            db.execute("""CREATE TABLE sub_agent_runs (
+                child_conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),
+                run_id TEXT UNIQUE NOT NULL,
+                batch_id TEXT NOT NULL REFERENCES sub_agent_batches(batch_id),
+                ordinal INTEGER NOT NULL,
+                execution_authority TEXT NOT NULL,
+                max_turns INTEGER NOT NULL,
+                timeout_millis INTEGER NOT NULL,
+                terminal_cause TEXT,
+                terminal_at_unix_micros INTEGER,
+                parent_accepted_at_unix_micros INTEGER
+            )""")
+        self.source_manifest = self.source_dir / "manifest.json"
+        manifest = json.loads(guest.SOURCE65_MANIFEST.read_text())
+        manifest["database"] = {"file": self.source65.name, "sha256": guest.digest(self.source65),
+                                "ledger": [dict(version=v, name=n) for v, n in self.prefix65]}
+        self.source_manifest.write_text(json.dumps(manifest))
+        self.archived_manifest = self.root / "archived-manifest.json"
+        self.archived_manifest.write_text(json.dumps(manifest))
+        self.source_sha = guest.digest(self.source65)
+        self.binary = self.root / "frozen201"
+        self.binary.write_bytes(b"test-only pinned frozen201 fixture")
+        self.binary.chmod(0o700)
+        self.binding = self.root / "binding.json"
+        self.binding.write_text("{}")
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def fake_migrate(self, process_args, **kwargs):
+        self.assertEqual(process_args, [str(self.binary.resolve()), "--migrate-only"])
+        db_path = Path(kwargs["env"]["PHOENIX_DB_PATH"])
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.executemany("INSERT INTO _migrations VALUES (?, ?)",
+                           [(v, "conversation_access_plan" if v == 201 else f"migration_{v}")
+                            for v in range(66, 202) if v not in {99, 154, 157}])
+        return type("Completed", (), {"returncode": 0, "stdout": b"migration fixture", "stderr": b""})()
+
+    def approved(self):
+        ledger = [[v, "conversation_access_plan" if v == 201 else f"migration_{v}"]
+                  for v in range(1, 202) if v not in {99, 154, 157}]
+        return guest.FROZEN201_SHA256, {"ledger": ledger}, self.prefix65, ledger
+
+    def configure(self, mock_seed=True):
+        patches = [
+            patch.object(guest, "guest_guard"),
+            patch.object(guest, "approved_pins", side_effect=lambda _: self.approved()),
+            patch.object(guest, "FROZEN201_SHA256", guest.digest(self.binary)),
+            patch.object(guest.subprocess, "run", side_effect=self.fake_migrate),
+            patch.object(guest, "SOURCE65_SHA256", self.source_sha),
+            patch.object(guest, "SOURCE65_MANIFEST", self.archived_manifest),
+        ]
+        if mock_seed:
+            patches.append(patch.object(guest, "approved_seed", side_effect=lambda path: path.read_bytes()))
+        mocks = []
+        for p in patches:
+            mocks.append(p.start())
+            self.addCleanup(p.stop)
+        return mocks[3]
+
+    def test_guard_precedes_only_exact_frozen201_migration_only_subprocess(self):
+        process_mock = self.configure()
+        order = []
+        guest.guest_guard.side_effect = lambda: order.append("guard")
+        process_mock.side_effect = lambda *a, **kw: (order.append("process") or self.fake_migrate(*a, **kw))
+        guest.export_fixture(self.source65, self.binary, self.data_dir,
+                             self.plan, self.seed, self.binding)
+        self.assertEqual(order, ["guard", "process"])
+        self.assertEqual(process_mock.call_args_list[0].args[0], [str(self.binary.resolve()), "--migrate-only"])
+
+    def test_failed_guard_precedes_seed_read_or_any_process(self):
+        process = self.configure()
+        guest.guest_guard.side_effect = RuntimeError("not an authorized guest")
+        with self.assertRaisesRegex(RuntimeError, "not an authorized guest"):
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, self.binding)
+        guest.approved_seed.assert_not_called()
+        guest.approved_pins.assert_not_called()
+        process.assert_not_called()
+        self.assertFalse(self.data_dir.exists())
+
+    def test_export_receipt_and_marker_are_bound_to_private_outputs(self):
+        self.configure()
+        result = guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                      self.plan, self.seed, self.binding)
+        receipt = self.data_dir / "synthetic-fixture-receipt.json"
+        marker = self.data_dir / ".phoenix-runtime-probe-isolated"
+        database = self.data_dir / "runtime.sqlite"
+        backup = self.data_dir / "runtime201-before-fixture-seed.sqlite"
+        self.assertEqual(result["format"], "phoenix-synthetic-runtime-fixture-v1")
+        self.assertEqual(result["genuine201"]["binary_sha256"], guest.digest(self.binary))
+        self.assertNotIn("source_commit", result["schema65"])
+        self.assertEqual(result["ledger"][-1], [201, "conversation_access_plan"])
+        self.assertEqual(json.loads(marker.read_text())["receipt_sha256"], guest.digest(receipt))
+        self.assertEqual(json.loads(receipt.read_text())["database"], str(database))
+        for path in (receipt, marker, database, backup):
+            self.assertEqual(path.stat().st_mode & 0o777, 0o600)
+        self.assertEqual(guest.ledger(database), guest.ledger(backup))
+
+    def test_refuses_non_pinned_binary_before_migration(self):
+        self.configure()
+        self.binary.write_bytes(b"candidate202 impostor")
+        with self.assertRaisesRegex(RuntimeError, "exact frozen201 artifact"):
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, self.binding)
+        self.assertFalse(self.data_dir.exists())
+
+    def test_rejects_source65_digest_mismatch_before_subprocess(self):
+        process_mock = self.configure()
+        self.source65.write_bytes(self.source65.read_bytes() + b"tampered")
+        with self.assertRaisesRegex(RuntimeError, "source65 digest/ledger mismatch"):
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, self.binding)
+        process_mock.assert_not_called()
+        self.assertFalse(self.data_dir.exists())
+
+    def test_relabelled_populated_source_is_rejected_before_migration_or_output(self):
+        process = self.configure()
+        with closing(sqlite3.connect(self.source65)) as db, db:
+            db.execute("INSERT INTO conversations(id,product_conversation_id,state) "
+                       "VALUES ('private-conversation','private-product','private user data')")
+        manifest = json.loads(self.source_manifest.read_text())
+        manifest["database"]["sha256"] = guest.digest(self.source65)
+        manifest["synthetic_fixture"] = True
+        self.source_manifest.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(RuntimeError, "exact archived synthetic export required"):
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, self.binding)
+        process.assert_not_called()
+        self.assertFalse(self.data_dir.exists())
+
+    def test_source_sidecars_are_rejected_before_migration(self):
+        process = self.configure()
+        for suffix in ("-wal", "-shm", "-journal"):
+            with self.subTest(suffix=suffix):
+                sidecar = self.source65.with_name(self.source65.name + suffix)
+                sidecar.write_bytes(b"unapproved source sidecar")
+                try:
+                    with self.assertRaisesRegex(RuntimeError, "without sidecars"):
+                        guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                             self.plan, self.seed, self.binding)
+                    process.assert_not_called()
+                    self.assertFalse(self.data_dir.exists())
+                finally:
+                    sidecar.unlink()
+
+    def test_staged_provenance_must_match_archived_fixture_sources(self):
+        process = self.configure()
+        manifest = json.loads(self.source_manifest.read_text())
+        manifest["fixture_source_sha256"]["fixture65.py"] = "unreviewed"
+        self.source_manifest.write_text(json.dumps(manifest))
+        with self.assertRaisesRegex(RuntimeError, "staged synthetic provenance required"):
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, self.binding)
+        process.assert_not_called()
+        self.assertFalse(self.data_dir.exists())
+
+    def test_archived_synthetic_source_pin_matches_checked_in_receipt(self):
+        archived = json.loads(guest.SOURCE65_MANIFEST.read_text())
+        self.assertEqual(archived["database"]["sha256"], guest.SOURCE65_SHA256)
+        self.assertTrue(archived["synthetic_fixture"])
+        self.assertEqual(archived["releases"]["phoenix_ide_old"]["sha256"], guest.SCHEMA65_SHA256)
+
+    def test_checked_in_sql_is_passed_without_outer_transaction(self):
+        payload = guest.approved_seed(SCRIPT.with_name("runtime_fixture.sql"))
+        sql = payload.decode("utf-8")
+        self.assertIn("BEGIN;\nPRAGMA defer_foreign_keys = ON;", sql)
+        self.assertIn("COMMIT;", sql)
+        connection = MagicMock()
+        connection.in_transaction = False
+        with patch.object(guest.sqlite3, "connect", return_value=connection):
+            guest.apply_seed(self.source65, sql)
+        connection.execute.assert_called_once_with("PRAGMA foreign_keys=ON")
+        connection.executescript.assert_called_once_with(sql)
+        connection.close.assert_called_once_with()
+
+    def test_sqlite_backup_copies_wal_contents_and_closes_connections(self):
+        source = self.root / "wal-source.sqlite"
+        destination = self.root / "wal-copy.sqlite"
+        with closing(sqlite3.connect(source)) as db:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.execute("CREATE TABLE items(value TEXT NOT NULL)")
+            db.execute("INSERT INTO items VALUES ('committed in WAL')")
+            db.commit()
+            self.assertTrue(source.with_name(source.name + "-wal").exists())
+            connections, tracking = self.track_connections()
+            with tracking:
+                guest.sqlite_backup(source, destination)
+            self.assertEqual(len(connections), 2)
+            self.assert_closed(connections)
+        with closing(sqlite3.connect(destination)) as db:
+            self.assertEqual(db.execute("SELECT value FROM items").fetchone()[0], "committed in WAL")
+            self.assertEqual(db.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+
+    def track_connections(self):
+        connections = []
+        connect = sqlite3.connect
+
+        def tracked(*args, **kwargs):
+            db = connect(*args, **kwargs)
+            connections.append(db)
+            return db
+
+        return connections, patch.object(guest.sqlite3, "connect", side_effect=tracked)
+
+    def assert_closed(self, connections):
+        self.assertTrue(connections)
+        for db in connections:
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed database"):
+                db.execute("SELECT 1")
+
+    def test_export_closes_all_connections(self):
+        self.configure()
+        connections, tracking = self.track_connections()
+        with tracking:
+            guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                 self.plan, self.seed, self.binding)
+        self.assert_closed(connections)
+
+    def test_readers_close_on_validation_errors(self):
+        for reader, error in ((lambda: guest.ledger(self.binary), sqlite3.DatabaseError),
+                              (lambda: guest.validate_seed(self.source65, self.plan_obj), RuntimeError)):
+            connections, tracking = self.track_connections()
+            with tracking, self.assertRaises(error):
+                reader()
+            self.assert_closed(connections)
+
+    def test_approved_seed_is_exact_checked_in_bytes(self):
+        payload = SCRIPT.with_name("runtime_fixture.sql").read_bytes()
+        self.assertEqual(hashlib.sha256(payload).hexdigest(), guest.SEED_SQL_SHA256)
+        self.seed.write_bytes(payload)
+        with patch.object(Path, "read_bytes", autospec=True, return_value=payload) as read:
+            self.assertEqual(guest.approved_seed(self.seed), payload)
+        read.assert_called_once_with(self.seed)
+
+    def test_export_uses_and_hashes_the_same_seed_bytes_even_if_file_changes(self):
+        self.configure()
+        payload = self.seed.read_bytes()
+
+        def approve(path):
+            path.write_text("ATTACH DATABASE '/unapproved' AS other;")
+            return payload
+
+        guest.approved_seed.side_effect = approve
+        result = guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                      self.plan, self.seed, self.binding)
+        guest.approved_seed.assert_called_once_with(self.seed)
+        self.assertEqual(result["fixture"]["seed_sql_sha256"], hashlib.sha256(payload).hexdigest())
+
+    def test_rejects_unapproved_sql_before_subprocess_or_writes(self):
+        process = self.configure(mock_seed=False)
+        outside = self.root / "outside.sqlite"
+        for sql in ("DELETE FROM _migrations;", f"ATTACH DATABASE '{outside}' AS other;",
+                    SCRIPT.with_name("runtime_fixture.sql").read_text() + "\n-- modified"):
+            with self.subTest(sql=sql):
+                self.seed.write_text(sql)
+                before = {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()}
+                with self.assertRaisesRegex(RuntimeError, "exact checked-in runtime_fixture.sql"):
+                    guest.export_fixture(self.source65, self.binary, self.data_dir,
+                                         self.plan, self.seed, self.binding)
+                process.assert_not_called()
+                self.assertFalse(self.data_dir.exists())
+                self.assertFalse(outside.exists())
+                self.assertEqual(before, {p: p.read_bytes() for p in self.root.rglob("*") if p.is_file()})
+
+
+if __name__ == "__main__":
+    unittest.main()

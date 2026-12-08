@@ -3,6 +3,7 @@
 Small SQLite stand-ins below test verifier rejection/encoding, NOT migrations or
 runtime delivery. They deliberately are not authentic201 exports or receipts.
 """
+from contextlib import closing
 import importlib.util
 import hashlib
 import json
@@ -223,7 +224,7 @@ class SnapshotTests(unittest.TestCase):
     def test_exact_ledger_and_lossless_rows_and_readonly(self):
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'special?#.sqlite'
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.executescript('CREATE TABLE _migrations(version INTEGER,name TEXT); CREATE TABLE t(x BLOB,y TEXT);')
                 db.execute('INSERT INTO t VALUES (?,?)', (b'\x00\xff', 'text'))
             before_bytes = path.read_bytes()
@@ -240,11 +241,11 @@ class SnapshotTests(unittest.TestCase):
         # Empty approved list intentionally tests comparison logic only.
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'standin.sqlite'
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.executescript('CREATE TABLE _migrations(version INTEGER,name TEXT); CREATE TABLE t(x TEXT);')
             before = probe.snapshot(path, [])
             self.assertEqual(probe.compare_migration(path, before, [])['tables'], before['tables'])
-            with sqlite3.connect(path) as db:
+            with closing(sqlite3.connect(path)) as db, db:
                 db.execute("INSERT INTO t VALUES ('changed')")
             with self.assertRaisesRegex(RuntimeError, 'persisted rows'):
                 probe.compare_migration(path, before, [])

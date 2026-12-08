@@ -6,6 +6,7 @@ on:
 
 permissions:
   contents: read
+  actions: read
 
 concurrency:
   group: qualify-published-systemd202
@@ -34,7 +35,11 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 docs/qa/systemd-prefix65-to202/hosted.py download "$RUNNER_TEMP/published202-candidate"
-      - name: Export populated historical65 fixture using frozen v0.12.0 predecessor
+      - name: Stage exact frozen201 fixture exporter with fresh artifact provenance
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 docs/qa/systemd-prefix65-to202/hosted.py fixture-exporter "$RUNNER_TEMP/published202-candidate"
+      - name: Stage authenticated standalone synthetic65 fixture from retained lifecycle artifact
         env:
           GH_TOKEN: ${{ github.token }}
         run: python3 docs/qa/systemd-prefix65-to202/hosted.py fixtures "$RUNNER_TEMP/published202-input"
@@ -67,6 +72,10 @@ jobs:
             ${{ runner.temp }}/published202-source.sha256
             ${{ runner.temp }}/published202-input/
             ${{ runner.temp }}/published202-candidate/SHA256SUMS
+            ${{ runner.temp }}/published202-candidate/frozen201-provenance.json
+            ${{ runner.temp }}/published202-candidate/frozen201-receipts/*.json
+            ${{ runner.temp }}/published202-candidate/frozen201-receipts/*.txt
+            ${{ runner.temp }}/published202-candidate/frozen201-receipts/artifact.zip
             docs/qa/systemd-prefix65-to202/release-binding.json
           if-no-files-found: warn
           retention-days: 14

@@ -1,5 +1,11 @@
 """Offline adapter tests. Synthetic identities below are never release bindings."""
+from contextlib import closing
 import copy
+import base64
+import hashlib
+import io
+import pathlib
+import tarfile
 import importlib.util
 import json
 from pathlib import Path
@@ -9,7 +15,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPTS = ROOT / 'docs/qa/systemd-prefix65-to202'
@@ -108,6 +114,7 @@ class HostSourceClosureTests(unittest.TestCase):
         self.expected = {}
         for name in transport.RECIPE_FILES:
             staged = self.path / name
+            staged.parent.mkdir(parents=True, exist_ok=True)
             staged.write_bytes(('synthetic staged source: ' + name).encode())
             self.expected[name] = binding.digest(staged)
         (self.path / 'payload.sha256').write_text(''.join(
@@ -164,6 +171,132 @@ class HostSourceClosureTests(unittest.TestCase):
             self.verify()
 
 
+class RuntimeArchiveTests(unittest.TestCase):
+    def setUp(self):
+        self.directory = tempfile.TemporaryDirectory()
+        self.addCleanup(self.directory.cleanup)
+        self.path = Path(self.directory.name)
+        self.component = {'component_passed': True, 'scope': 'synthetic component only'}
+        self.report = {'runtime_component': self.component}
+        rendered = transport.render(synthetic_binding())
+        start = rendered.index('# BEGIN runtime archive verification\n')
+        end = rendered.index('# END runtime archive verification\n', start)
+        self.check = rendered[start:end]
+
+    def frame(self, members=None):
+        buffer = io.BytesIO()
+        if members is None:
+            members = [('runtime-journey-evidence.json', json.dumps(self.component).encode())]
+        with tarfile.open(fileobj=buffer, mode='w:gz') as archive:
+            for name, value in members:
+                member = tarfile.TarInfo(name)
+                if value is None:
+                    member.type = tarfile.SYMTYPE
+                    member.linkname = '/outside'
+                    archive.addfile(member)
+                else:
+                    member.size = len(value)
+                    archive.addfile(member, io.BytesIO(value))
+        payload = buffer.getvalue()
+        return 'PHOENIX_RUNTIME_ARCHIVE=' + hashlib.sha256(payload).hexdigest() + ':' + base64.b64encode(payload).decode()
+
+    def verify(self, lines, case='cutover', report=None):
+        exec(self.check, {'lines': lines, 'case': case, 'path': self.path,
+                         'report': self.report if report is None else report,
+                         'json': json, 'pathlib': pathlib})
+
+    def test_archive_digest_and_component_are_bound_without_extraction(self):
+        frame = self.frame()
+        self.verify([frame])
+        archive = self.path / 'runtime-evidence.tar.gz'
+        self.assertEqual(binding.digest(archive), self.report['runtime_archive_sha256'])
+        self.assertFalse((self.path / 'runtime-journey-evidence.json').exists())
+
+    def test_cutover_requires_exactly_one_archive_other_cases_require_none(self):
+        frame = self.frame()
+        legacy = guest.configure(synthetic_binding())
+        for case in legacy.CASES:
+            with self.subTest(case=case):
+                if case == 'cutover':
+                    for lines in ([], [frame, frame]):
+                        with self.assertRaisesRegex(AssertionError, 'evidence frame'):
+                            self.verify(lines)
+                else:
+                    self.verify([], case, {})
+                    with self.assertRaisesRegex(AssertionError, 'evidence frame'):
+                        self.verify([frame], case, {})
+                    with self.assertRaisesRegex(AssertionError, 'unexpected runtime component'):
+                        self.verify([], case)
+
+    def test_tampered_digest_missing_component_and_report_mismatch_refused(self):
+        frame = self.frame()
+        forged = 'PHOENIX_RUNTIME_ARCHIVE=' + '0' * 64 + ':' + frame.split(':', 1)[1]
+        for lines, message in (([forged], 'digest mismatch'),
+                               ([self.frame([])], 'missing or failed'),
+                               ([self.frame([('runtime-journey-evidence.json', b'{"component_passed": false}')])], 'missing or failed')):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self.verify(lines)
+        with self.assertRaisesRegex(AssertionError, 'differs from report'):
+            self.verify([frame], report={'runtime_component': dict(self.component, extra=True)})
+        self.assertFalse((self.path / 'runtime-evidence.tar.gz').exists())
+
+    def test_unsafe_duplicate_and_oversized_members_refused(self):
+        for members, message in (([('../outside', b'')], 'unsafe'),
+                                 ([('/outside', b'')], 'unsafe'),
+                                 ([('link', None)], 'member type'),
+                                 ([('same', b''), ('same', b'')], 'duplicate'),
+                                 ([('runtime-journey-evidence.json', b' ' * (1024 * 1024 + 1))], 'invalid runtime component')):
+            with self.subTest(message=message):
+                with self.assertRaisesRegex(AssertionError, message):
+                    self.verify([self.frame(members)])
+        self.assertFalse((self.path / 'outside').exists())
+        with self.assertRaisesRegex(AssertionError, 'encoded size exceeds'):
+            self.verify(['PHOENIX_RUNTIME_ARCHIVE=' + '0' * 64 + ':' + 'A' * (4 * ((16 * 1024 * 1024 + 2) // 3) + 1)])
+
+
+class FinishWrapperTests(unittest.TestCase):
+    def test_real_configured_finish_loads_journey_and_keeps_qualification_false(self):
+        legacy = guest.module('offline_finish_legacy', guest.historical('guest_lifecycle.py'))
+        terminal = Mock(return_value='offline terminal finish')
+        legacy.finish = terminal
+        component = {'component_passed': True, 'scope': 'synthetic component only'}
+        journey = SimpleNamespace(journey=Mock(return_value=component))
+        with tempfile.TemporaryDirectory() as directory:
+            inputs = Path(directory)
+            (inputs / 'frozen201-binary').write_bytes(b'synthetic frozen exporter')
+            (inputs / 'frozen201-provenance.json').write_text(json.dumps(
+                {'binary_sha256': binding.digest(inputs / 'frozen201-binary')}))
+            helper_path = inputs / 'helper.py'
+            helper_path.write_bytes(b'synthetic production helper')
+            manifest = SimpleNamespace(controller_helper=SimpleNamespace(path=helper_path))
+            with patch.object(guest, 'module', side_effect=[legacy, journey]) as loader:
+                configured = guest.configure(synthetic_binding())
+                state = {'case': 'cutover', 'inputs': str(inputs)}
+                with patch.object(Path, 'mkdir') as mkdir, patch.object(sys, 'path', list(sys.path)):
+                    self.assertEqual(configured.finish(None, state, manifest, 'committed'),
+                                     'offline terminal finish')
+                mkdir.assert_called_once_with(mode=0o700, exist_ok=False)
+                runtime = inputs / 'runtime-source/docs/qa/systemd-prefix65-to202'
+                self.assertEqual(loader.call_args.args,
+                                 ('published202_runtime_journey', runtime / 'runtime_journey.py'))
+                journey.journey.assert_called_once_with(inputs / 'schema65.sqlite',
+                    inputs / 'frozen201-binary', inputs / 'candidate-binary', legacy.ROOT / 'runtime',
+                    runtime / 'runtime-plan.json', runtime / 'release-binding.json')
+                terminal.assert_called_once_with(None, state, manifest, 'committed')
+                self.assertIs(state['runtime_component'], component)
+                self.assertFalse(state['qualification']['successor_runtime_delivery'])
+            journey.journey.reset_mock()
+            for case in legacy.CASES:
+                if case == 'cutover':
+                    continue
+                state = {'case': case, 'helper_sha256': binding.digest(helper_path)}
+                configured.finish(None, state, manifest, 'offline-result')
+                self.assertNotIn('runtime_component', state)
+                self.assertFalse(state['qualification']['successor_runtime_delivery'])
+            journey.journey.assert_not_called()
+
+
 class ReuseTests(unittest.TestCase):
     def test_manifest_adapter_reads202_only_without_helper_mutation(self):
         helper = SimpleNamespace(PUBLISHED_SCHEMA65_TO202_MODE=binding.MODE,
@@ -204,6 +337,14 @@ class ReuseTests(unittest.TestCase):
         self.assertIn('range(1, 203)', rendered)
         self.assertIn("cli.get('helper_sha256') == source_helper_sha256", rendered)
 
+    def test_runtime_stages_historical_semantic_receipt(self):
+        receipt = 'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt'
+        self.assertIn(receipt, transport.RUNTIME_FILES)
+        self.assertTrue((ROOT / receipt).is_file())
+        self.assertIn('runtime-source/' + receipt, transport.RECIPE_FILES)
+        rendered = transport.render(synthetic_binding())
+        self.assertIn('"$payload/runtime-source/' + receipt + '"', rendered)
+
     def test_transport_drift_is_a_hard_failure(self):
         with self.assertRaisesRegex(RuntimeError, 'anchor drift'):
             transport.replace_once('same same', 'same', 'new')
@@ -226,7 +367,7 @@ class ReuseTests(unittest.TestCase):
                 f'Migration {{ version: {v}, name: "{n}" }},\n' for v, n in data['ledger']) + '\n];')
             data['registry_sha256'] = binding.digest(registry)
             database = inputs / 'schema65.sqlite'
-            with sqlite3.connect(database) as db:
+            with closing(sqlite3.connect(database)) as db, db:
                 db.execute('CREATE TABLE _migrations(version INTEGER PRIMARY KEY, name TEXT NOT NULL)')
                 db.executemany('INSERT INTO _migrations VALUES (?, ?)', data['ledger'][:65])
             exported = dict(format='phoenix-prefix65-guest-input-v1', synthetic_fixture=True,

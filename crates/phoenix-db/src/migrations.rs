@@ -13964,6 +13964,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn published202_runtime_fixture_uses_real_201_schema_and_decodes() {
+        let db = crate::Database::open_in_memory_prefix_for_test(201)
+            .await
+            .unwrap();
+        let seed = include_str!("../../../docs/qa/systemd-prefix65-to202/runtime_fixture.sql");
+        assert!(!seed.contains("_migrations"));
+        sqlx::raw_sql(seed).execute(db.pool()).await.unwrap();
+        for id in [
+            "synthetic-runtime-parent",
+            "synthetic-runtime-successor",
+            "synthetic-runtime-child",
+        ] {
+            let conversation = db.get_conversation(id).await.unwrap();
+            assert_eq!(conversation.id, id);
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT MAX(version) FROM _migrations")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            201
+        );
+        let plan: serde_json::Value = serde_json::from_str(include_str!(
+            "../../../docs/qa/systemd-prefix65-to202/runtime-plan.json"
+        ))
+        .unwrap();
+        let prior_run: String =
+            sqlx::query_scalar("SELECT run_id FROM sub_agent_runs WHERE child_conversation_id = ?")
+                .bind(plan["child"].as_str().unwrap())
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(prior_run, plan["prior_run"].as_str().unwrap());
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        for id in [
+            "synthetic-runtime-parent",
+            "synthetic-runtime-successor",
+            "synthetic-runtime-child",
+        ] {
+            assert_eq!(db.get_conversation(id).await.unwrap().id, id);
+        }
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sub_agent_continuation_parents \
+                 WHERE parent_conversation_id='synthetic-runtime-successor'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            1
+        );
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn migration_202_preserves_201_runs_and_admits_successor_parent() {
         use phoenix_core::domain::sm_state::ConvState;
