@@ -14,6 +14,7 @@ import os
 from pathlib import Path
 import sys
 import threading
+from urllib.error import HTTPError
 from urllib.request import Request, build_opener, ProxyHandler
 
 import binding
@@ -23,6 +24,17 @@ import runtime_probe as probe
 
 HERE = Path(__file__).resolve().parent
 require = probe.require
+
+
+def prepare_synthetic_cwd(database, plan):
+    expected = '/tmp/phoenix-runtime-synthetic'
+    with probe.read_db(database) as db:
+        for transcript in (plan['spawning_parent'], plan['successor'], plan['child']):
+            row = db.execute('SELECT s.cwd FROM conversations c JOIN work_scopes s ON s.id=c.work_scope_id WHERE c.id=?',
+                             (transcript,)).fetchone()
+            require(row is not None and row['cwd'] == expected,
+                    'fixture cwd differs from the bounded synthetic directory')
+    Path(expected).mkdir(parents=True, exist_ok=True)
 
 
 def dispatched_nonterminal(database, plan):
@@ -44,9 +56,14 @@ def post_chat(url, conversation, message_id, text, timeout=10):
     payload = {'message_id': message_id, 'text': text, 'images': []}
     request = Request(url.rstrip('/') + '/api/conversations/' + conversation + '/chat',
                       data=json.dumps(payload).encode(), headers={'Content-Type': 'application/json'}, method='POST')
-    with build_opener(ProxyHandler({})).open(request, timeout=timeout) as response:
-        require(200 <= response.status < 300, 'ordinary chat request rejected at HTTP boundary')
-        return response.read(4096).decode('utf-8', errors='replace')
+    try:
+        with build_opener(ProxyHandler({}), probe.NoRedirect()).open(request, timeout=timeout) as response:
+            require(200 <= response.status < 300, 'ordinary chat request rejected at HTTP boundary')
+            return response.read(4096).decode('utf-8', errors='replace')
+    except HTTPError as error:
+        with error:
+            diagnostic = error.read(4096).decode('utf-8', errors='replace')
+        raise RuntimeError(f'ordinary chat rejected: HTTP {error.code}; response={diagnostic!r}') from error
 
 
 # Direct guest runner; no full qualification claim.
@@ -229,6 +246,7 @@ def run_case(source65, frozen201, candidate, root, plan_path, binding_path, mode
                                                 HERE / 'runtime_fixture.sql', binding_path)
         database = data_dir / 'runtime.sqlite'
         setup_variant(database, plan, mode)
+        prepare_synthetic_cwd(database, plan)
         provider_port, api_port = (19081, 19082)
         env = journey.environment(data_dir, provider_port, api_port)
         migrated = journey.start([str(candidate), '--migrate-only'], data_dir, env, 'candidate-migrate', children, report)

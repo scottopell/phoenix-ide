@@ -123,12 +123,40 @@ class FollowupTests(unittest.TestCase):
                 out.close()
                 plan = dict(self.plan)
                 followup.setup_variant(path, plan, mode)
+                with mock.patch.object(followup.Path, 'mkdir') as mkdir:
+                    followup.prepare_synthetic_cwd(path, plan)
+                    mkdir.assert_called_once_with(parents=True, exist_ok=True)
                 with sqlite3.connect(path) as db:
                     self.assertEqual(db.execute('PRAGMA foreign_key_check').fetchall(), [])
                     self.assertEqual(db.execute('SELECT COUNT(*) FROM sub_agent_continuation_parents WHERE parent_conversation_id=? AND child_conversation_id=?',
                                                 (plan['successor'], plan['child'])).fetchone()[0], 0)
         finally:
             src.close()
+
+    def test_synthetic_cwd_guard_rejects_arbitrary_path_before_creation(self):
+        import sqlite3
+        path = self.root / 'invalid.sqlite'
+        with sqlite3.connect(path) as db:
+            db.execute('CREATE TABLE conversations (id TEXT PRIMARY KEY, work_scope_id TEXT NOT NULL)')
+            db.execute('CREATE TABLE work_scopes (id TEXT PRIMARY KEY, cwd TEXT NOT NULL)')
+            db.execute("INSERT INTO work_scopes VALUES ('scope', '/arbitrary/path')")
+            db.executemany('INSERT INTO conversations VALUES (?, ?)',
+                           [(self.plan[key], 'scope')
+                            for key in ('spawning_parent', 'successor', 'child')])
+        with mock.patch.object(followup.Path, 'mkdir') as mkdir:
+            with self.assertRaisesRegex(RuntimeError, 'fixture cwd differs'):
+                followup.prepare_synthetic_cwd(path, self.plan)
+            mkdir.assert_not_called()
+
+    def test_chat_failure_retains_bounded_response_diagnostic(self):
+        import io
+        from urllib.error import HTTPError
+        error = HTTPError('http://localhost/chat', 400, 'Bad Request', {},
+                          io.BytesIO(b'cwd path does not exist'))
+        with mock.patch.object(followup, 'build_opener') as opener:
+            opener.return_value.open.side_effect = error
+            with self.assertRaisesRegex(RuntimeError, '400.*cwd path does not exist'):
+                followup.post_chat('http://localhost', 'conversation', 'message', 'hello')
 
     def test_wrong_candidate_rejected_before_export_or_runtime(self):
         args = ['runtime_followup.py', '--source65', 'unused', '--frozen201', 'unused',
