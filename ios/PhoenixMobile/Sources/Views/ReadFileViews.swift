@@ -106,7 +106,7 @@ struct ReadFileResultCard: View {
                                     .foregroundStyle(.tertiary)
                                     .frame(width: CGFloat(digits) * 8, alignment: .trailing)
                                 Text(line.text.isEmpty ? " " : line.text)
-                                    .textSelection(.enabled)
+                                    .toolTextSelectable()
                             }
                             .font(.caption.monospaced())
                             .padding(.horizontal, 6)
@@ -159,15 +159,7 @@ struct ReadFileResultCard: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
             if !text.lines.isEmpty {
-                Button {
-                    Clipboard.pasteboard.string = text.contents
-                } label: {
-                    Image(systemName: "doc.on.doc")
-                        .frame(minWidth: 44, minHeight: 44)
-                }
-                .buttonStyle(.borderless)
-                .accessibilityLabel("Copy the lines read")
-                .accessibilityIdentifier("tool.readFile.copy")
+                ToolCopyButton(label: "Copy the lines read", text: text.contents)
             }
         }
     }
