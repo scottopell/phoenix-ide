@@ -6,6 +6,11 @@ pub(crate) fn isolate(command: &mut tokio::process::Command) {
     command.process_group(0);
 }
 
+/// Kill the unreaped child's whole process group now.
+pub(crate) fn kill_group(child: &tokio::process::Child) {
+    drop(GroupKillOnDrop::new(child));
+}
+
 /// Kills the child's whole process group when dropped, unless disarmed after
 /// the child was reaped. While the leader is unreaped its group ID cannot be
 /// reused, so the kill can only reach processes this child started.

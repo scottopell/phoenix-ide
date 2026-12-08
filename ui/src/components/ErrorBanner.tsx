@@ -212,7 +212,9 @@ export function ErrorBanner({ message, error, onRetry, onDismiss, conversationId
   // A user's own check click may follow an earlier plan switch, so only an
   // earlier retry from this banner suppresses it.
   const retryAfterCheck = () => {
-    if (!retriedRef.current) handleRetry();
+    if (retriedRef.current) return false;
+    handleRetry();
+    return true;
   };
   const recheckPlan = canUserResume && errorKind === 'connectivity_unavailable' ? accessPlan?.name : undefined;
 

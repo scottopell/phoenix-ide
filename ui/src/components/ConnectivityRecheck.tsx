@@ -10,8 +10,8 @@ interface ConnectivityRecheckProps {
   plan: string;
   /** Automatic resume; the caller owns the once-only and user-acted guards. */
   onResume: () => void;
-  /** Resume after the user's own click on the check button. */
-  onRetryNow: () => void;
+  /** Resume after the user's own click; false when this banner already retried. */
+  onRetryNow: () => boolean;
   /** True once the user acted on the banner, so checking must stop. */
   isStale: () => boolean;
 }
@@ -43,6 +43,9 @@ export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale }: Con
   const [restored, setRestored] = useState(false);
   const [checking, setChecking] = useState(false);
   const [hidden, setHidden] = useState(false);
+  // Outcome of the user's last click, announced to assistive tech.
+  const [manualOutcome, setManualOutcome] = useState('');
+  const [reachableUnsent, setReachableUnsent] = useState(false);
   const onResumeRef = useRef(onResume);
   const onRetryNowRef = useRef(onRetryNow);
   const isStaleRef = useRef(isStale);
@@ -126,12 +129,16 @@ export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale }: Con
     if (!mountedRef.current) return;
     setChecking(false);
     if (result.status === 'reachable') {
-      onRetryNowRef.current();
+      if (!onRetryNowRef.current()) {
+        setReachableUnsent(true);
+        setManualOutcome('Plan is reachable. Use Retry to continue.');
+      }
     } else if (uncheckable(result)) {
       stoppedRef.current = true;
       setHidden(true);
     } else {
       record(result);
+      setManualOutcome(result.status === 'unreachable' ? 'Plan is still unreachable.' : 'Connection check failed.');
     }
   };
 
@@ -148,7 +155,12 @@ export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale }: Con
         {checking ? 'Checking connection…' : 'Check connection & retry'}
       </button>
       <span className="connectivity-recheck__status">
-        {!restored && last && (
+        {reachableUnsent && (
+          <span>
+            <span className="connectivity-recheck__ok" aria-hidden="true">✓</span> Reachable · use Retry
+          </span>
+        )}
+        {!restored && !reachableUnsent && last && (
           <span>
             <span className="connectivity-recheck__fail" aria-hidden="true">✗</span>{' '}
             {last.kind === 'unreachable' ? 'Still unreachable' : 'Check failed'} · checked {last.at}
@@ -169,6 +181,7 @@ export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale }: Con
           )}
         </span>
       </span>
+      <span className="connectivity-recheck__announce" role="status">{manualOutcome}</span>
     </div>
   );
 }

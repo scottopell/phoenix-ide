@@ -483,6 +483,18 @@ describe('ErrorBanner connectivity re-check', () => {
     expect(onRetry).toHaveBeenCalledOnce();
   });
 
+  it('a manual check reports reachability instead of retrying twice', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    fireEvent.click(screen.getByRole('button', { name: /Retry — sends/ }));
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Check connection & retry' }));
+    });
+    expect(onRetry).toHaveBeenCalledOnce();
+    expect(screen.getByText(/Reachable · use Retry/)).toBeInTheDocument();
+    expect(screen.getByText('Plan is reachable. Use Retry to continue.')).toBeInTheDocument();
+  });
+
   it('hides the check when the plan no longer exists', async () => {
     checkPlanConnectivity.mockRejectedValue(new NotFoundError('gone'));
     renderConnectivityBanner();

@@ -25,6 +25,11 @@ export function CodexLoginPanel({ onDismiss, onSignedIn }: CodexLoginPanelProps)
   useEffect(() => {
     onSignedInRef.current = onSignedIn;
   }, [onSignedIn]);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [preflight, setPreflight] = useState<CodexLoginPreflight | null>(null);
   const [mode, setMode] = useState<Mode>('choose');
   const [error, setError] = useState<string | null>(null);
@@ -50,10 +55,13 @@ export function CodexLoginPanel({ onDismiss, onSignedIn }: CodexLoginPanelProps)
     // restart keeps the panel (and its restart notice) on screen.
     api.codexLoginPreflight()
       .then((p) => {
+        if (!mountedRef.current) return;
         setPreflight(p);
         if (!p.restart_required_after_login) onSignedInRef.current?.();
       })
-      .catch(() => onSignedInRef.current?.());
+      .catch(() => {
+        if (mountedRef.current) onSignedInRef.current?.();
+      });
   }, []);
 
   // Single-click browser sign-in: open a popup synchronously inside the user

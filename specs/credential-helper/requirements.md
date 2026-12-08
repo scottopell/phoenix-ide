@@ -191,8 +191,8 @@ THE SYSTEM SHALL bound every helper run, for every helper configuration, by a
 fixed 15-minute deadline
 
 WHEN a helper run reaches the deadline
-THE SYSTEM SHALL kill the helper process without waiting for descendants that
-still hold its output
+THE SYSTEM SHALL kill the helper process and every process it started,
+without waiting for descendants that still hold its output
 AND SHALL set credential status to `failed` with the error `credential helper
 did not finish within 15 minutes`
 AND SHALL settle every waiter as failed, so the next run can start

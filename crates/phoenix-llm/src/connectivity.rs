@@ -133,6 +133,18 @@ struct RunnerState {
     in_flight: Option<SharedRun>,
 }
 
+/// Ends the in-flight run when dropped.
+struct FinishRun(Arc<Mutex<RunnerState>>);
+
+impl Drop for FinishRun {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight = None;
+    }
+}
+
 /// Single-flight runner for one distinct probe config; shared by every plan
 /// declaring that config.
 struct ProbeRunner {
@@ -178,10 +190,12 @@ impl ProbeRunner {
         let state = Arc::clone(&self.state);
         let target = probe.target().display_target();
         let task = tokio::spawn(async move {
+            // Clears in_flight even if the probe panics, so later checks start a new run.
+            let finished = FinishRun(Arc::clone(&state));
             let outcome = run_probe(&probe).await;
-            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
-            state.last = Some((Instant::now(), outcome.clone()));
-            state.in_flight = None;
+            state.lock().unwrap_or_else(PoisonError::into_inner).last =
+                Some((Instant::now(), outcome.clone()));
+            drop(finished);
             outcome
         });
         async move {

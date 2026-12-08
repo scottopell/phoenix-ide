@@ -285,6 +285,7 @@ impl CredentialHelper {
             let mut shell = tokio::process::Command::new("sh");
             shell
                 .args(["-c", &this.command])
+                .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
                 .kill_on_drop(true);
@@ -341,8 +342,7 @@ impl CredentialHelper {
                 // The stderr reader can outlive the child when a grandchild
                 // inherited the pipe, so it is aborted rather than awaited.
                 stderr_task.abort();
-                // The helper is unreaped here, so its group ID is still its own.
-                drop(crate::process_group::GroupKillOnDrop::new(&child));
+                crate::process_group::kill_group(&child);
                 if let Err(error) = child.kill().await {
                     tracing::warn!(%error, "failed to kill timed-out credential helper");
                 }
