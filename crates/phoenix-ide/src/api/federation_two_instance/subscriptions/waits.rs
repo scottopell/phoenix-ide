@@ -249,14 +249,17 @@ async fn task_wait_question_wait_and_completion_reach_coordinator_once_in_order_
 #[tokio::test]
 async fn new_consumer_with_old_producer_falls_back_to_terminal_v1_and_never_probes_v2_again() {
     use axum::response::IntoResponse;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let v2_calls = Arc::new(AtomicUsize::new(0));
+    let v2_installed = Arc::new(AtomicBool::new(false));
     let b = TestInstance::start_with_router(false, {
         let v2_calls = v2_calls.clone();
+        let v2_installed = v2_installed.clone();
         move |state| {
             create_router(state).layer(axum::middleware::from_fn(
                 move |request: axum::extract::Request, next: axum::middleware::Next| {
                     let v2_calls = v2_calls.clone();
+                    let v2_installed = v2_installed.clone();
                     async move {
                         if request
                             .uri()
@@ -264,7 +267,9 @@ async fn new_consumer_with_old_producer_falls_back_to_terminal_v1_and_never_prob
                             .starts_with("/api/federation/peer/subscriptions/v2/")
                         {
                             v2_calls.fetch_add(1, Ordering::SeqCst);
-                            return axum::http::StatusCode::NOT_FOUND.into_response();
+                            if !v2_installed.load(Ordering::SeqCst) {
+                                return axum::http::StatusCode::NOT_FOUND.into_response();
+                            }
                         }
                         next.run(request).await
                     }
@@ -314,6 +319,17 @@ async fn new_consumer_with_old_producer_falls_back_to_terminal_v1_and_never_prob
         v2_calls.load(Ordering::SeqCst),
         1,
         "sync, replay and authorize stay on v1 after a downgrade"
+    );
+
+    // The producer upgrades: re-watching reuses the v1-bound identity through v1 create.
+    v2_installed.store(true, Ordering::SeqCst);
+    let again = watch(&a, &peer, &source.product_conversation_id).await;
+    assert_eq!(again.subscription_id, remote.subscription_id);
+    assert_eq!(again.event_profile, EventProfile::TerminalV1);
+    assert_eq!(
+        v2_calls.load(Ordering::SeqCst),
+        1,
+        "no v2 probe for a v1-bound identity"
     );
     a.stop().await;
     b.stop().await;

@@ -605,11 +605,33 @@ impl Database {
         subscription: Uuid,
     ) -> DbResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        sqlx::query("INSERT INTO federation_remote_subscriptions(destination_instance_id,subscription_id,product_id) VALUES (?1,?2,?3) ON CONFLICT(destination_instance_id,subscription_id) DO NOTHING").bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).execute(&mut *tx).await?;
+        sqlx::query("INSERT INTO federation_remote_subscriptions(destination_instance_id,subscription_id,product_id,event_profile) VALUES (?1,?2,?3,?4) ON CONFLICT(destination_instance_id,subscription_id) DO NOTHING").bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).bind(EventProfile::TerminalAndWaitsV2.as_str()).execute(&mut *tx).await?;
         let matches: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM federation_remote_subscriptions WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3 AND state = 'active')")
             .bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).fetch_one(&mut *tx).await?;
         if !matches {
             return Err(invalid("remote subscription binding changed or ended"));
+        }
+        tx.commit().await?;
+        Ok(())
+    }
+    /// Rebind an unenrolled retry identity to `terminal_v1` after its source lacked the v2 route.
+    ///
+    /// # Errors
+    /// Returns an error if the identity is enrolled, ended, bound to another product, or the write fails.
+    pub async fn rebind_unenrolled_remote_subscription_to_v1(
+        &self,
+        reference: &SubscriptionReference,
+        subscription: Uuid,
+    ) -> DbResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        sqlx::query("UPDATE federation_remote_subscriptions SET event_profile = 'terminal_v1' WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3 AND state = 'active' AND enrolled = 0")
+            .bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).execute(&mut *tx).await?;
+        let rebound: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM federation_remote_subscriptions WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3 AND state = 'active' AND enrolled = 0 AND event_profile = 'terminal_v1')")
+            .bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).fetch_one(&mut *tx).await?;
+        if !rebound {
+            return Err(invalid(
+                "remote subscription is not an unenrolled active retry identity",
+            ));
         }
         tx.commit().await?;
         Ok(())

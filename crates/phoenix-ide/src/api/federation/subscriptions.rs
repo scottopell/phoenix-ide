@@ -773,22 +773,34 @@ pub(crate) async fn request_peer_profile(
     }
 }
 
-/// Create on v2; only an absent v2 route downgrades to v1 create at the same peer and UUID.
+/// Create under the retry identity's bound profile. A `terminal_and_waits_v2` identity whose
+/// peer lacks the v2 route is durably rebound to `terminal_v1` before the v1 create, so a lost
+/// v1 response is retried through v1 at the same peer and UUID.
 async fn negotiate_create(
+    db: &Database,
     resolved: &super::ResolvedPeer,
+    profile: EventProfile,
     request: &SubscriptionV2Request,
 ) -> Result<(SubscriptionSnapshot, EventProfile), FederationClientError> {
-    let profile = match exchange_v2(resolved, request).await {
-        Ok(response) => {
-            let SubscriptionV2Result::Created { snapshot } = response.result else {
-                return Err(mismatch());
-            };
-            return Ok((snapshot, EventProfile::TerminalAndWaitsV2));
-        }
-        Err(PeerExchangeError::Status(status)) if v2_route_absent(status) => {
-            EventProfile::TerminalV1
-        }
-        Err(error) => return Err(error.into()),
+    let profile = match profile {
+        EventProfile::TerminalV1 => EventProfile::TerminalV1,
+        EventProfile::TerminalAndWaitsV2 => match exchange_v2(resolved, request).await {
+            Ok(response) => {
+                let SubscriptionV2Result::Created { snapshot } = response.result else {
+                    return Err(mismatch());
+                };
+                return Ok((snapshot, EventProfile::TerminalAndWaitsV2));
+            }
+            Err(PeerExchangeError::Status(status)) if v2_route_absent(status) => {
+                db.rebind_unenrolled_remote_subscription_to_v1(
+                    &request.reference,
+                    request.subscription_id,
+                )
+                .await?;
+                EventProfile::TerminalV1
+            }
+            Err(error) => return Err(error.into()),
+        },
     };
     match request_peer_profile(resolved, profile, request).await? {
         SubscriptionV2Result::Created { snapshot } => Ok((snapshot, profile)),
@@ -843,6 +855,7 @@ async fn enroll_remote_subscription(
     caller: InstanceId,
     reference: &SubscriptionReference,
     subscription_id: Uuid,
+    profile: EventProfile,
 ) -> Result<SubscriptionSnapshot, FederationClientError> {
     let request = SubscriptionV2Request {
         caller_instance_id: caller,
@@ -854,7 +867,7 @@ async fn enroll_remote_subscription(
         db,
         reference,
         subscription_id,
-        negotiate_create(resolved, &request).await,
+        negotiate_create(db, resolved, profile, &request).await,
     )
     .await?;
     db.mark_remote_subscription_enrolled(reference, subscription_id, profile)
@@ -897,7 +910,13 @@ pub(crate) async fn create_saved_peer_subscription(
         .await
         .map_err(|error| error.to_string())?;
     let caller = db.instance_id().await.map_err(|error| error.to_string())?;
-    let snapshot = enroll_remote_subscription(db, resolved, caller, &reference, id)
+    let profile = db
+        .remote_subscription_by_id(reference.instance_id, id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "remote subscription unavailable".to_string())?
+        .event_profile;
+    let snapshot = enroll_remote_subscription(db, resolved, caller, &reference, id, profile)
         .await
         .map_err(|error| error.to_string())?;
     let subscription = db
@@ -1009,9 +1028,16 @@ pub(crate) async fn sync_once(
     let remote = if remote.enrolled {
         remote
     } else {
-        enroll_remote_subscription(db, &peer, caller, &remote.reference, remote.subscription_id)
-            .await
-            .map_err(|error| error.to_string())?;
+        enroll_remote_subscription(
+            db,
+            &peer,
+            caller,
+            &remote.reference,
+            remote.subscription_id,
+            remote.event_profile,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
         db.remote_subscription_by_id(remote.reference.instance_id, remote.subscription_id)
             .await
             .map_err(|error| error.to_string())?

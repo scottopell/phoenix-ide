@@ -992,3 +992,43 @@ async fn ending_unsubscribing_or_revoking_suppresses_unaccepted_waits() {
         assert_eq!(admitted(&db, &remote).await, 1, "{end}");
     }
 }
+
+#[tokio::test]
+async fn new_retry_identities_bind_v2_and_rebind_to_v1_only_before_enrollment() {
+    let db = Database::open_in_memory().await.unwrap();
+    let remote = remote_fixture(&db).await;
+    assert!(!remote.enrolled);
+    assert_eq!(remote.event_profile, EventProfile::TerminalAndWaitsV2);
+
+    db.rebind_unenrolled_remote_subscription_to_v1(&remote.reference, remote.subscription_id)
+        .await
+        .unwrap();
+    // Idempotent: a retried downgrade after a lost v1 create response is a no-op.
+    db.rebind_unenrolled_remote_subscription_to_v1(&remote.reference, remote.subscription_id)
+        .await
+        .unwrap();
+    // Re-saving the same retry identity keeps its bound profile.
+    db.save_remote_subscription(&remote.reference, remote.subscription_id)
+        .await
+        .unwrap();
+    let rebound = db
+        .remote_subscription_for_product(&remote.reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(rebound.event_profile, EventProfile::TerminalV1);
+
+    let enrolled = wait_remote(&db).await;
+    assert!(db
+        .rebind_unenrolled_remote_subscription_to_v1(&enrolled.reference, enrolled.subscription_id)
+        .await
+        .is_err());
+    assert_eq!(
+        db.remote_subscription_for_product(&enrolled.reference)
+            .await
+            .unwrap()
+            .unwrap()
+            .event_profile,
+        EventProfile::TerminalAndWaitsV2
+    );
+}
