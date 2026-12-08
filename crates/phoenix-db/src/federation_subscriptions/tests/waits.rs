@@ -614,3 +614,381 @@ async fn subscription_end_releases_unacknowledged_wait_evidence() {
         );
     }
 }
+
+async fn wait_remote(db: &Database) -> RemoteSubscription {
+    let remote = remote_fixture(db).await;
+    db.mark_remote_subscription_enrolled(
+        &remote.reference,
+        remote.subscription_id,
+        EventProfile::TerminalAndWaitsV2,
+    )
+    .await
+    .unwrap();
+    let remote = db
+        .remote_subscription_for_product(&remote.reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote.event_profile, EventProfile::TerminalAndWaitsV2);
+    remote
+}
+
+fn remote_event(sequence: i64, body: SubscriptionEventBody) -> SubscriptionEvent {
+    SubscriptionEvent {
+        event_id: Uuid::new_v4(),
+        sequence: cursor(sequence).unwrap(),
+        source_transcript_id: TranscriptConversationId::parse("remote-worker").unwrap(),
+        occurred_at_us: NOW + sequence,
+        body,
+    }
+}
+
+/// Task wait, terminal fact, question wait: the v2 order a remote worker produces.
+fn mixed_events() -> Vec<SubscriptionEvent> {
+    vec![
+        remote_event(
+            1,
+            SubscriptionEventBody::TaskApprovalWait {
+                occurrence_id: "remote-approval".into(),
+            },
+        ),
+        remote_event(
+            2,
+            SubscriptionEventBody::Terminal {
+                occurrence: occurrence("remote-turn"),
+                outcome: TerminalFactOutcome::Completed,
+            },
+        ),
+        remote_event(
+            3,
+            SubscriptionEventBody::QuestionWait {
+                occurrence_id: "remote-question".into(),
+            },
+        ),
+    ]
+}
+
+async fn consumer_rows(db: &Database) -> Vec<String> {
+    sqlx::query_scalar(
+        "SELECT json_array('a', admission_id, kind, after_cursor, through_cursor, suppression_reason, authorization_requested, authorization_id, accepted_transcript_id) AS row FROM federation_remote_admissions
+         UNION ALL SELECT json_array('f', admission_id, event_id, occurrence_kind, occurrence_id, occurrence_generation, source_transcript_id, outcome, occurred_at_us) FROM federation_received_facts
+         UNION ALL SELECT json_array('s', subscription_id, state, admitted_cursor, event_profile) FROM federation_remote_subscriptions
+         ORDER BY row",
+    )
+    .fetch_all(db.pool())
+    .await
+    .unwrap()
+}
+
+async fn admitted(db: &Database, remote: &RemoteSubscription) -> i64 {
+    db.remote_subscription_by_id(remote.reference.instance_id, remote.subscription_id)
+        .await
+        .unwrap()
+        .unwrap()
+        .admitted_cursor
+        .get()
+}
+
+/// Waits stage and deduplicate like terminal facts; a conflicting or out-of-profile replay
+/// fails without mutation; the cursor moves only when a wait is accepted, across restart.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn consumer_stages_waits_once_rejects_conflicts_and_advances_only_on_acceptance() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory
+        .path()
+        .join("waits.sqlite")
+        .to_string_lossy()
+        .into_owned();
+    let db = open_migrated(&path).await;
+    let target = coordinator(&db).await;
+    let remote = wait_remote(&db).await;
+    let replay = SubscriptionEventReplay::Facts {
+        events: mixed_events(),
+    };
+    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    let staged = db.pending_remote_notifications(&remote).await.unwrap();
+    let SubscriptionEventReplay::Facts { events } = &replay else {
+        unreachable!()
+    };
+    assert_eq!(
+        staged
+            .iter()
+            .map(|note| note.content.clone())
+            .collect::<Vec<_>>(),
+        events.iter().map(fact).collect::<Vec<_>>()
+    );
+    assert_eq!(admitted(&db, &remote).await, 0);
+    let baseline = consumer_rows(&db).await;
+
+    let mut changed_class = events[0].clone();
+    changed_class.body = SubscriptionEventBody::QuestionWait {
+        occurrence_id: "remote-approval".into(),
+    };
+    let mut changed_id = events[2].clone();
+    changed_id.body = SubscriptionEventBody::QuestionWait {
+        occurrence_id: "other-question".into(),
+    };
+    let mut changed_transcript = events[0].clone();
+    changed_transcript.source_transcript_id = TranscriptConversationId::parse("other").unwrap();
+    for conflicting in [
+        vec![changed_class],
+        vec![events[0].clone(), events[1].clone(), changed_id],
+        vec![changed_transcript],
+    ] {
+        assert!(db
+            .stage_remote_replay(
+                &remote,
+                &SubscriptionEventReplay::Facts {
+                    events: conflicting
+                }
+            )
+            .await
+            .is_err());
+        assert_eq!(consumer_rows(&db).await, baseline);
+    }
+    let mut stale = remote.clone();
+    stale.event_profile = EventProfile::TerminalV1;
+    assert!(db.stage_remote_replay(&stale, &replay).await.is_err());
+    assert!(db
+        .mark_remote_subscription_enrolled(
+            &remote.reference,
+            remote.subscription_id,
+            EventProfile::TerminalV1,
+        )
+        .await
+        .is_err());
+    assert_eq!(consumer_rows(&db).await, baseline);
+
+    let v1 = remote_fixture(&db).await;
+    db.mark_remote_subscription_enrolled(
+        &v1.reference,
+        v1.subscription_id,
+        EventProfile::TerminalV1,
+    )
+    .await
+    .unwrap();
+    let v1 = db
+        .remote_subscription_for_product(&v1.reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(db.stage_remote_replay(&v1, &replay).await.is_err());
+    assert!(db
+        .pending_remote_notifications(&v1)
+        .await
+        .unwrap()
+        .is_empty());
+    assert_eq!(admitted(&db, &v1).await, 0);
+
+    fixture_authorize(&db, &remote, &staged[0].admission_id).await;
+    assert_eq!(
+        admitted(&db, &remote).await,
+        0,
+        "authorization is not acceptance"
+    );
+    steer(&db, &target, &staged[0].admission_id).await.unwrap();
+    assert_eq!(admitted(&db, &remote).await, 1);
+    db.pool().close().await;
+
+    let db = open_migrated(&path).await;
+    let remote = db
+        .remote_subscription_for_product(&remote.reference)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(remote.admitted_cursor.get(), 1);
+    assert_eq!(remote.event_profile, EventProfile::TerminalAndWaitsV2);
+    let pending = db.pending_remote_notifications(&remote).await.unwrap();
+    assert_eq!(
+        pending
+            .iter()
+            .map(|note| note.admission_id.clone())
+            .collect::<Vec<_>>(),
+        [
+            staged[1].admission_id.clone(),
+            staged[2].admission_id.clone()
+        ]
+    );
+    db.stage_remote_replay(
+        &remote,
+        &SubscriptionEventReplay::Facts {
+            events: events[1..].to_vec(),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.pending_remote_notifications(&remote)
+            .await
+            .unwrap()
+            .len(),
+        2
+    );
+    for note in &pending {
+        fixture_authorize(&db, &remote, &note.admission_id).await;
+        steer(&db, &target, &note.admission_id).await.unwrap();
+    }
+    assert_eq!(admitted(&db, &remote).await, 3);
+    let history = db
+        .remote_notification_history(&remote, SubscriptionCursor::START)
+        .await
+        .unwrap();
+    assert!(history.iter().all(|note| matches!(
+        note.disposition,
+        RemoteNotificationDisposition::Accepted { .. }
+    )));
+    assert_eq!(history.len(), 3);
+}
+
+/// After a gap, unaccepted wait and terminal facts in the prefix settle in order before
+/// the gap notification becomes deliverable.
+#[tokio::test]
+async fn failed_gap_settles_a_mixed_wait_and_terminal_prefix_before_the_gap() {
+    let db = Database::open_in_memory().await.unwrap();
+    let target = coordinator(&db).await;
+    let remote = wait_remote(&db).await;
+    db.stage_remote_replay(
+        &remote,
+        &SubscriptionEventReplay::Facts {
+            events: mixed_events(),
+        },
+    )
+    .await
+    .unwrap();
+    let gap = SubscriptionGap {
+        last_acknowledged: SubscriptionCursor::START,
+        last_produced: cursor(1030).unwrap(),
+        reason: GapReason::EventCount,
+        failed_at_us: NOW,
+        terminal_evidence_expires_at_us: NOW + TERMINAL_EVIDENCE_LIFETIME_US,
+        snapshot: SubscriptionSnapshot {
+            transcript_id: TranscriptConversationId::parse("remote-worker").unwrap(),
+            state: SubscriptionCurrentState::Nonterminal,
+        },
+    };
+    db.stage_remote_replay(&remote, &SubscriptionEventReplay::Gap { gap: gap.clone() })
+        .await
+        .unwrap();
+    let prefix = db.pending_remote_notifications(&remote).await.unwrap();
+    assert_eq!(prefix.len(), 3, "the gap waits behind the staged prefix");
+    db.suppress_remote_notification(
+        &remote,
+        &prefix[0].admission_id,
+        RemoteSuppressionReason::EvidenceExpired,
+    )
+    .await
+    .unwrap();
+    for note in &prefix[1..] {
+        assert!(matches!(
+            db.request_remote_notification_authorization(&remote, &note.admission_id)
+                .await
+                .unwrap(),
+            RemoteAuthorizationRequest::TerminalAttempt { .. }
+        ));
+        let (stable, source) = fixture_navigation(&db, &remote, &note.admission_id).await;
+        db.confirm_remote_authorization(
+            &remote,
+            &note.admission_id,
+            Uuid::new_v4(),
+            &stable,
+            &source,
+        )
+        .await
+        .unwrap();
+        steer(&db, &target, &note.admission_id).await.unwrap();
+    }
+    let pending_gap = db.pending_remote_notifications(&remote).await.unwrap();
+    assert_eq!(pending_gap.len(), 1);
+    assert!(matches!(
+        &pending_gap[0].content,
+        RemoteNotificationContent::Gap { gap: stored } if stored == &gap
+    ));
+    steer(&db, &target, &pending_gap[0].admission_id)
+        .await
+        .unwrap();
+    assert!(db
+        .pending_remote_notifications(&remote)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+/// Source end, local unsubscribe and revocation suppress every unaccepted wait.
+#[tokio::test]
+async fn ending_unsubscribing_or_revoking_suppresses_unaccepted_waits() {
+    for end in ["ended", "unsubscribe", "revoked"] {
+        let db = Database::open_in_memory().await.unwrap();
+        let target = coordinator(&db).await;
+        let remote = wait_remote(&db).await;
+        db.stage_remote_replay(
+            &remote,
+            &SubscriptionEventReplay::Facts {
+                events: mixed_events(),
+            },
+        )
+        .await
+        .unwrap();
+        let staged = db.pending_remote_notifications(&remote).await.unwrap();
+        fixture_authorize(&db, &remote, &staged[0].admission_id).await;
+        steer(&db, &target, &staged[0].admission_id).await.unwrap();
+        fixture_authorize(&db, &remote, &staged[1].admission_id).await;
+        let remote = db
+            .remote_subscription_for_product(&remote.reference)
+            .await
+            .unwrap()
+            .unwrap();
+        let expected = match end {
+            "ended" => {
+                db.stage_remote_replay(
+                    &remote,
+                    &SubscriptionEventReplay::Ended {
+                        reason: SubscriptionEnd::Unsubscribed,
+                    },
+                )
+                .await
+                .unwrap();
+                RemoteSuppressionReason::SubscriptionEnded
+            }
+            "unsubscribe" => {
+                db.begin_remote_unsubscribe(&remote.reference, remote.subscription_id)
+                    .await
+                    .unwrap();
+                RemoteSuppressionReason::SubscriptionEnded
+            }
+            _ => {
+                db.settle_remote_subscription_revocation(&remote.reference, remote.subscription_id)
+                    .await
+                    .unwrap();
+                RemoteSuppressionReason::TrustRevoked
+            }
+        };
+        assert!(
+            db.pending_remote_notifications(&remote)
+                .await
+                .unwrap()
+                .is_empty(),
+            "{end}"
+        );
+        assert!(
+            steer(&db, &target, &staged[1].admission_id).await.is_err(),
+            "{end}"
+        );
+        let history = db
+            .remote_notification_history(&remote, SubscriptionCursor::START)
+            .await
+            .unwrap();
+        assert!(matches!(
+            history[0].disposition,
+            RemoteNotificationDisposition::Accepted { .. }
+        ));
+        for note in &history[1..] {
+            assert!(
+                matches!(&note.disposition, RemoteNotificationDisposition::Suppressed { reason } if reason == &expected),
+                "{end}: {note:?}"
+            );
+        }
+        assert_eq!(admitted(&db, &remote).await, 1, "{end}");
+    }
+}
