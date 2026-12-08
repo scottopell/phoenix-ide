@@ -86,6 +86,24 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("message.user").isHittable)
     }
 
+    /// Right-to-left blocks beside left-to-right ones and code, in each appearance.
+    func testRightToLeftMarkdownCapturesEachAppearance() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.markdown, ["-fixture-markdown-rtl"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.markdown.rtl").waitForExistence(timeout: 10))
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            attachScreenshot(named: "fixture-markdown-rtl-\(name)")
+            // The rest, on a small screen.
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            attachScreenshot(named: "fixture-markdown-rtl-\(name)-below")
+            let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
+            XCTAssertEqual(brightness < 0.5, dark, "\(name) brightness \(brightness)")
+        }
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),

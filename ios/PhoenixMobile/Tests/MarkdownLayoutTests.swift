@@ -208,6 +208,23 @@ final class MarkdownLayoutTests: XCTestCase {
         XCTAssertEqual(MarkdownTextCache.writingDirection("日本語 שלום"), .leftToRight)
         XCTAssertEqual(MarkdownTextCache.writingDirection("\u{200F}abc"), .rightToLeft)
         XCTAssertEqual(MarkdownTextCache.writingDirection("12 + 3"), .natural)
+        // A combining mark is not strong, whatever its script: the letter after it is.
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{064E} abc"), .leftToRight)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{05B8} שלום"), .rightToLeft)
+        // A strong character that is not a letter.
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{2801} שלום"), .leftToRight)
+        // What an isolate holds is passed over.
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{2067}שלום\u{2069} abc"), .leftToRight)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{2068}abc\u{2069} שלום"), .rightToLeft)
+    }
+
+    /// A long tail, drawn while it streams, is laid out in the direction the finished
+    /// text view gives it.
+    func testALongTailHasTheDirectionOfTheFinishedText() {
+        XCTAssertEqual(MarkdownTailText.layoutDirection(MarkdownText(string: "שלום"), MarkdownRole(kind: .body)), .rightToLeft)
+        XCTAssertEqual(MarkdownTailText.layoutDirection(MarkdownText(string: "abc"), MarkdownRole(kind: .body)), .leftToRight)
+        XCTAssertEqual(MarkdownTailText.layoutDirection(MarkdownText(string: "שלום"), MarkdownRole(kind: .code)), .leftToRight)
+        XCTAssertNil(MarkdownTailText.layoutDirection(MarkdownText(string: "12"), MarkdownRole(kind: .body)))
     }
 
     /// Right-to-left paragraphs, headings, list items and table cells are drawn against

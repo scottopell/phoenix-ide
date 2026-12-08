@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import os
 
 /// Sizes and fonts of rendered Markdown: the web's ratios (its rem is 16px) over
 /// the Dynamic Type body size.
@@ -241,30 +242,51 @@ enum MarkdownTextCache {
     }
 
     /// A text's direction from its first strong character, as the web's `dir="auto"`
-    /// takes it: right to left for a Hebrew, Arabic or other right-to-left letter or
-    /// mark, left to right for any other letter or mark, natural with neither.
+    /// and the Unicode bidirectional algorithm (UAX #9, rules P2 and P3) take it: the
+    /// first character of bidi class L, R or AL outside an isolate. Natural with none.
     nonisolated static func writingDirection(_ string: String) -> NSWritingDirection {
+        guard let direction = charDirection else { return .natural }
+        var isolates = 0
         for scalar in string.unicodeScalars {
-            switch scalar.value {
-            case 0x200F, 0x061C: return .rightToLeft
-            case 0x200E: return .leftToRight
-            default: break
+            switch direction(Int32(bitPattern: scalar.value)) {
+            case BidiClass.firstStrongIsolate, BidiClass.leftToRightIsolate, BidiClass.rightToLeftIsolate:
+                isolates += 1
+            case BidiClass.popDirectionalIsolate:
+                isolates = max(0, isolates - 1)
+            case BidiClass.leftToRight where isolates == 0:
+                return .leftToRight
+            case BidiClass.rightToLeft where isolates == 0, BidiClass.arabicLetter where isolates == 0:
+                return .rightToLeft
+            default:
+                continue
             }
-            guard scalar.properties.isAlphabetic else { continue }
-            return isRightToLeft(scalar) ? .rightToLeft : .leftToRight
         }
         return .natural
     }
 
-    /// The blocks of the scripts written right to left.
-    private nonisolated static func isRightToLeft(_ scalar: Unicode.Scalar) -> Bool {
-        switch scalar.value {
-        case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
-            true
-        default:
-            false
-        }
+    /// ICU's `UCharDirection` values.
+    private enum BidiClass {
+        static let leftToRight: Int32 = 0
+        static let rightToLeft: Int32 = 1
+        static let arabicLetter: Int32 = 13
+        static let leftToRightIsolate: Int32 = 20
+        static let rightToLeftIsolate: Int32 = 21
+        static let firstStrongIsolate: Int32 = 19
+        static let popDirectionalIsolate: Int32 = 22
     }
+
+    /// ICU's `u_charDirection`, from the system's ICU library: Foundation does not
+    /// give a character's bidi class.
+    private nonisolated(unsafe) static let charDirection: (@convention(c) (Int32) -> Int32)? = {
+        guard let library = dlopen("/usr/lib/libicucore.A.dylib", RTLD_NOW),
+              let symbol = dlsym(library, "u_charDirection")
+        else {
+            Logger(subsystem: "PhoenixMobile", category: "markdown")
+                .error("No u_charDirection: right-to-left paragraphs are not detected")
+            return nil
+        }
+        return unsafeBitCast(symbol, to: (@convention(c) (Int32) -> Int32).self)
+    }()
 
     /// The web's `inlineCodeTokenKind`.
     static func isShortAtomic(_ code: String) -> Bool {

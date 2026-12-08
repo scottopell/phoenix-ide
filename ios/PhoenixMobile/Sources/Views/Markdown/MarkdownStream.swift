@@ -192,8 +192,22 @@ struct MarkdownTailText: View {
             .lineSpacing(MarkdownStyleSpacing.line(role, metrics))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // In the direction the finished text view lays it out in, against that edge.
+            .environment(\.layoutDirection, Self.layoutDirection(text, role) ?? layoutDirection)
             .accessibilityIdentifier("markdown.tail")
             .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
+    }
+
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    /// The direction a text view gives this text; nil where it follows the interface.
+    static func layoutDirection(_ text: MarkdownText, _ role: MarkdownRole) -> LayoutDirection? {
+        if role.kind == .code { return .leftToRight }
+        switch MarkdownTextCache.writingDirection(text.string) {
+        case .rightToLeft: return .rightToLeft
+        case .leftToRight: return .leftToRight
+        default: return nil
+        }
     }
 
     static func attributed(

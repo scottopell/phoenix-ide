@@ -9,7 +9,7 @@ struct FixtureMarkdownScreen: View {
                 if ProcessInfo.processInfo.arguments.contains(FixtureSpoken.flag) {
                     FixtureSpokenPanel()
                 }
-                ForEach(Self.samples, id: \.id) { sample in
+                ForEach(Self.shown, id: \.id) { sample in
                     AgentMessageView(
                         messageID: sample.id,
                         content: .array([
@@ -24,6 +24,43 @@ struct FixtureMarkdownScreen: View {
         .navigationBarTitleDisplayMode(.inline)
         .accessibilityIdentifier("fixture.ready.markdown")
     }
+
+    /// Shows only the right-to-left sample.
+    static let rightToLeftFlag = "-fixture-markdown-rtl"
+
+    private static var shown: [(id: String, source: String)] {
+        ProcessInfo.processInfo.arguments.contains(rightToLeftFlag) ? [("rtl", rightToLeft)] : samples
+    }
+
+    /// Right-to-left blocks beside left-to-right ones.
+    private static let rightToLeft = """
+        # כותרת בעברית
+
+        ## An English heading
+
+        שלום עולם. זו פסקה בעברית שנמשכת על פני כמה שורות, כדי שאפשר יהיה לראות את היישור לצד ימין.
+
+        An English paragraph, long enough that it wraps onto a second line against the left edge.
+
+        مرحبا بالعالم. هذه فقرة باللغة العربية.
+
+        שלום and some English words in a Hebrew paragraph.
+
+        English first, then שלום in the middle.
+
+        - פריט ראשון ברשימה
+        - An English item
+        - פריט שלישי
+
+        | שם | name | ערך |
+        |---|---|---|
+        | שלום | hello | 12 |
+        | עולם | world | 3 |
+
+        ```swift
+        let greeting = "שלום" // code stays left to right
+        ```
+        """
 
     static let samples: [(id: String, source: String)] = [
         ("text", text),
