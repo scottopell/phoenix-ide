@@ -31,11 +31,17 @@ export function eventCardFragments(presentation: EventPresentation | null, event
     };
   }
   if (presentation.status === 'federated_fact') {
+    const waits = {
+      awaiting_task_approval: 'Remote awaiting task approval',
+      awaiting_user_response: 'Remote awaiting user response',
+    } as const;
+    const wait = presentation.outcome === 'awaiting_task_approval' || presentation.outcome === 'awaiting_user_response'
+      ? waits[presentation.outcome] : null;
     return {
       title: `Remote conversation · ${presentation.source_instance_id}`,
-      outcome: `Remote ${presentation.outcome}`,
+      outcome: wait ?? `Remote ${presentation.outcome}`,
       time: new Date(presentation.occurred_at_us / 1000).toLocaleString(),
-      reason: '',
+      reason: wait ? 'A wait, not completion. It may already be resolved; read the remote conversation for its current state. Identifiers are asserted by the peer.' : '',
       provenance: [
         `Event ID: ${presentation.event_id}`, `Source instance: ${presentation.source_instance_id}`,
         `Source conversation: ${presentation.source_product_conversation_id}`, `Subscription ID: ${presentation.subscription_id}`,
@@ -43,7 +49,8 @@ export function eventCardFragments(presentation: EventPresentation | null, event
         `Transcript ID: ${presentation.source_transcript_id}`, `Occurrence kind: ${presentation.source_occurrence_kind}`,
         `Occurrence ID: ${presentation.source_occurrence_id}`, `Generation: ${presentation.source_generation}`,
         `Time (microseconds): ${presentation.occurred_at_us}`, `Disposition: ${JSON.stringify(presentation.disposition)}`,
-        `Ending evidence: ${presentation.ending_evidence.replaceAll('_', ' ')} (terminal-fact v1).`,
+        wait ? 'Wait event (terminal_and_waits_v2).'
+          : `Ending evidence: ${presentation.ending_evidence.replaceAll('_', ' ')} (terminal-fact v1).`,
       ].join('\n'),
     };
   }
