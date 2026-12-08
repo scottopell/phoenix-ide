@@ -8,9 +8,106 @@ use phoenix_core::domain::{
         SubmittedDirectTurnIdentity,
     },
 };
+use phoenix_core::domain::federation_subscription::{
+    FederatedTerminalFact, SubscriptionDelivery, SubscriptionReplay, TerminalFactOccurrence,
+    TerminalFactOccurrenceKind,
+};
 use phoenix_workflow::{
     AcceptedDisposition, ClientTurnKey, ConversationAuthority, PreparedTurn, Timestamp, TurnOutcome,
 };
+
+/// Terminal-fact v1 views of the profile-generic subscription store.
+trait TerminalV1 {
+    async fn create_v1(
+        &self,
+        authority: &FederationSendAuthority,
+        subscription: Uuid,
+        product: &ProductConversationId,
+        now: i64,
+    ) -> DbResult<SubscriptionSnapshot>;
+    async fn replay_v1(
+        &self,
+        authority: &FederationSendAuthority,
+        subscription: Uuid,
+        product: &ProductConversationId,
+        after: SubscriptionCursor,
+        now: i64,
+    ) -> DbResult<SubscriptionReplay>;
+    async fn authorize_v1(
+        &self,
+        authority: &FederationSendAuthority,
+        subscription: Uuid,
+        product: &ProductConversationId,
+        delivery: &SubscriptionDelivery,
+        observed_at_us: i64,
+    ) -> DbResult<SubscriptionAuthorization>;
+    async fn stage_v1(&self, remote: &RemoteSubscription, replay: &SubscriptionReplay) -> DbResult<()>;
+}
+
+impl TerminalV1 for Database {
+    async fn create_v1(
+        &self,
+        authority: &FederationSendAuthority,
+        subscription: Uuid,
+        product: &ProductConversationId,
+        now: i64,
+    ) -> DbResult<SubscriptionSnapshot> {
+        self.create_federation_subscription(
+            authority,
+            subscription,
+            product,
+            EventProfile::TerminalV1,
+            now,
+        )
+        .await
+    }
+    async fn replay_v1(
+        &self,
+        authority: &FederationSendAuthority,
+        subscription: Uuid,
+        product: &ProductConversationId,
+        after: SubscriptionCursor,
+        now: i64,
+    ) -> DbResult<SubscriptionReplay> {
+        let replay = self
+            .replay_federation_subscription(
+                authority,
+                subscription,
+                product,
+                EventProfile::TerminalV1,
+                after,
+                now,
+            )
+            .await?;
+        Ok(SubscriptionReplay::try_from(replay).expect("v1 subscriptions hold terminal facts only"))
+    }
+    async fn authorize_v1(
+        &self,
+        authority: &FederationSendAuthority,
+        subscription: Uuid,
+        product: &ProductConversationId,
+        delivery: &SubscriptionDelivery,
+        observed_at_us: i64,
+    ) -> DbResult<SubscriptionAuthorization> {
+        self.authorize_federation_delivery(
+            authority,
+            subscription,
+            product,
+            EventProfile::TerminalV1,
+            &delivery.clone().into(),
+            observed_at_us,
+        )
+        .await
+    }
+    async fn stage_v1(&self, remote: &RemoteSubscription, replay: &SubscriptionReplay) -> DbResult<()> {
+        self.stage_remote_replay(remote, &replay.clone().into()).await
+    }
+}
+
+/// The v1 shape of a staged notification; panics for wait events.
+fn v1(content: &RemoteNotificationContent) -> SubscriptionDelivery {
+    SubscriptionDelivery::try_from(content.clone()).expect("terminal-only notification")
+}
 
 const NOW: i64 = MAX_DISCONNECTED_AGE_US * 2;
 
@@ -64,7 +161,7 @@ impl Fixture {
         let enrollment = active_enrollment_id(&db, caller).await;
         let authority = send_authority(caller, verifier);
         let subscription = Uuid::new_v4();
-        db.create_federation_subscription(
+        db.create_v1(
             &authority,
             subscription,
             &source.product_conversation_id,
@@ -111,7 +208,7 @@ impl Fixture {
     }
     async fn replay(&self, after: i64, now: i64) -> SubscriptionReplay {
         self.db
-            .replay_federation_subscription(
+            .replay_v1(
                 &self.authority,
                 self.subscription,
                 &self.source.product_conversation_id,
@@ -175,7 +272,7 @@ async fn reused_occurrence_id_is_joined_by_kind_id_and_generation() {
     let mut forged = replayed[0].clone();
     forged.occurrence.generation = replayed[1].occurrence.generation;
     let forged_result =
-        f.db.authorize_federation_delivery(
+        f.db.authorize_v1(
             &f.authority,
             f.subscription,
             &f.source.product_conversation_id,
@@ -251,7 +348,7 @@ async fn future_only_exact_identity_replay_ack_and_compact_dedupe() {
     .await
     .unwrap();
     f.subscription = Uuid::new_v4();
-    f.db.create_federation_subscription(
+    f.db.create_v1(
         &f.authority,
         f.subscription,
         &f.source.product_conversation_id,
@@ -293,7 +390,7 @@ async fn payload_1025_terminally_fails_with_a_durable_count_gap() {
     };
     assert_eq!(retried, gap);
     let replayed_after_prefix_progress =
-        f.db.replay_federation_subscription(
+        f.db.replay_v1(
             &f.authority,
             f.subscription,
             &f.source.product_conversation_id,
@@ -308,7 +405,7 @@ async fn payload_1025_terminally_fails_with_a_durable_count_gap() {
     );
     assert!(f
         .db
-        .replay_federation_subscription(
+        .replay_v1(
             &f.authority,
             f.subscription,
             &f.source.product_conversation_id,
@@ -318,7 +415,7 @@ async fn payload_1025_terminally_fails_with_a_durable_count_gap() {
         .await
         .is_err());
     let replacement = Uuid::new_v4();
-    f.db.create_federation_subscription(
+    f.db.create_v1(
         &f.authority,
         replacement,
         &f.source.product_conversation_id,
@@ -337,7 +434,7 @@ async fn payload_1025_terminally_fails_with_a_durable_count_gap() {
         1025
     );
     assert!(matches!(
-        f.db.replay_federation_subscription(
+        f.db.replay_v1(
             &f.authority,
             replacement,
             &f.source.product_conversation_id,
@@ -417,7 +514,7 @@ async fn disconnected_age_is_enforced_before_reconnect_acknowledgement() {
     ));
 
     let SubscriptionReplay::Gap { gap } =
-        f.db.replay_federation_subscription(
+        f.db.replay_v1(
             &f.authority,
             f.subscription,
             &f.source.product_conversation_id,
@@ -484,7 +581,7 @@ async fn source_rejects_cursor_jump_without_exact_next_fact_authorization() {
     f.emit("two", TerminalFactOutcome::Completed, NOW + 1).await;
     assert!(f
         .db
-        .replay_federation_subscription(
+        .replay_v1(
             &f.authority,
             f.subscription,
             &f.source.product_conversation_id,
@@ -545,7 +642,7 @@ async fn absent_create_unsubscribe_is_idempotent_and_fences_only_the_exact_ident
         .is_err());
     assert!(f
         .db
-        .create_federation_subscription(&f.authority, absent, &source.product_conversation_id, NOW,)
+        .create_v1(&f.authority, absent, &source.product_conversation_id, NOW,)
         .await
         .is_err());
     let binding: (String, String) = sqlx::query_as(
@@ -584,7 +681,7 @@ async fn exact_enrollment_owns_subscription_and_replacement_ends_old_binding_ato
     f.emit("unadmitted", TerminalFactOutcome::Failed, NOW).await;
     assert!(f
         .db
-        .replay_federation_subscription(
+        .replay_v1(
             &send_authority(
                 InstanceId::new(),
                 FederationCredentialVerifier::from_bearer(b"wrong-caller"),
@@ -639,7 +736,7 @@ async fn exact_enrollment_owns_subscription_and_replacement_ends_old_binding_ato
     );
     assert!(f
         .db
-        .replay_federation_subscription(
+        .replay_v1(
             &send_authority(f.caller, verifier),
             f.subscription,
             &f.source.product_conversation_id,
@@ -681,7 +778,7 @@ async fn source_close_ends_subscription_and_suppresses_unadmitted_payloads() {
     assert_eq!(release_reason.as_deref(), Some("source_closed"));
     assert!(f
         .db
-        .create_federation_subscription(
+        .create_v1(
             &f.authority,
             Uuid::new_v4(),
             &f.source.product_conversation_id,
@@ -911,8 +1008,8 @@ async fn received_stage_restart_windows_atomic_steering_admission_and_peer_indep
     let target = coordinator(&db).await;
     let remote = remote_fixture(&db).await;
     let replay = single_fact();
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
     assert_eq!(
         db.remote_subscription_for_product(&remote.reference)
             .await
@@ -981,7 +1078,7 @@ async fn failed_gap_replay_survives_destination_prefix_cursor_progress() {
     let db = Database::open_in_memory().await.unwrap();
     let target = coordinator(&db).await;
     let mut remote = remote_fixture(&db).await;
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     let pending = db
@@ -1010,8 +1107,8 @@ async fn failed_gap_replay_survives_destination_prefix_cursor_progress() {
         },
     };
     let replay = SubscriptionReplay::Gap { gap: gap.clone() };
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
 
     let pending = db.pending_remote_notifications(&remote).await.unwrap();
     assert_eq!(pending.len(), 1);
@@ -1043,7 +1140,7 @@ async fn shorter_next_pull_preserves_previously_staged_fact_and_exact_next_curso
     second.source_transcript_id = TranscriptConversationId::parse("second-exact-remote").unwrap();
     events.push(second.clone());
 
-    db.stage_remote_replay(
+    db.stage_v1(
         &remote,
         &SubscriptionReplay::Facts {
             events: events.clone(),
@@ -1056,7 +1153,7 @@ async fn shorter_next_pull_preserves_previously_staged_fact_and_exact_next_curso
     let first_id = initial[0].admission_id.clone();
     let second_id = initial[1].admission_id.clone();
 
-    db.stage_remote_replay(
+    db.stage_v1(
         &remote,
         &SubscriptionReplay::Facts {
             events: vec![events[0].clone()],
@@ -1077,7 +1174,7 @@ async fn shorter_next_pull_preserves_previously_staged_fact_and_exact_next_curso
         .unwrap()
         .unwrap();
     assert_eq!(next.admitted_cursor.get(), 1);
-    db.stage_remote_replay(
+    db.stage_v1(
         &next,
         &SubscriptionReplay::Facts {
             events: vec![second],
@@ -1101,7 +1198,7 @@ async fn ended_replay_suppresses_every_unaccepted_fact() {
     second.event_id = Uuid::new_v4();
     second.sequence = cursor(2).unwrap();
     events.push(second);
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Facts { events })
+    db.stage_v1(&remote, &SubscriptionReplay::Facts { events })
         .await
         .unwrap();
     let pending = db.pending_remote_notifications(&remote).await.unwrap();
@@ -1109,7 +1206,7 @@ async fn ended_replay_suppresses_every_unaccepted_fact() {
         .await
         .unwrap();
 
-    db.stage_remote_replay(
+    db.stage_v1(
         &remote,
         &SubscriptionReplay::Ended {
             reason: SubscriptionEnd::SourceClosed,
@@ -1141,7 +1238,7 @@ async fn ordinary_durable_turn_admission_advances_cursor_in_accept_transaction()
     let db = Database::open_in_memory().await.unwrap();
     let target = coordinator(&db).await;
     let remote = remote_fixture(&db).await;
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     let pending = db
@@ -1210,7 +1307,7 @@ async fn gap_is_not_a_fact_and_cursor_moves_only_when_notification_is_accepted()
     second.event_id = Uuid::new_v4();
     second.sequence = cursor(2).unwrap();
     events.push(second);
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Facts { events })
+    db.stage_v1(&remote, &SubscriptionReplay::Facts { events })
         .await
         .unwrap();
     let staged = db.pending_remote_notifications(&remote).await.unwrap();
@@ -1226,10 +1323,10 @@ async fn gap_is_not_a_fact_and_cursor_moves_only_when_notification_is_accepted()
             state: SubscriptionCurrentState::Nonterminal,
         },
     };
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Gap { gap: gap.clone() })
+    db.stage_v1(&remote, &SubscriptionReplay::Gap { gap: gap.clone() })
         .await
         .unwrap();
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Gap { gap: gap.clone() })
+    db.stage_v1(&remote, &SubscriptionReplay::Gap { gap: gap.clone() })
         .await
         .unwrap();
     let history = db
@@ -1261,7 +1358,7 @@ async fn gap_is_not_a_fact_and_cursor_moves_only_when_notification_is_accepted()
     let mut conflicting = gap.clone();
     conflicting.reason = GapReason::EventCount;
     assert!(db
-        .stage_remote_replay(&remote, &SubscriptionReplay::Gap { gap: conflicting })
+        .stage_v1(&remote, &SubscriptionReplay::Gap { gap: conflicting })
         .await
         .is_err());
     let pending = db.pending_remote_notifications(&remote).await.unwrap();
@@ -1369,7 +1466,7 @@ async fn failed_gap_authorization_attempts_survive_restart_and_exhaust_into_supp
         .into_owned();
     let db = open_migrated(&path).await;
     let remote = remote_fixture(&db).await;
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     let gap = SubscriptionGap {
@@ -1385,7 +1482,7 @@ async fn failed_gap_authorization_attempts_survive_restart_and_exhaust_into_supp
             },
         },
     };
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Gap { gap })
+    db.stage_v1(&remote, &SubscriptionReplay::Gap { gap })
         .await
         .unwrap();
     let fact = db
@@ -1482,7 +1579,7 @@ async fn malformed_replay_rolls_back_and_unsubscribe_blocks_unadmitted_but_prese
     bad.sequence = cursor(3).unwrap();
     events.push(bad);
     assert!(db
-        .stage_remote_replay(&remote, &SubscriptionReplay::Facts { events })
+        .stage_v1(&remote, &SubscriptionReplay::Facts { events })
         .await
         .is_err());
     assert!(db
@@ -1490,7 +1587,7 @@ async fn malformed_replay_rolls_back_and_unsubscribe_blocks_unadmitted_but_prese
         .await
         .unwrap()
         .is_empty());
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     let pending = db
@@ -1642,7 +1739,7 @@ async fn restart_preserves_staged_identity_and_admitted_cursor_after_lost_ack() 
     let target = coordinator(&db).await;
     let remote = remote_fixture(&db).await;
     let replay = single_fact();
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
     let id = db
         .pending_remote_notifications(&remote)
         .await
@@ -1651,7 +1748,7 @@ async fn restart_preserves_staged_identity_and_admitted_cursor_after_lost_ack() 
         .admission_id;
     db.pool.close().await;
     let db = open_migrated(&path).await;
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
     assert_eq!(
         db.pending_remote_notifications(&remote).await.unwrap()[0].admission_id,
         id
@@ -1686,8 +1783,8 @@ async fn same_event_uuid_on_different_destinations_cannot_alias_local_or_each_ot
     let first = remote_fixture(&db).await;
     let second = remote_fixture(&db).await;
     let replay = single_fact();
-    db.stage_remote_replay(&first, &replay).await.unwrap();
-    db.stage_remote_replay(&second, &replay).await.unwrap();
+    db.stage_v1(&first, &replay).await.unwrap();
+    db.stage_v1(&second, &replay).await.unwrap();
     let a = db
         .pending_remote_notifications(&first)
         .await
@@ -1790,7 +1887,7 @@ async fn authorize_source_at(
     delivery: &SubscriptionDelivery,
     observed_at_us: i64,
 ) -> SubscriptionAuthorization {
-    f.db.authorize_federation_delivery(
+    f.db.authorize_v1(
         &f.authority,
         f.subscription,
         &f.source.product_conversation_id,
@@ -2083,7 +2180,7 @@ async fn pre_enrollment_production_terminal_is_not_a_future_fact() {
         authority: send_authority(caller, verifier),
         subscription: Uuid::new_v4(),
     };
-    f.db.create_federation_subscription(
+    f.db.create_v1(
         &f.authority,
         f.subscription,
         &f.source.product_conversation_id,
@@ -2121,7 +2218,7 @@ async fn real_history_close_preserves_accepted_and_suppresses_every_unadmitted_f
         .await;
     }
     let (a, remote, target) = consumer_for_source(&f).await;
-    a.stage_remote_replay(&remote, &f.replay(0, NOW + 3).await)
+    a.stage_v1(&remote, &f.replay(0, NOW + 3).await)
         .await
         .unwrap();
     let pending = a.pending_remote_notifications(&remote).await.unwrap();
@@ -2137,7 +2234,7 @@ async fn real_history_close_preserves_accepted_and_suppresses_every_unadmitted_f
     }
     let first = &pending[0];
     let SubscriptionAuthorization::Authorized { authorization_id } =
-        authorize_source(&f, &first.content).await
+        authorize_source(&f, &v1(&first.content)).await
     else {
         panic!("authorization required")
     };
@@ -2175,7 +2272,7 @@ async fn real_history_close_preserves_accepted_and_suppresses_every_unadmitted_f
     );
     for note in pending.iter().skip(1) {
         assert_eq!(
-            authorize_source(&f, &note.content).await,
+            authorize_source(&f, &v1(&note.content)).await,
             SubscriptionAuthorization::Rejected {
                 reason: SubscriptionEnd::SourceClosed
             }
@@ -2281,7 +2378,7 @@ async fn revoke_and_unsubscribe_serialize_against_authorization_in_both_orders()
             }
             if revoke {
                 let after =
-                    f.db.authorize_federation_delivery(
+                    f.db.authorize_v1(
                         &f.authority,
                         f.subscription,
                         &f.source.product_conversation_id,
@@ -2347,7 +2444,7 @@ async fn source_closed_suppression_survives_restart_and_preserves_admitted_histo
             },
         ],
     };
-    db.stage_remote_replay(&remote, &replay).await.unwrap();
+    db.stage_v1(&remote, &replay).await.unwrap();
     let pending = db.pending_remote_notifications(&remote).await.unwrap();
     assert_eq!(pending.len(), 2);
 
@@ -2429,7 +2526,7 @@ async fn unsubscribe_identity_is_durable_retryable_and_never_reenrolls() {
         .into_owned();
     let db = open_migrated(&path).await;
     let remote = remote_fixture(&db).await;
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     db.begin_remote_unsubscribe(&remote.reference, remote.subscription_id)
@@ -2470,7 +2567,7 @@ async fn authorization_in_flight_before_failed_gap_remains_eligible() {
     f.emit("failed-gap-prefix", TerminalFactOutcome::Failed, NOW)
         .await;
     let (a, remote, target) = consumer_for_source(&f).await;
-    a.stage_remote_replay(&remote, &f.replay(0, NOW).await)
+    a.stage_v1(&remote, &f.replay(0, NOW).await)
         .await
         .unwrap();
     let note = a
@@ -2485,7 +2582,7 @@ async fn authorization_in_flight_before_failed_gap_remains_eligible() {
     let disconnected_at = NOW + MAX_DISCONNECTED_AGE_US;
     let terminal_replay = f.replay(0, disconnected_at).await;
     assert!(matches!(terminal_replay, SubscriptionReplay::Gap { .. }));
-    a.stage_remote_replay(&remote, &terminal_replay)
+    a.stage_v1(&remote, &terminal_replay)
         .await
         .unwrap();
     let attempts: i64 = sqlx::query_scalar(
@@ -2507,7 +2604,7 @@ async fn authorization_in_flight_before_failed_gap_remains_eligible() {
     assert_eq!(failed.admitted_cursor, SubscriptionCursor::START);
 
     let SubscriptionAuthorization::Authorized { authorization_id } =
-        authorize_source_at(&f, &note.content, disconnected_at).await
+        authorize_source_at(&f, &v1(&note.content), disconnected_at).await
     else {
         panic!("frozen prefix authorization required")
     };
@@ -2542,7 +2639,7 @@ async fn authorization_in_flight_before_failed_gap_remains_eligible() {
     assert_eq!(pending.len(), 1);
     assert!(matches!(
         pending[0].content,
-        SubscriptionDelivery::Gap { .. }
+        SubscriptionEventDelivery::Gap { .. }
     ));
 }
 
@@ -2550,7 +2647,7 @@ async fn authorization_in_flight_before_failed_gap_remains_eligible() {
 async fn interrupted_authorization_rolls_back_navigation_and_retries_after_slug_rename() {
     let db = open_migrated(":memory:").await;
     let remote = remote_fixture(&db).await;
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     let note = db
@@ -2635,7 +2732,7 @@ async fn interrupted_authorization_rolls_back_navigation_and_retries_after_slug_
 async fn received_navigation_is_canonical_durable_and_batched_with_authorization() {
     let db = open_migrated(":memory:").await;
     let remote = remote_fixture(&db).await;
-    db.stage_remote_replay(&remote, &single_fact())
+    db.stage_v1(&remote, &single_fact())
         .await
         .unwrap();
     let note = db
@@ -2791,7 +2888,7 @@ async fn local_unsubscribe_fences_inflight_confirmation_after_stop_barrier() {
     f.emit("in-flight", TerminalFactOutcome::Completed, NOW)
         .await;
     let (db, remote, target) = consumer_for_source(&f).await;
-    db.stage_remote_replay(&remote, &f.replay(0, NOW).await)
+    db.stage_v1(&remote, &f.replay(0, NOW).await)
         .await
         .unwrap();
     let note = db
@@ -2802,7 +2899,7 @@ async fn local_unsubscribe_fences_inflight_confirmation_after_stop_barrier() {
     db.request_remote_notification_authorization(&remote, &note.admission_id)
         .await
         .unwrap();
-    let authorized = authorize_source(&f, &note.content).await;
+    let authorized = authorize_source(&f, &v1(&note.content)).await;
     let SubscriptionAuthorization::Authorized { authorization_id } = authorized else {
         panic!("source authorized")
     };
@@ -2842,7 +2939,7 @@ async fn local_unsubscribe_fences_inflight_confirmation_after_stop_barrier() {
     assert_eq!(current.admitted_cursor, SubscriptionCursor::START);
     assert!(current.pending_unsubscribe);
     assert!(db
-        .stage_remote_replay(&remote, &f.replay(0, NOW).await)
+        .stage_v1(&remote, &f.replay(0, NOW).await)
         .await
         .is_err());
     assert!(db
@@ -2876,7 +2973,7 @@ async fn revocation_settlement_suppresses_authorizing_work_and_clears_unsubscrib
     second.sequence = cursor(2).unwrap();
     second.source_transcript_id = TranscriptConversationId::parse("second-transcript").unwrap();
     events.push(second);
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Facts { events })
+    db.stage_v1(&remote, &SubscriptionReplay::Facts { events })
         .await
         .unwrap();
     let notes = db.pending_remote_notifications(&remote).await.unwrap();
@@ -2963,7 +3060,7 @@ async fn local_unsubscribe_serializes_with_accepted_admission_in_both_barrier_or
         f.emit("accept-stop-race", TerminalFactOutcome::Completed, NOW)
             .await;
         let (db, remote, target) = consumer_for_source(&f).await;
-        db.stage_remote_replay(&remote, &f.replay(0, NOW).await)
+        db.stage_v1(&remote, &f.replay(0, NOW).await)
             .await
             .unwrap();
         let note = db
@@ -2975,7 +3072,7 @@ async fn local_unsubscribe_serializes_with_accepted_admission_in_both_barrier_or
             .await
             .unwrap();
         let SubscriptionAuthorization::Authorized { authorization_id } =
-            authorize_source(&f, &note.content).await
+            authorize_source(&f, &v1(&note.content)).await
         else {
             panic!("source authorized")
         };
@@ -3056,7 +3153,7 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
         .unwrap();
     let other_authority = send_authority(other_caller, other_verifier);
     let other_subscription = Uuid::new_v4();
-    f.db.create_federation_subscription(
+    f.db.create_v1(
         &other_authority,
         other_subscription,
         &f.source.product_conversation_id,
@@ -3089,7 +3186,7 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
         &staged_prefix,
         SubscriptionReplay::Facts { events } if events.len() == REPLAY_BATCH
     ));
-    a.stage_remote_replay(&remote, &staged_prefix)
+    a.stage_v1(&remote, &staged_prefix)
         .await
         .unwrap();
     assert_eq!(
@@ -3109,7 +3206,7 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
     };
     assert_eq!(gap.last_acknowledged, SubscriptionCursor::START);
     assert_eq!(gap.last_produced.get(), 1025);
-    a.stage_remote_replay(&remote, &terminal_replay)
+    a.stage_v1(&remote, &terminal_replay)
         .await
         .unwrap();
 
@@ -3118,9 +3215,9 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
         assert_eq!(pending.len(), REPLAY_BATCH + 1 - expected_sequence);
         assert!(pending
             .iter()
-            .all(|note| matches!(&note.content, SubscriptionDelivery::Fact { .. })));
+            .all(|note| matches!(&note.content, SubscriptionEventDelivery::Fact { .. })));
         let note = &pending[0];
-        let SubscriptionDelivery::Fact { fact } = &note.content else {
+        let SubscriptionEventDelivery::Fact { fact } = &note.content else {
             panic!("the frozen fact prefix must settle before the gap")
         };
         assert_eq!(
@@ -3131,7 +3228,7 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
             .await
             .unwrap();
         let SubscriptionAuthorization::Authorized { authorization_id } =
-            authorize_source_at(&f, &note.content, NOW + 1026).await
+            authorize_source_at(&f, &v1(&note.content), NOW + 1026).await
         else {
             panic!("failed-gap source must authorize each staged prefix fact")
         };
@@ -3152,7 +3249,7 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
     assert_eq!(pending_gap.len(), 1);
     assert!(matches!(
         &pending_gap[0].content,
-        SubscriptionDelivery::Gap { .. }
+        SubscriptionEventDelivery::Gap { .. }
     ));
     steer(&a, &target, &pending_gap[0].admission_id)
         .await
@@ -3173,7 +3270,7 @@ async fn drain_1025_with_gap_and_authorization_keeps_other_subscription_independ
         .is_empty());
 
     let other =
-        f.db.replay_federation_subscription(
+        f.db.replay_v1(
             &other_authority,
             other_subscription,
             &f.source.product_conversation_id,
@@ -3238,7 +3335,7 @@ async fn actual_local_and_remote_stable_id_collision_never_reinterprets_remote_f
         unreachable!()
     };
     events[0].source_transcript_id = TranscriptConversationId::parse(&local.id).unwrap();
-    db.stage_remote_replay(&remote, &SubscriptionReplay::Facts { events })
+    db.stage_v1(&remote, &SubscriptionReplay::Facts { events })
         .await
         .unwrap();
     let note = db
@@ -3787,3 +3884,4 @@ async fn real_creation_wait_token_and_cancelled_cleanup_paths_never_add_terminal
         1
     );
 }
+

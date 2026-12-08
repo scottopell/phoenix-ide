@@ -5,10 +5,10 @@ use crate::{
 use phoenix_core::domain::{
     close::TranscriptConversationId,
     federation_subscription::{
-        FederatedTerminalFact, GapReason, SubscriptionAuthorization, SubscriptionCurrentState,
-        SubscriptionCursor, SubscriptionDelivery, SubscriptionEnd, SubscriptionGap,
-        SubscriptionReference, SubscriptionReplay, SubscriptionSnapshot, SubscriptionState,
-        TerminalFactOccurrence, TerminalFactOccurrenceKind, TerminalFactOutcome,
+        EventProfile, GapReason, StoredEventBody, SubscriptionAuthorization,
+        SubscriptionCurrentState, SubscriptionCursor, SubscriptionEnd, SubscriptionEvent,
+        SubscriptionEventBody, SubscriptionEventDelivery, SubscriptionEventReplay, SubscriptionGap,
+        SubscriptionReference, SubscriptionSnapshot, SubscriptionState, TerminalFactOutcome,
         MAX_DISCONNECTED_AGE_US, MAX_UNACKNOWLEDGED_EVENTS, MAX_UNACKNOWLEDGED_PAYLOAD_BYTES,
         REPLAY_BATCH, TERMINAL_EVIDENCE_LIFETIME_US,
     },
@@ -30,6 +30,34 @@ fn uuid(value: &str) -> DbResult<Uuid> {
 }
 fn replay_batch_sql() -> DbResult<i64> {
     i64::try_from(REPLAY_BATCH).map_err(|error| invalid(&error.to_string()))
+}
+fn profile(value: &str) -> DbResult<EventProfile> {
+    EventProfile::try_from(value).map_err(invalid)
+}
+fn require_profile(stored: &str, requested: EventProfile) -> DbResult<()> {
+    if profile(stored)? == requested {
+        Ok(())
+    } else {
+        Err(DbError::FederationSubscriptionProfileMismatch)
+    }
+}
+fn event_body(row: &sqlx::sqlite::SqliteRow, generation_column: &str) -> DbResult<SubscriptionEventBody> {
+    SubscriptionEventBody::from_stored(StoredEventBody {
+        occurrence_kind: row.try_get("occurrence_kind")?,
+        occurrence_id: row.try_get("occurrence_id")?,
+        generation: u64::try_from(row.try_get::<i64, _>(generation_column)?)
+            .map_err(|_| invalid("negative event occurrence generation"))?,
+        outcome: row.try_get("outcome")?,
+    })
+    .map_err(invalid)
+}
+fn payload_bytes(transcript_id: &str, outcome: &str) -> DbResult<i64> {
+    transcript_id
+        .len()
+        .checked_add(outcome.len())
+        .and_then(|bytes| bytes.checked_add(96))
+        .and_then(|bytes| i64::try_from(bytes).ok())
+        .ok_or_else(|| invalid("event payload size overflow"))
 }
 fn end(value: &str) -> DbResult<SubscriptionEnd> {
     match value {
@@ -88,17 +116,65 @@ pub(crate) async fn append_terminal_tx(
         let inserted = sqlx::query("INSERT INTO federation_terminal_identities(event_id, subscription_id, occurrence_kind, occurrence_id, generation, continuation_state) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT(subscription_id, occurrence_kind, occurrence_id, generation) DO NOTHING")
             .bind(&event).bind(&subscription).bind(fact.occurrence_kind).bind(fact.occurrence_id).bind(fact.generation).bind(if awaiting { "awaiting" } else { "none" }).execute(&mut **tx).await?.rows_affected();
         if inserted == 1 {
-            let payload_bytes = fact
-                .transcript_id
-                .len()
-                .checked_add(fact.outcome.as_str().len())
-                .and_then(|bytes| bytes.checked_add(96))
-                .and_then(|bytes| i64::try_from(bytes).ok())
-                .ok_or_else(|| invalid("terminal payload size overflow"))?;
             sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,?2,?3,?4,?5,?6)")
-                .bind(event).bind(fact.transcript_id).bind(fact.outcome.as_str()).bind(fact.context_exhausted).bind(fact.occurred_at_us).bind(payload_bytes).execute(&mut **tx).await?;
+                .bind(event).bind(fact.transcript_id).bind(fact.outcome.as_str()).bind(fact.context_exhausted).bind(fact.occurred_at_us).bind(payload_bytes(fact.transcript_id, fact.outcome.as_str())?).execute(&mut **tx).await?;
         }
         retain_tx(tx, &subscription, fact.occurred_at_us).await?;
+    }
+    Ok(())
+}
+
+/// A wait state that `terminal_and_waits_v2` subscriptions report.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FederatedWait {
+    TaskApproval,
+    Question,
+}
+
+/// Append one wait occurrence to every active wait-profile subscription on the transcript's product.
+pub(crate) async fn append_wait_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    wait: FederatedWait,
+    occurrence_id: &str,
+    transcript_id: &str,
+    occurred_at_us: i64,
+) -> DbResult<()> {
+    let product: Option<String> = sqlx::query_scalar("SELECT c.product_conversation_id FROM conversations c JOIN product_conversations p ON p.id = c.product_conversation_id WHERE c.id = ?1 AND c.parent_conversation_id IS NULL AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open'")
+        .bind(transcript_id).fetch_optional(&mut **tx).await?;
+    let Some(product) = product else {
+        return Ok(());
+    };
+    let body = match wait {
+        FederatedWait::TaskApproval => SubscriptionEventBody::TaskApprovalWait {
+            occurrence_id: occurrence_id.to_owned(),
+        },
+        FederatedWait::Question => SubscriptionEventBody::QuestionWait {
+            occurrence_id: occurrence_id.to_owned(),
+        },
+    };
+    let stored = body.stored();
+    let generation =
+        i64::try_from(stored.generation).map_err(|_| invalid("wait generation overflow"))?;
+    let first = sqlx::query("INSERT INTO federation_terminal_occurrences(occurrence_kind,occurrence_id,generation,product_id) VALUES (?1,?2,?3,?4) ON CONFLICT DO NOTHING")
+        .bind(stored.occurrence_kind).bind(stored.occurrence_id).bind(generation).bind(&product).execute(&mut **tx).await?.rows_affected();
+    if first == 0 {
+        return Ok(());
+    }
+    let subscriptions: Vec<String> = sqlx::query_scalar(
+        "SELECT id FROM federation_subscriptions WHERE product_id = ?1 AND state = 'active' AND event_profile = 'terminal_and_waits_v2'",
+    )
+    .bind(product)
+    .fetch_all(&mut **tx)
+    .await?;
+    for subscription in subscriptions {
+        let event = Uuid::new_v4().to_string();
+        let inserted = sqlx::query("INSERT INTO federation_terminal_identities(event_id, subscription_id, occurrence_kind, occurrence_id, generation, continuation_state) VALUES (?1,?2,?3,?4,?5,'none') ON CONFLICT(subscription_id, occurrence_kind, occurrence_id, generation) DO NOTHING")
+            .bind(&event).bind(&subscription).bind(stored.occurrence_kind).bind(stored.occurrence_id).bind(generation).execute(&mut **tx).await?.rows_affected();
+        if inserted == 1 {
+            sqlx::query("INSERT INTO federation_terminal_payloads(event_id,source_transcript_id,outcome,context_exhausted,occurred_at_us,payload_bytes) VALUES (?1,?2,?3,0,?4,?5)")
+                .bind(event).bind(transcript_id).bind(stored.outcome).bind(occurred_at_us).bind(payload_bytes(transcript_id, stored.outcome)?).execute(&mut **tx).await?;
+        }
+        retain_tx(tx, &subscription, occurred_at_us).await?;
     }
     Ok(())
 }
@@ -316,12 +392,13 @@ impl Database {
         authority: &FederationSendAuthority,
         subscription: Uuid,
         product: &ProductConversationId,
+        event_profile: EventProfile,
         now: i64,
     ) -> DbResult<SubscriptionSnapshot> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let enrollment_id = federation_send_enrollment_id_tx(&mut tx, authority).await?;
         let existing = sqlx::query(
-            "SELECT enrollment_id, product_id FROM federation_subscriptions WHERE id = ?1",
+            "SELECT enrollment_id, product_id, event_profile FROM federation_subscriptions WHERE id = ?1",
         )
         .bind(subscription.to_string())
         .fetch_optional(&mut *tx)
@@ -329,6 +406,7 @@ impl Database {
         if let Some(row) = existing {
             if row.try_get::<String, _>("enrollment_id")? != enrollment_id.to_string()
                 || row.try_get::<String, _>("product_id")? != product.as_str()
+                || profile(row.try_get("event_profile")?)? != event_profile
             {
                 return Err(invalid("subscription binding mismatch"));
             }
@@ -341,7 +419,7 @@ impl Database {
                 return Err(invalid("subscription ended"));
             }
         } else {
-            sqlx::query("INSERT INTO federation_subscriptions(id,enrollment_id,product_id,created_at_us,last_contact_at_us) VALUES (?1,?2,?3,?4,?4)").bind(subscription.to_string()).bind(enrollment_id.to_string()).bind(product.as_str()).bind(now).execute(&mut *tx).await?;
+            sqlx::query("INSERT INTO federation_subscriptions(id,enrollment_id,product_id,created_at_us,last_contact_at_us,event_profile) VALUES (?1,?2,?3,?4,?4,?5)").bind(subscription.to_string()).bind(enrollment_id.to_string()).bind(product.as_str()).bind(now).bind(event_profile.as_str()).execute(&mut *tx).await?;
         }
         let snapshot = snapshot_tx(&mut tx, product).await?;
         tx.commit().await?;
@@ -351,29 +429,32 @@ impl Database {
     /// Acknowledge the caller's admitted cursor and replay a bounded retained batch.
     ///
     /// # Errors
-    /// Returns an error for a changed binding, invalid cursor, inactive enrollment, or failed transaction.
+    /// Returns an error for a changed binding, a different event profile, invalid cursor,
+    /// inactive enrollment, or failed transaction.
     pub async fn replay_federation_subscription(
         &self,
         authority: &FederationSendAuthority,
         subscription: Uuid,
         product: &ProductConversationId,
+        event_profile: EventProfile,
         after: SubscriptionCursor,
         now: i64,
-    ) -> DbResult<SubscriptionReplay> {
+    ) -> DbResult<SubscriptionEventReplay> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let enrollment_id = federation_send_enrollment_id_tx(&mut tx, authority).await?;
-        let row = sqlx::query("SELECT state, acknowledged_through FROM federation_subscriptions WHERE id = ?1 AND enrollment_id = ?2 AND product_id = ?3")
+        let row = sqlx::query("SELECT state, acknowledged_through, event_profile FROM federation_subscriptions WHERE id = ?1 AND enrollment_id = ?2 AND product_id = ?3")
             .bind(subscription.to_string()).bind(enrollment_id.to_string()).bind(product.as_str()).fetch_optional(&mut *tx).await?.ok_or_else(|| invalid("subscription unavailable"))?;
+        require_profile(row.try_get("event_profile")?, event_profile)?;
         let state: String = row.try_get("state")?;
         let id = subscription.to_string();
         if state == "failed_gap" {
             let gap = replay_failed_gap_tx(&mut tx, subscription, after, now).await?;
             tx.commit().await?;
-            return Ok(SubscriptionReplay::Gap { gap });
+            return Ok(SubscriptionEventReplay::Gap { gap });
         }
         if state != "active" {
             tx.commit().await?;
-            return Ok(SubscriptionReplay::Ended {
+            return Ok(SubscriptionEventReplay::Ended {
                 reason: end(&state)?,
             });
         }
@@ -389,7 +470,7 @@ impl Database {
         if state == "failed_gap" {
             let gap = replay_failed_gap_tx(&mut tx, subscription, after, now).await?;
             tx.commit().await?;
-            return Ok(SubscriptionReplay::Gap { gap });
+            return Ok(SubscriptionEventReplay::Gap { gap });
         }
         if after.get() != acknowledged {
             let next = acknowledged
@@ -425,31 +506,20 @@ impl Database {
         let events = rows
             .iter()
             .map(|row| {
-                Ok(FederatedTerminalFact {
+                Ok(SubscriptionEvent {
                     event_id: uuid(row.try_get("event_id")?)?,
                     sequence: cursor(row.try_get("sequence")?)?,
-                    occurrence: TerminalFactOccurrence::new(
-                        TerminalFactOccurrenceKind::try_from(
-                            row.try_get::<&str, _>("occurrence_kind")?,
-                        )
-                        .map_err(invalid)?,
-                        row.try_get::<String, _>("occurrence_id")?,
-                        u64::try_from(row.try_get::<i64, _>("occurrence_generation")?)
-                            .map_err(|_| invalid("negative terminal occurrence generation"))?,
-                    )
-                    .map_err(invalid)?,
                     source_transcript_id: TranscriptConversationId::parse(
                         row.try_get::<String, _>("source_transcript_id")?,
                     )
                     .map_err(|error| invalid(&error.to_string()))?,
-                    outcome: TerminalFactOutcome::try_from(row.try_get::<&str, _>("outcome")?)
-                        .map_err(invalid)?,
                     occurred_at_us: row.try_get("occurred_at_us")?,
+                    body: event_body(row, "occurrence_generation")?,
                 })
             })
             .collect::<DbResult<Vec<_>>>()?;
         tx.commit().await?;
-        Ok(SubscriptionReplay::Facts { events })
+        Ok(SubscriptionEventReplay::Facts { events })
     }
 
     /// End the exact subscription or fence its absent Create without retracting receipts.
@@ -499,6 +569,7 @@ pub struct RemoteSubscription {
     pub admitted_cursor: SubscriptionCursor,
     pub enrolled: bool,
     pub pending_unsubscribe: bool,
+    pub event_profile: EventProfile,
 }
 fn decode_remote(row: &sqlx::sqlite::SqliteRow) -> DbResult<RemoteSubscription> {
     Ok(RemoteSubscription {
@@ -517,6 +588,7 @@ fn decode_remote(row: &sqlx::sqlite::SqliteRow) -> DbResult<RemoteSubscription> 
         admitted_cursor: cursor(row.try_get("admitted_cursor")?)?,
         enrolled: row.try_get("enrolled")?,
         pending_unsubscribe: row.try_get("pending_unsubscribe")?,
+        event_profile: profile(row.try_get("event_profile")?)?,
     })
 }
 impl Database {
@@ -539,16 +611,17 @@ impl Database {
         tx.commit().await?;
         Ok(())
     }
-    /// Record successful source enrollment for an active retry identity.
+    /// Record successful source enrollment and the event profile the source confirmed.
     ///
     /// # Errors
-    /// Returns an error if the write fails.
+    /// Returns an error if the write fails or an enrolled row would change profile.
     pub async fn mark_remote_subscription_enrolled(
         &self,
         reference: &SubscriptionReference,
         subscription: Uuid,
+        event_profile: EventProfile,
     ) -> DbResult<()> {
-        sqlx::query("UPDATE federation_remote_subscriptions SET enrolled = 1 WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3 AND state = 'active'").bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).execute(&self.pool).await?;
+        sqlx::query("UPDATE federation_remote_subscriptions SET enrolled = 1, event_profile = ?4 WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3 AND state = 'active'").bind(reference.instance_id.to_string()).bind(subscription.to_string()).bind(reference.product_conversation_id.as_str()).bind(event_profile.as_str()).execute(&self.pool).await?;
         Ok(())
     }
     /// List saved source subscriptions, optionally restricted to an instance.

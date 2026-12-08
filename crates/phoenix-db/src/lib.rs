@@ -446,6 +446,8 @@ pub enum DbError {
     ProductCreationRequestConflict,
     #[error("federation send identity is already owned by another conversation")]
     FederationSendIdentityConflict,
+    #[error("federation subscription event profile does not match the requested protocol")]
+    FederationSubscriptionProfileMismatch,
     #[error("saved federation peer not found")]
     FederationPeerNotFound,
     #[error("saved federation peer name is ambiguous")]

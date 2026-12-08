@@ -519,17 +519,22 @@ pub(crate) async fn record_wait_entry_tx(
     state: &ConvState,
 ) -> DbResult<()> {
     crate::slack_gateway::record_slack_question_tx(tx, transcript_id, state).await?;
-    let (kind, outcome, identified_request) = match state {
+    use crate::federation_subscriptions::FederatedWait;
+    let (kind, outcome, identified_request, wait) = match state {
         ConvState::AwaitingUserResponse {
             request_authority, ..
         } => (
             "question_request",
             "awaiting_user_response",
             request_authority.request_id(),
+            FederatedWait::Question,
         ),
-        ConvState::AwaitingTaskApproval { .. } => {
-            ("task_approval_wait", "awaiting_task_approval", None)
-        }
+        ConvState::AwaitingTaskApproval { .. } => (
+            "task_approval_wait",
+            "awaiting_task_approval",
+            None,
+            FederatedWait::TaskApproval,
+        ),
         ConvState::Idle
         | ConvState::LlmRequesting { .. }
         | ConvState::SeededLlmRequesting { .. }
@@ -572,6 +577,7 @@ pub(crate) async fn record_wait_entry_tx(
     }
     let occurrence_id =
         identified_request.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToString::to_string);
+    let occurred_at_us = chrono::Utc::now().timestamp_micros();
     let watch_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT w.id FROM conversations c JOIN coordinator_watches w
          ON w.source_product_conversation_id = c.product_conversation_id
@@ -588,10 +594,17 @@ pub(crate) async fn record_wait_entry_tx(
             ON CONFLICT(source_occurrence_kind, source_occurrence_id, source_generation, watch_id) DO NOTHING")
             .bind(uuid::Uuid::new_v4().to_string()).bind(watch_id)
             .bind(&occurrence_id).bind(transcript_id)
-            .bind(chrono::Utc::now().timestamp_micros()).bind(kind).bind(outcome)
+            .bind(occurred_at_us).bind(kind).bind(outcome)
             .execute(&mut **tx).await?;
     }
-    Ok(())
+    crate::federation_subscriptions::append_wait_tx(
+        tx,
+        wait,
+        &occurrence_id,
+        transcript_id,
+        occurred_at_us,
+    )
+    .await
 }
 
 pub(crate) async fn record_summary_failure_tx(
