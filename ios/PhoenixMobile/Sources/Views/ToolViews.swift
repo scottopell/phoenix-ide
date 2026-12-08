@@ -70,6 +70,16 @@ struct ToolResultMessageView: View {
             } else {
                 GenericToolResultCard(content: content)
             }
+        case "read_image", "browser_take_screenshot":
+            let images = ToolResultImage.all(content: content, displayData: displayData)
+            if !isError, !images.isEmpty {
+                ImageResultCard(
+                    images: images,
+                    caption: ImageResultCard.caption(toolName: toolUse?.name ?? "", input: toolUse?.input),
+                    detail: ImageResultCard.detail(resultText))
+            } else {
+                GenericToolResultCard(content: content)
+            }
         default:
             GenericToolResultCard(content: content)
         }
