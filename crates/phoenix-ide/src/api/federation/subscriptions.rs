@@ -1335,7 +1335,7 @@ impl Drop for SubscriptionSync {
     }
 }
 
-async fn sync_pass_inner(runtime: &Arc<RuntimeManager>) {
+pub(crate) async fn sync_pass_inner(runtime: &Arc<RuntimeManager>) {
     if runtime.federation().is_none() {
         return;
     }

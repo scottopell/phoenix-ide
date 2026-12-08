@@ -594,7 +594,7 @@ async fn subscription_end_releases_unacknowledged_wait_evidence() {
                     &f.source.product_conversation_id,
                 )
                 .await
-                .unwrap()
+                .unwrap();
             }
             "revoke" => {
                 sqlx::query(

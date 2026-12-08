@@ -760,7 +760,8 @@ mod tests {
                 "{invalid}"
             );
         }
-        let mut extra = wait_event(&serde_json::json!({"kind":"question_wait","occurrence_id":"q"}));
+        let mut extra =
+            wait_event(&serde_json::json!({"kind":"question_wait","occurrence_id":"q"}));
         extra["reason"] = serde_json::json!("peer text");
         assert!(serde_json::from_value::<SubscriptionEvent>(extra).is_err());
         assert!(serde_json::from_value::<SubscriptionEventReplay>(

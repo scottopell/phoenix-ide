@@ -45,6 +45,7 @@ fn widened(old: &str, replacements: &[(&str, &str)]) -> String {
 /// object — including the rebuilt delivery-authorization table and every trigger that
 /// references a rebuilt table — is byte-identical after whitespace normalization.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn migration_203_changes_only_the_intended_schema_objects() {
     let db = Database::open_in_memory_prefix_for_test(202).await.unwrap();
     let before = schema(&db).await;
@@ -305,6 +306,7 @@ async fn rejects(db: &Database, sql: &str, message: &str) {
 /// The rebuilt tables pair kind with outcome, admit waits only on the wait profile, and
 /// keep the predecessor's foreign keys and cascades.
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn migrated_tables_pair_wait_kinds_with_profiles_and_keep_foreign_keys() {
     let (db, product) = populated_202().await;
     assert_eq!(run_through_for_test(db.pool(), 203).await.unwrap(), 1);

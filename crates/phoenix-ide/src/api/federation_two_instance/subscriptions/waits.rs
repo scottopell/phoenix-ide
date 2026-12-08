@@ -502,25 +502,22 @@ async fn invalid_v2_replay_stages_nothing_and_other_subscriptions_in_the_batch_s
     set_state(&b, &good_source.id, &task_wait()).await;
     *corrupt_product.lock().unwrap() = Some(bad_source.product_conversation_id.to_string());
 
+    // Visit the corrupt subscription first so the production batch loop must continue past it.
+    a.state.db.touch_remote_subscription(&good).await.unwrap();
     let batch = a
         .state
         .db
         .next_remote_subscription_sync_batch(4)
         .await
         .unwrap();
-    assert_eq!(batch.len(), 2);
-    let mut outcomes = Vec::new();
-    for remote in &batch {
-        outcomes.push((remote.subscription_id, sync(&a, remote).await));
-    }
-    for (id, outcome) in &outcomes {
-        if *id == bad.subscription_id {
-            assert!(outcome.is_err(), "invalid peer data must be rejected");
-        } else {
-            assert_eq!(*id, good.subscription_id);
-            outcome.as_ref().unwrap();
-        }
-    }
+    assert_eq!(
+        batch
+            .iter()
+            .map(|row| row.subscription_id)
+            .collect::<Vec<_>>(),
+        [bad.subscription_id, good.subscription_id]
+    );
+    crate::api::federation::subscriptions::sync_pass_inner(&a.state.runtime).await;
 
     let bad_row = refreshed(&a, &bad).await;
     assert_eq!(bad_row.state, SubscriptionState::Active);
