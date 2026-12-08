@@ -2,17 +2,19 @@
 
 ## Background
 
-`LLM_API_KEY_HELPER` lets operators configure a shell command that emits an API
-key or token to stdout. The existing `CommandCredential` runs the command silently,
-captures all stdout trimmed as the token, and caches it for a configurable TTL.
+A credential helper is a shell command that emits an API key or token to
+stdout. It is configured either globally through `LLM_API_KEY_HELPER` or per
+access plan through `auth = { kind = "helper", command = ... }` (REQ-LLM-015).
+Plans whose helper has an identical command and TTL share one helper
+instance; every other helper is independent.
 
-This works for simple helpers (`echo $TOKEN`) but breaks for interactive auth
-flows (OIDC device flow, SSO) where the helper:
-1. Emits a URL and a device code to stdout and blocks
-2. Waits for the user to complete auth in a browser
-3. Emits the token on the final line and exits
+Simple helpers (`echo $TOKEN`) print one line and exit. Interactive helpers
+(OIDC device flow, SSO):
+1. Emit a URL and a device code to stdout and block
+2. Wait for the user to complete auth in a browser
+3. Emit the token on the final line and exit
 
-The user cannot complete the flow because Phoenix never surfaces the instructions.
+The user can complete such a flow only if Phoenix surfaces the instructions.
 
 ---
 
@@ -50,7 +52,10 @@ for `required`/`failed`, spinner for `running`, vs. check config for
 
 ### REQ-CREDHELPER-003: Auth Execution Endpoint
 
-THE SYSTEM SHALL expose `POST /api/credential-helper/run` that:
+THE SYSTEM SHALL expose `GET /api/credential-helper/run` that:
+- Selects the helper of access plan `<name>` when called with `?plan=<name>`,
+  and otherwise the only configured helper, rejecting the call when several
+  plans use different helpers
 - Starts the helper subprocess if status is `required` or `failed`
 - Joins the existing run if status is `running` (no duplicate spawn)
 - Returns an SSE stream of events until the helper exits:
@@ -66,15 +71,17 @@ open the browser link, and complete OIDC auth — all without leaving Phoenix.
 
 ### REQ-CREDHELPER-004: Single Concurrent Execution
 
-THE SYSTEM SHALL run at most one helper process at a time.
+THE SYSTEM SHALL run at most one process per helper instance at a time.
 
-WHEN `POST /api/credential-helper/run` is called while a run is already in
-progress, the new connection SHALL receive all output lines emitted since the
-run started (replay) followed by live lines, with no new subprocess spawned.
+WHEN `GET /api/credential-helper/run` is called while that helper instance is
+already running, the new connection SHALL receive all output lines emitted
+since the run started (replay) followed by live lines, with no new subprocess
+spawned.
 
 **Rationale:** Multiple browser tabs or concurrent conversation starts should
-not spawn multiple auth processes. The first caller drives the auth; others
-observe.
+not spawn multiple auth processes for one helper. The first caller drives the
+auth; others observe. Helpers of different access plans authenticate
+different accounts, so they run independently.
 
 ---
 
@@ -106,16 +113,53 @@ for longer ones).
 
 ---
 
-### REQ-CREDHELPER-007: Cache Invalidation on 401
+### REQ-CREDHELPER-007: Bounded Refresh After a Rejected Credential
 
-WHEN the LLM provider returns HTTP 401 or 403 on any request
-THE SYSTEM SHALL immediately invalidate the cached credential
-AND set credential status to `required`
+WHEN the LLM provider rejects a request's helper credential as an
+authentication failure
+AND that credential is still the helper's cached credential
+AND it was obtained by an ordinary run (an automatic run on demand or a
+user-started run)
+THE SYSTEM SHALL start one helper run, recorded as a refresh after rejection
+AND SHALL end the request with an authentication error marked as recovery in
+progress, so the conversation waits in awaiting-recovery (REQ-BED-006) and
+retries the request once the helper settles
 
-**Rationale:** Tokens may expire before the configured TTL (server-side
-revocation, clock skew). The existing invalidate-on-401 mechanism in
-`LlmAuth` already handles this; it should continue to work and reflect
-correctly in the status API.
+WHEN the provider rejects a credential that was itself obtained by a refresh
+after rejection
+THE SYSTEM SHALL NOT run the helper again automatically
+AND SHALL mark the helper failed
+AND SHALL end the request with a terminal authentication error stating that
+the helper's refreshed credential was also rejected
+
+WHEN the provider rejects a credential that is no longer the helper's cached
+credential, because another request already refreshed it
+THE SYSTEM SHALL keep the newer credential
+AND SHALL treat the request as awaiting recovery, which resumes at once with
+the newer credential
+
+WHEN the provider rejects a helper credential while the helper is running
+THE SYSTEM SHALL join that run instead of starting another
+
+WHEN the provider rejects a helper credential while the helper has no valid
+cached credential (expired or cleared)
+THE SYSTEM SHALL start one helper run, recorded as a refresh after rejection
+
+WHEN the provider rejects a helper credential while the helper is failed
+THE SYSTEM SHALL end the request with a terminal authentication error and
+SHALL NOT start a run
+
+THE SYSTEM SHALL NOT retry a streaming request inline after a rejection,
+so tokens already streamed are never duplicated
+AND SHALL send nothing again but the rejected LLM request when recovery
+resumes, so no tool call executes twice
+
+**Rationale:** Tokens may be revoked before their TTL (server-side
+revocation, clock skew), and one refresh usually fixes that without user
+action. Bounding the refresh at one helper run per user action stops a
+helper that keeps producing rejected tokens from looping. Comparing the
+rejected credential with the cached one stops a late rejection of an old
+token from discarding a token another conversation just obtained.
 
 ---
 
@@ -130,8 +174,48 @@ THE SYSTEM SHALL display an auth status indicator in the global header:
 WHEN the user clicks the auth indicator with status `required` or `failed`
 THE SYSTEM SHALL open an auth panel showing:
 - The helper command (redacted to first word for security)
-- A scrolling output box streaming lines from `POST /api/credential-helper/run`
+- A scrolling output box streaming lines from `GET /api/credential-helper/run`
 - A success or error state when the run completes
 
 **Rationale:** The user should never need to fall back to the CLI to complete
 auth. The auth panel brings the terminal-style OIDC flow into the browser.
+
+---
+
+### REQ-CREDHELPER-009: Helper Run Deadline
+
+THE SYSTEM SHALL bound every helper run, for every helper configuration, by a
+fixed 15-minute deadline
+
+WHEN a helper run reaches the deadline
+THE SYSTEM SHALL kill the helper process without waiting for descendants that
+still hold its output
+AND SHALL set credential status to `failed` with the error `credential helper
+did not finish within 15 minutes`
+AND SHALL settle every waiter as failed, so the next run can start
+
+**Rationale:** Interactive sign-in can take minutes, so the deadline is
+generous. Without one, a hung helper would hold its instance in `running`
+until restart, and every later request and sign-in would join the hung run.
+
+---
+
+### REQ-CREDHELPER-010: Connectivity Message on Helper Failure
+
+WHEN a helper run fails on an access plan that declares a connectivity probe
+(REQ-LLM-019)
+AND the plan's check reports the plan unreachable
+THE SYSTEM SHALL end any conversation waiting on that recovery with a
+`connectivity_unavailable` error whose message is the plan's connectivity
+message, instead of an authentication error
+AND SHALL add that message as `connectivity_message` to the `error` event of
+a `GET /api/credential-helper/run?plan=<name>` stream
+
+WHEN the auth panel receives an `error` event carrying `connectivity_message`
+THE SYSTEM SHALL show that message
+AND SHALL NOT rerun the helper automatically
+
+**Rationale:** A helper that cannot reach its identity provider because the
+network or VPN is down fails like any other helper. Naming the network cause
+sends the user to the actual fix, and rerunning the helper before the network
+returns would only repeat the failure.

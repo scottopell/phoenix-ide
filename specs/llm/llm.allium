@@ -692,7 +692,7 @@ rule NetworkFailureDiagnosed {
         -- request or at startup. The original error is logged at warn.
         -- The same check, after the plan's credential helper fails during
         -- recovery, ends recovery as connectivity_unavailable
-        -- (credential-helper.allium HelperFailureOnUnreachablePlan).
+        -- (credential-helper.allium HelperFailureReportsConnectivity).
 }
 
 rule NetworkFailureKeptWhenReachable {
