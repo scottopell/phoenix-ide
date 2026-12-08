@@ -1,0 +1,8 @@
+{
+  "format": "phoenix-prefix65-runtime-followup-v1",
+  "status": "pending",
+  "runtime_component": true,
+  "full_qualification": false,
+  "release_binding_sha256": "c81760aaf607b9fe075d48ef251ded7819a669875ae1166765cd231eb5aa97da",
+  "failures": []
+}

@@ -26,10 +26,29 @@ state after graceful reopen, with exactly three inference POSTs. Original archiv
 87 verified receipt hashes, exact source equality and independent audit limits are
 under `receipts/runtime-44648f334/`. Exact-controller ordinary CI48009574272
 was cancelled with Rust jobs incomplete; it is **not** an overall CI pass. The workflow still intentionally fails its full-qualification gate.
-Exact-origin retry, in-flight restart settlement and foreign/scope/archive runtime
-refusals remain unverified regardless of the component result.
-These are qualification gaps, **not a runner-admission
-blocker or a passing full qualification**.
+The runtime-only follow-up at controller `df3ab9b0735907686ea3da659234d06832de069b`,
+[run48023607667](https://github.com/scottopell/phoenix-ide/actions/runs/48023607667),
+passed ordinary foreign/scope/archive refusals and controlled in-flight SIGKILL
+restart settlement. Independent inspection of provider requests and SQLite
+snapshots corroborates zero new runs for refusals, and one identical dispatched
+run receiving an accepted native interruption result after restart, with an idle
+parent and no observed duplicate instruction/result/child inference. This is
+**failed-child settlement**, not successful child completion or admission replay.
+Original receipts and the independent audit are under `receipts/followup-df3ab9b07/`.
+The original source tar omitted nine recipe inputs; a separately labelled exact-Git
+supplement closes semantic source reconstruction without rewriting the original
+or claiming a self-contained external payload. The earlier export-race and missing
+synthetic-CWD failures are retained under `receipts/followup-9469d9890/` and
+`receipts/followup-af1b079d1/`; neither established a runtime pass.
+
+Exact assistant-message/tool-origin admission replay remains unproven for the
+unmodified shipped executable. The bounded route/source inspection and three
+passing exact-RC39 database tests are documented in `receipts/replay-source-rc39/`;
+source tests are not shipped-binary proof. No supported external replay entry
+point was found among the inspected routes. A focused internal exact-source
+runtime test is the narrowest further source-level proof, not a substitute for
+external admission evidence. This is an evidence/control boundary, **not a
+runner-admission blocker or a passing full qualification**.
 Separate restored-copy/on-host admission is also outstanding. No deployment,
 merge, release retry, Homelab or production-data access occurred. Historical201
 passes remain separate and do not transfer to RC39/202.
@@ -122,8 +141,9 @@ fixtures, preserved snapshots and an actual published-candidate continuation/reo
 probe. Its presence is not a passing execution receipt. The ordinary lifecycle
 reports explicitly keep `qualification.successor_runtime_delivery = false`.
 
-Full qualification additionally needs exact successor assistant/tool-origin retry,
-foreign/scope/archive refusals and interrupted in-flight restart settlement. Do not
+Full qualification still needs shipped exact successor assistant/tool-origin
+admission replay and separate on-host admission; the `df3ab9b07` follow-up closes
+the ordinary refusals and interrupted in-flight settlement cases only. Do not
 stamp/delete ledger rows to manufacture201, replace runtime delivery with direct
 SQL acceptance, or count a fresh HTTP chat as exact-origin replay. See the historical
 `../systemd-prefix65-to201/target202-rehearsal-delta.md` for the source-level split.
@@ -205,8 +225,9 @@ settlement or a new chat. `ConversationRuntime::admit_sub_agent_continuation` an
 private command exposing it, and ordinary chat creates a new origin. A source-built
 Rust test could provide supplemental native-seam evidence, but cannot silently
 replace qualification of the unmodified published executable. The present component
-therefore makes no exact-origin replay claim. Fresh-origin foreign/scope/archive
-refusals and an interrupted in-flight restart also remain unverified.
+therefore makes no exact-origin replay claim. The later `df3ab9b07` follow-up
+independently verifies fresh-origin foreign/scope/archive refusals and actual
+in-flight restart settlement, without changing this replay boundary.
 
 Local validation of the repaired source: the focused real Rust fixture regression
 passed; `./dev.py check --lanes devpy,spec-shape,cargo-fmt` passed all three lanes.

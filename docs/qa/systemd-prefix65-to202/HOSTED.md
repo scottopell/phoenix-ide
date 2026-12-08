@@ -74,6 +74,38 @@ Original failures, source closures, ZIP metadata and receipt checksums are retai
 in the matching `receipts/runtime-<controller>/` directories. Expected refusal
 results count only for their named lifecycle boundaries, not runtime completion.
 
+## Runtime-only follow-up results
+
+The `runtime202` dispatch reuses the existing disposable no-AVX guest and exact
+release/fixture pins without rerunning the eight passing lifecycle cases.
+
+| Controller / run | Observed outcome |
+| --- | --- |
+| `9469d9890` / [48019664609](https://github.com/scottopell/phoenix-ide/actions/runs/48019664609) | Failed runner triggered inherited bootstrap shutdown before report export; no individual runtime verdict recovered. |
+| `af1b079d1` / [48020975089](https://github.com/scottopell/phoenix-ide/actions/runs/48020975089) | Export retained; all four ordinary kickoff calls rejected missing synthetic CWD before inference. Harness setup failure, not an external gate. |
+| `df3ab9b07` / [48023607667](https://github.com/scottopell/phoenix-ide/actions/runs/48023607667) | All four runtime cases pass; full gate deliberately false. |
+
+The final component's artifact is `16150059074`. Independent audit in
+`receipts/followup-df3ab9b07/` reads actual provider requests and standalone SQLite
+snapshots, not just its summary. Foreign/scope/archive refusals contain the native
+unavailable-child error and create zero new runs/instructions. Restart observes
+a real child inference blocked before response, a durably dispatched nonterminal
+run, owned-process SIGKILL/-9 before release, then identical-run native interruption
+settlement accepted by the idle parent. One child request and one instruction/result
+are observed, with no redispatch. This is failure settlement, not child success.
+
+All original receipts remain unchanged. The final run's original 26-file source
+archive is not a complete recipe closure: nine repository inputs were omitted.
+A separate exact-controller Git archive and separately origin-labelled candidate
+registry supplement semantic reconstruction. Neither is new executed evidence or
+a self-contained copy of external binaries/images/toolchains. The independent audit
+records these limits; no passing case was rerun to repair archive retention.
+
+Local validation for the corrected controller: 15 focused follow-up tests and
+`PHOENIX_CHECK_WORKERS=1 ./dev.py check --lanes devpy,spec-shape,cargo-fmt`
+passed. Ordinary CI outcomes are recorded separately in `receipts/followup-ci/`;
+local Python checks are not Rust CI coverage.
+
 ## Deliberately pending full qualification
 
 The cutover adapter integrates a guarded runtime **component**: genuine201 seed,
@@ -84,11 +116,19 @@ validation checks archive/report consistency without filesystem extraction.
 Implementation and local mocks do not establish that the component actually ran.
 See the README's exact-controller receipts for observed execution.
 
-Full qualification additionally needs exact assistant/tool-origin replay,
-foreign/scope/archive runtime refusals and in-flight restart settlement. The
-unmodified published executable has no callable external exact-origin replay
-seam. Duplicate HTTP chat or an idle restart is not equivalent; substituting a
-modified candidate or stamping simulated results would not satisfy the contract.
+Full qualification still needs shipped exact assistant/tool-origin admission
+replay and separate restored-copy/on-host admission. The follow-up closes only the
+ordinary refusals and in-flight restart settlement gaps. No supported external
+exact-origin admission replay seam was found in the inspected exact-RC39 route,
+CLI and startup paths; this is a bounded inspection result, not universal proof
+of impossibility. Three exact-source database tests pass, but neither those tests
+nor real restart receipt settlement re-dispatches the same admitted origin through
+the shipped runtime. A narrow internal runtime test preserving transcript,
+assistant-message/tool-use IDs and arguments could strengthen source-level proof
+without modifying the candidate; it would still not prove shipped external replay.
+See `receipts/replay-source-rc39/`. Duplicate HTTP chat or an idle restart is not
+equivalent; substituting a modified candidate or stamping simulated results would
+not satisfy the contract.
 
 Consequently `summarize` always writes `status: pending`,
 `successor_runtime_delivery: false`, `full_qualification: false`, and exits1.
