@@ -70,6 +70,8 @@ When one of these tools receives another string selector, the system shall resol
 
 When a trusted peer watches a ProductConversation, the system shall preserve the watch, its ordered event cursor, and unacknowledged delivery state across restarts of either instance.
 
+A remote watch shall report execution completion, failure, and cancellation. A remote watch whose event profile is `terminal_and_waits_v2` shall also report question and task-approval wait entry under REQ-FED-029; a `terminal_v1` watch reports terminal facts only (REQ-FED-030).
+
 **REQ-FED-010 — Continuation-following watch**
 
 When a watched ProductConversation continues into a successor transcript, the existing watch shall remain attached to the stable ProductConversation and each subsequent event shall identify its exact transcript.
@@ -109,6 +111,26 @@ Once peer revocation commits, the destination shall admit no new operation, watc
 **REQ-FED-016 — Revocation is not unsubscribe**
 
 When peer trust is revoked, the system shall terminally mark that peer's watches as revoked without requiring a successful unsubscribe exchange or acknowledgement from the revoked peer.
+
+**REQ-FED-029 — Remote wait-entry events**
+
+When a ProductConversation watched through a `terminal_and_waits_v2` subscription durably enters a task-approval wait or a question wait, the destination shall append one wait event to that subscription in the same transaction that records the local wait-entry occurrence, whether or not a local watch also exists. The event shall carry the same occurrence identity as the local occurrence: `task_approval_wait` or `question_request`, the question's authoritative request identity when present and otherwise the occurrence identity allocated with the wait entry, at generation 0. Re-persisting an identical pending wait shall not append another event; leaving and re-entering a wait shall append a new one.
+
+Wait events shall share the subscription's event sequence, unacknowledged event and byte bounds, terminal gap, terminal-evidence lifetime, delivery authorization, admission-before-acknowledgement, deduplication, terminal-prefix settlement, continuation following, unsubscribe and revocation rules defined for terminal facts in REQ-FED-009–016. A wait event shall not change the subscription's reported terminal state: enrollment and gap snapshots shall report a waiting conversation as nonterminal.
+
+A wait event shall carry only identifiers, kind, sequence, and occurrence time. It shall not carry question text, options, task plan or title, or other text authored by the destination's agent. The watching instance shall present a wait event to its Coordinator as a wait distinct from execution completion and task completion, state that the wait may already be resolved and that current state is available through `read_conversation` with the same `instance`, include the destination instance, stable ProductConversation, subscription, event, sequence, exact source transcript, and occurrence identities, and label the conversation and transcript identifiers as asserted by the authenticated peer.
+
+**REQ-FED-030 — Subscription event profiles and mixed-version delivery**
+
+Each remote subscription shall have exactly one event profile, fixed at creation: `terminal_v1` or `terminal_and_waits_v2`. A `terminal_v1` subscription shall never contain a wait event. A subscription shall not change profile; a watcher that wants wait events on a `terminal_v1` watch shall unsubscribe and create a new subscription.
+
+The terminal-fact v1 subscription endpoints and their request and response shapes shall remain unchanged, and shall serve only `terminal_v1` subscriptions. A v1 create, replay, or authorize request that names a `terminal_and_waits_v2` subscription shall be rejected with a conflict and shall not return a v1 response that omits events. Separate closed v2 create, replay, and authorize endpoints shall serve only `terminal_and_waits_v2` subscriptions; a v2 create naming an existing `terminal_v1` subscription shall be rejected as a binding conflict. Unsubscribe shall use one shared endpoint for both profiles. v2 endpoints shall not report a domain failure as HTTP 404 or 405.
+
+When creating a subscription, the watching instance shall request the v2 profile. If, and only if, the selected peer answers the v2 create with HTTP 404 or 405, the watching instance shall create the subscription through v1 at the same peer with the same subscription UUID and record `terminal_v1`. This protocol downgrade shall not select another peer or a local operation. An authentication rejection shall keep its revocation handling, and every other failure shall fail the create. After enrollment, replay and authorization shall use the endpoints of the recorded profile without probing the other profile.
+
+If a peer response fails to decode or validate, the watching instance shall reject the whole response without staging any event or moving the admitted cursor, shall retry later, and shall continue synchronizing other subscriptions. A future event class shall require a new profile rather than a new variant in an existing profile's shapes.
+
+Supporting a watching instance that is downgraded while it holds `terminal_and_waits_v2` subscriptions is outside this contract; the conflict rejection above only prevents such a downgrade from receiving an incomplete event sequence.
 
 ### Complexity boundaries
 
