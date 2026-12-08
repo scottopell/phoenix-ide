@@ -1,0 +1,1 @@
+Part of 04007. Renderers for the question tools as transcript rows: `ask_user_question` (the question and its options, and the answer once given; the live answering stays with QuestionCard), and the coordinator's `post_user_question`, `list_user_questions`, `withdraw_user_question` and `answer_conversation_question`. Cover: pending, answered, withdrawn, error.
