@@ -28,19 +28,24 @@ and checked byte-for-byte and as all 199 ordered version/name pairs through202.
 
 ## Fixture and isolation boundary
 
-`fixtures` downloads only the separately pinned historical v0.12.0 Linux
-predecessor, verifies its hash/size/embedded identity, runs it in a temporary
-allowlisted synthetic environment to create schema65, and invokes the frozen
-historical fixture population functions. It never downloads or executes rc38.
-The fixture retains its actual source65 ledger and a checksum/provenance manifest;
-no migration ledger rows are stamped or removed. This is **not** a genuine201
-continuation fixture.
+`fixtures` authenticates and stages the successful standalone synthetic65 input
+from artifact `16131654519` of run `47980601645`, controller `f8aa3c73504c44c100f2f82b08ad8ccd1905afc4`.
+Fresh metadata, archive size/digest and bounded regular-member hashes bind the
+original database, manifest and historical executable before staging. It does
+not freshly regenerate a timestamped database and pretend its bytes match a
+historical pin. No migration ledger rows are stamped or removed.
+
+The separately authenticated frozen201 executable is a fixture exporter only,
+never a candidate pin. Inside the isolated guest it migrates a read-only backup
+of that exact synthetic65 input to genuine201, then applies the pinned benign
+parent/child/successor seed transaction. The exact official rc39 executable owns
+the201→202 candidate migration. No rc38 executable or user data is used.
 
 `render` calls the prepared202 renderer, preserving its exact historical QEMU
 invocation, eight sequential fresh-overlay cases, KVM-only admission, owned-process
 cleanup, real reboots, read-only ISO payload and no NIC/shared filesystem. No
 secrets or host network configuration are copied into guests. Host GitHub tokens
-are scoped to the two download/export steps only.
+are scoped to the authenticated download/staging steps only.
 
 The existing CPU is `qemu64` for all eight cases. An additional guest exporter
 checks every observed CPU's flags for absence of AVX, AVX2, BMI1 and BMI2; hashes
@@ -57,14 +62,32 @@ inputs and original per-case receipts/journals. The original201 recipes and
 receipts are not edited. The inline CPU exporter is covered by the archived
 rendered transport and its checksum, not silently substituted into a guest module.
 
+## Observed runtime integration attempts
+
+- `fcdc6d5b1`, [run47994792185](https://github.com/scottopell/phoenix-ide/actions/runs/47994792185): all eight guests refused root-owned recipe admission. Preserved ISO ownership was the staging defect; no runtime or lifecycle pass is claimed.
+- `0f7c5f497`, [run47996824507](https://github.com/scottopell/phoenix-ide/actions/runs/47996824507): ownership fix passed; seven expected non-cutover lifecycle reports. Cutover setup failed before candidate runtime; real-input reproduction found the wrong genuine201 metadata document, while guest Python3.10 masked the original error with unavailable `ExceptionGroup`.
+- `a5497c3a8`, [run47999882630](https://github.com/scottopell/phoenix-ide/actions/runs/47999882630): seven expected lifecycle reports and a bounded original failure runtime archive. Genuine201 export and RC39 migrations completed, but the candidate API rejected the seed's unsupported model; the synthetic provider separately rejected startup discovery. Separate exact-controller ordinary CI passed. The archive directory matches the journey directory; the suspected path mismatch was not a defect.
+- Corrected controller `556860053`, [run48004144427](https://github.com/scottopell/phoenix-ide/actions/runs/48004144427): failed after discovery/first inference. Original database inspection proves the synthetic prior child had no submit_result message; the candidate refused continuation, then the strict provider rejected the parent error-result request. It selects an RC39 built-in model and accepts only exact GET `/v1/models` discovery, separately from exactly three inference requests. Integrated local checks, Python3.10 tests, the genuine201 Rust fixture regression and independent diff review passed; no hosted component pass is claimed. Exact-controller ordinary CI48004140762 succeeded.
+
+Original failures, source closures, ZIP metadata and receipt checksums are retained
+in the matching `receipts/runtime-<controller>/` directories. Expected refusal
+results count only for their named lifecycle boundaries, not runtime completion.
+
 ## Deliberately pending full qualification
 
-`runtime_probe.py` is not packaged/executed as a full runtime test. The genuine201
-benign parent/child/successor fixture and its authenticated migration provenance
-are absent; candidate reopen/provider orchestration, exact-origin retry
-deduplication, foreign/scope/archive refusals, and second-pass zero-pending proof
-are not integrated. Creating fake201 by deleting/stamping ledger rows or inserting
-a simulated runtime result would not satisfy those obligations.
+The cutover adapter integrates a guarded runtime **component**: genuine201 seed,
+exact rc39 migration and zero-change second pass, owned candidate/provider
+processes, successor continuation/delivery, and reopen after idle. A bounded
+archive carries its original private receipts through the serial channel; host
+validation checks archive/report consistency without filesystem extraction.
+Implementation and local mocks do not establish that the component actually ran.
+See the README's exact-controller receipts for observed execution.
+
+Full qualification additionally needs exact assistant/tool-origin replay,
+foreign/scope/archive runtime refusals and in-flight restart settlement. The
+unmodified published executable has no callable external exact-origin replay
+seam. Duplicate HTTP chat or an idle restart is not equivalent; substituting a
+modified candidate or stamping simulated results would not satisfy the contract.
 
 Consequently `summarize` always writes `status: pending`,
 `successor_runtime_delivery: false`, `full_qualification: false`, and exits1.

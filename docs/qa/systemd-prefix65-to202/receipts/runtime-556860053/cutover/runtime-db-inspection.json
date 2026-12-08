@@ -1,0 +1,41 @@
+{
+  "database_origin": "original runtime-failed-evidence.tar.gz runtime.sqlite (read-only inspection)",
+  "child_messages": 0,
+  "successor_messages": [
+    {
+      "message_id": "synthetic-runtime-successor:runtime-probe-000c93e347ec70900cbc26953894c5939bf7d99e16471c8b8afcd1399af39962",
+      "message_type": "user",
+      "content": "{\"text\":\"Synthetic successor parent kickoff marker.\"}"
+    },
+    {
+      "message_id": "da2ecc5c-6dea-47ed-b99c-7fe9b3227197",
+      "message_type": "agent",
+      "content": "[{\"type\":\"tool_use\",\"id\":\"synthetic-runtime-continue-call\",\"name\":\"continue_subagent\",\"input\":{\"child_id\":\"synthetic-runtime-child\",\"after_run_id\":\"synthetic-runtime-child\",\"additional_turns\":1,\"instruction\":\"Synthetic continuation instruction: return the marker result.\"}}]"
+    },
+    {
+      "message_id": "tool-result:36:da2ecc5c-6dea-47ed-b99c-7fe9b3227197:synthetic-runtime-continue-call",
+      "message_type": "tool",
+      "content": "{\"tool_use_id\":\"synthetic-runtime-continue-call\",\"content\":\"Sub-agent lifecycle conflict: the preceding run did not explicitly submit a result\",\"is_error\":true}"
+    }
+  ],
+  "child_run": [
+    {
+      "child_conversation_id": "synthetic-runtime-child",
+      "batch_id": "synthetic-runtime-initial-batch",
+      "predecessor_run_id": null,
+      "run_id": "synthetic-runtime-child",
+      "instruction_supplied": null,
+      "superseded_terminal_state": null,
+      "ordinal": 0,
+      "execution_authority": "read_only",
+      "max_turns": 5,
+      "timeout_millis": 1000,
+      "cancellation_requested_at_unix_micros": null,
+      "cancellation_cause": null,
+      "initial_dispatch_claimed_at_unix_micros": null,
+      "terminal_cause": "submit_result",
+      "terminal_at_unix_micros": 20,
+      "parent_accepted_at_unix_micros": 30
+    }
+  ]
+}

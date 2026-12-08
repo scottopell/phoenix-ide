@@ -9,11 +9,18 @@ at controller `f8aa3c73504c44c100f2f82b08ad8ccd1905afc4` passed all eight
 lifecycle cases using exact official bytes. Original execution receipts and
 independent audit scope/limitations are under `receipts/lifecycle-f8aa3c735/`.
 The final workflow step intentionally failed because full successor-runtime
-qualification was absent. The source now integrates a guarded genuine201 fixture
-export, candidate migration/provider/delivery/reopen component, and bounded
-runtime evidence transport; that integration has not yet executed in a guest.
+qualification was absent. The guarded genuine201 exporter and runtime transport
+have now executed in disposable guests. Attempt `a5497c3a8` reached the official
+candidate API but failed on synthetic model/provider contract defects; it did not
+pass the runtime component. Controller `556860053` in
+[run48004144427](https://github.com/scottopell/phoenix-ide/actions/runs/48004144427)
+passed discovery/first inference but failed continuation: the synthetic prior child
+had no persisted submit_result call. The candidate correctly refused it; component
+and full qualification remain false. Original evidence is retained under
+`receipts/runtime-556860053/`.
 Exact-origin retry, in-flight restart settlement and foreign/scope/archive runtime
-refusal evidence remain absent. These are qualification gaps, **not a runner-admission
+refusals remain unverified regardless of the component result.
+These are qualification gaps, **not a runner-admission
 blocker or a passing full qualification**.
 Separate restored-copy/on-host admission is also outstanding. No deployment,
 merge, release retry, Homelab or production-data access occurred. Historical201
@@ -100,30 +107,20 @@ VM execution. Once authorized it accepts the same `INPUT_DIR CANDIDATE_DIR
 EVIDENCE_DIR` arguments and runner/image prerequisites as the historical
 transport. It fails before the host provisioning path if the binding is absent.
 
-## Remaining split: actual target202 runtime behavior
+## Remaining split: full target202 runtime qualification
 
-This unit prepares **published lifecycle** coverage only. Reports explicitly carry
-`qualification.successor_runtime_delivery = false`. It is not an actual reopened
-candidate successor-continuation test, and the ordinary historical fixtures do
-not become benign migration202 continuation fixtures by relabeling them.
+The integrated component uses a genuine201 boundary, synthetic parent/child/successor
+fixtures, preserved snapshots and an actual published-candidate continuation/reopen
+probe. Its presence is not a passing execution receipt. The ordinary lifecycle
+reports explicitly keep `qualification.successor_runtime_delivery = false`.
 
-A partial, unintegrated `runtime_probe.py` is also present as separate work. Its
-presence does not establish an actual published-candidate runtime journey or
-change the full-qualification result: `successor_runtime_delivery` remains false.
-
-A separate implementation must add benign parent/child/successor/foreign fixtures,
-a genuine201 boundary, preserved row/message/batch/run snapshots, and actual
-candidate reopen/continuation delivery and acceptance. Verify original spawning
-provenance, exact successor invoking transcript/tool call, foreign/scope/archive
-refusals, exact retry deduplication and a zero-pending second migration pass. Do
-not stamp/delete ledger rows to manufacture201 or replace runtime delivery with
-a direct SQL INSERT. See the historical
-`../systemd-prefix65-to201/target202-rehearsal-delta.md` for the source-level
-coverage and its explicitly recorded runtime gap.
-
-Neither a lifecycle `passed` report nor SQL view existence closes that gap. Do
-not use this preparation to authorize production or claim full target202
-qualification until the split is implemented and independently reviewed.
+Full qualification additionally needs exact successor assistant/tool-origin retry,
+foreign/scope/archive refusals and interrupted in-flight restart settlement. Do not
+stamp/delete ledger rows to manufacture201, replace runtime delivery with direct
+SQL acceptance, or count a fresh HTTP chat as exact-origin replay. See the historical
+`../systemd-prefix65-to201/target202-rehearsal-delta.md` for the source-level split.
+Neither lifecycle results nor SQL view existence authorizes production or closes
+these runtime coverage gaps.
 
 ## Historical publication wait and offline validation (2026-12-08)
 
