@@ -1,7 +1,7 @@
 import XCTest
 
 final class PhoenixMobileFixtureUITests: XCTestCase {
-    private let app = XCUIApplication()
+    let app = XCUIApplication()
 
     override func setUpWithError() throws {
         continueAfterFailure = false
@@ -88,77 +88,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("message.user").isHittable)
     }
 
-    /// Patch results, each as the server sends it: three diffs and a failure, in each
-    /// appearance, with the long one opened.
-    func testPatchResultsCaptureEachAppearance() throws {
-        for (name, dark) in [("light", false), ("dark", true)] {
-            app.terminate()
-            launchFixture(.patch, dark: dark)
-            XCTAssertTrue(element("fixture.ready.patch").waitForExistence(timeout: 10))
-            let results = app.descendants(matching: .any).matching(identifier: "tool.patch.result")
-            XCTAssertTrue(results.firstMatch.waitForExistence(timeout: 10))
-            XCTAssertEqual(results.count, 3, "a card for each diff")
-            XCTAssertTrue(element("tool.genericResult").exists, "the failed patch, as it is")
-            attachScreenshot(named: "fixture-patch-\(name)")
-            // The first of them, the small diff, above.
-            app.swipeDown(velocity: .slow)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            XCTAssertTrue(element("tool.patch.warning").exists, "the receipt's warning is shown")
-            attachScreenshot(named: "fixture-patch-\(name)-top")
-            let copy = app.buttons.matching(identifier: "tool.copy").firstMatch
-            XCTAssertTrue(copy.exists, "the diff can be copied")
-            XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
-            app.swipeUp(velocity: .slow)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            let expand = element("tool.patch.expand")
-            XCTAssertTrue(expand.exists)
-            expand.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            app.swipeUp(velocity: .slow)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            attachScreenshot(named: "fixture-patch-\(name)-long")
-        }
-    }
-
-    /// Image results, each as the server sends it, in each appearance, and one opened
-    /// full screen. Which images a result holds is ImageResultTests'; the captures show
-    /// each card, the one that cannot be decoded with its placeholder.
-    func testImageResultsCaptureEachAppearance() throws {
-        for (name, dark) in [("light", false), ("dark", true)] {
-            app.terminate()
-            launchFixture(.images, dark: dark)
-            XCTAssertTrue(element("fixture.ready.images").waitForExistence(timeout: 10))
-            XCTAssertTrue(element("tool.imageResult").waitForExistence(timeout: 10))
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
-            func scroll(_ swipes: Int, up: Bool, then capture: String) {
-                // At the left edge, beside the images: a drag on one moves its own strip.
-                let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.55))
-                let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.2))
-                for _ in 0..<swipes {
-                    if up {
-                        high.press(forDuration: 0.05, thenDragTo: low, withVelocity: .fast, thenHoldForDuration: 0)
-                    } else {
-                        low.press(forDuration: 0.05, thenDragTo: high, withVelocity: .fast, thenHoldForDuration: 0)
-                    }
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-                }
-                attachScreenshot(named: "fixture-images-\(name)-\(capture)")
-            }
-            scroll(4, up: false, then: "end")
-            scroll(2, up: true, then: "middle")
-            scroll(4, up: true, then: "top")
-            let thumbnail = app.buttons.matching(identifier: "tool.image.thumbnail").firstMatch
-            XCTAssertTrue(thumbnail.exists)
-            thumbnail.tap()
-            let done = element("tool.image.done")
-            XCTAssertTrue(done.waitForExistence(timeout: 5), "opened full screen")
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
-            attachScreenshot(named: "fixture-images-\(name)-full")
-            done.tap()
-            XCTAssertTrue(done.waitForNonExistence(timeout: 5))
-        }
-    }
-
     /// Right-to-left blocks beside left-to-right ones and code, in each appearance.
     func testRightToLeftMarkdownCapturesEachAppearance() throws {
         for (name, dark) in [("light", false), ("dark", true)] {
@@ -174,32 +103,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             attachScreenshot(named: "fixture-markdown-rtl-\(name)-below")
             let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
             XCTAssertEqual(brightness < 0.5, dark, "\(name) brightness \(brightness)")
-        }
-    }
-
-    /// read_file results, each as the server sends it, in each appearance, with the
-    /// long one opened.
-    func testReadFileResultsCaptureEachAppearance() throws {
-        for (name, dark) in [("light", false), ("dark", true)] {
-            app.terminate()
-            launchFixture(.readFile, dark: dark)
-            XCTAssertTrue(element("fixture.ready.read-file").waitForExistence(timeout: 10))
-            XCTAssertTrue(element("tool.readFile.result").waitForExistence(timeout: 10))
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
-            attachScreenshot(named: "fixture-read-file-\(name)")
-            let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.55))
-            let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.2))
-            for step in 1...3 {
-                high.press(forDuration: 0.05, thenDragTo: low, withVelocity: .fast, thenHoldForDuration: 0)
-                RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-                attachScreenshot(named: "fixture-read-file-\(name)-up\(step)")
-            }
-            let expand = element("tool.readFile.expand")
-            if expand.exists {
-                expand.tap()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.6))
-                attachScreenshot(named: "fixture-read-file-\(name)-long")
-            }
         }
     }
 
@@ -1119,7 +1022,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         attachScreenshot(named: "jump-into-disclosure")
     }
 
-    private func launchFixture(
+    func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
         app.launchArguments = ["-fixture", fixture.rawValue] + arguments
@@ -1165,18 +1068,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         return target.exists
     }
 
-    private func element(_ identifier: String) -> XCUIElement {
+    func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
 
-    private func attachScreenshot(named name: String) {
+    func attachScreenshot(named name: String) {
         let attachment = XCTAttachment(screenshot: XCUIScreen.main.screenshot())
         attachment.name = name
         attachment.lifetime = .keepAlways
         add(attachment)
     }
 
-    private enum FixtureID: String {
+    enum FixtureID: String {
         case catalog
         case normal
         case loading

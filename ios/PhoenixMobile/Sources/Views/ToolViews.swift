@@ -2,35 +2,61 @@ import SwiftUI
 
 // Native tool rendering.
 //
-// The pattern: two dispatch views (`ToolUseBlockView` for tool_use blocks
-// inside agent messages, `ToolResultMessageView` for tool result messages)
-// switch on the tool name and route to a dedicated renderer. Every tool
-// without a dedicated renderer falls back to the generic JSON cards in
-// MessageViews.swift, so an unknown tool always degrades visibly rather
+// The pattern: `ToolRenderer.table` names each tool's renderer, and two
+// dispatch views (`ToolUseBlockView` for tool_use blocks inside agent
+// messages, `ToolResultMessageView` for tool result messages) switch on it.
+// Every tool without a dedicated renderer falls back to the generic JSON cards
+// in MessageViews.swift, so an unknown tool always degrades visibly rather
 // than vanishing.
 //
 // To add a native renderer for a tool:
-//   1. Add a case to `ToolUseBlockView` (and `ToolResultMessageView` if the
-//      result payload deserves better than the generic card).
+//   1. Add its line to `ToolRenderer.table`, and its cases to `ToolUseBlockView`
+//      and `ToolResultMessageView`.
 //   2. Consult the tool's wire shape in its spec (specs/<tool>/) and the
 //      web renderer (ui/src/components/MessageComponents.tsx) before
 //      inventing one.
 // The result-side join relies on `ConversationSession.toolUseIndex`
 // (tool_use_id -> ToolUseRef) because result messages carry only the id.
 
+/// The renderer a tool's calls and results are drawn with.
+enum ToolRenderer: Equatable {
+    case bash
+    case images
+    case patch
+    case readFile
+    case think
+    case generic
+
+    /// Each tool with a renderer of its own, one line per tool, sorted by name.
+    static let table: KeyValuePairs<String, ToolRenderer> = [
+        "bash": .bash,
+        "browser_take_screenshot": .images,
+        "patch": .patch,
+        "read_file": .readFile,
+        "read_image": .images,
+        "think": .think,
+    ]
+
+    private static let byName = Dictionary(uniqueKeysWithValues: table.map { ($0.key, $0.value) })
+
+    init(toolName: String?) {
+        self = toolName.flatMap { Self.byName[$0] } ?? .generic
+    }
+}
+
 /// Dispatch for one tool_use block inside an agent message.
 struct ToolUseBlockView: View {
     let block: JSONValue
 
     var body: some View {
-        switch block["name"]?.stringValue {
-        case "think":
+        switch ToolRenderer(toolName: block["name"]?.stringValue) {
+        case .think:
             ThinkCard(block: block)
-        case "bash":
+        case .bash:
             BashUseCard(block: block)
-        case "patch":
+        case .patch:
             PatchUseCard(block: block)
-        default:
+        case .images, .readFile, .generic:
             GenericToolUseCard(block: block)
         }
     }
@@ -46,15 +72,15 @@ struct ToolResultMessageView: View {
     var displayData: JSONValue?
 
     var body: some View {
-        switch toolUse?.name {
-        case "think":
+        switch ToolRenderer(toolName: toolUse?.name) {
+        case .think:
             // The think result is a fixed boilerplate string ("Thoughts
             // recorded…") aimed at the LLM, not the user; the ThinkCard
             // already shows the substance. Suppress unless it errored.
             if isError {
                 GenericToolResultCard(content: content)
             }
-        case "bash":
+        case .bash:
             if let result = BashResult(resultText: resultText) {
                 BashResultCard(result: result, isError: isError)
             } else {
@@ -62,14 +88,14 @@ struct ToolResultMessageView: View {
                 // degrade to the generic card, never to nothing.
                 GenericToolResultCard(content: content)
             }
-        case "read_file":
+        case .readFile:
             // An error has no display data; data that is not a read_file's is shown as it is.
             if !isError, let display = ReadFileDisplay(displayData) {
                 ReadFileResultCard(display: display, text: ReadFileText(resultText))
             } else {
                 GenericToolResultCard(content: content)
             }
-        case "patch":
+        case .patch:
             // A failed patch has no diff; data that is not a patch's, as from an older
             // server, is shown as it is.
             if !isError, let display = PatchDisplay(displayData) {
@@ -77,7 +103,7 @@ struct ToolResultMessageView: View {
             } else {
                 GenericToolResultCard(content: content)
             }
-        case "read_image", "browser_take_screenshot":
+        case .images:
             let images = ToolResultImage.all(content: content, displayData: displayData)
             if !isError, !images.isEmpty {
                 ImageResultCard(
@@ -87,7 +113,7 @@ struct ToolResultMessageView: View {
             } else {
                 GenericToolResultCard(content: content)
             }
-        default:
+        case .generic:
             GenericToolResultCard(content: content)
         }
     }
