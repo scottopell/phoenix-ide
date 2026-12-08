@@ -2999,6 +2999,7 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::DirectTurnConflict(_)
         | DbError::GitRepositoryWorkScopeProjectConflict { .. }
         | DbError::FederationSendAuthorityInactive
+        | DbError::FederationSubscriptionProfileMismatch
         | DbError::FederationSendIdentityConflict
         | DbError::FederationPeerNotFound
         | DbError::FederationPeerAmbiguous

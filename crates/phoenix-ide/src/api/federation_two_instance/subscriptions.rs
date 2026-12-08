@@ -697,7 +697,7 @@ async fn stage_one(
     assert_eq!(events.len(), 1);
     a.state
         .db
-        .stage_remote_replay(remote, &SubscriptionReplay::Facts { events })
+        .stage_remote_replay(remote, &SubscriptionReplay::Facts { events }.into())
         .await
         .unwrap();
     let pending = a
@@ -797,7 +797,7 @@ async fn actual_close_after_source_authorization_suppresses_unadmitted_fact() {
         reference: remote.reference.clone(),
         subscription_id: remote.subscription_id,
         operation: SubscriptionOperation::Authorize {
-            delivery: pending.content.clone(),
+            delivery: pending.content.clone().try_into().unwrap(),
         },
     };
     let response: SubscriptionResponse = b
@@ -1361,7 +1361,7 @@ async fn source_and_coordinator_continuation_preserve_exact_fact_and_follow_curr
         .await
         .unwrap();
     assert!(
-        matches!(&history[0].content, SubscriptionDelivery::Fact { fact } if fact.source_transcript_id.as_str() == source.id)
+        matches!(&history[0].content, SubscriptionEventDelivery::Fact { fact } if fact.source_transcript_id.as_str() == source.id)
     );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
@@ -1430,7 +1430,7 @@ async fn source_and_coordinator_continuation_preserve_exact_fact_and_follow_curr
         .await
         .unwrap();
     assert!(
-        matches!(&history[1].content, SubscriptionDelivery::Fact { fact } if fact.source_transcript_id.as_str() == successor.id)
+        matches!(&history[1].content, SubscriptionEventDelivery::Fact { fact } if fact.source_transcript_id.as_str() == successor.id)
     );
     a.stop().await;
     b.stop().await;
@@ -1518,7 +1518,7 @@ async fn subscription_peer_bearer_cannot_use_owner_routes_and_owner_password_can
         reference: remote.reference.clone(),
         subscription_id: remote.subscription_id,
         operation: SubscriptionOperation::Authorize {
-            delivery: pending.content,
+            delivery: pending.content.try_into().unwrap(),
         },
     };
     for operation in ["create", "replay", "authorize", "unsubscribe"] {
@@ -1777,7 +1777,7 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
         reference: remote.reference.clone(),
         subscription_id: remote.subscription_id,
         operation: SubscriptionOperation::Authorize {
-            delivery: pending.content,
+            delivery: pending.content.try_into().unwrap(),
         },
     };
     let authorized = request_peer(&resolved(&peer), &request).await.unwrap();
@@ -1964,12 +1964,13 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
             &authority,
             remote.subscription_id,
             &source.product_conversation_id,
+            remote.event_profile,
             SubscriptionCursor::START,
             failed_at_us,
         )
         .await
         .unwrap();
-    let SubscriptionReplay::Gap { gap } = &expired else {
+    let SubscriptionEventReplay::Gap { gap } = &expired else {
         panic!("disconnected-age failure must replay an explicit gap")
     };
     assert_eq!(gap.failed_at_us, failed_at_us);
@@ -1995,7 +1996,7 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
         .unwrap();
     assert_eq!(history.len(), 1);
     assert!(
-        matches!(&history[0].content, SubscriptionDelivery::Gap { gap } if gap.last_acknowledged == SubscriptionCursor::START && gap.last_produced.get() == 1 && gap.reason == GapReason::DisconnectedAge && matches!(gap.snapshot.state, SubscriptionCurrentState::Terminal { outcome: TerminalFactOutcome::Completed }))
+        matches!(&history[0].content, SubscriptionEventDelivery::Gap { gap } if gap.last_acknowledged == SubscriptionCursor::START && gap.last_produced.get() == 1 && gap.reason == GapReason::DisconnectedAge && matches!(gap.snapshot.state, SubscriptionCurrentState::Terminal { outcome: TerminalFactOutcome::Completed }))
     );
     let coordinator = a
         .state

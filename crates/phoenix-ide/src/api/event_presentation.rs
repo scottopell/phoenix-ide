@@ -3,8 +3,8 @@ use std::collections::HashMap;
 use phoenix_core::domain::{
     db_schema::{InputOrigin, MessageType, QuestionResolution},
     federation_subscription::{
-        GapReason, SubscriptionCurrentState, SubscriptionDelivery, TerminalFactOccurrenceKind,
-        TerminalFactOutcome,
+        GapReason, SubscriptionCurrentState, SubscriptionEventBody, SubscriptionEventDelivery,
+        TerminalFactOccurrenceKind, TerminalFactOutcome,
     },
     instance_identity::{InstanceId, PeerBaseUrl},
 };
@@ -64,6 +64,18 @@ pub enum FederatedEventOutcome {
     Cancelled,
 }
 
+/// What a federated fact reports: a terminal outcome, or entry into a wait (never completion).
+#[derive(Debug, Clone, Serialize, TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub enum FederatedFactOutcome {
+    Completed,
+    Failed,
+    Cancelled,
+    AwaitingTaskApproval,
+    AwaitingUserResponse,
+}
+
 #[derive(Debug, Clone, Serialize, TS)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export, export_to = "../../../ui/src/generated/")]
@@ -91,6 +103,8 @@ pub enum FederatedOccurrenceKind {
     InteractionResponse,
     Creation,
     ContinuationSummary,
+    TaskApprovalWait,
+    QuestionRequest,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -139,7 +153,7 @@ pub struct FederatedFactPresentation {
     pub source_occurrence_id: String,
     pub source_generation: i64,
     pub source_transcript_id: String,
-    pub outcome: FederatedEventOutcome,
+    pub outcome: FederatedFactOutcome,
     pub occurred_at_us: i64,
     pub disposition: FederatedEventDisposition,
     pub navigation: FederatedEventNavigation,
@@ -334,8 +348,36 @@ fn federated_presentation(
     let subscription_id = subscription_id.to_string();
     let disposition = federated_disposition(disposition);
     Ok(match content {
-        SubscriptionDelivery::Fact { fact } => {
-            let source_generation = i64::try_from(fact.occurrence.generation).map_err(|_| {
+        SubscriptionEventDelivery::Fact { fact } => {
+            let (source_occurrence_kind, source_occurrence_id, generation, outcome) =
+                match fact.body {
+                    SubscriptionEventBody::Terminal {
+                        occurrence,
+                        outcome,
+                    } => (
+                        federated_occurrence(occurrence.kind),
+                        occurrence.id,
+                        occurrence.generation,
+                        match outcome {
+                            TerminalFactOutcome::Completed => FederatedFactOutcome::Completed,
+                            TerminalFactOutcome::Failed => FederatedFactOutcome::Failed,
+                            TerminalFactOutcome::Cancelled => FederatedFactOutcome::Cancelled,
+                        },
+                    ),
+                    SubscriptionEventBody::TaskApprovalWait { occurrence_id } => (
+                        FederatedOccurrenceKind::TaskApprovalWait,
+                        occurrence_id,
+                        0,
+                        FederatedFactOutcome::AwaitingTaskApproval,
+                    ),
+                    SubscriptionEventBody::QuestionWait { occurrence_id } => (
+                        FederatedOccurrenceKind::QuestionRequest,
+                        occurrence_id,
+                        0,
+                        FederatedFactOutcome::AwaitingUserResponse,
+                    ),
+                };
+            let source_generation = i64::try_from(generation).map_err(|_| {
                 DbError::Serialization("federated occurrence generation exceeds i64".into())
             })?;
             EventPresentation::FederatedFact(FederatedFactPresentation {
@@ -346,17 +388,17 @@ fn federated_presentation(
                 subscription_id,
                 source_event_id: fact.event_id.to_string(),
                 sequence: fact.sequence.get(),
-                source_occurrence_kind: federated_occurrence(fact.occurrence.kind),
-                source_occurrence_id: fact.occurrence.id,
+                source_occurrence_kind,
+                source_occurrence_id,
                 source_generation,
                 source_transcript_id: fact.source_transcript_id.to_string(),
-                outcome: federated_outcome(fact.outcome),
+                outcome,
                 occurred_at_us: fact.occurred_at_us,
                 disposition,
                 navigation: federated_navigation(paths, origin),
             })
         }
-        SubscriptionDelivery::Gap { gap } => {
+        SubscriptionEventDelivery::Gap { gap } => {
             EventPresentation::FederatedGap(FederatedGapPresentation {
                 event_id: admission_id,
                 source_instance_id,
@@ -384,7 +426,7 @@ async fn load_federated_presentations(
     let mut origins: HashMap<InstanceId, Option<PeerBaseUrl>> = HashMap::new();
     for (notification, paths) in notifications.values() {
         if paths.is_some()
-            && matches!(notification.content, SubscriptionDelivery::Fact { .. })
+            && matches!(notification.content, SubscriptionEventDelivery::Fact { .. })
             && !origins.contains_key(&notification.reference.instance_id)
         {
             let peer = db
