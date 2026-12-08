@@ -25,7 +25,7 @@ successor continuation, delivered child result, stable durable identities and id
 state after graceful reopen, with exactly three inference POSTs. Original archives,
 87 verified receipt hashes, exact source equality and independent audit limits are
 under `receipts/runtime-44648f334/`. Exact-controller ordinary CI48009574272
-succeeded. The workflow still intentionally fails its full-qualification gate.
+was cancelled with Rust jobs incomplete; it is **not** an overall CI pass. The workflow still intentionally fails its full-qualification gate.
 Exact-origin retry, in-flight restart settlement and foreign/scope/archive runtime
 refusals remain unverified regardless of the component result.
 These are qualification gaps, **not a runner-admission

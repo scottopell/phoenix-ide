@@ -1,6 +1,6 @@
 # RC39 bounded synthetic runtime component passed — full qualification NO-GO
 
-Private disposable [run48009354116](https://github.com/scottopell/phoenix-ide/actions/runs/48009354116), exact controller `44648f33444a79d05bc06968c35427ac343a9bdb`. Eight-case execution step passed; overall workflow failed its explicit full-qualification gate. Ordinary exact-controller [CI48009574272](https://github.com/scottopell/phoenix-ide/actions/runs/48009574272) succeeded, separately from qualification.
+Private disposable [run48009354116](https://github.com/scottopell/phoenix-ide/actions/runs/48009354116), exact controller `44648f33444a79d05bc06968c35427ac343a9bdb`. Eight-case execution step passed; overall workflow failed its explicit full-qualification gate. Ordinary exact-controller [CI48009574272](https://github.com/scottopell/phoenix-ide/actions/runs/48009574272) was cancelled with Rust build/test jobs incomplete; it is not an overall pass. The earlier retention narrative incorrectly called it successful; this correction is backed by ordinary-ci.json. Completed lanes include devpy, spec/UI, clippy, formatting, musl, e2e and both release-helper lanes, but do not substitute for the cancelled Rust jobs.
 
 ## Provenance and retention
 
