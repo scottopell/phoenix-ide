@@ -2,20 +2,18 @@ import Foundation
 import Observation
 
 /// Read-through cache of the conversation list. The cached copy renders
-/// instantly (including with no connectivity); a refresh replaces it when
-/// the server answers.
+/// instantly (including with no connectivity); the list stream's lists replace it.
 @MainActor
 @Observable
 final class ConversationListStore {
     private(set) var conversations: [Conversation] = []
     private(set) var lastRefreshed: Date?
-    var isRefreshing: Bool { refreshToken != nil }
     private(set) var lastError: String?
-    /// Read state per aggregate identity, from the last successful refresh
+    /// Read state per aggregate identity, from the last applied list
     /// plus local optimistic changes. Not persisted: offline rows show no
     /// unread indicator rather than a stale one.
     private(set) var readStates: [String: ProductConversationReadState] = [:]
-    /// Cached PR per aggregate identity from the last successful refresh.
+    /// Cached PR per aggregate identity from the last applied list.
     /// Not persisted, like `readStates`.
     private(set) var cachedPrs: [String: ProductConversationPr] = [:]
     private(set) var coordinatorReadState: CoordinatorListEntry?
@@ -42,25 +40,12 @@ final class ConversationListStore {
     private(set) var transcriptToAggregate: [String: String] = [:]
     private(set) var aggregateToCachedTranscript: [String: String] = [:]
 
-    /// Reset invalidates an in-flight refresh. Row-level changes are folded
-    /// into its result so the refresh can still update unrelated rows.
-    private var generation = 0
-    private var refreshToken: UUID?
     /// Changes on every list mutation, including non-destructive upserts.
-    /// Background fetches use this separately from foreground refresh merging.
     private var externalMutationGeneration = 0
     /// Updates of rows that were there already, by aggregate: an open conversation sends
     /// them at any time, also while a list is read. They do not make that list stale.
     private var liveUpdateGeneration = 0
     private var liveUpdatedAt: [String: Int] = [:]
-    /// Server-pushed rows received after the current full refresh began,
-    /// keyed by ProductConversation aggregate identity.
-    private var upsertsDuringRefresh: [String: Conversation] = [:]
-    /// Aggregate identities removed or archived after the current full refresh began.
-    private var exclusionsDuringRefresh: Set<String> = []
-    /// Read-state changes applied after the current full refresh began,
-    /// keyed by aggregate identity; they win over the refresh's older values.
-    private var readStatesDuringRefresh: [String: ProductConversationReadState] = [:]
     /// Bumped by every local read-state change; an external page fetched
     /// before a change keeps that aggregate's local value.
     private var readStateGeneration = 0
@@ -83,47 +68,6 @@ final class ConversationListStore {
             rebuildIndexesFromConversations()
             hydrateIndexesFromSnapshots()
             persistCache()
-        }
-    }
-
-    func refresh(api: PhoenixAPI) async {
-        guard refreshToken == nil else { return }
-        externalMutationGeneration += 1
-        let token = UUID()
-        refreshToken = token
-        defer {
-            if refreshToken == token {
-                refreshToken = nil
-                upsertsDuringRefresh.removeAll()
-                exclusionsDuringRefresh.removeAll()
-                readStatesDuringRefresh.removeAll()
-            }
-        }
-        let startedGeneration = generation
-        do {
-            let page = try await api.listConversationPage()
-            let fresh = page.conversations
-            guard generation == startedGeneration else { return }
-            externalMutationGeneration += 1
-            let missingProvisioningShells = await confirmedMissingProvisioningShells(
-                api: api,
-                fresh: fresh + Array(upsertsDuringRefresh.values))
-            guard generation == startedGeneration,
-                  !Task.isCancelled,
-                  refreshToken == token
-            else { return }
-            apply(Self.merging(
-                fresh,
-                preserving: missingProvisioningShells.merging(upsertsDuringRefresh) { _, upsert in upsert },
-                excluding: exclusionsDuringRefresh))
-            adoptAnnotations(from: page)
-            for (aggregateId, state) in readStatesDuringRefresh {
-                setReadState(state, forAggregateId: aggregateId)
-            }
-            lastError = nil
-        } catch {
-            guard generation == startedGeneration else { return }
-            lastError = (error as? APIError)?.errorDescription ?? error.localizedDescription
         }
     }
 
@@ -177,14 +121,11 @@ final class ConversationListStore {
 
     nonisolated static func merging(
         _ fresh: [Conversation],
-        preserving upserts: [String: Conversation],
-        excluding exclusions: Set<String> = []
+        preserving upserts: [String: Conversation]
     ) -> [Conversation] {
-        var byId = Dictionary(uniqueKeysWithValues: fresh
-            .filter { !exclusions.contains($0.aggregateIdentity) }
-            .map { ($0.aggregateIdentity, $0) })
+        var byId = Dictionary(uniqueKeysWithValues: fresh.map { ($0.aggregateIdentity, $0) })
         let placed = rowsPlaced(by: fresh)
-        for (id, conversation) in upserts where !exclusions.contains(id) {
+        for (id, conversation) in upserts {
             if conversation.serverIdentity == nil, let identity = placed[conversation.id] {
                 // The list names this row's conversation, so a stand-in must
                 // not add it a second time.
@@ -320,9 +261,6 @@ final class ConversationListStore {
         persistCache()
     }
 
-    /// Apply an externally fetched list (background attention check) so a
-    /// cold open renders fresher data. Skipped while a foreground refresh
-    /// is in flight; the generation guard semantics match refresh().
     /// The list stream ended an attempt without a list.
     func recordListFailure(_ error: Error) {
         lastError = (error as? APIError)?.errorDescription ?? error.localizedDescription
@@ -341,32 +279,15 @@ final class ConversationListStore {
             liveUpdateGeneration: liveUpdateGeneration)
     }
 
-    func canApplyExternal(startedAt token: ExternalRefreshToken) -> Bool {
-        !isRefreshing && token.generation == externalMutationGeneration
-    }
-
-    /// A list read before an applied one cannot replace it. `supersedingRefresh`:
-    /// the list stream's, which a refresh under way does not hold back; that
-    /// refresh's answer is dropped instead.
+    /// A list read before an applied one cannot replace it.
     @discardableResult
     func applyExternal(
         _ fresh: [Conversation],
         preserving localRows: [Conversation] = [],
         annotations page: PhoenixAPI.ConversationListPage? = nil,
-        startedAt token: ExternalRefreshToken,
-        supersedingRefresh: Bool = false
+        startedAt token: ExternalRefreshToken
     ) -> Bool {
-        guard supersedingRefresh
-            ? token.generation == externalMutationGeneration
-            : canApplyExternal(startedAt: token)
-        else { return false }
-        if supersedingRefresh, isRefreshing {
-            generation += 1
-            refreshToken = nil
-            upsertsDuringRefresh.removeAll()
-            exclusionsDuringRefresh.removeAll()
-            readStatesDuringRefresh.removeAll()
-        }
+        guard token.generation == externalMutationGeneration else { return false }
         externalMutationGeneration += 1
         var preservedByAggregate = Dictionary(uniqueKeysWithValues: localRows.map {
             ($0.aggregateIdentity, $0)
@@ -410,7 +331,7 @@ final class ConversationListStore {
     }
 
     /// Merge a single updated conversation (e.g. after creation or an SSE
-    /// update in an open session) without waiting for a full refresh.
+    /// update in an open session) without waiting for a list.
     func upsert(_ conversation: Conversation) {
         var conversation = Self.terminalizingHistory(conversation)
         if conversation.serverIdentity == nil,
@@ -432,10 +353,6 @@ final class ConversationListStore {
             liveUpdatedAt[aggregateIdentity] = liveUpdateGeneration
         } else {
             externalMutationGeneration += 1
-        }
-        if isRefreshing {
-            exclusionsDuringRefresh.remove(aggregateIdentity)
-            upsertsDuringRefresh[aggregateIdentity] = conversation
         }
         transcriptToAggregate[conversation.transcriptRowIdentity] = aggregateIdentity
         if ConversationSession.hasCachedSnapshot(conversationId: conversation.transcriptRowIdentity)
@@ -492,10 +409,6 @@ final class ConversationListStore {
 
     func remove(aggregateId: String) {
         externalMutationGeneration += 1
-        upsertsDuringRefresh[aggregateId] = nil
-        if isRefreshing {
-            exclusionsDuringRefresh.insert(aggregateId)
-        }
         conversations.removeAll { $0.aggregateIdentity == aggregateId }
         transcriptToAggregate = transcriptToAggregate.filter { $0.value != aggregateId }
         aggregateToCachedTranscript[aggregateId] = nil
@@ -541,13 +454,8 @@ final class ConversationListStore {
     }
 
     func reset() {
-        generation += 1
-        refreshToken = nil
         externalMutationGeneration += 1
         liveUpdatedAt.removeAll()
-        upsertsDuringRefresh.removeAll()
-        exclusionsDuringRefresh.removeAll()
-        readStatesDuringRefresh.removeAll()
         conversations = []
         transcriptToAggregate = [:]
         aggregateToCachedTranscript = [:]
@@ -571,7 +479,6 @@ final class ConversationListStore {
     }
 
     func setReadState(_ state: ProductConversationReadState, forAggregateId aggregateId: String) {
-        if isRefreshing { readStatesDuringRefresh[aggregateId] = state }
         readStateGeneration += 1
         readStateChangedAt[aggregateId] = readStateGeneration
         if coordinatorReadState?.product_conversation_id == aggregateId {

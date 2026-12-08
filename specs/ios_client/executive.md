@@ -54,7 +54,7 @@ The hosted iOS job remains responsible for executing these unit regressions.
 | REQ-IOS-002 offline queue | `Outbox` (contract), `ConversationSession.send/drainOutbox` |
 | REQ-IOS-003 idempotent delivery | `Outbox.enqueue` (localId = message_id), `ConversationSession.inFlight` |
 | REQ-IOS-004 auto drain | drain triggers in `ConversationSession` + `ConnectivityMonitor` observers |
-| REQ-IOS-005 SSE + reconnect | `ios_client_lifecycle.allium`, `SSEParser`, `PhoenixEvent`, `ConversationSession.streamLoop`; the list stream: `AppModel.startAggregateEventStream`, `readListStream`, `applyStreamList` (`ForegroundReconnectTests`, `ReconciliationIdentityTests`). Pull to refresh and the close flow still read the list over HTTP besides the stream |
+| REQ-IOS-005 SSE + reconnect | `ios_client_lifecycle.allium`, `SSEParser`, `PhoenixEvent`, `ConversationSession.streamLoop`; the list stream: `AppModel.startAggregateEventStream`, `readListStream`, `applyStreamList` (`ForegroundReconnectTests`, `ReconciliationIdentityTests`). Pull to refresh and Retry connect the stream anew (`AppModel.refreshList`); Close takes its list change from the stream and reads the conversation itself. The read cursor still reads the list over HTTP for each advance (REQ-IOS-023) |
 | REQ-IOS-006 steering visibility | `Outbox.markAccepted(steering:)`, `OutboxEntryView` |
 | REQ-IOS-007 connectivity transparency | `OfflineBanner`, `ConnectionStateBar`, composer send tint |
 | REQ-IOS-008 auth/TLS | `PhoenixAPI` (Bearer), `ServerTrustDelegate` + `CertPinStore` (TOFU pinning), `Keychain` |
