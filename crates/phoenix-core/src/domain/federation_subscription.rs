@@ -707,7 +707,7 @@ mod tests {
         }
     }
 
-    fn wait_event(body: serde_json::Value) -> serde_json::Value {
+    fn wait_event(body: &serde_json::Value) -> serde_json::Value {
         serde_json::json!({
             "event_id": "6f1c2a52-8c1e-4d8f-9a39-2f4e6b1d7c01",
             "sequence": 1,
@@ -720,7 +720,7 @@ mod tests {
     #[test]
     fn v2_event_wire_is_closed_and_typed_by_event_class() {
         let task =
-            wait_event(serde_json::json!({"kind":"task_approval_wait","occurrence_id":"w-1"}));
+            wait_event(&serde_json::json!({"kind":"task_approval_wait","occurrence_id":"w-1"}));
         let parsed: SubscriptionEvent = serde_json::from_value(task.clone()).unwrap();
         assert_eq!(
             parsed.body,
@@ -730,14 +730,14 @@ mod tests {
         );
         assert_eq!(serde_json::to_value(&parsed).unwrap(), task);
         let question: SubscriptionEvent = serde_json::from_value(wait_event(
-            serde_json::json!({"kind":"question_wait","occurrence_id":"q-1"}),
+            &serde_json::json!({"kind":"question_wait","occurrence_id":"q-1"}),
         ))
         .unwrap();
         assert!(!EventProfile::TerminalV1.admits(&question.body));
         assert!(EventProfile::TerminalAndWaitsV2.admits(&question.body));
         assert!(FederatedTerminalFact::try_from(question).is_err());
 
-        let terminal = wait_event(serde_json::json!({
+        let terminal = wait_event(&serde_json::json!({
             "kind":"terminal",
             "occurrence":{"kind":"steering","id":"m","generation":0},
             "outcome":"completed",
@@ -756,11 +756,11 @@ mod tests {
             serde_json::json!({"kind":"plan_wait","occurrence_id":"p"}),
         ] {
             assert!(
-                serde_json::from_value::<SubscriptionEvent>(wait_event(invalid.clone())).is_err(),
+                serde_json::from_value::<SubscriptionEvent>(wait_event(&invalid)).is_err(),
                 "{invalid}"
             );
         }
-        let mut extra = wait_event(serde_json::json!({"kind":"question_wait","occurrence_id":"q"}));
+        let mut extra = wait_event(&serde_json::json!({"kind":"question_wait","occurrence_id":"q"}));
         extra["reason"] = serde_json::json!("peer text");
         assert!(serde_json::from_value::<SubscriptionEvent>(extra).is_err());
         assert!(serde_json::from_value::<SubscriptionEventReplay>(
