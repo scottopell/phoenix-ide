@@ -199,6 +199,8 @@ struct MarkdownTailText: View {
     let role: MarkdownRole
     let metrics: MarkdownMetrics
     var label: String?
+    /// The whole paragraph's direction, when `text` is only its end.
+    var direction: NSWritingDirection?
 
     /// Up to here a text view is quick enough, and wraps as the finished one will.
     static let textViewLimit = 4_000
@@ -208,8 +210,24 @@ struct MarkdownTailText: View {
             .lineSpacing(MarkdownStyleSpacing.line(role, metrics))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // In the direction the finished text view lays it out in, against that edge.
+            .environment(\.layoutDirection, Self.layoutDirection(text, role, direction) ?? layoutDirection)
             .accessibilityIdentifier("markdown.tail")
             .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
+    }
+
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    /// The direction a text view gives this text; nil where it follows the interface.
+    static func layoutDirection(
+        _ text: MarkdownText, _ role: MarkdownRole, _ direction: NSWritingDirection? = nil
+    ) -> LayoutDirection? {
+        if role.kind == .code { return .leftToRight }
+        switch direction ?? MarkdownTextCache.writingDirection(text.string) {
+        case .rightToLeft: return .rightToLeft
+        case .leftToRight: return .leftToRight
+        default: return nil
+        }
     }
 
     static func attributed(

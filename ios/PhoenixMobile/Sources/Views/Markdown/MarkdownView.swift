@@ -269,11 +269,13 @@ struct MarkdownRowView: View, Equatable {
         let role = MarkdownRole(kind: kind, muted: muted)
         // Its end is what is arriving.
         let shown = MarkdownBounds.suffix(text, role, metrics, column: column) ?? text
+        // The paragraph's, whose first strong character the end shown may have cut off.
+        let direction = MarkdownTextCache.writingDirection(text.string)
         // By the whole text, as what is shown of it grows and shrinks.
         if text.string.utf16.count > MarkdownTailText.textViewLimit {
-            MarkdownTailText(text: shown, role: role, metrics: metrics, label: label)
+            MarkdownTailText(text: shown, role: role, metrics: metrics, label: label, direction: direction)
         } else {
-            SelectableTextBlock(text: shown, role: role, label: label, isTail: true)
+            SelectableTextBlock(text: shown, role: role, label: label, isTail: true, direction: direction)
         }
     }
 

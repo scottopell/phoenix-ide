@@ -198,6 +198,75 @@ final class MarkdownLayoutTests: XCTestCase {
         }
     }
 
+    /// A paragraph's direction is its first strong character's, as with the web's
+    /// `dir="auto"`.
+    func testADirectionIsTheFirstStrongCharacters() {
+        XCTAssertEqual(MarkdownTextCache.writingDirection("שלום עולם"), .rightToLeft)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("مرحبا"), .rightToLeft)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("12. «שלום» abc"), .rightToLeft)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("abc שלום"), .leftToRight)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("日本語 שלום"), .leftToRight)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{200F}abc"), .rightToLeft)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("12 + 3"), .natural)
+        // A combining mark is not strong, whatever its script: the letter after it is.
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{064E} abc"), .leftToRight)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{05B8} שלום"), .rightToLeft)
+        // A strong character that is not a letter.
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{2801} שלום"), .leftToRight)
+        // What an isolate holds is passed over.
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{2067}שלום\u{2069} abc"), .leftToRight)
+        XCTAssertEqual(MarkdownTextCache.writingDirection("\u{2068}abc\u{2069} שלום"), .rightToLeft)
+    }
+
+    /// A long tail, drawn while it streams, is laid out in the direction the finished
+    /// text view gives it.
+    func testALongTailHasTheDirectionOfTheFinishedText() {
+        XCTAssertEqual(MarkdownTailText.layoutDirection(MarkdownText(string: "שלום"), MarkdownRole(kind: .body)), .rightToLeft)
+        XCTAssertEqual(MarkdownTailText.layoutDirection(MarkdownText(string: "abc"), MarkdownRole(kind: .body)), .leftToRight)
+        XCTAssertEqual(MarkdownTailText.layoutDirection(MarkdownText(string: "שלום"), MarkdownRole(kind: .code)), .leftToRight)
+        XCTAssertNil(MarkdownTailText.layoutDirection(MarkdownText(string: "12"), MarkdownRole(kind: .body)))
+    }
+
+    /// Right-to-left paragraphs, headings, list items and table cells are drawn against
+    /// the right edge, and left-to-right ones against the left.
+    func testRightToLeftBlocksAreDrawnAgainstTheRightEdge() throws {
+        let source = """
+        שלום עולם
+
+        Hello world
+
+        # כותרת
+
+        - פריט ברשימה
+
+        שלום and some English
+
+        English and then שלום
+
+        | שם | name |
+        |---|---|
+        | שלום | hello |
+        """
+        let host = Host(
+            MarkdownView(content: content(source)).environment(\.markdownMessageID, "m-1"), width: 390)
+        var seen: [String: CGFloat] = [:]
+        for view in host.textViews {
+            let rect = view.rect(of: NSRange(location: 0, length: (view.text as NSString).length))
+            let fromLeft = rect.minX - view.textContainerInset.left
+            let fromRight = view.bounds.width - view.textContainerInset.right - rect.maxX
+            let rightToLeft = MarkdownTextCache.writingDirection(view.text) == .rightToLeft
+            seen[view.text] = rightToLeft ? fromRight : fromLeft
+            XCTAssertLessThan(rightToLeft ? fromRight : fromLeft, 6, "\(view.text) against its edge")
+            if view.bounds.width - rect.width > 40 {
+                XCTAssertGreaterThan(rightToLeft ? fromLeft : fromRight, 20, "\(view.text) not against the other")
+            }
+        }
+        for text in ["שלום עולם", "Hello world", "כותרת", "פריט ברשימה", "שלום and some English",
+                     "English and then שלום", "שלום", "hello"] {
+            XCTAssertNotNil(seen[text], "\(text) drawn: \(seen.keys)")
+        }
+    }
+
     func testMeasuredWidthIsTheLinesAndNotTheContainer() {
         let metrics = MarkdownMetrics(.large, legibility: nil)
         for string in ["שלום עולם", "مرحبا", "abc", "abc\nשלום"] {
