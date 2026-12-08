@@ -221,7 +221,7 @@ class HostedTests(unittest.TestCase):
                 rendered,
             )
             self.assertIn('runtime-source/' + name, transport.RECIPE_FILES)
-        self.assertIn('cp -a /mnt/runtime-source /root/qa-inputs/', rendered)
+        self.assertIn('cp -R /mnt/runtime-source /root/qa-inputs/', rendered)
         self.assertIn(transport.SOURCE_CLOSURE_CHECK, rendered)
         self.assertIn(
             'install -m 700 "$candidate_dir/frozen201-binary" "$payload/frozen201-binary"',
@@ -232,6 +232,58 @@ class HostedTests(unittest.TestCase):
             script = Path(directory) / 'transport.sh'
             script.write_text(rendered)
             subprocess.run(['bash', '-n', str(script)], check=True, capture_output=True)
+
+    def test_guest_runtime_staging_copies_without_preserving_ownership(self):
+        rendered = hosted.render(data())
+        start = rendered.index('cp -R /mnt/runtime-source /root/qa-inputs/\n')
+        end = rendered.index('chmod 700 /root/qa-inputs/frozen201-binary\n', start)
+        end += len('chmod 700 /root/qa-inputs/frozen201-binary\n')
+        staging = rendered[start:end]
+        self.assertEqual(staging.splitlines()[0], 'cp -R /mnt/runtime-source /root/qa-inputs/')
+        self.assertLess(start, rendered.index('find /root/qa-inputs -type d -exec chmod 700 {} +'))
+        self.assertLess(
+            rendered.index('find /root/qa-inputs -type d -exec chmod 700 {} +'),
+            rendered.index('find /root/qa-inputs -type f -exec chmod 600 {} +'),
+        )
+        self.assertLess(rendered.index('find /root/qa-inputs -type f -exec chmod 600 {} +'), end)
+        self.assertLess(end, rendered.index('python3 /root/qa-inputs/guest_lifecycle.py start'))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            mount, inputs = root / 'mnt', root / 'qa-inputs'
+            source = mount / 'runtime-source'
+            source.mkdir(parents=True)
+            inputs.mkdir()
+            for name in transport.RUNTIME_FILES:
+                target = source / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes((ROOT / name).read_bytes())
+                target.chmod(0o644)
+            (mount / 'frozen201-binary').write_bytes(b'offline fixture; never executed')
+            (mount / 'frozen201-provenance.json').write_text('{}')
+
+            def closure():
+                return {
+                    str(path.relative_to(source)): (
+                        path.stat().st_mode, path.stat().st_uid, path.stat().st_gid,
+                        path.read_bytes() if path.is_file() else None,
+                    )
+                    for path in [source, *source.rglob('*')]
+                }
+
+            before = closure()
+            # Only the extracted staging commands run, against disposable paths.
+            local = staging.replace('/mnt/', str(mount) + '/')
+            local = local.replace('/root/qa-inputs', str(inputs))
+            subprocess.run(['bash', '-eu', '-c', local], check=True, capture_output=True)
+            self.assertEqual(closure(), before)
+            for path in [inputs, *inputs.rglob('*')]:
+                with self.subTest(path=path.relative_to(inputs)):
+                    self.assertEqual(path.stat().st_uid, os.getuid())
+                    expected = 0o700 if path.is_dir() or path.name == 'frozen201-binary' else 0o600
+                    self.assertEqual(path.stat().st_mode & 0o777, expected)
+            for name in transport.RUNTIME_FILES:
+                self.assertEqual((inputs / 'runtime-source' / name).read_bytes(), (source / name).read_bytes())
 
     def test_cpu_export_syntax_and_fail_closed(self):
         code = hosted.CPU_EXPORT.split("<<'CPU202'\n", 1)[1].rsplit('\nCPU202', 1)[0]

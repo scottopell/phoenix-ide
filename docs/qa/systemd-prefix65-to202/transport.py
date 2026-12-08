@@ -121,7 +121,7 @@ def render(data):
         'install -m 600 "$candidate_dir/frozen201-provenance.json" "$payload/frozen201-provenance.json"\n'
         'helper_sha256=$(sha256sum')
     text = replace_once(text, 'chmod 700 /root/qa-inputs\n',
-        'cp -a /mnt/runtime-source /root/qa-inputs/\n'
+        'cp -R /mnt/runtime-source /root/qa-inputs/\n'
         'install -m 700 /mnt/frozen201-binary /root/qa-inputs/frozen201-binary\n'
         'install -m 600 /mnt/frozen201-provenance.json /root/qa-inputs/frozen201-provenance.json\n'
         'chmod 700 /root/qa-inputs\n')
