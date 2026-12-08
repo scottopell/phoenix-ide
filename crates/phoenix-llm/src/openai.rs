@@ -12,6 +12,7 @@ use super::types::{ContentBlock, LlmRequest, LlmResponse, MessageRole, ModelEffo
 use super::LlmError;
 use chrono::{DateTime, Utc};
 use futures::{SinkExt, StreamExt};
+use phoenix_core::builtin_models::{BuiltinModelId, RetiredModelId};
 use phoenix_core::domain::llm_types::ProviderRequestTier;
 use phoenix_core::domain::llm_types::UsageObservation;
 use phoenix_core::domain::provider_replay::ProviderReplayUpdate;
@@ -1878,7 +1879,12 @@ fn translate_to_responses_request_for_model(
         append_advisory(&mut instructions, request);
     }
 
-    if !use_codex_backend && matches!(spec.id.as_str(), "gpt-6.2-astra" | "gpt-6.2-sol") {
+    if !use_codex_backend
+        && matches!(
+            spec.builtin_model(),
+            Some(BuiltinModelId::Gpt62Astra | BuiltinModelId::Gpt62Sol)
+        )
+    {
         if let Some(text) = instructions.take() {
             input_items.push(ResponsesApiInputItem::InputMessage {
                 role: InputMessageRole::Developer,
@@ -2401,7 +2407,7 @@ fn test_model_spec(id: &str) -> ModelSpec {
         .unwrap_or_else(|| {
             crate::all_models()
                 .into_iter()
-                .find(|spec| spec.id == "gpt-5.6-sol")
+                .find(|spec| spec.id == "gpt-6.2-sol")
                 .unwrap()
         });
     spec.id = id.to_owned();
@@ -2440,24 +2446,35 @@ fn translate_to_backend_request(
     )
 }
 
+/// Built-in GPT-6 family models whose official-route Fast tier is verified.
 fn is_known_gpt_6(spec: &ModelSpec) -> bool {
     matches!(
-        spec.id.as_str(),
-        "gpt-6.2-astra"
-            | "gpt-6.2-sol"
-            | "gpt-6.1-terra"
-            | "gpt-6-astra"
-            | "gpt-6.1-sol"
-            | "gpt-6-sol"
-            | "gpt-6-luna"
+        spec.builtin_model(),
+        Some(
+            BuiltinModelId::Gpt62Astra
+                | BuiltinModelId::Gpt62Sol
+                | BuiltinModelId::Gpt61Terra
+                | BuiltinModelId::Gpt6Luna
+        )
     )
 }
 
+/// Retired built-in IDs stay listed so an operator-configured route reusing
+/// one keeps its verified Responses request shape.
 fn supports_modern_responses(spec: &ModelSpec) -> bool {
-    matches!(
-        spec.id.as_str(),
-        "gpt-5.6" | "gpt-5.6-sol" | "gpt-5.6-luna" | "gpt-5.6-terra" | "gpt-5.6-2026-07-01"
-    ) || is_known_gpt_6(spec)
+    matches!(spec.id.as_str(), "gpt-5.6" | "gpt-5.6-2026-07-01")
+        || matches!(
+            RetiredModelId::from_id(&spec.id),
+            Some(
+                RetiredModelId::Gpt56Sol
+                    | RetiredModelId::Gpt56Luna
+                    | RetiredModelId::Gpt56Terra
+                    | RetiredModelId::Gpt6Astra
+                    | RetiredModelId::Gpt61Sol
+                    | RetiredModelId::Gpt6Sol
+            )
+        )
+        || is_known_gpt_6(spec)
 }
 
 pub(crate) fn supports_responses_lite(spec: &ModelSpec) -> bool {
@@ -3717,12 +3734,14 @@ impl ChatRoute {
         if spec.source == super::models::ModelSource::BuiltIn
             && spec.backend == super::models::ModelBackend::OpenAIChatCompletions
             && matches!(
-                spec.id.as_str(),
-                "google/gemini-4-neon"
-                    | "google/gemini-4-hydrogen"
-                    | "google/gemini-4-carbon"
-                    | "google/gemini-4-argon"
-                    | "google/gemini-3.8-flash"
+                spec.builtin_model(),
+                Some(
+                    BuiltinModelId::GoogleGemini4Neon
+                        | BuiltinModelId::GoogleGemini4Hydrogen
+                        | BuiltinModelId::GoogleGemini4Carbon
+                        | BuiltinModelId::GoogleGemini4Argon
+                        | BuiltinModelId::GoogleGemini38Flash
+                )
             )
         {
             let direct = reqwest::Url::parse(url)
@@ -5500,7 +5519,7 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}/responses", listener.local_addr().unwrap());
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let spec = test_model_spec("gpt-6.1-sol");
+        let spec = test_model_spec("gpt-6.2-sol");
         let alias = RequestModelName::from("gateway/alias-A");
         let request = empty_request();
         let json_response = complete(
@@ -6791,7 +6810,7 @@ mod tests {
     #[test]
     fn responses_batch_normalization_preserves_calls_and_complete_lite_history() {
         let mut wire = reasoning_response("batch-response", "c1");
-        wire["model"] = serde_json::json!("gpt-6.1-sol");
+        wire["model"] = serde_json::json!("gpt-6.2-sol");
         wire["output"]
             .as_array_mut()
             .unwrap()
@@ -6988,7 +7007,7 @@ mod tests {
         let mut acc = ResponsesStreamAccumulator::new(Instant::now(), &empty_request());
         let (tx, _rx) = tokio::sync::mpsc::channel(8);
         let mut wire = reasoning_response("r1", "c1");
-        wire["model"] = serde_json::json!("gpt-6.1-sol");
+        wire["model"] = serde_json::json!("gpt-6.2-sol");
         wire["output"]
             .as_array_mut()
             .unwrap()
@@ -7020,7 +7039,7 @@ mod tests {
         request.max_tokens = 16_384;
 
         let native = serde_json::to_value(translate_to_responses_request(
-            "gpt-5.6-sol",
+            "gpt-6-luna",
             &request,
             false,
             true,
@@ -7032,7 +7051,7 @@ mod tests {
         request.effective_effort =
             phoenix_core::domain::llm_types::EffectiveEffort::native_known(ModelEffort::Medium);
         let native_known = serde_json::to_value(translate_to_responses_request(
-            "gpt-5.6-sol",
+            "gpt-6-luna",
             &request,
             false,
             true,
@@ -7043,7 +7062,7 @@ mod tests {
         request.effective_effort =
             phoenix_core::domain::llm_types::EffectiveEffort::explicit(ModelEffort::Max);
         let explicit = serde_json::to_value(translate_to_responses_request(
-            "gpt-5.6-sol",
+            "gpt-6-luna",
             &request,
             false,
             true,
@@ -7059,14 +7078,14 @@ mod tests {
         request.service_tier = phoenix_core::domain::llm_types::EffectiveServiceTier::Fast;
 
         let direct = serde_json::to_value(translate_to_responses_request(
-            "gpt-6-astra",
+            "gpt-6.2-astra",
             &request,
             false,
             true,
         ))
         .unwrap();
         let codex = serde_json::to_value(translate_to_responses_request(
-            "gpt-6-astra",
+            "gpt-6.2-astra",
             &request,
             true,
             true,
@@ -7078,10 +7097,10 @@ mod tests {
     }
 
     #[test]
-    fn gpt6_sol_luna_fast_tier_serializes_on_direct_and_codex_routes() {
+    fn gpt6_terra_luna_fast_tier_serializes_on_direct_and_codex_routes() {
         let mut request = empty_request();
         request.service_tier = phoenix_core::domain::llm_types::EffectiveServiceTier::Fast;
-        for model in ["gpt-6-sol", "gpt-6-luna"] {
+        for model in ["gpt-6.1-terra", "gpt-6-luna"] {
             let direct =
                 serde_json::to_value(translate_to_responses_request(model, &request, false, true))
                     .unwrap();
@@ -7096,7 +7115,7 @@ mod tests {
     #[test]
     fn current_models_use_supported_responses_routes_and_effort() {
         for model in [
-            "gpt-6.1-sol",
+            "gpt-6-luna",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6.1-terra",
@@ -7143,6 +7162,32 @@ mod tests {
     }
 
     #[test]
+    fn configured_routes_reusing_retired_gpt_ids_keep_modern_responses_shape() {
+        let request = empty_request();
+        for model in [
+            "gpt-5.6-sol",
+            "gpt-5.6-luna",
+            "gpt-5.6-terra",
+            "gpt-6-astra",
+            "gpt-6-sol",
+            "gpt-6.1-sol",
+        ] {
+            assert!(supports_responses_lite(&test_model_spec(model)), "{model}");
+            assert!(
+                supports_explicit_prompt_cache(&test_model_spec(model)),
+                "{model}"
+            );
+            assert!(
+                matches!(
+                    translate_to_backend_request(model, &request, true, false),
+                    ResponsesBackendRequest::CodexLite(_)
+                ),
+                "{model}"
+            );
+        }
+    }
+
+    #[test]
     fn future_gpt6_model_does_not_inherit_known_model_capabilities() {
         let mut request = empty_request();
         request.service_tier = phoenix_core::domain::llm_types::EffectiveServiceTier::Fast;
@@ -7161,10 +7206,10 @@ mod tests {
     }
 
     #[test]
-    fn gpt6_sol_luna_omit_fast_and_explicit_cache_on_custom_routes() {
+    fn gpt6_terra_luna_omit_fast_and_explicit_cache_on_custom_routes() {
         let mut request = empty_request();
         request.service_tier = phoenix_core::domain::llm_types::EffectiveServiceTier::Fast;
-        for model in ["gpt-6-sol", "gpt-6-luna"] {
+        for model in ["gpt-6.1-terra", "gpt-6-luna"] {
             let custom = serde_json::to_value(translate_to_responses_request(
                 model, &request, false, false,
             ))
@@ -7179,7 +7224,7 @@ mod tests {
         let request = empty_request();
 
         let custom = serde_json::to_value(translate_to_responses_request(
-            "gpt-6-astra",
+            "gpt-6.2-astra",
             &request,
             false,
             false,
@@ -7202,7 +7247,7 @@ mod tests {
         request.service_tier = phoenix_core::domain::llm_types::EffectiveServiceTier::Fast;
 
         let custom = serde_json::to_value(translate_to_responses_request(
-            "gpt-6-astra",
+            "gpt-6.2-astra",
             &request,
             false,
             false,
@@ -7216,17 +7261,17 @@ mod tests {
     fn astra_uses_responses_lite_only_on_the_codex_route() {
         let request = empty_request();
 
-        let codex = translate_to_backend_request("gpt-6-astra", &request, true, true);
-        let platform = translate_to_backend_request("gpt-6-astra", &request, false, true);
+        let codex = translate_to_backend_request("gpt-6.2-astra", &request, true, true);
+        let platform = translate_to_backend_request("gpt-6.2-astra", &request, false, true);
 
         assert!(matches!(codex, ResponsesBackendRequest::CodexLite(_)));
         assert!(matches!(platform, ResponsesBackendRequest::Platform(_)));
     }
 
     #[test]
-    fn gpt6_sol_luna_use_responses_lite_only_on_codex_route() {
+    fn gpt6_terra_luna_use_responses_lite_only_on_codex_route() {
         let request = empty_request();
-        for model in ["gpt-6-sol", "gpt-6-luna"] {
+        for model in ["gpt-6.1-terra", "gpt-6-luna"] {
             assert!(matches!(
                 translate_to_backend_request(model, &request, true, false),
                 ResponsesBackendRequest::CodexLite(_)
@@ -7243,7 +7288,7 @@ mod tests {
         let mut request = empty_request();
         request.effective_effort =
             phoenix_core::domain::llm_types::EffectiveEffort::explicit(ModelEffort::High);
-        let translated = translate_to_backend_request("gpt-5.6-sol", &request, true, true);
+        let translated = translate_to_backend_request("gpt-6.2-sol", &request, true, true);
         let json = serde_json::to_value(translated).unwrap();
 
         assert_eq!(json["reasoning"]["context"], "all_turns");
@@ -7355,7 +7400,7 @@ mod tests {
         assert_eq!(parts[1]["image_url"], "data:image/png;base64,aGVsbG8=");
     }
 
-    /// The explicit prompt-cache pass (enabled for `gpt-5.6-*`) marks history
+    /// The explicit prompt-cache pass (enabled for modern Responses models) marks history
     /// messages by converting their text into an `input_text` part. That
     /// discriminant is only valid on input-role messages — the Responses API
     /// rejects it on an assistant message (parts must be `output_text` /
@@ -7384,7 +7429,7 @@ mod tests {
             },
         ];
 
-        let translated = translate_to_responses_request("gpt-5.6-sol", &req, false, true);
+        let translated = translate_to_responses_request("gpt-6-luna", &req, false, true);
         let json = serde_json::to_value(&translated).unwrap();
         let input = json["input"].as_array().expect("input array");
 
@@ -7486,9 +7531,9 @@ mod tests {
             content: vec![ContentBlock::text("prepare continuation handoff")],
         });
 
-        let translated = translate_to_backend_request("gpt-5.6-sol", &req, true, true);
+        let translated = translate_to_backend_request("gpt-6.2-sol", &req, true, true);
         let ResponsesBackendRequest::CodexLite(translated) = translated else {
-            panic!("GPT-5.6 Codex must use Responses Lite");
+            panic!("GPT-6.2 Sol on Codex must use Responses Lite");
         };
         assert_eq!(translated.input.len(), history_cap + 1 + 2);
         assert_eq!(translated.input.len(), limits.max_input_items().unwrap());

@@ -9,7 +9,7 @@ export const newConversationScenarios = [
     models: {
       models: [
         {
-          id: 'claude-sonnet-4-6',
+          id: 'claude-sonnet-5-5',
           provider: 'anthropic',
           description: 'Balanced coding model',
           context_window: 200_000,
@@ -23,7 +23,7 @@ export const newConversationScenarios = [
           recommended: true,
         },
       ],
-      default: 'claude-sonnet-4-6',
+      default: 'claude-sonnet-5-5',
       llm_configured: true,
       credential_status: 'valid',
     },
@@ -36,8 +36,8 @@ export const newConversationScenarios = [
     recentPaths: Array.from({ length: 20 }, (_, index) =>
       `/Users/alex/projects/${index === 0 ? 'phoenix-ide' : `long-named-repository-${String(index + 1).padStart(2, '0')}-for-crowded-layout-testing`}`),
     models: {
-      models: [{ id: 'claude-sonnet-4-6', provider: 'anthropic', description: 'Balanced coding model', context_window: 200_000, recommended: true }],
-      default: 'claude-sonnet-4-6',
+      models: [{ id: 'claude-sonnet-5-5', provider: 'anthropic', description: 'Balanced coding model', context_window: 200_000, recommended: true }],
+      default: 'claude-sonnet-5-5',
       llm_configured: true,
       credential_status: 'valid',
     },

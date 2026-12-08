@@ -7,7 +7,7 @@ use std::{path::Path, time::Duration};
 const MAX_REQUESTS: usize = 10;
 const MAX_BYTES: usize = 2_000_000;
 const MAX_OUTPUT: usize = 2048;
-const MODEL: &str = "gpt-6-astra";
+const MODEL: &str = "gpt-6.2-astra";
 
 fn digest(bytes: impl AsRef<[u8]>) -> String {
     use sha2::Digest;

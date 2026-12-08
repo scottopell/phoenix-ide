@@ -28,6 +28,8 @@ struct ToolUseBlockView: View {
             ThinkCard(block: block)
         case "bash":
             BashUseCard(block: block)
+        case "patch":
+            PatchUseCard(block: block)
         default:
             GenericToolUseCard(block: block)
         }
@@ -40,6 +42,8 @@ struct ToolUseBlockView: View {
 struct ToolResultMessageView: View {
     let content: JSONValue
     let toolUse: ToolUseRef?
+    /// The result message's `display_data`: UI data some tools attach.
+    var displayData: JSONValue?
 
     var body: some View {
         switch toolUse?.name {
@@ -56,6 +60,24 @@ struct ToolResultMessageView: View {
             } else {
                 // Unparseable envelope (e.g. plain-text legacy output):
                 // degrade to the generic card, never to nothing.
+                GenericToolResultCard(content: content)
+            }
+        case "patch":
+            // A failed patch has no diff; data that is not a patch's, as from an older
+            // server, is shown as it is.
+            if !isError, let display = PatchDisplay(displayData) {
+                PatchResultCard(display: display, notes: PatchNotes(resultText))
+            } else {
+                GenericToolResultCard(content: content)
+            }
+        case "read_image", "browser_take_screenshot":
+            let images = ToolResultImage.all(content: content, displayData: displayData)
+            if !isError, !images.isEmpty {
+                ImageResultCard(
+                    images: images,
+                    caption: ImageResultCard.caption(toolName: toolUse?.name ?? "", input: toolUse?.input),
+                    detail: ImageResultCard.detail(resultText))
+            } else {
                 GenericToolResultCard(content: content)
             }
         default:

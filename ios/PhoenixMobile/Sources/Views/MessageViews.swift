@@ -36,7 +36,7 @@ struct MessageView: View {
         case "agent":
             AgentMessageView(messageID: message.message_id, content: message.content)
         case "tool":
-            ToolResultMessageView(content: message.content, toolUse: invokingToolUse)
+            ToolResultMessageView(content: message.content, toolUse: invokingToolUse, displayData: message.display_data)
         case "error":
             SystemNote(text: noteText, style: .red)
         case "skill":

@@ -1159,7 +1159,7 @@ mod tests {
     #[async_trait::async_trait]
     impl LlmService for ReplyModel {
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
         async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
             let ids:Vec<String> = self.requests.lock().unwrap().iter().filter(|id|request.messages.iter().flat_map(|m|m.content.iter()).any(|block| matches!(block,ContentBlock::Text{text} if text.contains(&format!("Request ID: {id}"))))).cloned().collect();

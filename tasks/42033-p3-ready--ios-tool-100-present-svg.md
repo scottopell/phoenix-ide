@@ -1,0 +1,1 @@
+Part of 04007. Renderer for `present_svg`: the SVG artifact presented by the agent. Decide with REQ-IOS-010 (no scripts, no remote loads) how it is drawn safely on iOS, or show its title with an action to open it on the web, never the raw markup as the only content. Cover: valid SVG, invalid SVG, error.

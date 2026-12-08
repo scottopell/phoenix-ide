@@ -82,7 +82,7 @@ openai_chat_completions = "https://gateway.example.test/v1/chat/completions"
 
 [access.gateway.names]
 add_prefix = { anthropic = "anthropic/", openai_responses = "openai/" }
-overrides = { "claude-haiku-4-5" = "anthropic/claude-haiku-4-5-20251001" }
+overrides = { "claude-haiku-5-5" = "claude-haiku-5-5" }
 
 [access.gateway.max_output_caps]
 "claude-opus-5-5" = 64000
@@ -104,7 +104,7 @@ fn home_example_parses_against_builtin_catalog() {
     let codex = access.plan("codex").unwrap();
     assert_eq!(codex.auth_kind(), AuthKind::CodexOauth);
     assert!(codex.statically_serves(&spec("gpt-6.2-sol")));
-    assert!(!codex.statically_serves(&spec("claude-sonnet-5")));
+    assert!(!codex.statically_serves(&spec("claude-sonnet-5-5")));
     let google = access.plan("google").unwrap();
     assert_eq!(google.auth_kind(), AuthKind::Env);
     let gemini = spec("google/gemini-4-neon");
@@ -127,7 +127,7 @@ fn home_example_parses_against_builtin_catalog() {
     assert!(access
         .plan("anthropic")
         .unwrap()
-        .statically_serves(&spec("claude-sonnet-5")));
+        .statically_serves(&spec("claude-sonnet-5-5")));
 }
 
 /// The work example verbatim, preceded by the `codex` plan its routing names.
@@ -151,8 +151,8 @@ fn work_example_parses_against_builtin_catalog() {
     assert_eq!(gateway.headers()["X-Org"], "eng");
     assert_eq!(route.request_tags()["team"], "ide");
     for (id, expected) in [
-        ("claude-sonnet-5", "anthropic/claude-sonnet-5"),
-        ("claude-haiku-4-5", "anthropic/claude-haiku-4-5-20251001"),
+        ("claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"),
+        ("claude-haiku-5-5", "claude-haiku-5-5"),
         ("gpt-6.2-sol", "openai/gpt-6.2-sol"),
         ("google/gemini-4-neon", "google/gemini-4-neon"),
     ] {
@@ -175,7 +175,7 @@ fn work_example_parses_against_builtin_catalog() {
         ["gateway", "codex"]
     );
     assert_eq!(
-        names(&routing.order_for("claude-sonnet-5", "Anthropic")),
+        names(&routing.order_for("claude-sonnet-5-5", "Anthropic")),
         ["codex", "gateway"]
     );
 }
@@ -252,7 +252,7 @@ fn codex_oauth_rejects_route_fields_but_allows_headers_filters_and_caps() {
     let codex = access.plan("codex").unwrap();
     assert!(codex.statically_serves(&spec("gpt-6.2-sol")));
     assert!(!codex.statically_serves(&spec("gpt-6-luna")));
-    assert!(!codex.statically_serves(&spec("gpt-5.6-sol")));
+    assert!(!codex.statically_serves(&spec("claude-sonnet-5-5")));
     assert_eq!(codex.output_token_limit(&spec("gpt-6.2-sol")), 1000);
 }
 
@@ -443,7 +443,7 @@ fn name_overrides_reference_served_catalog_models() {
         "access.gw.names.overrides: model 'google/gemini-4-neon' uses a protocol this plan has no endpoint for",
     );
     assert_err(
-        &format!("{GATEWAY}names = {{ overrides = {{ \"claude-sonnet-5\" = \" \" }} }}\n"),
+        &format!("{GATEWAY}names = {{ overrides = {{ \"claude-sonnet-5-5\" = \" \" }} }}\n"),
         "must not be blank",
     );
     for prefix in ["strip_prefix = \"\"", "add_prefix = { anthropic = \" \" }"] {
@@ -457,15 +457,15 @@ fn name_overrides_reference_served_catalog_models() {
     ))
     .is_err());
     let access = parse(&format!(
-        "{GATEWAY}names = {{ add_prefix = \"gw/\", overrides = {{ \"claude-sonnet-5\" = \"exact\" }} }}\n"
+        "{GATEWAY}names = {{ add_prefix = \"gw/\", overrides = {{ \"claude-sonnet-5-5\" = \"exact\" }} }}\n"
     ))
     .unwrap();
     let plan = access.plan("gw").unwrap();
     assert_eq!(
-        plan.request_name(&spec("claude-sonnet-5")).as_str(),
+        plan.request_name(&spec("claude-sonnet-5-5")).as_str(),
         "exact"
     );
-    let haiku = spec("claude-haiku-4-5");
+    let haiku = spec("claude-haiku-5-5");
     assert_eq!(
         plan.request_name(&haiku).as_str(),
         format!("gw/{}", haiku.default_request_name.as_str())
@@ -505,8 +505,8 @@ fn include_and_exclude_distinguish_exact_and_wildcard_entries() {
     ))
     .unwrap();
     let plan = access.plan("gw").unwrap();
-    assert!(plan.statically_serves(&spec("claude-sonnet-5")));
-    assert!(!plan.statically_serves(&spec("claude-haiku-4-5")));
+    assert!(plan.statically_serves(&spec("claude-sonnet-5-5")));
+    assert!(!plan.statically_serves(&spec("claude-haiku-5-5")));
     assert!(plan.statically_serves(&spec("gpt-6.2-sol")));
     assert!(!plan.statically_serves(&spec("gpt-6-luna")));
     // No chat endpoint: never served even when included.
@@ -605,11 +605,11 @@ fn routing_references_and_duplicates_are_validated() {
             "routing.models: unknown model 'nope'",
         ),
         (
-            "models = { \"claude-sonnet-5\" = [\"nope\"] }",
-            "routing.models.\"claude-sonnet-5\": unknown access plan 'nope'",
+            "models = { \"claude-sonnet-5-5\" = [\"nope\"] }",
+            "routing.models.\"claude-sonnet-5-5\": unknown access plan 'nope'",
         ),
         (
-            "models = { \"claude-sonnet-5\" = [\"alt\", \"alt\"] }",
+            "models = { \"claude-sonnet-5-5\" = [\"alt\", \"alt\"] }",
             "duplicate access plan 'alt'",
         ),
         (
@@ -630,18 +630,18 @@ fn routing_precedence_is_models_then_families_then_default() {
     let access = parse(&format!(
         "{TWO_PLANS}[routing]\ndefault = [\"gw\"]\n\
          families = {{ Anthropic = [\"alt\"] }}\n\
-         models = {{ \"claude-sonnet-5\" = [\"codex\", \"alt\"] }}\n"
+         models = {{ \"claude-sonnet-5-5\" = [\"codex\", \"alt\"] }}\n"
     ))
     .unwrap();
     let routing = access.routing();
     // Listed default first, then unlisted declared plans in name order.
     assert_eq!(names(routing.default_order()), ["gw", "alt", "codex"]);
     assert_eq!(
-        names(&routing.order_for("claude-sonnet-5", "Anthropic")),
+        names(&routing.order_for("claude-sonnet-5-5", "Anthropic")),
         ["codex", "alt", "gw"]
     );
     assert_eq!(
-        names(&routing.order_for("claude-haiku-4-5", "Anthropic")),
+        names(&routing.order_for("claude-haiku-5-5", "Anthropic")),
         ["alt", "gw", "codex"]
     );
     assert_eq!(
@@ -754,4 +754,34 @@ fn output_caps_must_name_a_model_the_plan_serves() {
         "[access.c]\nauth = { kind = \"codex_oauth\" }\nmax_output_caps = { \"claude-opus-5-5\" = 1000 }\n",
         "access.c.max_output_caps: the plan does not serve model 'claude-opus-5-5'",
     );
+}
+
+#[test]
+fn retired_model_entries_do_not_fail_validation() {
+    let access = parse(&format!(
+        "{GATEWAY}include = [\"claude-*\", \"claude-haiku-4-5\"]\nexclude = [\"gpt-6-sol\"]\nnames = {{ overrides = {{ \"claude-haiku-4-5\" = \"anthropic/claude-haiku-4-5-20251001\" }} }}\nmax_output_caps = {{ \"claude-opus-4-8\" = 64000 }}\n\n[routing]\nmodels = {{ \"claude-sonnet-5\" = [\"gw\"] }}\ndefault_model = \"claude-sonnet-5\"\n"
+    ))
+    .expect("retired IDs are ignored, not fatal");
+    assert_eq!(access.routing().default_model(), Some("claude-sonnet-5-5"));
+    let plan = access.plan("gw").unwrap();
+    let haiku = spec("claude-haiku-5-5");
+    assert_eq!(
+        plan.request_name(&haiku).as_str(),
+        haiku.default_request_name.as_str(),
+        "an override for the retired ID must not leak onto its replacement"
+    );
+    assert!(plan.statically_serves(&haiku));
+    assert_err(
+        &format!("{GATEWAY}include = [\"claude-nope\"]\n"),
+        "access.gw.include: unknown model 'claude-nope'",
+    );
+}
+
+#[test]
+fn include_of_only_retired_models_fails_closed() {
+    let access = parse(&format!("{GATEWAY}include = [\"claude-haiku-4-5\"]\n")).unwrap();
+    let plan = access.plan("gw").unwrap();
+    for model in all_models() {
+        assert!(!plan.statically_serves(&model), "{}", model.id);
+    }
 }

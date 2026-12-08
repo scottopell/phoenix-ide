@@ -3178,7 +3178,7 @@ dependencies = [
 
 [[package]]
 name = "phoenix_ide"
-version = "0.13.2-rc.38"
+version = "0.13.2-rc.39"
 dependencies = [
  "async-trait",
  "axum",

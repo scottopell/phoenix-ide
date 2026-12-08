@@ -21154,7 +21154,7 @@ mod tests {
         .unwrap();
         db.update_conversation_model_and_effort(
             "tier-cas",
-            "gpt-5.6-sol",
+            "gpt-6.2-sol",
             None,
             ServiceTier::Fast,
             "codex",
@@ -21174,7 +21174,7 @@ mod tests {
         assert!(!normalized);
 
         let conversation = db.get_conversation("tier-cas").await.unwrap();
-        assert_eq!(conversation.model.as_deref(), Some("gpt-5.6-sol"));
+        assert_eq!(conversation.model.as_deref(), Some("gpt-6.2-sol"));
         assert_eq!(conversation.service_tier, ServiceTier::Fast);
     }
 
@@ -28494,7 +28494,7 @@ mod tests {
         for id in [&child.id, &parent.id] {
             db.update_conversation_model_and_effort(
                 id,
-                "claude-sonnet-5",
+                "claude-sonnet-5-5",
                 Some(ModelEffort::Low),
                 ServiceTier::Standard,
                 "anthropic",
@@ -28520,7 +28520,7 @@ mod tests {
             .await
             .is_err());
         let child = db.get_conversation(&child.id).await.unwrap();
-        assert_eq!(child.model.as_deref(), Some("claude-sonnet-5"));
+        assert_eq!(child.model.as_deref(), Some("claude-sonnet-5-5"));
         assert_eq!(child.effort, Some(ModelEffort::Low));
         assert_eq!(child.service_tier, ServiceTier::Standard);
         assert_eq!(
@@ -28557,7 +28557,7 @@ mod tests {
 
         db.update_conversation_model_and_effort(
             "legacy-child",
-            "claude-sonnet-5",
+            "claude-sonnet-5-5",
             None,
             ServiceTier::Standard,
             "anthropic",
@@ -30348,7 +30348,7 @@ mod tests {
             id: id.to_string(),
             root_conv_id: root.to_string(),
             question: "what happened in this chain?".to_string(),
-            model: "claude-sonnet-4-6".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
             chain_members_at_answer: 3,
             chain_messages_at_answer: 17,
             created_at: Utc::now(),
@@ -30371,7 +30371,7 @@ mod tests {
         assert_eq!(row.root_conv_id, "qa-a");
         assert_eq!(row.question, "what happened in this chain?");
         assert_eq!(row.answer, None);
-        assert_eq!(row.model, "claude-sonnet-4-6");
+        assert_eq!(row.model, "claude-sonnet-5-5");
         assert_eq!(row.status, ChainQaStatus::InFlight);
         assert_eq!(row.chain_members_at_answer, 3);
         assert_eq!(row.chain_messages_at_answer, 17);
@@ -31088,7 +31088,7 @@ mod tests {
                 request_id: "req-1".to_string(),
                 retry_attempt: 1,
                 provider: "anthropic".to_string(),
-                model: "claude-sonnet-5".to_string(),
+                model: "claude-sonnet-5-5".to_string(),
                 transport: LlmTransport::HttpSse,
                 total_duration_ms: 4_000,
                 stream: ProviderStreamTelemetry {
@@ -31117,7 +31117,7 @@ mod tests {
                 request_id: "req-2".to_string(),
                 retry_attempt: 2,
                 provider: "openai".to_string(),
-                model: "gpt-5.6-sol".to_string(),
+                model: "gpt-6.2-sol".to_string(),
                 transport: LlmTransport::HttpJson,
                 total_duration_ms: 8_000,
                 stream: ProviderStreamTelemetry {
@@ -31146,7 +31146,7 @@ mod tests {
             request_id: "req-1".to_string(),
             retry_attempt: 1,
             provider: "anthropic".to_string(),
-            model: "claude-sonnet-5".to_string(),
+            model: "claude-sonnet-5-5".to_string(),
             transport: LlmTransport::HttpSse,
             total_duration_ms: 4_100,
             stream: ProviderStreamTelemetry {
@@ -31182,7 +31182,7 @@ mod tests {
             .expect("first terminal request row");
         assert_eq!(updated.retry_attempt, 1);
         assert_eq!(updated.provider, "anthropic");
-        assert_eq!(updated.model, "claude-sonnet-5");
+        assert_eq!(updated.model, "claude-sonnet-5-5");
         assert_eq!(updated.transport, LlmTransport::HttpSse);
         assert_eq!(updated.dispatch_to_first_generation_event_ms, Some(900));
         assert_eq!(updated.outcome, LlmAttemptOutcome::Success);

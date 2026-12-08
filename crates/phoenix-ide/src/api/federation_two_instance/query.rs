@@ -214,7 +214,7 @@ impl phoenix_llm::LlmService for ChildQuerySchemaRecorder {
     }
 
     fn model_id(&self) -> &'static str {
-        "claude-sonnet-5"
+        "claude-sonnet-5-5"
     }
 }
 
@@ -225,7 +225,7 @@ async fn child_query_database_schema(parent_kind: &str) -> Option<Value> {
             .state
             .db
             .get_or_create_coordinator(
-                Some("claude-sonnet-5"),
+                Some("claude-sonnet-5-5"),
                 phoenix_core::llm_language::LlmLanguage::default(),
             )
             .await
@@ -240,7 +240,7 @@ async fn child_query_database_schema(parent_kind: &str) -> Option<Value> {
                 "/tmp",
                 true,
                 None,
-                Some("claude-sonnet-5"),
+                Some("claude-sonnet-5-5"),
             )
             .await
             .unwrap()

@@ -657,6 +657,11 @@ private final class ReadServer: @unchecked Sendable {
                 return storedHoldsList
             }
             if !holds { finish(connection, "200 OK", list()) }
+        case ("GET", 3, "events"):
+            let list = "event: product_conversations_snapshot\ndata: {\"sequence_id\":1,\"list\":\(list())}\n\n"
+            connection.send(
+                content: Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\(list)".utf8),
+                completion: .contentProcessed { _ in })
         case ("GET", 3, "coordinator"):
             guard let coordinator else { return finish(connection, "404 Not Found", "{}") }
             finish(connection, "200 OK", #"{"conversation":{"id":"\#(coordinator.row)"}}"#)

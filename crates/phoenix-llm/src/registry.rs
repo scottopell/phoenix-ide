@@ -7,6 +7,7 @@ use super::{
     all_models, codex_credential, merge_model_specs, CodexCredential, LlmService, LlmServiceImpl,
     LlmTransport, LoggingService, ModelBackend, ModelInfo, ModelSource,
 };
+use phoenix_core::builtin_models::{BuiltinModelId, RetiredModelId};
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use serde::de::{Deserialize, Deserializer, MapAccess, Visitor};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -235,6 +236,10 @@ impl RequestModelOverrides {
             };
             let mut mapped = HashMap::new();
             for (id, name) in names {
+                if let Some(retired) = super::access::unconfigured_retired_model(specs, &id) {
+                    super::access::warn_ignored_retired_model("request_models", retired);
+                    continue;
+                }
                 let spec = specs
                     .iter()
                     .find(|spec| spec.id == id)
@@ -938,13 +943,28 @@ pub struct ModelRegistry {
     config: Arc<LlmConfig>,
 }
 
+/// Product default preference when no available `DEFAULT_MODEL` override is set.
+pub const DEFAULT_MODEL_PREFERENCE: &[BuiltinModelId] = &[
+    BuiltinModelId::Gpt62Sol,
+    BuiltinModelId::ClaudeSonnet55,
+    BuiltinModelId::Gpt62Astra,
+    BuiltinModelId::Gpt61Terra,
+    BuiltinModelId::Gpt6Luna,
+    BuiltinModelId::Mock,
+];
+
+/// Mid-tier ("Sonnet-class") preference order for chain Q&A.
+pub const MID_TIER_MODELS: &[BuiltinModelId] =
+    &[BuiltinModelId::ClaudeSonnet55, BuiltinModelId::Gpt62Sol];
+
+/// Cheap/fast preference order for auxiliary tasks such as title generation.
+pub const CHEAP_MODELS: &[BuiltinModelId] =
+    &[BuiltinModelId::ClaudeHaiku55, BuiltinModelId::Gpt6Luna];
+
+/// The built-in replacement for a retired built-in model identifier.
 #[must_use]
 pub fn legacy_model_replacement(model_id: &str) -> Option<&'static str> {
-    match model_id {
-        "gpt-5.4-mini" => Some("gpt-5.6-luna"),
-        "gpt-5.3-codex" | "gpt-5.4" | "gpt-5.5" => Some("gpt-5.6-sol"),
-        _ => None,
-    }
+    RetiredModelId::from_id(model_id).map(|retired| retired.replacement().as_str())
 }
 
 impl ModelRegistry {
@@ -1345,20 +1365,6 @@ impl ModelRegistry {
 
     /// Pick the default model from available services.
     fn pick_default_model(routes: &RouteMap, config: &LlmConfig) -> String {
-        const PREFERRED: &[&str] = &[
-            "gpt-6.2-sol",
-            "gpt-6.1-sol",
-            "claude-sonnet-5",
-            "claude-sonnet-4-6",
-            "claude-sonnet-4-5",
-            "gpt-6-astra",
-            "gpt-6-sol",
-            "gpt-6-luna",
-            "gpt-5.6-sol",
-            "gpt-5.6-luna",
-            "gpt-5.6-terra",
-            "mock",
-        ];
         let has = |id: &str| routes.keys().any(|route| route.model == id);
         // Honor `DEFAULT_MODEL` only if it actually got registered. A
         // configured default that points at e.g. an OpenAI model when codex
@@ -1368,17 +1374,27 @@ impl ModelRegistry {
             if has(configured) {
                 return configured.clone();
             }
+            if let Some(replacement) = legacy_model_replacement(configured) {
+                if has(replacement) {
+                    tracing::info!(
+                        requested = %configured,
+                        replacement,
+                        "DEFAULT_MODEL names a retired built-in model; using its replacement"
+                    );
+                    return replacement.to_string();
+                }
+            }
             tracing::warn!(
                 requested = %configured,
                 "DEFAULT_MODEL is configured but not available; falling back to a registered model"
             );
         }
-        PREFERRED
+        DEFAULT_MODEL_PREFERENCE
             .iter()
-            .find(|id| has(id))
-            .map(|id| (*id).to_string())
+            .find(|id| has(id.as_str()))
+            .map(|id| id.as_str().to_string())
             .or_else(|| routes.keys().next().map(|route| route.model.clone()))
-            .unwrap_or_else(|| "claude-sonnet-5".to_string())
+            .unwrap_or_else(|| BuiltinModelId::Gpt62Sol.as_str().to_string())
     }
 
     /// Create a registry and complete one listing pass before returning.
@@ -1722,9 +1738,10 @@ impl ModelRegistry {
 
     /// Get the default model ID
     pub fn default_model_id(&self) -> String {
-        self.default_model
-            .read()
-            .map_or_else(|_| "gpt-5.6-sol".to_string(), |model| model.clone())
+        self.default_model.read().map_or_else(
+            |_| BuiltinModelId::Gpt62Sol.as_str().to_string(),
+            |model| model.clone(),
+        )
     }
 
     #[must_use]
@@ -2126,7 +2143,7 @@ impl ModelRegistry {
         Self::new(&config)
     }
 
-    /// Build a registry with a single `claude-sonnet-5` slot wired to
+    /// Build a registry with a single `claude-sonnet-5-5` slot wired to
     /// `service`. Test-only: bypasses `LlmConfig` and credential plumbing so
     /// integration-flavoured tests in non-llm modules (chain Q&A) can drive
     /// the public registry surface against a mock service.
@@ -2134,20 +2151,23 @@ impl ModelRegistry {
     pub fn for_test_with_sonnet(service: Arc<dyn LlmService>) -> Self {
         let specs: HashMap<String, super::ModelSpec> = all_models()
             .into_iter()
-            .filter(|spec| spec.id == "claude-sonnet-5")
+            .filter(|spec| spec.id == BuiltinModelId::ClaudeSonnet55)
             .map(|mut spec| {
                 // The injected service declares no reasoning-effort capabilities.
                 spec.effort_capabilities = super::EffortCapabilities::Unknown;
                 (spec.id.clone(), spec)
             })
             .collect();
-        let (id, route) = Self::legacy_route(&specs["claude-sonnet-5"], service);
+        let (id, route) =
+            Self::legacy_route(&specs[BuiltinModelId::ClaudeSonnet55.as_str()], service);
         let mut routes = RouteMap::new();
         routes.insert(id, route);
         Self {
             routes: std::sync::RwLock::new(routes),
             specs: std::sync::RwLock::new(specs),
-            default_model: std::sync::RwLock::new("claude-sonnet-5".to_string()),
+            default_model: std::sync::RwLock::new(
+                BuiltinModelId::ClaudeSonnet55.as_str().to_string(),
+            ),
             codex_bridge_loaded_at_startup: false,
             current_codex_loaded_path: std::sync::RwLock::new(None),
             current_codex_credential: std::sync::RwLock::new(None),
@@ -2197,30 +2217,23 @@ impl ModelRegistry {
     /// don't drift. Returns the (`model_id`, service) pair so the caller
     /// can persist the identifier into `chain_qa.model`.
     ///
-    /// Preference order: claude-sonnet-5 → claude-sonnet-4-6 → gpt-6-sol → gpt-5.6-sol → registry default.
+    /// Preference order: [`MID_TIER_MODELS`], then the registry default.
     /// Returns None only when the registry has no models at all.
     pub fn get_mid_tier_model(&self) -> Option<(String, Arc<dyn LlmService>)> {
-        const PREFERRED: &[&str] = &[
-            "claude-sonnet-5",
-            "claude-sonnet-4-6",
-            "gpt-6-sol",
-            "gpt-5.6-sol",
-        ];
-        for id in PREFERRED {
-            if let Some(service) = self.get(id) {
-                return Some(((*id).to_string(), service));
+        for id in MID_TIER_MODELS {
+            if let Some(service) = self.get(id.as_str()) {
+                return Some((id.as_str().to_string(), service));
             }
         }
         self.default().map(|s| (self.default_model_id(), s))
     }
 
     /// Get a cheap/fast model for auxiliary tasks like title generation.
-    /// Prefers: claude-haiku-4-5 > gpt-5.6-luna > any available model
+    /// Prefers [`CHEAP_MODELS`] in order, then the registry default.
     pub fn get_cheap_model_with_id(&self) -> Option<(String, Arc<dyn LlmService>)> {
-        const CHEAP_MODELS: &[&str] = &["claude-haiku-4-5", "gpt-5.6-luna"];
         for model_id in CHEAP_MODELS {
-            if let Some(service) = self.get(model_id) {
-                return Some(((*model_id).to_string(), service));
+            if let Some(service) = self.get(model_id.as_str()) {
+                return Some((model_id.as_str().to_string(), service));
             }
         }
         self.default()
@@ -2250,21 +2263,19 @@ impl ModelRegistry {
             return parent_model_id.to_string();
         }
 
-        let candidates: &[&str] = match parent_backend {
-            ModelBackend::Anthropic => &["claude-haiku-4-5"],
-            ModelBackend::OpenAIResponses => &["gpt-5.6-luna"],
+        let candidate = match parent_backend {
+            ModelBackend::Anthropic => BuiltinModelId::ClaudeHaiku55,
+            ModelBackend::OpenAIResponses => BuiltinModelId::Gpt6Luna,
             ModelBackend::OpenAIChatCompletions => return parent_model_id.to_string(),
-            ModelBackend::Mock => return "mock".to_string(),
+            ModelBackend::Mock => return BuiltinModelId::Mock.as_str().to_string(),
         };
 
         let routes = self.advertised_routes();
-        candidates
-            .iter()
-            .find(|id| routes.keys().any(|route| route.model == **id))
-            .map_or_else(
-                || parent_model_id.to_string(),
-                std::string::ToString::to_string,
-            )
+        if routes.keys().any(|route| route.model == candidate.as_str()) {
+            candidate.as_str().to_string()
+        } else {
+            parent_model_id.to_string()
+        }
     }
 
     pub fn current_codex_credential(&self) -> Option<Arc<CodexCredential>> {
@@ -2748,58 +2759,65 @@ mod tests {
     fn request_model_map_validates_exact_routes_and_catalog_identity() {
         let specs = merge_model_specs(all_models(), &[external_gateway_model()]);
         let valid = RequestModelOverrides::parse(
-            r#"{"anthropic":{"claude-sonnet-5":"anthropic/claude-sonnet-5"},"openai_responses":{"gpt-6.1-sol":"gateway/gpt-sol"},"openai_chat_completions":{}}"#,
+            r#"{"anthropic":{"claude-sonnet-5-5":"anthropic/claude-sonnet-5-5"},"openai_responses":{"gpt-6.2-sol":"gateway/gpt-sol"},"openai_chat_completions":{}}"#,
             &specs,
         ).unwrap();
         assert_eq!(valid.len(), 2);
         assert_eq!(
             valid
                 .resolve(
-                    specs.iter().find(|s| s.id == "claude-sonnet-5").unwrap(),
+                    specs.iter().find(|s| s.id == "claude-sonnet-5-5").unwrap(),
                     false
                 )
                 .as_str(),
-            "anthropic/claude-sonnet-5"
+            "anthropic/claude-sonnet-5-5"
         );
         for (raw, reason) in [
             ("not json", "invalid JSON map"),
             ("[]", "invalid JSON map"),
-            (r#"{"codex":{"gpt-6.1-sol":"other"}}"#, "unknown route"),
+            (r#"{"codex":{"gpt-6.2-sol":"other"}}"#, "unknown route"),
             (r#"{"anthropic":{"absent":"other"}}"#, "unknown model ID"),
             (
-                r#"{"anthropic":{"gpt-6.1-sol":"other"}}"#,
+                r#"{"anthropic":{"gpt-6.2-sol":"other"}}"#,
                 "different backend",
             ),
             (
-                r#"{"anthropic":{"claude-sonnet-5":"  "}}"#,
+                r#"{"anthropic":{"claude-sonnet-5-5":"  "}}"#,
                 "blank request name",
             ),
         ] {
             let error = RequestModelOverrides::parse(raw, &specs).unwrap_err();
             assert!(error.contains(reason), "{error}");
         }
+        let retired = RequestModelOverrides::parse(
+            r#"{"anthropic":{"claude-haiku-4-5":"claude-haiku-4-5-20251001"}}"#,
+            &specs,
+        )
+        .expect("a retired ID is ignored, not fatal");
+        let haiku = specs.iter().find(|s| s.id == "claude-haiku-5-5").unwrap();
+        assert_eq!(retired.resolve(haiku, false).as_str(), "claude-haiku-5-5");
         let dormant = RequestModelOverrides::parse(
-            r#"{"openai_responses":{"gpt-6.1-sol":"gateway/gpt-sol"}}"#,
+            r#"{"openai_responses":{"gpt-6.2-sol":"gateway/gpt-sol"}}"#,
             &specs,
         )
         .unwrap();
-        let gpt = specs.iter().find(|s| s.id == "gpt-6.1-sol").unwrap();
-        assert_eq!(dormant.resolve(gpt, true).as_str(), "gpt-6.1-sol");
+        let gpt = specs.iter().find(|s| s.id == "gpt-6.2-sol").unwrap();
+        assert_eq!(dormant.resolve(gpt, true).as_str(), "gpt-6.2-sol");
         assert_eq!(dormant.resolve(gpt, false).as_str(), "gateway/gpt-sol");
         assert_eq!(
             valid
-                .resolve(specs.iter().find(|s| s.id == "gpt-6.1-sol").unwrap(), true)
+                .resolve(specs.iter().find(|s| s.id == "gpt-6.2-sol").unwrap(), true)
                 .as_str(),
-            "gpt-6.1-sol"
+            "gpt-6.2-sol"
         );
     }
 
     #[test]
     fn duplicate_request_name_keys_are_rejected_at_both_levels() {
         for raw in [
-            r#"{"anthropic":{"claude-sonnet-5":"","claude-sonnet-5":"alias"}}"#,
-            r#"{"anthropic":{"absent":"alias"},"anthropic":{"claude-sonnet-5":"alias"}}"#,
-            r#"{"anthropic":{"claude-sonnet-5":"alias","claude-sonnet-5":"alias"}}"#,
+            r#"{"anthropic":{"claude-sonnet-5-5":"","claude-sonnet-5-5":"alias"}}"#,
+            r#"{"anthropic":{"absent":"alias"},"anthropic":{"claude-sonnet-5-5":"alias"}}"#,
+            r#"{"anthropic":{"claude-sonnet-5-5":"alias","claude-sonnet-5-5":"alias"}}"#,
             r#"{"anthropic":{},"anthropic":{}}"#,
         ] {
             let error = RequestModelOverrides::parse(raw, &all_models()).unwrap_err();
@@ -2815,7 +2833,7 @@ mod tests {
             ..Default::default()
         };
         let overrides = RequestModelOverrides::parse(
-            r#"{"anthropic":{"claude-sonnet-5-5":"anthropic/claude-sonnet-5-5"},"openai_responses":{"gpt-6.1-sol":"gateway/gpt-sol"}}"#,
+            r#"{"anthropic":{"claude-sonnet-5-5":"anthropic/claude-sonnet-5-5"},"openai_responses":{"gpt-6.2-sol":"gateway/gpt-sol"}}"#,
             &ModelRegistry::model_specs(&original),
         ).unwrap();
         let mapped = LlmConfig {
@@ -2826,7 +2844,7 @@ mod tests {
         let second = ModelRegistry::new(&mapped);
         for (id, expected_request) in [
             ("claude-sonnet-5-5", "anthropic/claude-sonnet-5-5"),
-            ("gpt-6.1-sol", "gateway/gpt-sol"),
+            ("gpt-6.2-sol", "gateway/gpt-sol"),
         ] {
             let before = first.get(id).unwrap().continuation_route_key();
             let after = second.get(id).unwrap().continuation_route_key();
@@ -2866,9 +2884,6 @@ mod tests {
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
                 "gpt-6.1-terra",
-                "gpt-6-astra",
-                "gpt-6.1-sol",
-                "gpt-6-sol",
                 "gpt-6-luna",
             ] {
                 assert!(
@@ -2882,18 +2897,40 @@ mod tests {
 
     #[test]
     fn legacy_model_replacements_are_explicit_and_exhaustive() {
+        for retired in RetiredModelId::ALL {
+            let target = legacy_model_replacement(retired.as_str()).expect("retired maps");
+            assert!(
+                all_models().iter().any(|spec| spec.id == target),
+                "{retired} -> {target} must be a built-in"
+            );
+        }
+        assert_eq!(legacy_model_replacement("gpt-5.5"), Some("gpt-6.2-sol"));
         assert_eq!(
-            legacy_model_replacement("gpt-5.3-codex"),
-            Some("gpt-5.6-sol")
+            legacy_model_replacement("gpt-6-astra"),
+            Some("gpt-6.2-astra")
         );
         assert_eq!(
-            legacy_model_replacement("gpt-5.4-mini"),
-            Some("gpt-5.6-luna")
+            legacy_model_replacement("claude-haiku-4-5"),
+            Some("claude-haiku-5-5")
         );
-        assert_eq!(legacy_model_replacement("gpt-5.4"), Some("gpt-5.6-sol"));
-        assert_eq!(legacy_model_replacement("gpt-5.5"), Some("gpt-5.6-sol"));
-        assert_eq!(legacy_model_replacement("gpt-5.6-sol"), None);
+        for model in BuiltinModelId::ALL {
+            assert_eq!(legacy_model_replacement(model.as_str()), None, "{model}");
+        }
         assert_eq!(legacy_model_replacement("custom/gpt-5.5"), None);
+    }
+
+    #[test]
+    fn internal_model_preferences_name_catalog_models() {
+        let catalog: Vec<String> = all_models().into_iter().map(|spec| spec.id).collect();
+        for model in DEFAULT_MODEL_PREFERENCE
+            .iter()
+            .chain(MID_TIER_MODELS)
+            .chain(CHEAP_MODELS)
+            .chain(phoenix_core::subagent_qualification::PARALLEL_WORK_QUALIFIED_MODELS)
+        {
+            assert!(catalog.iter().any(|id| id == model.as_str()), "{model}");
+        }
+        assert_eq!(DEFAULT_MODEL_PREFERENCE[0], BuiltinModelId::Gpt62Sol);
     }
 
     #[test]
@@ -2908,7 +2945,7 @@ mod tests {
         let error = registry
             .resolve_model_id("gpt-5.5")
             .expect_err("missing explicit replacement must fail");
-        assert!(error.contains("gpt-5.6-sol"));
+        assert!(error.contains("gpt-6.2-sol"));
         assert!(error.contains("not available"));
         assert!(!error.contains(&format!("select '{default_model}'")));
     }
@@ -2944,8 +2981,8 @@ mod tests {
             openai_api_key: Some("test-key".to_string()),
             ..Default::default()
         });
-        assert!(direct.get("gpt-6-astra").is_some());
-        assert_eq!(direct.context_window("gpt-6-astra"), 1_050_000);
+        assert!(direct.get("gpt-6.2-astra").is_some());
+        assert_eq!(direct.context_window("gpt-6.2-astra"), 1_050_000);
 
         let dir = tempfile::tempdir().unwrap();
         let codex_config = LlmConfig {
@@ -2954,39 +2991,38 @@ mod tests {
             ..Default::default()
         };
         let omitted = ModelRegistry::new_with_codex_catalog(&codex_config, Some(&HashSet::new()));
-        assert!(omitted.get("gpt-6-astra").is_some());
-        assert!(omitted.get("gpt-5.6-sol").is_some());
-        assert_eq!(omitted.context_window("gpt-6-astra"), 272_000);
+        assert!(omitted.get("gpt-6.2-astra").is_some());
+        assert!(omitted.get("gpt-6.2-sol").is_some());
+        assert_eq!(omitted.context_window("gpt-6.2-astra"), 272_000);
 
-        let catalog = HashSet::from(["gpt-6-astra".to_string()]);
+        let catalog = HashSet::from(["gpt-6.2-astra".to_string()]);
         let listed = ModelRegistry::new_with_codex_catalog(&codex_config, Some(&catalog));
-        assert!(listed.get("gpt-6-astra").is_some());
-        assert_eq!(listed.context_window("gpt-6-astra"), 272_000);
+        assert!(listed.get("gpt-6.2-astra").is_some());
+        assert_eq!(listed.context_window("gpt-6.2-astra"), 272_000);
     }
 
     #[test]
-    fn gpt6_sol_luna_route_capabilities_are_truthful() {
+    fn gpt6_luna_route_capabilities_are_truthful() {
         let direct = ModelRegistry::new(&LlmConfig {
             openai_api_key: Some("test-key".to_string()),
             ..Default::default()
         });
-        for id in ["gpt-6-sol", "gpt-6-luna"] {
-            let info = direct
-                .available_model_info()
-                .into_iter()
-                .find(|model| model.id == id)
-                .unwrap();
-            assert!(matches!(
-                info.effort_capabilities,
-                EffortCapabilities::Supported(ref caps)
-                    if caps.levels().contains(&ModelEffort::None)
-                        && caps.native_default() == NativeDefault::Known(ModelEffort::Medium)
-            ));
-            assert_eq!(
-                info.service_tier_capabilities,
-                ServiceTierCapabilities::Supported
-            );
-        }
+        let id = "gpt-6-luna";
+        let info = direct
+            .available_model_info()
+            .into_iter()
+            .find(|model| model.id == id)
+            .unwrap();
+        assert!(matches!(
+            info.effort_capabilities,
+            EffortCapabilities::Supported(ref caps)
+                if caps.levels().contains(&ModelEffort::None)
+                    && caps.native_default() == NativeDefault::Known(ModelEffort::Medium)
+        ));
+        assert_eq!(
+            info.service_tier_capabilities,
+            ServiceTierCapabilities::Supported
+        );
 
         let dir = tempfile::tempdir().unwrap();
         let codex_config = LlmConfig {
@@ -2994,30 +3030,28 @@ mod tests {
             codex_credential: Some(fake_codex_credential(&dir)),
             ..Default::default()
         };
-        let catalog = HashSet::from(["gpt-6-sol".to_string(), "gpt-6-luna".to_string()]);
+        let catalog = HashSet::from(["gpt-6-luna".to_string()]);
         let codex = ModelRegistry::new_with_codex_catalog(&codex_config, Some(&catalog));
-        for id in ["gpt-6-sol", "gpt-6-luna"] {
-            let info = codex
-                .available_model_info()
-                .into_iter()
-                .find(|model| model.id == id)
-                .unwrap();
-            assert!(matches!(
-                info.effort_capabilities,
-                EffortCapabilities::Supported(ref caps)
-                    if !caps.levels().contains(&ModelEffort::None)
-                        && caps.native_default() == NativeDefault::Known(ModelEffort::Medium)
-            ));
-            assert_eq!(info.context_window, 272_000);
-            assert_eq!(
-                info.service_tier_capabilities,
-                ServiceTierCapabilities::Supported
-            );
-        }
+        let info = codex
+            .available_model_info()
+            .into_iter()
+            .find(|model| model.id == id)
+            .unwrap();
+        assert!(matches!(
+            info.effort_capabilities,
+            EffortCapabilities::Supported(ref caps)
+                if !caps.levels().contains(&ModelEffort::None)
+                    && caps.native_default() == NativeDefault::Known(ModelEffort::Medium)
+        ));
+        assert_eq!(info.context_window, 272_000);
+        assert_eq!(
+            info.service_tier_capabilities,
+            ServiceTierCapabilities::Supported
+        );
     }
 
     #[test]
-    fn gpt_61_sol_uses_route_native_effort_and_context() {
+    fn gpt_62_sol_uses_route_native_effort_and_context() {
         let direct = ModelRegistry::new(&LlmConfig {
             openai_api_key: Some("test-key".into()),
             ..Default::default()
@@ -3025,7 +3059,7 @@ mod tests {
         let info = direct
             .available_model_info()
             .into_iter()
-            .find(|m| m.id == "gpt-6.1-sol")
+            .find(|m| m.id == "gpt-6.2-sol")
             .unwrap();
         assert_eq!(info.context_window, 1_050_000);
         assert_eq!(
@@ -3034,7 +3068,7 @@ mod tests {
         );
         assert!(
             matches!(&info.effort_capabilities, EffortCapabilities::Supported(caps)
-            if caps.native_default() == NativeDefault::Known(ModelEffort::Medium)
+            if caps.native_default() == NativeDefault::Unknown
                 && !caps.levels().contains(&ModelEffort::None)
                 && caps.levels().contains(&ModelEffort::Max))
         );
@@ -3050,7 +3084,7 @@ mod tests {
             let info = codex
                 .available_model_info()
                 .into_iter()
-                .find(|m| m.id == "gpt-6.1-sol")
+                .find(|m| m.id == "gpt-6.2-sol")
                 .unwrap();
             assert_eq!(info.context_window, 272_000);
             assert_eq!(
@@ -3059,7 +3093,7 @@ mod tests {
             );
             assert!(
                 matches!(&info.effort_capabilities, EffortCapabilities::Supported(caps)
-                if caps.native_default() == NativeDefault::Known(ModelEffort::Medium)
+                if caps.native_default() == NativeDefault::Unknown
                     && !caps.levels().contains(&ModelEffort::None)
                     && caps.levels().contains(&ModelEffort::Max))
             );
@@ -3075,7 +3109,7 @@ mod tests {
             ..Default::default()
         };
         let only_luna = HashSet::from(["gpt-6-luna".to_string()]);
-        let both = HashSet::from(["gpt-6-sol".to_string(), "gpt-6-luna".to_string()]);
+        let both = HashSet::from(["gpt-6.1-terra".to_string(), "gpt-6-luna".to_string()]);
         assert_eq!(
             ModelRegistry::new_with_codex_catalog(&config, Some(&only_luna)).default_model_id(),
             "gpt-6.2-sol"
@@ -3087,17 +3121,17 @@ mod tests {
     }
 
     #[test]
-    fn gpt6_sol_precedes_older_openai_models_for_mid_tier_selection() {
+    fn gpt62_sol_is_mid_tier_selection_on_openai_only_route() {
         let dir = tempfile::tempdir().unwrap();
         let config = LlmConfig {
             use_codex_auth: true,
             codex_credential: Some(fake_codex_credential(&dir)),
             ..Default::default()
         };
-        let catalog = HashSet::from(["gpt-6-sol".to_string()]);
+        let catalog = HashSet::from(["gpt-6.2-sol".to_string()]);
         let registry = ModelRegistry::new_with_codex_catalog(&config, Some(&catalog));
         let (model, _) = registry.get_mid_tier_model().unwrap();
-        assert_eq!(model, "gpt-6-sol");
+        assert_eq!(model, "gpt-6.2-sol");
     }
 
     #[test]
@@ -3242,7 +3276,7 @@ mod tests {
     #[test]
     fn duplicate_configured_model_does_not_override_builtin_registration() {
         let duplicate = parse_external_models(
-            r#"[{"id":"claude-sonnet-4-6","api_name":"other-wire-name","backend":"anthropic","description":"Override attempt","context_window":123,"max_output_tokens":64,"recommended":false,"supports_tool_search":false}]"#,
+            r#"[{"id":"claude-sonnet-5-5","api_name":"other-wire-name","backend":"anthropic","description":"Override attempt","context_window":123,"max_output_tokens":64,"recommended":false,"supports_tool_search":false}]"#,
         )
         .unwrap()
         .into_iter()
@@ -3255,7 +3289,7 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
 
-        assert_eq!(registry.context_window("claude-sonnet-4-6"), 1_000_000);
+        assert_eq!(registry.context_window("claude-sonnet-5-5"), 1_000_000);
     }
 
     #[test]
@@ -3266,7 +3300,7 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
 
-        assert_eq!(registry.default_model_id(), "claude-sonnet-5");
+        assert_eq!(registry.default_model_id(), "claude-sonnet-5-5");
     }
 
     #[test]
@@ -3287,10 +3321,10 @@ mod tests {
             phoenix_core::domain::llm_types::EffectiveEffort::explicit(ModelEffort::High)
         );
 
-        config.default_model = Some("claude-opus-4-6".into());
+        config.default_model = Some("claude-opus-5-5".into());
         assert_eq!(
             ModelRegistry::new(&config).default_model_id(),
-            "claude-opus-4-6"
+            "claude-opus-5-5"
         );
     }
 
@@ -3298,12 +3332,45 @@ mod tests {
     fn test_custom_default_model() {
         let config = LlmConfig {
             anthropic_api_key: Some("test-key".to_string()),
-            default_model: Some("claude-opus-4-6".to_string()),
+            default_model: Some("claude-opus-5-5".to_string()),
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
 
-        assert_eq!(registry.default_model_id(), "claude-opus-4-6");
+        assert_eq!(registry.default_model_id(), "claude-opus-5-5");
+    }
+
+    #[test]
+    fn retired_default_model_uses_its_registered_replacement() {
+        for (retired, replacement) in [
+            ("claude-opus-4-8", "claude-opus-5-5"),
+            ("claude-sonnet-5", "claude-sonnet-5-5"),
+            ("claude-haiku-4-5", "claude-haiku-5-5"),
+        ] {
+            let config = LlmConfig {
+                anthropic_api_key: Some("test-key".to_string()),
+                default_model: Some(retired.to_string()),
+                ..Default::default()
+            };
+            assert_eq!(
+                ModelRegistry::new(&config).default_model_id(),
+                replacement,
+                "{retired}"
+            );
+        }
+    }
+
+    #[test]
+    fn retired_default_model_without_registered_replacement_uses_fallback_order() {
+        let config = LlmConfig {
+            anthropic_api_key: Some("test-key".to_string()),
+            default_model: Some("gpt-6-sol".to_string()),
+            ..Default::default()
+        };
+        assert_eq!(
+            ModelRegistry::new(&config).default_model_id(),
+            "claude-sonnet-5-5"
+        );
     }
 
     #[tokio::test]
@@ -3324,13 +3391,13 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
         assert!(!registry.available_models().is_empty());
-        assert!(registry.get("claude-sonnet-5").is_some());
-        assert!(registry.get("claude-sonnet-4-6").is_some());
-        assert!(registry.get("gpt-5.6-sol").is_some());
-        assert!(registry.get("gpt-5.6-luna").is_some());
-        assert!(registry.get("gpt-5.6-terra").is_some());
-        for retired in ["gpt-5.4-mini", "gpt-5.4", "gpt-5.5"] {
-            assert!(registry.get(retired).is_none());
+        assert!(registry.get("claude-sonnet-5-5").is_some());
+        assert!(registry.get("claude-opus-5-5").is_some());
+        assert!(registry.get("gpt-6.2-sol").is_some());
+        assert!(registry.get("gpt-6-luna").is_some());
+        assert!(registry.get("gpt-6.1-terra").is_some());
+        for retired in RetiredModelId::ALL {
+            assert!(registry.get(retired.as_str()).is_none(), "{retired}");
         }
     }
 
@@ -3375,7 +3442,7 @@ mod tests {
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        assert!(registry.get("gpt-6-astra").is_none());
+        assert!(registry.get("gpt-6.2-astra").is_none());
         assert!(registry.get("openai-compatible/custom").is_some());
         let known = (fake_codex_credential(&dir), Some("acc-1".to_string()));
         registry.reload_codex_credential_snapshot(
@@ -3384,12 +3451,12 @@ mod tests {
             None,
         );
         let known_route = registry
-            .get("gpt-6-astra")
+            .get("gpt-6.2-astra")
             .unwrap()
             .continuation_route_key();
         registry.reload_codex_credential_snapshot(Some(missing_path), Some(&missing), None);
-        assert!(registry.get("gpt-6-astra").is_none());
-        assert!(registry.get("gpt-6.1-sol").is_none());
+        assert!(registry.get("gpt-6.2-astra").is_none());
+        assert!(registry.get("gpt-6.2-sol").is_none());
         assert!(registry.get("openai-compatible/custom").is_some());
         registry.reload_codex_credential_snapshot(
             Some(dir.path().join("auth.json")),
@@ -3398,7 +3465,7 @@ mod tests {
         );
         assert_eq!(
             registry
-                .get("gpt-6-astra")
+                .get("gpt-6.2-astra")
                 .unwrap()
                 .continuation_route_key(),
             known_route
@@ -3438,14 +3505,14 @@ mod tests {
             external_models: vec![external],
             ..Default::default()
         });
-        assert_eq!(registry.provider_display_name("gpt-5.6-sol"), "OpenAI");
+        assert_eq!(registry.provider_display_name("gpt-6.2-sol"), "OpenAI");
         assert_eq!(
             registry.provider_display_name("openai-compatible/custom"),
             "OpenAI"
         );
         assert_eq!(
             registry
-                .default_plan_for("gpt-5.6-sol")
+                .default_plan_for("gpt-6.2-sol")
                 .map(|plan| plan.to_string())
                 .as_deref(),
             Some("codex")
@@ -3458,17 +3525,17 @@ mod tests {
             Some("openai_responses")
         );
         assert!(registry
-            .validate_execution_route("gpt-5.6-sol", "openai_responses", None)
+            .validate_execution_route("gpt-6.2-sol", "openai_responses", None)
             .is_err());
         assert!(registry
-            .validate_execution_route("gpt-5.6-sol", "codex", None)
+            .validate_execution_route("gpt-6.2-sol", "codex", None)
             .is_ok());
         assert!(registry
-            .get_execution_service("gpt-5.6-sol", "codex")
+            .get_execution_service("gpt-6.2-sol", "codex")
             .unwrap()
             .uses_codex_bridge());
         assert!(registry
-            .get_execution_service("gpt-5.6-sol", "openai_responses")
+            .get_execution_service("gpt-6.2-sol", "openai_responses")
             .is_none());
         assert!(!registry
             .get_execution_service("openai-compatible/custom", "openai_responses")
@@ -3490,15 +3557,15 @@ mod tests {
         assert!(routes.iter().all(|route| route.connection != "anthropic"));
         assert_eq!(
             registry
-                .default_plan_for("claude-sonnet-4-6")
+                .default_plan_for("claude-sonnet-5-5")
                 .map(|plan| plan.to_string()),
             None
         );
         assert!(registry
-            .validate_execution_route("gpt-5.6-sol", "codex", Some(ModelEffort::High))
+            .validate_execution_route("gpt-6.2-sol", "codex", Some(ModelEffort::High))
             .is_ok());
         assert!(registry
-            .validate_execution_route("gpt-5.6-sol", "codex", Some(ModelEffort::Minimal))
+            .validate_execution_route("gpt-6.2-sol", "codex", Some(ModelEffort::Minimal))
             .is_err());
         assert!(registry
             .validate_execution_route("opus", "anthropic", None)
@@ -3520,7 +3587,7 @@ mod tests {
 
         assert!(
             registry
-                .get("gpt-5.6-sol")
+                .get("gpt-6.2-sol")
                 .expect("built-in OpenAI model should still use Codex")
                 .uses_codex_bridge(),
             "built-in OpenAI models keep existing Codex routing"
@@ -3563,11 +3630,11 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
         assert!(
-            registry.get("gpt-5.6-sol").is_some(),
+            registry.get("gpt-6.2-sol").is_some(),
             "OpenAI model should register via codex auth without OPENAI_API_KEY"
         );
         assert!(
-            registry.get("claude-sonnet-4-6").is_some(),
+            registry.get("claude-sonnet-5-5").is_some(),
             "Anthropic models unaffected by codex auth"
         );
     }
@@ -3584,7 +3651,7 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
         assert!(
-            registry.get("gpt-5.6-sol").is_none(),
+            registry.get("gpt-6.2-sol").is_none(),
             "OpenAI must not fall through to OPENAI_API_KEY when codex auth is enabled but credentials are absent"
         );
     }
@@ -3604,7 +3671,7 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
         assert!(
-            registry.get("gpt-5.6-sol").is_some(),
+            registry.get("gpt-6.2-sol").is_some(),
             "OpenAI should register via OPENAI_API_KEY when bridge intent is off"
         );
     }
@@ -3622,7 +3689,7 @@ mod tests {
         };
         let registry = ModelRegistry::new(&config);
         assert!(
-            registry.get("gpt-5.6-sol").is_none(),
+            registry.get("gpt-6.2-sol").is_none(),
             "no OpenAI bridge before reload"
         );
         assert_eq!(registry.current_codex_loaded_path(), None);
@@ -3651,10 +3718,9 @@ mod tests {
             Some("acc-1")
         );
         for id in [
-            "gpt-5.6-sol",
-            "gpt-6-astra",
-            "gpt-6.1-sol",
-            "gpt-6-sol",
+            "gpt-6.2-sol",
+            "gpt-6.2-astra",
+            "gpt-6.1-terra",
             "gpt-6-luna",
         ] {
             assert!(
@@ -3663,7 +3729,7 @@ mod tests {
             );
         }
         assert!(
-            registry.get("claude-sonnet-4-6").is_some(),
+            registry.get("claude-sonnet-5-5").is_some(),
             "Anthropic models unaffected by reload"
         );
         assert_eq!(
@@ -3695,9 +3761,6 @@ mod tests {
             "gpt-6.2-astra",
             "gpt-6.2-sol",
             "gpt-6.1-terra",
-            "gpt-6-astra",
-            "gpt-6.1-sol",
-            "gpt-6-sol",
             "gpt-6-luna",
         ] {
             assert!(
@@ -3756,7 +3819,7 @@ mod tests {
             registry.current_codex_loaded_path().as_deref(),
             Some(path2.as_path())
         );
-        assert!(registry.get("gpt-5.6-sol").is_some());
+        assert!(registry.get("gpt-6.2-sol").is_some());
         assert_eq!(
             registry
                 .current_codex_credential()
@@ -3810,13 +3873,13 @@ mod tests {
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        assert!(registry.get("gpt-5.6-sol").is_some());
+        assert!(registry.get("gpt-6.2-sol").is_some());
 
         let outcome = registry.reload_codex_credential_with(None);
         assert!(!outcome.credential_loaded);
         assert!(registry.current_codex_credential().is_none());
         assert!(
-            registry.get("gpt-5.6-sol").is_none(),
+            registry.get("gpt-6.2-sol").is_none(),
             "OpenAI bridge must be removed when reload resolves to None"
         );
     }
@@ -3836,7 +3899,7 @@ mod tests {
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        assert!(registry.get("gpt-5.6-sol").is_some());
+        assert!(registry.get("gpt-6.2-sol").is_some());
         assert_eq!(
             registry.current_codex_loaded_path().as_deref(),
             Some(initial_path.as_path())
@@ -3854,7 +3917,7 @@ mod tests {
         // report restart_required iff initial_path doesn't equal the
         // login-write path — independent of this failed attempt.
         assert!(
-            registry.get("gpt-5.6-sol").is_some(),
+            registry.get("gpt-6.2-sol").is_some(),
             "load failure must not deregister the working bridge"
         );
         assert_eq!(
@@ -3877,19 +3940,19 @@ mod tests {
     }
 
     /// `pick_default_model` must not pin to a configured `DEFAULT_MODEL` that
-    /// isn't actually registered (e.g. DEFAULT_MODEL=gpt-5.6-sol with codex
+    /// isn't actually registered (e.g. DEFAULT_MODEL=gpt-6.2-sol with codex
     /// auth disabled and only an Anthropic key set).
     #[test]
     fn test_default_model_falls_back_when_configured_one_unavailable() {
         let config = LlmConfig {
             anthropic_api_key: Some("test-key".to_string()),
-            default_model: Some("gpt-5.6-sol".to_string()),
+            default_model: Some("gpt-6.2-sol".to_string()),
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        // gpt-5.6-sol isn't registered (no OpenAI auth), so default must fall
+        // gpt-6.2-sol isn't registered (no OpenAI auth), so default must fall
         // back to a model that actually exists.
-        assert_ne!(registry.default_model_id(), "gpt-5.6-sol");
+        assert_ne!(registry.default_model_id(), "gpt-6.2-sol");
         assert!(registry.get(&registry.default_model_id()).is_some());
     }
 
@@ -3942,29 +4005,16 @@ mod tests {
                 if capabilities.native_default() == NativeDefault::Known(ModelEffort::High)
         ));
 
-        // Check specific model
-        let opus = model_infos
-            .iter()
-            .find(|m| m.id == "claude-opus-4-8")
-            .unwrap();
-        assert_eq!(opus.provider, "Anthropic");
-        assert!(opus.description.contains("most capable"));
-        assert_eq!(opus.context_window, 1_000_000);
+        assert_eq!(opus_55.provider, "Anthropic");
+        assert!(opus_55.description.contains("most capable"));
 
-        let sonnet_5 = model_infos
+        let haiku_55 = model_infos
             .iter()
-            .find(|m| m.id == "claude-sonnet-5")
+            .find(|m| m.id == "claude-haiku-5-5")
             .unwrap();
-        assert_eq!(sonnet_5.provider, "Anthropic");
-        assert!(sonnet_5.recommended);
-        assert_eq!(sonnet_5.context_window, 1_000_000);
-
-        let sonnet_4_6 = model_infos
-            .iter()
-            .find(|m| m.id == "claude-sonnet-4-6")
-            .unwrap();
-        assert!(!sonnet_4_6.recommended);
-        assert!(sonnet_4_6.description.contains("legacy"));
+        assert_eq!(haiku_55.provider, "Anthropic");
+        assert!(haiku_55.recommended);
+        assert_eq!(haiku_55.context_window, 1_000_000);
 
         let proxied = ModelRegistry::new(&LlmConfig {
             anthropic_api_key: Some("test-key".to_string()),
@@ -4021,7 +4071,7 @@ mod tests {
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        assert!(registry.get("gpt-5.6-sol").is_none());
+        assert!(registry.get("gpt-6.2-sol").is_none());
         assert!(registry
             .get("gateway-provider/example-org/Code-Model")
             .is_some());
@@ -4038,7 +4088,7 @@ mod tests {
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        assert!(registry.get("gpt-5.6-sol").is_none());
+        assert!(registry.get("gpt-6.2-sol").is_none());
         assert!(registry
             .get("gateway-provider/example-org/Code-Model")
             .is_some());
@@ -4059,7 +4109,7 @@ mod tests {
             ..Default::default()
         };
         let registry = ModelRegistry::new(&config);
-        assert!(registry.get("gpt-5.6-sol").is_some());
+        assert!(registry.get("gpt-6.2-sol").is_some());
         assert!(registry
             .get("gateway-provider/example-org/Code-Model")
             .is_some());
@@ -4193,11 +4243,11 @@ mod tests {
         // returned by model_specs() — we verify it's nonzero via the registry's spec store.
         let specs = registry.specs.read().expect("lock");
         let haiku = specs
-            .get("claude-haiku-4-5")
+            .get("claude-haiku-5-5")
             .expect("haiku should be registered");
         assert!(
             haiku.output_token_limit() > 0,
-            "claude-haiku-4-5 must have nonzero max_output_tokens"
+            "claude-haiku-5-5 must have nonzero max_output_tokens"
         );
     }
     #[test]

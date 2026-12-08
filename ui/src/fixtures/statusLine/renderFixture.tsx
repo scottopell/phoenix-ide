@@ -15,7 +15,7 @@ import '../../pages/CoordinatorPage.css';
 import './renderFixture.css';
 
 const MODELS: ModelInfo[] = [{
-  id: 'gpt-5.6-sol', provider: 'OpenAI', description: 'Fixture model', context_window: 272_000, recommended: true,
+  id: 'gpt-6.2-sol', provider: 'OpenAI', description: 'Fixture model', context_window: 272_000, recommended: true,
   effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'], native_default: { known: 'medium' } },
   service_tier_capabilities: 'supported',
 }];

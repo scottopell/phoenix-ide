@@ -8,6 +8,7 @@ use super::types::{
     ContentBlock, ImageSource, LlmMessage, LlmRequest, LlmResponse, MessageRole, ModelEffort, Usage,
 };
 use super::LlmError;
+use phoenix_core::builtin_models::BuiltinModelId;
 use phoenix_core::domain::llm_types::UsageObservation;
 use phoenix_core::domain::provider_replay::{
     AnthropicPrivateBlock, AnthropicResponseIdentity, AnthropicResponseSet, ContentIndex,
@@ -687,15 +688,22 @@ pub(crate) fn is_official_anthropic_route(base_url_override: Option<&str>) -> bo
 /// effective service tier is Fast, the model supports Fast, and the route is
 /// the official Claude API. Effort and speed are independent.
 fn is_fast_mode(spec: &ModelSpec, base_url_override: Option<&str>, request: &LlmRequest) -> bool {
-    matches!(spec.id.as_str(), "claude-opus-5-5" | "claude-fable-5-2")
-        && request.service_tier == super::types::EffectiveServiceTier::Fast
+    matches!(
+        spec.builtin_model(),
+        Some(BuiltinModelId::ClaudeOpus55 | BuiltinModelId::ClaudeFable52)
+    ) && request.service_tier == super::types::EffectiveServiceTier::Fast
         && is_official_anthropic_route(base_url_override)
 }
 
 fn supports_thinking_binding(spec: &ModelSpec, base_url_override: Option<&str>) -> bool {
     matches!(
-        spec.id.as_str(),
-        "claude-opus-5-5" | "claude-sonnet-5-5" | "claude-fable-5-2" | "claude-haiku-5-5"
+        spec.builtin_model(),
+        Some(
+            BuiltinModelId::ClaudeOpus55
+                | BuiltinModelId::ClaudeSonnet55
+                | BuiltinModelId::ClaudeFable52
+                | BuiltinModelId::ClaudeHaiku55
+        )
     ) && is_official_anthropic_route(base_url_override)
 }
 
@@ -703,7 +711,10 @@ const INLINE_TOOLS_BETA: &str = "inline-tools-2026-09-15";
 
 fn supports_native_tool_changes(spec: &ModelSpec, base_url_override: Option<&str>) -> bool {
     is_official_anthropic_route(base_url_override)
-        && matches!(spec.id.as_str(), "claude-opus-5-5" | "claude-sonnet-5-5")
+        && matches!(
+            spec.builtin_model(),
+            Some(BuiltinModelId::ClaudeOpus55 | BuiltinModelId::ClaudeSonnet55)
+        )
 }
 
 #[cfg(feature = "test-support")]
@@ -2588,10 +2599,10 @@ mod tests {
             .into_iter()
             .find(|spec| spec.id == "claude-opus-5-5")
             .unwrap();
-        let old = crate::models::all_models()
-            .into_iter()
-            .find(|spec| spec.id == "claude-sonnet-5")
-            .unwrap();
+        // A configured route reusing a retired built-in id gets no
+        // built-in thinking binding or Fast mode.
+        let mut old = sonnet.clone();
+        old.id = "claude-sonnet-5".into();
         let fable = crate::models::all_models()
             .into_iter()
             .find(|spec| spec.id == "claude-fable-5-2")

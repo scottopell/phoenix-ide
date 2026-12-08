@@ -12,17 +12,17 @@ version = 1
 description = "Review a bounded change for correctness."
 instructions = "Find concrete defects. Explain the trigger and consequence."
 execution = [
-  { model = "gpt-5.6-sol", connection = "codex", reasoning_effort = "high" },
+  { model = "gpt-6.2-sol", connection = "codex", reasoning_effort = "high" },
 ]
 
 [tiers.fast]
 execution = [
-  { model = "gpt-5.6-luna", connection = "codex", reasoning_effort = "low" },
+  { model = "gpt-6-luna", connection = "codex", reasoning_effort = "low" },
 ]
 
 [tiers.capable]
 execution = [
-  { model = "gpt-5.6-sol", connection = "codex", reasoning_effort = "high" },
+  { model = "gpt-6.2-sol", connection = "codex", reasoning_effort = "high" },
 ]
 ```
 
@@ -85,7 +85,7 @@ openai_chat_completions = "https://gateway.example.test/v1/chat/completions"
 
 [access.gateway.names]
 add_prefix = { anthropic = "anthropic/", openai_responses = "openai/" }
-overrides = { "claude-haiku-4-5" = "anthropic/claude-haiku-4-5-20251001" }
+overrides = { "claude-haiku-5-5" = "claude-haiku-5-5" }
 
 [access.gateway.max_output_caps]
 "claude-opus-5-5" = 64000
@@ -291,7 +291,7 @@ Within each `spawn_agents` task:
 
 - `agent_type: "reviewer"` uses the worker's instructions and default execution.
 - `execution: {"type": "tier", "name": "fast"}` selects the configured tier.
-- `execution: {"type": "model", "model": "gpt-5.6-sol", "connection": "codex", "reasoning_effort": "high"}` selects an exact route.
+- `execution: {"type": "model", "model": "gpt-6.2-sol", "connection": "codex", "reasoning_effort": "high"}` selects an exact route.
 
 A worker can be combined with one execution selector. The selector replaces its
 execution preferences while keeping its instructions. Without a worker's candidate

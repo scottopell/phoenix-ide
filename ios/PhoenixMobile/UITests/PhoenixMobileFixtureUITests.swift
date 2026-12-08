@@ -86,6 +86,95 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("message.user").isHittable)
     }
 
+    /// Patch results, each as the server sends it: three diffs and a failure, in each
+    /// appearance, with the long one opened.
+    func testPatchResultsCaptureEachAppearance() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.patch, dark: dark)
+            XCTAssertTrue(element("fixture.ready.patch").waitForExistence(timeout: 10))
+            let results = app.descendants(matching: .any).matching(identifier: "tool.patch.result")
+            XCTAssertTrue(results.firstMatch.waitForExistence(timeout: 10))
+            XCTAssertEqual(results.count, 3, "a card for each diff")
+            XCTAssertTrue(element("tool.genericResult").exists, "the failed patch, as it is")
+            attachScreenshot(named: "fixture-patch-\(name)")
+            // The first of them, the small diff, above.
+            app.swipeDown(velocity: .slow)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            XCTAssertTrue(element("tool.patch.warning").exists, "the receipt's warning is shown")
+            attachScreenshot(named: "fixture-patch-\(name)-top")
+            let copy = app.buttons.matching(identifier: "tool.copy").firstMatch
+            XCTAssertTrue(copy.exists, "the diff can be copied")
+            XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
+            app.swipeUp(velocity: .slow)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            let expand = element("tool.patch.expand")
+            XCTAssertTrue(expand.exists)
+            expand.tap()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            app.swipeUp(velocity: .slow)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            attachScreenshot(named: "fixture-patch-\(name)-long")
+        }
+    }
+
+    /// Image results, each as the server sends it, in each appearance, and one opened
+    /// full screen. Which images a result holds is ImageResultTests'; the captures show
+    /// each card, the one that cannot be decoded with its placeholder.
+    func testImageResultsCaptureEachAppearance() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.images, dark: dark)
+            XCTAssertTrue(element("fixture.ready.images").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("tool.imageResult").waitForExistence(timeout: 10))
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            func scroll(_ swipes: Int, up: Bool, then capture: String) {
+                // At the left edge, beside the images: a drag on one moves its own strip.
+                let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.55))
+                let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.2))
+                for _ in 0..<swipes {
+                    if up {
+                        high.press(forDuration: 0.05, thenDragTo: low, withVelocity: .fast, thenHoldForDuration: 0)
+                    } else {
+                        low.press(forDuration: 0.05, thenDragTo: high, withVelocity: .fast, thenHoldForDuration: 0)
+                    }
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+                }
+                attachScreenshot(named: "fixture-images-\(name)-\(capture)")
+            }
+            scroll(4, up: false, then: "end")
+            scroll(2, up: true, then: "middle")
+            scroll(4, up: true, then: "top")
+            let thumbnail = app.buttons.matching(identifier: "tool.image.thumbnail").firstMatch
+            XCTAssertTrue(thumbnail.exists)
+            thumbnail.tap()
+            let done = element("tool.image.done")
+            XCTAssertTrue(done.waitForExistence(timeout: 5), "opened full screen")
+            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            attachScreenshot(named: "fixture-images-\(name)-full")
+            done.tap()
+            XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+        }
+    }
+
+    /// Right-to-left blocks beside left-to-right ones and code, in each appearance.
+    func testRightToLeftMarkdownCapturesEachAppearance() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.markdown, ["-fixture-markdown-rtl"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.markdown.rtl").waitForExistence(timeout: 10))
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            attachScreenshot(named: "fixture-markdown-rtl-\(name)")
+            // The rest, on a small screen.
+            app.scrollViews.firstMatch.swipeUp(velocity: .slow)
+            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            attachScreenshot(named: "fixture-markdown-rtl-\(name)-below")
+            let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
+            XCTAssertEqual(brightness < 0.5, dark, "\(name) brightness \(brightness)")
+        }
+    }
+
     func testListScenarioCapturesEveryStateInEachAppearanceAndSize() throws {
         for (name, dark, size) in [
             ("light", false, nil), ("dark", true, nil), ("XXXL", false, Self.largestSize),
@@ -520,6 +609,65 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
 
+    /// REQ-IOS-028: the scroll indicator dragged is the reader's gesture as a drag of the
+    /// content is. Dragged up from the tail, the reader reads and is not followed.
+    func testDraggingTheScrollIndicatorReads() {
+        launchFixture(.follow)
+        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        let grow = element("fixture.follow.grow")
+        let transcript = app.scrollViews.firstMatch
+        let reply = element("message.streaming")
+        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        func growAndWait(_ times: Int) {
+            for _ in 0..<times {
+                grow.tap()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            }
+        }
+        growAndWait(3)
+        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed at the start")
+
+        // A short push past the end shows the indicator, at the right edge near the
+        // bottom; held there it takes hold, and dragged up it moves the content toward its
+        // start, where a drag of the content up would move it toward its end.
+        let middle = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
+        middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -30)),
+                     withVelocity: .fast, thenHoldForDuration: 0)
+        let edge = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.9))
+        edge.press(forDuration: 0.5, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: -150)),
+                   withVelocity: .slow, thenHoldForDuration: 0.2)
+        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertFalse(reply.exists && reply.frame.maxY < transcript.frame.maxY + 200, "moved toward the start")
+        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
+        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
+        XCTAssertNotNil(read, "a message is on screen")
+        let name = read?.value as? String ?? ""
+        let place = read?.frame.minY ?? 0
+        growAndWait(3)
+        let again = app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch
+        XCTAssertTrue(again.exists, "the message read is still drawn")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not followed while reading")
+        // A message that arrives is offered to a reader, and shown to a follower.
+        element("fixture.follow.arrive").tap()
+        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
+        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "nothing moved")
+    }
+
+    /// A conversation that opens with a tall queue, kept on disk, shows the reply and
+    /// the queue below it at once, in each appearance.
+    func testATallQueueAtLoadIsDrawn() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.follow, ["-fixture-follow-queue", "40", "-fixture-follow-queue-at-load"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+            let last = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS 'queued 39'")).firstMatch
+            XCTAssertTrue(last.waitForExistence(timeout: 10), "the last queued message is drawn")
+            XCTAssertTrue(last.isHittable, "and on screen")
+            attachScreenshot(named: "tall-queue-at-load-\(name)")
+        }
+    }
+
     /// REQ-IOS-028: a message that arrives while the reader reads moves nothing and is
     /// offered; the offer shows it, and coming back to the tail by hand clears it.
     func testAMessageThatArrivesWhileReadingIsOffered() {
@@ -909,6 +1057,25 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// A jump to a passage in a table row the transcript does not draw keeps the sheet
+    /// open and says so, in each appearance.
+    func testAJumpIntoATableRowThatIsNotDrawnSaysSo() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.notes, ["-fixture-notes-table"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            let chip = element("annotations.chip")
+            XCTAssertTrue(chip.waitForExistence(timeout: 5))
+            chip.tap()
+            XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+            element("annotations.jump.1").tap()
+            XCTAssertTrue(app.staticTexts["This passage is in a part of the table that is not shown."]
+                .waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.done").exists, "the sheet stays open")
+            attachScreenshot(named: "jump-table-not-shown-\(name)")
+        }
+    }
+
     /// A jump to a passage inside a collapsed disclosure opens it and shows the passage.
     func testAJumpIntoACollapsedDisclosureShowsThePassage() {
         launchFixture(.notes, ["-fixture-notes-disclosure"])
@@ -996,5 +1163,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case markdown
         case follow
         case notes
+        case patch
+        case images
     }
 }

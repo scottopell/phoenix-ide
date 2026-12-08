@@ -61,7 +61,7 @@ impl LlmService for HandoffProvider {
     }
 
     fn model_id(&self) -> &'static str {
-        "claude-sonnet-5"
+        "claude-sonnet-5-5"
     }
 }
 

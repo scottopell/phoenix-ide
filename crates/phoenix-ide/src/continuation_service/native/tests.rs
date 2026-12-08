@@ -1351,7 +1351,7 @@ impl phoenix_llm::LlmService for OpeningProvider {
     }
 
     fn model_id(&self) -> &'static str {
-        "claude-sonnet-5"
+        "claude-sonnet-5-5"
     }
 }
 
@@ -1396,7 +1396,7 @@ async fn fresh_concurrent_requests_dispatch_one_opening_through_exact_turn_settl
         }
 
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 

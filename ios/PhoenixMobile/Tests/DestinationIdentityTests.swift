@@ -365,8 +365,11 @@ private final class ConversationServer: @unchecked Sendable {
             guard parts.count > 1, parts[1].utf8.count >= length else { return self.receive(connection, all) }
             let request = parts[0].components(separatedBy: " ")
             let path = request[1].components(separatedBy: "?")[0].split(separator: "/").map(String.init)
-            if request[0] == "GET", path == ["api", "product-conversations"] {
-                self.answer(connection, "200 OK", self.list)
+            if request[0] == "GET", path == ["api", "product-conversations", "events"] {
+                let list = "event: product_conversations_snapshot\ndata: {\"sequence_id\":1,\"list\":\(self.list)}\n\n"
+                connection.send(
+                    content: Data("HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\(list)".utf8),
+                    completion: .contentProcessed { _ in })
             } else if request[0] == "GET", path.count == 4, path[3] == "stream" {
                 let event = """
                 {"type":"init","sequence_id":0,"conversation":{"id":"\(path[2])","state":{"type":"idle"}},"messages":[],\

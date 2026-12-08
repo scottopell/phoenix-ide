@@ -39,6 +39,8 @@ mod run_marker;
 mod runtime;
 mod send_chat_service;
 mod slack_gateway;
+#[cfg(test)]
+mod strict_schema_catalog_tests;
 mod system_prompt;
 mod title_generator;
 mod tls;
@@ -573,6 +575,15 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if let Some(config_path) = validate_user_config_arg() {
+        // Validation warnings (e.g. ignored retired-model entries) go to stderr;
+        // the full logging pipeline is not initialized for this command.
+        let _ = tracing_subscriber::fmt()
+            .with_writer(std::io::stderr)
+            .with_max_level(tracing::Level::WARN)
+            .without_time()
+            .with_ansi(false)
+            .with_target(false)
+            .try_init();
         let env_models = std::env::var("PHOENIX_LLM_MODELS").ok();
         match phoenix_llm::validate_user_config_file(&config_path, env_models.as_deref()) {
             Ok(()) => return Ok(()),

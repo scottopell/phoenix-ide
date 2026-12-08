@@ -10,6 +10,10 @@ final class MarkdownStream {
     @ObservationIgnored private var pending: Timer?
     /// When the next text may be parsed.
     @ObservationIgnored private var due = Date.distantPast
+    /// What the last parse took to draw is not known yet: nothing goes on from it until it is.
+    @ObservationIgnored private var measuring = false
+    /// A text waits for that cost.
+    @ObservationIgnored private var waitsForCost = false
     @ObservationIgnored private let interval: TimeInterval
 
     /// How many times the text has been parsed, for the performance gates.
@@ -30,9 +34,9 @@ final class MarkdownStream {
         latest = text
         latestRequest = request
         let wait = due.timeIntervalSinceNow
-        guard continues, wait > 0 else { return parse() }
-        guard pending == nil else { return }
-        schedule(after: wait)
+        guard continues, wait > 0 || measuring else { return parse() }
+        guard pending == nil, !waitsForCost else { return }
+        if measuring { waitsForCost = true } else { schedule(after: wait) }
     }
 
     private func schedule(after wait: TimeInterval) {
@@ -47,6 +51,7 @@ final class MarkdownStream {
     /// A text that arrived before the last one was drawn did not know what that cost.
     private func fire() {
         pending = nil
+        if measuring { return waitsForCost = true }
         let wait = due.timeIntervalSinceNow
         if wait > 0.001 { schedule(after: wait) } else { parse() }
     }
@@ -73,12 +78,14 @@ final class MarkdownStream {
         stop()
         latest = ""
         due = .distantPast
+        measuring = false
         content = nil
     }
 
     private func stop() {
         pending?.invalidate()
         pending = nil
+        waitsForCost = false
     }
 
     private func parse() {
@@ -89,16 +96,25 @@ final class MarkdownStream {
         content = Self.parsed(latest)
         guard interval > 0 else { return }
         due = Date().addingTimeInterval(interval)
-        // Core Animation commits, and SwiftUI draws the rows, in observers before the
-        // run loop waits. This one comes after them. What it all took is also left
-        // free, so that a long text takes at most half of the main thread.
+        measuring = true
+        // SwiftUI draws the rows in a source or in an observer of the run loop, before it
+        // waits or as it ends a run without waiting; this observer comes after them at
+        // both. A timer can fire between the drawing and this observer, so what arrives
+        // meanwhile waits for it. What it all took is also left free, so that a long
+        // text takes at most half of the main thread.
         let observer = CFRunLoopObserverCreateWithHandler(
-            nil, CFRunLoopActivity.beforeWaiting.rawValue, false, Self.afterCommit
+            nil, CFRunLoopActivity.beforeWaiting.rawValue | CFRunLoopActivity.exit.rawValue,
+            false, Self.afterCommit
         ) { [weak self] _, _ in
             MainActor.assumeIsolated {
-                guard let self, self.parseCount == parse, self.content != nil else { return }
+                guard let self, self.parseCount == parse, self.measuring else { return }
+                self.measuring = false
+                guard self.content != nil else { return }
                 self.lastCost = -start.timeIntervalSinceNow
                 self.due = max(self.due, Date().addingTimeInterval(max(self.interval, self.lastCost)))
+                guard self.waitsForCost else { return }
+                self.waitsForCost = false
+                self.schedule(after: max(0, self.due.timeIntervalSinceNow))
             }
         }
         CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
@@ -183,6 +199,8 @@ struct MarkdownTailText: View {
     let role: MarkdownRole
     let metrics: MarkdownMetrics
     var label: String?
+    /// The whole paragraph's direction, when `text` is only its end.
+    var direction: NSWritingDirection?
 
     /// Up to here a text view is quick enough, and wraps as the finished one will.
     static let textViewLimit = 4_000
@@ -192,8 +210,24 @@ struct MarkdownTailText: View {
             .lineSpacing(MarkdownStyleSpacing.line(role, metrics))
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
+            // In the direction the finished text view lays it out in, against that edge.
+            .environment(\.layoutDirection, Self.layoutDirection(text, role, direction) ?? layoutDirection)
             .accessibilityIdentifier("markdown.tail")
             .modifier(MarkdownTailSpeech(text: text.string, role: role, label: label))
+    }
+
+    @Environment(\.layoutDirection) private var layoutDirection
+
+    /// The direction a text view gives this text; nil where it follows the interface.
+    static func layoutDirection(
+        _ text: MarkdownText, _ role: MarkdownRole, _ direction: NSWritingDirection? = nil
+    ) -> LayoutDirection? {
+        if role.kind == .code { return .leftToRight }
+        switch direction ?? MarkdownTextCache.writingDirection(text.string) {
+        case .rightToLeft: return .rightToLeft
+        case .leftToRight: return .leftToRight
+        default: return nil
+        }
     }
 
     static func attributed(

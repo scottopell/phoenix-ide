@@ -326,7 +326,7 @@ ChatGPT/Codex-authenticated requests always use the model's own default
 spelling and ignore this map.
 
 ```env
-PHOENIX_LLM_REQUEST_MODELS={"anthropic":{"claude-sonnet-5":"anthropic/claude-sonnet-5"},"openai_responses":{"gpt-6.1-sol":"openai/gpt-6.1-sol"}}
+PHOENIX_LLM_REQUEST_MODELS={"anthropic":{"claude-sonnet-5-5":"anthropic/claude-sonnet-5-5"},"openai_responses":{"gpt-6.2-sol":"openai/gpt-6.2-sol"}}
 ```
 
 ### TLS

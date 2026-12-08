@@ -320,6 +320,8 @@ final class AppModel {
     private static let listStreamMaximumDeadline: TimeInterval = 60
     /// Set while sessions may not deliver, until a list has been applied.
     private var deliveryAwaitsList = false
+    /// Callers of `refreshList`, by the list stream task whose first list they wait for.
+    private var listAttemptWaiters: [UUID: [CheckedContinuation<Void, Never>]] = [:]
     #if DEBUG
     private(set) var aggregateReconciliationStartsForTesting = 0
     #endif
@@ -498,6 +500,7 @@ final class AppModel {
         aggregateEventTaskId = taskId
         aggregateEventTask = Task { [weak self] in
             defer {
+                self?.endListAttempt(taskId)
                 if self?.aggregateEventTaskId == taskId {
                     self?.aggregateEventTask = nil
                     self?.aggregateEventTaskId = nil
@@ -512,9 +515,10 @@ final class AppModel {
                     continue
                 }
                 let (listArrived, failure) = await self.readListStream(
-                    api: api, generation: generation, within: deadline)
+                    api: api, generation: generation, within: deadline, attempt: taskId)
                 if Task.isCancelled { return }
                 if !listArrived, let failure { self.listStore.recordListFailure(failure) }
+                self.endListAttempt(taskId)
                 switch failure {
                 case let error as APIError where error.isPermanentStreamAuthenticationFailure:
                     return
@@ -542,7 +546,8 @@ final class AppModel {
     private func readListStream(
         api: PhoenixAPI,
         generation: Int,
-        within deadline: TimeInterval
+        within deadline: TimeInterval,
+        attempt taskId: UUID
     ) async -> (listArrived: Bool, failure: Error?) {
         var listArrived = false
         do {
@@ -564,11 +569,12 @@ final class AppModel {
                 let isFirst = lastSequence == nil
                 lastSequence = snapshot.sequence_id
                 if isFirst { listArrived = true }
-                guard await applyStreamList(
+                let applied = await applyStreamList(
                     api.conversationListPage(snapshot.list),
                     generation: generation,
                     isFirst: isFirst)
-                else { return (listArrived, AggregateReconciliationIncomplete()) }
+                if isFirst { endListAttempt(taskId) }
+                guard applied else { return (listArrived, AggregateReconciliationIncomplete()) }
             }
             // Closed before its list: as unanswered as a refused one.
             return (listArrived, listArrived ? nil : APIError.transport(underlying: URLError(.networkConnectionLost)))
@@ -616,16 +622,26 @@ final class AppModel {
             startedGeneration: generation)
     }
 
+    /// Pull to refresh and Retry: the list stream connected anew, a request by the
+    /// user; returns once that connection's first list is applied or it ends without.
     func refreshList() async {
-        guard let api else { return }
-        attentionEvidenceGeneration &+= 1
-        await listStore.refresh(api: api)
-        if listStore.lastError == nil {
-            await rehydratePendingProductCloseConfirmation(api: api)
-            attention.seedOrdinary(
-                with: listStore.conversations,
-                preservingAggregateIds: rememberedCoordinatorAggregateIds())
-        }
+        guard let api, isForeground, connectivity.isOnline else { return }
+        aggregateEventTask?.cancel()
+        aggregateEventTask = nil
+        aggregateEventTaskId = nil
+        cancelAggregateReconciliation()
+        startAggregateEventStream(api: api, generation: apiGeneration)
+        guard let taskId = aggregateEventTaskId else { return }
+        await withCheckedContinuation { listAttemptWaiters[taskId, default: []].append($0) }
+    }
+
+    /// While a pull to refresh or Retry waits for its list.
+    var isReconnectingList: Bool {
+        aggregateEventTaskId.map { listAttemptWaiters[$0] != nil } ?? false
+    }
+
+    private func endListAttempt(_ taskId: UUID) {
+        for waiter in listAttemptWaiters.removeValue(forKey: taskId) ?? [] { waiter.resume() }
     }
 
     private func sessionBelongsToAggregate(
@@ -1232,8 +1248,7 @@ final class AppModel {
             return await finalizeProductCloseLocally(
                 productConversationId: conversation.aggregateIdentity,
                 transcriptIds: transcriptIds,
-                startedGeneration: startedGeneration,
-                api: api)
+                startedGeneration: startedGeneration)
         } catch {
             guard apiGeneration == startedGeneration,
                   closeActionGenerations.isCurrent(
@@ -1247,8 +1262,7 @@ final class AppModel {
                 return await finalizeProductCloseLocally(
                     productConversationId: conversation.aggregateIdentity,
                     transcriptIds: transcriptIds,
-                    startedGeneration: startedGeneration,
-                    api: api)
+                    startedGeneration: startedGeneration)
             }
             if let apiError = error as? APIError,
                ["close_stop_work_confirmation_required", "close_loss_confirmation_required"]
@@ -1264,10 +1278,6 @@ final class AppModel {
                         snapshot,
                         productConversationId: conversation.aggregateIdentity)
                 }
-                await listStore.refresh(api: api)
-                if pendingProductCloseConfirmation == nil {
-                    await rehydratePendingProductCloseConfirmation(api: api)
-                }
                 return false
             }
             lastActionError = error.localizedDescription
@@ -1278,8 +1288,7 @@ final class AppModel {
     private func finalizeProductCloseLocally(
         productConversationId: String,
         transcriptIds: Set<String>,
-        startedGeneration: Int,
-        api: PhoenixAPI
+        startedGeneration: Int
     ) async -> Bool {
         guard apiGeneration == startedGeneration else { return false }
         listStore.projectHistory(aggregateId: productConversationId)
@@ -1287,12 +1296,7 @@ final class AppModel {
             sessions.removeValue(forKey: transcriptId)?.stop()
             drainSessions.removeValue(forKey: transcriptId)?.stop()
         }
-        do {
-            _ = try await loadProductHistory(productConversationId: productConversationId)
-        } catch {
-            guard apiGeneration == startedGeneration else { return false }
-        }
-        await listStore.refresh(api: api)
+        _ = try? await loadProductHistory(productConversationId: productConversationId)
         guard apiGeneration == startedGeneration else { return false }
         listStore.projectHistory(aggregateId: productConversationId)
         removeAttentionNotifications(productConversationId: productConversationId)
@@ -1390,7 +1394,6 @@ final class AppModel {
                 else { return }
                 if let refreshed = PendingProductCloseConfirmation(snapshot: snapshot) {
                     pendingProductCloseConfirmation = refreshed
-                    await listStore.refresh(api: api)
                 } else if PendingProductCloseConfirmation.isCompleted(snapshot: snapshot) {
                     let transcriptIds = Set(
                         listStore.transcriptRowIds(forAggregateId: pending.productConversationId)
@@ -1398,11 +1401,7 @@ final class AppModel {
                     _ = await finalizeProductCloseLocally(
                         productConversationId: pending.productConversationId,
                         transcriptIds: transcriptIds,
-                        startedGeneration: startedGeneration,
-                        api: api)
-                    if pendingProductCloseConfirmation == nil {
-                        await rehydratePendingProductCloseConfirmation(api: api)
-                    }
+                        startedGeneration: startedGeneration)
                 } else {
                     pendingProductCloseConfirmation = nil
                     if snapshot.close?.phase == .completed || snapshot.close == nil {
@@ -1410,20 +1409,13 @@ final class AppModel {
                             productConversationId: pending.productConversationId,
                             fenced: false)
                     }
-                    await listStore.refresh(api: api)
                 }
             } else if confirm {
                 pendingProductCloseConfirmation = nil
                 _ = await finalizeProductCloseLocally(
                     productConversationId: pending.productConversationId,
                     transcriptIds: transcriptIds,
-                    startedGeneration: startedGeneration,
-                    api: api)
-            } else {
-                await listStore.refresh(api: api)
-            }
-            if pendingProductCloseConfirmation == nil {
-                await rehydratePendingProductCloseConfirmation(api: api)
+                    startedGeneration: startedGeneration)
             }
         } catch {
             guard isCurrentPendingCloseAction(
@@ -1445,15 +1437,10 @@ final class AppModel {
                     _ = await finalizeProductCloseLocally(
                         productConversationId: pending.productConversationId,
                         transcriptIds: reconciledTranscriptIds,
-                        startedGeneration: startedGeneration,
-                        api: api)
-                    if pendingProductCloseConfirmation == nil {
-                        await rehydratePendingProductCloseConfirmation(api: api)
-                    }
+                        startedGeneration: startedGeneration)
                     return
                 } else {
                     pendingProductCloseConfirmation = PendingProductCloseConfirmation(snapshot: snapshot)
-                    await listStore.refresh(api: api)
                 }
             }
             guard isCurrentPendingCloseAction(
@@ -1893,8 +1880,7 @@ final class AppModel {
             fresh,
             preserving: provisioningShells,
             annotations: page,
-            startedAt: token,
-            supersedingRefresh: true)
+            startedAt: token)
     }
 
     private func seedForegroundAttention() {

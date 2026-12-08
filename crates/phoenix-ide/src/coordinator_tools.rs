@@ -2763,41 +2763,7 @@ mod tests {
 
     #[tokio::test]
     async fn coordinator_responses_catalog_uses_supported_schema_composition() {
-        fn check(tool: &str, schema: &Value) {
-            for keyword in [
-                "if",
-                "then",
-                "else",
-                "not",
-                "allOf",
-                "dependentRequired",
-                "dependentSchemas",
-            ] {
-                assert!(
-                    schema.get(keyword).is_none(),
-                    "{tool} uses unsupported Responses schema composition {keyword}: {schema}"
-                );
-            }
-            for map in ["properties", "$defs", "definitions"] {
-                if let Some(children) = schema[map].as_object() {
-                    for child in children.values() {
-                        check(tool, child);
-                    }
-                }
-            }
-            for union in ["anyOf", "oneOf"] {
-                if let Some(children) = schema[union].as_array() {
-                    for child in children {
-                        check(tool, child);
-                    }
-                }
-            }
-            for field in ["items", "additionalProperties"] {
-                if let Some(child) = schema.get(field) {
-                    check(tool, child);
-                }
-            }
-        }
+        use phoenix_core::domain::strict_tool_schema::assert_strict_schema_compatible;
 
         let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
         let id = state
@@ -2812,13 +2778,7 @@ mod tests {
             .await
             .unwrap();
         for definition in registry.definitions() {
-            let schema = &definition.input_schema;
-            let name = &definition.name;
-            assert_eq!(schema["type"], "object", "{name}");
-            for keyword in ["anyOf", "oneOf", "enum", "const"] {
-                assert!(schema.get(keyword).is_none(), "{name} root uses {keyword}");
-            }
-            check(name, schema);
+            assert_strict_schema_compatible(&definition.name, &definition.input_schema);
         }
     }
 

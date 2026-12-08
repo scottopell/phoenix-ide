@@ -76,3 +76,93 @@ impl Field {
         }
     }
 }
+
+/// JSON Schema keywords the `OpenAI` Responses API does not implement for
+/// strict-mode function tool schemas. Using one anywhere in a tool's
+/// `input_schema()` fails every turn on Codex/Responses models with
+/// `invalid_json_schema: ... Unimplemented keys: [...]`. Compiled from
+/// `OpenAI`'s documented strict-schema subset plus the production failure
+/// this list was built to catch (`uniqueItems`).
+#[cfg(any(test, feature = "test-support"))]
+const UNSUPPORTED_STRICT_KEYWORDS: &[&str] = &[
+    "if",
+    "then",
+    "else",
+    "not",
+    "allOf",
+    "dependentRequired",
+    "dependentSchemas",
+    "uniqueItems",
+    "patternProperties",
+    "propertyNames",
+    "contains",
+    "minContains",
+    "maxContains",
+    "unevaluatedProperties",
+    "unevaluatedItems",
+    "minProperties",
+    "maxProperties",
+];
+
+/// Schema-composition keywords that are fine nested (e.g. a `Nullable` or
+/// `Choice` field's `anyOf`) but invalid as the shape of a whole function
+/// tool schema, which the Responses API requires to be a top-level object.
+#[cfg(any(test, feature = "test-support"))]
+const UNSUPPORTED_STRICT_ROOT_KEYWORDS: &[&str] = &["anyOf", "oneOf", "enum", "const"];
+
+/// Assert a tool's `input_schema()` is free of keywords `OpenAI` Responses
+/// strict mode does not implement. Panics with the tool name and offending
+/// keyword on violation, so a catalog regression test can run this over
+/// every tool definition.
+///
+/// Behind `test-support` so every tool-catalog crate (notably `phoenix-ide`,
+/// which owns the Coordinator and ordinary conversation tool registries) can
+/// run this check in its own tests without duplicating the keyword list.
+///
+/// # Panics
+///
+/// Panics if `schema` uses a Responses strict-mode unimplemented keyword, or
+/// isn't a top-level object schema.
+#[cfg(any(test, feature = "test-support"))]
+pub fn assert_strict_schema_compatible(tool_name: &str, schema: &Value) {
+    assert_eq!(
+        schema["type"], "object",
+        "{tool_name}: a Responses strict function schema must be a top-level object"
+    );
+    for keyword in UNSUPPORTED_STRICT_ROOT_KEYWORDS {
+        assert!(
+            schema.get(*keyword).is_none(),
+            "{tool_name}: root schema uses unsupported Responses composition {keyword}: {schema}"
+        );
+    }
+    assert_no_unimplemented_strict_keywords(tool_name, schema);
+}
+
+#[cfg(any(test, feature = "test-support"))]
+fn assert_no_unimplemented_strict_keywords(tool_name: &str, schema: &Value) {
+    for keyword in UNSUPPORTED_STRICT_KEYWORDS {
+        assert!(
+            schema.get(*keyword).is_none(),
+            "{tool_name}: uses Responses strict-mode unimplemented keyword {keyword}: {schema}"
+        );
+    }
+    for map in ["properties", "$defs", "definitions"] {
+        if let Some(children) = schema[map].as_object() {
+            for child in children.values() {
+                assert_no_unimplemented_strict_keywords(tool_name, child);
+            }
+        }
+    }
+    for union in ["anyOf", "oneOf"] {
+        if let Some(children) = schema[union].as_array() {
+            for child in children {
+                assert_no_unimplemented_strict_keywords(tool_name, child);
+            }
+        }
+    }
+    for field in ["items", "additionalProperties"] {
+        if let Some(child) = schema.get(field) {
+            assert_no_unimplemented_strict_keywords(tool_name, child);
+        }
+    }
+}

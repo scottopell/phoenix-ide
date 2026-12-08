@@ -1,0 +1,1 @@
+Part of 04007. Renderer for `browser_profile`, whose actions (run_scenario, throttle, trace_start/stop, heap_snapshot, reset) return structured `display_data` (crates/phoenix-tools/src/browser/profile.rs). Show the action and its key figures as the web does; fall back to the shared browser card for an action it does not know.

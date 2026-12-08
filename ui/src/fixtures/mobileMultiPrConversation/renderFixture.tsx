@@ -84,16 +84,16 @@ function markReadyWhenRendered(scenario: MobileMultiPrConversationScenario): () 
 
 const fixtureModels: ModelInfo[] = [
   {
-    id: 'gpt-5.6-sol',
+    id: 'gpt-6.2-sol',
     provider: 'OpenAI',
-    description: 'GPT-5.6 Sol (frontier)',
+    description: 'GPT-6.2 Sol (frontier)',
     context_window: 272_000,
     recommended: true,
     effort_capabilities: { support: 'supported', levels: ['none', 'low', 'medium', 'high', 'xhigh'], native_default: { known: 'medium' } },
     service_tier_capabilities: 'supported',
   },
   {
-    id: 'claude-opus-4-7',
+    id: 'claude-opus-5-5',
     provider: 'anthropic',
     description: 'Most capable model for complex implementation work',
     context_window: 200_000,

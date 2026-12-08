@@ -253,7 +253,7 @@ struct ConversationListView: View {
                     Button("Retry") {
                         Task { await model.refreshList() }
                     }
-                    .disabled(!model.connectivity.isOnline || model.listStore.isRefreshing)
+                    .disabled(!model.connectivity.isOnline || model.isReconnectingList)
                 }
             } else {
                 ContentUnavailableView {

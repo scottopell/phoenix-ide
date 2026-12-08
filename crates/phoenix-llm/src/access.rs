@@ -12,6 +12,7 @@ use serde::Deserialize;
 
 use crate::models::RequestModelName;
 use crate::{anthropic, openai, AuthStyle, ModelBackend, ModelSource, ModelSpec};
+use phoenix_core::builtin_models::RetiredModelId;
 
 /// Default credential-helper cache lifetime, shared with `api_key_helper`.
 pub const DEFAULT_HELPER_TTL_MS: u64 = 2 * 60 * 60 * 1000;
@@ -640,6 +641,27 @@ fn find_model<'a>(catalog: &'a [ModelSpec], id: &str) -> Option<&'a ModelSpec> {
     catalog.iter().find(|spec| spec.id == id)
 }
 
+/// A retired built-in identifier that no configured model defines. Per-model
+/// settings naming one are ignored with a warning rather than failing startup.
+pub(crate) fn unconfigured_retired_model(
+    catalog: &[ModelSpec],
+    id: &str,
+) -> Option<RetiredModelId> {
+    if find_model(catalog, id).is_some() {
+        return None;
+    }
+    RetiredModelId::from_id(id)
+}
+
+pub(crate) fn warn_ignored_retired_model(path: &str, retired: RetiredModelId) {
+    tracing::warn!(
+        field = path,
+        model = retired.as_str(),
+        replacement = retired.replacement().as_str(),
+        "ignoring configuration for a retired built-in model; configure its replacement instead"
+    );
+}
+
 fn validate_endpoints(raw: Option<RawEndpoints>, path: &str) -> Result<PlanEndpoints, String> {
     let mut endpoints = PlanEndpoints::default();
     let Some(raw) = raw else {
@@ -725,6 +747,9 @@ fn validate_patterns(
                     "access plan model pattern matches no catalog model"
                 );
             }
+        } else if let Some(retired) = unconfigured_retired_model(catalog, &pattern) {
+            warn_ignored_retired_model(path, retired);
+            continue;
         } else if find_model(catalog, &pattern).is_none() {
             return Err(format!("{path}: unknown model '{}'", label(&pattern)));
         }
@@ -751,6 +776,10 @@ fn validate_names(
     let overrides_path = format!("{names_path}.overrides");
     let mut overrides = BTreeMap::new();
     for (id, name) in raw.overrides {
+        if let Some(retired) = unconfigured_retired_model(catalog, &id) {
+            warn_ignored_retired_model(&overrides_path, retired);
+            continue;
+        }
         let spec = find_model(catalog, &id)
             .ok_or_else(|| format!("{overrides_path}: unknown model '{}'", label(&id)))?;
         let served = Protocol::from_backend(spec.backend)
@@ -779,6 +808,10 @@ fn validate_caps(
     let caps_path = format!("{path}.max_output_caps");
     let mut caps = BTreeMap::new();
     for (id, cap) in raw {
+        if let Some(retired) = unconfigured_retired_model(catalog, &id) {
+            warn_ignored_retired_model(&caps_path, retired);
+            continue;
+        }
         let spec = find_model(catalog, &id)
             .ok_or_else(|| format!("{caps_path}: unknown model '{}'", label(&id)))?;
         let cap = NonZeroU32::new(cap)
@@ -873,7 +906,14 @@ fn validate_plan(
                         "{path}.include must not be empty; omit it to serve every model the plan has an endpoint for"
                     ));
                 }
-                validate_patterns(patterns, &format!("{path}.include"), catalog)
+                let include = validate_patterns(patterns, &format!("{path}.include"), catalog)?;
+                if include.is_empty() {
+                    tracing::warn!(
+                        field = %format!("{path}.include"),
+                        "include names only retired built-in models; this plan serves no models until it includes their replacements"
+                    );
+                }
+                Ok(include)
             })
             .transpose()?,
         exclude: validate_patterns(raw.exclude, &format!("{path}.exclude"), catalog)?,
@@ -1005,6 +1045,10 @@ fn validate_routing(
     }
     let mut models = BTreeMap::new();
     for (model, list) in raw.models {
+        if let Some(retired) = unconfigured_retired_model(catalog, &model) {
+            warn_ignored_retired_model("routing.models", retired);
+            continue;
+        }
         if find_model(catalog, &model).is_none() {
             return Err(format!("routing.models: unknown model '{}'", label(&model)));
         }
@@ -1015,6 +1059,14 @@ fn validate_routing(
         .default_model
         .map(|model| {
             let model = nonblank(&model, "routing.default_model")?;
+            if let Some(retired) = unconfigured_retired_model(catalog, &model) {
+                tracing::warn!(
+                    model = retired.as_str(),
+                    replacement = retired.replacement().as_str(),
+                    "routing.default_model names a retired built-in model; using its replacement"
+                );
+                return Ok(retired.replacement().as_str().to_owned());
+            }
             if find_model(catalog, &model).is_none() {
                 return Err(format!(
                     "routing.default_model: unknown model '{}'",

@@ -207,19 +207,19 @@ mod tests {
             }
         );
         let model: ExecutionSelection =
-            toml::from_str("type='model'\nmodel='gpt-5.6-sol'\nconnection='codex'").unwrap();
+            toml::from_str("type='model'\nmodel='gpt-6.2-sol'\nconnection='codex'").unwrap();
         assert_eq!(
             model,
             ExecutionSelection::Model {
-                model: "gpt-5.6-sol".into(),
+                model: "gpt-6.2-sol".into(),
                 connection: "codex".into(),
                 reasoning_effort: None,
             }
         );
         for invalid in [
-            "type='tier'\nname='fast'\nmodel='gpt-5.6-sol'",
+            "type='tier'\nname='fast'\nmodel='gpt-6.2-sol'",
             "type='tier'\nname='fast'\nreasoning_effort='high'",
-            "type='model'\nmodel='gpt-5.6-sol'",
+            "type='model'\nmodel='gpt-6.2-sol'",
             "type='default'",
         ] {
             assert!(toml::from_str::<ExecutionSelection>(invalid).is_err());
@@ -236,10 +236,10 @@ description = "Reviews changes"
 instructions = "Read carefully.\nReport findings."
 execution = [
   { model = "sonnet", connection = "anthropic", reasoning_effort = "high" },
-  { model = "gpt-5.6-sol", connection = "codex", reasoning_effort = "medium" }
+  { model = "gpt-6.2-sol", connection = "codex", reasoning_effort = "medium" }
 ]
 [tiers.fast]
-execution = [{model = "gpt-5.6-luna", connection = "codex"}]
+execution = [{model = "gpt-6-luna", connection = "codex"}]
 "#,
         )
         .unwrap();
@@ -249,7 +249,7 @@ execution = [{model = "gpt-5.6-luna", connection = "codex"}]
         assert_eq!(candidates[0].model, "sonnet");
         assert_eq!(candidates[0].connection, "anthropic");
         assert_eq!(candidates[0].reasoning_effort, Some(ModelEffort::High));
-        assert_eq!(candidates[1].model, "gpt-5.6-sol");
+        assert_eq!(candidates[1].model, "gpt-6.2-sol");
         assert_eq!(config.tiers["fast"][0].reasoning_effort, None);
     }
 
@@ -299,7 +299,7 @@ execution = [{model = "gpt-5.6-luna", connection = "codex"}]
             "version=1\n[access.gw]\nauth={kind='env',var='K'}\n\
              [access.gw.endpoints]\nanthropic='https://gw.test/v1/messages'\n\
              [routing]\ndefault=['gw']\n\
-             [tiers.fast]\nexecution=[{model='claude-sonnet-5',connection='gw'}]\n",
+             [tiers.fast]\nexecution=[{model='claude-sonnet-5-5',connection='gw'}]\n",
         )
         .unwrap();
         assert_eq!(config.tiers["fast"][0].connection, "gw");

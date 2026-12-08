@@ -1,4 +1,4 @@
-# ADR-365: Qualify the published Linux systemd prefix65-to-201 route as a sibling mode
+# ADR-367: Qualify the published Linux systemd prefix65-to-201 route as a sibling mode
 
 - **Status:** Accepted
 - **Date:** 2026-12-07

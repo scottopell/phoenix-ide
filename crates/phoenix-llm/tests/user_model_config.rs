@@ -156,8 +156,8 @@ team = "ide"
         .env("LLM_API_KEY_HELPER", "   ")
         .env("OPENAI_CHAT_COMPLETIONS_BASE_URL", "  ")
         .env("LLM_AUTH_HEADER", " bearer ")
-        .env("DEFAULT_MODEL", " claude-sonnet-4-6 ")
-        .env("EXPECTED_DEFAULT_MODEL", "claude-sonnet-4-6")
+        .env("DEFAULT_MODEL", " claude-sonnet-5-5 ")
+        .env("EXPECTED_DEFAULT_MODEL", "claude-sonnet-5-5")
         .output()
         .unwrap();
     assert!(
@@ -182,7 +182,7 @@ version = 1
 api_key_helper = "echo test-token"
 
 [llm.request_models.codex]
-"gpt-5.6-sol" = ""
+"gpt-6.2-sol" = ""
 "#,
     )
     .unwrap();
@@ -265,7 +265,7 @@ endpoints = { anthropic = "https://gateway.example.test/v1/messages" }
 
 [routing]
 default = ["gateway", "codex"]
-default_model = "claude-sonnet-5"
+default_model = "claude-sonnet-5-5"
 "#;
 
 #[test]
@@ -291,7 +291,7 @@ fn access_startup(root: &Path, extra: &[(&str, &str)]) -> Output {
         .env("HOME", root)
         .env("XDG_CONFIG_HOME", root)
         .env("PHOENIX_TEST_ACCESS_PROBE", "1")
-        .env("EXPECTED_DEFAULT_MODEL", "claude-sonnet-5")
+        .env("EXPECTED_DEFAULT_MODEL", "claude-sonnet-5-5")
         // Keys and mock flag stay valid alongside [access].
         .env("ANTHROPIC_API_KEY", "test-only-not-a-credential")
         .env("OPENAI_API_KEY", "test-only-not-a-credential")
@@ -354,7 +354,7 @@ fn validate_user_config_file_checks_worker_connections_against_declared_plans() 
     let workers = |connection: &str| {
         format!(
             "{ACCESS_CONFIG}\n[agents.reviewer]\ndescription = 'Review'\ninstructions = 'Find defects'\n\
-             execution = [{{ model = 'claude-sonnet-5', connection = 'gateway' }}]\n\
+             execution = [{{ model = 'claude-sonnet-5-5', connection = 'gateway' }}]\n\
              [tiers.fast]\nexecution = [{{ model = 'gpt-6-luna', connection = 'codex' }}, \
              {{ model = 'mock', connection = '{connection}' }}]\n"
         )
@@ -375,7 +375,7 @@ fn validate_user_config_file_checks_worker_connections_against_declared_plans() 
 
     let agent_error = format!(
         "{ACCESS_CONFIG}\n[agents.reviewer]\ndescription = 'Review'\ninstructions = 'Find defects'\n\
-         execution = [{{ model = 'claude-sonnet-5', connection = 'openai_responses' }}]\n"
+         execution = [{{ model = 'claude-sonnet-5-5', connection = 'openai_responses' }}]\n"
     );
     std::fs::write(&path, agent_error).unwrap();
     let error = phoenix_llm::validate_user_config_file(&path, None).unwrap_err();

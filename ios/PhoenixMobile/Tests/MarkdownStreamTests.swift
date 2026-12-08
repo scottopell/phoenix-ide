@@ -93,6 +93,9 @@ final class MarkdownStreamTests: XCTestCase {
         let start = Date()
         stream.update("a")
         stream.update("a b")
+        // A run of the run loop that does not wait, as when it handled a source under
+        // load: it draws as it ends, not before waiting.
+        RunLoop.main.run(until: Date())
         while stream.parseCount < 2, -start.timeIntervalSinceNow < 3 { settle(0.005) }
         // Drawn after 0.2 s, and as long is left free.
         XCTAssertGreaterThanOrEqual(-start.timeIntervalSinceNow, 0.38)
@@ -341,6 +344,23 @@ final class MarkdownStreamTests: XCTestCase {
                 text.removeLast(80)
             }
         }
+    }
+
+    /// The end of a long right-to-left paragraph that is shown while it streams keeps the
+    /// paragraph's direction, though what is cut off held its first strong character.
+    func testTheEndShownOfAParagraphKeepsItsDirection() throws {
+        let words = "שלום " + (0..<700).map { "w\($0)" }.joined(separator: " ")
+        XCTAssertLessThanOrEqual(words.utf16.count, MarkdownTailText.textViewLimit)
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(words))
+        // Narrow and large, so that the bound cuts it.
+        let (_, views) = host(MarkdownView(content: content, isStreaming: true), width: 160, size: .accessibility5)
+        let text = try XCTUnwrap(views.compactMap { $0 as? UITextView }.first)
+        XCTAssertFalse(text.text.hasPrefix("שלום"), "only the end is shown")
+        let style = text.attributedText.attribute(.paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
+        XCTAssertEqual(style?.baseWritingDirection, .rightToLeft)
+        XCTAssertEqual(
+            MarkdownTailText.layoutDirection(MarkdownText(string: "w1 w2"), MarkdownRole(kind: .body), .rightToLeft),
+            .rightToLeft)
     }
 
     func testGrowingCodeShowsItsLastLines() {
