@@ -3,10 +3,16 @@
 //! `CredentialHelper` manages the full lifecycle of a shell-based credential helper:
 //! idle → running → valid/failed, with SSE fan-out to multiple concurrent subscribers.
 
-use crate::registry::CredentialSource;
+use crate::registry::{CredentialSource, RejectionRecovery, RejectionTerminal};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
+
+/// Longest a single helper run may take before it is killed and settles Failed.
+pub const HELPER_RUN_DEADLINE: Duration = Duration::from_mins(15);
+
+const REFRESHED_CREDENTIAL_REJECTED: &str =
+    "the provider also rejected the credential the helper produced after a rejection";
 
 /// Events emitted by the credential helper stream.
 #[derive(Debug, Clone)]
@@ -15,23 +21,34 @@ pub enum HelperEvent {
     Line(String),
     /// Helper exited 0; credential is now cached.
     Complete,
-    /// Helper exited non-zero or failed to spawn.
+    /// Helper exited non-zero, failed to spawn, or exceeded its run deadline.
     Error {
         exit_code: Option<i32>,
         stderr: String,
     },
 }
 
+/// Why a helper run was started, and therefore why its credential exists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CredentialOrigin {
+    /// Started by `get()` or a user-requested run.
+    Ordinary,
+    /// Started because the provider rejected the previous credential.
+    AfterRejection,
+}
+
 #[derive(Debug)]
 enum HelperInner {
     Idle,
     Running {
+        origin: CredentialOrigin,
         lines_so_far: Vec<String>,
         subscribers: Vec<mpsc::Sender<HelperEvent>>,
     },
     Valid {
         credential: String,
         expires_at: Instant,
+        origin: CredentialOrigin,
     },
     Failed {
         #[allow(dead_code)] // written on failure, read via Debug
@@ -54,10 +71,11 @@ pub enum CredentialStatus {
 pub struct CredentialHelper {
     command: String,
     ttl: Duration,
+    run_deadline: Duration,
     inner: TokioMutex<HelperInner>,
     /// Signalled when the helper task transitions out of Running (to Valid or Failed).
     settled: tokio::sync::Notify,
-    /// Weak self-reference for auto-triggering from `get()`.
+    /// Weak self-reference for starting runs from `&self` trait methods.
     self_ref: std::sync::OnceLock<std::sync::Weak<Self>>,
 }
 
@@ -73,15 +91,32 @@ impl std::fmt::Debug for CredentialHelper {
 impl CredentialHelper {
     #[must_use]
     pub fn new(command: String, ttl: Duration) -> Arc<Self> {
+        Self::with_run_deadline(command, ttl, HELPER_RUN_DEADLINE)
+    }
+
+    fn with_run_deadline(command: String, ttl: Duration, run_deadline: Duration) -> Arc<Self> {
         let this = Arc::new(Self {
             command,
             ttl,
+            run_deadline,
             inner: TokioMutex::new(HelperInner::Idle),
             settled: tokio::sync::Notify::new(),
             self_ref: std::sync::OnceLock::new(),
         });
         let _ = this.self_ref.set(Arc::downgrade(&this));
         this
+    }
+
+    /// Build a helper whose runs are killed after `run_deadline` instead of
+    /// [`HELPER_RUN_DEADLINE`].
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) fn new_with_run_deadline(
+        command: String,
+        ttl: Duration,
+        run_deadline: Duration,
+    ) -> Arc<Self> {
+        Self::with_run_deadline(command, ttl, run_deadline)
     }
 
     /// Return the cached credential only when it is already valid. Does not start
@@ -92,6 +127,7 @@ impl CredentialHelper {
             HelperInner::Valid {
                 credential,
                 expires_at,
+                ..
             } if Instant::now() < *expires_at => Some(credential.clone()),
             HelperInner::Valid { .. } => {
                 *inner = HelperInner::Idle;
@@ -159,38 +195,27 @@ impl CredentialHelper {
             let mut inner = self.inner.lock().await;
 
             match &mut *inner {
-                HelperInner::Valid { expires_at, .. } => {
-                    if Instant::now() < *expires_at {
-                        // Already valid — send Complete and return.
-                        let _ = tx.send(HelperEvent::Complete).await;
-                        return tokio_stream::wrappers::ReceiverStream::new(rx);
-                    }
-                    // Expired — start fresh.
-                    *inner = HelperInner::Running {
-                        lines_so_far: vec![],
-                        subscribers: vec![tx.clone()],
-                    };
-                    drop(inner);
-                    Self::spawn_helper_task(Arc::clone(&self));
-                    vec![]
+                HelperInner::Valid { expires_at, .. } if Instant::now() < *expires_at => {
+                    let _ = tx.send(HelperEvent::Complete).await;
+                    return tokio_stream::wrappers::ReceiverStream::new(rx);
                 }
                 HelperInner::Running {
                     lines_so_far,
                     subscribers,
+                    ..
                 } => {
                     // Join existing run: snapshot replay buffer, add our sender.
                     let replay = lines_so_far.clone();
                     subscribers.push(tx.clone());
                     replay
-                    // inner drops here (lock released)
                 }
-                HelperInner::Idle | HelperInner::Failed { .. } => {
-                    *inner = HelperInner::Running {
-                        lines_so_far: vec![],
-                        subscribers: vec![tx.clone()],
-                    };
-                    drop(inner);
-                    Self::spawn_helper_task(Arc::clone(&self));
+                HelperInner::Valid { .. } | HelperInner::Idle | HelperInner::Failed { .. } => {
+                    Self::start_run(
+                        Arc::clone(&self),
+                        &mut inner,
+                        CredentialOrigin::Ordinary,
+                        vec![tx.clone()],
+                    );
                     vec![]
                 }
             }
@@ -204,7 +229,74 @@ impl CredentialHelper {
         tokio_stream::wrappers::ReceiverStream::new(rx)
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// Move `inner` to Running with `origin` and spawn the helper subprocess.
+    fn start_run(
+        this: Arc<Self>,
+        inner: &mut HelperInner,
+        origin: CredentialOrigin,
+        subscribers: Vec<mpsc::Sender<HelperEvent>>,
+    ) {
+        *inner = HelperInner::Running {
+            origin,
+            lines_so_far: vec![],
+            subscribers,
+        };
+        Self::spawn_helper_task(this);
+    }
+
+    /// Start a run from a `&self` context, through the weak self-reference.
+    fn start_run_from_ref(&self, inner: &mut HelperInner, origin: CredentialOrigin) {
+        if let Some(this) = self.self_ref.get().and_then(std::sync::Weak::upgrade) {
+            Self::start_run(this, inner, origin, vec![]);
+        } else {
+            tracing::warn!("credential helper dropped; cannot start a run");
+        }
+    }
+
+    /// Record a non-empty instruction line and fan it out to current subscribers.
+    async fn broadcast_line(&self, line: String) {
+        let subs = {
+            let mut inner = self.inner.lock().await;
+            if let HelperInner::Running {
+                lines_so_far,
+                subscribers,
+                ..
+            } = &mut *inner
+            {
+                lines_so_far.push(line.clone());
+                subscribers.clone()
+            } else {
+                vec![]
+            }
+        };
+        for sub in subs {
+            let _ = sub.send(HelperEvent::Line(line.clone())).await;
+        }
+    }
+
+    /// Settle Running → Failed, wake settlement waiters, and send `Error` to subscribers.
+    async fn settle_failed(&self, exit_code: Option<i32>, stderr: String) {
+        let subs = {
+            let mut inner = self.inner.lock().await;
+            Self::drain_subscribers(
+                &mut inner,
+                HelperInner::Failed {
+                    exit_code,
+                    stderr: stderr.clone(),
+                },
+            )
+        };
+        self.settled.notify_waiters();
+        for sub in subs {
+            let _ = sub
+                .send(HelperEvent::Error {
+                    exit_code,
+                    stderr: stderr.clone(),
+                })
+                .await;
+        }
+    }
+
     fn spawn_helper_task(this: Arc<Self>) {
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
@@ -213,28 +305,13 @@ impl CredentialHelper {
                 .args(["-c", &this.command])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
+                .kill_on_drop(true)
                 .spawn()
             {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(error = %e, "credential helper failed to spawn");
-                    let mut inner = this.inner.lock().await;
-                    let subs = Self::drain_subscribers(
-                        &mut inner,
-                        HelperInner::Failed {
-                            exit_code: None,
-                            stderr: e.to_string(),
-                        },
-                    );
-                    drop(inner);
-                    for sub in subs {
-                        let _ = sub
-                            .send(HelperEvent::Error {
-                                exit_code: None,
-                                stderr: e.to_string(),
-                            })
-                            .await;
-                    }
+                    this.settle_failed(None, e.to_string()).await;
                     return;
                 }
             };
@@ -243,10 +320,10 @@ impl CredentialHelper {
             let stderr_handle = child.stderr.take().expect("stderr piped");
 
             // Stream stderr lines as HelperEvent::Line (instruction/progress output).
-            // Many credential helpers (e.g. ddtool) write interactive instructions
+            // Many credential helpers write interactive instructions
             // (OIDC device URLs, codes) to stderr and reserve stdout for the token.
             let this_for_stderr = Arc::clone(&this);
-            let stderr_task = tokio::spawn(async move {
+            let mut stderr_task = tokio::spawn(async move {
                 let mut stderr_lines = BufReader::new(stderr_handle).lines();
                 let mut collected = Vec::<String>::new();
                 while let Ok(Some(line)) = stderr_lines.next_line().await {
@@ -254,96 +331,76 @@ impl CredentialHelper {
                         continue;
                     }
                     collected.push(line.clone());
-                    let subs = {
-                        let mut inner = this_for_stderr.inner.lock().await;
-                        if let HelperInner::Running {
-                            lines_so_far,
-                            subscribers,
-                        } = &mut *inner
-                        {
-                            lines_so_far.push(line.clone());
-                            subscribers.clone()
-                        } else {
-                            vec![]
-                        }
-                    };
-                    for sub in subs {
-                        let _ = sub.send(HelperEvent::Line(line.clone())).await;
-                    }
+                    this_for_stderr.broadcast_line(line).await;
                 }
                 collected.join("\n")
             });
 
-            // Read stdout lines — the last non-empty line is the credential.
-            let mut stdout_lines = BufReader::new(stdout).lines();
-            let mut pending: Option<String> = None;
-
-            while let Ok(Some(line)) = stdout_lines.next_line().await {
-                if line.trim().is_empty() {
-                    continue;
-                }
-                if let Some(prev) = pending.replace(line.clone()) {
-                    // prev is a non-final stdout instruction line — broadcast it
-                    let subs = {
-                        let mut inner = this.inner.lock().await;
-                        if let HelperInner::Running {
-                            lines_so_far,
-                            subscribers,
-                        } = &mut *inner
-                        {
-                            lines_so_far.push(prev.clone());
-                            subscribers.clone()
-                        } else {
-                            vec![]
-                        }
-                    };
-                    for sub in subs {
-                        let _ = sub.send(HelperEvent::Line(prev.clone())).await;
+            let run = async {
+                // Read stdout lines — the last non-empty line is the credential.
+                let mut stdout_lines = BufReader::new(stdout).lines();
+                let mut pending: Option<String> = None;
+                while let Ok(Some(line)) = stdout_lines.next_line().await {
+                    if line.trim().is_empty() {
+                        continue;
+                    }
+                    if let Some(prev) = pending.replace(line) {
+                        this.broadcast_line(prev).await;
                     }
                 }
-            }
+                let stderr_str = (&mut stderr_task).await.unwrap_or_default();
+                let exit_code = child.wait().await.ok().and_then(|s| s.code());
+                (pending, stderr_str, exit_code)
+            };
 
-            // Wait for stderr task and collect output for error reporting.
-            let stderr_str = stderr_task.await.unwrap_or_default();
+            let Ok((pending, stderr_str, exit_code)) =
+                tokio::time::timeout(this.run_deadline, run).await
+            else {
+                // The stderr reader can outlive the child when a grandchild
+                // inherited the pipe, so it is aborted rather than awaited.
+                stderr_task.abort();
+                if let Err(error) = child.kill().await {
+                    tracing::warn!(%error, "failed to kill timed-out credential helper");
+                }
+                let message = format!(
+                    "credential helper did not finish within {}",
+                    describe_deadline(this.run_deadline)
+                );
+                tracing::warn!("{message}");
+                this.settle_failed(None, message).await;
+                return;
+            };
 
-            let status = child.wait().await;
-            let exit_code = status.ok().and_then(|s| s.code());
-            let success = exit_code == Some(0);
-
-            let mut inner = this.inner.lock().await;
-
-            if let (true, Some(credential)) = (success, pending) {
-                let expires_at = Instant::now() + this.ttl;
-                let subs = Self::drain_subscribers(
+            let (true, Some(credential)) = (exit_code == Some(0), pending) else {
+                this.settle_failed(exit_code, stderr_str).await;
+                return;
+            };
+            let subs = {
+                let mut inner = this.inner.lock().await;
+                let origin = match &*inner {
+                    HelperInner::Running { origin, .. } => *origin,
+                    other @ (HelperInner::Idle
+                    | HelperInner::Valid { .. }
+                    | HelperInner::Failed { .. }) => {
+                        tracing::warn!(
+                            state = ?std::mem::discriminant(other),
+                            "credential helper settled outside Running; treating credential as refreshed after rejection"
+                        );
+                        CredentialOrigin::AfterRejection
+                    }
+                };
+                Self::drain_subscribers(
                     &mut inner,
                     HelperInner::Valid {
                         credential,
-                        expires_at,
+                        expires_at: Instant::now() + this.ttl,
+                        origin,
                     },
-                );
-                drop(inner);
-                this.settled.notify_waiters();
-                for sub in subs {
-                    let _ = sub.send(HelperEvent::Complete).await;
-                }
-            } else {
-                let subs = Self::drain_subscribers(
-                    &mut inner,
-                    HelperInner::Failed {
-                        exit_code,
-                        stderr: stderr_str.clone(),
-                    },
-                );
-                drop(inner);
-                this.settled.notify_waiters();
-                for sub in subs {
-                    let _ = sub
-                        .send(HelperEvent::Error {
-                            exit_code,
-                            stderr: stderr_str.clone(),
-                        })
-                        .await;
-                }
+                )
+            };
+            this.settled.notify_waiters();
+            for sub in subs {
+                let _ = sub.send(HelperEvent::Complete).await;
             }
         });
     }
@@ -362,49 +419,41 @@ impl CredentialHelper {
     }
 }
 
+/// Render a run deadline for the timeout message ("15 minutes", "250 ms").
+fn describe_deadline(deadline: Duration) -> String {
+    let secs = deadline.as_secs();
+    if deadline.subsec_nanos() == 0 && secs >= 60 && secs.is_multiple_of(60) {
+        let minutes = secs / 60;
+        if minutes == 1 {
+            "1 minute".to_string()
+        } else {
+            format!("{minutes} minutes")
+        }
+    } else {
+        format!("{} ms", deadline.as_millis())
+    }
+}
+
 #[async_trait::async_trait]
 impl CredentialSource for CredentialHelper {
     /// Returns the cached credential if valid, or `None` immediately.
     /// Auto-triggers the helper subprocess if idle/failed (fire-and-forget).
     /// Never blocks -- the state machine handles waiting via `AwaitingRecovery`.
     async fn get(&self) -> Option<String> {
-        {
-            let mut inner = self.inner.lock().await;
-            match &*inner {
-                HelperInner::Valid {
-                    credential,
-                    expires_at,
-                } => {
-                    if Instant::now() < *expires_at {
-                        return Some(credential.clone());
-                    }
-                    *inner = HelperInner::Idle;
-                    // Fall through to auto-trigger.
-                }
-                HelperInner::Running { .. } => {
-                    // Already running -- return None, caller checks is_recovering().
-                    return None;
-                }
-                HelperInner::Idle | HelperInner::Failed { .. } => {}
+        let mut inner = self.inner.lock().await;
+        match &*inner {
+            HelperInner::Valid {
+                credential,
+                expires_at,
+                ..
+            } if Instant::now() < *expires_at => Some(credential.clone()),
+            // Already running -- caller checks is_recovering().
+            HelperInner::Running { .. } => None,
+            HelperInner::Valid { .. } | HelperInner::Idle | HelperInner::Failed { .. } => {
+                self.start_run_from_ref(&mut inner, CredentialOrigin::Ordinary);
+                None
             }
         }
-
-        // Auto-trigger: spawn the helper (fire-and-forget, no waiting).
-        if let Some(weak) = self.self_ref.get() {
-            if let Some(arc_self) = weak.upgrade() {
-                let mut inner = self.inner.lock().await;
-                if matches!(&*inner, HelperInner::Idle | HelperInner::Failed { .. }) {
-                    *inner = HelperInner::Running {
-                        lines_so_far: vec![],
-                        subscribers: vec![],
-                    };
-                    drop(inner);
-                    Self::spawn_helper_task(arc_self);
-                }
-            }
-        }
-
-        None
     }
 
     /// Returns true when the helper subprocess is actively running.
@@ -419,6 +468,45 @@ impl CredentialSource for CredentialHelper {
             true
         } else {
             false
+        }
+    }
+
+    async fn on_rejected(&self, rejected: &str) -> RejectionRecovery {
+        let mut inner = self.inner.lock().await;
+        match &*inner {
+            HelperInner::Valid {
+                credential,
+                expires_at,
+                origin,
+            } if Instant::now() < *expires_at => {
+                if credential != rejected {
+                    return RejectionRecovery::AwaitSettlement;
+                }
+                match origin {
+                    CredentialOrigin::Ordinary => {
+                        self.start_run_from_ref(&mut inner, CredentialOrigin::AfterRejection);
+                        RejectionRecovery::AwaitSettlement
+                    }
+                    CredentialOrigin::AfterRejection => {
+                        tracing::warn!(
+                            "credential helper's refreshed credential was also rejected"
+                        );
+                        *inner = HelperInner::Failed {
+                            exit_code: None,
+                            stderr: REFRESHED_CREDENTIAL_REJECTED.to_string(),
+                        };
+                        RejectionRecovery::Terminal(RejectionTerminal::RefreshedCredentialRejected)
+                    }
+                }
+            }
+            HelperInner::Running { .. } => RejectionRecovery::AwaitSettlement,
+            HelperInner::Valid { .. } | HelperInner::Idle => {
+                self.start_run_from_ref(&mut inner, CredentialOrigin::AfterRejection);
+                RejectionRecovery::AwaitSettlement
+            }
+            HelperInner::Failed { .. } => {
+                RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+            }
         }
     }
 }
@@ -671,5 +759,265 @@ mod tests {
         // Both subscribers converge on Complete.
         timeout(TICK, h.wait_for_settlement()).await.unwrap();
         assert_eq!(h.get().await.as_deref(), Some("TOK"));
+    }
+
+    /// A helper that prints `tok-N`, where N counts its runs, using a file in `dir`.
+    fn counting_helper(dir: &std::path::Path, ttl: Duration) -> Arc<CredentialHelper> {
+        let counter = dir.join("runs");
+        helper(
+            &format!(
+                "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'tok-%s\\n' $n",
+                counter.display()
+            ),
+            ttl,
+        )
+    }
+
+    fn runs(dir: &std::path::Path) -> u32 {
+        std::fs::read_to_string(dir.join("runs"))
+            .map_or(0, |s| s.trim().parse().expect("run counter is a number"))
+    }
+
+    async fn settle(h: &CredentialHelper) {
+        timeout(TICK, h.wait_for_settlement())
+            .await
+            .expect("helper should settle within the timeout");
+    }
+
+    async fn origin(h: &CredentialHelper) -> Option<CredentialOrigin> {
+        match &*h.inner.lock().await {
+            HelperInner::Valid { origin, .. } | HelperInner::Running { origin, .. } => {
+                Some(*origin)
+            }
+            HelperInner::Idle | HelperInner::Failed { .. } => None,
+        }
+    }
+
+    const TERMINAL: RejectionRecovery =
+        RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable);
+    const REFRESHED_REJECTED: RejectionRecovery =
+        RejectionRecovery::Terminal(RejectionTerminal::RefreshedCredentialRejected);
+
+    #[tokio::test]
+    async fn rejecting_ordinary_valid_token_starts_refresh_after_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), LONG_TTL);
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::Ordinary));
+
+        assert_eq!(
+            h.on_rejected("tok-1").await,
+            RejectionRecovery::AwaitSettlement
+        );
+        assert!(
+            h.is_recovering().await,
+            "rejection must start a refresh now"
+        );
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::AfterRejection));
+        settle(&h).await;
+
+        assert_eq!(h.get().await.as_deref(), Some("tok-2"));
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::AfterRejection));
+        assert_eq!(runs(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn rejecting_refreshed_token_fails_terminally_without_another_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), LONG_TTL);
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+        h.on_rejected("tok-1").await;
+        settle(&h).await;
+
+        assert_eq!(h.on_rejected("tok-2").await, REFRESHED_REJECTED);
+        assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+        assert!(!h.is_recovering().await);
+        assert_eq!(runs(dir.path()), 2, "the loop bound must not start a run");
+        let inner = h.inner.lock().await;
+        match &*inner {
+            HelperInner::Failed { stderr, .. } => {
+                assert!(stderr.contains("also rejected"), "stderr was {stderr:?}");
+            }
+            other @ (HelperInner::Idle
+            | HelperInner::Running { .. }
+            | HelperInner::Valid { .. }) => panic!("expected Failed, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn stale_rejection_keeps_newer_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), LONG_TTL);
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+        h.on_rejected("tok-1").await;
+        settle(&h).await;
+
+        // A late 401 for tok-1 arrives after tok-2 was cached.
+        assert_eq!(
+            h.on_rejected("tok-1").await,
+            RejectionRecovery::AwaitSettlement
+        );
+        assert!(!h.is_recovering().await);
+        assert_eq!(h.get().await.as_deref(), Some("tok-2"));
+        assert_eq!(runs(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn rejection_while_running_joins_the_run() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("runs");
+        let h = helper(
+            &format!(
+                "echo run >> '{}'; sleep 0.3; printf 'TOK\\n'",
+                counter.display()
+            ),
+            LONG_TTL,
+        );
+        assert_eq!(h.get().await, None);
+        assert!(h.is_recovering().await);
+
+        assert_eq!(
+            h.on_rejected("old").await,
+            RejectionRecovery::AwaitSettlement
+        );
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::Ordinary));
+        settle(&h).await;
+
+        assert_eq!(h.get().await.as_deref(), Some("TOK"));
+        let lines = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(
+            lines.lines().count(),
+            1,
+            "rejection must not start a second run"
+        );
+    }
+
+    #[tokio::test]
+    async fn rejection_while_idle_starts_refresh_after_rejection() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), LONG_TTL);
+
+        assert_eq!(
+            h.on_rejected("cleared").await,
+            RejectionRecovery::AwaitSettlement
+        );
+        assert!(h.is_recovering().await);
+        settle(&h).await;
+        assert_eq!(h.get().await.as_deref(), Some("tok-1"));
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::AfterRejection));
+
+        // The token obtained after the rejection is the loop bound.
+        assert_eq!(h.on_rejected("tok-1").await, REFRESHED_REJECTED);
+    }
+
+    #[tokio::test]
+    async fn rejection_of_expired_valid_token_counts_as_idle() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), Duration::ZERO);
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+
+        assert_eq!(
+            h.on_rejected("tok-1").await,
+            RejectionRecovery::AwaitSettlement
+        );
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::AfterRejection));
+        settle(&h).await;
+        assert_eq!(runs(dir.path()), 2);
+    }
+
+    #[tokio::test]
+    async fn rejection_while_failed_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let counter = dir.path().join("runs");
+        let h = helper(
+            &format!("echo run >> '{}'; exit 1", counter.display()),
+            LONG_TTL,
+        );
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+        assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+
+        assert_eq!(h.on_rejected("any").await, TERMINAL);
+        assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+        assert!(!h.is_recovering().await);
+        let lines = std::fs::read_to_string(&counter).unwrap();
+        assert_eq!(lines.lines().count(), 1);
+    }
+
+    #[tokio::test]
+    async fn ordinary_run_after_loop_bound_allows_one_more_refresh() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), LONG_TTL);
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+        h.on_rejected("tok-1").await;
+        settle(&h).await;
+        assert_eq!(h.on_rejected("tok-2").await, REFRESHED_REJECTED);
+
+        // A user action (Retry → get()) starts an Ordinary run.
+        assert_eq!(h.get().await, None);
+        settle(&h).await;
+        assert_eq!(h.get().await.as_deref(), Some("tok-3"));
+        assert_eq!(origin(&h).await, Some(CredentialOrigin::Ordinary));
+        assert_eq!(
+            h.on_rejected("tok-3").await,
+            RejectionRecovery::AwaitSettlement
+        );
+        settle(&h).await;
+        assert_eq!(h.get().await.as_deref(), Some("tok-4"));
+    }
+
+    #[tokio::test]
+    async fn hung_helper_is_killed_at_run_deadline_and_settles_failed() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let h = CredentialHelper::new_with_run_deadline(
+            format!(
+                "echo $$ > '{}'; printf 'visit https://x\\n' 1>&2; exec sleep 30",
+                pid_file.display()
+            ),
+            LONG_TTL,
+            Duration::from_millis(300),
+        );
+        let events = drain(&h, Arc::clone(&h).run_and_stream().await).await;
+
+        assert_eq!(lines(&events), vec!["visit https://x"]);
+        match events.last() {
+            Some(HelperEvent::Error { exit_code, stderr }) => {
+                assert_eq!(*exit_code, None);
+                assert_eq!(stderr, "credential helper did not finish within 300 ms");
+            }
+            other => panic!("expected terminal Error, got {other:?}"),
+        }
+        assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+        assert!(!h.is_recovering().await);
+
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", pid.trim()])
+            .stderr(std::process::Stdio::null())
+            .status()
+            .unwrap()
+            .success();
+        assert!(!alive, "the timed-out helper process must be killed");
+    }
+
+    #[tokio::test]
+    async fn run_deadline_does_not_wait_for_grandchild_holding_stderr() {
+        // `sleep` runs as a grandchild that inherits stderr; killing `sh`
+        // leaves the pipe open, so the reader must not be awaited.
+        let h = CredentialHelper::new_with_run_deadline(
+            "sleep 30; true".to_string(),
+            LONG_TTL,
+            Duration::from_millis(200),
+        );
+        let _stream = Arc::clone(&h).run_and_stream().await;
+        settle(&h).await;
+        assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+    }
+
+    #[test]
+    fn deadline_message_names_minutes() {
+        assert_eq!(describe_deadline(HELPER_RUN_DEADLINE), "15 minutes");
+        assert_eq!(describe_deadline(Duration::from_mins(1)), "1 minute");
+        assert_eq!(describe_deadline(Duration::from_millis(250)), "250 ms");
     }
 }

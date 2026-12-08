@@ -33,10 +33,8 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     /// Invalidate any cached value (e.g. after a 401).
     /// Returns `true` if there was a cached value to invalidate (i.e. a retry is worthwhile).
     async fn invalidate(&self) -> bool;
-    /// Invalidate the credential used by a request rejected by the provider.
-    async fn invalidate_rejected(&self, _rejected: &str) -> bool {
-        self.invalidate().await
-    }
+    /// React to the provider rejecting `rejected`, the credential a request carried.
+    async fn on_rejected(&self, rejected: &str) -> RejectionRecovery;
     /// Optional source-specific hint to surface on auth failures, used by
     /// `LlmAuth::resolve()` to enrich the generic "credential unavailable"
     /// message with actionable recovery guidance (e.g. "sign in with Codex from Phoenix").
@@ -45,6 +43,28 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     async fn last_error_hint(&self) -> Option<String> {
         None
     }
+}
+
+/// What a caller may do after the provider rejected a request's credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionRecovery {
+    /// Surface the error: nothing can refresh the credential automatically.
+    Terminal(RejectionTerminal),
+    /// The cached credential was cleared; resolving again yields a fresh one now.
+    RetryNow,
+    /// A refresh is running or a newer credential is cached; wait for the
+    /// source to settle, then retry.
+    AwaitSettlement,
+}
+
+/// Why a rejected credential cannot be recovered automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionTerminal {
+    /// The source has no automatic refresh for this rejection.
+    NotRefreshable,
+    /// The rejected credential was itself obtained by a refresh after an
+    /// earlier rejection; refreshing again could loop.
+    RefreshedCredentialRejected,
 }
 
 /// A static credential string that never changes.
@@ -71,6 +91,9 @@ impl CredentialSource for StaticCredential {
     }
     async fn invalidate(&self) -> bool {
         false // Static credentials can't be invalidated — retry won't help
+    }
+    async fn on_rejected(&self, _rejected: &str) -> RejectionRecovery {
+        RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
     }
 }
 
@@ -123,8 +146,8 @@ impl LlmAuth {
         Err(err)
     }
 
-    pub(crate) async fn invalidate_rejected(&self, rejected: &ResolvedAuth) -> bool {
-        self.source.invalidate_rejected(&rejected.credential).await
+    pub(crate) async fn on_rejected(&self, rejected: &ResolvedAuth) -> RejectionRecovery {
+        self.source.on_rejected(&rejected.credential).await
     }
 
     #[cfg(test)]

@@ -2,12 +2,16 @@
 
 use super::codex_credential::AccountBoundCodexCredential;
 use super::models::{ApiFormat, ModelSpec};
+use super::registry::{RejectionRecovery, RejectionTerminal};
 use super::types::{LlmRequest, LlmResponse};
 use super::{anthropic, openai, LlmAuth, LlmError, LlmService, TokenChunk, CODEX_BACKEND_URL};
 use async_trait::async_trait;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
+
+const AWAITING_REFRESH_MESSAGE: &str =
+    "Provider rejected the cached credential; refreshing it with the credential helper";
 
 const DEFAULT_LLM_ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::from_secs(10 * 60);
 
@@ -253,13 +257,13 @@ impl LlmService for LlmServiceImpl {
             request,
             async {
                 let auth = self.resolve_auth().await?;
-                let result = self.complete_inner(request, &auth).await;
-
-                // On auth failure: invalidate credential cache and retry once (only if
-                // the credential source actually had something cached to invalidate —
-                // static keys can't be refreshed, so retrying would be pointless).
-                if let Err(ref e) = result {
-                    if self.invalidate_rejected_auth(e, &auth).await {
+                let error = match self.complete_inner(request, &auth).await {
+                    Ok(response) => return Ok(response),
+                    Err(error) => error,
+                };
+                match self.recover_rejected_auth(&error, &auth).await {
+                    None => Err(error),
+                    Some(RejectionRecovery::RetryNow) => {
                         tracing::warn!(
                             model = %self.spec.id,
                             "Auth failure; credential cache invalidated, retrying"
@@ -268,14 +272,13 @@ impl LlmService for LlmServiceImpl {
                         let retry = self.complete_inner(request, &refreshed).await;
                         if let Err(ref error) = retry {
                             if self.codex_credential.is_some() {
-                                self.invalidate_rejected_auth(error, &refreshed).await;
+                                self.recover_rejected_auth(error, &refreshed).await;
                             }
                         }
-                        return retry;
+                        retry
                     }
+                    Some(recovery) => Err(self.unretried_rejection(error, recovery)),
                 }
-
-                result
             },
         ))
         .await
@@ -289,21 +292,23 @@ impl LlmService for LlmServiceImpl {
         self.begin_provider_attempt(request, self.attempt_transport(true));
         Box::pin(enforce_attempt_deadline(self.attempt_deadline, request, async {
             let auth = self.resolve_auth().await?;
-            let result = self.complete_streaming_inner(request, chunk_tx, &auth).await;
-
-            // On auth failure: invalidate cached credential so the next request uses
-            // fresh ones, but don't retry. Retrying a stream risks sending duplicate
-            // tokens through chunk_tx if any were emitted before the error.
-            if let Err(ref e) = result {
-                if self.invalidate_rejected_auth(e, &auth).await {
+            let error = match self.complete_streaming_inner(request, chunk_tx, &auth).await {
+                Ok(response) => return Ok(response),
+                Err(error) => error,
+            };
+            // A stream is never retried inline: tokens already sent through
+            // chunk_tx would be duplicated.
+            match self.recover_rejected_auth(&error, &auth).await {
+                None => Err(error),
+                Some(RejectionRecovery::RetryNow) => {
                     tracing::warn!(
                         model = %self.spec.id,
                         "Auth failure (streaming); credential cache invalidated (next request will use fresh credentials)"
                     );
+                    Err(error)
                 }
+                Some(recovery) => Err(self.unretried_rejection(error, recovery)),
             }
-
-            result
         }))
         .await
     }
@@ -592,13 +597,47 @@ impl LlmServiceImpl {
         self.auth.resolve().await
     }
 
-    async fn invalidate_rejected_auth(&self, error: &LlmError, auth: &super::ResolvedAuth) -> bool {
+    /// Report a provider rejection of `auth` to its credential source.
+    /// Returns `None` when `error` is not a credential rejection.
+    async fn recover_rejected_auth(
+        &self,
+        error: &LlmError,
+        auth: &super::ResolvedAuth,
+    ) -> Option<RejectionRecovery> {
         let rejected = if self.codex_credential.is_some() {
             error.credential_rejected()
         } else {
             error.kind == super::LlmErrorKind::Auth
         };
-        rejected && self.auth.invalidate_rejected(auth).await
+        if rejected {
+            Some(self.auth.on_rejected(auth).await)
+        } else {
+            None
+        }
+    }
+
+    /// Shape a rejection error that is returned without an inline retry.
+    fn unretried_rejection(&self, mut error: LlmError, recovery: RejectionRecovery) -> LlmError {
+        match recovery {
+            RejectionRecovery::AwaitSettlement => {
+                tracing::warn!(
+                    model = %self.spec.id,
+                    error = %error.message,
+                    "Provider rejected the cached credential; awaiting credential refresh"
+                );
+                error.message = AWAITING_REFRESH_MESSAGE.to_string();
+                error.recovery_in_progress = true;
+            }
+            RejectionRecovery::Terminal(RejectionTerminal::RefreshedCredentialRejected) => {
+                error.message = format!(
+                    "The credential helper's refreshed credential was also rejected: {}",
+                    error.message
+                );
+            }
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+            | RejectionRecovery::RetryNow => {}
+        }
+        error
     }
 }
 
@@ -622,6 +661,10 @@ mod tests {
         async fn invalidate(&self) -> bool {
             false
         }
+
+        async fn on_rejected(&self, _rejected: &str) -> RejectionRecovery {
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+        }
     }
 
     #[derive(Debug)]
@@ -635,6 +678,10 @@ mod tests {
 
         async fn invalidate(&self) -> bool {
             false
+        }
+
+        async fn on_rejected(&self, _rejected: &str) -> RejectionRecovery {
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
         }
     }
 
@@ -1295,6 +1342,162 @@ mod tests {
         assert_eq!(error.kind, crate::LlmErrorKind::Auth);
         assert!(error.message.contains("sign in with Codex from Phoenix"));
         assert!(calls.try_recv().is_err());
+        server.abort();
+    }
+
+    /// Anthropic-shaped endpoint that rejects every request with 401 and
+    /// records the `x-api-key` each request carried.
+    async fn rejecting_anthropic_endpoint() -> (
+        String,
+        Arc<std::sync::Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        use axum::{http::HeaderMap, http::StatusCode, routing::post, Router};
+        let keys = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&keys);
+        let app = Router::new().route(
+            "/messages",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    seen.lock().unwrap().push(
+                        headers
+                            .get("x-api-key")
+                            .map(|v| v.to_str().unwrap().to_owned())
+                            .unwrap_or_default(),
+                    );
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        r#"{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}"#,
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/messages", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (url, keys, server)
+    }
+
+    fn anthropic_service(source: Arc<dyn CredentialSource>, url: &str) -> LlmServiceImpl {
+        let spec = all_models()
+            .into_iter()
+            .find(|s| s.id == "claude-sonnet-5-5")
+            .expect("claude-sonnet-5-5 must be in the model registry");
+        LlmServiceImpl::new(
+            spec,
+            LlmAuth::new(source, AuthStyle::ApiKey),
+            Some(url.to_string()),
+            None,
+            None,
+            vec![],
+            BTreeMap::new(),
+        )
+    }
+
+    /// A credential helper that prints `tok-N` for its Nth run, already holding `tok-1`.
+    async fn primed_counting_helper(dir: &std::path::Path) -> Arc<crate::CredentialHelper> {
+        let counter = dir.join("runs");
+        let helper = crate::CredentialHelper::new(
+            format!(
+                "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'tok-%s\\n' $n",
+                counter.display()
+            ),
+            std::time::Duration::from_hours(1),
+        );
+        assert_eq!(helper.get().await, None);
+        helper.wait_for_settlement().await;
+        assert_eq!(helper.get().await.as_deref(), Some("tok-1"));
+        helper
+    }
+
+    #[tokio::test]
+    async fn helper_stream_401_awaits_refresh_then_refreshed_rejection_is_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        let (url, keys, server) = rejecting_anthropic_endpoint().await;
+        let service = anthropic_service(Arc::clone(&helper) as Arc<dyn CredentialSource>, &url);
+        let (chunk_tx, mut chunk_rx) = mpsc::channel(8);
+
+        let error = service
+            .complete_streaming(&request_with_capture().0, &chunk_tx)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, crate::LlmErrorKind::Auth);
+        assert!(error.recovery_in_progress);
+        assert_eq!(error.message, AWAITING_REFRESH_MESSAGE);
+        assert_eq!(
+            *keys.lock().unwrap(),
+            vec!["tok-1"],
+            "no inline stream retry"
+        );
+        assert!(chunk_rx.try_recv().is_err(), "nothing may reach chunk_tx");
+
+        helper.wait_for_settlement().await;
+        assert_eq!(helper.get().await.as_deref(), Some("tok-2"));
+
+        let error = service
+            .complete_streaming(&request_with_capture().0, &chunk_tx)
+            .await
+            .unwrap_err();
+        assert_eq!(error.kind, crate::LlmErrorKind::Auth);
+        assert!(!error.recovery_in_progress);
+        assert!(
+            error
+                .message
+                .starts_with("The credential helper's refreshed credential was also rejected"),
+            "message was {:?}",
+            error.message
+        );
+        assert!(error.message.contains("invalid x-api-key"));
+        assert_eq!(*keys.lock().unwrap(), vec!["tok-1", "tok-2"]);
+        assert_eq!(
+            helper.credential_status().await,
+            crate::CredentialStatus::Failed
+        );
+        assert!(chunk_rx.try_recv().is_err());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn helper_complete_401_awaits_refresh_without_resending() {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        let (url, keys, server) = rejecting_anthropic_endpoint().await;
+        let service = anthropic_service(Arc::clone(&helper) as Arc<dyn CredentialSource>, &url);
+
+        let error = service
+            .complete(&request_with_capture().0)
+            .await
+            .unwrap_err();
+        assert!(error.recovery_in_progress);
+        assert_eq!(error.message, AWAITING_REFRESH_MESSAGE);
+        assert_eq!(*keys.lock().unwrap(), vec!["tok-1"]);
+        helper.wait_for_settlement().await;
+        assert_eq!(helper.get().await.as_deref(), Some("tok-2"));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn static_key_401_is_returned_unchanged() {
+        let (url, keys, server) = rejecting_anthropic_endpoint().await;
+        let service = anthropic_service(Arc::new(StaticCredential::new("static")), &url);
+        let (chunk_tx, _chunk_rx) = mpsc::channel(8);
+
+        let streamed = service
+            .complete_streaming(&request_with_capture().0, &chunk_tx)
+            .await
+            .unwrap_err();
+        let completed = service
+            .complete(&request_with_capture().0)
+            .await
+            .unwrap_err();
+        for error in [streamed, completed] {
+            assert_eq!(error.kind, crate::LlmErrorKind::Auth);
+            assert!(!error.recovery_in_progress);
+            assert!(error.message.starts_with("Authentication failed"));
+        }
+        assert_eq!(*keys.lock().unwrap(), vec!["static", "static"]);
         server.abort();
     }
 

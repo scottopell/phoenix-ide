@@ -85,8 +85,8 @@ pub use rate_limit::{CreditsSnapshot, QuotaDetails, RateLimitWindow};
 pub use registry::{
     legacy_model_replacement, resolve_plan_credentials, validate_user_config_file,
     AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute,
-    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential, ResolvedAuth,
-    RouteId,
+    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential,
+    RejectionRecovery, RejectionTerminal, ResolvedAuth, RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};
 // `types` (ContentBlock, Usage, ImageSource, …) live in phoenix-core. Alias

@@ -33564,6 +33564,225 @@ mod retry_timer_epoch_tests {
         ));
     }
 
+    /// Credential helper printing `tok-N` for its Nth run, already holding `tok-1`.
+    async fn primed_counting_helper(dir: &std::path::Path) -> Arc<phoenix_llm::CredentialHelper> {
+        use phoenix_llm::CredentialSource;
+        let counter = dir.join("runs");
+        let helper = phoenix_llm::CredentialHelper::new(
+            format!(
+                "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'tok-%s\\n' $n",
+                counter.display()
+            ),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(helper.get().await, None);
+        helper.wait_for_settlement().await;
+        assert_eq!(helper.get().await.as_deref(), Some("tok-1"));
+        helper
+    }
+
+    struct ServiceClient(Arc<dyn phoenix_llm::LlmService>);
+
+    #[async_trait::async_trait]
+    impl LlmClient for ServiceClient {
+        fn freeze_for_request(
+            self: Arc<Self>,
+        ) -> Result<Arc<dyn LlmClient>, phoenix_llm::LlmError> {
+            Ok(self)
+        }
+        fn model_id(&self) -> &'static str {
+            "test-model"
+        }
+        async fn complete(
+            &self,
+            request: &LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.0.complete(request).await
+        }
+        async fn complete_streaming(
+            &self,
+            request: &LlmRequest,
+            chunk_tx: &mpsc::Sender<phoenix_llm::TokenChunk>,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.0.complete_streaming(request, chunk_tx).await
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn helper_stream_rejection_recovers_through_awaiting_recovery() {
+        use axum::{http::HeaderMap, http::StatusCode, routing::post, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+
+        let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&keys);
+        let app = Router::new().route(
+            "/messages",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let key = headers
+                        .get("x-api-key")
+                        .map(|v| v.to_str().unwrap().to_owned())
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(key.clone());
+                    if key == "tok-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [("content-type", "application/json")],
+                            r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#.to_string(),
+                        );
+                    }
+                    let events = [
+                        ("message_start", r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5","usage":{"input_tokens":3}}}"#),
+                        ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+                        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#),
+                        ("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+                        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#),
+                        ("message_stop", r#"{"type":"message_stop"}"#),
+                    ];
+                    let body = events.iter().fold(String::new(), |mut body, (event, data)| {
+                        use std::fmt::Write as _;
+                        let _ = write!(body, "event: {event}\ndata: {data}\n\n");
+                        body
+                    });
+                    (StatusCode::OK, [("content-type", "text/event-stream")], body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/messages", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let spec = phoenix_llm::all_models()
+            .into_iter()
+            .find(|spec| spec.id == "claude-sonnet-5-5")
+            .unwrap();
+        let service = phoenix_llm::LlmServiceImpl::new(
+            spec,
+            phoenix_llm::LlmAuth::new(
+                Arc::clone(&helper) as Arc<dyn phoenix_llm::CredentialSource>,
+                phoenix_llm::AuthStyle::ApiKey,
+            ),
+            Some(url),
+            None,
+            None,
+            vec![],
+            std::collections::BTreeMap::new(),
+        );
+        let storage = Arc::new(InMemoryStorage::new());
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let mut rt = ConversationRuntime::new(
+            ConvContext::new(
+                "conv-helper-recovery",
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                Some("anthropic".into()),
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            storage,
+            Arc::new(ServiceClient(Arc::new(service))),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            mpsc::channel::<Event>(1).0,
+            SseBroadcaster::new(16, 0),
+        )
+        .with_credential_helper(Some(Arc::clone(&helper)));
+
+        rt.execute_effect(Effect::RequestLlm).await.unwrap();
+        let (generation, outcome) =
+            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            LlmOutcome::AuthError {
+                recovery_in_progress: true,
+                ..
+            }
+        ));
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+        assert!(
+            matches!(rt.state, ConvState::AwaitingRecovery { .. }),
+            "state was {:?}",
+            rt.state
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+            .await
+            .unwrap();
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(matches!(rt.state, ConvState::LlmRequesting { .. }));
+
+        let (generation, outcome) =
+            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(outcome, LlmOutcome::Response { .. }),
+            "outcome was {outcome:?}"
+        );
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+        assert!(
+            matches!(rt.state, ConvState::Idle),
+            "state was {:?}",
+            rt.state
+        );
+        assert_eq!(*keys.lock().unwrap(), vec!["tok-1", "tok-2"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn awaiting_recovery_with_newer_cached_token_resumes_without_waiting() {
+        use phoenix_llm::CredentialSource;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        // Another request already refreshed: tok-2 is cached.
+        helper.on_rejected("tok-1").await;
+        helper.wait_for_settlement().await;
+        // This request's late rejection of tok-1 keeps tok-2.
+        assert_eq!(
+            helper.on_rejected("tok-1").await,
+            phoenix_llm::RejectionRecovery::AwaitSettlement
+        );
+
+        let mut rt = runtime_requesting().with_credential_helper(Some(Arc::clone(&helper)));
+        rt.process_outcome(EffectOutcome::Llm(LlmOutcome::AuthError {
+            message: "refreshing".into(),
+            recovery_in_progress: true,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+
+        tokio::time::timeout(Duration::from_millis(100), helper.wait_for_settlement())
+            .await
+            .expect("a cached newer token must not block settlement");
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(matches!(rt.state, ConvState::LlmRequesting { attempt: 1 }));
+        assert_eq!(helper.get().await.as_deref(), Some("tok-2"));
+        if let Some(task) = rt.llm_task_handle.take() {
+            task.abort();
+        }
+    }
+
     #[tokio::test]
     async fn startup_overload_credential_failure_respects_absolute_deadline() {
         async fn persisted_error_for_deadline(deadline_at: chrono::DateTime<Utc>) -> ConvState {
