@@ -582,6 +582,21 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(again.frame.minY, place, accuracy: 2, "nothing moved")
     }
 
+    /// A conversation that opens with a tall queue, kept on disk, shows the reply and
+    /// the queue below it at once, in each appearance.
+    func testATallQueueAtLoadIsDrawn() throws {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.follow, ["-fixture-follow-queue", "40", "-fixture-follow-queue-at-load"], dark: dark)
+            XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+            let last = app.descendants(matching: .any).matching(
+                NSPredicate(format: "label CONTAINS 'queued 39'")).firstMatch
+            XCTAssertTrue(last.waitForExistence(timeout: 10), "the last queued message is drawn")
+            XCTAssertTrue(last.isHittable, "and on screen")
+            attachScreenshot(named: "tall-queue-at-load-\(name)")
+        }
+    }
+
     /// REQ-IOS-028: a message that arrives while the reader reads moves nothing and is
     /// offered; the offer shows it, and coming back to the tail by hand clears it.
     func testAMessageThatArrivesWhileReadingIsOffered() {
