@@ -24,3 +24,7 @@ Preserve a conspicuous generic fallback for genuinely unknown future tools; do n
 ## Out of scope
 
 Grounding/file browsing and prose-reader interactions.
+
+## Catalog
+
+Leaf tasks 42025 to 42037 (ios-tool-010 to 130) catalog every shipped tool by renderer family; 42037 (patch) comes first.

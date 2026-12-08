@@ -1,0 +1,1 @@
+Part of 04007. Shared renderer for the text-search tools: `search`, `keyword_search` and `tool_search`. Invocation shows the query (and path or glob); result shows the match count and the matches, monospaced, collapsed past a few lines. Cover: matches, no matches, error, very long output.
