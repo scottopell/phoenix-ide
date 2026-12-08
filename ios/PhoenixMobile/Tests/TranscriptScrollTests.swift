@@ -1,3 +1,4 @@
+import UIKit
 import XCTest
 
 @testable import PhoenixMobile
@@ -63,6 +64,33 @@ final class TranscriptScrollTests: XCTestCase {
         // Down toward an end below the edge, as when the reply grew just as a finger
         // came down at the tail: toward the tail, not away from it.
         XCTAssertFalse(TranscriptScroll.leavesTail(from: 500, to: 504, targetBelow: 118))
+    }
+
+    /// The transcript's own move is taken back once it is laid out, also while a task on
+    /// the main actor runs the run loop, as hosted tests do; a move after that is the
+    /// reader's.
+    @MainActor
+    func testAnOwnMoveIsTakenBackAndTheReaderIsSeenAfterIt() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        let view = UIScrollView(frame: window.bounds)
+        view.contentSize = CGSize(width: 390, height: 3_000)
+        window.addSubview(view)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let bridge = TranscriptScrollBridge()
+        var events: [TranscriptScroll.Event] = []
+        bridge.reader = { events.append($0) }
+        bridge.targetBelow = { 500 }
+        bridge.attach(view)
+        bridge.own { view.contentOffset.y = 400 }
+        XCTAssertEqual(bridge.ownMovesForTesting, 1)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        XCTAssertEqual(bridge.ownMovesForTesting, 0)
+        XCTAssertEqual(events, [])
+        view.contentOffset.y = 300
+        XCTAssertEqual(events, [.readerSettled(atTail: false)])
     }
 
     func testTheQueueFitsInHalfTheView() {
