@@ -5,6 +5,8 @@ use phoenix_core::domain::{
 };
 use uuid::Uuid;
 
+mod waits;
+
 async fn source(instance: &TestInstance) -> phoenix_db::Conversation {
     instance
         .state
