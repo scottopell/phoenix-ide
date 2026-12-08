@@ -64,16 +64,12 @@ final class ConversationListStoreTests: XCTestCase {
         let merged = ConversationListStore.merging(
             [
                 try conversation(id: "fresh-archived", aggregateId: "pc-archived", title: "old", archived: true),
-                try conversation(id: "removed-during-refresh", aggregateId: "pc-removed", title: "old"),
                 try conversation(id: "active", aggregateId: "pc-active", title: "active"),
             ],
             preserving: [
                 "pushed-archived": try conversation(
                     id: "pushed-archived", aggregateId: "pc-pushed-archived", title: "archived", archived: true),
-                "pc-removed": try conversation(
-                    id: "removed-during-refresh", aggregateId: "pc-removed", title: "newer update"),
-            ],
-            excluding: ["pc-removed"])
+            ])
 
         XCTAssertEqual(
             Set(merged.map(\.aggregateIdentity)),
@@ -142,8 +138,7 @@ final class ConversationListStoreTests: XCTestCase {
         let token = store.externalRefreshToken()
         XCTAssertTrue(store.applyExternal(
             [try conversation(id: "one", title: "stream")],
-            startedAt: store.externalRefreshToken(),
-            supersedingRefresh: true))
+            startedAt: store.externalRefreshToken()))
         XCTAssertFalse(store.applyExternal(
             [try conversation(id: "one", title: "older read")], startedAt: token))
         XCTAssertEqual(store.conversations.first?.title, "stream")

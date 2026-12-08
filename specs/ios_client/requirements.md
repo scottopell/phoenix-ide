@@ -151,6 +151,16 @@ AND treat the stream as open when that event arrives
 WHEN the list stream sends a later list
 THE SYSTEM SHALL apply it as the server list
 
+WHEN the user asks for the list again
+THE SYSTEM SHALL connect the list stream anew, without a separate list request
+AND show the request under way until that connection's first list is applied or
+the attempt ends without one
+
+WHEN an action of the user changes the server list
+THE SYSTEM SHALL take the changed list from the list stream, without a separate
+list request
+AND read the conversation itself for what it must show at once
+
 WHEN the server does not answer a stream request within a bounded time
 THE SYSTEM SHALL abandon the attempt and reconnect as after a drop
 AND allow the first attempt after a return, a move or a request by the user a
