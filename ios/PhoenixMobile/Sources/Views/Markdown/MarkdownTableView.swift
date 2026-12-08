@@ -157,7 +157,7 @@ struct MarkdownTableView: View {
 }
 
 extension MarkdownTable {
-    @MainActor func copy() { UIPasteboard.general.string = plainText }
+    @MainActor func copy() { Clipboard.pasteboard.string = plainText }
 }
 
 /// Selection stays within a cell, so the whole table has its own copy control.

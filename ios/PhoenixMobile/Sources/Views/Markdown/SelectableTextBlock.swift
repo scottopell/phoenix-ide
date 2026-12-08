@@ -545,7 +545,7 @@ final class MarkdownTextView: UITextView {
 
     override func copy(_ sender: Any?) {
         guard selectedRange.length > 0 else { return }
-        UIPasteboard.general.string = (text as NSString).substring(with: selectedRange)
+        Clipboard.pasteboard.string = (text as NSString).substring(with: selectedRange)
     }
 
     override func canPerformAction(_ action: Selector, withSender sender: Any?) -> Bool {

@@ -355,10 +355,11 @@ final class MarkdownTableTests: XCTestCase {
             let copied = try self.table(table.plainText)
             XCTAssertEqual(copied.rows.map { $0.map(\.string) }, table.rows.map { $0.map(\.string) }, cell)
         }
-        UIPasteboard.general.items = []
         let table = try table("| h |\n|---|\n| x |")
-        table.copy()
-        XCTAssertEqual(UIPasteboard.general.string, "| h |\n| --- |\n| x |")
+        withOwnPasteboard { pasteboard in
+            table.copy()
+            XCTAssertEqual(pasteboard.string, "| h |\n| --- |\n| x |")
+        }
     }
 
     func testCopyOfALongWordIsLinear() {
