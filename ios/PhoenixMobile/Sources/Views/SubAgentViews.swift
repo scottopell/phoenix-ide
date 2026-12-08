@@ -212,6 +212,9 @@ struct SubAgentResultRow: View {
                     .lineLimit(expanded ? nil : 3)
                     .textSelection(.enabled)
             }
+            if expanded, let child = result.child_id {
+                SubAgentChildID(id: child)
+            }
         }
         .subAgentRow()
         .contentShape(Rectangle())
@@ -283,10 +286,14 @@ struct ContinueSubagentUseCard: View {
                     .font(.callout)
                     .lineLimit(expanded ? nil : 4)
             }
+            if expanded, let child = input?["child_id"]?.stringValue {
+                SubAgentChildID(id: child)
+            }
         }
         .contentShape(Rectangle())
         .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "" : "Shows which sub-agent it continues")
         .accessibilityIdentifier("tool.subagents.continue")
     }
 }
@@ -319,6 +326,19 @@ struct SubAgentStartedCard: View {
         .accessibilityElement(children: .combine)
         .accessibilityHint(expanded ? "" : "Shows each task in full")
         .accessibilityIdentifier("tool.subagents.started")
+    }
+}
+
+/// Which sub-agent a continuation is of: the id its spawn's summary gave it.
+struct SubAgentChildID: View {
+    let id: String
+
+    var body: some View {
+        Text("Sub-agent \(id)")
+            .font(.caption.monospaced())
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .accessibilityIdentifier("tool.subagents.child")
     }
 }
 

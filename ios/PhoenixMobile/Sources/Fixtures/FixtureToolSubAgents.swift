@@ -73,7 +73,7 @@ extension FixtureScenario {
              .object(["type": .string("subagent_summary"), "results": .array([.object(["task": .string("Check the build")])])])),
             ("tool-continue", "continue_subagent",
              .object([
-                "child_id": .string("child-1"), "after_run_id": .string("run-1"), "additional_turns": .number(10),
+                "child_id": .string("run-2"), "after_run_id": .string("run-2"), "additional_turns": .number(10),
                 "instruction": .string("Finish the backfill and run the migration tests."),
              ]),
              "Child: run-2\nRun: continued-run:run-2\nCompleted: The backfill is written and the migration tests pass.",
