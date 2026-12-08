@@ -3971,4 +3971,31 @@ mod tests {
             "uncertain"
         );
     }
+
+    /// Runtime enforcement of unique `request_ids` replaces the removed
+    /// `uniqueItems` JSON Schema keyword (unimplemented by `OpenAI` Responses
+    /// strict mode) on the `slack_gateway_reply` tool's input schema.
+    #[tokio::test]
+    async fn queue_slack_reply_rejects_duplicate_request_ids() {
+        use phoenix_core::domain::db_schema::SourceToolCall;
+        let db = Database::open_in_memory().await.unwrap();
+        let source = SourceToolCall {
+            message_id: "assistant".into(),
+            tool_use_id: "reply-tool".into(),
+        };
+        let err = db
+            .queue_slack_reply(
+                "test-product",
+                &["req-1".to_string(), "req-1".to_string()],
+                "test",
+                &source,
+                "answer",
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, DbError::Serialization(_)),
+            "duplicate request_ids must be rejected: {err:?}"
+        );
+    }
 }
