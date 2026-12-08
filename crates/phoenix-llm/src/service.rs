@@ -1718,7 +1718,9 @@ mod tests {
         for error in network_failure_kinds(Some(command_checker("exit 1"))).await {
             assert_eq!(error.kind, crate::LlmErrorKind::ConnectivityUnavailable);
             assert!(
-                error.message.starts_with("Connect the VPN.\n\nConnectivity check: "),
+                error
+                    .message
+                    .starts_with("Connect the VPN.\n\nConnectivity check: "),
                 "{}",
                 error.message
             );
@@ -1728,14 +1730,24 @@ mod tests {
     #[tokio::test]
     async fn network_error_on_reachable_plan_stays_network() {
         for error in network_failure_kinds(Some(command_checker("exit 0"))).await {
-            assert_eq!(error.kind, crate::LlmErrorKind::Network, "{}", error.message);
+            assert_eq!(
+                error.kind,
+                crate::LlmErrorKind::Network,
+                "{}",
+                error.message
+            );
         }
     }
 
     #[tokio::test]
     async fn network_error_without_checker_stays_network() {
         for error in network_failure_kinds(None).await {
-            assert_eq!(error.kind, crate::LlmErrorKind::Network, "{}", error.message);
+            assert_eq!(
+                error.kind,
+                crate::LlmErrorKind::Network,
+                "{}",
+                error.message
+            );
         }
     }
 }

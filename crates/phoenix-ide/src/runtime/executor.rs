@@ -15053,6 +15053,10 @@ mod error_mapping_tests {
             crate::db::ErrorKind::ContentFilter
         );
         assert_eq!(
+            llm_error_to_db_error(LlmErrorKind::ConnectivityUnavailable),
+            crate::db::ErrorKind::ConnectivityUnavailable
+        );
+        assert_eq!(
             llm_error_to_db_error(LlmErrorKind::ContextWindowExceeded),
             crate::db::ErrorKind::ContextExhausted
         );
@@ -15143,6 +15147,11 @@ mod error_mapping_tests {
             (
                 LlmErrorKind::InvalidRequest,
                 crate::db::ErrorKind::InvalidRequest,
+                true,
+            ),
+            (
+                LlmErrorKind::ConnectivityUnavailable,
+                crate::db::ErrorKind::ConnectivityUnavailable,
                 true,
             ),
         ] {
