@@ -75,14 +75,24 @@ export function ConnectivityRecheck({ plan, onResume, onRetryNow, isStale, begin
     stoppedRef.current = false;
 
     const halted = () => cancelled || stoppedRef.current || isStaleRef.current();
+    // A suspended timer (e.g. a sleeping laptop) can fire long after the window.
+    const expired = () => Date.now() > deadline;
     const tick = async () => {
       if (halted()) {
         if (!cancelled) setPolling('off');
         return;
       }
+      if (expired()) {
+        setPolling('stopped');
+        return;
+      }
       const result = await check(plan);
       if (halted()) {
         if (!cancelled) setPolling('off');
+        return;
+      }
+      if (expired()) {
+        setPolling('stopped');
         return;
       }
       if (result.status === 'reachable') {

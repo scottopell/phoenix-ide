@@ -540,6 +540,17 @@ describe('ErrorBanner connectivity re-check', () => {
     expect(checkPlanConnectivity.mock.calls.length).toBe(calls);
   });
 
+  it('does not resume from a check whose timer fired after the window', async () => {
+    checkPlanConnectivity.mockResolvedValue({ status: 'reachable' });
+    const { onRetry } = renderConnectivityBanner();
+    // The machine sleeps through the whole window before the first tick runs.
+    vi.setSystemTime(Date.now() + 11 * 60_000);
+    await advance(5_000);
+    expect(checkPlanConnectivity).not.toHaveBeenCalled();
+    expect(onRetry).not.toHaveBeenCalled();
+    expect(screen.getByText('Stopped checking automatically')).toBeInTheDocument();
+  });
+
   it('keeps checking after a failed request', async () => {
     checkPlanConnectivity.mockRejectedValueOnce(new Error('offline')).mockResolvedValueOnce({ status: 'reachable' });
     const { onRetry } = renderConnectivityBanner();
