@@ -190,6 +190,40 @@ final class DraftAnnotationTests: XCTestCase {
         XCTAssertEqual(AnnotationSheetRow.next(sending, in: draft).map(\.state), [.sent, .removed, .sent])
     }
 
+    /// A passage in a row or column of a table that the transcript does not draw, or past
+    /// the drawn start of a long cell, is not drawn; one in the drawn part is.
+    func testAPassageInAPartOfATableThatIsNotDrawnIsSaid() throws {
+        let rows = (1...150).map { "| row \($0) | \(String(repeating: "x", count: $0 == 2 ? 30_000 : 3)) |" }
+        let text = (["| name | value |", "|---|---|"] + rows).joined(separator: "\n")
+        let json = #"{"message_id":"m-t","sequence_id":10,"message_type":"agent","content":[{"type":"text","text":"#
+            + jsonString("# T\n\n" + text) + "}]}"
+        let message = try JSONDecoder().decode(Message.self, from: Data(json.utf8))
+        let session = session(messages: json)
+        let metrics = MarkdownMetrics(.large, legibility: nil)
+        let table = try XCTUnwrap(MarkdownMessage.contents(AgentMessageView.texts(message.content))
+            .flatMap(\.rows).lazy.compactMap { row -> MarkdownTable? in
+                if case .table(let table) = row.kind { table } else { nil }
+            }.first)
+        func anchor(row: Int, column: Int, start: Int = 0, length: Int) -> DraftTextAnchor {
+            let cell = table.rows[row][column]
+            let quotation = (cell.string as NSString).substring(with: NSRange(location: start, length: length))
+            return DraftTextAnchor(message_id: "m-t", sequence_id: 10, block_index: Int(cell.blockIndex!),
+                                   utf16_start: start, utf16_end: start + length, quotation: quotation)
+        }
+        XCTAssertEqual(session.passagePlace(anchor(row: 1, column: 0, length: 3), metrics), .drawn)
+        XCTAssertEqual(session.passagePlace(anchor(row: 140, column: 0, length: 3), metrics), .notDrawn, "a row left out")
+        XCTAssertEqual(session.passagePlace(anchor(row: 2, column: 1, start: 29_000, length: 5), metrics),
+                       .notDrawn, "past the drawn start of a long cell")
+        XCTAssertEqual(session.passagePlace(anchor(row: 2, column: 1, length: 5), metrics), .drawn)
+        var gone = anchor(row: 1, column: 0, length: 3)
+        gone.quotation = "zzz"
+        XCTAssertEqual(session.passagePlace(gone, metrics), .gone)
+    }
+
+    private func jsonString(_ string: String) -> String {
+        String(decoding: try! JSONEncoder().encode(string), as: UTF8.self)
+    }
+
     /// A jump finds a passage only where its message is and its text is still there.
     func testAPassageIsFoundOnlyWhereItsTextIs() {
         let session = session(messages: agent)
