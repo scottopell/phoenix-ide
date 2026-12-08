@@ -28,7 +28,7 @@ SCHEMA65_SHA256 = "91f8fbc78024cae50142b3e9b3a9c7be30e7f700ccc8421e67556c1087812
 SCHEMA65_SOURCE = "1055d42c5c28e146676c789e6ddc8fb6486ecba9"
 FORMAT = "phoenix-synthetic-runtime-fixture-v1"
 MARKER_FORMAT = "phoenix-disposable-synthetic-runtime-v1"
-SEED_SQL_SHA256 = "140f2460f2a4a2a7f9c1422ba81b8b71afe84716177d962cde87d708cb29fb49"
+SEED_SQL_SHA256 = "9abe8f40788a0bd42349103457f8a4ee3d58fee90579977d21606b6d76e5bb92"
 # Standalone DELETE-journal export in authenticated lifecycle artifact 16131654519.
 SOURCE65_SHA256 = "b17ea67a296530ecb51818b04d98f79499a121abca2cc569a3bcd2bbb8494818"
 SOURCE65_MANIFEST = HERE / "receipts" / "runtime-source-f8aa3c735" / "fixture-manifest.json"
@@ -146,6 +146,29 @@ def validate_seed(database: Path, plan: dict):
                 and prior["terminal_at_unix_micros"] is not None
                 and prior["parent_accepted_at_unix_micros"] is not None,
                 "seed SQL must use a completed, parent-accepted prior child run")
+        messages = db.execute(
+            "SELECT message_type, content FROM messages WHERE conversation_id=? ORDER BY sequence_id",
+            (child["id"],),
+        ).fetchall()
+        try:
+            assistant_blocks = json.loads(messages[-2]["content"])
+            receipt = json.loads(messages[-1]["content"])
+        except (IndexError, TypeError, json.JSONDecodeError):
+            assistant_blocks, receipt = None, None
+        call = assistant_blocks[0] if isinstance(assistant_blocks, list) and len(assistant_blocks) == 1 else None
+        require(len(messages) >= 2 and messages[-2]["message_type"] == "agent"
+                and messages[-1]["message_type"] == "tool"
+                and isinstance(call, dict) and call.get("type") == "tool_use"
+                and call.get("name") == "submit_result"
+                and isinstance(call.get("id"), str)
+                and call.get("input") == {"result": "Synthetic accepted child result marker."}
+                and isinstance(receipt, dict)
+                and receipt.get("tool_use_id") == call.get("id")
+                and receipt.get("content") == "Sub-agent result recorded."
+                and receipt.get("is_error") is False
+                and json.loads(child["state"]) == {
+                    "type": "completed", "result": call["input"]["result"]
+                }, "seed SQL must prove submit_result call, receipt, and terminal outcome agree")
         # The successor-authority view is created by migration202. runtime_probe
         # validates that target-created view after migration.
 

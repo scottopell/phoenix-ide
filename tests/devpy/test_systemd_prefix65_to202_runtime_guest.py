@@ -111,9 +111,18 @@ class RuntimeFixtureExporterTests(unittest.TestCase):
             VALUES ('child','product','parent');
           UPDATE conversations SET continued_in_conv_id='successor' WHERE id='parent';
           COMMIT;
+          UPDATE conversations SET state='{"type":"completed","result":"Synthetic accepted child result marker."}' WHERE id='child';
           INSERT INTO sub_agent_batches
             (batch_id, parent_conversation_id, parallel_work_qualified, admitted_at_unix_micros)
             VALUES ('prior-batch','parent',0,10);
+          INSERT INTO messages(message_id,conversation_id,sequence_id,message_type,content,created_at)
+            VALUES
+              ('submit-message','child',1,'agent',
+               '[{"type":"tool_use","id":"submit-id","name":"submit_result","input":{"result":"Synthetic accepted child result marker."}}]',
+               '2026-01-01T00:00:00Z'),
+              ('submit-receipt','child',2,'tool',
+               '{"tool_use_id":"submit-id","content":"Sub-agent result recorded.","is_error":false}',
+               '2026-01-01T00:00:01Z');
           INSERT INTO sub_agent_runs
             (child_conversation_id, run_id, batch_id, ordinal, execution_authority,
              max_turns, timeout_millis, terminal_cause, terminal_at_unix_micros,
@@ -140,6 +149,14 @@ class RuntimeFixtureExporterTests(unittest.TestCase):
                 parent_conversation_id TEXT NOT NULL REFERENCES conversations(id),
                 parallel_work_qualified INTEGER NOT NULL,
                 admitted_at_unix_micros INTEGER NOT NULL
+            )""")
+            db.execute("""CREATE TABLE messages (
+                message_id TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL REFERENCES conversations(id),
+                sequence_id INTEGER NOT NULL,
+                message_type TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
             )""")
             db.execute("""CREATE TABLE sub_agent_runs (
                 child_conversation_id TEXT PRIMARY KEY REFERENCES conversations(id),
@@ -239,6 +256,16 @@ class RuntimeFixtureExporterTests(unittest.TestCase):
         for path in (receipt, marker, database, backup):
             self.assertEqual(path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(guest.ledger(database), guest.ledger(backup))
+
+    def test_seed_without_explicit_submission_receipt_is_rejected(self):
+        self.configure()
+        guest.export_fixture(self.source65, self.binary, self.data_dir,
+                             self.plan, self.seed, self.binding)
+        database = self.data_dir / "runtime.sqlite"
+        with closing(sqlite3.connect(database)) as db, db:
+            db.execute("DELETE FROM messages WHERE message_id='submit-receipt'")
+        with self.assertRaisesRegex(RuntimeError, "submit_result call, receipt, and terminal outcome agree"):
+            guest.validate_seed(database, self.plan_obj)
 
     def test_refuses_non_pinned_binary_before_migration(self):
         self.configure()

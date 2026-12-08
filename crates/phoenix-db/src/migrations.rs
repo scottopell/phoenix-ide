@@ -13997,6 +13997,27 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(prior_run, plan["prior_run"].as_str().unwrap());
+        let child = plan["child"].as_str().unwrap();
+        let rows: Vec<crate::OrphanToolHistoryRow> = sqlx::query_as(crate::NEWEST_ROUND_SQL)
+            .bind(child)
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        let state: String = sqlx::query_scalar("SELECT state FROM conversations WHERE id = ?")
+            .bind(child)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let submission = crate::sub_agent_submission(&rows, &state, "submit_result").unwrap();
+        assert_eq!(submission.0, "synthetic-runtime-child-submit");
+        assert_eq!(submission.1, "synthetic-submit-result");
+        assert!(crate::sub_agent_submission(&[], &state, "submit_result").is_none());
+        let messages = db.get_messages(child).await.unwrap();
+        assert_eq!(messages.len(), 2);
+        assert!(matches!(&messages[1].content,
+            phoenix_core::domain::db_schema::MessageContent::Tool(result)
+                if result.tool_use_id == submission.1 && !result.is_error));
+
         assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
         for id in [
             "synthetic-runtime-parent",

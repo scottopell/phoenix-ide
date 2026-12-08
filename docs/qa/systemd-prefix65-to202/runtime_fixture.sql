@@ -68,6 +68,19 @@ DELETE FROM product_continuation_reservations
 WHERE predecessor_conversation_id = 'synthetic-runtime-parent';
 COMMIT;
 
+INSERT INTO messages (message_id, conversation_id, sequence_id, message_type, content, created_at)
+VALUES
+    (
+        'synthetic-runtime-child-submit', 'synthetic-runtime-child', 1, 'agent',
+        '[{"type":"tool_use","id":"synthetic-submit-result","name":"submit_result","input":{"result":"Synthetic accepted child result marker."}}]',
+        '2026-01-01T00:00:00Z'
+    ),
+    (
+        'synthetic-runtime-child-submit-receipt', 'synthetic-runtime-child', 2, 'tool',
+        '{"tool_use_id":"synthetic-submit-result","content":"Sub-agent result recorded.","is_error":false}',
+        '2026-01-01T00:00:01Z'
+    );
+
 INSERT INTO sub_agent_batches (
     batch_id, parent_conversation_id, parallel_work_qualified, admitted_at_unix_micros
 ) VALUES ('synthetic-runtime-initial-batch', 'synthetic-runtime-parent', 0, 10);
