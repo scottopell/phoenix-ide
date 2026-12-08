@@ -14,6 +14,51 @@ guest = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(guest)
 
 
+class ApprovedPinsRealInputTests(unittest.TestCase):
+    def test_checked_in_binding_and_retained_manifests_supply_exact_genuine201_ledger(self):
+        binary_sha, approved, prefix65, prefix201 = guest.approved_pins(
+            SCRIPT.with_name("release-binding.json"))
+        source201 = json.loads(guest.SOURCE201_MANIFEST.read_text())
+        historical_pin = json.loads((guest.BASELINE.parent / "lifecycle-550f4a833"
+                                     / "test-only-binding.json").read_text())
+        self.assertEqual(binary_sha, guest.FROZEN201_SHA256)
+        self.assertEqual(source201["identity"]["git_sha"], guest.SOURCE)
+        self.assertEqual(source201["binary_sha256"], binary_sha)
+        self.assertEqual(guest.digest(guest.SOURCE201_MANIFEST), guest.SOURCE201_MANIFEST_SHA256)
+        self.assertIn(guest.SOURCE201_MANIFEST_SHA256 + "  ./candidate-metadata.json",
+                      (guest.BASELINE / "receipts.sha256").read_text())
+        self.assertEqual(prefix201, source201["ledger"])
+        self.assertEqual(prefix201, historical_pin["metadata"]["ledger"])
+        self.assertEqual(len(prefix201), 198)
+        self.assertEqual(prefix201[-1], [201, "conversation_access_plan"])
+        self.assertEqual(prefix201[:len(prefix65)], prefix65)
+        self.assertEqual(approved["ledger"][:-1], prefix201)
+
+    def test_source201_metadata_digest_is_enforced(self):
+        with tempfile.TemporaryDirectory() as temp:
+            manifest = Path(temp) / "candidate-metadata.json"
+            manifest.write_bytes(guest.SOURCE201_MANIFEST.read_bytes() + b"\n")
+            with patch.object(guest, "SOURCE201_MANIFEST", manifest):
+                with self.assertRaisesRegex(RuntimeError, "database metadata digest mismatch"):
+                    guest.approved_pins(SCRIPT.with_name("release-binding.json"))
+
+    def test_source201_metadata_must_bind_same_source_and_binary(self):
+        original = json.loads(guest.SOURCE201_MANIFEST.read_text())
+        for field in ("source", "binary"):
+            with self.subTest(field=field), tempfile.TemporaryDirectory() as temp:
+                metadata = json.loads(json.dumps(original))
+                if field == "source":
+                    metadata["identity"]["git_sha"] = "0" * 40
+                else:
+                    metadata["binary_sha256"] = "0" * 64
+                manifest = Path(temp) / "candidate-metadata.json"
+                manifest.write_text(json.dumps(metadata))
+                with patch.object(guest, "SOURCE201_MANIFEST", manifest), patch.object(
+                        guest, "SOURCE201_MANIFEST_SHA256", guest.digest(manifest)):
+                    with self.assertRaisesRegex(RuntimeError, "metadata source/binary mismatch"):
+                        guest.approved_pins(SCRIPT.with_name("release-binding.json"))
+
+
 class RuntimeFixtureExporterTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()

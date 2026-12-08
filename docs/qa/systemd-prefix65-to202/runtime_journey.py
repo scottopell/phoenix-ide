@@ -195,7 +195,8 @@ def journey(source65, frozen201, candidate, data_dir, plan_path, binding_path,
             except BaseException as error:
                 errors.append(error)
     if errors:
-        raise BaseExceptionGroup('runtime journey component failed; inspect private evidence', errors)
+        details = '; '.join(f'{type(error).__name__}: {error}' for error in errors)
+        raise RuntimeError(f'runtime journey component failed; inspect private evidence: {details}') from errors[0]
     return evidence
 
 

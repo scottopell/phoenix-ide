@@ -32,6 +32,9 @@ SEED_SQL_SHA256 = "0dcdb182cb469bd59b58c71ef44a47900867e7ba13e15c3a534e8d1c2e4d2
 # Standalone DELETE-journal export in authenticated lifecycle artifact 16131654519.
 SOURCE65_SHA256 = "b17ea67a296530ecb51818b04d98f79499a121abca2cc569a3bcd2bbb8494818"
 SOURCE65_MANIFEST = HERE / "receipts" / "runtime-source-f8aa3c735" / "fixture-manifest.json"
+# Digest recorded in baseline-2da55e5c/receipts.sha256 for the guest-validated DB metadata.
+SOURCE201_MANIFEST = BASELINE / "candidate-metadata.json"
+SOURCE201_MANIFEST_SHA256 = "b545fc53e6cf4eaa702fd7176153d9f78bb8c4006f38deb881d4d2959a563c2c"
 
 
 def require(condition, message):
@@ -82,7 +85,14 @@ def approved_pins(binding_path: Path) -> tuple[str, dict, list[list], list[list]
             and schema65_release.get("source_commit") == SCHEMA65_SOURCE,
             "archived schema65 release pin mismatch")
     expected65 = [[row["version"], row["name"]] for row in guest_manifest["database"]["ledger"]]
-    expected201 = historical["metadata"]["ledger"]
+    source201_bytes = SOURCE201_MANIFEST.read_bytes()
+    require(hashlib.sha256(source201_bytes).hexdigest() == SOURCE201_MANIFEST_SHA256,
+            "archived frozen201 database metadata digest mismatch")
+    source201 = json.loads(source201_bytes)
+    require(source201.get("identity", {}).get("git_sha") == SOURCE
+            and source201.get("binary_sha256") == FROZEN201_SHA256,
+            "archived frozen201 database metadata source/binary mismatch")
+    expected201 = source201["ledger"]
     require(expected201[-1] == [201, "conversation_access_plan"], "historical frozen201 ledger pin mismatch")
     binary_sha = FROZEN201_SHA256
     # Load/validate current approved target binding too; frozen201 is strictly the
@@ -253,6 +263,7 @@ def export_fixture(source65: Path, binary: Path, data_dir: Path, plan_path: Path
         "genuine201": {"source_commit": SOURCE, "artifact_id": ARTIFACT_ID, "artifact_run": ARTIFACT_RUN,
                        "binary_sha256": actual_binary_sha, "database_sha256": digest(database),
                        "evidence": [str(BASELINE / "candidate-build-manifest.json"),
+                                    str(SOURCE201_MANIFEST),
                                     str(BASELINE / "candidate-sha256.txt"),
                                     str(BASELINE / "candidate-semantic-report.txt")]},
         "ledger": actual_ledger,

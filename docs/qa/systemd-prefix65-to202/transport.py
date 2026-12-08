@@ -25,6 +25,7 @@ RUNTIME_FILES = (
     'docs/qa/systemd-prefix65-to202/receipts/runtime-source-f8aa3c735/fixture-manifest.json',
     'docs/qa/systemd-prefix65-to201/guest_lifecycle.py',
     'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-build-manifest.json',
+    'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json',
     'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-sha256.txt',
     'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-identity.txt',
     'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-semantic-report.txt',

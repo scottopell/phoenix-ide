@@ -133,7 +133,8 @@ class JourneyTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'exact provider final text'):
                 journey.final_state(database, {'successor': 's'})
 
-    def orchestrate(self, root, *, changed=False, drive_failure=False):
+    def orchestrate(self, root, *, changed=False, drive_failure=False, early_failure=False,
+                    cleanup_failure=False, evidence_failure=False):
         candidate, plan, binding = [root / name for name in ('candidate', 'plan', 'binding')]
         for path in (candidate, plan, binding):
             path.write_text('offline')
@@ -168,7 +169,8 @@ class JourneyTests(unittest.TestCase):
             mocked(journey.binding, 'digest', return_value='exact')
             mocked(probe, 'plan_load', return_value={'successor': 's'})
             snapshot = mocked(probe, 'snapshot', side_effect=lambda *a: order.append('snapshot201') or before)
-            compare = mocked(probe, 'compare_migration', return_value={'ledger': '202', 'tables': {}})
+            compare = mocked(probe, 'compare_migration', return_value={'ledger': '202', 'tables': {}},
+                             side_effect=KeyError('early missing field') if early_failure else None)
             mocked(journey, 'start', side_effect=start)
             mocked(journey, 'tcp_ready', return_value=True)
             mocked(probe, 'process_check', side_effect=lambda pid, *a: {'pid': pid})
@@ -177,14 +179,38 @@ class JourneyTests(unittest.TestCase):
             mocked(journey, 'completed', side_effect=[observed, {'changed': True}] if changed else None,
                    return_value=observed)
             mocked(journey.time, 'sleep')
-            stop = mocked(journey, 'stop')
-            if changed or drive_failure:
-                with self.assertRaises(BaseExceptionGroup) as caught:
+            stop = mocked(journey, 'stop', side_effect=RuntimeError('cleanup rejected') if cleanup_failure else None)
+            if evidence_failure:
+                private_write = guest.private_write
+
+                def write(path, payload):
+                    if path.name == 'runtime-journey-evidence.json':
+                        raise OSError('evidence write rejected')
+                    return private_write(path, payload)
+
+                mocked(guest, 'private_write', side_effect=write)
+            if changed or drive_failure or early_failure:
+                with self.assertRaises(RuntimeError) as caught:
                     journey.journey(root / 'source65', root / 'frozen', candidate, data, plan, binding,
                                     settle_seconds=0.001)
-                self.assertIn('changed' if changed else 'drive rejected', str(caught.exception.exceptions[0]))
+                expected = 'early missing field' if early_failure else ('changed' if changed else 'drive rejected')
+                self.assertIn(expected, str(caught.exception.__cause__))
+                self.assertIsInstance(caught.exception.__cause__, KeyError if early_failure else RuntimeError)
+                self.assertIn(expected, str(caught.exception))
+                if cleanup_failure:
+                    self.assertIn('RuntimeError: cleanup rejected', str(caught.exception))
+                if evidence_failure:
+                    self.assertIn('OSError: evidence write rejected', str(caught.exception))
+                    self.assertFalse((data / 'runtime-journey-evidence.json').exists())
+                    for child in owned:
+                        self.assertIn(unittest.mock.call(child), stop.call_args_list)
+                    return
                 evidence = json.loads((data / 'runtime-journey-evidence.json').read_text())
                 self.assertFalse(evidence['component_passed'])
+                self.assertIn(expected, evidence['errors'][0])
+                for error in evidence['errors']:
+                    self.assertIn(error, str(caught.exception))
+                self.assertEqual(len(evidence['errors']), 1 + (len(owned) if cleanup_failure else 0))
             else:
                 evidence = journey.journey(root / 'source65', root / 'frozen', candidate, data, plan, binding,
                                            settle_seconds=0.001)
@@ -207,6 +233,18 @@ class JourneyTests(unittest.TestCase):
     def test_reopen_identity_change_fails_and_cleans_all_owned_children(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.orchestrate(Path(tmp).resolve(), changed=True)
+
+    def test_runtime_journey_does_not_require_exception_groups(self):
+        self.assertNotIn('ExceptionGroup', (SCRIPTS / 'runtime_journey.py').read_text())
+
+    def test_early_key_error_and_cleanup_errors_are_retained(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.orchestrate(Path(tmp).resolve(), early_failure=True, cleanup_failure=True)
+
+    def test_evidence_write_failure_retains_original_and_cleanup_errors(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.orchestrate(Path(tmp).resolve(), early_failure=True, cleanup_failure=True,
+                             evidence_failure=True)
 
     def test_drive_error_is_retained_not_hidden_by_cleanup(self):
         with tempfile.TemporaryDirectory() as tmp:

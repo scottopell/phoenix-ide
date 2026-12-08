@@ -234,6 +234,9 @@ class HostedTests(unittest.TestCase):
             subprocess.run(['bash', '-n', str(script)], check=True, capture_output=True)
 
     def test_guest_runtime_staging_copies_without_preserving_ownership(self):
+        metadata = 'docs/qa/systemd-prefix65-to201/receipts/baseline-2da55e5c/candidate-metadata.json'
+        self.assertIn(metadata, transport.RUNTIME_FILES)
+        self.assertEqual(transport.RUNTIME_FILES.count(metadata), 1)
         rendered = hosted.render(data())
         start = rendered.index('cp -R /mnt/runtime-source /root/qa-inputs/\n')
         end = rendered.index('chmod 700 /root/qa-inputs/frozen201-binary\n', start)
