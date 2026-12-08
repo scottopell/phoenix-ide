@@ -518,8 +518,8 @@ pub(crate) async fn record_wait_entry_tx(
     transcript_id: &str,
     state: &ConvState,
 ) -> DbResult<()> {
-    crate::slack_gateway::record_slack_question_tx(tx, transcript_id, state).await?;
     use crate::federation_subscriptions::FederatedWait;
+    crate::slack_gateway::record_slack_question_tx(tx, transcript_id, state).await?;
     let (kind, outcome, identified_request, wait) = match state {
         ConvState::AwaitingUserResponse {
             request_authority, ..
