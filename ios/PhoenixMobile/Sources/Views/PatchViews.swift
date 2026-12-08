@@ -166,7 +166,10 @@ struct PatchResultCard: View {
     var body: some View {
         let diff = diff
         VStack(alignment: .leading, spacing: 6) {
-            header(diff)
+            HStack(spacing: 4) {
+                header(diff)
+                ToolCopyButton(label: "Copy the diff", text: display.diff)
+            }
             ForEach(notes.warnings, id: \.self) { warning in
                 Label(warning, systemImage: "exclamationmark.triangle")
                     .font(.caption)
@@ -183,6 +186,7 @@ struct PatchResultCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(shown) { line in
                         Text(line.text.isEmpty ? " " : line.text)
+                            .toolTextSelectable()
                             .font(.caption.monospaced())
                             .foregroundStyle(foreground(line.kind))
                             .padding(.horizontal, 6)

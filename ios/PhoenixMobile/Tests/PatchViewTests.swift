@@ -74,6 +74,15 @@ final class PatchViewTests: XCTestCase {
         XCTAssertEqual(PatchNotes("<patches_applied>all</patches_applied>\n<diff>\n</diff>"), PatchNotes(""))
     }
 
+    /// Copy puts the whole diff on the pasteboard.
+    @MainActor
+    func testCopyPutsTheDiffOnThePasteboard() {
+        withOwnPasteboard { pasteboard in
+            ToolCopyButton.copy(small)
+            XCTAssertEqual(pasteboard.string, small)
+        }
+    }
+
     func testDisplayDataIsDecodedOnlyWhenItIsAPatchs() {
         let valid = JSONValue.object(["path": .string("a.swift"), "diff": .string(small)])
         XCTAssertEqual(PatchDisplay(valid), PatchDisplay(path: "a.swift", diff: small))
