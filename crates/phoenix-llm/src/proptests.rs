@@ -720,12 +720,12 @@ mod codex_request_shape {
         req.service_tier = EffectiveServiceTier::Fast;
 
         let codex_lite =
-            openai::test_helpers::translate_to_backend_request_wire("gpt-5.6-sol", &req, true);
+            openai::test_helpers::translate_to_backend_request_wire("gpt-6-luna", &req, true);
         assert_eq!(codex_lite["service_tier"], "priority");
 
         let codex_standard = {
             req.service_tier = EffectiveServiceTier::Standard;
-            openai::test_helpers::translate_to_backend_request_wire("gpt-5.6-sol", &req, true)
+            openai::test_helpers::translate_to_backend_request_wire("gpt-6-luna", &req, true)
         };
         assert!(codex_standard.get("service_tier").is_none());
 
@@ -740,7 +740,7 @@ mod codex_request_shape {
     }
 
     #[test]
-    fn codex_gpt56_responses_lite_golden_wire_and_stable_prefix() {
+    fn codex_gpt6_responses_lite_golden_wire_and_stable_prefix() {
         use crate::types::{PromptCacheKey, SystemContent, ToolDefinition};
         let mut req = make_llm_request(vec![user_msg("first turn")]);
         req.system = vec![SystemContent::new("be exact")];
@@ -755,11 +755,11 @@ mod codex_request_shape {
         );
 
         let first =
-            openai::test_helpers::translate_to_backend_request_wire("gpt-5.6-sol", &req, true);
+            openai::test_helpers::translate_to_backend_request_wire("gpt-6-luna", &req, true);
         assert_eq!(
             first,
             serde_json::json!({
-                "model": "gpt-5.6-sol",
+                "model": "gpt-6-luna",
                 "input": [
                     {"type":"additional_tools","role":"developer","tools":[{
                         "type":"function","name":"bash","description":"Run a command",
@@ -778,7 +778,7 @@ mod codex_request_shape {
 
         req.messages.push(user_msg("second turn"));
         let second =
-            openai::test_helpers::translate_to_backend_request_wire("gpt-5.6-sol", &req, true);
+            openai::test_helpers::translate_to_backend_request_wire("gpt-6-luna", &req, true);
         assert_eq!(first["input"][0], second["input"][0]);
         assert_eq!(first["input"][1], second["input"][1]);
         let first_input = first["input"].as_array().unwrap();
@@ -790,7 +790,7 @@ mod codex_request_shape {
     }
 
     #[test]
-    fn responses_lite_is_codex_gpt56_only_and_platform_shape_is_unchanged() {
+    fn responses_lite_is_codex_gpt6_only_and_platform_shape_is_unchanged() {
         use crate::types::{SystemContent, ToolDefinition};
         let mut req = make_llm_request(vec![user_msg("hi")]);
         req.system = vec![SystemContent::new("be exact")];
@@ -802,7 +802,7 @@ mod codex_request_shape {
                 defer_loading: false,
             }]);
         let platform =
-            openai::test_helpers::translate_to_backend_request_wire("gpt-5.6-sol", &req, false);
+            openai::test_helpers::translate_to_backend_request_wire("gpt-6-luna", &req, false);
         assert_eq!(platform["instructions"], "be exact");
         assert!(platform.get("tools").is_some());
         assert!(platform["input"]

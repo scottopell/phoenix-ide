@@ -20,7 +20,7 @@ Final line with trailing spaces.  `;
 const child: Conversation = {
   id: 'synthetic-subagent-child',
   slug: 'synthetic-subagent-child',
-  model: 'gpt-6.1-sol',
+  model: 'gpt-6.2-sol',
   effort: 'high',
   cwd: '/synthetic/qa',
   created_at: '2026-01-01T00:00:00Z',

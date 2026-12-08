@@ -3118,7 +3118,7 @@ mod tests {
     }
 
     async fn parent_with_children(db: &Database, parent: &str, children: &[&str]) {
-        db.create_conversation(parent, parent, "/tmp", true, None, Some("gpt-5.6-sol"))
+        db.create_conversation(parent, parent, "/tmp", true, None, Some("gpt-6.2-sol"))
             .await
             .unwrap();
         for child in children {
@@ -3128,7 +3128,7 @@ mod tests {
                 "/tmp",
                 false,
                 Some(parent),
-                Some("gpt-5.6-luna"),
+                Some("gpt-6-luna"),
             )
             .await
             .unwrap();
@@ -3187,7 +3187,7 @@ mod tests {
                     phoenix_core::domain::sm_state::ConversationExecutionEnvironment::Filesystem {
                         working_dir: "/tmp".into(),
                     },
-                model: "gpt-5.6-luna".to_string(),
+                model: "gpt-6-luna".to_string(),
                 conv_mode: ConvMode::Explore {
                     worktree_path: None,
                     next_taskmd_id_hint: None,
@@ -3205,7 +3205,7 @@ mod tests {
     }
 
     async fn atomic_parent(db: &Database) -> Option<WorkScopeId> {
-        db.create_conversation("parent", "parent", "/tmp", true, None, Some("gpt-5.6-sol"))
+        db.create_conversation("parent", "parent", "/tmp", true, None, Some("gpt-6.2-sol"))
             .await
             .unwrap()
             .attached_work_scope_id

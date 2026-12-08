@@ -79,7 +79,7 @@ const overview: UsageOverview = {
       {
         attempt_scope: 'first_attempt',
         provider: 'Anthropic',
-        model: 'claude-sonnet-5',
+        model: 'claude-sonnet-5-5',
         transport: 'http_sse',
         sample_count: 2,
         no_token_success_count: 1,
@@ -125,7 +125,7 @@ describe('UsagePage TTFT hero', () => {
     expect(screen.getByText('Provider / model / transport comparison')).toBeInTheDocument();
     expect(screen.getAllByText('First attempt').length).toBeGreaterThan(0);
     expect(screen.getAllByText('Retry').length).toBeGreaterThan(0);
-    expect(screen.getByText('claude-sonnet-5')).toBeInTheDocument();
+    expect(screen.getByText('claude-sonnet-5-5')).toBeInTheDocument();
   });
 
   it('renders TTFT observations when token usage is empty', async () => {

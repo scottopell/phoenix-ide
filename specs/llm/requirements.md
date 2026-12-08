@@ -54,23 +54,42 @@ THE SYSTEM SHALL prefer exact `gpt-6.2-sol` when registered
 AND SHALL retain available provider fallback choices when that model is unavailable
 AND SHALL NOT replace explicit conversation, task, or specialized worker choices
 
-THE built-in OpenAI Responses catalog SHALL contain `gpt-5.6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6.1-sol`, `gpt-6.1-terra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6-luna`, and `gpt-6-sol`
-AND SHALL NOT contain `gpt-5.4-mini`, `gpt-5.4`, or `gpt-5.5`
+WHEN the configured product default names a retired built-in model whose exact route is unavailable
+THE SYSTEM SHALL use that model's legacy replacement as the product default when the replacement is registered
+AND SHALL otherwise fall back as for an unavailable configured default
+
+WHEN user configuration names a retired built-in model identifier that no configured model defines
+THE SYSTEM SHALL NOT fail startup or configuration validation for that reason
+AND SHALL use the replacement for `[routing].default_model`
+AND SHALL ignore, with a logged warning, per-model entries for that identifier in `[routing].models`, exact `include` / `exclude` entries, name overrides, output caps, and request-model overrides
+
+THE built-in OpenAI Responses catalog SHALL contain exactly `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`
+AND SHALL NOT contain `gpt-5.3-codex`, `gpt-5.4-mini`, `gpt-5.4`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, or `gpt-6.1-sol`
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs
 
 THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, `google/gemini-4-argon`, and `google/gemini-3.8-flash`
 AND SHALL use an explicitly configured OpenAI Chat Completions-compatible endpoint with Google provider-family metadata
 AND SHALL NOT register these gateway models against the default OpenAI API endpoint
 
-THE built-in Anthropic catalog SHALL include `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`
+THE built-in Anthropic catalog SHALL contain exactly `claude-fable-5-2`, `claude-opus-5-5`, `claude-sonnet-5-5`, and `claude-haiku-5-5`
+AND SHALL NOT contain `claude-opus-4-6`, `claude-opus-4-7`, `claude-opus-4-8`, `claude-sonnet-4-6`, `claude-sonnet-5`, or `claude-haiku-4-5`
+
+THE SYSTEM SHALL derive the built-in catalog, the product default preference, cheap and mid-tier preferences, the coordinator scan model, usage pricing, and parallel Work qualification from one typed set of built-in model identifiers
+AND SHALL derive every legacy replacement target from that same set, so that removing or renaming a built-in model cannot leave a stale identifier in any of them
 
 WHEN an exact operator-configured route uses an identifier that is also a legacy built-in identifier
 THE SYSTEM SHALL preserve the exact operator-configured route rather than replace its identifier
 
 WHEN resolving a persisted live model pin or named-worker pin whose exact route is unavailable
-THE SYSTEM SHALL map `gpt-5.3-codex`, `gpt-5.4`, and `gpt-5.5` to `gpt-5.6-sol`
-AND SHALL map `gpt-5.4-mini` to `gpt-5.6-luna`
+THE SYSTEM SHALL map `gpt-5.3-codex`, `gpt-5.4`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-6-sol`, and `gpt-6.1-sol` to `gpt-6.2-sol`
+AND SHALL map `gpt-5.4-mini` and `gpt-5.6-luna` to `gpt-6-luna`
+AND SHALL map `gpt-5.6-terra` to `gpt-6.1-terra` and `gpt-6-astra` to `gpt-6.2-astra`
+AND SHALL map `claude-opus-4-6`, `claude-opus-4-7`, and `claude-opus-4-8` to `claude-opus-5-5`
+AND SHALL map `claude-sonnet-4-6` and `claude-sonnet-5` to `claude-sonnet-5-5`
+AND SHALL map `claude-haiku-4-5` to `claude-haiku-5-5`
 AND SHALL require the mapped replacement to be available instead of falling back to the deployment default
+AND SHALL NOT drop or substitute an explicit reasoning-effort override the replacement cannot represent
+AND SHALL instead fail the turn or worker selection with an error that names the unsupported effort and asks for a supported effort or a reset (REQ-LLM-004c)
 
 THE SYSTEM SHALL preserve the original model identity on historical turns and requests or runtimes whose model was already resolved
 AND SHALL NOT use catalog family or version ordering to infer orchestration qualification for an unlisted model

@@ -2,6 +2,7 @@
 //!
 use std::collections::HashSet;
 
+use phoenix_core::builtin_models::BuiltinModelId;
 use phoenix_core::domain::llm_types::{ModelEffort, ServiceTier};
 
 /// Endpoint-specific request addressing. Never use this value to infer model capabilities.
@@ -164,12 +165,6 @@ impl EffortCapabilities {
     }
 }
 
-const EFFORT_LEVELS_ANTHROPIC_BASE: &[ModelEffort] = &[
-    ModelEffort::Low,
-    ModelEffort::Medium,
-    ModelEffort::High,
-    ModelEffort::Max,
-];
 const EFFORT_LEVELS_ANTHROPIC_XHIGH: &[ModelEffort] = &[
     ModelEffort::Low,
     ModelEffort::Medium,
@@ -192,10 +187,6 @@ const EFFORT_LEVELS_GPT_6_ASTRA: &[ModelEffort] = &[
     ModelEffort::Xhigh,
     ModelEffort::Max,
 ];
-fn effort_anthropic_base() -> EffortCapabilities {
-    EffortCapabilities::supported_known(EFFORT_LEVELS_ANTHROPIC_BASE, ModelEffort::High)
-}
-
 fn effort_anthropic_xhigh() -> EffortCapabilities {
     EffortCapabilities::supported_known(EFFORT_LEVELS_ANTHROPIC_XHIGH, ModelEffort::High)
 }
@@ -206,14 +197,6 @@ fn effort_anthropic_xhigh() -> EffortCapabilities {
 /// native default the model applies.
 fn effort_anthropic_opus_55() -> EffortCapabilities {
     EffortCapabilities::supported_known(EFFORT_LEVELS_ANTHROPIC_XHIGH, ModelEffort::Medium)
-}
-
-fn effort_gpt_55_plus() -> EffortCapabilities {
-    EffortCapabilities::supported_known(EFFORT_LEVELS_GPT_55_PLUS, ModelEffort::Medium)
-}
-
-fn effort_gpt_6_astra() -> EffortCapabilities {
-    EffortCapabilities::supported_known(EFFORT_LEVELS_GPT_6_ASTRA, ModelEffort::Low)
 }
 
 fn effort_gpt_6_sol_luna_direct() -> EffortCapabilities {
@@ -415,6 +398,13 @@ pub struct ModelSpec {
 }
 
 impl ModelSpec {
+    /// The built-in catalog identity named by this spec's exact ID. External
+    /// specs cannot shadow a built-in ID (see [`merge_model_specs`]).
+    #[must_use]
+    pub fn builtin_model(&self) -> Option<BuiltinModelId> {
+        BuiltinModelId::from_id(&self.id)
+    }
+
     /// Effective context window for this model when reached via `service`.
     /// The single point where the "codex bridge caps at 272K regardless of
     /// platform-API ceiling" rule lives. Every consumer that needs a real
@@ -436,7 +426,7 @@ impl ModelSpec {
 
     #[must_use]
     pub fn effort_capabilities_for(&self, service: &dyn crate::LlmService) -> EffortCapabilities {
-        if matches!(self.id.as_str(), "gpt-6-sol" | "gpt-6-luna") {
+        if self.builtin_model() == Some(BuiltinModelId::Gpt6Luna) {
             if service.uses_codex_bridge() {
                 effort_gpt_6_sol_luna_codex()
             } else {
@@ -454,19 +444,21 @@ impl ModelSpec {
     ) -> ServiceTierCapabilities {
         let openai_fast = service.uses_codex_bridge()
             || (matches!(
-                self.id.as_str(),
-                "gpt-6.2-astra"
-                    | "gpt-6.2-sol"
-                    | "gpt-6.1-terra"
-                    | "gpt-6-astra"
-                    | "gpt-6.1-sol"
-                    | "gpt-6-sol"
-                    | "gpt-6-luna"
+                self.builtin_model(),
+                Some(
+                    BuiltinModelId::Gpt62Astra
+                        | BuiltinModelId::Gpt62Sol
+                        | BuiltinModelId::Gpt61Terra
+                        | BuiltinModelId::Gpt6Luna
+                )
             ) && service.uses_official_openai_responses());
         // Anthropic Fast mode is exposed on the official direct Claude API only. A compatible/proxy base URL or a cloud route
         // must not advertise it, so gate on the official-Anthropic route.
         let anthropic_fast = self.backend == ModelBackend::Anthropic
-            && matches!(self.id.as_str(), "claude-opus-5-5" | "claude-fable-5-2")
+            && matches!(
+                self.builtin_model(),
+                Some(BuiltinModelId::ClaudeOpus55 | BuiltinModelId::ClaudeFable52)
+            )
             && service.uses_official_anthropic();
         if openai_fast || anthropic_fast {
             self.service_tier_capabilities
@@ -645,18 +637,27 @@ pub fn merge_model_specs(mut builtins: Vec<ModelSpec>, external: &[ModelSpec]) -
 
 /// Get all available model specifications
 #[must_use]
-#[allow(clippy::too_many_lines)]
 pub fn all_models() -> Vec<ModelSpec> {
-    vec![
+    BuiltinModelId::ALL
+        .iter()
+        .map(|model| builtin_model_spec(*model))
+        .collect()
+}
+
+/// The built-in catalog entry for `model`.
+#[must_use]
+#[allow(clippy::too_many_lines)]
+pub fn builtin_model_spec(model: BuiltinModelId) -> ModelSpec {
+    match model {
         // Anthropic models
         // Note: 4.6+ models use stable (non-dated) API IDs; id matches api_name for correct lookup.
         // Anthropic 4.6+ models have 1M-token context windows natively as of
         // their 2026-03-13 GA. The `context-1m-2025-08-07` beta header was
         // retired April 30, 2026 and is no longer required (or accepted on
         // older models). See migration 009 for legacy `-1m` id rewrite.
-        ModelSpec {
-            id: "claude-fable-5-2".into(),
-            default_request_name: "claude-fable-5-2".into(),
+        BuiltinModelId::ClaudeFable52 => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::Anthropic,
             family: "Anthropic".into(),
             description: "Claude Fable 5.2 (frontier reasoning, adaptive thinking)".into(),
@@ -668,9 +669,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: effort_anthropic_xhigh(),
             service_tier_capabilities: ServiceTierCapabilities::Supported,
         },
-        ModelSpec {
-            id: "claude-opus-5-5".into(),
-            default_request_name: "claude-opus-5-5".into(),
+        BuiltinModelId::ClaudeOpus55 => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::Anthropic,
             family: "Anthropic".into(),
             description: "Claude Opus 5.5 (most capable, adaptive thinking)".into(),
@@ -685,54 +686,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             // compatible/proxy base URL is not falsely advertised as Fast.
             service_tier_capabilities: ServiceTierCapabilities::Supported,
         },
-        ModelSpec {
-            id: "claude-opus-4-8".into(),
-            default_request_name: "claude-opus-4-8".into(),
-            backend: ModelBackend::Anthropic,
-            family: "Anthropic".into(),
-            description: "Claude Opus 4.8 (most capable, slower)".into(),
-            context_window: 1_000_000,
-            // Anthropic Messages API documented output ceiling for current-generation models.
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: true,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_anthropic_xhigh(),
-            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
-        },
-        ModelSpec {
-            id: "claude-opus-4-7".into(),
-            default_request_name: "claude-opus-4-7".into(),
-            backend: ModelBackend::Anthropic,
-            family: "Anthropic".into(),
-            description: "Claude Opus 4.7 (legacy)".into(),
-            context_window: 1_000_000,
-            // Anthropic Messages API documented output ceiling for this legacy generation.
-            max_output_tokens: 128_000,
-            recommended: false,
-            supports_tool_search: true,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_anthropic_xhigh(),
-            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
-        },
-        ModelSpec {
-            id: "claude-opus-4-6".into(),
-            default_request_name: "claude-opus-4-6".into(),
-            backend: ModelBackend::Anthropic,
-            family: "Anthropic".into(),
-            description: "Claude Opus 4.6 (legacy)".into(),
-            context_window: 1_000_000,
-            // Anthropic Messages API documented output ceiling for this legacy generation.
-            max_output_tokens: 128_000,
-            recommended: false,
-            supports_tool_search: true,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_anthropic_base(),
-            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
-        },
-        ModelSpec {
-            id: "claude-sonnet-5-5".into(),
-            default_request_name: "claude-sonnet-5-5".into(),
+        BuiltinModelId::ClaudeSonnet55 => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::Anthropic,
             family: "Anthropic".into(),
             description: "Claude Sonnet 5.5 (balanced performance, adaptive thinking)".into(),
@@ -744,39 +700,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: effort_anthropic_xhigh(),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-        ModelSpec {
-            id: "claude-sonnet-5".into(),
-            default_request_name: "claude-sonnet-5".into(),
-            backend: ModelBackend::Anthropic,
-            family: "Anthropic".into(),
-            description: "Claude Sonnet 5 (balanced performance)".into(),
-            context_window: 1_000_000,
-            // Anthropic Messages API documented output ceiling for current-generation models.
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: true,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_anthropic_xhigh(),
-            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
-        },
-        ModelSpec {
-            id: "claude-sonnet-4-6".into(),
-            default_request_name: "claude-sonnet-4-6".into(),
-            backend: ModelBackend::Anthropic,
-            family: "Anthropic".into(),
-            description: "Claude Sonnet 4.6 (legacy)".into(),
-            context_window: 1_000_000,
-            // Anthropic Messages API documented output ceiling for this legacy generation.
-            max_output_tokens: 128_000,
-            recommended: false,
-            supports_tool_search: true,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_anthropic_base(),
-            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
-        },
-        ModelSpec {
-            id: "claude-haiku-5-5".into(),
-            default_request_name: "claude-haiku-5-5".into(),
+        BuiltinModelId::ClaudeHaiku55 => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::Anthropic,
             family: "Anthropic".into(),
             description: "Claude Haiku 5.5 (fast, efficient, adaptive thinking)".into(),
@@ -791,24 +717,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             ),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-        ModelSpec {
-            id: "claude-haiku-4-5".into(),
-            default_request_name: "claude-haiku-4-5-20251001".into(),
-            backend: ModelBackend::Anthropic,
-            family: "Anthropic".into(),
-            description: "Claude Haiku 4.5 (fast, efficient)".into(),
-            context_window: 200_000,
-            // Anthropic Messages API documented output ceiling for the Haiku line.
-            max_output_tokens: 64_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: EffortCapabilities::unsupported(),
-            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
-        },
-        ModelSpec {
-            id: "google/gemini-4-neon".into(),
-            default_request_name: "google/gemini-4-neon".into(),
+        BuiltinModelId::GoogleGemini4Neon => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIChatCompletions,
             family: "Google".into(),
             description: "Gemini 4 Neon (frontier coding and reasoning)".into(),
@@ -824,9 +735,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             ]),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-        ModelSpec {
-            id: "google/gemini-4-hydrogen".into(),
-            default_request_name: "google/gemini-4-hydrogen".into(),
+        BuiltinModelId::GoogleGemini4Hydrogen => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIChatCompletions,
             family: "Google".into(),
             description: "Gemini 4 Hydrogen (fast, efficient agentic work)".into(),
@@ -842,9 +753,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             ]),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-        ModelSpec {
-            id: "google/gemini-4-carbon".into(),
-            default_request_name: "google/gemini-4-carbon".into(),
+        BuiltinModelId::GoogleGemini4Carbon => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIChatCompletions,
             family: "Google".into(),
             description: "Gemini 4 Carbon (most capable Gemini reasoning)".into(),
@@ -860,9 +771,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             ]),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-        ModelSpec {
-            id: "google/gemini-4-argon".into(),
-            default_request_name: "google/gemini-4-argon".into(),
+        BuiltinModelId::GoogleGemini4Argon => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIChatCompletions,
             family: "Google".into(),
             description: "Gemini 4 Argon (efficient frontier reasoning)".into(),
@@ -878,9 +789,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             ]),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-        ModelSpec {
-            id: "google/gemini-3.8-flash".into(),
-            default_request_name: "google/gemini-3.8-flash".into(),
+        BuiltinModelId::GoogleGemini38Flash => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIChatCompletions,
             family: "Google".into(),
             description: "Gemini 3.8 Flash (fast, low-latency agentic work)".into(),
@@ -902,9 +813,9 @@ pub fn all_models() -> Vec<ModelSpec> {
         // override is applied at registration time in `registry.rs` when the
         // bridge path is selected, so this spec's value reaches the runtime
         // only for direct/provider-compatible routes.
-        ModelSpec {
-            id: "gpt-6.2-astra".into(),
-            default_request_name: "gpt-6.2-astra".into(),
+        BuiltinModelId::Gpt62Astra => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
             description: "GPT-6.2 Astra (most capable)".into(),
@@ -916,9 +827,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: EffortCapabilities::supported_unknown(EFFORT_LEVELS_GPT_6_ASTRA),
             service_tier_capabilities: ServiceTierCapabilities::Supported,
         },
-        ModelSpec {
-            id: "gpt-6.2-sol".into(),
-            default_request_name: "gpt-6.2-sol".into(),
+        BuiltinModelId::Gpt62Sol => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
             description: "GPT-6.2 Sol (balanced speed and intelligence)".into(),
@@ -930,9 +841,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: EffortCapabilities::supported_unknown(EFFORT_LEVELS_GPT_6_ASTRA),
             service_tier_capabilities: ServiceTierCapabilities::Supported,
         },
-        ModelSpec {
-            id: "gpt-6.1-terra".into(),
-            default_request_name: "gpt-6.1-terra".into(),
+        BuiltinModelId::Gpt61Terra => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
             description: "GPT-6.1 Terra (visual reasoning, fast and efficient)".into(),
@@ -944,54 +855,9 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: effort_gpt_6_sol_luna_direct(),
             service_tier_capabilities: ServiceTierCapabilities::Supported,
         },
-        ModelSpec {
-            id: "gpt-6-astra".into(),
-            default_request_name: "gpt-6-astra".into(),
-            backend: ModelBackend::OpenAIResponses,
-            family: "OpenAI".into(),
-            description: "GPT-6 Astra (most capable)".into(),
-            context_window: 1_050_000,
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_gpt_6_astra(),
-            service_tier_capabilities: ServiceTierCapabilities::Supported,
-        },
-        ModelSpec {
-            id: "gpt-6.1-sol".into(),
-            default_request_name: "gpt-6.1-sol".into(),
-            backend: ModelBackend::OpenAIResponses,
-            family: "OpenAI".into(),
-            description: "GPT-6.1 Sol (balanced speed and intelligence)".into(),
-            context_window: 1_050_000,
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: EffortCapabilities::supported_known(
-                EFFORT_LEVELS_GPT_6_ASTRA,
-                ModelEffort::Medium,
-            ),
-            service_tier_capabilities: ServiceTierCapabilities::Supported,
-        },
-        ModelSpec {
-            id: "gpt-6-sol".into(),
-            default_request_name: "gpt-6-sol".into(),
-            backend: ModelBackend::OpenAIResponses,
-            family: "OpenAI".into(),
-            description: "GPT-6 Sol (workhorse)".into(),
-            context_window: 1_050_000,
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_gpt_6_sol_luna_direct(),
-            service_tier_capabilities: ServiceTierCapabilities::Supported,
-        },
-        ModelSpec {
-            id: "gpt-6-luna".into(),
-            default_request_name: "gpt-6-luna".into(),
+        BuiltinModelId::Gpt6Luna => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
             description: "GPT-6 Luna (fast, affordable)".into(),
@@ -1003,55 +869,10 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: effort_gpt_6_sol_luna_direct(),
             service_tier_capabilities: ServiceTierCapabilities::Supported,
         },
-        ModelSpec {
-            id: "gpt-5.6-sol".into(),
-            default_request_name: "gpt-5.6-sol".into(),
-            backend: ModelBackend::OpenAIResponses,
-            family: "OpenAI".into(),
-            description: "GPT-5.6 Sol (frontier)".into(),
-            context_window: 1_000_000,
-            // OpenAI Responses API documented output ceiling across the current catalog.
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_gpt_55_plus(),
-            service_tier_capabilities: ServiceTierCapabilities::Supported,
-        },
-        ModelSpec {
-            id: "gpt-5.6-luna".into(),
-            default_request_name: "gpt-5.6-luna".into(),
-            backend: ModelBackend::OpenAIResponses,
-            family: "OpenAI".into(),
-            description: "GPT-5.6 Luna (frontier)".into(),
-            context_window: 1_000_000,
-            // OpenAI Responses API documented output ceiling across the current catalog.
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_gpt_55_plus(),
-            service_tier_capabilities: ServiceTierCapabilities::Supported,
-        },
-        ModelSpec {
-            id: "gpt-5.6-terra".into(),
-            default_request_name: "gpt-5.6-terra".into(),
-            backend: ModelBackend::OpenAIResponses,
-            family: "OpenAI".into(),
-            description: "GPT-5.6 Terra (frontier)".into(),
-            context_window: 1_000_000,
-            // OpenAI Responses API documented output ceiling across the current catalog.
-            max_output_tokens: 128_000,
-            recommended: true,
-            supports_tool_search: false,
-            source: ModelSource::BuiltIn,
-            effort_capabilities: effort_gpt_55_plus(),
-            service_tier_capabilities: ServiceTierCapabilities::Supported,
-        },
         // Mock model for frontend development without API keys
-        ModelSpec {
-            id: "mock".into(),
-            default_request_name: "mock".into(),
+        BuiltinModelId::Mock => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
             backend: ModelBackend::Mock,
             family: "Mock".into(),
             description: "Mock (lorem ipsum for UI dev)".into(),
@@ -1064,7 +885,7 @@ pub fn all_models() -> Vec<ModelSpec> {
             effort_capabilities: EffortCapabilities::unknown(),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
-    ]
+    }
 }
 
 #[cfg(test)]
@@ -1080,9 +901,7 @@ mod tests {
     #[test]
     fn catalog_output_maxima_are_explicit_and_fit_context() {
         for model in all_models() {
-            let expected = if model.id == "claude-haiku-4-5" {
-                64_000
-            } else if model.backend == ModelBackend::OpenAIChatCompletions {
+            let expected = if model.backend == ModelBackend::OpenAIChatCompletions {
                 65_536
             } else {
                 128_000
@@ -1159,48 +978,15 @@ mod tests {
             ServiceTierCapabilities::Unsupported
         );
 
+        let luna = by_id("gpt-6-luna");
+        assert_eq!(luna.context_window, 1_050_000);
+        assert_eq!(luna.output_token_limit(), 128_000);
+        assert_eq!(luna.effort_capabilities, effort_gpt_6_sol_luna_direct());
+        assert!(luna.effort_capabilities.supports(ModelEffort::None));
         assert_eq!(
-            by_id("claude-sonnet-5").effort_capabilities,
-            effort_anthropic_xhigh()
+            luna.service_tier_capabilities,
+            ServiceTierCapabilities::Supported
         );
-        assert_eq!(
-            by_id("claude-sonnet-4-6").effort_capabilities,
-            effort_anthropic_base()
-        );
-        assert_eq!(
-            by_id("claude-haiku-4-5").effort_capabilities,
-            EffortCapabilities::Unsupported
-        );
-        assert_eq!(
-            by_id("gpt-6-astra").effort_capabilities,
-            effort_gpt_6_astra()
-        );
-        assert_eq!(by_id("gpt-6-astra").context_window, 1_050_000);
-        assert_eq!(by_id("gpt-6-astra").output_token_limit(), 128_000);
-        assert!(by_id("gpt-6-astra")
-            .effort_capabilities
-            .supports(ModelEffort::Max));
-        assert!(!by_id("gpt-6-astra")
-            .effort_capabilities
-            .supports(ModelEffort::None));
-        for id in ["gpt-6-sol", "gpt-6-luna"] {
-            let model = by_id(id);
-            assert_eq!(model.context_window, 1_050_000);
-            assert_eq!(model.output_token_limit(), 128_000);
-            assert_eq!(model.effort_capabilities, effort_gpt_6_sol_luna_direct());
-            assert!(model.effort_capabilities.supports(ModelEffort::None));
-            assert_eq!(
-                model.service_tier_capabilities,
-                ServiceTierCapabilities::Supported
-            );
-        }
-        assert_eq!(
-            by_id("gpt-5.6-sol").effort_capabilities,
-            effort_gpt_55_plus()
-        );
-        assert!(by_id("gpt-5.6-sol")
-            .effort_capabilities
-            .supports(ModelEffort::Max));
         let openai_builtins = models
             .iter()
             .filter(|model| {
@@ -1212,16 +998,10 @@ mod tests {
         assert_eq!(
             openai_builtins,
             std::collections::BTreeSet::from([
-                "gpt-5.6-luna",
-                "gpt-5.6-sol",
-                "gpt-5.6-terra",
-                "gpt-6.1-sol",
                 "gpt-6.1-terra",
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
-                "gpt-6-astra",
                 "gpt-6-luna",
-                "gpt-6-sol",
             ])
         );
     }
@@ -1277,26 +1057,6 @@ mod tests {
                 id == "gpt-6.1-terra"
             );
         }
-    }
-
-    #[test]
-    fn gpt_61_sol_model_contract() {
-        let sol_61 = all_models()
-            .into_iter()
-            .find(|model| model.id == "gpt-6.1-sol")
-            .unwrap();
-        assert_eq!(sol_61.default_request_name.as_str(), "gpt-6.1-sol");
-        assert_eq!(sol_61.context_window, 1_050_000);
-        assert_eq!(sol_61.output_token_limit(), 128_000);
-        assert_eq!(
-            sol_61.effort_capabilities,
-            EffortCapabilities::supported_known(EFFORT_LEVELS_GPT_6_ASTRA, ModelEffort::Medium)
-        );
-        assert!(!sol_61.effort_capabilities.supports(ModelEffort::None));
-        assert_eq!(
-            sol_61.service_tier_capabilities,
-            ServiceTierCapabilities::Supported
-        );
     }
 
     #[test]
@@ -1466,17 +1226,37 @@ mod tests {
     #[test]
     fn duplicate_external_ids_do_not_override_builtins() {
         let external = parse_external_models(
-            r#"[{"id":"claude-sonnet-4-6","api_name":"other-wire-name","backend":"anthropic","description":"Override attempt","context_window":123,"max_output_tokens":64,"recommended":false,"supports_tool_search":false}]"#,
+            r#"[{"id":"claude-sonnet-5-5","api_name":"other-wire-name","backend":"anthropic","description":"Override attempt","context_window":123,"max_output_tokens":64,"recommended":false,"supports_tool_search":false}]"#,
         )
         .unwrap();
 
         let merged = merge_model_specs(all_models(), &external);
         let sonnet = merged
             .iter()
-            .find(|spec| spec.id == "claude-sonnet-4-6")
+            .find(|spec| spec.id == "claude-sonnet-5-5")
             .unwrap();
 
         assert_ne!(sonnet.default_request_name.as_str(), "other-wire-name");
         assert_ne!(sonnet.context_window, 123);
+    }
+
+    #[test]
+    fn builtin_catalog_is_exactly_the_typed_builtin_set() {
+        use phoenix_core::builtin_models::RetiredModelId;
+
+        let ids: Vec<String> = all_models().into_iter().map(|spec| spec.id).collect();
+        let expected: Vec<&str> = BuiltinModelId::ALL.iter().map(|m| m.as_str()).collect();
+        assert_eq!(ids, expected);
+        for spec in all_models() {
+            let builtin = spec.builtin_model().expect("built-in parses");
+            assert_eq!(spec.default_request_name.as_str(), builtin.as_str());
+            assert_eq!(spec.source, ModelSource::BuiltIn);
+        }
+        for retired in RetiredModelId::ALL {
+            assert!(
+                !ids.iter().any(|id| id == retired.as_str()),
+                "retired {retired} must not be a built-in"
+            );
+        }
     }
 }

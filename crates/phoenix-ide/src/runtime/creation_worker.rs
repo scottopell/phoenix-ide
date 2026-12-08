@@ -5503,7 +5503,7 @@ mod model_resolution_tests {
         });
         assert_eq!(
             resolve_creation_model(&registry, Some("gpt-5.3-codex")).unwrap(),
-            "gpt-5.6-sol"
+            "gpt-6.2-sol"
         );
     }
 

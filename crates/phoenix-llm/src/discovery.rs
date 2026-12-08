@@ -93,15 +93,15 @@ mod tests {
     fn codex_catalog_uses_model_slugs() {
         let response: CodexModelsResponse = serde_json::from_value(serde_json::json!({
             "models": [
-                { "slug": "gpt-6-astra", "display_name": "GPT-6 Astra" },
-                { "slug": "gpt-5.6-sol", "display_name": "GPT-5.6 Sol" }
+                { "slug": "gpt-6.2-astra", "display_name": "GPT-6.2 Astra" },
+                { "slug": "gpt-6.2-sol", "display_name": "GPT-6.2 Sol" }
             ]
         }))
         .expect("Codex catalog fixture");
 
         assert_eq!(
             codex_model_slugs(response),
-            HashSet::from(["gpt-6-astra".to_string(), "gpt-5.6-sol".to_string()])
+            HashSet::from(["gpt-6.2-astra".to_string(), "gpt-6.2-sol".to_string()])
         );
     }
 }

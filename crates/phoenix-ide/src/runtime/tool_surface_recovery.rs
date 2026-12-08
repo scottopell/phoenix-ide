@@ -266,7 +266,7 @@ async fn ember_watch_list_recovery() {
     let mode = std::env::var("PHOENIX_TOOL_RECOVERY_MODE").expect("explicit prepare|live mode");
     assert!(matches!(mode.as_str(), "prepare" | "live"));
     let model = std::env::var("PHOENIX_TOOL_RECOVERY_MODEL").expect("explicit model");
-    assert_eq!(model, "gpt-6-astra", "no model substitution");
+    assert_eq!(model, "gpt-6.2-astra", "no model substitution");
     let output = std::env::var("PHOENIX_TOOL_RECOVERY_OUTPUT").expect("fresh output directory");
     let output = Path::new(&output);
     std::fs::create_dir(output).expect("fresh directory with existing parent");

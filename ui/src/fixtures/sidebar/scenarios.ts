@@ -39,7 +39,7 @@ function conv(id: string, slug: string, projectId: string, overrides: Partial<Co
   return {
     id,
     slug,
-    model: 'claude-sonnet-4-6',
+    model: 'claude-sonnet-5-5',
     cwd: `${project.canonical_path}/${slug}`,
     created_at: isoAgo(1200),
     updated_at: isoAgo(45),

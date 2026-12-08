@@ -10459,7 +10459,7 @@ mod scope_liveness_tests {
                 },
             timeout: std::time::Duration::from_secs(60),
             mode: SubAgentMode::Work,
-            model_id: "gpt-5.6-sol".to_string(),
+            model_id: "gpt-6.2-sol".to_string(),
             connection: "openai_responses".into(),
             effort: None,
             max_turns: 1,
@@ -10528,7 +10528,7 @@ mod scope_liveness_tests {
                 },
             timeout: std::time::Duration::from_secs(60),
             mode: SubAgentMode::Work,
-            model_id: "gpt-6-astra".into(),
+            model_id: "gpt-6.2-astra".into(),
             connection: "mock".into(),
             effort: None,
             max_turns: 1,
@@ -10640,7 +10640,7 @@ mod scope_liveness_tests {
                             environment: phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem,
                             timeout: std::time::Duration::from_secs(60),
                             mode: SubAgentMode::Explore,
-                            model_id: "gpt-5.6-sol".to_string(),
+                            model_id: "gpt-6.2-sol".to_string(),
                             connection: "openai_responses".into(),
                             effort: None,
                             max_turns: 1,
@@ -10720,7 +10720,7 @@ mod scope_liveness_tests {
                 phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem,
             timeout: std::time::Duration::from_secs(60),
             mode: SubAgentMode::Explore,
-            model_id: "gpt-5.6-sol".to_string(),
+            model_id: "gpt-6.2-sol".to_string(),
             connection: "openai_responses".into(),
             effort: None,
             max_turns: 1,
@@ -10828,7 +10828,7 @@ mod scope_liveness_tests {
                 phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem,
             timeout: std::time::Duration::from_millis(1),
             mode: SubAgentMode::Explore,
-            model_id: "gpt-5.6-sol".into(),
+            model_id: "gpt-6.2-sol".into(),
             connection: "openai_responses".into(),
             effort: None,
             max_turns: 1,
@@ -11363,7 +11363,7 @@ mod scope_liveness_tests {
                     phoenix_core::domain::sm_state::ConversationExecutionEnvironment::NoFilesystem,
                 timeout: std::time::Duration::from_secs(60),
                 mode: SubAgentMode::Explore,
-                model_id: "gpt-6-astra".into(),
+                model_id: "gpt-6.2-astra".into(),
                 connection: "mock".into(),
                 effort: None,
                 max_turns: 1,
@@ -11767,7 +11767,7 @@ mod scope_liveness_tests {
         }
 
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -11800,7 +11800,7 @@ mod scope_liveness_tests {
         let parent = manager
             .db()
             .get_or_create_coordinator(
-                Some("claude-sonnet-5"),
+                Some("claude-sonnet-5-5"),
                 phoenix_core::llm_language::LlmLanguage::default(),
             )
             .await
@@ -12050,7 +12050,7 @@ mod scope_liveness_tests {
         }
 
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -12101,7 +12101,7 @@ mod scope_liveness_tests {
         let parent = manager
             .db()
             .get_or_create_coordinator(
-                Some("claude-sonnet-5"),
+                Some("claude-sonnet-5-5"),
                 phoenix_core::llm_language::LlmLanguage::default(),
             )
             .await
@@ -12237,7 +12237,7 @@ mod scope_liveness_tests {
         }
 
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -12260,7 +12260,7 @@ mod scope_liveness_tests {
         }
 
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -12291,7 +12291,7 @@ mod scope_liveness_tests {
         }
 
         fn model_id(&self) -> &'static str {
-            "claude-sonnet-5"
+            "claude-sonnet-5-5"
         }
     }
 
@@ -12370,7 +12370,7 @@ mod scope_liveness_tests {
         );
         let default_plan = manager
             .llm_registry
-            .default_plan_for("claude-sonnet-5")
+            .default_plan_for("claude-sonnet-5-5")
             .expect("fixture model has a default route");
 
         manager
@@ -13374,7 +13374,7 @@ mod scope_liveness_tests {
             .db()
             .update_conversation_model_and_effort(
                 conversation_id,
-                "claude-sonnet-5",
+                "claude-sonnet-5-5",
                 Some(phoenix_core::domain::llm_types::ModelEffort::High),
                 ServiceTier::Standard,
                 "anthropic",
@@ -16042,7 +16042,7 @@ mod scope_liveness_tests {
         let global = manager
             .db()
             .get_or_create_coordinator(
-                Some("claude-sonnet-5"),
+                Some("claude-sonnet-5-5"),
                 phoenix_core::llm_language::LlmLanguage::default(),
             )
             .await
@@ -16112,7 +16112,7 @@ mod scope_liveness_tests {
         let global = manager
             .db()
             .get_or_create_coordinator(
-                Some("claude-sonnet-5"),
+                Some("claude-sonnet-5-5"),
                 phoenix_core::llm_language::LlmLanguage::default(),
             )
             .await
@@ -16583,7 +16583,7 @@ mod scope_liveness_tests {
             .db()
             .update_conversation_model_and_effort(
                 conversation_id,
-                "claude-sonnet-5",
+                "claude-sonnet-5-5",
                 Some(phoenix_core::domain::llm_types::ModelEffort::High),
                 ServiceTier::Standard,
                 "anthropic",

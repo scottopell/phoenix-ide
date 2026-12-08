@@ -850,11 +850,11 @@ default = ["alpha", "beta"]
         let local_instance_id = manager.db().instance_id().await.unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let mut req = request(cwd.to_str().unwrap());
-        req.model = Some("gpt-5.6-sol".into());
+        req.model = Some("gpt-6.1-terra".into());
         // This fixture must falsify materializing the catalog native default into the intent.
         assert!(manager
             .model_registry()
-            .effective_effort("gpt-5.6-sol", None)
+            .effective_effort("gpt-6.1-terra", None)
             .level()
             .is_some());
         let intent = resolve_test_intent(
@@ -871,15 +871,17 @@ default = ["alpha", "beta"]
         assert!(intent.effort.is_none());
         let registry = manager.model_registry();
         let default_plan = registry
-            .default_plan_for("gpt-5.6-sol")
+            .default_plan_for("gpt-6.1-terra")
             .map(|plan| plan.as_str().to_owned());
         assert!(default_plan.is_some());
         assert_eq!(intent.access_plan, default_plan);
         assert_eq!(
-            creation_access_plan(registry, "gpt-5.6-sol", default_plan.as_deref(), None).unwrap(),
+            creation_access_plan(registry, "gpt-6.1-terra", default_plan.as_deref(), None).unwrap(),
             default_plan
         );
-        assert!(creation_access_plan(registry, "gpt-5.6-sol", Some("unadvertised"), None).is_err());
+        assert!(
+            creation_access_plan(registry, "gpt-6.1-terra", Some("unadvertised"), None).is_err()
+        );
         assert_eq!(
             intent.llm_language,
             phoenix_core::llm_language::LlmLanguage::Caveman
@@ -914,7 +916,7 @@ default = ["alpha", "beta"]
         let dir = tempfile::tempdir_in(manager.runtime_home()).unwrap();
         let missing = dir.path().canonicalize().unwrap().join("not-created");
         let mut req = request(missing.to_str().unwrap());
-        req.model = Some("gpt-5.6-sol".into());
+        req.model = Some("gpt-6.1-terra".into());
         assert!(matches!(
             resolve_test_intent(
                 local_instance_id,
@@ -1186,7 +1188,7 @@ default = ["alpha", "beta"]
             db.clone(),
             ModelRegistry::new(&LlmConfig {
                 openai_api_key: Some("test-never-dispatched".into()),
-                default_model: Some("gpt-5.6-sol".into()),
+                default_model: Some("gpt-6.1-terra".into()),
                 ..LlmConfig::default()
             }),
         );
@@ -1194,7 +1196,7 @@ default = ["alpha", "beta"]
             db.clone(),
             ModelRegistry::new(&LlmConfig {
                 openai_api_key: Some("test-never-dispatched".into()),
-                default_model: Some("gpt-6.1-sol".into()),
+                default_model: Some("gpt-6-luna".into()),
                 ..LlmConfig::default()
             }),
         );
@@ -1204,7 +1206,7 @@ default = ["alpha", "beta"]
         );
         assert!(initial
             .model_registry()
-            .effective_effort("gpt-5.6-sol", None)
+            .effective_effort("gpt-6.1-terra", None)
             .level()
             .is_some());
         let dir = tempfile::tempdir().unwrap();
@@ -1229,7 +1231,7 @@ default = ["alpha", "beta"]
                 panic!("first request must be accepted");
             };
             assert_eq!(accepted.intent.effort, effort);
-            assert_eq!(accepted.intent.model.as_deref(), Some("gpt-5.6-sol"));
+            assert_eq!(accepted.intent.model.as_deref(), Some("gpt-6.1-terra"));
             assert_eq!(accepted.intent.llm_language, LlmLanguage::PhoenixNative);
             db.set_default_llm_language(LlmLanguage::Caveman)
                 .await
@@ -1283,7 +1285,7 @@ default = ["alpha", "beta"]
                 tool_use_id: "frozen-choice-call".into(),
             },
         };
-        let [initial, changed_defaults] = ["gpt-5.6-sol", "gpt-6.1-sol"].map(|model| {
+        let [initial, changed_defaults] = ["gpt-6.1-terra", "gpt-6-luna"].map(|model| {
             runtime(
                 db.clone(),
                 ModelRegistry::new(&LlmConfig {
@@ -1295,13 +1297,13 @@ default = ["alpha", "beta"]
         });
         assert_eq!(
             changed_defaults.model_registry().default_model_id(),
-            "gpt-6.1-sol"
+            "gpt-6-luna"
         );
 
         let dir = tempfile::tempdir().unwrap();
         let cwd = dir.path().canonicalize().unwrap();
         let mut req = request(cwd.to_str().unwrap());
-        req.model = Some("gpt-5.6-sol".into());
+        req.model = Some("gpt-6.1-terra".into());
         req.llm_language = Some(LlmLanguage::PhoenixNative);
         let ProductCreationAcceptOutcome::Accepted(accepted) = db
             .accept_product_creation_resolved(&req.request_id, Some(&coordinator.id), |r| {
@@ -1320,15 +1322,15 @@ default = ["alpha", "beta"]
             ("omitted", None, None, true),
             (
                 "explicit_same",
-                Some("gpt-5.6-sol"),
+                Some("gpt-6.1-terra"),
                 Some(LlmLanguage::PhoenixNative),
                 true,
             ),
-            ("changed_model", Some("gpt-6.1-sol"), None, false),
+            ("changed_model", Some("gpt-6-luna"), None, false),
             ("changed_language", None, Some(LlmLanguage::Caveman), false),
         ];
         for (label, model, language, replay) in cases {
-            let expected_model = model.unwrap_or("gpt-5.6-sol");
+            let expected_model = model.unwrap_or("gpt-6.1-terra");
             let expected_language = language.unwrap_or(LlmLanguage::PhoenixNative);
             req.model = model.map(str::to_owned);
             req.llm_language = language;
