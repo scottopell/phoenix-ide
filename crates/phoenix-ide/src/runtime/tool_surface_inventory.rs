@@ -128,7 +128,9 @@ async fn assembled_coordinator_inventory_preserves_catalog_and_spawn_specializat
             .unwrap();
         let description = watch["description"].as_str().unwrap();
         assert!(description.contains("question or task-approval waits"));
-        assert!(description.contains("selected-peer watches report terminal facts only"));
+        assert!(description.contains("terminal_and_waits_v2 event profile"));
+        assert!(description.contains("unwatch_conversation then watch_conversation"));
+        assert!(description.contains("a wait is not execution completion"));
         assert!(description.contains("supported Goal metadata changes"));
     }
 }
