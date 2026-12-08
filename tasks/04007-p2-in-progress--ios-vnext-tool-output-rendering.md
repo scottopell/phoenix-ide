@@ -33,7 +33,7 @@ Every tool the server installs, by the renderer family it gets on iOS. Sources: 
 
 - **Natively:** `bash` (outcome header, collapsed output) and `think` (quote block).
 - **Everything else:** the generic card (name and input summary, status line and expandable output).
-- **Images in tool results:** not shown at all.
+- **Images in tool results:** the generic card shows the typed `content.images` (both `read_image` and `browser_take_screenshot` send them so). It shows no caption and has no full-screen view, and it ignores older rows' images in `display_data` `{type:"image"}` or in the result text (42028).
 - **`display_data`:** already reaches iOS (`Models.swift`, `display_data: JSONValue?`) and no renderer reads it.
 
 ### Tools
