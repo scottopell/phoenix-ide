@@ -28,6 +28,8 @@ interface CredentialHelperPanelProps {
   onDismiss: () => void;
   /** Helper access plan to run; omitted when only one helper plan exists. */
   plan?: string | undefined;
+  /** Called once per panel instance when the helper completes. */
+  onComplete?: (() => void) | undefined;
 }
 
 type StripState = 'connecting' | 'running' | 'complete' | 'error' | 'retrying';
@@ -35,6 +37,7 @@ type StripState = 'connecting' | 'running' | 'complete' | 'error' | 'retrying';
 interface ErrorInfo {
   exit_code: number | null;
   stderr: string;
+  connectivityMessage: string | null;
 }
 
 const MAX_RETRIES = 3;
@@ -43,7 +46,7 @@ export function CredentialHelperPanel(props: CredentialHelperPanelProps) {
   return <CredentialHelperPanelInstance key={props.plan} {...props} />;
 }
 
-function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHelperPanelProps) {
+function CredentialHelperPanelInstance({ active, onDismiss, plan, onComplete }: CredentialHelperPanelProps) {
   const [lines, setLines] = useState<string[]>([]);
   const [stripState, setStripState] = useState<StripState>('connecting');
   const [errorInfo, setErrorInfo] = useState<ErrorInfo | null>(null);
@@ -56,6 +59,11 @@ function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHe
   const doneRef = useRef(false);
   const retryCountRef = useRef(0);
   const retryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCompleteRef = useRef(onComplete);
+  const completedRef = useRef(false);
+  useEffect(() => {
+    onCompleteRef.current = onComplete;
+  }, [onComplete]);
 
   useEffect(() => {
     if (!active) {
@@ -85,10 +93,16 @@ function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHe
           setStripState('complete');
           setExpanded(false);
           es.close();
+          if (!completedRef.current) {
+            completedRef.current = true;
+            onCompleteRef.current?.();
+          }
         } else if (data.type === 'error') {
           doneRef.current = true;
           es.close();
-          if (retryCountRef.current < MAX_RETRIES) {
+          const connectivityMessage =
+            typeof data.connectivity_message === 'string' ? data.connectivity_message : null;
+          if (connectivityMessage === null && retryCountRef.current < MAX_RETRIES) {
             retryCountRef.current += 1;
             setRetryDisplay(retryCountRef.current);
             setLines([]);
@@ -98,7 +112,11 @@ function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHe
             }, 2000);
           } else {
             setStripState('error');
-            setErrorInfo({ exit_code: data.exit_code ?? null, stderr: data.stderr ?? '' });
+            setErrorInfo({
+              exit_code: data.exit_code ?? null,
+              stderr: data.stderr ?? '',
+              connectivityMessage,
+            });
           }
         }
       } catch {
@@ -119,7 +137,7 @@ function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHe
           }, 2000);
         } else {
           setStripState('error');
-          setErrorInfo({ exit_code: null, stderr: 'Connection to server lost.' });
+          setErrorInfo({ exit_code: null, stderr: 'Connection to server lost.', connectivityMessage: null });
         }
       } else {
         es.close();
@@ -189,6 +207,11 @@ function CredentialHelperPanelInstance({ active, onDismiss, plan }: CredentialHe
           )}
           {stripState === 'error' && errorInfo && (
             <div className="auth-strip-error">
+              {errorInfo.connectivityMessage && (
+                <div className="auth-strip-connectivity" role="alert">
+                  {errorInfo.connectivityMessage}
+                </div>
+              )}
               {errorInfo.exit_code !== null && (
                 <div>Exit code: {errorInfo.exit_code}</div>
               )}

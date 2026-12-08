@@ -16,9 +16,15 @@ const POLL_INTERVAL_MS = 1500;
 
 interface CodexLoginPanelProps {
   onDismiss?: () => void;
+  /** Called after a sign-in flow succeeds. */
+  onSignedIn?: () => void;
 }
 
-export function CodexLoginPanel({ onDismiss }: CodexLoginPanelProps) {
+export function CodexLoginPanel({ onDismiss, onSignedIn }: CodexLoginPanelProps) {
+  const onSignedInRef = useRef(onSignedIn);
+  useEffect(() => {
+    onSignedInRef.current = onSignedIn;
+  }, [onSignedIn]);
   const [preflight, setPreflight] = useState<CodexLoginPreflight | null>(null);
   const [mode, setMode] = useState<Mode>('choose');
   const [error, setError] = useState<string | null>(null);
@@ -43,6 +49,7 @@ export function CodexLoginPanel({ onDismiss }: CodexLoginPanelProps) {
     api.codexLoginPreflight()
       .then((p) => setPreflight(p))
       .catch(() => {});
+    onSignedInRef.current?.();
   }, []);
 
   // Single-click browser sign-in: open a popup synchronously inside the user

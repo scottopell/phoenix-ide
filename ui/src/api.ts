@@ -1,3 +1,4 @@
+import type { ConnectivityCheckResponse } from './generated/ConnectivityCheckResponse';
 import type { ReminderOverview } from './generated/ReminderOverview';
 import type { ReminderFeedResponse } from './generated/ReminderFeedResponse';
 import type { ReminderFeedCursor } from './generated/ReminderFeedCursor';
@@ -1698,6 +1699,14 @@ export const api = {
     const resp = await fetch('/api/codex/quota');
     if (!resp.ok) throw new Error('Failed to load Codex quota');
     return resp.json();
+  },
+
+  async checkPlanConnectivity(plan: string): Promise<ConnectivityCheckResponse> {
+    const resp = await fetch(`/api/access-plans/${encodeURIComponent(plan)}/connectivity-check`, {
+      method: 'POST',
+    });
+    if (!resp.ok) throw new Error(`Connectivity check failed (${resp.status})`);
+    return resp.json() as Promise<ConnectivityCheckResponse>;
   },
 
   // REQ-CRR-001: signed-out and unavailable are distinct from zero resets.
