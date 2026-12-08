@@ -34,13 +34,14 @@ def render(data):
         "    print('PHOENIX_FOLLOWUP_REPORT=' + json.dumps(data, sort_keys=True), flush=True)")
     text = replace_once(text,
         'python3 /root/qa-inputs/guest_lifecycle.py start --case "$case_name" \\\n  --inputs /root/qa-inputs --helper /root/qa-inputs/helper.py \\\n  --controller-commit "$controller" --ack-disposable-guest',
-        'python3 /root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to202/runtime_followup.py '
+        'if python3 /root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to202/runtime_followup.py '
         '--source65 /root/qa-inputs/schema65.sqlite '
         '--frozen201 /root/qa-inputs/frozen201-binary '
         '--candidate /root/qa-inputs/candidate-binary '
         '--data-dir /var/lib/phoenix-prefix65-qa/runtime '
         '--plan /root/qa-inputs/runtime-source/docs/qa/systemd-prefix65-to202/runtime-plan.json '
-        '--binding /root/qa-inputs/release-binding.json')
+        '--binding /root/qa-inputs/release-binding.json; then :; '
+        'else echo PHOENIX_FOLLOWUP_RUNNER_FAILED; fi')
     text = replace_once(text, 'phase=$(python3 - "$root/state.json"', 'phase=$(python3 - "$root/runtime/runtime-followup-evidence.json"')
     text = replace_once(text, "print(json.loads(pathlib.Path(sys.argv[1]).read_text()).get('phase', 'missing'))", "print('passed' if pathlib.Path(sys.argv[1]).is_file() else 'missing')")
     start = '  if ! python3 - "$case_dir" "$case_name" "$controller" "$result" "$helper_sha256" <<\'PY\''

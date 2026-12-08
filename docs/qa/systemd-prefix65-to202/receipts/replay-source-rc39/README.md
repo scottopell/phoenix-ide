@@ -64,13 +64,85 @@ input, not the selected assistant/tool pair. The request type is in
 exercise chat idempotency, and a new model tool call may exercise fresh-origin
 continuation, but neither establishes retry of a retained assistant/tool origin.
 **No broader claim that every public route makes replay impossible is made.**
-Only these inspected routes are excluded as direct exact-origin replay controls.
+The bounded route-registry follow-up below extends this inspection; it does not
+claim impossibility for every conceivable way of driving the application.
 
-Startup settlement is distinct: the restart tests below invoke
-`Database::reset_all_to_idle` and check a receipt addressed with
-`tool_result_message_id(assistant_message_id, tool_use_id)`. That demonstrates
-recovery projection in the test database, not a second native admission request
-through `handle_continue_request` and not a process restart observation.
+### Bounded external-entry and startup follow-up
+
+The full main registry `api/handlers.rs::create_router_with_inventory`, its
+`peer_router`, and its three merged registries were inspected at the pinned
+commit. The plausible controls were chat/send-message, creation delivery retry,
+cancel/respond/dismiss, context continuation/continue/retry-opening, handoff
+review, and read/stream-driven runtime loading. They expose no direct control to
+submit an existing selected child-continuation assistant/tool origin. In
+particular, `retry_continuation_opening` calls
+`ContinuationApplicationService::retry_pending_opening`; `trigger_continuation`
+uses `admit_continuation_retry` and a context-continuation operation ID. Those
+are not child-run admission replay. `dismiss_error` operates on a user-resumable
+error and returns it to Idle, not a retained selected tool call. Peer routes name
+conversation continuation, message delivery, creation, goals, settings, reads,
+and subscriptions; their registry supplies no separate child-replay control.
+
+The previously outstanding merged registries were checked explicitly:
+
+- `api/product_conversations.rs::automatic_continuation_routes`: coordinator
+  history plus ordinary/coordinator automatic-context-continuation settings.
+- `api/goal_commands.rs::routes`: current/create goal, goal history and goal-state
+  commands through `GoalCommandService`; request identity/version and goal data,
+  not assistant/tool-origin admission input.
+- `api/handlers/exact_reads.rs::routes`: exact conversation routes, snapshots,
+  message reads, coordinator route/history and stream. Its `stream` delegates to
+  `stream_conversation`; it adds no
+  retry-current-tool command or child-origin input.
+
+**Conclusion for this inspected surface:** no supported external seam for
+explicitly replaying an already admitted child continuation at its exact
+assistant/tool origin was found in these CLI, HTTP/peer registries and their
+merged handlers. The internal native admission seam exists. Normal fresh tool
+calls, provider retries, context continuation, and an exact-origin startup
+receipt are not interchangeable proof of repeated native admission. This is a
+bounded source-inspection conclusion, not a universal impossibility claim.
+
+A real process restart is nevertheless a supported route to **startup
+settlement at the retained origin**. `crates/phoenix-ide/src/lib.rs` invokes
+`abandon_all_unactivated_sub_agent_batches` and `reset_all_to_idle_observed`
+before starting the runtime. The latter is the production implementation behind
+the tests' `Database::reset_all_to_idle`. In `phoenix-db/src/lib.rs`:
+
+- `interrupted_continued_children` selects continued runs without terminal cause,
+  including a committed admission before parent adoption, and supplies the
+  restart interruption outcome (or the recorded cancellation outcome).
+- `plan_in_flight_tool_rounds` handles persisted `ToolExecuting` and
+  `CancellingTool`. `startup_continuations_for_round` matches parent and assistant
+  origin and supplies the stored tool-use ID. The plan replaces matching
+  completed results with the continuation result and excludes that tool ID from
+  generic unfinished-tool synthesis; it does not dispatch `continue_subagent`.
+- `settle_interrupted_continued_children`, `persist_in_flight_tool_rounds`, and
+  `accept_checkpointed_continuations` persist terminal facts, assistant/tool
+  receipts and acceptance. The receipt is addressed with
+  `tool_result_message_id(assistant_message_id, tool_use_id)`.
+
+The apparent exception does not itself provide tool replay:
+`plan_in_flight_tool_rounds` excludes conversations with relevant Runtime direct
+turn terminal obligations. `runtime.rs::preserved_restart_state` preserves
+`ToolExecuting`/`CancellingTool` only while the conversation is startup-obligated,
+with auto-continue false. `reconcile_startup_obligated_parents` passes those IDs
+back to database reconciliation; `reconcile_startup_parents` first materializes
+in-flight rounds, handles fan-in, and resets eligible tool states to Idle with
+a durable Resume action once child terminal obligations no longer block it.
+Thus preserved tool state here is an obligation hold, not an instruction to
+re-execute the retained native call. Ordinary recovery's
+`recovery::auto_continue` produces `LlmRequesting`, not an ExecuteTool retry.
+
+Consequently, SIGKILL after committed continuation admission but before parent
+adoption is a plausible external way to exercise **production startup receipt
+settlement**, not evidence by itself of a second call to
+`handle_continue_request` returning `replayed: true`. This distinction follows
+from source inspection. The retained tests demonstrate recovery projection in a
+test database; this bundle contains no actual process SIGKILL/restart run. Any
+later runtime experiment must retain separate executable identity and raw
+receipts and must be evaluated on its actual observations, not attributed to
+these source-test logs.
 
 ## What the raw logs actually establish
 

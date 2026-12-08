@@ -81,6 +81,18 @@ class RuntimeFollowupHostedTests(unittest.TestCase):
         self.assertEqual(transport.RECIPE_FILES, original_recipe)
         self.assertEqual(transport.RUNTIME_FILES, original_files)
 
+    def test_failed_guest_runner_does_not_trigger_bootstrap_poweroff(self):
+        text = followup.render(data())
+        invocation = next(line for line in text.splitlines() if line.startswith('if python3 /root/qa-inputs/runtime-source/'))
+        result = subprocess.run(['bash', '-Eeuo', 'pipefail', '-c',
+                                 "trap 'echo UNEXPECTED_BOOTSTRAP_FAILURE; exit 9' ERR\n"
+                                 'python3() { return 1; }\n' + invocation + '\necho EXPORTER_CAN_FINISH'],
+                                text=True, capture_output=True)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('PHOENIX_FOLLOWUP_RUNNER_FAILED', result.stdout)
+        self.assertIn('EXPORTER_CAN_FINISH', result.stdout)
+        self.assertNotIn('UNEXPECTED_BOOTSTRAP_FAILURE', result.stdout)
+
     def test_rendered_script_has_valid_bash_syntax(self):
         checked = subprocess.run(['bash', '-n'], input=followup.render(data()),
                                  text=True, capture_output=True)

@@ -46,7 +46,13 @@ jobs:
         run: |
           test "$(git rev-parse HEAD)" = "$HEAD_SHA"
           test -z "$(git status --porcelain)"
-          git archive --format=tar "$HEAD_SHA" | gzip -n > "$RUNNER_TEMP/runtime-controller-source.tar.gz"
+          git archive --format=tar "$HEAD_SHA" \
+            .github/workflows/qualify-systemd-lifecycle.yml \
+            docs/qa/systemd-prefix65-to202/*.py docs/qa/systemd-prefix65-to202/*.sql \
+            docs/qa/systemd-prefix65-to202/*.json \
+            docs/qa/systemd-prefix65-to201/*.py scripts/systemd_deploy_helper.py \
+            tests/devpy/test_systemd_prefix65_to202_*followup*.py \
+            | gzip -n > "$RUNNER_TEMP/runtime-controller-source.tar.gz"
       - uses: astral-sh/setup-uv@94527f2e458b27549849d47d273a16bec83a01e9 # v7
       - name: Download immutable official candidate and authenticated fixtures
         env:
