@@ -273,7 +273,8 @@ fn error_kind_to_attempt_reason(kind: &ErrorKind) -> LlmAttemptReason {
         | ErrorKind::PlannedContextPressure
         | ErrorKind::OutputTokensExhausted
         | ErrorKind::TurnLimitExhausted
-        | ErrorKind::ContentFilter => {
+        | ErrorKind::ContentFilter
+        | ErrorKind::ConnectivityUnavailable => {
             tracing::error!(
                 ?kind,
                 "error_kind_to_attempt_reason reached with a non-retryable kind; \
@@ -4729,6 +4730,17 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 resets_at: None,
             }
         }
+        LlmOutcome::ConnectivityUnavailable { message } => {
+            let attempt = current_attempt(state);
+            Event::LlmError {
+                message,
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                attempt,
+                recovery_in_progress: false,
+                observed_at,
+                resets_at: None,
+            }
+        }
         LlmOutcome::Cancelled => {
             let attempt = current_attempt(state);
             Event::LlmError {
@@ -5025,6 +5037,9 @@ pub fn llm_error_to_db_error(
         }
         phoenix_core::domain::llm_error_kind::LlmErrorKind::OutputTokensExhausted => {
             ErrorKind::OutputTokensExhausted
+        }
+        phoenix_core::domain::llm_error_kind::LlmErrorKind::ConnectivityUnavailable => {
+            ErrorKind::ConnectivityUnavailable
         }
     }
 }
@@ -7393,6 +7408,70 @@ mod tests {
             effect,
             Effect::NotifyContextExhausted { .. } | Effect::ContinuationCommit { .. }
         )));
+    }
+
+    #[test]
+    fn connectivity_unavailable_turn_failure_goes_straight_to_error_without_retry() {
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &test_context(),
+            Event::LlmError {
+                message: "Access plan 'gateway' can't be reached.".to_string(),
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                attempt: 1,
+                recovery_in_progress: false,
+                observed_at: chrono::Utc::now(),
+                resets_at: None,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            result.new_state,
+            ConvState::Error {
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                ..
+            }
+        ));
+        assert!(!result
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ScheduleRetry { .. })));
+        assert!(ErrorKind::ConnectivityUnavailable.is_user_resumable());
+    }
+
+    #[test]
+    fn connectivity_unavailable_continuation_failure_is_recoverable_without_retry() {
+        let result = transition(
+            &ConvState::AwaitingContinuation {
+                request: ContinuationSummaryRequest {
+                    operation_id: "connectivity-continuation-op".to_string(),
+                    rejected_tool_calls: vec![],
+                    attempt: 1,
+                },
+            },
+            &test_context(),
+            Event::LlmError {
+                message: "Access plan 'gateway' can't be reached.".to_string(),
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                attempt: 1,
+                recovery_in_progress: false,
+                observed_at: chrono::Utc::now(),
+                resets_at: None,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            result.new_state,
+            ConvState::RecoverableContinuationFailure { failure }
+                if failure.request.operation_id == "connectivity-continuation-op"
+                    && failure.error_kind == ErrorKind::ConnectivityUnavailable
+        ));
+        assert!(!result
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ScheduleRetry { .. })));
     }
 
     #[test]

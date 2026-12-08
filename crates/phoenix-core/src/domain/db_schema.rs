@@ -729,6 +729,9 @@ pub enum ErrorKind {
     TurnLimitExhausted,
     /// Content filter or safety block - not retryable
     ContentFilter,
+    /// Network failure on a plan whose connectivity probe reports it
+    /// unreachable. Not auto-retried; user-resumable once connectivity returns.
+    ConnectivityUnavailable,
 }
 
 impl ErrorKind {
@@ -757,7 +760,8 @@ impl ErrorKind {
             | Self::PlannedContextPressure
             | Self::OutputTokensExhausted
             | Self::TurnLimitExhausted
-            | Self::ContentFilter => AutoRetryPolicy::NoAutoRetry,
+            | Self::ContentFilter
+            | Self::ConnectivityUnavailable => AutoRetryPolicy::NoAutoRetry,
         }
     }
 
@@ -794,6 +798,7 @@ impl ErrorKind {
             // An output-token-budget stop is terminal for auto-retry but the
             // user can free output room with a revised message or settings.
             | Self::OutputTokensExhausted
+            | Self::ConnectivityUnavailable
             | Self::PromptRejected => UserResumePolicy::Resumable,
             Self::Cancelled
             | Self::SubAgentError

@@ -451,7 +451,11 @@ impl LoggingService {
                 LlmErrorKind::ServerError => LlmAttemptOutcome::ServerError,
                 LlmErrorKind::InvalidResponse => LlmAttemptOutcome::InvalidResponse,
                 LlmErrorKind::ServerOverloaded => LlmAttemptOutcome::ServerOverloaded,
-                LlmErrorKind::Network => LlmAttemptOutcome::NetworkError,
+                // Connectivity-unavailable is a classified network failure:
+                // no new persisted outcome value, no outcome-schema migration owed.
+                LlmErrorKind::Network | LlmErrorKind::ConnectivityUnavailable => {
+                    LlmAttemptOutcome::NetworkError
+                }
                 LlmErrorKind::TimedOut => LlmAttemptOutcome::TimedOut,
                 // Output-token exhaustion reuses the existing token-budget
                 // outcome (REQ-LLM-006c): no new persisted outcome value, no

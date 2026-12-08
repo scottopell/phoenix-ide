@@ -14684,6 +14684,9 @@ fn llm_error_to_db_error(kind: phoenix_llm::LlmErrorKind) -> crate::db::ErrorKin
         phoenix_llm::LlmErrorKind::OutputTokensExhausted => {
             crate::db::ErrorKind::OutputTokensExhausted
         }
+        phoenix_llm::LlmErrorKind::ConnectivityUnavailable => {
+            crate::db::ErrorKind::ConnectivityUnavailable
+        }
     }
 }
 
@@ -14774,6 +14777,9 @@ fn llm_error_to_outcome(
             message: error.message,
         },
         LlmErrorKind::OutputTokensExhausted => LlmOutcome::OutputTokensExhausted {
+            message: error.message,
+        },
+        LlmErrorKind::ConnectivityUnavailable => LlmOutcome::ConnectivityUnavailable {
             message: error.message,
         },
     }

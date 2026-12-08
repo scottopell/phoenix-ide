@@ -12660,6 +12660,7 @@ impl Database {
                                 | ErrorKind::ServerOverloaded
                                 | ErrorKind::TimedOut
                                 | ErrorKind::OutputTokensExhausted
+                                | ErrorKind::ConnectivityUnavailable
                                 | ErrorKind::ContentFilter => "runtime_failure",
                             },
                         });
@@ -12984,6 +12985,7 @@ impl Database {
                     | ErrorKind::ServerOverloaded
                     | ErrorKind::TimedOut
                     | ErrorKind::OutputTokensExhausted
+                    | ErrorKind::ConnectivityUnavailable
                     | ErrorKind::ContentFilter => "runtime_failure",
                 },
             };
