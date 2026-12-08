@@ -1,0 +1,122 @@
+# Published schema65 → target202 harness preparation
+
+**Preparation only; no qualification receipts.** No replacement release identity is
+invented here. `release-binding.json` is deliberately absent until the parent
+independently verifies and checks in the approved published asset. No network,
+guest, CI dispatch, merge, release or production action was performed for this
+preparation.
+
+## Reuse boundary
+
+`guest_lifecycle.py` imports the unchanged 201 guest lifecycle. It uses the same
+eight cases: cutover, premarker, postmarker, postmarker-cli-recovery,
+migration68-repair-replay, postmarker-helper-tamper, postmarker-config-tamper and
+postmarker-lsof-unavailable. The reboot checkpoints, actual migration68 failure,
+repair, fences, socket traffic tests and retained CLI are reused, not simulated.
+Historical source files and receipts remain unchanged.
+
+Only the manifest constructor's historical **tag and mode attribute lookups** are
+adapted to target202. The helper itself is not rebound. The retained recovery CLI
+uses the original helper bytes, not the historical test-rebound copy. Every start
+and resume checks the helper's `PUBLISHED_SCHEMA65_TO202_MODE`, `_TAG`, `_COMMIT`,
+`_VERSION`, `_ASSET_SHA256` and `_REGISTRY_SHA256` against the binding. The mode must be
+`systemd_schema65_to202`. The adapter records and verifies the guest recipe
+closure across boot before recovery, in addition to the original helper and
+harness checksums.
+
+`transport.py` renders the immutable 201 shell transport with anchored, unique
+substitutions for payload assembly and release-specific validation. It removes
+the PR artifact rebinding and historical retained-helper rewrite entirely. The
+KVM command, no-NIC/no-shared-filesystem configuration, bounded per-case timeout,
+serial evidence transport, fresh overlay per case and cleanup remain unchanged.
+Anchor drift fails instead of silently producing a new transport. The rendered
+script is not a receipt and rendering does not execute it.
+
+## Binding contract for the release-verification owner
+
+Supply a reviewed, checked-in JSON object at `release-binding.json`, with:
+
+| Key | Required value |
+| --- | --- |
+| `format` | `phoenix-published-schema65-to202-v1` |
+| `git_sha` | independently verified full published commit |
+| `version` | exact embedded release version |
+| `release_tag` | `v` followed by that version |
+| `asset_name` | `phoenix_ide-x86_64-unknown-linux-musl` |
+| `asset_sha256` | independently verified published asset SHA-256 |
+| `registry_sha256` | SHA-256 of that commit's `crates/phoenix-db/src/migrations.rs` |
+| `ledger` | exact ordered `[version, name]` pairs from that registry |
+| `verification.evidence` | checkable independent release/tag/asset verification evidence |
+
+The exact interval is 1–202 excluding 99, 154 and 157, with migration202 named
+`subagent_successor_parent_access`. A later target is not automatically admitted.
+This JSON is a reviewed trust input, not a claim that any arbitrary JSON bearing
+these fields is independently verified. The production helper contract must be
+implemented and reviewed separately; its absence is a hard refusal.
+
+Candidate directory inputs are the published asset under its exact `asset_name`
+and the verified `migrations.rs`. Historical guest inputs remain the exported
+synthetic schema65 database/manifest and exact historical Linux predecessor.
+`prepare.py` checks the actual registry bytes and full ledger, binary hash and
+source65 ledger/hash without executing a binary or contacting a service. The
+guest independently checks the candidate's embedded identity. No PR build
+manifest can substitute for published release verification.
+
+## Offline preparation and checks
+
+With an approved binding, render to a **new** output path:
+
+```sh
+python3 docs/qa/systemd-prefix65-to202/transport.py /tmp/target202-transport.sh
+bash -n /tmp/target202-transport.sh
+```
+
+The focused offline tests are `tests/devpy/test_systemd_prefix65_to202.py`.
+They use explicitly synthetic identities only in memory/tempfiles; these are
+never written as the checked-in release binding. `./dev.py check --all --lanes
+devpy` includes them. Offline testing established seventeen passing focused tests,
+including shell parsing, exact preservation of the QEMU invocation and host
+rejection of wrong-but-present source closure hashes. The host compares the
+binding digest and the entire recipe mapping to its staged `payload.sha256`
+receipt, including rejecting missing or extra recipe entries. It does
+not establish guest execution.
+
+Do **not** execute `kvm_lifecycle_probe.sh` without separately authorized hosted
+VM execution. Once authorized it accepts the same `INPUT_DIR CANDIDATE_DIR
+EVIDENCE_DIR` arguments and runner/image prerequisites as the historical
+transport. It fails before the host provisioning path if the binding is absent.
+
+## Remaining split: actual target202 runtime behavior
+
+This unit prepares **published lifecycle** coverage only. Reports explicitly carry
+`qualification.successor_runtime_delivery = false`. It is not an actual reopened
+candidate successor-continuation test, and the ordinary historical fixtures do
+not become benign migration202 continuation fixtures by relabeling them.
+
+A partial, unintegrated `runtime_probe.py` is also present as separate work. Its
+presence does not establish an actual published-candidate runtime journey or
+change the full-qualification result: `successor_runtime_delivery` remains false.
+
+A separate implementation must add benign parent/child/successor/foreign fixtures,
+a genuine201 boundary, preserved row/message/batch/run snapshots, and actual
+candidate reopen/continuation delivery and acceptance. Verify original spawning
+provenance, exact successor invoking transcript/tool call, foreign/scope/archive
+refusals, exact retry deduplication and a zero-pending second migration pass. Do
+not stamp/delete ledger rows to manufacture201 or replace runtime delivery with
+a direct SQL INSERT. See the historical
+`../systemd-prefix65-to201/target202-rehearsal-delta.md` for the source-level
+coverage and its explicitly recorded runtime gap.
+
+Neither a lifecycle `passed` report nor SQL view existence closes that gap. Do
+not use this preparation to authorize production or claim full target202
+qualification until the split is implemented and independently reviewed.
+
+## Observed dependency and offline validation (2026-12-08)
+
+Official Release run47967451269 is still waiting in its exact-source ordinary-CI qualification step for source259791e33667eccdebf741d3d3f7ffdf54b77a09. At02:27UTC, neither Git tag `v0.13.2-rc.39` nor its GitHub release exists (API404 / release not found). Source CI47967451277 has a failed dev.py job147145042040: fetching canonical sccache asset671951070 returned HTTP500 before tests began. Four Rust shards are still running. This is a substantive upstream publication dependency, not a candidate-test pass. No duplicate source CI or Release was dispatched and no asset binding was created.
+
+The source object itself is available and independently inspected without building it. `source-registry-verification.json` records its complete199-entry registry, versions1–202 excluding99/154/157, terminal name `subagent_successor_parent_access`, source registry SHA256 `114956ed7f168f189effcb362b8f128290536326eda1ce9a5d95e0510dd824f1` and migration202 SQL SHA256 `4c243449904d5278d8cf6232ca8d2fc16f4d868e000b5ef4e6faadf0eb589938`. These are source-only observations; tag/source resolution, published executable/debug hashes, BuildIDs and published provenance remain unverified. The JSON is deliberately not the accepted `release-binding.json` format and cannot satisfy its loader.
+
+After independent review corrections, all39 focused target202 tests pass. `PHOENIX_CHECK_WORKERS=1 ./dev.py check --all --lanes devpy` passes on the reviewed source (90.9s). No candidate, provider server, VM or network probe was started. Runtime tests use explicit verifier-only SQLite stand-ins and protocol/unit assertions, not candidate runtime receipts. Historical201 recipes/receipts, production helper/admission,65→128 routes and workflows are unchanged. Obsolete RC38 is still present in the production selector; its removal/replacement is an outstanding implementation gate, not concealed as finished or made safe by documentation. It must not be used for Homelab.
+
+Before actual hosted execution: independently authenticate completed official tag/source/assets/debug/BuildIDs; bind the reviewed registry and original unmodified production helper; replace—not alias—the CPU-incompatible201 admission while preserving128 contracts and explicitly decouple historical-only201 harness tests from current admission; add reviewed normative202 contract/ADR updates; supply genuine201 synthetic fixture provenance and orchestration; integrate the guarded runtime component and its missing refusal/retry/reopen checks; add a single approved published-candidate hosted workflow. Then run new candidate CPU/migration/runtime/controller/systemd tests and retain new original receipts. None of those pending results may inherit the frozen201 pass.
