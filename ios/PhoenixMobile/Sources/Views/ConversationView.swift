@@ -237,6 +237,34 @@ struct ConversationView: View {
 
 }
 
+/// Gives the transcript a scroll position of SwiftUI's, which it moves through.
+private struct KeepsPosition: ViewModifier {
+    let seen: ConversationTranscriptView.Seen
+
+    func body(content: Content) -> some View {
+        if #available(iOS 18, *) {
+            content.modifier(Keeper(seen: seen))
+        } else {
+            content
+        }
+    }
+
+    @available(iOS 18, *)
+    private struct Keeper: ViewModifier {
+        let seen: ConversationTranscriptView.Seen
+        @State private var position = ScrollPosition()
+
+        func body(content: Content) -> some View {
+            content
+                .scrollPosition($position)
+                .onAppear {
+                    let position = $position
+                    seen.moveTo = { position.wrappedValue.scrollTo(y: $0) }
+                }
+        }
+    }
+}
+
 struct ConversationTranscriptView: View {
     let messages: [Message]
     let toolIndex: [String: ToolUseRef]
@@ -305,9 +333,15 @@ struct ConversationTranscriptView: View {
                 #if DEBUG
                 ConversationTranscriptView.replyEndCorrectionsForTesting += 1
                 #endif
-                bridge.own { view.contentOffset.y += below }
+                let offset = view.contentOffset.y + below
+                bridge.own {
+                    if let moveTo { moveTo(offset) } else { view.contentOffset.y = offset }
+                }
             }
         }
+
+        /// Moves the view to an offset through SwiftUI's own scroll state, where there is one.
+        var moveTo: ((CGFloat) -> Void)?
 
         /// The transcript's end, by this transcript: the reader follows it from here.
         func showEnd(animated: Bool = false) {
@@ -394,6 +428,7 @@ struct ConversationTranscriptView: View {
             // On the scroll view only: on the reader, it would name the control over it too.
             .accessibilityIdentifier("conversation.transcript")
             .defaultScrollAnchor(.bottom)
+            .modifier(KeepsPosition(seen: seen))
             .scrollDismissesKeyboard(.interactively)
             .overlay(alignment: .bottom) {
                 if newBelow {
