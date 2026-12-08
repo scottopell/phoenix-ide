@@ -1,0 +1,69 @@
+ .gitignore                                         |   1 +
+ ios/PhoenixMobile/ICU/PhoenixICU.h                 |   5 +
+ ios/PhoenixMobile/ICU/module.modulemap             |   5 +
+ ios/PhoenixMobile/Sources/AppModel.swift           |  88 +++----
+ .../Sources/Fixtures/FixtureFollow.swift           |  16 +-
+ .../Sources/Fixtures/FixtureHarness.swift          | 210 +++++++++++++++++
+ .../Sources/Fixtures/FixtureMarkdown.swift         |  39 ++-
+ .../Sources/Fixtures/FixtureNotes.swift            |  21 ++
+ .../Sources/Store/ConversationListStore.swift      | 113 +--------
+ .../Sources/Store/ConversationSession.swift        |  36 +++
+ ios/PhoenixMobile/Sources/Support/Clipboard.swift  |   8 +
+ .../Sources/Views/AnnotationSheet.swift            |  29 +--
+ .../Sources/Views/ConversationListView.swift       |   2 +-
+ .../Sources/Views/ConversationView.swift           |  56 +++--
+ .../Sources/Views/ImageResultViews.swift           | 145 ++++++++++++
+ .../Sources/Views/Markdown/MarkdownBounds.swift    |   2 +-
+ .../Sources/Views/Markdown/MarkdownStream.swift    |  50 +++-
+ .../Sources/Views/Markdown/MarkdownStyle.swift     |  43 +++-
+ .../Views/Markdown/MarkdownTableLayout.swift       |   7 +
+ .../Sources/Views/Markdown/MarkdownTableView.swift |   2 +-
+ .../Sources/Views/Markdown/MarkdownView.swift      |   6 +-
+ .../Views/Markdown/SelectableTextBlock.swift       |  13 +-
+ ios/PhoenixMobile/Sources/Views/MessageViews.swift |   2 +-
+ ios/PhoenixMobile/Sources/Views/PatchViews.swift   | 261 +++++++++++++++++++++
+ ios/PhoenixMobile/Sources/Views/ToolCopy.swift     |  36 +++
+ ios/PhoenixMobile/Sources/Views/ToolViews.swift    |  22 ++
+ .../Views/Transcript/TranscriptScroll.swift        | 151 +++++++-----
+ .../Tests/ConversationListStoreTests.swift         |   9 +-
+ .../Tests/DestinationIdentityTests.swift           |   7 +-
+ ios/PhoenixMobile/Tests/DraftAnnotationTests.swift |  34 +++
+ .../Tests/ForegroundReconnectTests.swift           | 120 ++++++----
+ ios/PhoenixMobile/Tests/ImageResultTests.swift     |  56 +++++
+ ios/PhoenixMobile/Tests/MarkdownLayoutTests.swift  |  94 +++++++-
+ ios/PhoenixMobile/Tests/MarkdownStreamTests.swift  |  20 ++
+ ios/PhoenixMobile/Tests/MarkdownTableTests.swift   |   7 +-
+ ios/PhoenixMobile/Tests/PatchViewTests.swift       |  94 ++++++++
+ ios/PhoenixMobile/Tests/ReadCursorTests.swift      |   5 +
+ .../Tests/TranscriptFollowTests.swift              |  84 ++++---
+ .../Tests/TranscriptScrollTests.swift              |  98 ++++++++
+ .../UITests/PhoenixMobileFixtureUITests.swift      | 169 +++++++++++++
+ ios/PhoenixMobile/project.yml                      |   2 +-
+ specs/ios_client/executive.md                      |   4 +-
+ specs/ios_client/requirements.md                   |  48 +++-
+ ...in-progress--ios-vnext-tool-output-rendering.md |  71 ++++++
+ ...07-p2-ready--ios-vnext-tool-output-rendering.md |  26 --
+ ...1-p3-done--ios-stream-draw-wait-test-flakes.md} |   0
+ ...dy--ios-follow-test-host-draws-no-rows-first.md |  14 ++
+ ...18-p3-done--ios-rtl-paragraphs-left-aligned.md} |   0
+ ...42019-p3-done--ios-jump-to-hidden-table-row.md} |   0
+ ...-p3-done--ios-markdown-copy-clipboard-empty.md} |   0
+ ...ce.md => 42021-p2-done--ios-list-one-source.md} |   0
+ ...-p2-done--ios-hosted-tests-reader-detection.md} |   4 +
+ ...3-p2-ready--ios-tall-queue-follow-bottom-pin.md |  72 ++++++
+ ...4-p3-ready--ios-jump-draws-hidden-table-rows.md |   1 +
+ tasks/42025-p2-ready--ios-tool-020-read-file.md    |   1 +
+ ...42026-p2-ready--ios-tool-030-terminal-family.md |   1 +
+ .../42027-p3-ready--ios-tool-040-search-family.md  |   1 +
+ tasks/42028-p2-done--ios-tool-050-image-results.md |   1 +
+ ...42029-p3-ready--ios-tool-060-browser-actions.md |   1 +
+ ...42030-p3-ready--ios-tool-070-browser-profile.md |   1 +
+ tasks/42031-p2-ready--ios-tool-080-subagents.md    |   1 +
+ tasks/42032-p3-ready--ios-tool-090-questions.md    |   1 +
+ tasks/42033-p3-ready--ios-tool-100-present-svg.md  |   1 +
+ tasks/42034-p3-ready--ios-tool-110-planning.md     |   1 +
+ ...35-p3-ready--ios-tool-120-coordinator-family.md |   1 +
+ ...2036-p2-ready--ios-tool-130-unknown-fallback.md |   1 +
+ tasks/42037-p2-done--ios-tool-010-patch.md         |   1 +
+ ...2038-p2-ready--ios-max-height-thumbnail-hang.md |  24 ++
+ 68 files changed, 2039 insertions(+), 406 deletions(-)

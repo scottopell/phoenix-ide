@@ -1,5 +1,11 @@
 # Published schema65 → target202 harness preparation
 
+See [PREMERGE.md](PREMERGE.md) for the narrowly scoped acceptance of combined
+source-level replay + published-binary restart evidence, corrected source-baseline
+contract, fresh latest-main delivery reconciliation, and the supported copy-only
+host route/checklist. This does not rewrite shipped-binary replay coverage or
+approve candidate qualification, cutover, merge or a reusable waiver.
+
 **Official RC39 identity and eight published202 no-AVX lifecycle cases verified;
 full successor-runtime qualification pending — NO-GO.** `release-binding.json`
 records official identity/registry, with original publication receipts under

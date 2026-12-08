@@ -1,0 +1,24 @@
+{
+  "artifact_id": 16177625124,
+  "archive_bytes": 56323207,
+  "archive_sha256": "39f448626f094edec41ba77b403b1e1bd062db570ccc82837ab1cc1bd9081696",
+  "retention": "full ZIP retained privately under .phoenix/qa-evidence/premerge-44a6; not committed",
+  "members": {
+    "build-identity.json": {
+      "bytes": 80,
+      "sha256": "543173f4f9a78d9cbcf823e88aca07560f1bf12b45ee96932502bbcd09c7f7df"
+    },
+    "phoenix_ide-x86_64-unknown-linux-musl": {
+      "bytes": 51293112,
+      "sha256": "15b2a3e9014fcd2aa4484da259ac7a78ec9ba13b4db26e91f021e482e4ba7a93"
+    },
+    "manifest.json": {
+      "bytes": 161358,
+      "sha256": "5b99b68d05aae78005e7b97f0ac68fefbc0a79558e81f20ed0cfb3c0517116be"
+    },
+    "phoenix_ide-x86_64-unknown-linux-musl-debug": {
+      "bytes": 38159392,
+      "sha256": "fac8dc9c6a7fc6525a221f7c502ef3b02598a1d8a9cdc6ce717b33b2bdba631c"
+    }
+  }
+}
