@@ -94,6 +94,11 @@ final class TranscriptScrollBridge: NSObject {
     private var lastWidth: CGFloat = 0
     private var ownMoves = 0
     private var settling = false
+    /// Changes of the content's or the view's size, all of them and as of the last commit:
+    /// SwiftUI can report the offset of a layout before its size.
+    private var layoutChanges = 0
+    private var layoutChangesAtCommit = 0
+    private var commits: CFRunLoopObserver?
 
     /// What the reader did.
     var reader: (TranscriptScroll.Event) -> Void = { _ in }
@@ -117,7 +122,33 @@ final class TranscriptScrollBridge: NSObject {
                 guard let old = change.oldValue?.y, let new = change.newValue?.y, old != new else { return }
                 MainActor.assumeIsolated { self?.offsetChanged(view, from: old, to: new) }
             },
+            view.observe(\.contentSize, options: [.old, .new]) { [weak self] view, change in
+                guard change.oldValue != change.newValue else { return }
+                MainActor.assumeIsolated {
+                    self?.layoutChanges += 1
+                    self?.lastContentSize = view.contentSize
+                }
+            },
+            view.observe(\.bounds, options: [.old, .new]) { [weak self] view, change in
+                guard change.oldValue?.size != change.newValue?.size else { return }
+                MainActor.assumeIsolated {
+                    self?.layoutChanges += 1
+                    self?.lastViewSize = view.bounds.size
+                }
+            },
         ]
+        if commits == nil {
+            let observer = CFRunLoopObserverCreateWithHandler(
+                nil, CFRunLoopActivity.beforeWaiting.rawValue, true, Self.afterCommit
+            ) { [weak self] observer, _ in
+                MainActor.assumeIsolated {
+                    guard let self else { return CFRunLoopObserverInvalidate(observer) }
+                    self.layoutChangesAtCommit = self.layoutChanges
+                }
+            }
+            CFRunLoopAddObserver(CFRunLoopGetMain(), observer, .commonModes)
+            commits = observer
+        }
         view.panGestureRecognizer.addTarget(self, action: #selector(panned(_:)))
     }
 
@@ -139,7 +170,8 @@ final class TranscriptScrollBridge: NSObject {
     /// only leaving the tail counts; where the reader lets go decides the rest.
     private func offsetChanged(_ view: UIScrollView, from old: CGFloat, to new: CGFloat) {
         // The keyboard changes the insets, and the offset with them.
-        let resized = view.contentSize != lastContentSize || view.bounds.size != lastViewSize
+        let resized = layoutChanges != layoutChangesAtCommit
+            || view.contentSize != lastContentSize || view.bounds.size != lastViewSize
             || view.adjustedContentInset != lastInsets
         lastContentSize = view.contentSize
         lastViewSize = view.bounds.size
@@ -153,7 +185,16 @@ final class TranscriptScrollBridge: NSObject {
                 reader(.readerLeftTail)
             }
         } else if ownMoves == 0, !resized, !settling {
-            reader(.readerSettled(atTail: TranscriptScroll.atTail(below: targetBelow())))
+            // Decided once the layout is committed: a move that a change of the content or
+            // the view comes with is the layout's.
+            let changes = layoutChanges
+            Self.afterCommits(1) { [weak self] in
+                guard let self, let view = self.scrollView, self.ownMoves == 0, !self.settling,
+                      self.layoutChanges == changes,
+                      !view.isTracking, !view.isDragging, !view.isDecelerating
+                else { return }
+                self.reader(.readerSettled(atTail: TranscriptScroll.atTail(below: self.targetBelow())))
+            }
         }
     }
 

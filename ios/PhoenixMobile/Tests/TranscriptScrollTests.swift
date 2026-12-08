@@ -90,7 +90,36 @@ final class TranscriptScrollTests: XCTestCase {
         XCTAssertEqual(bridge.ownMovesForTesting, 0)
         XCTAssertEqual(events, [])
         view.contentOffset.y = 300
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
         XCTAssertEqual(events, [.readerSettled(atTail: false)])
+    }
+
+    /// SwiftUI can move the offset of a layout before it reports the content's new size,
+    /// as when a queued message leaves; and a size can change with no move of the offset.
+    @MainActor
+    func testAMoveThatASizeChangeComesWithIsNotTheReaders() async throws {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        let view = UIScrollView(frame: window.bounds)
+        view.contentSize = CGSize(width: 390, height: 3_000)
+        window.addSubview(view)
+        window.isHidden = false
+        defer { window.isHidden = true }
+        let bridge = TranscriptScrollBridge()
+        var events: [TranscriptScroll.Event] = []
+        bridge.reader = { events.append($0) }
+        bridge.targetBelow = { 500 }
+        bridge.attach(view)
+        view.contentOffset.y = 400
+        view.contentSize.height = 2_500
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(events, [], "the layout's")
+        view.contentSize.height = 2_400
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        view.contentOffset.y = 300
+        RunLoop.main.run(until: Date().addingTimeInterval(0.2))
+        XCTAssertEqual(events, [.readerSettled(atTail: false)], "the reader's, after a size changed alone")
     }
 
     func testTheQueueFitsInHalfTheView() {
