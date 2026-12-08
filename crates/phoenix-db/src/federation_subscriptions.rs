@@ -41,7 +41,10 @@ fn require_profile(stored: &str, requested: EventProfile) -> DbResult<()> {
         Err(DbError::FederationSubscriptionProfileMismatch)
     }
 }
-fn event_body(row: &sqlx::sqlite::SqliteRow, generation_column: &str) -> DbResult<SubscriptionEventBody> {
+fn event_body(
+    row: &sqlx::sqlite::SqliteRow,
+    generation_column: &str,
+) -> DbResult<SubscriptionEventBody> {
     SubscriptionEventBody::from_stored(StoredEventBody {
         occurrence_kind: row.try_get("occurrence_kind")?,
         occurrence_id: row.try_get("occurrence_id")?,

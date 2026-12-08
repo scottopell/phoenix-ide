@@ -2,8 +2,8 @@ use super::{
     end, federation_send_enrollment_id_tx, invalid, release_terminal_evidence_tx, require_profile,
     uuid, Database, DbResult, EventProfile, FederationSendAuthority, ProductConversationId,
     RemoteSubscription, Row, Sqlite, SubscriptionAuthorization, SubscriptionCurrentState,
-    SubscriptionEnd, SubscriptionEvent, SubscriptionEventDelivery,
-    SubscriptionGap, SubscriptionReference, Transaction, Uuid,
+    SubscriptionEnd, SubscriptionEvent, SubscriptionEventDelivery, SubscriptionGap,
+    SubscriptionReference, Transaction, Uuid,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
