@@ -545,6 +545,9 @@ AND SHALL allow the user to retry or dismiss the error within the same conversat
 AND SHALL preserve the conversation identity and persisted transcript through that recovery
 AND SHALL apply this user-resume policy to persisted invalid-request errors without requiring an error-text match or a server restart
 
+WHEN a network error occurs on an access plan whose connectivity probe reports the plan unreachable
+THE SYSTEM SHALL classify it as `connectivity_unavailable`, which is not retried automatically and is user-resumable (REQ-LLM-019)
+
 WHEN a new error condition is encountered
 THE SYSTEM SHALL require an explicit classification decision before it can be handled
 
@@ -888,7 +891,7 @@ AND SHALL continue to treat the Codex advisory catalog as non-binding: absence f
 ### REQ-LLM-015: Access Plans
 
 WHEN the user file declares `[access.<name>]` tables
-THE SYSTEM SHALL treat each table as one access plan: one authenticated, billable route with its own auth, endpoints, headers, request tags, request-name translation, model filters, output caps, and optional model listing
+THE SYSTEM SHALL treat each table as one access plan: one authenticated, billable route with its own auth, endpoints, headers, request tags, request-name translation, model filters, output caps, optional model listing, and optional `connectivity_probe` (REQ-LLM-019)
 AND SHALL require plan names to match `^[a-z][a-z0-9_-]{0,63}$` and reserve `mock`
 AND SHALL reject unknown fields everywhere and offer no field that can hold a secret value
 
@@ -1008,7 +1011,78 @@ WHEN a web conversation reports a resumable authentication error on a pinned acc
 THE SYSTEM SHALL identify that plan and offer its sign-in flow when one is available
 AND SHALL label any offered plan switch with its destination and require the user to choose it explicitly.
 
-**Rationale:** Persisting the plan makes a conversation's account stable across restarts and configuration edits. Failing honestly instead of rerouting avoids billing an account the user did not choose.
+WHEN a sign-in flow offered by that error completes successfully (a credential helper run completes, Codex sign-in succeeds, or a Codex reset is redeemed)
+THE SYSTEM SHALL resume the conversation once, exactly as the error's Retry would
+AND SHALL NOT resume when the user has sent a message, dismissed the error, retried, or switched plans since the error appeared
+AND SHALL NOT resume when the user closes the sign-in flow or the sign-in fails.
+
+**Rationale:** Persisting the plan makes a conversation's account stable across restarts and configuration edits. Failing honestly instead of rerouting avoids billing an account the user did not choose. Resuming after a successful sign-in saves a second click, while the guards keep a late sign-in from replaying a request the user has already moved past.
+
+---
+
+### REQ-LLM-019: Access Plan Connectivity Probe
+
+WHEN an access plan declares `[access.<name>.connectivity_probe]`
+THE SYSTEM SHALL accept exactly one of three kinds, each rejecting unknown fields:
+- `http` with `url` (http or https, with a host, and no `user:password@`) and optional `expect_status`, a non-empty list of distinct status codes from 100 to 599
+- `tcp` with `address` as `host:port` or `[ipv6]:port`, a non-blank host, and a port from 1 to 65535
+- `command` with a non-blank shell command
+AND SHALL accept an optional `timeout_ms` from 100 to 10,000, defaulting to 3,000
+AND SHALL accept an optional non-blank `message` of at most 500 characters
+AND SHALL allow a probe on every auth kind
+AND SHALL name the full field path (for example `access.gateway.connectivity_probe.url`) in every validation error
+
+WHERE an access plan declares no probe, or the plan is synthesized from legacy settings
+THE SYSTEM SHALL run no connectivity check for it and SHALL classify its errors without one
+
+THE SYSTEM SHALL run a plan's check only:
+- after a request on that plan fails with a network error
+- after that plan's credential helper run fails
+- when explicitly requested through the re-check endpoint
+AND SHALL NOT run a check at startup or before a request
+
+WHEN running a check
+THE SYSTEM SHALL send no credential, plan header, or request tag
+AND SHALL treat an `http` check as reachable when any response arrives, or a listed status when `expect_status` is set, without following redirects or reading the body
+AND SHALL treat a `tcp` check as reachable when a connection is established
+AND SHALL treat a `command` check as reachable when the command exits 0, with no stdin, and without capturing its output
+AND SHALL bound every check by its timeout, kill a timed-out command, and treat a timeout as unreachable
+AND SHALL name the probe in logs and messages only by `scheme://host[:port]`, `host:port`, or the word `command`, never by URL path, query, or command text
+
+WHEN several checks of one probe overlap
+THE SYSTEM SHALL run the probe once and share its outcome
+AND SHALL let a failure-triggered check reuse an outcome less than 5 seconds old
+AND SHALL NOT let an explicitly requested check reuse a finished outcome
+AND SHALL let plans with identical probe configuration share one probe
+
+WHEN a request fails with a network error and the plan's check reports it unreachable
+THE SYSTEM SHALL classify the failure as `connectivity_unavailable` instead of a network error
+AND SHALL use the probe's `message`, or a default naming the plan, followed by a line naming the probe target and failure reason
+AND SHALL NOT retry it automatically
+AND SHALL classify it as user-resumable
+AND SHALL keep the network classification and its automatic retries when the check reports the plan reachable
+
+WHEN a plan's credential helper run fails during credential recovery and the plan's check reports it unreachable
+THE SYSTEM SHALL end recovery with a `connectivity_unavailable` error carrying the same message (REQ-CREDHELPER-010)
+
+WHEN a client calls `POST /api/access-plans/{plan}/connectivity-check`
+THE SYSTEM SHALL run a fresh check, joining one in flight, and return `{"status": "reachable"}`, `{"status": "unreachable", "message": …}`, or `{"status": "not_configured"}`
+AND SHALL return 404 for an unknown plan
+
+THE SYSTEM SHALL NOT report probe outcomes in the model list
+
+WHERE the web client shows a user-resumable `connectivity_unavailable` error on a pinned access plan
+THE SYSTEM SHALL name the plan, show the server's message, and offer "Check connection & retry", Retry, Dismiss, and any same-model plan switch
+AND SHALL resume the conversation when the user's check reports the plan reachable and otherwise show the failed check time inline
+AND SHALL check again every 5 seconds without overlapping checks, for at most 10 minutes
+AND SHALL stop checking when the error is replaced, the user retries, dismisses, switches plans, or sends a message, a check reports `not_configured`, or a check resumes the conversation
+
+WHEN a background check reports the plan reachable
+THE SYSTEM SHALL resume the conversation at once if the window has focus
+AND otherwise SHALL show that the connection is restored and resume on the window's next focus
+AND SHALL apply the REQ-LLM-018 resume guards to every resume
+
+**Rationale:** A plan reached through a private network fails as an opaque network or authentication error when that network is down. A probe the user declares turns that failure into a named, actionable cause without adding latency to healthy requests, because it runs only after something already failed. Retrying automatically cannot fix a disconnected network, so the error waits for the user; the focus gate keeps several open windows from each resuming the same conversation.
 
 ---
 

@@ -32,7 +32,7 @@
 -- declaration, eligibility for a new invocation, and evidence of a past call.
 --
 -- Normative companions:
---   specs/llm/requirements.md  — REQ-LLM-001..018
+--   specs/llm/requirements.md  — REQ-LLM-001..019
 --   specs/llm/design.md        — LlmService, LlmError, LlmErrorKind
 --   specs/llm/anthropic.allium — Anthropic Messages wire contract
 --   specs/llm/responses.allium — OpenAI Responses API wire contract
@@ -107,6 +107,11 @@ enum ContentKind {
 -- distinct from invalid_response: a budget-limited stop is a well-formed
 -- provider response, not a transport/provider fault, so it is NOT
 -- auto-retried with an unchanged request.
+--
+-- connectivity_unavailable is a network failure on an access plan whose
+-- connectivity probe reports the plan unreachable (REQ-LLM-019). It is
+-- never auto-retried, because waiting cannot reconnect a network the user
+-- must fix, but the user can resume once connectivity returns.
 enum LlmErrorKind {
     network
     | timed_out
@@ -121,6 +126,7 @@ enum LlmErrorKind {
     | content_filter
     | context_window_exceeded
     | output_tokens_exhausted
+    | connectivity_unavailable
 }
 
 ------------------------------------------------------------
@@ -299,8 +305,9 @@ entity LlmError {
     -- on a clock boundary, so the user can resume once the window clears.
     -- output_tokens_exhausted is never auto-retried (an unchanged request
     -- would exhaust again), but the user can resume with a revised message
-    -- or settings that free output room.
-    user_resumable: kind = auth or kind = network or kind = timed_out or kind = rate_limit or kind = server_error or kind = invalid_response or kind = server_overloaded or kind = usage_limit_reached or kind = prompt_rejected or kind = invalid_request or kind = output_tokens_exhausted
+    -- or settings that free output room. connectivity_unavailable is resumed
+    -- after the user restores the plan's network.
+    user_resumable: kind = auth or kind = network or kind = timed_out or kind = rate_limit or kind = server_error or kind = invalid_response or kind = server_overloaded or kind = usage_limit_reached or kind = prompt_rejected or kind = invalid_request or kind = output_tokens_exhausted or kind = connectivity_unavailable
 }
 
 ------------------------------------------------------------
@@ -568,13 +575,30 @@ rule UnavailableToolNotAdmitted {
 }
 
 ------------------------------------------------------------
--- Access plans and routing (REQ-LLM-015..018)
+-- Access plans and routing (REQ-LLM-015..019)
 ------------------------------------------------------------
 
 enum AccessAuthKind { codex_oauth | env | helper }
 enum PlanOrigin { synthesized | declared }
 enum ListingStatus { not_configured | pending | listed | failed }
 enum ConversationRunState { idle | error | recoverable_continuation_failure | turn_active }
+enum ProbeKind { http | tcp | command }
+enum ProbeOutcome { reachable | unreachable }
+enum CheckFreshness { reuse_recent | fresh }
+enum ConnectivityCheckStatus { reachable | unreachable | not_configured }
+
+-- `[access.<name>.connectivity_probe]` (REQ-LLM-019). `target` is the
+-- validated url, host:port address, or command; `display_target` is what
+-- logs and messages may show: scheme://host[:port], host:port, or the
+-- word `command`. A probe carries no credential, header, or request tag.
+value ConnectivityProbe {
+    kind: ProbeKind
+    target: String
+    display_target: String
+    expect_status: Set<Integer>
+    timeout_ms: Integer
+    message: String?
+}
 
 -- One authenticated, billable route set. A synthesized plan reproduces a
 -- legacy backend route; a declared plan comes from `[access.<name>]`.
@@ -584,6 +608,21 @@ entity AccessPlan {
     auth_kind: AccessAuthKind
     credential_configured: Boolean
     has_listing: Boolean
+    -- Absent for every synthesized plan and for declared plans without one.
+    connectivity_probe: ConnectivityProbe?
+}
+
+-- A request on `plan` that failed with an LlmError of kind network.
+entity NetworkFailure {
+    plan: AccessPlan
+    error: LlmError
+}
+
+-- A request to POST /api/access-plans/{plan}/connectivity-check.
+entity ConnectivityCheck {
+    plan: AccessPlan
+    status: ConnectivityCheckStatus?
+    message: String?
 }
 
 -- A route is one (model, plan) pair the registry can execute. Static
@@ -634,6 +673,52 @@ entity ConversationTarget {
 -- default_route(model): first plan in routing_order(model) whose route is
 --   advertised; absent when none is.
 -- plan_serves(plan, model): a statically eligible route exists for (model, plan).
+-- probe_outcome(probe, freshness): the outcome of one check of probe. Checks
+--   of one probe configuration share a single run; reuse_recent also reuses
+--   an outcome under 5 seconds old, fresh only joins a run in flight. A run
+--   is bounded by probe.timeout_ms and a timeout is unreachable.
+-- probe_message(plan): plan.connectivity_probe.message, or a default naming
+--   the plan, then a `Connectivity check: <display_target> <reason>` line.
+
+rule NetworkFailureDiagnosed {
+    when: DiagnoseNetworkFailure(failure)
+    requires: failure.error.kind = network
+    requires: failure.plan.connectivity_probe != null
+    requires: probe_outcome(failure.plan.connectivity_probe, reuse_recent) = unreachable
+    ensures: failure.error.kind = connectivity_unavailable
+    ensures: failure.error.message = probe_message(failure.plan)
+    @guidance
+        -- Runs only after a network error on the plan, never before a
+        -- request or at startup. The original error is logged at warn.
+        -- The same check, after the plan's credential helper fails during
+        -- recovery, ends recovery as connectivity_unavailable
+        -- (credential-helper.allium HelperFailureOnUnreachablePlan).
+}
+
+rule NetworkFailureKeptWhenReachable {
+    when: DiagnoseNetworkFailure(failure)
+    requires: failure.error.kind = network
+    requires: failure.plan.connectivity_probe = null or probe_outcome(failure.plan.connectivity_probe, reuse_recent) = reachable
+    ensures: failure.error.kind = network
+    @guidance
+        -- The error keeps the generic automatic retry policy (REQ-LLM-006).
+}
+
+rule ConnectivityCheckRequested {
+    when: RequestConnectivityCheck(check)
+    requires: check.plan.connectivity_probe != null
+    ensures: check.status = (if probe_outcome(check.plan.connectivity_probe, fresh) = reachable: reachable else: unreachable)
+    ensures: check.message = (if check.status = unreachable: probe_message(check.plan) else: null)
+    @guidance
+        -- An unknown plan answers 404 before this rule applies. Probe
+        -- outcomes are never reported through the model list.
+}
+
+rule ConnectivityCheckNotConfigured {
+    when: RequestConnectivityCheck(check)
+    requires: check.plan.connectivity_probe = null
+    ensures: check.status = not_configured
+}
 
 rule ListingFetched {
     when: ListingFetchSucceeded(listing)
@@ -775,7 +860,7 @@ invariant OverloadRetryablePartition {
 
 invariant UserResumablePartition {
     for e in LlmErrors:
-        e.user_resumable = (e.kind = auth or e.kind = network or e.kind = timed_out or e.kind = rate_limit or e.kind = server_error or e.kind = invalid_response or e.kind = server_overloaded or e.kind = usage_limit_reached or e.kind = prompt_rejected or e.kind = invalid_request or e.kind = output_tokens_exhausted)
+        e.user_resumable = (e.kind = auth or e.kind = network or e.kind = timed_out or e.kind = rate_limit or e.kind = server_error or e.kind = invalid_response or e.kind = server_overloaded or e.kind = usage_limit_reached or e.kind = prompt_rejected or e.kind = invalid_request or e.kind = output_tokens_exhausted or e.kind = connectivity_unavailable)
 }
 
 -- Token accounting is non-negative. Each count is an unsigned quantity
@@ -820,6 +905,20 @@ surface ConversationAccessPlanBoundary {
         BuildRuntime(target, predecessor_plan?)
         StartTurn(target)
         SwitchModel(target, new_model, new_plan?)
+}
+
+surface ConnectivityProbeBoundary {
+    facing: PhoenixRuntime
+    context failure: NetworkFailure
+    provides:
+        DiagnoseNetworkFailure(failure)
+}
+
+surface ConnectivityCheckBoundary {
+    facing: PhoenixRuntime
+    context check: ConnectivityCheck
+    provides:
+        RequestConnectivityCheck(check)
 }
 
 surface PlanListingBoundary {
