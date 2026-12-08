@@ -384,6 +384,9 @@ text
 AND open only absolute http, https and mailto links
 AND use the same block presentation for streaming and finalized text, so that
 finalizing a message does not change how its text is laid out
+AND lay out each paragraph, heading, list item and table cell in the direction
+of its first strong character, against the right edge when that is right to
+left, and code always left to right
 AND SHALL NOT run scripts, load remote images, or render raw HTML
 
 WHEN agent text is finalized

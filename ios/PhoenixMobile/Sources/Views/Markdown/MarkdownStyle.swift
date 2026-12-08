@@ -240,6 +240,32 @@ enum MarkdownTextCache {
         return widest
     }
 
+    /// A text's direction from its first strong character, as the web's `dir="auto"`
+    /// takes it: right to left for a Hebrew, Arabic or other right-to-left letter or
+    /// mark, left to right for any other letter or mark, natural with neither.
+    nonisolated static func writingDirection(_ string: String) -> NSWritingDirection {
+        for scalar in string.unicodeScalars {
+            switch scalar.value {
+            case 0x200F, 0x061C: return .rightToLeft
+            case 0x200E: return .leftToRight
+            default: break
+            }
+            guard scalar.properties.isAlphabetic else { continue }
+            return isRightToLeft(scalar) ? .rightToLeft : .leftToRight
+        }
+        return .natural
+    }
+
+    /// The blocks of the scripts written right to left.
+    private nonisolated static func isRightToLeft(_ scalar: Unicode.Scalar) -> Bool {
+        switch scalar.value {
+        case 0x0590...0x08FF, 0xFB1D...0xFDFF, 0xFE70...0xFEFF, 0x10800...0x10FFF, 0x1E800...0x1EFFF:
+            true
+        default:
+            false
+        }
+    }
+
     /// The web's `inlineCodeTokenKind`.
     static func isShortAtomic(_ code: String) -> Bool {
         let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -263,7 +289,9 @@ enum MarkdownTextCache {
             paragraph.tabStops = []
             paragraph.defaultTabInterval = MarkdownCodeSize.advance(metrics) * 8
         } else {
-            paragraph.baseWritingDirection = .natural
+            // Natural alignment follows the paragraph's direction only once it is set;
+            // left unset, a text view takes it as left to right.
+            paragraph.baseWritingDirection = writingDirection(text.string)
             paragraph.alignment = .natural
             paragraph.lineBreakMode = .byWordWrapping
             paragraph.lineSpacing = MarkdownStyleSpacing.line(role, metrics)
