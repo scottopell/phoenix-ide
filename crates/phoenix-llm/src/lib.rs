@@ -52,6 +52,7 @@ mod mock;
 mod model_config;
 mod models;
 mod openai;
+mod process_group;
 #[cfg(test)]
 mod proptests;
 pub mod rate_limit;

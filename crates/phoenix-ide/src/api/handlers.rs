@@ -8384,8 +8384,6 @@ struct CredentialHelperQuery {
     plan: Option<String>,
 }
 
-/// The helper a credential endpoint acts on: the named plan's, or the only one.
-#[allow(clippy::result_large_err)]
 /// Run `plan`'s connectivity probe now, joining a check already in flight.
 async fn check_plan_connectivity(
     State(state): State<AppState>,
@@ -8417,6 +8415,8 @@ async fn check_plan_connectivity(
     Json(response).into_response()
 }
 
+/// The helper a credential endpoint acts on: the named plan's, or the only one.
+#[allow(clippy::result_large_err)]
 fn select_credential_helper(
     registry: &phoenix_llm::ModelRegistry,
     plan: Option<&str>,

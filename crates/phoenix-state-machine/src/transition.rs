@@ -2139,7 +2139,6 @@ fn overload_in_flight_state(retry: &ServerOverloadRetry) -> ConvState {
     }
 }
 
-#[allow(clippy::unnecessary_wraps)]
 /// Terminal error kind of a failed credential recovery.
 fn credential_failure_kind(stored: &ErrorKind, cause: CredentialFailureCause) -> ErrorKind {
     match cause {
@@ -2148,6 +2147,7 @@ fn credential_failure_kind(stored: &ErrorKind, cause: CredentialFailureCause) ->
     }
 }
 
+#[allow(clippy::unnecessary_wraps)]
 fn overload_terminal(
     retry: &ServerOverloadRetry,
     message: String,
@@ -7380,6 +7380,7 @@ mod tests {
         ]
     }
 
+    #[allow(clippy::wildcard_enum_match_arm)]
     fn terminal_error_kind(state: &ConvState) -> (ErrorKind, String) {
         match state {
             ConvState::Error {

@@ -390,20 +390,23 @@ async fn check_tcp(host: &str, port: u16) -> Result<(), ProbeFailureReason> {
 }
 
 async fn check_command(command: &str) -> Result<(), ProbeFailureReason> {
-    // kill_on_drop: the outer timeout drops this future to end a hung probe.
-    let mut child = tokio::process::Command::new("sh")
+    let mut shell = tokio::process::Command::new("sh");
+    shell
         .arg("-c")
         .arg(command)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .map_err(|_| ProbeFailureReason::SpawnFailed)?;
+        .kill_on_drop(true);
+    crate::process_group::isolate(&mut shell);
+    let mut child = shell.spawn().map_err(|_| ProbeFailureReason::SpawnFailed)?;
+    // The outer timeout drops this future to end a hung probe.
+    let mut group = crate::process_group::GroupKillOnDrop::new(&child);
     let status = child
         .wait()
         .await
         .map_err(|_| ProbeFailureReason::SpawnFailed)?;
+    group.disarm();
     if status.success() {
         Ok(())
     } else {

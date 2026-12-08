@@ -122,18 +122,16 @@ impl CredentialHelper {
     /// Return the cached credential only when it is already valid. Does not start
     /// the helper subprocess.
     pub async fn cached_credential(&self) -> Option<String> {
-        let mut inner = self.inner.lock().await;
-        match &*inner {
+        match &*self.inner.lock().await {
             HelperInner::Valid {
                 credential,
                 expires_at,
                 ..
             } if Instant::now() < *expires_at => Some(credential.clone()),
-            HelperInner::Valid { .. } => {
-                *inner = HelperInner::Idle;
-                None
-            }
-            HelperInner::Idle | HelperInner::Running { .. } | HelperInner::Failed { .. } => None,
+            HelperInner::Valid { .. }
+            | HelperInner::Idle
+            | HelperInner::Running { .. }
+            | HelperInner::Failed { .. } => None,
         }
     }
 
@@ -150,33 +148,16 @@ impl CredentialHelper {
         notified.await;
     }
 
-    /// Return the current observable status. Transitions Valid→Idle if TTL has expired.
+    /// Return the current observable status. An expired credential reports
+    /// Idle; it stays stored so a later rejection of it still sees its origin.
     pub async fn credential_status(&self) -> CredentialStatus {
-        {
-            let inner = self.inner.lock().await;
-            match &*inner {
-                HelperInner::Idle => return CredentialStatus::Idle,
-                HelperInner::Running { .. } => return CredentialStatus::Running,
-                HelperInner::Failed { .. } => return CredentialStatus::Failed,
-                HelperInner::Valid { expires_at, .. } => {
-                    if Instant::now() < *expires_at {
-                        return CredentialStatus::Valid;
-                    }
-                    // Expired — fall through to expire_if_needed
-                }
+        match &*self.inner.lock().await {
+            HelperInner::Running { .. } => CredentialStatus::Running,
+            HelperInner::Failed { .. } => CredentialStatus::Failed,
+            HelperInner::Valid { expires_at, .. } if Instant::now() < *expires_at => {
+                CredentialStatus::Valid
             }
-        }
-        self.expire_if_needed().await;
-        CredentialStatus::Idle
-    }
-
-    /// If the inner state is Valid but the TTL has elapsed, transition to Idle.
-    pub async fn expire_if_needed(&self) {
-        let mut inner = self.inner.lock().await;
-        if let HelperInner::Valid { expires_at, .. } = &*inner {
-            if Instant::now() >= *expires_at {
-                *inner = HelperInner::Idle;
-            }
+            HelperInner::Idle | HelperInner::Valid { .. } => CredentialStatus::Idle,
         }
     }
 
@@ -301,13 +282,14 @@ impl CredentialHelper {
         tokio::spawn(async move {
             use tokio::io::{AsyncBufReadExt, BufReader};
 
-            let mut child = match tokio::process::Command::new("sh")
+            let mut shell = tokio::process::Command::new("sh");
+            shell
                 .args(["-c", &this.command])
                 .stdout(std::process::Stdio::piped())
                 .stderr(std::process::Stdio::piped())
-                .kill_on_drop(true)
-                .spawn()
-            {
+                .kill_on_drop(true);
+            crate::process_group::isolate(&mut shell);
+            let mut child = match shell.spawn() {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(error = %e, "credential helper failed to spawn");
@@ -359,6 +341,8 @@ impl CredentialHelper {
                 // The stderr reader can outlive the child when a grandchild
                 // inherited the pipe, so it is aborted rather than awaited.
                 stderr_task.abort();
+                // The helper is unreaped here, so its group ID is still its own.
+                drop(crate::process_group::GroupKillOnDrop::new(&child));
                 if let Err(error) = child.kill().await {
                     tracing::warn!(%error, "failed to kill timed-out credential helper");
                 }
@@ -463,7 +447,8 @@ impl CredentialSource for CredentialHelper {
 
     async fn invalidate(&self) -> bool {
         let mut inner = self.inner.lock().await;
-        if matches!(&*inner, HelperInner::Valid { .. }) {
+        if matches!(&*inner, HelperInner::Valid { expires_at, .. } if Instant::now() < *expires_at)
+        {
             *inner = HelperInner::Idle;
             true
         } else {
@@ -500,6 +485,20 @@ impl CredentialSource for CredentialHelper {
                 }
             }
             HelperInner::Running { .. } => RejectionRecovery::AwaitSettlement,
+            HelperInner::Valid {
+                credential,
+                origin: CredentialOrigin::AfterRejection,
+                ..
+            } if credential == rejected => {
+                tracing::warn!(
+                    "credential helper's refreshed credential was rejected after it expired"
+                );
+                *inner = HelperInner::Failed {
+                    exit_code: None,
+                    stderr: REFRESHED_CREDENTIAL_REJECTED.to_string(),
+                };
+                RejectionRecovery::Terminal(RejectionTerminal::RefreshedCredentialRejected)
+            }
             HelperInner::Valid { .. } | HelperInner::Idle => {
                 self.start_run_from_ref(&mut inner, CredentialOrigin::AfterRejection);
                 RejectionRecovery::AwaitSettlement
@@ -679,15 +678,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn expire_if_needed_is_noop_while_valid() {
-        let h = helper("printf 'TOK\\n'", LONG_TTL);
-        drain(&h, Arc::clone(&h).run_and_stream().await).await;
-
-        h.expire_if_needed().await;
-        assert_eq!(h.credential_status().await, CredentialStatus::Valid);
-    }
-
-    #[tokio::test]
     async fn invalidate_clears_valid_then_reports_already_idle() {
         let h = helper("printf 'TOK\\n'", LONG_TTL);
         drain(&h, Arc::clone(&h).run_and_stream().await).await;
@@ -842,6 +832,21 @@ mod tests {
             | HelperInner::Running { .. }
             | HelperInner::Valid { .. }) => panic!("expected Failed, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn rejecting_refreshed_token_after_it_expired_is_still_terminal() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = counting_helper(dir.path(), Duration::ZERO);
+        drain(&h, Arc::clone(&h).run_and_stream().await).await;
+        h.on_rejected("tok-1").await;
+        settle(&h).await;
+        // tok-2 expired on arrival; status polling must not erase its origin.
+        assert_eq!(h.credential_status().await, CredentialStatus::Idle);
+
+        assert_eq!(h.on_rejected("tok-2").await, REFRESHED_REJECTED);
+        assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+        assert_eq!(runs(dir.path()), 2, "the loop bound must not start a run");
     }
 
     #[tokio::test]
@@ -1012,6 +1017,25 @@ mod tests {
         let _stream = Arc::clone(&h).run_and_stream().await;
         settle(&h).await;
         assert_eq!(h.credential_status().await, CredentialStatus::Failed);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn run_deadline_kills_processes_the_helper_started() {
+        let dir = tempfile::tempdir().unwrap();
+        let pid_file = dir.path().join("pid");
+        let h = CredentialHelper::new_with_run_deadline(
+            format!("sleep 30 & echo $! > '{}'; wait", pid_file.display()),
+            LONG_TTL,
+            Duration::from_millis(300),
+        );
+        let _stream = Arc::clone(&h).run_and_stream().await;
+        settle(&h).await;
+        let pid = std::fs::read_to_string(&pid_file).unwrap();
+        assert!(
+            crate::process_group::tests::exits_soon(pid.trim()).await,
+            "grandchild {pid} survived the run deadline"
+        );
     }
 
     #[test]

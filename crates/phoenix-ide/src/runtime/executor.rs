@@ -3902,6 +3902,9 @@ where
                 Event::CredentialBecameAvailable {
                     observed_at: Utc::now(),
                 }
+            } else if status == phoenix_llm::credential_helper::CredentialStatus::Running {
+                // Another request started a run after this wake-up; keep waiting.
+                return Ok(());
             } else {
                 tracing::info!(
                     ?status,
@@ -33891,6 +33894,36 @@ mod retry_timer_epoch_tests {
         if let Some(task) = rt.llm_task_handle.take() {
             task.abort();
         }
+    }
+
+    #[tokio::test]
+    async fn settlement_while_another_run_is_in_progress_keeps_waiting() {
+        use phoenix_llm::CredentialSource;
+        let helper = phoenix_llm::CredentialHelper::new(
+            "sleep 5; printf 'tok\\n'".to_string(),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(helper.get().await, None);
+        assert!(helper.is_recovering().await);
+
+        let mut rt = runtime_requesting().with_credential_helper(Some(Arc::clone(&helper)));
+        rt.process_outcome(EffectOutcome::Llm(LlmOutcome::AuthError {
+            message: "refreshing".into(),
+            recovery_in_progress: true,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+
+        // A wake-up that finds the helper running again must not fail the turn.
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(
+            matches!(rt.state, ConvState::AwaitingRecovery { .. }),
+            "state was {:?}",
+            rt.state
+        );
     }
 
     #[tokio::test]

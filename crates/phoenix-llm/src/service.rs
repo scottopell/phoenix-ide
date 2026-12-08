@@ -680,7 +680,7 @@ impl LlmServiceImpl {
                     error = %error.message,
                     "Provider rejected the cached credential; awaiting credential refresh"
                 );
-                error.message = AWAITING_REFRESH_MESSAGE.to_string();
+                error.message = format!("{AWAITING_REFRESH_MESSAGE} ({})", error.message);
                 error.recovery_in_progress = true;
             }
             RejectionRecovery::Terminal(RejectionTerminal::RefreshedCredentialRejected) => {
@@ -1482,7 +1482,12 @@ mod tests {
             .unwrap_err();
         assert_eq!(error.kind, crate::LlmErrorKind::Auth);
         assert!(error.recovery_in_progress);
-        assert_eq!(error.message, AWAITING_REFRESH_MESSAGE);
+        assert!(
+            error.message.starts_with(AWAITING_REFRESH_MESSAGE)
+                && error.message.contains("Authentication failed"),
+            "{}",
+            error.message
+        );
         assert_eq!(
             *keys.lock().unwrap(),
             vec!["tok-1"],
@@ -1528,7 +1533,12 @@ mod tests {
             .await
             .unwrap_err();
         assert!(error.recovery_in_progress);
-        assert_eq!(error.message, AWAITING_REFRESH_MESSAGE);
+        assert!(
+            error.message.starts_with(AWAITING_REFRESH_MESSAGE)
+                && error.message.contains("Authentication failed"),
+            "{}",
+            error.message
+        );
         assert_eq!(*keys.lock().unwrap(), vec!["tok-1"]);
         helper.wait_for_settlement().await;
         assert_eq!(helper.get().await.as_deref(), Some("tok-2"));
