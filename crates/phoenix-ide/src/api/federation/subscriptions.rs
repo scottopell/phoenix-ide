@@ -16,7 +16,8 @@ use chrono::Utc;
 use futures::StreamExt;
 use phoenix_core::domain::{
     federation_subscription::{
-        SubscriptionAuthorization, SubscriptionCursor, SubscriptionDelivery, SubscriptionEnd,
+        EventProfile, SubscriptionAuthorization, SubscriptionCursor, SubscriptionDelivery,
+        SubscriptionEnd, SubscriptionEventBody, SubscriptionEventDelivery, SubscriptionEventReplay,
         SubscriptionReference, SubscriptionReplay, SubscriptionSnapshot, SubscriptionState,
         REPLAY_BATCH, TERMINAL_EVIDENCE_LIFETIME_US,
     },
@@ -28,7 +29,7 @@ use phoenix_db::federation_subscriptions::{
     RemoteSuppressionReason,
 };
 use phoenix_db::{federation_subscriptions::RemoteSubscription, Database};
-use serde::{Deserialize, Serialize};
+use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use std::sync::Arc;
 use uuid::Uuid;
 
@@ -85,6 +86,110 @@ pub struct SubscriptionNavigation {
     pub source_path: String,
 }
 
+/// Operations on the `terminal_and_waits_v2` endpoints. Unsubscribe stays on the shared v1 route.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(schemars::JsonSchema)]
+pub enum SubscriptionV2Operation {
+    Create,
+    Replay { after: SubscriptionCursor },
+    Authorize { delivery: SubscriptionEventDelivery },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[derive(schemars::JsonSchema)]
+pub struct SubscriptionV2Request {
+    pub caller_instance_id: InstanceId,
+    pub reference: SubscriptionReference,
+    pub subscription_id: Uuid,
+    pub operation: SubscriptionV2Operation,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+#[derive(schemars::JsonSchema)]
+pub enum SubscriptionV2Result {
+    Created {
+        snapshot: SubscriptionSnapshot,
+    },
+    Replay {
+        replay: SubscriptionEventReplay,
+    },
+    Authorization {
+        authorization: SubscriptionAuthorization,
+        navigation: Option<SubscriptionNavigation>,
+    },
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[derive(schemars::JsonSchema)]
+pub struct SubscriptionV2Response {
+    pub caller_instance_id: InstanceId,
+    pub reference: SubscriptionReference,
+    pub subscription_id: Uuid,
+    pub result: SubscriptionV2Result,
+}
+
+impl From<SubscriptionOperation> for Option<SubscriptionV2Operation> {
+    fn from(operation: SubscriptionOperation) -> Self {
+        Some(match operation {
+            SubscriptionOperation::Create => SubscriptionV2Operation::Create,
+            SubscriptionOperation::Replay { after } => SubscriptionV2Operation::Replay { after },
+            SubscriptionOperation::Authorize { delivery } => SubscriptionV2Operation::Authorize {
+                delivery: delivery.into(),
+            },
+            SubscriptionOperation::Unsubscribe => return None,
+        })
+    }
+}
+impl TryFrom<SubscriptionV2Operation> for SubscriptionOperation {
+    type Error = &'static str;
+    fn try_from(operation: SubscriptionV2Operation) -> Result<Self, Self::Error> {
+        Ok(match operation {
+            SubscriptionV2Operation::Create => Self::Create,
+            SubscriptionV2Operation::Replay { after } => Self::Replay { after },
+            SubscriptionV2Operation::Authorize { delivery } => Self::Authorize {
+                delivery: delivery.try_into()?,
+            },
+        })
+    }
+}
+impl From<SubscriptionResult> for Option<SubscriptionV2Result> {
+    fn from(result: SubscriptionResult) -> Self {
+        Some(match result {
+            SubscriptionResult::Created { snapshot } => SubscriptionV2Result::Created { snapshot },
+            SubscriptionResult::Replay { replay } => SubscriptionV2Result::Replay {
+                replay: replay.into(),
+            },
+            SubscriptionResult::Authorization {
+                authorization,
+                navigation,
+            } => SubscriptionV2Result::Authorization {
+                authorization,
+                navigation,
+            },
+            SubscriptionResult::Unsubscribed => return None,
+        })
+    }
+}
+impl TryFrom<SubscriptionV2Result> for SubscriptionResult {
+    type Error = &'static str;
+    fn try_from(result: SubscriptionV2Result) -> Result<Self, Self::Error> {
+        Ok(match result {
+            SubscriptionV2Result::Created { snapshot } => Self::Created { snapshot },
+            SubscriptionV2Result::Replay { replay } => Self::Replay {
+                replay: replay.try_into()?,
+            },
+            SubscriptionV2Result::Authorization {
+                authorization,
+                navigation,
+            } => Self::Authorization {
+                authorization,
+                navigation,
+            },
+        })
+    }
+}
+
 fn rejected(status: StatusCode) -> Response {
     (
         status,
@@ -94,7 +199,98 @@ fn rejected(status: StatusCode) -> Response {
     )
         .into_response()
 }
-#[allow(clippy::too_many_lines)]
+
+fn domain_rejection(error: &phoenix_db::DbError) -> Response {
+    tracing::debug!(%error, "federation subscription rejected");
+    if matches!(error, phoenix_db::DbError::FederationSendAuthorityInactive) {
+        rejected(StatusCode::FORBIDDEN)
+    } else {
+        rejected(StatusCode::CONFLICT)
+    }
+}
+
+fn admissible_request(
+    peer: &PeerAuthenticated,
+    destination: InstanceId,
+    caller: InstanceId,
+    reference: &SubscriptionReference,
+) -> bool {
+    caller == peer.caller_instance_id
+        && reference.instance_id == destination
+        && reference.product_conversation_id.as_str().len() <= 1024
+}
+
+/// Apply one create/replay/authorize operation under the endpoint's event profile.
+async fn apply_event_operation(
+    peer: &PeerAuthenticated,
+    state: &AppState,
+    reference: &SubscriptionReference,
+    subscription_id: Uuid,
+    operation: SubscriptionV2Operation,
+    profile: EventProfile,
+) -> Result<SubscriptionV2Result, phoenix_db::DbError> {
+    let product = &reference.product_conversation_id;
+    let now = Utc::now().timestamp_micros();
+    match operation {
+        SubscriptionV2Operation::Create => state
+            .db
+            .create_federation_subscription(
+                &peer.send_authority,
+                subscription_id,
+                product,
+                profile,
+                now,
+            )
+            .await
+            .map(|snapshot| SubscriptionV2Result::Created { snapshot }),
+        SubscriptionV2Operation::Replay { after } => state
+            .db
+            .replay_federation_subscription(
+                &peer.send_authority,
+                subscription_id,
+                product,
+                profile,
+                after,
+                now,
+            )
+            .await
+            .map(|replay| SubscriptionV2Result::Replay { replay }),
+        SubscriptionV2Operation::Authorize { delivery } => {
+            let authorization = state
+                .db
+                .authorize_federation_delivery(
+                    &peer.send_authority,
+                    subscription_id,
+                    product,
+                    profile,
+                    &delivery,
+                    now,
+                )
+                .await?;
+            let navigation =
+                if matches!(authorization, SubscriptionAuthorization::Authorized { .. }) {
+                    let transcript = match &delivery {
+                        SubscriptionEventDelivery::Fact { fact } => &fact.source_transcript_id,
+                        SubscriptionEventDelivery::Gap { gap } => &gap.snapshot.transcript_id,
+                    };
+                    let aggregate = state.db.get_ordinary_product_conversation(product).await?;
+                    Some(SubscriptionNavigation {
+                        stable_path: crate::api::product_conversations::canonical_route(&aggregate),
+                        source_path: crate::api::product_conversations::exact_transcript_route(
+                            transcript,
+                        ),
+                    })
+                } else {
+                    None
+                };
+            Ok(SubscriptionV2Result::Authorization {
+                authorization,
+                navigation,
+            })
+        }
+    }
+}
+
 async fn apply(
     peer: PeerAuthenticated,
     state: AppState,
@@ -104,77 +300,26 @@ async fn apply(
     let Ok(destination) = state.db.instance_id().await else {
         return rejected(StatusCode::INTERNAL_SERVER_ERROR);
     };
-    if request.caller_instance_id != peer.caller_instance_id
-        || request.reference.instance_id != destination
-        || request.reference.product_conversation_id.as_str().len() > 1024
-    {
+    if !admissible_request(
+        &peer,
+        destination,
+        request.caller_instance_id,
+        &request.reference,
+    ) {
         return rejected(StatusCode::UNPROCESSABLE_ENTITY);
     }
-    let result = match request.operation {
-        SubscriptionOperation::Create if operation == "create" => state
-            .db
-            .create_federation_subscription(
-                &peer.send_authority,
-                request.subscription_id,
-                &request.reference.product_conversation_id,
-                Utc::now().timestamp_micros(),
-            )
-            .await
-            .map(|snapshot| SubscriptionResult::Created { snapshot }),
-        SubscriptionOperation::Replay { after } if operation == "replay" => state
-            .db
-            .replay_federation_subscription(
-                &peer.send_authority,
-                request.subscription_id,
-                &request.reference.product_conversation_id,
-                after,
-                Utc::now().timestamp_micros(),
-            )
-            .await
-            .map(|replay| SubscriptionResult::Replay { replay }),
-        SubscriptionOperation::Authorize { ref delivery } if operation == "authorize" => {
-            async {
-                let authorization = state
-                    .db
-                    .authorize_federation_delivery(
-                        &peer.send_authority,
-                        request.subscription_id,
-                        &request.reference.product_conversation_id,
-                        delivery,
-                        Utc::now().timestamp_micros(),
-                    )
-                    .await?;
-                let navigation =
-                    if matches!(authorization, SubscriptionAuthorization::Authorized { .. }) {
-                        let transcript = match delivery {
-                            SubscriptionDelivery::Fact { fact } => &fact.source_transcript_id,
-                            SubscriptionDelivery::Gap { gap } => &gap.snapshot.transcript_id,
-                        };
-                        let aggregate = state
-                            .db
-                            .get_ordinary_product_conversation(
-                                &request.reference.product_conversation_id,
-                            )
-                            .await?;
-                        Some(SubscriptionNavigation {
-                            stable_path: crate::api::product_conversations::canonical_route(
-                                &aggregate,
-                            ),
-                            source_path: crate::api::product_conversations::exact_transcript_route(
-                                transcript,
-                            ),
-                        })
-                    } else {
-                        None
-                    };
-                Ok(SubscriptionResult::Authorization {
-                    authorization,
-                    navigation,
-                })
-            }
-            .await
-        }
-        SubscriptionOperation::Unsubscribe if operation == "unsubscribe" => state
+    let routed = matches!(
+        (&request.operation, operation),
+        (SubscriptionOperation::Create, "create")
+            | (SubscriptionOperation::Replay { .. }, "replay")
+            | (SubscriptionOperation::Authorize { .. }, "authorize")
+            | (SubscriptionOperation::Unsubscribe, "unsubscribe")
+    );
+    if !routed {
+        return rejected(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    let result = match Option::<SubscriptionV2Operation>::from(request.operation) {
+        None => state
             .db
             .unsubscribe_federation_subscription(
                 &peer.send_authority,
@@ -183,12 +328,25 @@ async fn apply(
             )
             .await
             .map(|()| SubscriptionResult::Unsubscribed),
-        SubscriptionOperation::Create
-        | SubscriptionOperation::Replay { .. }
-        | SubscriptionOperation::Authorize { .. }
-        | SubscriptionOperation::Unsubscribe => {
-            return rejected(StatusCode::UNPROCESSABLE_ENTITY);
-        }
+        Some(operation) => match apply_event_operation(
+            &peer,
+            &state,
+            &request.reference,
+            request.subscription_id,
+            operation,
+            EventProfile::TerminalV1,
+        )
+        .await
+        {
+            Ok(result) => match SubscriptionResult::try_from(result) {
+                Ok(result) => Ok(result),
+                Err(error) => {
+                    tracing::debug!(error, "v2 event cannot cross the frozen v1 shape");
+                    return rejected(StatusCode::CONFLICT);
+                }
+            },
+            Err(error) => Err(error),
+        },
     };
     match result {
         Ok(result) => Json(SubscriptionResponse {
@@ -198,14 +356,7 @@ async fn apply(
             result,
         })
         .into_response(),
-        Err(error) => {
-            tracing::debug!(%error, "federation subscription rejected");
-            if matches!(error, phoenix_db::DbError::FederationSendAuthorityInactive) {
-                rejected(StatusCode::FORBIDDEN)
-            } else {
-                rejected(StatusCode::CONFLICT)
-            }
-        }
+        Err(error) => domain_rejection(&error),
     }
 }
 pub async fn create(
@@ -237,6 +388,75 @@ pub async fn unsubscribe(
     apply(peer, state, request, "unsubscribe").await
 }
 
+/// Domain failures on v2 routes map to 403/409/422/500, never 404/405: those two statuses are
+/// reserved for "route absent", which consumers read as a v1-only producer.
+async fn apply_v2(
+    peer: PeerAuthenticated,
+    state: AppState,
+    request: SubscriptionV2Request,
+    operation: &'static str,
+) -> Response {
+    let Ok(destination) = state.db.instance_id().await else {
+        return rejected(StatusCode::INTERNAL_SERVER_ERROR);
+    };
+    let routed = matches!(
+        (&request.operation, operation),
+        (SubscriptionV2Operation::Create, "create")
+            | (SubscriptionV2Operation::Replay { .. }, "replay")
+            | (SubscriptionV2Operation::Authorize { .. }, "authorize")
+    );
+    if !routed
+        || !admissible_request(
+            &peer,
+            destination,
+            request.caller_instance_id,
+            &request.reference,
+        )
+    {
+        return rejected(StatusCode::UNPROCESSABLE_ENTITY);
+    }
+    match apply_event_operation(
+        &peer,
+        &state,
+        &request.reference,
+        request.subscription_id,
+        request.operation,
+        EventProfile::TerminalAndWaitsV2,
+    )
+    .await
+    {
+        Ok(result) => Json(SubscriptionV2Response {
+            caller_instance_id: peer.caller_instance_id,
+            reference: request.reference,
+            subscription_id: request.subscription_id,
+            result,
+        })
+        .into_response(),
+        Err(error) => domain_rejection(&error),
+    }
+}
+pub async fn create_v2(
+    peer: PeerAuthenticated,
+    State(state): State<AppState>,
+    Json(request): Json<SubscriptionV2Request>,
+) -> Response {
+    apply_v2(peer, state, request, "create").await
+}
+pub async fn replay_v2(
+    peer: PeerAuthenticated,
+    State(state): State<AppState>,
+    Json(request): Json<SubscriptionV2Request>,
+) -> Response {
+    apply_v2(peer, state, request, "replay").await
+}
+pub async fn authorize_v2(
+    peer: PeerAuthenticated,
+    State(state): State<AppState>,
+    Json(request): Json<SubscriptionV2Request>,
+) -> Response {
+    apply_v2(peer, state, request, "authorize").await
+}
+
 fn mismatch() -> FederationClientError {
     FederationClientError::RemoteRejected(
         "subscription response identity, shape or order mismatch".into(),
@@ -250,41 +470,49 @@ fn valid_gap(gap: &phoenix_core::domain::federation_subscription::SubscriptionGa
         && gap.snapshot.transcript_id.as_str().len() <= 1024
 }
 
-fn valid_delivery(delivery: &SubscriptionDelivery) -> bool {
+fn valid_body(body: &SubscriptionEventBody) -> bool {
+    let id = body.occurrence_id();
+    !id.is_empty()
+        && id.len() <= 1024
+        && match body {
+            SubscriptionEventBody::Terminal { occurrence, .. } => {
+                i64::try_from(occurrence.generation).is_ok()
+            }
+            SubscriptionEventBody::TaskApprovalWait { .. }
+            | SubscriptionEventBody::QuestionWait { .. } => true,
+        }
+}
+
+fn valid_event(event: &phoenix_core::domain::federation_subscription::SubscriptionEvent) -> bool {
+    event.source_transcript_id.as_str().len() <= 1024
+        && event.occurred_at_us >= 0
+        && valid_body(&event.body)
+}
+
+fn valid_delivery(delivery: &SubscriptionEventDelivery) -> bool {
     if delivery.bounds().is_err() {
         return false;
     }
     match delivery {
-        SubscriptionDelivery::Fact { fact } => {
-            fact.source_transcript_id.as_str().len() <= 1024
-                && fact.occurred_at_us >= 0
-                && !fact.occurrence.id.is_empty()
-                && fact.occurrence.id.len() <= 1024
-                && i64::try_from(fact.occurrence.generation).is_ok()
-        }
-        SubscriptionDelivery::Gap { gap } => valid_gap(gap),
+        SubscriptionEventDelivery::Fact { fact } => valid_event(fact),
+        SubscriptionEventDelivery::Gap { gap } => valid_gap(gap),
     }
 }
 
-fn validate_response(
-    request: &SubscriptionRequest,
-    response: &SubscriptionResponse,
+/// Validate a result against the operation that requested it, whatever the wire version.
+fn validate_event_result(
+    operation: &SubscriptionV2Operation,
+    result: &SubscriptionV2Result,
 ) -> Result<(), FederationClientError> {
-    if response.caller_instance_id != request.caller_instance_id
-        || response.reference != request.reference
-        || response.subscription_id != request.subscription_id
-    {
-        return Err(mismatch());
-    }
-    match (&request.operation, &response.result) {
-        (SubscriptionOperation::Create, SubscriptionResult::Created { snapshot })
+    match (operation, result) {
+        (SubscriptionV2Operation::Create, SubscriptionV2Result::Created { snapshot })
             if snapshot.transcript_id.as_str().len() <= 1024 =>
         {
             Ok(())
         }
         (
-            SubscriptionOperation::Authorize { delivery },
-            SubscriptionResult::Authorization {
+            SubscriptionV2Operation::Authorize { delivery },
+            SubscriptionV2Result::Authorization {
                 authorization,
                 navigation,
             },
@@ -295,8 +523,8 @@ fn validate_response(
             match (authorization, navigation) {
                 (SubscriptionAuthorization::Authorized { .. }, Some(navigation)) => {
                     let transcript = match delivery {
-                        SubscriptionDelivery::Fact { fact } => &fact.source_transcript_id,
-                        SubscriptionDelivery::Gap { gap } => &gap.snapshot.transcript_id,
+                        SubscriptionEventDelivery::Fact { fact } => &fact.source_transcript_id,
+                        SubscriptionEventDelivery::Gap { gap } => &gap.snapshot.transcript_id,
                     };
                     if !crate::api::product_conversations::canonical_product_route_shape(
                         &navigation.stable_path,
@@ -312,7 +540,7 @@ fn validate_response(
                     None,
                 ) => Ok(()),
                 (SubscriptionAuthorization::EvidenceExpired, None)
-                    if matches!(delivery, SubscriptionDelivery::Fact { .. }) =>
+                    if matches!(delivery, SubscriptionEventDelivery::Fact { .. }) =>
                 {
                     Ok(())
                 }
@@ -329,27 +557,22 @@ fn validate_response(
                 ) => Err(mismatch()),
             }
         }
-        (SubscriptionOperation::Unsubscribe, SubscriptionResult::Unsubscribed) => Ok(()),
-        (SubscriptionOperation::Replay { after }, SubscriptionResult::Replay { replay }) => {
+        (SubscriptionV2Operation::Replay { after }, SubscriptionV2Result::Replay { replay }) => {
             match replay {
-                SubscriptionReplay::Ended { .. } => Ok(()),
-                SubscriptionReplay::Gap { gap }
+                SubscriptionEventReplay::Ended { .. } => Ok(()),
+                SubscriptionEventReplay::Gap { gap }
                     if *after >= gap.last_acknowledged
                         && *after <= gap.last_produced
                         && valid_gap(gap) =>
                 {
                     Ok(())
                 }
-                SubscriptionReplay::Facts { events } if events.len() <= REPLAY_BATCH => {
+                SubscriptionEventReplay::Facts { events } if events.len() <= REPLAY_BATCH => {
                     let mut previous = after.get();
                     let mut seen = std::collections::HashSet::new();
                     for event in events {
                         if previous.checked_add(1) != Some(event.sequence.get())
-                            || event.source_transcript_id.as_str().len() > 1024
-                            || event.occurred_at_us < 0
-                            || event.occurrence.id.is_empty()
-                            || event.occurrence.id.len() > 1024
-                            || event.occurrence.generation > i64::MAX as u64
+                            || !valid_event(event)
                             || !seen.insert(event.event_id)
                         {
                             return Err(mismatch());
@@ -358,7 +581,7 @@ fn validate_response(
                     }
                     Ok(())
                 }
-                SubscriptionReplay::Facts { .. } | SubscriptionReplay::Gap { .. } => {
+                SubscriptionEventReplay::Facts { .. } | SubscriptionEventReplay::Gap { .. } => {
                     Err(mismatch())
                 }
             }
@@ -366,6 +589,107 @@ fn validate_response(
         _ => Err(mismatch()),
     }
 }
+
+fn validate_response(
+    request: &SubscriptionRequest,
+    response: &SubscriptionResponse,
+) -> Result<(), FederationClientError> {
+    if response.caller_instance_id != request.caller_instance_id
+        || response.reference != request.reference
+        || response.subscription_id != request.subscription_id
+    {
+        return Err(mismatch());
+    }
+    let operation = Option::<SubscriptionV2Operation>::from(request.operation.clone());
+    let result = Option::<SubscriptionV2Result>::from(response.result.clone());
+    match (operation, result) {
+        (None, None) => Ok(()),
+        (Some(operation), Some(result)) => validate_event_result(&operation, &result),
+        _ => Err(mismatch()),
+    }
+}
+
+fn validate_v2_response(
+    request: &SubscriptionV2Request,
+    response: &SubscriptionV2Response,
+) -> Result<(), FederationClientError> {
+    if response.caller_instance_id != request.caller_instance_id
+        || response.reference != request.reference
+        || response.subscription_id != request.subscription_id
+    {
+        return Err(mismatch());
+    }
+    validate_event_result(&request.operation, &response.result)
+}
+
+/// A peer HTTP exchange that failed before a body could be accepted.
+enum PeerExchangeError {
+    Status(reqwest::StatusCode),
+    Client(FederationClientError),
+}
+impl From<FederationClientError> for PeerExchangeError {
+    fn from(error: FederationClientError) -> Self {
+        Self::Client(error)
+    }
+}
+impl From<PeerExchangeError> for FederationClientError {
+    fn from(error: PeerExchangeError) -> Self {
+        match error {
+            PeerExchangeError::Status(status) => {
+                Self::RemoteRejected(format!("subscription HTTP {}", status.as_u16()))
+            }
+            PeerExchangeError::Client(error) => error,
+        }
+    }
+}
+
+/// Only an absent route means "this producer predates v2"; every other status is a failure.
+fn v2_route_absent(status: reqwest::StatusCode) -> bool {
+    status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+}
+
+async fn exchange<Req: Serialize, Resp: DeserializeOwned>(
+    resolved: &super::ResolvedPeer,
+    instance_id: InstanceId,
+    path: &str,
+    request: &Req,
+    timeout: std::time::Duration,
+) -> Result<Resp, PeerExchangeError> {
+    let peer = resolved.connection();
+    if peer.peer_instance_id != instance_id {
+        return Err(mismatch().into());
+    }
+    let endpoint = peer
+        .base_url
+        .navigation_url(path)
+        .map_err(FederationClientError::from)?;
+    let response = remote_query_client(resolved.federation, &peer.tls_trust)?
+        .post(endpoint.as_url().clone())
+        .timeout(timeout)
+        .bearer_auth(peer.bearer_credential.expose())
+        .json(request)
+        .send()
+        .await
+        .map_err(FederationClientError::from)?;
+    let status = response.status();
+    if status == reqwest::StatusCode::UNAUTHORIZED {
+        return Err(FederationClientError::SubscriptionAuthenticationRejected.into());
+    }
+    let mut bytes = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        append_bounded_response_chunk(
+            &mut bytes,
+            &chunk.map_err(FederationClientError::from)?,
+            RESPONSE_BYTES,
+        )?;
+    }
+    if !status.is_success() {
+        return Err(PeerExchangeError::Status(status));
+    }
+    Ok(serde_json::from_slice(&bytes).map_err(FederationClientError::from)?)
+}
+
 pub(crate) async fn request_peer(
     peer: &super::ResolvedPeer,
     request: &SubscriptionRequest,
@@ -378,10 +702,7 @@ pub(crate) async fn request_peer_with_timeout(
     request: &SubscriptionRequest,
     timeout: std::time::Duration,
 ) -> Result<SubscriptionResponse, FederationClientError> {
-    let peer = resolved.connection();
-    if peer.peer_instance_id != request.reference.instance_id
-        || request.reference.product_conversation_id.as_str().len() > 1024
-    {
+    if request.reference.product_conversation_id.as_str().len() > 1024 {
         return Err(mismatch());
     }
     let suffix = match request.operation {
@@ -390,41 +711,110 @@ pub(crate) async fn request_peer_with_timeout(
         SubscriptionOperation::Authorize { .. } => "authorize",
         SubscriptionOperation::Unsubscribe => "unsubscribe",
     };
-    let endpoint = peer
-        .base_url
-        .navigation_url(&format!("/api/federation/peer/subscriptions/{suffix}"))?;
-    let response = remote_query_client(resolved.federation, &peer.tls_trust)?
-        .post(endpoint.as_url().clone())
-        .timeout(timeout)
-        .bearer_auth(peer.bearer_credential.expose())
-        .json(request)
-        .send()
-        .await?;
-    let status = response.status();
-    if status == reqwest::StatusCode::UNAUTHORIZED {
-        return Err(FederationClientError::SubscriptionAuthenticationRejected);
-    }
-    let mut bytes = Vec::new();
-    let mut stream = response.bytes_stream();
-    while let Some(chunk) = stream.next().await {
-        append_bounded_response_chunk(&mut bytes, &chunk?, RESPONSE_BYTES)?;
-    }
-    if !status.is_success() {
-        return Err(FederationClientError::RemoteRejected(format!(
-            "subscription HTTP {}",
-            status.as_u16()
-        )));
-    }
-    let response: SubscriptionResponse = serde_json::from_slice(&bytes)?;
+    let response: SubscriptionResponse = exchange(
+        resolved,
+        request.reference.instance_id,
+        &format!("/api/federation/peer/subscriptions/{suffix}"),
+        request,
+        timeout,
+    )
+    .await?;
     validate_response(request, &response)?;
     Ok(response)
 }
 
+async fn exchange_v2(
+    resolved: &super::ResolvedPeer,
+    request: &SubscriptionV2Request,
+) -> Result<SubscriptionV2Response, PeerExchangeError> {
+    if request.reference.product_conversation_id.as_str().len() > 1024 {
+        return Err(mismatch().into());
+    }
+    let suffix = match request.operation {
+        SubscriptionV2Operation::Create => "create",
+        SubscriptionV2Operation::Replay { .. } => "replay",
+        SubscriptionV2Operation::Authorize { .. } => "authorize",
+    };
+    let response: SubscriptionV2Response = exchange(
+        resolved,
+        request.reference.instance_id,
+        &format!("/api/federation/peer/subscriptions/v2/{suffix}"),
+        request,
+        std::time::Duration::from_secs(5),
+    )
+    .await?;
+    validate_v2_response(request, &response)?;
+    Ok(response)
+}
+
+/// Send an event operation over the endpoints of `profile`, answering in v2 shapes.
+pub(crate) async fn request_peer_profile(
+    resolved: &super::ResolvedPeer,
+    profile: EventProfile,
+    request: &SubscriptionV2Request,
+) -> Result<SubscriptionV2Result, FederationClientError> {
+    match profile {
+        EventProfile::TerminalAndWaitsV2 => Ok(exchange_v2(resolved, request).await?.result),
+        EventProfile::TerminalV1 => {
+            let operation = SubscriptionOperation::try_from(request.operation.clone())
+                .map_err(|_| mismatch())?;
+            let response = request_peer(
+                resolved,
+                &SubscriptionRequest {
+                    caller_instance_id: request.caller_instance_id,
+                    reference: request.reference.clone(),
+                    subscription_id: request.subscription_id,
+                    operation,
+                },
+            )
+            .await?;
+            Option::<SubscriptionV2Result>::from(response.result).ok_or_else(mismatch)
+        }
+    }
+}
+
+/// Create under the retry identity's bound profile. A `terminal_and_waits_v2` identity whose
+/// peer lacks the v2 route is durably rebound to `terminal_v1` before the v1 create, so a lost
+/// v1 response is retried through v1 at the same peer and UUID.
+async fn negotiate_create(
+    db: &Database,
+    resolved: &super::ResolvedPeer,
+    profile: EventProfile,
+    request: &SubscriptionV2Request,
+) -> Result<(SubscriptionSnapshot, EventProfile), FederationClientError> {
+    let profile = match profile {
+        EventProfile::TerminalV1 => EventProfile::TerminalV1,
+        EventProfile::TerminalAndWaitsV2 => match exchange_v2(resolved, request).await {
+            Ok(response) => {
+                let SubscriptionV2Result::Created { snapshot } = response.result else {
+                    return Err(mismatch());
+                };
+                return Ok((snapshot, EventProfile::TerminalAndWaitsV2));
+            }
+            Err(PeerExchangeError::Status(status)) if v2_route_absent(status) => {
+                db.rebind_unenrolled_remote_subscription_to_v1(
+                    &request.reference,
+                    request.subscription_id,
+                )
+                .await?;
+                EventProfile::TerminalV1
+            }
+            Err(error) => return Err(error.into()),
+        },
+    };
+    match request_peer_profile(resolved, profile, request).await? {
+        SubscriptionV2Result::Created { snapshot } => Ok((snapshot, profile)),
+        SubscriptionV2Result::Replay { .. } | SubscriptionV2Result::Authorization { .. } => {
+            Err(mismatch())
+        }
+    }
+}
+
 #[derive(Serialize)]
-struct SubscriptionNotificationLiteral<'a> {
+struct SubscriptionNotificationLiteral<'a, D> {
     reference: &'a SubscriptionReference,
     subscription_id: Uuid,
-    delivery: &'a SubscriptionDelivery,
+    delivery: &'a D,
 }
 
 #[derive(Debug, Serialize, schemars::JsonSchema)]
@@ -442,20 +832,58 @@ pub(crate) struct RemoteUnsubscribeReceipt {
     pub remote_confirmed: bool,
 }
 
-async fn request_active_peer_subscription(
+async fn settle_on_authentication_rejected<T>(
     db: &Database,
-    peer: &super::ResolvedPeer,
-    request: &SubscriptionRequest,
-) -> Result<SubscriptionResponse, FederationClientError> {
-    let response = request_peer(peer, request).await;
+    reference: &SubscriptionReference,
+    subscription_id: Uuid,
+    response: Result<T, FederationClientError>,
+) -> Result<T, FederationClientError> {
     if matches!(
         response,
         Err(FederationClientError::SubscriptionAuthenticationRejected)
     ) {
-        db.settle_remote_subscription_revocation(&request.reference, request.subscription_id)
+        db.settle_remote_subscription_revocation(reference, subscription_id)
             .await?;
     }
     response
+}
+
+/// Enroll at the peer, negotiating the event profile, and persist the negotiated profile.
+async fn enroll_remote_subscription(
+    db: &Database,
+    resolved: &super::ResolvedPeer,
+    caller: InstanceId,
+    reference: &SubscriptionReference,
+    subscription_id: Uuid,
+) -> Result<SubscriptionSnapshot, FederationClientError> {
+    // One enrollment at a time, so the bound profile read below cannot be rebound by a
+    // concurrent enrollment of the same retry identity before this create crosses the network.
+    static ENROLLMENT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _enrolling = ENROLLMENT.lock().await;
+    let profile = db
+        .remote_subscription_by_id(reference.instance_id, subscription_id)
+        .await?
+        .filter(|row| row.reference == *reference)
+        .ok_or_else(|| {
+            phoenix_db::DbError::Serialization("remote subscription unavailable".into())
+        })?
+        .event_profile;
+    let request = SubscriptionV2Request {
+        caller_instance_id: caller,
+        reference: reference.clone(),
+        subscription_id,
+        operation: SubscriptionV2Operation::Create,
+    };
+    let (snapshot, profile) = settle_on_authentication_rejected(
+        db,
+        reference,
+        subscription_id,
+        negotiate_create(db, resolved, profile, &request).await,
+    )
+    .await?;
+    db.mark_remote_subscription_enrolled(reference, subscription_id, profile)
+        .await?;
+    Ok(snapshot)
 }
 
 pub(crate) async fn create_saved_peer_subscription(
@@ -492,19 +920,8 @@ pub(crate) async fn create_saved_peer_subscription(
     db.save_remote_subscription(&reference, id)
         .await
         .map_err(|error| error.to_string())?;
-    let request = SubscriptionRequest {
-        caller_instance_id: db.instance_id().await.map_err(|error| error.to_string())?,
-        reference: reference.clone(),
-        subscription_id: id,
-        operation: SubscriptionOperation::Create,
-    };
-    let response = request_active_peer_subscription(db, resolved, &request)
-        .await
-        .map_err(|error| error.to_string())?;
-    let SubscriptionResult::Created { snapshot } = response.result else {
-        return Err("enrollment snapshot required".into());
-    };
-    db.mark_remote_subscription_enrolled(&reference, id)
+    let caller = db.instance_id().await.map_err(|error| error.to_string())?;
+    let snapshot = enroll_remote_subscription(db, resolved, caller, &reference, id)
         .await
         .map_err(|error| error.to_string())?;
     let subscription = db
@@ -613,34 +1030,35 @@ pub(crate) async fn sync_once(
     }
     let peer = peer.ok_or_else(|| "saved peer unavailable; no local fallback".to_string())?;
     let caller = db.instance_id().await.map_err(|error| error.to_string())?;
-    if !remote.enrolled {
-        request_active_peer_subscription(
-            db,
-            &peer,
-            &SubscriptionRequest {
-                caller_instance_id: caller,
-                reference: remote.reference.clone(),
-                subscription_id: remote.subscription_id,
-                operation: SubscriptionOperation::Create,
-            },
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        db.mark_remote_subscription_enrolled(&remote.reference, remote.subscription_id)
+    let remote = if remote.enrolled {
+        remote
+    } else {
+        enroll_remote_subscription(db, &peer, caller, &remote.reference, remote.subscription_id)
             .await
             .map_err(|error| error.to_string())?;
-    }
-    let response = match request_active_peer_subscription(
-        db,
+        db.remote_subscription_by_id(remote.reference.instance_id, remote.subscription_id)
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or_else(|| "remote subscription unavailable".to_string())?
+    };
+    let response = request_peer_profile(
         &peer,
-        &SubscriptionRequest {
+        remote.event_profile,
+        &SubscriptionV2Request {
             caller_instance_id: caller,
             reference: remote.reference.clone(),
             subscription_id: remote.subscription_id,
-            operation: SubscriptionOperation::Replay {
+            operation: SubscriptionV2Operation::Replay {
                 after: remote.admitted_cursor,
             },
         },
+    )
+    .await;
+    let response = match settle_on_authentication_rejected(
+        db,
+        &remote.reference,
+        remote.subscription_id,
+        response,
     )
     .await
     {
@@ -653,7 +1071,7 @@ pub(crate) async fn sync_once(
         }
         Err(error) => return Err(error.to_string()),
     };
-    let SubscriptionResult::Replay { replay } = response.result else {
+    let SubscriptionV2Result::Replay { replay } = response else {
         return Err("replay response required".into());
     };
     db.stage_remote_replay(&remote, &replay)
@@ -687,8 +1105,8 @@ fn next_pending_notification(notifications: Vec<RemoteNotification>) -> Option<R
             continue;
         }
         match &notification.content {
-            SubscriptionDelivery::Fact { .. } => return Some(notification),
-            SubscriptionDelivery::Gap { .. } => gap = Some(notification),
+            SubscriptionEventDelivery::Fact { .. } => return Some(notification),
+            SubscriptionEventDelivery::Gap { .. } => gap = Some(notification),
         }
     }
     gap
@@ -717,7 +1135,7 @@ async fn drain_notifications(
     ) else {
         return Ok(());
     };
-    if matches!(notification.content, SubscriptionDelivery::Fact { .. })
+    if matches!(notification.content, SubscriptionEventDelivery::Fact { .. })
         && !matches!(
             notification.disposition,
             RemoteNotificationDisposition::Authorized { .. }
@@ -734,26 +1152,23 @@ async fn drain_notifications(
         }
         let peer =
             peer.ok_or_else(|| "saved peer unavailable for delivery authorization".to_string())?;
-        let response = request_peer(
+        let response = request_peer_profile(
             peer,
-            &SubscriptionRequest {
+            remote.event_profile,
+            &SubscriptionV2Request {
                 caller_instance_id: db.instance_id().await.map_err(|error| error.to_string())?,
                 reference: remote.reference.clone(),
                 subscription_id: remote.subscription_id,
-                operation: SubscriptionOperation::Authorize {
+                operation: SubscriptionV2Operation::Authorize {
                     delivery: notification.content.clone(),
                 },
             },
         )
         .await;
         let (authorization, navigation) = match response {
-            Ok(SubscriptionResponse {
-                result:
-                    SubscriptionResult::Authorization {
-                        authorization,
-                        navigation,
-                    },
-                ..
+            Ok(SubscriptionV2Result::Authorization {
+                authorization,
+                navigation,
             }) => (authorization, navigation),
             Err(FederationClientError::SubscriptionAuthenticationRejected) => {
                 db.settle_remote_subscription_revocation(&remote.reference, remote.subscription_id)
@@ -810,15 +1225,7 @@ async fn drain_notifications(
             }
         }
     }
-    let literal = SubscriptionNotificationLiteral {
-        reference: &notification.reference,
-        subscription_id: notification.subscription_id,
-        delivery: &notification.content,
-    };
-    let text = format!(
-        "Federated conversation subscription notification (terminal execution facts or an explicit retention gap; not task completion). {}",
-        serde_json::to_string(&literal).map_err(|error| error.to_string())?
-    );
+    let text = notification_text(&notification)?;
     let outcome = service
         .send(crate::send_chat_service::SendChatRequest {
             conversation_id: target.clone(),
@@ -841,6 +1248,43 @@ async fn drain_notifications(
         crate::send_chat_service::SendChatOutcome::Rejected { message, .. } => return Err(message),
     }
     Ok(())
+}
+
+const TERMINAL_OR_GAP_FRAMING: &str = "Federated conversation subscription notification (terminal execution facts or an explicit retention gap; not task completion).";
+const WAIT_FRAMING: &str = "Federated conversation subscription notification: the watched remote conversation entered a wait ({wait}). This is a wait, not execution completion and not task completion. The wait may already be resolved; check the current state with read_conversation using the instance from this notification. The conversation and transcript identifiers below are asserted by the authenticated peer.";
+
+/// Coordinator text for one staged delivery. Carries only structured identifiers; never peer text.
+fn notification_text(notification: &RemoteNotification) -> Result<String, String> {
+    let wait = match &notification.content {
+        SubscriptionEventDelivery::Fact { fact } => match fact.body {
+            SubscriptionEventBody::TaskApprovalWait { .. } => Some("task approval"),
+            SubscriptionEventBody::QuestionWait { .. } => Some("question awaiting a response"),
+            SubscriptionEventBody::Terminal { .. } => None,
+        },
+        SubscriptionEventDelivery::Gap { .. } => None,
+    };
+    let Some(wait) = wait else {
+        // Terminal and gap deliveries keep their terminal-fact v1 literal.
+        let delivery =
+            SubscriptionDelivery::try_from(notification.content.clone()).map_err(str::to_owned)?;
+        let literal = serde_json::to_string(&SubscriptionNotificationLiteral {
+            reference: &notification.reference,
+            subscription_id: notification.subscription_id,
+            delivery: &delivery,
+        })
+        .map_err(|error| error.to_string())?;
+        return Ok(format!("{TERMINAL_OR_GAP_FRAMING} {literal}"));
+    };
+    let literal = serde_json::to_string(&SubscriptionNotificationLiteral {
+        reference: &notification.reference,
+        subscription_id: notification.subscription_id,
+        delivery: &notification.content,
+    })
+    .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "{} {literal}",
+        WAIT_FRAMING.replace("{wait}", wait)
+    ))
 }
 
 pub(crate) const SYNC_PASS_BUDGET: std::time::Duration = std::time::Duration::from_millis(250);
@@ -889,7 +1333,7 @@ impl Drop for SubscriptionSync {
     }
 }
 
-async fn sync_pass_inner(runtime: &Arc<RuntimeManager>) {
+pub(crate) async fn sync_pass_inner(runtime: &Arc<RuntimeManager>) {
     if runtime.federation().is_none() {
         return;
     }

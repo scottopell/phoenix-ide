@@ -128,6 +128,18 @@ describe('compact conversation events', () => {
     expect(screen.getByText(/Transcript ID: transcript-remote/)).toBeVisible();
     expect(screen.getByText(/Disposition: \{"state":"accepted"/)).toBeVisible();
   });
+  it('frames a remote wait as a wait that may already be resolved, never as completion', () => {
+    mount({ ...federatedFact, source_occurrence_kind: 'task_approval_wait', source_generation: 0, outcome: 'awaiting_task_approval' });
+    expect(screen.getByText('Remote awaiting task approval')).toBeVisible();
+    expect(screen.queryByText(/Remote completed/)).not.toBeInTheDocument();
+    fireEvent.click(screen.getByText('Event details'));
+    expect(screen.getByText(/Wait event \(terminal_and_waits_v2\)/)).toBeVisible();
+    expect(screen.queryByText(/Ending evidence/)).not.toBeInTheDocument();
+  });
+  it('accepts question waits in the presentation schema', () => {
+    expect(v.safeParse(EventPresentationSchema, { ...federatedFact, source_occurrence_kind: 'question_request', outcome: 'awaiting_user_response' }).success).toBe(true);
+    expect(v.safeParse(EventPresentationSchema, { ...federatedFact, outcome: 'goal_changed' }).success).toBe(false);
+  });
   it('does not link a remote fact whose navigation is unavailable', () => {
     mount({ ...federatedFact, navigation: { status: 'unavailable' } });
     expect(screen.queryByRole('link')).not.toBeInTheDocument();

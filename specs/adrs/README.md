@@ -88,6 +88,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [362](362_model-access-plans-separate-catalog-access-and-routing.md) | Model access plans separate catalog, access, and routing | Accepted | REQ-LLM-015, REQ-LLM-016, REQ-LLM-017, REQ-LLM-018, REQ-AG-012 |
 | [364](364_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
 | [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md) | Prune superseded built-in models and qualify GPT-6.2 Sol for parallel Work | Accepted | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
+| [366](366_federated-watch-wait-events-use-a-negotiated-event-profile.md) | Federated watch wait events use a per-subscription event profile | Accepted | REQ-FED-009, REQ-FED-029, REQ-FED-030 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -369,6 +370,7 @@ Consult the relevant ADRs before starting work of each kind.
 | Changing the public local/federated database-query surface or selector authority | 222, then 216, 083, and 034 |
 | Implementing federation peer TLS trust, enrollment transfer, or peer origins | 352, then 093, 092, 083, and 034 |
 | Changing owner-password or federation peer-credential domains | 094, then 083 and 034 |
+| Changing federated watch event classes, subscription event profiles, or subscription endpoint versions | 366, then 257 and 034 |
 | Changing Codex route admission or private continuation account identity | 085, preserving 062's advisory discovery policy |
 | Changing MCP credential removal or restart recovery | 086, within 034's compatibility scope |
 | Changing automatic HTTP connection recovery or Slack connection-health reporting | 240, within 034 and 086's recovery scope |
@@ -552,3 +554,5 @@ A model's catalog entry, the access plans that reach it, and the routing order b
 The instance-owned Coordinator home supplies one bounded live workflow playbook, independent of saved Authority and historical files: [363](363_coordinator-home-playbook-is-live-workflow-guidance.md), implementing REQ-GR-017.
 
 Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and exact GPT-6.2 Sol is the only parallel Work parent after a live overlapping-Work probe: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md), implementing REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
+
+Federated watches forward question and task-approval wait entry only on subscriptions created with the `terminal_and_waits_v2` event profile, while terminal-fact v1 endpoints and shapes stay unchanged for mixed-version peers: [366](366_federated-watch-wait-events-use-a-negotiated-event-profile.md), implementing REQ-FED-009, REQ-FED-029, and REQ-FED-030.

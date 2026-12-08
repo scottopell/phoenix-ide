@@ -1265,6 +1265,7 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::DirectTurnConflict(_)
         | crate::db::DbError::GitRepositoryWorkScopeProjectConflict { .. }
         | crate::db::DbError::FederationSendAuthorityInactive
+        | crate::db::DbError::FederationSubscriptionProfileMismatch
         | crate::db::DbError::FederationPeerNotFound
         | crate::db::DbError::FederationPeerAmbiguous
         | crate::db::DbError::FederationSteeringDuplicate
@@ -1328,6 +1329,7 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::CloseFoundationNotFound(_)
         | crate::db::DbError::GitRepositoryWorkScopeProjectConflict { .. }
         | crate::db::DbError::FederationSendAuthorityInactive
+        | crate::db::DbError::FederationSubscriptionProfileMismatch
         | crate::db::DbError::FederationPeerNotFound
         | crate::db::DbError::FederationPeerAmbiguous
         | crate::db::DbError::FederationSteeringDuplicate

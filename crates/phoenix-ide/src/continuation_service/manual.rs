@@ -458,7 +458,8 @@ async fn continue_with_operation(
             | DbError::DormantGitRepositoryCatchupBlockedByReadinessClaim
             | DbError::DormantGitRepositoryReadinessCatchupInProgress
             | DbError::DormantGitRepositoryReadinessReceiptTargetMismatch
-            | DbError::DormantGitRepositoryReadinessReceiptOperationMismatch) => {
+            | DbError::DormantGitRepositoryReadinessReceiptOperationMismatch
+            | DbError::FederationSubscriptionProfileMismatch) => {
                 AppError::Internal(other.to_string())
             }
         })?;

@@ -2,8 +2,8 @@ use super::*;
 use phoenix_core::domain::{
     close::TranscriptConversationId,
     federation_subscription::{
-        FederatedTerminalFact, GapReason, SubscriptionCurrentState, SubscriptionGap,
-        TerminalFactOccurrence, TerminalFactOccurrenceKind, TerminalFactOutcome,
+        FederatedTerminalFact, GapReason, SubscriptionCurrentState, SubscriptionEvent,
+        SubscriptionGap, TerminalFactOccurrence, TerminalFactOccurrenceKind, TerminalFactOutcome,
     },
 };
 
@@ -54,8 +54,8 @@ fn pending_fact(sequence: i64) -> RemoteNotification {
         admission_id: format!("federation:{}:fact:{sequence}", req.reference.instance_id),
         reference: req.reference,
         subscription_id: req.subscription_id,
-        content: SubscriptionDelivery::Fact {
-            fact: fact(sequence),
+        content: SubscriptionEventDelivery::Fact {
+            fact: fact(sequence).into(),
         },
         disposition: RemoteNotificationDisposition::Pending,
     }
@@ -67,7 +67,7 @@ fn pending_gap() -> RemoteNotification {
         "federation:{}:gap:{}",
         notification.reference.instance_id, notification.subscription_id
     );
-    notification.content = SubscriptionDelivery::Gap {
+    notification.content = SubscriptionEventDelivery::Gap {
         gap: SubscriptionGap {
             last_acknowledged: SubscriptionCursor::START,
             last_produced: 2.try_into().unwrap(),
@@ -128,7 +128,7 @@ fn failed_gap_drains_the_frozen_fact_prefix_before_presenting_the_gap() {
 #[test]
 fn a_durable_gap_at_the_current_cursor_remains_eligible_for_delivery() {
     let mut notification = pending_fact(1);
-    notification.content = SubscriptionDelivery::Gap {
+    notification.content = SubscriptionEventDelivery::Gap {
         gap: SubscriptionGap {
             last_acknowledged: SubscriptionCursor::START,
             last_produced: 1.try_into().unwrap(),
@@ -424,7 +424,7 @@ fn evidence_expired_requires_a_fact_and_cannot_supply_navigation() {
     let SubscriptionOperation::Authorize { delivery } = &mut req.operation else {
         unreachable!();
     };
-    *delivery = pending_gap().content;
+    *delivery = pending_gap().content.try_into().unwrap();
     assert!(validate_response(&req, &reply).is_err());
 }
 
@@ -469,4 +469,213 @@ async fn closed_runtime_authority_aborts_retained_work_and_does_not_launch_a_new
     assert!(sync.pending.is_none());
     sync.sync_pass(&state.runtime).await;
     assert!(sync.pending.is_none());
+}
+
+fn v2_replay(events: Vec<SubscriptionEvent>) -> (SubscriptionV2Request, SubscriptionV2Response) {
+    let v1 = request();
+    let request = SubscriptionV2Request {
+        caller_instance_id: v1.caller_instance_id,
+        reference: v1.reference,
+        subscription_id: v1.subscription_id,
+        operation: SubscriptionV2Operation::Replay {
+            after: SubscriptionCursor::START,
+        },
+    };
+    let response = SubscriptionV2Response {
+        caller_instance_id: request.caller_instance_id,
+        reference: request.reference.clone(),
+        subscription_id: request.subscription_id,
+        result: SubscriptionV2Result::Replay {
+            replay: SubscriptionEventReplay::Facts { events },
+        },
+    };
+    (request, response)
+}
+
+fn wait_event(sequence: i64, body: SubscriptionEventBody) -> SubscriptionEvent {
+    let mut event = SubscriptionEvent::from(fact(sequence));
+    event.body = body;
+    event
+}
+
+#[test]
+fn v2_replay_validation_closes_contiguity_ids_bounds_and_identity() {
+    let task = SubscriptionEventBody::TaskApprovalWait {
+        occurrence_id: "task-wait".into(),
+    };
+    let question = SubscriptionEventBody::QuestionWait {
+        occurrence_id: "question".into(),
+    };
+    let (req, good) = v2_replay(vec![
+        wait_event(1, task.clone()),
+        wait_event(2, question.clone()),
+        fact(3).into(),
+    ]);
+    validate_v2_response(&req, &good).unwrap();
+
+    let mut bad = good.clone();
+    bad.subscription_id = Uuid::new_v4();
+    assert!(validate_v2_response(&req, &bad).is_err());
+    let (req, gap) = v2_replay(vec![wait_event(1, task.clone()), wait_event(3, question)]);
+    assert!(validate_v2_response(&req, &gap).is_err());
+    let first = wait_event(1, task.clone());
+    let mut duplicate = wait_event(2, task);
+    duplicate.event_id = first.event_id;
+    let (req, dup) = v2_replay(vec![first, duplicate]);
+    assert!(validate_v2_response(&req, &dup).is_err());
+    let empty = SubscriptionEventBody::QuestionWait {
+        occurrence_id: String::new(),
+    };
+    let (req, bad) = v2_replay(vec![wait_event(1, empty)]);
+    assert!(validate_v2_response(&req, &bad).is_err());
+    let long = SubscriptionEventBody::TaskApprovalWait {
+        occurrence_id: "x".repeat(1025),
+    };
+    let (req, bad) = v2_replay(vec![wait_event(1, long)]);
+    assert!(validate_v2_response(&req, &bad).is_err());
+    let (req, bad) = v2_replay((1..=17).map(|n| fact(n).into()).collect());
+    assert!(validate_v2_response(&req, &bad).is_err());
+}
+
+#[test]
+fn v2_wire_rejects_unknown_fields_and_variants() {
+    let (req, response) = v2_replay(vec![wait_event(
+        1,
+        SubscriptionEventBody::TaskApprovalWait {
+            occurrence_id: "w".into(),
+        },
+    )]);
+    let mut value = serde_json::to_value(&response).unwrap();
+    value["result"]["replay"]["events"][0]["body"]["outcome"] = "completed".into();
+    assert!(serde_json::from_value::<SubscriptionV2Response>(value).is_err());
+    let mut value = serde_json::to_value(&response).unwrap();
+    value["result"]["replay"]["events"][0]["body"]["kind"] = "goal_changed".into();
+    assert!(serde_json::from_value::<SubscriptionV2Response>(value).is_err());
+    let mut value = serde_json::to_value(&req).unwrap();
+    value["extra"] = true.into();
+    assert!(serde_json::from_value::<SubscriptionV2Request>(value).is_err());
+    let mut value = serde_json::to_value(&req).unwrap();
+    value["operation"] = serde_json::json!({"kind": "unsubscribe"});
+    assert!(serde_json::from_value::<SubscriptionV2Request>(value).is_err());
+}
+
+#[test]
+fn only_an_absent_v2_route_downgrades_create_to_v1() {
+    use reqwest::StatusCode as S;
+    assert!(v2_route_absent(S::NOT_FOUND));
+    assert!(v2_route_absent(S::METHOD_NOT_ALLOWED));
+    for status in [
+        S::BAD_REQUEST,
+        S::UNAUTHORIZED,
+        S::FORBIDDEN,
+        S::CONFLICT,
+        S::UNPROCESSABLE_ENTITY,
+        S::PAYLOAD_TOO_LARGE,
+        S::INTERNAL_SERVER_ERROR,
+        S::BAD_GATEWAY,
+        S::SERVICE_UNAVAILABLE,
+    ] {
+        assert!(!v2_route_absent(status), "{status} must not downgrade");
+    }
+}
+
+#[test]
+fn v1_shapes_cannot_carry_a_wait_event() {
+    let event = wait_event(
+        1,
+        SubscriptionEventBody::QuestionWait {
+            occurrence_id: "q".into(),
+        },
+    );
+    let operation = SubscriptionV2Operation::Authorize {
+        delivery: SubscriptionEventDelivery::Fact {
+            fact: event.clone(),
+        },
+    };
+    assert!(SubscriptionOperation::try_from(operation).is_err());
+    let result = SubscriptionV2Result::Replay {
+        replay: SubscriptionEventReplay::Facts {
+            events: vec![event],
+        },
+    };
+    assert!(SubscriptionResult::try_from(result).is_err());
+}
+
+#[test]
+fn wait_notification_text_is_framed_as_a_wait_with_asserted_identifiers() {
+    for (body, label) in [
+        (
+            SubscriptionEventBody::TaskApprovalWait {
+                occurrence_id: "task-occurrence".into(),
+            },
+            "task approval",
+        ),
+        (
+            SubscriptionEventBody::QuestionWait {
+                occurrence_id: "question-occurrence".into(),
+            },
+            "question awaiting a response",
+        ),
+    ] {
+        let mut notification = pending_fact(1);
+        let event = wait_event(1, body.clone());
+        notification.content = SubscriptionEventDelivery::Fact {
+            fact: event.clone(),
+        };
+        let text = notification_text(&notification).unwrap();
+        let (framing, literal) = text.split_once(" {").unwrap();
+        assert!(framing.contains(label), "{framing}");
+        assert!(
+            framing.contains("This is a wait, not execution completion and not task completion.")
+        );
+        assert!(framing.contains("may already be resolved"));
+        assert!(framing.contains("read_conversation"));
+        assert!(framing.contains("asserted by the authenticated peer"));
+        assert!(!framing.to_lowercase().contains("terminal execution facts"));
+        let literal: serde_json::Value = serde_json::from_str(&format!("{{{literal}")).unwrap();
+        assert_eq!(
+            literal["reference"]["instance_id"],
+            notification.reference.instance_id.to_string()
+        );
+        assert_eq!(
+            literal["reference"]["product_conversation_id"],
+            notification.reference.product_conversation_id.as_str()
+        );
+        assert_eq!(
+            literal["subscription_id"],
+            notification.subscription_id.to_string()
+        );
+        let fact = &literal["delivery"]["fact"];
+        assert_eq!(literal["delivery"]["kind"], "fact");
+        assert_eq!(fact["event_id"], event.event_id.to_string());
+        assert_eq!(fact["sequence"], 1);
+        assert_eq!(
+            fact["source_transcript_id"],
+            event.source_transcript_id.as_str()
+        );
+        assert_eq!(fact["body"], serde_json::to_value(&body).unwrap());
+        assert_eq!(fact["body"].as_object().unwrap().len(), 2);
+    }
+}
+
+#[test]
+fn terminal_and_gap_notification_text_keep_the_v1_literal() {
+    let notification = pending_fact(1);
+    let text = notification_text(&notification).unwrap();
+    let v1: SubscriptionDelivery = notification.content.clone().try_into().unwrap();
+    let literal = text
+        .strip_prefix(&format!("{TERMINAL_OR_GAP_FRAMING} "))
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(literal).unwrap(),
+        serde_json::json!({
+            "reference": notification.reference,
+            "subscription_id": notification.subscription_id,
+            "delivery": v1,
+        })
+    );
+    let gap = pending_gap();
+    assert!(notification_text(&gap)
+        .unwrap()
+        .starts_with(TERMINAL_OR_GAP_FRAMING));
 }

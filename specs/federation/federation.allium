@@ -161,10 +161,22 @@ enum GapReason {
     | disconnected_age
 }
 
-enum TerminalFactOutcome {
+-- REQ-FED-029–030. The profile is fixed when the subscription is created.
+enum EventProfile {
+    terminal_v1
+    | terminal_and_waits_v2
+}
+
+-- Terminal outcomes plus the two wait-entry outcomes. Wait outcomes pair only
+-- with their wait occurrence kinds: awaiting_task_approval with
+-- task_approval_wait and awaiting_user_response with question_request, each at
+-- occurrence generation 0.
+enum SubscriptionEventOutcome {
     completed
     | failed
     | cancelled
+    | awaiting_task_approval
+    | awaiting_user_response
 }
 
 enum TerminalEvidenceState {
@@ -474,6 +486,7 @@ entity RemoteSubscription {
     watcher: Peer
     conversation: bedrock/ProductConversation
     state: SubscriptionState
+    event_profile: EventProfile
     next_event_sequence: Integer
     acknowledged_sequence: Integer
     unacknowledged_events: Integer
@@ -496,7 +509,7 @@ entity RemoteEvent {
     sequence: Integer
     stable_conversation_id: String
     exact_transcript_id: String
-    outcome: TerminalFactOutcome
+    outcome: SubscriptionEventOutcome
     occurred_at: Timestamp
     occurrence_kind: String
     occurrence_id: String
@@ -518,7 +531,7 @@ entity ConsumerEvent {
     sequence: Integer
     stable_conversation_id: String
     exact_transcript_id: String
-    outcome: TerminalFactOutcome
+    outcome: SubscriptionEventOutcome
     occurred_at: Timestamp
     occurrence_kind: String
     occurrence_id: String
@@ -1407,7 +1420,7 @@ rule DenyApplyForRevokedOrReplacedEnrollment {
 }
 
 rule CreateRemoteSubscription {
-    when: CreateRemoteSubscription(watcher, conversation, subscription_id)
+    when: CreateRemoteSubscription(watcher, conversation, subscription_id, event_profile)
     requires: watcher.trusted
     requires: not exists RemoteSubscription{subscription_id: subscription_id}
     ensures: RemoteSubscription.created(
@@ -1415,6 +1428,7 @@ rule CreateRemoteSubscription {
         watcher: watcher,
         conversation: conversation,
         state: active,
+        event_profile: event_profile,
         next_event_sequence: 1,
         acknowledged_sequence: 0,
         unacknowledged_events: 0,
@@ -1433,6 +1447,7 @@ rule AppendRemoteEvent {
                             occurrence_id, occurrence_generation,
                             payload_digest, payload_bytes)
     requires: subscription.state = active
+    requires: subscription.event_profile = terminal_and_waits_v2 or outcome = completed or outcome = failed or outcome = cancelled
     ensures: RemoteEvent.created(
         subscription: subscription,
         event_id: event_id,
@@ -2287,6 +2302,25 @@ invariant DurableAdmissionPrecedesAcknowledgement {
         exists CoordinatorNotification{event_identity: e.subscription_id + ":" + e.sequence}
 }
 
+invariant WaitEventsRequireWaitProfile {
+    for e in RemoteEvents where e.outcome = awaiting_task_approval or e.outcome = awaiting_user_response:
+        e.subscription.event_profile = terminal_and_waits_v2
+}
+
+invariant WaitOutcomesPairWithWaitOccurrences {
+    for e in RemoteEvents:
+        (e.outcome = awaiting_task_approval implies e.occurrence_kind = "task_approval_wait" and e.occurrence_generation = 0)
+        and (e.outcome = awaiting_user_response implies e.occurrence_kind = "question_request" and e.occurrence_generation = 0)
+        and ((e.occurrence_kind = "task_approval_wait" or e.occurrence_kind = "question_request") implies (e.outcome = awaiting_task_approval or e.outcome = awaiting_user_response))
+}
+
+invariant ReceivedWaitOutcomesPairWithWaitOccurrences {
+    for e in ConsumerEvents:
+        (e.outcome = awaiting_task_approval implies e.occurrence_kind = "task_approval_wait" and e.occurrence_generation = 0)
+        and (e.outcome = awaiting_user_response implies e.occurrence_kind = "question_request" and e.occurrence_generation = 0)
+        and ((e.occurrence_kind = "task_approval_wait" or e.occurrence_kind = "question_request") implies (e.outcome = awaiting_task_approval or e.outcome = awaiting_user_response))
+}
+
 invariant UnauthorizedFactsAreNeverAdmitted {
     for e in ConsumerEvents where e.state = admitted or e.state = acknowledged:
         e.source_authorized
@@ -2342,7 +2376,7 @@ surface FederationWatchSurface {
         subscription.state
         subscription.acknowledged_sequence
     provides:
-        CreateRemoteSubscription(peer, conversation, subscription_id)
+        CreateRemoteSubscription(peer, conversation, subscription_id, event_profile)
         PullRemoteEvents(subscription, after_sequence)
         AcknowledgeRemoteEvent(subscription, event)
         AuthorizeTerminalPrefixFact(subscription, event, request, observed_at)
@@ -2353,6 +2387,10 @@ surface FederationWatchSurface {
         -- instance's restart; continuation retains the stable subscription.
     @guarantee ExplicitTerminalGap
         -- A terminal gap requires a current-state read and new subscription.
+    @guarantee ProfileBoundEventShapes
+        -- A terminal_v1 subscription is served only through the terminal-fact
+        -- v1 shapes and never carries a wait event; a terminal_and_waits_v2
+        -- subscription is served only through the v2 shapes.
 }
 
 

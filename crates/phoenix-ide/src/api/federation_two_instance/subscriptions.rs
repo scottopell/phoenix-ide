@@ -5,6 +5,8 @@ use phoenix_core::domain::{
 };
 use uuid::Uuid;
 
+mod waits;
+
 async fn source(instance: &TestInstance) -> phoenix_db::Conversation {
     instance
         .state
@@ -319,24 +321,30 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
         source.product_conversation_id.clone(),
         id,
     );
+    let req = SubscriptionV2Request {
+        caller_instance_id: req.caller_instance_id,
+        reference: req.reference,
+        subscription_id: req.subscription_id,
+        operation: SubscriptionV2Operation::Create,
+    };
     let create = b
         .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/create"))
+        .post(b.endpoint("/api/federation/peer/subscriptions/v2/create"))
         .bearer_auth(connection.bearer_credential.expose())
         .json(&req)
         .send()
         .await
         .unwrap();
     assert!(create.status().is_success());
-    let created: SubscriptionResponse = create.json().await.unwrap();
+    let created: SubscriptionV2Response = create.json().await.unwrap();
     assert_eq!(created.reference, req.reference);
     let mut replay = req.clone();
-    replay.operation = SubscriptionOperation::Replay {
+    replay.operation = SubscriptionV2Operation::Replay {
         after: SubscriptionCursor::START,
     };
-    let response: SubscriptionResponse = b
+    let response: SubscriptionV2Response = b
         .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/replay"))
+        .post(b.endpoint("/api/federation/peer/subscriptions/v2/replay"))
         .bearer_auth(connection.bearer_credential.expose())
         .json(&replay)
         .send()
@@ -346,7 +354,7 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
         .await
         .unwrap();
     assert!(
-        matches!(response.result,SubscriptionResult::Replay { replay: SubscriptionReplay::Facts { events } } if events.is_empty())
+        matches!(response.result,SubscriptionV2Result::Replay { replay: SubscriptionEventReplay::Facts { events } } if events.is_empty())
     );
     let local_collision = self::source(&a).await;
     assert_eq!(local_collision.id, source.id);
@@ -449,7 +457,7 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
         .unwrap();
     let revoked = b
         .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/replay"))
+        .post(b.endpoint("/api/federation/peer/subscriptions/v2/replay"))
         .bearer_auth(connection.bearer_credential.expose())
         .json(&replay)
         .send()
@@ -460,7 +468,7 @@ async fn https_subscription_future_only_nonempty_idle_and_busy_admission_ack_and
     assert_ne!(replacement.expose(), connection.bearer_credential.expose());
     let replaced = b
         .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/replay"))
+        .post(b.endpoint("/api/federation/peer/subscriptions/v2/replay"))
         .bearer_auth(replacement.expose())
         .json(&replay)
         .send()
@@ -658,46 +666,146 @@ async fn tls_trust_failure_and_explicit_missing_instance_never_fall_back_to_loca
     b.stop().await;
 }
 
+/// Post one event operation to the peer endpoint that matches the subscription's profile.
+async fn post_profile(
+    a: &TestInstance,
+    b: &TestInstance,
+    bearer: &str,
+    remote: &phoenix_db::federation_subscriptions::RemoteSubscription,
+    operation: SubscriptionV2Operation,
+) -> reqwest::Response {
+    let caller = a.state.db.instance_id().await.unwrap();
+    match remote.event_profile {
+        EventProfile::TerminalAndWaitsV2 => {
+            let suffix = match operation {
+                SubscriptionV2Operation::Create => "create",
+                SubscriptionV2Operation::Replay { .. } => "replay",
+                SubscriptionV2Operation::Authorize { .. } => "authorize",
+            };
+            b.client
+                .post(b.endpoint(&format!("/api/federation/peer/subscriptions/v2/{suffix}")))
+                .bearer_auth(bearer)
+                .json(&SubscriptionV2Request {
+                    caller_instance_id: caller,
+                    reference: remote.reference.clone(),
+                    subscription_id: remote.subscription_id,
+                    operation,
+                })
+                .send()
+                .await
+                .unwrap()
+        }
+        EventProfile::TerminalV1 => {
+            let operation = SubscriptionOperation::try_from(operation).unwrap();
+            let suffix = match operation {
+                SubscriptionOperation::Create => "create",
+                SubscriptionOperation::Replay { .. } => "replay",
+                SubscriptionOperation::Authorize { .. } => "authorize",
+                SubscriptionOperation::Unsubscribe => "unsubscribe",
+            };
+            b.client
+                .post(b.endpoint(&format!("/api/federation/peer/subscriptions/{suffix}")))
+                .bearer_auth(bearer)
+                .json(&SubscriptionRequest {
+                    caller_instance_id: caller,
+                    reference: remote.reference.clone(),
+                    subscription_id: remote.subscription_id,
+                    operation,
+                })
+                .send()
+                .await
+                .unwrap()
+        }
+    }
+}
+
+/// Decode a profile-endpoint response into v2 result shapes.
+async fn profile_result(
+    remote: &phoenix_db::federation_subscriptions::RemoteSubscription,
+    response: reqwest::Response,
+) -> SubscriptionV2Result {
+    let status = response.status();
+    let body = response.bytes().await.unwrap();
+    assert!(
+        status.is_success(),
+        "subscription request failed with {status}: {}",
+        String::from_utf8_lossy(&body)
+    );
+    match remote.event_profile {
+        EventProfile::TerminalAndWaitsV2 => {
+            serde_json::from_slice::<SubscriptionV2Response>(&body)
+                .unwrap()
+                .result
+        }
+        EventProfile::TerminalV1 => Option::<SubscriptionV2Result>::from(
+            serde_json::from_slice::<SubscriptionResponse>(&body)
+                .unwrap()
+                .result,
+        )
+        .unwrap(),
+    }
+}
+
+async fn peer_replay(
+    a: &TestInstance,
+    b: &TestInstance,
+    peer: &phoenix_db::FederationPeerConnection,
+    remote: &phoenix_db::federation_subscriptions::RemoteSubscription,
+) -> SubscriptionEventReplay {
+    let response = post_profile(
+        a,
+        b,
+        peer.bearer_credential.expose(),
+        remote,
+        SubscriptionV2Operation::Replay {
+            after: remote.admitted_cursor,
+        },
+    )
+    .await;
+    let SubscriptionV2Result::Replay { replay } = profile_result(remote, response).await else {
+        panic!("replay result required")
+    };
+    replay
+}
+
+async fn peer_authorize(
+    a: &TestInstance,
+    b: &TestInstance,
+    peer: &phoenix_db::FederationPeerConnection,
+    remote: &phoenix_db::federation_subscriptions::RemoteSubscription,
+    delivery: SubscriptionEventDelivery,
+) -> (SubscriptionAuthorization, Option<SubscriptionNavigation>) {
+    let response = post_profile(
+        a,
+        b,
+        peer.bearer_credential.expose(),
+        remote,
+        SubscriptionV2Operation::Authorize { delivery },
+    )
+    .await;
+    let SubscriptionV2Result::Authorization {
+        authorization,
+        navigation,
+    } = profile_result(remote, response).await
+    else {
+        panic!("authorization result required")
+    };
+    (authorization, navigation)
+}
+
 async fn stage_one(
     a: &TestInstance,
     b: &TestInstance,
     peer: &phoenix_db::FederationPeerConnection,
     remote: &phoenix_db::federation_subscriptions::RemoteSubscription,
 ) -> phoenix_db::federation_subscriptions::RemoteNotification {
-    let request = SubscriptionRequest {
-        caller_instance_id: a.state.db.instance_id().await.unwrap(),
-        reference: remote.reference.clone(),
-        subscription_id: remote.subscription_id,
-        operation: SubscriptionOperation::Replay {
-            after: remote.admitted_cursor,
-        },
-    };
-    let response = b
-        .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/replay"))
-        .bearer_auth(peer.bearer_credential.expose())
-        .json(&request)
-        .send()
-        .await
-        .unwrap();
-    let status = response.status();
-    let body = response.bytes().await.unwrap();
-    assert!(
-        status.is_success(),
-        "subscription replay failed with {status}: {}",
-        String::from_utf8_lossy(&body)
-    );
-    let response: SubscriptionResponse = serde_json::from_slice(&body).unwrap();
-    let SubscriptionResult::Replay {
-        replay: SubscriptionReplay::Facts { events },
-    } = response.result
-    else {
+    let SubscriptionEventReplay::Facts { events } = peer_replay(a, b, peer, remote).await else {
         panic!("nonempty terminal replay required")
     };
     assert_eq!(events.len(), 1);
     a.state
         .db
-        .stage_remote_replay(remote, &SubscriptionReplay::Facts { events })
+        .stage_remote_replay(remote, &SubscriptionEventReplay::Facts { events })
         .await
         .unwrap();
     let pending = a
@@ -792,29 +900,8 @@ async fn actual_close_after_source_authorization_suppresses_unadmitted_fact() {
         .request_remote_notification_authorization(&remote, &pending.admission_id)
         .await
         .unwrap();
-    let authorization = SubscriptionRequest {
-        caller_instance_id: a.state.db.instance_id().await.unwrap(),
-        reference: remote.reference.clone(),
-        subscription_id: remote.subscription_id,
-        operation: SubscriptionOperation::Authorize {
-            delivery: pending.content.clone(),
-        },
-    };
-    let response: SubscriptionResponse = b
-        .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/authorize"))
-        .bearer_auth(peer.bearer_credential.expose())
-        .json(&authorization)
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    let SubscriptionResult::Authorization {
-        authorization: SubscriptionAuthorization::Authorized { authorization_id },
-        navigation: Some(navigation),
-    } = response.result
+    let (SubscriptionAuthorization::Authorized { authorization_id }, Some(navigation)) =
+        peer_authorize(&a, &b, &peer, &remote, pending.content.clone()).await
     else {
         panic!("source authorization with navigation required")
     };
@@ -1361,7 +1448,7 @@ async fn source_and_coordinator_continuation_preserve_exact_fact_and_follow_curr
         .await
         .unwrap();
     assert!(
-        matches!(&history[0].content, SubscriptionDelivery::Fact { fact } if fact.source_transcript_id.as_str() == source.id)
+        matches!(&history[0].content, SubscriptionEventDelivery::Fact { fact } if fact.source_transcript_id.as_str() == source.id)
     );
     assert_eq!(
         sqlx::query_scalar::<_, String>(
@@ -1430,7 +1517,7 @@ async fn source_and_coordinator_continuation_preserve_exact_fact_and_follow_curr
         .await
         .unwrap();
     assert!(
-        matches!(&history[1].content, SubscriptionDelivery::Fact { fact } if fact.source_transcript_id.as_str() == successor.id)
+        matches!(&history[1].content, SubscriptionEventDelivery::Fact { fact } if fact.source_transcript_id.as_str() == successor.id)
     );
     a.stop().await;
     b.stop().await;
@@ -1513,15 +1600,23 @@ async fn subscription_peer_bearer_cannot_use_owner_routes_and_owner_password_can
     .subscription;
     commit_terminal(&b, &source, TerminalFactOutcome::Completed).await;
     let pending = stage_one(&a, &b, &peer, &remote).await;
-    let authorization = SubscriptionRequest {
+    let authorization = SubscriptionV2Request {
         caller_instance_id: a.state.db.instance_id().await.unwrap(),
         reference: remote.reference.clone(),
         subscription_id: remote.subscription_id,
-        operation: SubscriptionOperation::Authorize {
+        operation: SubscriptionV2Operation::Authorize {
             delivery: pending.content,
         },
     };
-    for operation in ["create", "replay", "authorize", "unsubscribe"] {
+    for operation in [
+        "create",
+        "replay",
+        "authorize",
+        "unsubscribe",
+        "v2/create",
+        "v2/replay",
+        "v2/authorize",
+    ] {
         let endpoint = b.endpoint(&format!("/api/federation/peer/subscriptions/{operation}"));
         let response = b
             .client
@@ -1671,7 +1766,7 @@ async fn revocation_during_saved_peer_create_ends_the_persisted_retry_identity()
                     let entered = entered.clone();
                     let release = release.clone();
                     async move {
-                        if request.uri().path() == "/api/federation/peer/subscriptions/create" {
+                        if request.uri().path() == "/api/federation/peer/subscriptions/v2/create" {
                             entered.notify_one();
                             tokio::time::timeout(
                                 std::time::Duration::from_secs(5),
@@ -1772,18 +1867,21 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
     .subscription;
     commit_terminal(&b, &source, TerminalFactOutcome::Completed).await;
     let pending = stage_one(&a, &b, &peer, &remote).await;
-    let request = SubscriptionRequest {
+    assert_eq!(remote.event_profile, EventProfile::TerminalAndWaitsV2);
+    let request = SubscriptionV2Request {
         caller_instance_id: a.state.db.instance_id().await.unwrap(),
         reference: remote.reference.clone(),
         subscription_id: remote.subscription_id,
-        operation: SubscriptionOperation::Authorize {
+        operation: SubscriptionV2Operation::Authorize {
             delivery: pending.content,
         },
     };
-    let authorized = request_peer(&resolved(&peer), &request).await.unwrap();
+    let authorized = request_peer_profile(&resolved(&peer), remote.event_profile, &request)
+        .await
+        .unwrap();
     assert!(matches!(
-        authorized.result,
-        SubscriptionResult::Authorization {
+        authorized,
+        SubscriptionV2Result::Authorization {
             authorization: SubscriptionAuthorization::Authorized { .. },
             ..
         }
@@ -1795,7 +1893,7 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
         .unwrap();
     let response = b
         .client
-        .post(b.endpoint("/api/federation/peer/subscriptions/authorize"))
+        .post(b.endpoint("/api/federation/peer/subscriptions/v2/authorize"))
         .bearer_auth(peer.bearer_credential.expose())
         .json(&request)
         .send()
@@ -1803,7 +1901,7 @@ async fn revoked_bearer_cannot_recover_an_already_authorized_delivery_receipt_ov
         .unwrap();
     assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     assert!(matches!(
-        request_peer(&resolved(&peer), &request).await,
+        request_peer_profile(&resolved(&peer), remote.event_profile, &request).await,
         Err(crate::api::federation::FederationClientError::SubscriptionAuthenticationRejected)
     ));
     assert_eq!(
@@ -1964,12 +2062,13 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
             &authority,
             remote.subscription_id,
             &source.product_conversation_id,
+            remote.event_profile,
             SubscriptionCursor::START,
             failed_at_us,
         )
         .await
         .unwrap();
-    let SubscriptionReplay::Gap { gap } = &expired else {
+    let SubscriptionEventReplay::Gap { gap } = &expired else {
         panic!("disconnected-age failure must replay an explicit gap")
     };
     assert_eq!(gap.failed_at_us, failed_at_us);
@@ -1995,7 +2094,7 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
         .unwrap();
     assert_eq!(history.len(), 1);
     assert!(
-        matches!(&history[0].content, SubscriptionDelivery::Gap { gap } if gap.last_acknowledged == SubscriptionCursor::START && gap.last_produced.get() == 1 && gap.reason == GapReason::DisconnectedAge && matches!(gap.snapshot.state, SubscriptionCurrentState::Terminal { outcome: TerminalFactOutcome::Completed }))
+        matches!(&history[0].content, SubscriptionEventDelivery::Gap { gap } if gap.last_acknowledged == SubscriptionCursor::START && gap.last_produced.get() == 1 && gap.reason == GapReason::DisconnectedAge && matches!(gap.snapshot.state, SubscriptionCurrentState::Terminal { outcome: TerminalFactOutcome::Completed }))
     );
     let coordinator = a
         .state

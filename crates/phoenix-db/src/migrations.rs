@@ -45,6 +45,9 @@ mod conversation_tools_tests;
 #[cfg(test)]
 mod retry_tmux_dispatch_tests;
 
+#[cfg(test)]
+mod federated_watch_wait_events_tests;
+
 struct Migration {
     version: u32,
     name: &'static str,
@@ -1061,6 +1064,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 202,
         name: "subagent_successor_parent_access",
         sql: include_str!("migrations/subagent_successor_parent_access.sql"),
+    },
+    Migration {
+        version: 203,
+        name: "federated_watch_wait_events",
+        sql: include_str!("migrations/federated_watch_wait_events.sql"),
     },
 ];
 
@@ -12708,14 +12716,15 @@ async fn apply_migration_body(
             .await?;
         }
     }
-    if migration.version == 150 {
+    if matches!(migration.version, 150 | 203) {
         let violating_table: Option<String> =
             sqlx::query_scalar("SELECT \"table\" FROM pragma_foreign_key_check LIMIT 1")
                 .fetch_optional(&mut **tx)
                 .await?;
         if let Some(table) = violating_table {
             return Err(DbError::Serialization(format!(
-                "migration 150 left a foreign-key violation in {table}"
+                "migration {} left a foreign-key violation in {table}",
+                migration.version
             )));
         }
     }
@@ -17275,6 +17284,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (203, "federated_watch_wait_events"),
         (202, "subagent_successor_parent_access"),
         (201, "conversation_access_plan"),
         (200, "retire_suggest_capability"),

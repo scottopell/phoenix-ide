@@ -1,13 +1,12 @@
 use super::{
-    cursor, invalid, replay_batch_sql, uuid, Database, DbResult, FederatedTerminalFact, GapReason,
-    InstanceId, ProductConversationId, RemoteSubscription, Row, Serialize, Sqlite,
-    SubscriptionCurrentState, SubscriptionCursor, SubscriptionDelivery, SubscriptionEnd,
-    SubscriptionGap, SubscriptionReference, SubscriptionReplay, SubscriptionSnapshot,
-    TerminalFactOccurrence, TerminalFactOccurrenceKind, TerminalFactOutcome, Transaction,
-    TranscriptConversationId, Uuid, REPLAY_BATCH,
+    cursor, event_body, invalid, replay_batch_sql, uuid, Database, DbResult, GapReason, InstanceId,
+    ProductConversationId, RemoteSubscription, Row, Serialize, Sqlite, SubscriptionCurrentState,
+    SubscriptionCursor, SubscriptionEnd, SubscriptionEvent, SubscriptionEventDelivery,
+    SubscriptionEventReplay, SubscriptionGap, SubscriptionReference, SubscriptionSnapshot,
+    TerminalFactOutcome, Transaction, TranscriptConversationId, Uuid, REPLAY_BATCH,
 };
 
-pub type RemoteNotificationContent = SubscriptionDelivery;
+pub type RemoteNotificationContent = SubscriptionEventDelivery;
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 #[derive(schemars::JsonSchema)]
@@ -77,10 +76,10 @@ impl Database {
     pub async fn stage_remote_replay(
         &self,
         remote: &RemoteSubscription,
-        replay: &SubscriptionReplay,
+        replay: &SubscriptionEventReplay,
     ) -> DbResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current = sqlx::query("SELECT admitted_cursor,state FROM federation_remote_subscriptions WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3")
+        let current = sqlx::query("SELECT admitted_cursor,state,event_profile FROM federation_remote_subscriptions WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND product_id = ?3")
             .bind(remote.reference.instance_id.to_string()).bind(remote.subscription_id.to_string()).bind(remote.reference.product_conversation_id.as_str()).fetch_optional(&mut *tx).await?;
         let Some(current) = current else {
             return Err(invalid("remote subscription cursor or lifecycle changed"));
@@ -88,9 +87,12 @@ impl Database {
         if current.try_get::<i64, _>("admitted_cursor")? != remote.admitted_cursor.get() {
             return Err(invalid("remote subscription cursor changed"));
         }
+        if super::profile(current.try_get("event_profile")?)? != remote.event_profile {
+            return Err(invalid("remote subscription event profile changed"));
+        }
         let state: &str = current.try_get("state")?;
         match replay {
-            SubscriptionReplay::Facts { events } => {
+            SubscriptionEventReplay::Facts { events } => {
                 if state != "active" {
                     return Err(invalid("remote subscription lifecycle changed"));
                 }
@@ -99,18 +101,22 @@ impl Database {
                 }
                 let mut after = remote.admitted_cursor.get();
                 for fact in events {
+                    let stored = fact.body.stored();
                     if fact.sequence.get()
                         != after
                             .checked_add(1)
                             .ok_or_else(|| invalid("cursor overflow"))?
                         || fact.occurred_at_us < 0
                         || fact.source_transcript_id.as_str().len() > 1024
-                        || fact.occurrence.id.is_empty()
-                        || fact.occurrence.id.len() > 1024
+                        || stored.occurrence_id.is_empty()
+                        || stored.occurrence_id.len() > 1024
                     {
                         return Err(invalid("invalid fact order or bounds"));
                     }
-                    let generation = i64::try_from(fact.occurrence.generation)
+                    if !remote.event_profile.admits(&fact.body) {
+                        return Err(invalid("event class is outside the subscription profile"));
+                    }
+                    let generation = i64::try_from(stored.generation)
                         .map_err(|_| invalid("invalid fact order or bounds"))?;
                     let admission_id = format!(
                         "federation:{}:fact:{}",
@@ -126,23 +132,19 @@ impl Database {
                     )
                     .await?;
                     sqlx::query("INSERT INTO federation_received_facts(admission_id,destination_instance_id,event_id,occurrence_kind,occurrence_id,occurrence_generation,source_transcript_id,outcome,occurred_at_us) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9) ON CONFLICT(admission_id) DO NOTHING")
-                        .bind(&admission_id).bind(remote.reference.instance_id.to_string()).bind(fact.event_id.to_string()).bind(fact.occurrence.kind.as_str()).bind(&fact.occurrence.id).bind(generation).bind(fact.source_transcript_id.as_str()).bind(fact.outcome.as_str()).bind(fact.occurred_at_us).execute(&mut *tx).await?;
-                    let stored = sqlx::query("SELECT occurrence_kind,occurrence_id,occurrence_generation,source_transcript_id,outcome,occurred_at_us FROM federation_received_facts WHERE admission_id = ?1").bind(admission_id).fetch_one(&mut *tx).await?;
-                    if stored.try_get::<String, _>("occurrence_kind")?
-                        != fact.occurrence.kind.as_str()
-                        || stored.try_get::<String, _>("occurrence_id")? != fact.occurrence.id
-                        || stored.try_get::<i64, _>("occurrence_generation")? != generation
-                        || stored.try_get::<String, _>("source_transcript_id")?
+                        .bind(&admission_id).bind(remote.reference.instance_id.to_string()).bind(fact.event_id.to_string()).bind(stored.occurrence_kind).bind(stored.occurrence_id).bind(generation).bind(fact.source_transcript_id.as_str()).bind(stored.outcome).bind(fact.occurred_at_us).execute(&mut *tx).await?;
+                    let persisted = sqlx::query("SELECT occurrence_kind,occurrence_id,occurrence_generation,source_transcript_id,outcome,occurred_at_us FROM federation_received_facts WHERE admission_id = ?1").bind(&admission_id).fetch_one(&mut *tx).await?;
+                    if event_body(&persisted, "occurrence_generation")? != fact.body
+                        || persisted.try_get::<String, _>("source_transcript_id")?
                             != fact.source_transcript_id.as_str()
-                        || stored.try_get::<String, _>("outcome")? != fact.outcome.as_str()
-                        || stored.try_get::<i64, _>("occurred_at_us")? != fact.occurred_at_us
+                        || persisted.try_get::<i64, _>("occurred_at_us")? != fact.occurred_at_us
                     {
                         return Err(invalid("event identity changed payload"));
                     }
                     after = fact.sequence.get();
                 }
             }
-            SubscriptionReplay::Gap { gap } => {
+            SubscriptionEventReplay::Gap { gap } => {
                 if !matches!(state, "active" | "failed_gap")
                     || remote.admitted_cursor < gap.last_acknowledged
                     || remote.admitted_cursor > gap.last_produced
@@ -180,7 +182,7 @@ impl Database {
                 sqlx::query("UPDATE federation_remote_subscriptions SET state = 'failed_gap' WHERE destination_instance_id = ?1 AND subscription_id = ?2 AND state = 'active'")
                     .bind(remote.reference.instance_id.to_string()).bind(remote.subscription_id.to_string()).execute(&mut *tx).await?;
             }
-            SubscriptionReplay::Ended { reason } => {
+            SubscriptionEventReplay::Ended { reason } => {
                 let state = match reason {
                     SubscriptionEnd::Unsubscribed => "unsubscribed",
                     SubscriptionEnd::Revoked => "revoked",
@@ -229,26 +231,15 @@ pub(super) fn decode_notification(row: &sqlx::sqlite::SqliteRow) -> DbResult<Rem
     let kind: &str = row.try_get("kind")?;
     let content = if kind == "fact" {
         RemoteNotificationContent::Fact {
-            fact: FederatedTerminalFact {
+            fact: SubscriptionEvent {
                 event_id: uuid(row.try_get("event_id")?)?,
                 sequence: cursor(row.try_get("through_cursor")?)?,
-                occurrence: TerminalFactOccurrence::new(
-                    TerminalFactOccurrenceKind::try_from(
-                        row.try_get::<&str, _>("occurrence_kind")?,
-                    )
-                    .map_err(invalid)?,
-                    row.try_get::<String, _>("occurrence_id")?,
-                    u64::try_from(row.try_get::<i64, _>("occurrence_generation")?)
-                        .map_err(|_| invalid("negative terminal occurrence generation"))?,
-                )
-                .map_err(invalid)?,
                 source_transcript_id: TranscriptConversationId::parse(
                     row.try_get::<String, _>("fact_transcript")?,
                 )
                 .map_err(|error| invalid(&error.to_string()))?,
-                outcome: TerminalFactOutcome::try_from(row.try_get::<&str, _>("outcome")?)
-                    .map_err(invalid)?,
                 occurred_at_us: row.try_get("occurred_at_us")?,
+                body: event_body(row, "occurrence_generation")?,
             },
         }
     } else {

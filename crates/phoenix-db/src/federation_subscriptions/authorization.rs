@@ -1,9 +1,9 @@
 use super::{
-    end, federation_send_enrollment_id_tx, invalid, release_terminal_evidence_tx, uuid, Database,
-    DbResult, FederatedTerminalFact, FederationSendAuthority, ProductConversationId,
+    end, federation_send_enrollment_id_tx, invalid, release_terminal_evidence_tx, require_profile,
+    uuid, Database, DbResult, EventProfile, FederationSendAuthority, ProductConversationId,
     RemoteSubscription, Row, Sqlite, SubscriptionAuthorization, SubscriptionCurrentState,
-    SubscriptionDelivery, SubscriptionEnd, SubscriptionGap, SubscriptionReference, Transaction,
-    Uuid,
+    SubscriptionEnd, SubscriptionEvent, SubscriptionEventDelivery, SubscriptionGap,
+    SubscriptionReference, Transaction, Uuid,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,16 +27,18 @@ impl Database {
         authority: &FederationSendAuthority,
         subscription: Uuid,
         product: &ProductConversationId,
-        delivery: &SubscriptionDelivery,
+        event_profile: EventProfile,
+        delivery: &SubscriptionEventDelivery,
         observed_at_us: i64,
     ) -> DbResult<SubscriptionAuthorization> {
         let (after, through) = delivery.bounds().map_err(invalid)?;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let enrollment_id = federation_send_enrollment_id_tx(&mut tx, authority).await?;
-        let row = sqlx::query("SELECT s.state, e.revoked_at_us, p.ordinary_lifecycle FROM federation_subscriptions s JOIN federation_enrollments e ON e.id = s.enrollment_id JOIN product_conversations p ON p.id = s.product_id WHERE s.id = ?1 AND s.enrollment_id = ?2 AND s.product_id = ?3")
+        let row = sqlx::query("SELECT s.state, s.event_profile, e.revoked_at_us, p.ordinary_lifecycle FROM federation_subscriptions s JOIN federation_enrollments e ON e.id = s.enrollment_id JOIN product_conversations p ON p.id = s.product_id WHERE s.id = ?1 AND s.enrollment_id = ?2 AND s.product_id = ?3")
             .bind(subscription.to_string()).bind(enrollment_id.to_string()).bind(product.as_str()).fetch_optional(&mut *tx).await?.ok_or_else(|| invalid("subscription binding unavailable"))?;
+        require_profile(row.try_get("event_profile")?, event_profile)?;
         let (kind, event, transcript, outcome, gap_reason, gap_failed_at) = match delivery {
-            SubscriptionDelivery::Fact { fact } => (
+            SubscriptionEventDelivery::Fact { fact } => (
                 "fact",
                 Some(fact.event_id.to_string()),
                 None,
@@ -44,7 +46,7 @@ impl Database {
                 None,
                 None,
             ),
-            SubscriptionDelivery::Gap { gap } => (
+            SubscriptionEventDelivery::Gap { gap } => (
                 "gap",
                 None,
                 Some(gap.snapshot.transcript_id.as_str()),
@@ -65,7 +67,7 @@ impl Database {
             });
         }
         if state == "failed_gap" {
-            if let SubscriptionDelivery::Fact { fact } = delivery {
+            if let SubscriptionEventDelivery::Fact { fact } = delivery {
                 let gap = sqlx::query(
                     "SELECT last_acknowledged, last_produced,
                             terminal_evidence_expires_at_us
@@ -108,12 +110,12 @@ impl Database {
                 return Err(invalid("authorized delivery identity changed"));
             }
             match delivery {
-                SubscriptionDelivery::Fact { fact } => {
+                SubscriptionEventDelivery::Fact { fact } => {
                     if !validate_fact_tx(&mut tx, subscription, fact).await? {
                         return Err(invalid("authorized fact identity changed"));
                     }
                 }
-                SubscriptionDelivery::Gap { gap } => {
+                SubscriptionEventDelivery::Gap { gap } => {
                     if !validate_gap_tx(&mut tx, subscription, gap).await? {
                         return Err(invalid("authorized gap identity changed"));
                     }
@@ -136,12 +138,12 @@ impl Database {
             return Ok(SubscriptionAuthorization::Rejected { reason });
         }
         match delivery {
-            SubscriptionDelivery::Fact { fact } => {
+            SubscriptionEventDelivery::Fact { fact } => {
                 if !validate_fact_tx(&mut tx, subscription, fact).await? {
                     return Ok(SubscriptionAuthorization::Refresh);
                 }
             }
-            SubscriptionDelivery::Gap { gap } => {
+            SubscriptionEventDelivery::Gap { gap } => {
                 if !validate_gap_tx(&mut tx, subscription, gap).await? {
                     return Ok(SubscriptionAuthorization::Refresh);
                 }
@@ -358,19 +360,20 @@ async fn validate_gap_tx(
 async fn validate_fact_tx(
     tx: &mut Transaction<'_, Sqlite>,
     subscription: Uuid,
-    fact: &FederatedTerminalFact,
+    fact: &SubscriptionEvent,
 ) -> DbResult<bool> {
-    let generation = i64::try_from(fact.occurrence.generation)
-        .map_err(|_| invalid("terminal fact occurrence generation overflow"))?;
+    let stored = fact.body.stored();
+    let generation = i64::try_from(stored.generation)
+        .map_err(|_| invalid("event occurrence generation overflow"))?;
     let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM federation_terminal_identities i JOIN federation_terminal_payloads p USING(event_id) JOIN federation_terminal_occurrences o ON o.occurrence_kind = i.occurrence_kind AND o.occurrence_id = i.occurrence_id AND o.generation = i.generation WHERE i.subscription_id = ?1 AND i.event_id = ?2 AND i.sequence = ?3 AND i.continuation_state = 'none' AND p.source_transcript_id = ?4 AND p.outcome = ?5 AND p.occurred_at_us = ?6 AND o.occurrence_kind = ?7 AND o.occurrence_id = ?8 AND o.generation = ?9)")
         .bind(subscription.to_string())
         .bind(fact.event_id.to_string())
         .bind(fact.sequence.get())
         .bind(fact.source_transcript_id.as_str())
-        .bind(fact.outcome.as_str())
+        .bind(stored.outcome)
         .bind(fact.occurred_at_us)
-        .bind(fact.occurrence.kind.as_str())
-        .bind(fact.occurrence.id.as_str())
+        .bind(stored.occurrence_kind)
+        .bind(stored.occurrence_id)
         .bind(generation)
         .fetch_one(&mut **tx)
         .await?;

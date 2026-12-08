@@ -739,6 +739,24 @@ pub(crate) fn create_router_with_inventory(
             )),
         )
         .route(
+            "/api/federation/peer/subscriptions/v2/create",
+            post(super::federation::subscriptions::create_v2).layer(DefaultBodyLimit::max(
+                super::federation::subscriptions::REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/federation/peer/subscriptions/v2/replay",
+            post(super::federation::subscriptions::replay_v2).layer(DefaultBodyLimit::max(
+                super::federation::subscriptions::REQUEST_BYTES,
+            )),
+        )
+        .route(
+            "/api/federation/peer/subscriptions/v2/authorize",
+            post(super::federation::subscriptions::authorize_v2).layer(DefaultBodyLimit::max(
+                super::federation::subscriptions::REQUEST_BYTES,
+            )),
+        )
+        .route(
             "/api/federation/peer/subscriptions/unsubscribe",
             post(super::federation::subscriptions::unsubscribe).layer(DefaultBodyLimit::max(
                 super::federation::subscriptions::REQUEST_BYTES,
