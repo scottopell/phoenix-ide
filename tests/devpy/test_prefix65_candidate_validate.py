@@ -72,14 +72,14 @@ class CandidatePrepareTests(unittest.TestCase):
         self.git = mock.start()
         self.addCleanup(mock.stop)
 
-    def prepare(self):
+    def prepare(self, **kwargs):
         (self.candidate / "manifest.json").write_text(json.dumps(self.manifest))
         (self.inputs / "manifest.json").write_text(json.dumps(self.exported))
-        candidate_validate.prepare(self.candidate, self.inputs, self.output)
+        candidate_validate.prepare(self.candidate, self.inputs, self.output, **kwargs)
 
-    def rejected(self, message):
+    def rejected(self, message, **kwargs):
         with self.assertRaisesRegex(RuntimeError, message):
-            self.prepare()
+            self.prepare(**kwargs)
         self.assertFalse(self.output.exists())
 
     def test_prepares_metadata_from_exact_candidate_and_prefix(self):
@@ -92,7 +92,7 @@ class CandidatePrepareTests(unittest.TestCase):
             "database_sha256": sha256(self.database),
             "fixture": self.rehearse.EXPECTED_FIXTURE,
         })
-        self.rehearse.registry.assert_called_once_with("HEAD")
+        self.rehearse.registry.assert_called_once_with("HEAD", expected_tip=201)
         self.assertEqual(self.git.call_args_list[0].args[0], ["git", "rev-parse", "HEAD"])
         self.assertEqual(self.git.call_args_list[1].args[0],
                          ["git", "show", "HEAD:crates/phoenix-ide/Cargo.toml"])
@@ -145,6 +145,40 @@ class CandidatePrepareTests(unittest.TestCase):
                 self.rehearse.registry.return_value = (ledger, "registry-source-hash")
                 self.rejected("exceeds the admitted migration interval")
 
+    def test_explicit_fixed_tips_bind_the_whole_ledger_and_source_hash(self):
+        for tip in (201, 202):
+            with self.subTest(tip=tip):
+                self.git.side_effect = [self.head, 'version = "0.1.0-test"']
+                ledger = self.ledger + ([(202, "migration_202")] if tip == 202 else [])
+                source_hash = f"complete-registry-source-hash-{tip}"
+                self.rehearse.registry.return_value = (ledger, source_hash)
+                self.prepare(expected_tip=tip)
+                self.rehearse.registry.assert_called_with("HEAD", expected_tip=tip)
+                metadata = json.loads(self.output.read_text())
+                self.assertEqual(metadata["ledger"], [list(row) for row in ledger])
+                self.assertEqual(metadata["registry_source_sha256"], source_hash)
+
+    def test_second_assertion_rejects_wrong_tips_gaps_duplicates_and_order(self):
+        for tip in (201, 202):
+            exact = self.ledger + ([(202, "migration_202")] if tip == 202 else [])
+            malformed = [exact[:-1], exact + [(tip + 1, "unexpected")],
+                         exact + [exact[-1]], exact[1:],
+                         [row for row in exact if row[0] != 100],
+                         exact[:1] + [exact[2], exact[1]] + exact[3:]]
+            malformed.extend(sorted(exact + [(gap, "unexpected")]) for gap in (99, 154, 157))
+            for ledger in malformed:
+                with self.subTest(tip=tip, versions=[v for v, _ in ledger]):
+                    self.git.side_effect = [self.head, 'version = "0.1.0-test"']
+                    self.rehearse.registry.return_value = (ledger, "registry-source-hash")
+                    self.rejected("exceeds the admitted migration interval", expected_tip=tip)
+
+    def test_refuses_nonfixed_tips_before_source_or_binary_access(self):
+        for tip in (65, 200, 203, 0, -1, "202", True, None):
+            with self.subTest(tip=tip):
+                self.rejected("fixed 201 or 202 contract", expected_tip=tip)
+                self.git.assert_not_called()
+                self.rehearse.registry.assert_not_called()
+
     def test_rejects_wrong_export_manifest_format_or_synthetic_claim(self):
         for field, value in (("format", "other-format"), ("synthetic_fixture", False),
                              ("synthetic_fixture", 1)):
@@ -172,6 +206,57 @@ class CandidatePrepareTests(unittest.TestCase):
             db.commit()
         self.exported["database"]["sha256"] = sha256(self.database)
         self.rejected("input database is not the exact schema-65 prefix")
+
+
+class CandidateRecipeTests(unittest.TestCase):
+    def test_prepare_cli_defaults_to_frozen201_and_accepts_only_fixed_tips(self):
+        for option, tip in (([], 201), (["--expected-tip", "201"], 201),
+                            (["--expected-tip", "202"], 202)):
+            with self.subTest(option=option), patch.object(candidate_validate, "prepare") as prepare:
+                candidate_validate.main(["prepare", "candidate", "inputs", "output", *option])
+                prepare.assert_called_once_with(Path("candidate").resolve(), Path("inputs").resolve(),
+                                                Path("output").resolve(), expected_tip=tip)
+        for invalid in ("200", "203", "HEAD", "", "0202.0"):
+            with self.subTest(invalid=invalid), patch.object(candidate_validate, "prepare") as prepare:
+                with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+                    candidate_validate.main(["prepare", "candidate", "inputs", "output",
+                                             "--expected-tip", invalid])
+                prepare.assert_not_called()
+
+    def test_guest_cli_does_not_offer_source_contract_override(self):
+        with patch.object(candidate_validate, "guest") as guest:
+            candidate_validate.main(["guest", "metadata", "database"])
+            guest.assert_called_once_with(Path("metadata"), Path("database"))
+            guest.reset_mock()
+            with self.assertRaises(SystemExit), patch("sys.stderr", io.StringIO()):
+                candidate_validate.main(["guest", "metadata", "database", "--expected-tip", "202"])
+            guest.assert_not_called()
+
+    def test_shell_env_contract_is_fixed_and_passed_to_prepare(self):
+        script = (FIXTURES / "kvm_cpu_probe.sh").read_text()
+        self.assertIn('expected_tip=${PHOENIX_BASELINE_EXPECTED_TIP-201}', script)
+        self.assertIn('201|202) ;;', script)
+        self.assertIn('guest_candidate_validate.py" prepare "$candidate_dir" "$input_dir" '
+                      '"$tmp/candidate-metadata.json" --expected-tip "$expected_tip"', script)
+        # No arguments: even a valid tip cannot get past usage to provisioning.
+        for value in (None, "201", "202", "", "203", "HEAD", "201 202"):
+            with self.subTest(value=value):
+                env = os.environ.copy()
+                env.pop("PHOENIX_BASELINE_EXPECTED_TIP", None)
+                if value is not None:
+                    env["PHOENIX_BASELINE_EXPECTED_TIP"] = value
+                result = subprocess.run(["bash", str(FIXTURES / "kvm_cpu_probe.sh")],
+                                        env=env, capture_output=True, text=True, timeout=5)
+                self.assertEqual(result.returncode, 2)
+                self.assertEqual("PHOENIX_BASELINE_EXPECTED_TIP must be 201 or 202" in result.stderr,
+                                 value not in (None, "201", "202"))
+
+    def test_workflow_explicitly_selects_current_source202_only_for_probe(self):
+        workflow = (FIXTURES.parents[2] / ".github/workflows/qualify-linux-baseline.yml").read_text()
+        self.assertEqual(workflow.count("PHOENIX_BASELINE_EXPECTED_TIP:"), 1)
+        probe = workflow.split("- name: Verify baseline candidate migration", 1)[1].split("- name:", 1)[0]
+        self.assertIn("PHOENIX_BASELINE_EXPECTED_TIP: '202'", probe)
+        self.assertIn("kvm_cpu_probe.sh", probe)
 
 
 class CandidateGuestTests(unittest.TestCase):

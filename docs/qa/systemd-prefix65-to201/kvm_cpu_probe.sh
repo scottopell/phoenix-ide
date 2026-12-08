@@ -19,12 +19,19 @@ IMAGE_URL and IMAGE_SHA256 may instead be supplied in the environment.
 Optional PHOENIX_BASELINE_CANDIDATE_DIR admits a build_baseline_candidate.sh
 artifact directory for migrate-only validation after the expected rc38 SIGILL.
 That mode also requires INPUT_DIR/manifest.json from rehearse.py guest export.
+PHOENIX_BASELINE_EXPECTED_TIP selects the fixed 201 (default) or 202 source contract.
 Only reduced metadata and allowlisted files enter the networkless guest.
 This is a destructive-capability guest probe, admitted only on GitHub-hosted
 Ubuntu 24 or 26 x86_64 runners with KVM; it never falls back to software emulation.
 EOF
   exit 2
 }
+
+expected_tip=${PHOENIX_BASELINE_EXPECTED_TIP-201}
+case "$expected_tip" in
+  201|202) ;;
+  *) echo 'PHOENIX_BASELINE_EXPECTED_TIP must be 201 or 202' >&2; exit 2 ;;
+esac
 
 [[ $EUID -ne 0 ]] || { echo 'Run as the runner user, not sudo/root.' >&2; exit 2; }
 [[ $# -ge 2 ]] || usage
@@ -165,7 +172,7 @@ candidate_payload=()
 if [[ -n "$candidate_dir" ]]; then
   candidate_dir=$(cd -- "$candidate_dir" && pwd -P)
   script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd -P)
-  python3 "$script_dir/guest_candidate_validate.py" prepare "$candidate_dir" "$input_dir" "$tmp/candidate-metadata.json"
+  python3 "$script_dir/guest_candidate_validate.py" prepare "$candidate_dir" "$input_dir" "$tmp/candidate-metadata.json" --expected-tip "$expected_tip"
   install -m 700 "$candidate_dir/phoenix_ide-x86_64-unknown-linux-musl" "$tmp/phoenix_ide-x86_64-unknown-linux-musl"
   for name in guest_candidate_validate.py fixture65.py fixture65_close.py; do
     install -m 600 "$script_dir/$name" "$tmp/$name"

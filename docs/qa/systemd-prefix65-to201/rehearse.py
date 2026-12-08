@@ -106,7 +106,15 @@ def assert_identity(binary: Path, env: dict[str, str], expected: dict[str, str])
     return identity_text
 
 
-def registry(commit: str) -> tuple[list[tuple[int, str]], str]:
+def registry(commit: str, *, expected_tip: int | None = None) -> tuple[list[tuple[int, str]], str]:
+    """Check an exact sequence; source candidates must explicitly pin a different tip."""
+    historical_tip = {OLD_COMMIT: 65, NEW_COMMIT: 201}.get(commit)
+    if expected_tip is None:
+        expected_tip = historical_tip if historical_tip is not None else 201
+    if historical_tip is not None and expected_tip != historical_tip:
+        raise RuntimeError("expected tip differs from pinned historical registry")
+    if type(expected_tip) is not int or (historical_tip is None and expected_tip not in (201, 202)):
+        raise RuntimeError("source expected tip must be the fixed 201 or 202 contract")
     source = subprocess.run(
         ["git", "show", f"{commit}:crates/phoenix-db/src/migrations.rs"],
         cwd=Path(__file__).resolve().parents[3], check=True, capture_output=True, timeout=30,
@@ -120,9 +128,9 @@ def registry(commit: str) -> tuple[list[tuple[int, str]], str]:
     entries = [(int(v), n.decode()) for v, n in re.findall(
         rb'version:\s*(\d+),\s*name:\s*"([^"]+)"', body[1]
     )]
-    expected = list(range(1, 66)) if commit == OLD_COMMIT else [v for v in range(1, 202) if v not in MISSING_VERSIONS]
+    expected = [v for v in range(1, expected_tip + 1) if v not in MISSING_VERSIONS]
     if [v for v, _ in entries] != expected:
-        raise RuntimeError("unexpected source registry versions")
+        raise RuntimeError(f"unexpected source registry versions (expected exact tip {expected_tip})")
     return entries, digest
 
 

@@ -2,6 +2,7 @@
 """Host metadata reduction and offline, Python 3.10-compatible guest validation."""
 from __future__ import annotations
 
+import argparse
 from contextlib import closing
 import hashlib
 import json
@@ -10,7 +11,6 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
-import sys
 
 ASSET = "phoenix_ide-x86_64-unknown-linux-musl"
 TARGET = "x86_64-unknown-linux-musl"
@@ -29,7 +29,9 @@ def digest(path: Path) -> str:
     return value.hexdigest()
 
 
-def prepare(candidate: Path, inputs: Path, output: Path) -> None:
+def prepare(candidate: Path, inputs: Path, output: Path, *, expected_tip: int = 201) -> None:
+    require(type(expected_tip) is int and expected_tip in (201, 202),
+            "expected tip must be the fixed 201 or 202 contract")
     # rehearse uses datetime.UTC; import it only on the host, never in the guest.
     import rehearse
 
@@ -50,9 +52,8 @@ def prepare(candidate: Path, inputs: Path, output: Path) -> None:
             "candidate identity differs from full source SHA/version")
     binary_hash = digest(candidate / ASSET)
     require(binary_hash == manifest["sha256"][ASSET], "candidate binary hash mismatch")
-    ledger, registry_hash = rehearse.registry("HEAD")
-    # Do not turn this fixed prefix-65-to-201 experiment into a moving interval.
-    require([v for v, _ in ledger] == [v for v in range(1, 202) if v not in {99, 154, 157}],
+    ledger, registry_hash = rehearse.registry("HEAD", expected_tip=expected_tip)
+    require([v for v, _ in ledger] == [v for v in range(1, expected_tip + 1) if v not in {99, 154, 157}],
             "candidate registry exceeds the admitted migration interval")
     exported = json.loads((inputs / "manifest.json").read_text())
     require(exported["format"] == "phoenix-prefix65-guest-input-v1" and exported["synthetic_fixture"] is True,
@@ -124,10 +125,24 @@ def guest(metadata_path: Path, db_path: Path) -> None:
     print("BASELINE_CANDIDATE_MIGRATION=VERIFIED", flush=True)
 
 
-if __name__ == "__main__":
-    if len(sys.argv) == 5 and sys.argv[1] == "prepare":
-        prepare(*(Path(arg).resolve() for arg in sys.argv[2:]))
-    elif len(sys.argv) == 4 and sys.argv[1] == "guest":
-        guest(Path(sys.argv[2]), Path(sys.argv[3]))
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    host = commands.add_parser("prepare")
+    host.add_argument("candidate", type=Path)
+    host.add_argument("inputs", type=Path)
+    host.add_argument("output", type=Path)
+    host.add_argument("--expected-tip", type=int, choices=(201, 202), default=201)
+    probe = commands.add_parser("guest")
+    probe.add_argument("metadata", type=Path)
+    probe.add_argument("database", type=Path)
+    args = parser.parse_args(argv)
+    if args.command == "prepare":
+        prepare(args.candidate.resolve(), args.inputs.resolve(), args.output.resolve(),
+                expected_tip=args.expected_tip)
     else:
-        raise SystemExit("usage: guest_candidate_validate.py prepare CANDIDATE INPUTS OUTPUT | guest METADATA DB")
+        guest(args.metadata, args.database)
+
+
+if __name__ == "__main__":
+    main()
