@@ -45,6 +45,9 @@ mod conversation_tools_tests;
 #[cfg(test)]
 mod retry_tmux_dispatch_tests;
 
+#[cfg(test)]
+mod federated_watch_wait_events_tests;
+
 struct Migration {
     version: u32,
     name: &'static str,
