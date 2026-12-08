@@ -1253,6 +1253,26 @@ pub struct AccessPlanStatusApi {
     pub credential_status: CredentialStatusApi,
 }
 
+/// Outcome of `POST /api/access-plans/{plan}/connectivity-check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[serde(rename_all = "snake_case")]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub enum ConnectivityCheckStatus {
+    Reachable,
+    Unreachable,
+    /// The plan declares no connectivity probe.
+    NotConfigured,
+}
+
+/// Response of `POST /api/access-plans/{plan}/connectivity-check`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, ts_rs::TS)]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub struct ConnectivityCheckResponse {
+    pub status: ConnectivityCheckStatus,
+    /// User-facing explanation; present only when `status` is `unreachable`.
+    pub message: Option<String>,
+}
+
 /// Response containing the current system prompt for a conversation
 #[derive(Debug, Serialize)]
 pub struct SystemPromptResponse {
