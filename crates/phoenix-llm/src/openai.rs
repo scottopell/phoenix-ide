@@ -3634,14 +3634,11 @@ pub async fn complete_streaming_chat(
 
     validate_chat_replay(request, request_name.as_str())?;
     let url = resolve_chat_endpoint(base_url_override);
-    let route = ChatRoute::for_model(spec, base_url_override);
-    let mut chat_request =
-        translate_to_chat_request_with_route(request_name.as_str(), request, route);
-    chat_request.reasoning = streaming_chat_reasoning_control(route, request.effective_effort)?;
-    chat_request.stream = Some(true);
-    chat_request.stream_options = Some(ChatStreamOptions {
-        include_usage: true,
-    });
+    let mut chat_request = streaming_chat_request(
+        request_name.as_str(),
+        request,
+        ChatRoute::for_model(spec, base_url_override),
+    )?;
     if !request_tags.is_empty() {
         chat_request.tags = Some(request_tags.clone());
     }
@@ -3985,6 +3982,20 @@ fn translate_to_chat_request_with_route(
         parallel_tool_calls: if has_tools { Some(true) } else { None },
         tags: None,
     }
+}
+
+fn streaming_chat_request(
+    api_name: &str,
+    request: &LlmRequest,
+    route: ChatRoute,
+) -> Result<ChatCompletionsRequest, LlmError> {
+    let mut chat_request = translate_to_chat_request_with_route(api_name, request, route);
+    chat_request.reasoning = streaming_chat_reasoning_control(route, request.effective_effort)?;
+    chat_request.stream = Some(true);
+    chat_request.stream_options = Some(ChatStreamOptions {
+        include_usage: true,
+    });
+    Ok(chat_request)
 }
 
 /// A tool result projected onto a route: the tool-role message content, plus
@@ -4395,18 +4406,23 @@ impl ChatStreamAccumulator {
                     "dropping message-level Gemini thought_signature — Phoenix replays signatures only on tool calls"
                 );
             }
-            let visible_content = if is_thought {
-                if let Some(thought) = choice.delta.content.filter(|text| !text.is_empty()) {
+            let (visible_content, visible_refusal) = if is_thought {
+                let bytes = [&choice.delta.content, &choice.delta.refusal]
+                    .into_iter()
+                    .flatten()
+                    .map(String::len)
+                    .sum::<usize>();
+                if bytes > 0 {
                     tracing::debug!(
-                        bytes = thought.len(),
+                        bytes,
                         "dropping Gemini thought summary — reasoning display is unsupported"
                     );
                     self.telemetry
                         .record_generation_event_at(now, GenerationKind::Reasoning);
                 }
-                None
+                (None, None)
             } else {
-                choice.delta.content
+                (choice.delta.content, choice.delta.refusal)
             };
             if let Some(reason) = choice.finish_reason.as_deref() {
                 self.terminal_finish_seen = true;
@@ -4435,7 +4451,7 @@ impl ChatStreamAccumulator {
             }
             for (kind, delta) in [
                 (ChatVisibleKind::Content, visible_content),
-                (ChatVisibleKind::Refusal, choice.delta.refusal),
+                (ChatVisibleKind::Refusal, visible_refusal),
             ] {
                 let Some(delta) = delta.filter(|delta| !delta.is_empty()) else {
                     continue;
@@ -9519,9 +9535,13 @@ mod tests {
     }
 
     fn streaming_chat_wire(request: &LlmRequest, route: ChatRoute) -> serde_json::Value {
-        let mut chat = translate_to_chat_request_with_route("google/gemini-4-neon", request, route);
-        chat.reasoning = streaming_chat_reasoning_control(route, request.effective_effort).unwrap();
-        serde_json::to_value(chat).unwrap()
+        let wire = serde_json::to_value(
+            streaming_chat_request("google/gemini-4-neon", request, route).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wire["stream"], true);
+        assert_eq!(wire["stream_options"]["include_usage"], true);
+        wire
     }
 
     #[test]
@@ -9604,11 +9624,12 @@ mod tests {
             ModelEffort::Xhigh,
             ModelEffort::Max,
         ] {
-            let error = streaming_chat_reasoning_control(
-                ChatRoute::GeminiGateway,
-                phoenix_core::domain::llm_types::EffectiveEffort::explicit(effort),
-            )
-            .unwrap_err();
+            let mut request = empty_request();
+            request.effective_effort =
+                phoenix_core::domain::llm_types::EffectiveEffort::explicit(effort);
+            let error =
+                streaming_chat_request("google/gemini-4-neon", &request, ChatRoute::GeminiGateway)
+                    .unwrap_err();
             assert_eq!(
                 error.kind,
                 crate::LlmErrorKind::InvalidRequest,
@@ -9689,6 +9710,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         for event in [
             gemini_thought_chunk(GEMINI_THOUGHTS[0]),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"refusal":"PRIVATE-THOUGHT-REFUSAL","extra_content":{"google":{"thought":true}}}}]}).to_string(),
             serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}).to_string(),
         ] {
             acc.process_event(&event, &tx).await.unwrap();

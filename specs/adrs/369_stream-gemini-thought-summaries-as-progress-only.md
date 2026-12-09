@@ -67,6 +67,11 @@ stays a separate decision.
 - **Negative:** Gemini pays to generate summaries that nobody sees.
 - **Negative:** the absolute attempt deadline (REQ-LLM-011) still bounds a turn.
   Summaries prevent idle disconnects, not deadline expiry.
+- **Negative:** `ChatRoute::GeminiGateway` covers every non-Google endpoint
+  configured for a built-in Gemini model. An endpoint that silently drops
+  `extra_body` loses the effort selection, and one that rejects it fails every
+  streaming Gemini turn. The route already assumes gateway behavior for tool
+  signatures and tool-result images.
 - **Neutral:** Google's own endpoint keeps the silent-thinking behavior until it
   is probed.
 

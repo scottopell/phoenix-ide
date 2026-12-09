@@ -561,15 +561,17 @@ rule GeminiThoughtDeltaOmitted {
 
     requires: stream.status = accumulating
 
-    ensures: stream.provider_event_count = stream.provider_event_count + 1
-    ensures:
-        if bytes > 0:
-            stream.generation_event_count = stream.generation_event_count + 1
     ensures: stream.text = stream.text
     ensures: ChatPrivateReasoningOmission.created(
         bytes: bytes,
         logged: true
     )
+
+    @guidance
+        -- The same SSE event is also a ChatStreamEventReceived with
+        -- generation_kind = reasoning when bytes > 0, so it counts once as
+        -- provider progress through ChatStreamEventObserved. Both the content
+        -- and any refusal text of a flagged delta are omitted.
 }
 
 rule ChatStreamCompleted {
