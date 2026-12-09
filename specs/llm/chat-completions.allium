@@ -34,6 +34,8 @@ enum ChatFinishReason { stop | tool_calls | length | content_filter | other }
 enum ChatMessageRole { system | user | assistant | tool }
 enum ChatContentKind { text | image_url }
 enum ChatToolResultImageSupport { tool_message | following_user_message | unsupported }
+enum ChatThoughtSummarySupport { flagged_thought_deltas | unsupported }
+enum GeminiThinkingLevel { LOW | MEDIUM | HIGH }
 
 ------------------------------------------------------------
 -- Value Types
@@ -50,6 +52,11 @@ value ChatToolCall {
     id: String
     name: String
     arguments: String
+}
+
+value GoogleThinkingConfig {
+    include_thoughts: Boolean
+    thinking_level: GeminiThinkingLevel?
 }
 
 ------------------------------------------------------------
@@ -75,6 +82,7 @@ entity ChatRequest {
     tool_count: Integer
     tool_choice: ChatToolChoice
     reasoning_effort: String?
+    google_thinking: GoogleThinkingConfig?
 }
 
 entity ChatToolChoice {
@@ -215,6 +223,20 @@ contract ChatToolContinuation {
         -- proof of that protocol and never becomes visible answer text.
         -- A provider requiring private reasoning echo needs its own explicit
         -- continuation capability contract; do not infer it from Chat compatibility.
+
+    @invariant GeminiThoughtSummariesAreProgressOnly
+        -- Built-in Google models on a configured endpoint other than Google's
+        -- own (thought_support = flagged_thought_deltas) stream thought
+        -- summaries in delta.content marked extra_content.google.thought = true
+        -- when the streaming request carries
+        -- extra_body.google.thinking_config.include_thoughts = true. Such a
+        -- request never also carries reasoning_effort; Gemini rejects both.
+        -- A flagged delta is provider and reasoning progress only: it is never
+        -- streamed as text, normalized into content, persisted, or replayed.
+        -- A delta-level thought_signature is not replayed; only tool-call
+        -- signatures are (SignedGoogleToolCallsStayPrivateAndDurable).
+        -- Non-streaming requests, Google's own endpoint, and every other route
+        -- keep reasoning_effort and do not request thoughts.
 }
 
 ------------------------------------------------------------
@@ -239,6 +261,14 @@ contract ChatToolContinuation {
 --       content is consumed only through a declared logged-drop rule.
 --       An explicit effective effort is encoded in reasoning_effort using its
 --       provider-native wire name; model-native default effort omits the field.
+--
+--   gemini_thinking_level(effort: llm/EffectiveEffort) -> GeminiThinkingLevel?
+--       Explicit low, medium, and high map to LOW, MEDIUM, and HIGH.
+--       Model-native default effort returns null (the field is omitted).
+--       Any other explicit level has no Gemini equivalent.
+--
+--   has_gemini_thinking_level(effort: llm/EffectiveEffort) -> Boolean
+--       True for model-native default effort and explicit low, medium, high.
 --
 --   normalize_chat_usage(usage: ChatUsage?) -> llm/Usage
 --       Null usage yields zero usage. Otherwise cached_prompt_tokens is read
@@ -331,9 +361,10 @@ rule ChatRequestTranslated {
 }
 
 rule ChatStreamingRequested {
-    when: TranslateStreamingChatRequest(request, choice)
+    when: TranslateStreamingChatRequest(request, choice, thought_support)
 
     requires: choice.availability = request.tool_availability
+    requires: thought_support = unsupported
 
     ensures: ChatRequest.created(
         model: wire_model_name(request),
@@ -343,6 +374,42 @@ rule ChatStreamingRequested {
         tool_count: request.tool_count,
         tool_choice: choice,
         reasoning_effort: request.effective_effort.explicit_level
+    )
+}
+
+rule GeminiThoughtStreamingRequested {
+    when: TranslateStreamingChatRequest(request, choice, thought_support)
+
+    requires: choice.availability = request.tool_availability
+    requires: thought_support = flagged_thought_deltas
+    requires: has_gemini_thinking_level(request.effective_effort)
+
+    ensures: ChatRequest.created(
+        model: wire_model_name(request),
+        messages: translate_chat_messages(request),
+        stream: true,
+        include_usage: true,
+        tool_count: request.tool_count,
+        tool_choice: choice,
+        reasoning_effort: null,
+        google_thinking: GoogleThinkingConfig {
+            include_thoughts: true,
+            thinking_level: gemini_thinking_level(request.effective_effort)
+        }
+    )
+}
+
+rule GeminiThinkingLevelUnrepresentableRejected {
+    when: TranslateStreamingChatRequest(request, choice, thought_support)
+
+    requires: thought_support = flagged_thought_deltas
+    requires: not has_gemini_thinking_level(request.effective_effort)
+
+    ensures: llm/LlmError.created(
+        kind: invalid_request,
+        message: "Gemini thinking level cannot represent reasoning effort",
+        recovery_in_progress: false,
+        has_quota: false
     )
 }
 
@@ -489,6 +556,25 @@ rule ChatStreamEventObserved {
             stream.generation_event_count = stream.generation_event_count + 1
 }
 
+rule GeminiThoughtDeltaOmitted {
+    when: ChatThoughtDeltaReceived(stream, bytes)
+
+    requires: stream.status = accumulating
+    requires: bytes > 0
+
+    ensures: stream.text = stream.text
+    ensures: ChatPrivateReasoningOmission.created(
+        bytes: bytes,
+        logged: true
+    )
+
+    @guidance
+        -- The same SSE event is also a ChatStreamEventReceived with
+        -- generation_kind = reasoning when bytes > 0, so it counts once as
+        -- provider progress through ChatStreamEventObserved. Both the content
+        -- and any refusal text of a flagged delta are omitted.
+}
+
 rule ChatStreamCompleted {
     when: ChatTerminalEventReceived(stream, finish_reason, usage?)
 
@@ -573,6 +659,7 @@ surface ChatCompletionsBoundary {
     context request: llm/LlmRequest
     context endpoint: ChatEndpoint
     context image_support: ChatToolResultImageSupport
+    context thought_support: ChatThoughtSummarySupport
     context chat_request: ChatRequest
     context message: ChatWireMessage
     context response: ChatResponse
@@ -592,6 +679,7 @@ surface ChatCompletionsBoundary {
         chat_request.stream
         chat_request.include_usage
         chat_request.reasoning_effort
+        chat_request.google_thinking
         chat_request.tool_choice
         message.content_kinds
         stream.text
@@ -604,11 +692,12 @@ surface ChatCompletionsBoundary {
         SelectChatTools(availability, support)
         ResolveChatEndpoint(configured_url?)
         TranslateChatRequest(request, choice)
-        TranslateStreamingChatRequest(request, choice)
+        TranslateStreamingChatRequest(request, choice, thought_support)
         TranslateChatContent(block, image_support)
         TranslateAssistantChatContent(block)
         NormalizeChatResponse(response)
         ChatStreamEventReceived(stream, generation_kind?)
+        ChatThoughtDeltaReceived(stream, bytes)
         ChatTerminalEventReceived(stream, finish_reason, usage?)
         ChatDoneSentinelReceived(stream)
         ChatInlineErrorReceived(stream, code, message)

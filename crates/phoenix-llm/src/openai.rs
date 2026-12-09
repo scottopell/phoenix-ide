@@ -3634,15 +3634,11 @@ pub async fn complete_streaming_chat(
 
     validate_chat_replay(request, request_name.as_str())?;
     let url = resolve_chat_endpoint(base_url_override);
-    let mut chat_request = translate_to_chat_request_with_route(
+    let mut chat_request = streaming_chat_request(
         request_name.as_str(),
         request,
         ChatRoute::for_model(spec, base_url_override),
-    );
-    chat_request.stream = Some(true);
-    chat_request.stream_options = Some(ChatStreamOptions {
-        include_usage: true,
-    });
+    )?;
     if !request_tags.is_empty() {
         chat_request.tags = Some(request_tags.clone());
     }
@@ -3977,13 +3973,29 @@ fn translate_to_chat_request_with_route(
         messages,
         tools,
         max_tokens: Some(request.max_tokens),
-        reasoning_effort: request.effective_effort.explicit_level(),
+        reasoning: ChatReasoningControl::ReasoningEffort {
+            reasoning_effort: request.effective_effort.explicit_level(),
+        },
         stream: None,
         stream_options: None,
         tool_choice: chat_tool_choice(request, route == ChatRoute::OpenAi),
         parallel_tool_calls: if has_tools { Some(true) } else { None },
         tags: None,
     }
+}
+
+fn streaming_chat_request(
+    api_name: &str,
+    request: &LlmRequest,
+    route: ChatRoute,
+) -> Result<ChatCompletionsRequest, LlmError> {
+    let mut chat_request = translate_to_chat_request_with_route(api_name, request, route);
+    chat_request.reasoning = streaming_chat_reasoning_control(route, request.effective_effort)?;
+    chat_request.stream = Some(true);
+    chat_request.stream_options = Some(ChatStreamOptions {
+        include_usage: true,
+    });
+    Ok(chat_request)
 }
 
 /// A tool result projected onto a route: the tool-role message content, plus
@@ -4384,6 +4396,34 @@ impl ChatStreamAccumulator {
                         .record_generation_event_at(now, GenerationKind::Reasoning);
                 }
             }
+            let google = choice.delta.extra_content.and_then(|extra| extra.google);
+            let is_thought = google
+                .as_ref()
+                .is_some_and(|google| google.thought == Some(true));
+            if let Some(signature) = google.and_then(|google| google.thought_signature) {
+                tracing::debug!(
+                    bytes = signature.len(),
+                    "dropping message-level Gemini thought_signature — Phoenix replays signatures only on tool calls"
+                );
+            }
+            let (visible_content, visible_refusal) = if is_thought {
+                let bytes = [&choice.delta.content, &choice.delta.refusal]
+                    .into_iter()
+                    .flatten()
+                    .map(String::len)
+                    .sum::<usize>();
+                if bytes > 0 {
+                    tracing::debug!(
+                        bytes,
+                        "dropping Gemini thought summary — reasoning display is unsupported"
+                    );
+                    self.telemetry
+                        .record_generation_event_at(now, GenerationKind::Reasoning);
+                }
+                (None, None)
+            } else {
+                (choice.delta.content, choice.delta.refusal)
+            };
             if let Some(reason) = choice.finish_reason.as_deref() {
                 self.terminal_finish_seen = true;
                 match reason {
@@ -4410,8 +4450,8 @@ impl ChatStreamAccumulator {
                 }
             }
             for (kind, delta) in [
-                (ChatVisibleKind::Content, choice.delta.content),
-                (ChatVisibleKind::Refusal, choice.delta.refusal),
+                (ChatVisibleKind::Content, visible_content),
+                (ChatVisibleKind::Refusal, visible_refusal),
             ] {
                 let Some(delta) = delta.filter(|delta| !delta.is_empty()) else {
                     continue;
@@ -4609,8 +4649,8 @@ struct ChatCompletionsRequest {
     tools: Option<Vec<ChatTool>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     max_tokens: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reasoning_effort: Option<ModelEffort>,
+    #[serde(flatten)]
+    reasoning: ChatReasoningControl,
     #[serde(skip_serializing_if = "Option::is_none")]
     stream: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -4621,6 +4661,90 @@ struct ChatCompletionsRequest {
     parallel_tool_calls: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     tags: Option<BTreeMap<String, String>>,
+}
+
+/// The single reasoning control a Chat request carries. Gemini rejects a
+/// request that sends both `reasoning_effort` and a custom `thinking_config`.
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+enum ChatReasoningControl {
+    ReasoningEffort {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        reasoning_effort: Option<ModelEffort>,
+    },
+    GoogleThinking {
+        extra_body: ChatExtraBody,
+    },
+}
+
+#[derive(Debug, Serialize)]
+struct ChatExtraBody {
+    google: ChatGoogleExtraBody,
+}
+
+#[derive(Debug, Serialize)]
+struct ChatGoogleExtraBody {
+    thinking_config: GeminiThinkingConfig,
+}
+
+#[derive(Debug, Serialize)]
+struct GeminiThinkingConfig {
+    include_thoughts: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    thinking_level: Option<GeminiThinkingLevel>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+enum GeminiThinkingLevel {
+    Low,
+    Medium,
+    High,
+}
+
+impl TryFrom<ModelEffort> for GeminiThinkingLevel {
+    type Error = LlmError;
+
+    fn try_from(effort: ModelEffort) -> Result<Self, Self::Error> {
+        match effort {
+            ModelEffort::Low => Ok(Self::Low),
+            ModelEffort::Medium => Ok(Self::Medium),
+            ModelEffort::High => Ok(Self::High),
+            ModelEffort::None | ModelEffort::Minimal | ModelEffort::Xhigh | ModelEffort::Max => {
+                Err(LlmError::invalid_request(format!(
+                    "Gemini thinking level cannot represent reasoning effort {effort:?}"
+                )))
+            }
+        }
+    }
+}
+
+/// Streaming gateway Gemini requests ask for thought summaries so the provider
+/// emits progress while it thinks; every other route keeps `reasoning_effort`.
+fn streaming_chat_reasoning_control(
+    route: ChatRoute,
+    effort: phoenix_core::domain::llm_types::EffectiveEffort,
+) -> Result<ChatReasoningControl, LlmError> {
+    match route {
+        ChatRoute::GeminiGateway => Ok(ChatReasoningControl::GoogleThinking {
+            extra_body: ChatExtraBody {
+                google: ChatGoogleExtraBody {
+                    thinking_config: GeminiThinkingConfig {
+                        include_thoughts: true,
+                        thinking_level: effort
+                            .explicit_level()
+                            .map(GeminiThinkingLevel::try_from)
+                            .transpose()?,
+                    },
+                },
+            },
+        }),
+        ChatRoute::GeminiDirect | ChatRoute::OpenAi | ChatRoute::Compatible => {
+            Ok(ChatReasoningControl::ReasoningEffort {
+                reasoning_effort: effort.explicit_level(),
+            })
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -4771,6 +4895,25 @@ struct ChatDelta {
     refusal: Option<String>,
     #[serde(default)]
     tool_calls: Option<Vec<ChatToolCallDelta>>,
+    #[serde(default)]
+    extra_content: Option<ChatDeltaExtraContent>,
+}
+
+/// Message-level `delta.extra_content`. Distinct from the tool-call
+/// `ChatExtraContent`, whose signature is required and replayed.
+#[derive(Debug, Deserialize)]
+struct ChatDeltaExtraContent {
+    #[serde(default)]
+    google: Option<ChatDeltaGoogleContent>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChatDeltaGoogleContent {
+    /// `true` marks `delta.content` as a thought summary, not answer text.
+    #[serde(default)]
+    thought: Option<bool>,
+    #[serde(default)]
+    thought_signature: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -9389,6 +9532,271 @@ mod tests {
             serde_json::to_value(translate_to_chat_request("compatible-chat-model", &request))
                 .expect("serialize explicit chat request");
         assert_eq!(explicit["reasoning_effort"], "high");
+    }
+
+    fn streaming_chat_wire(request: &LlmRequest, route: ChatRoute) -> serde_json::Value {
+        let wire = serde_json::to_value(
+            streaming_chat_request("google/gemini-4-neon", request, route).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(wire["stream"], true);
+        assert_eq!(wire["stream_options"]["include_usage"], true);
+        wire
+    }
+
+    #[test]
+    fn streaming_gateway_gemini_requests_thought_summaries_instead_of_reasoning_effort() {
+        use phoenix_core::domain::llm_types::EffectiveEffort;
+        let models = crate::all_models()
+            .into_iter()
+            .filter(|spec| spec.family == "Google")
+            .collect::<Vec<_>>();
+        assert_eq!(models.len(), 5);
+        let cases = [
+            (EffectiveEffort::native_unknown(), None),
+            (EffectiveEffort::explicit(ModelEffort::Low), Some("LOW")),
+            (
+                EffectiveEffort::explicit(ModelEffort::Medium),
+                Some("MEDIUM"),
+            ),
+            (EffectiveEffort::explicit(ModelEffort::High), Some("HIGH")),
+        ];
+        for spec in models {
+            let route =
+                ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"));
+            assert_eq!(route, ChatRoute::GeminiGateway);
+            for (effort, level) in cases {
+                let mut request = empty_request();
+                request.effective_effort = effort;
+                let wire = streaming_chat_wire(&request, route);
+                assert!(wire.get("reasoning_effort").is_none(), "{}", spec.id);
+                let mut thinking = serde_json::json!({"include_thoughts": true});
+                if let Some(level) = level {
+                    thinking["thinking_level"] = level.into();
+                }
+                assert_eq!(
+                    wire["extra_body"],
+                    serde_json::json!({"google":{"thinking_config":thinking}}),
+                    "{}",
+                    spec.id
+                );
+
+                // Buffered requests keep the effort field and never ask for thoughts.
+                let buffered = serde_json::to_value(translate_to_chat_request_with_route(
+                    "google/gemini-4-neon",
+                    &request,
+                    route,
+                ))
+                .unwrap();
+                assert!(buffered.get("extra_body").is_none());
+                assert_eq!(
+                    buffered.get("reasoning_effort").and_then(|v| v.as_str()),
+                    effort
+                        .explicit_level()
+                        .map(|_| level.unwrap().to_lowercase())
+                        .as_deref()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_non_gateway_routes_keep_reasoning_effort() {
+        let mut request = empty_request();
+        request.effective_effort =
+            phoenix_core::domain::llm_types::EffectiveEffort::explicit(ModelEffort::High);
+        for route in [
+            ChatRoute::GeminiDirect,
+            ChatRoute::OpenAi,
+            ChatRoute::Compatible,
+        ] {
+            let wire = streaming_chat_wire(&request, route);
+            assert_eq!(wire["reasoning_effort"], "high", "{route:?}");
+            assert!(wire.get("extra_body").is_none(), "{route:?}");
+        }
+    }
+
+    #[test]
+    fn gemini_thinking_level_rejects_efforts_it_cannot_represent() {
+        for effort in [
+            ModelEffort::None,
+            ModelEffort::Minimal,
+            ModelEffort::Xhigh,
+            ModelEffort::Max,
+        ] {
+            let mut request = empty_request();
+            request.effective_effort =
+                phoenix_core::domain::llm_types::EffectiveEffort::explicit(effort);
+            let error =
+                streaming_chat_request("google/gemini-4-neon", &request, ChatRoute::GeminiGateway)
+                    .unwrap_err();
+            assert_eq!(
+                error.kind,
+                crate::LlmErrorKind::InvalidRequest,
+                "{effort:?}"
+            );
+        }
+    }
+
+    fn gemini_thought_chunk(text: &str) -> String {
+        serde_json::json!({"id":"g-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":text,"extra_content":{"google":{"thought":true}}}}]}).to_string()
+    }
+
+    fn gemini_text_chunk(text: &str) -> String {
+        serde_json::json!({"id":"g-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":text}}]}).to_string()
+    }
+
+    const GEMINI_THOUGHTS: [&str; 2] = [
+        "**Solving the Congruences**\n\nPRIVATE-THOUGHT-ONE",
+        "**Checking the Result**\n\nPRIVATE-THOUGHT-TWO",
+    ];
+
+    fn drain_text_chunks(rx: &mut tokio::sync::mpsc::Receiver<crate::TokenChunk>) -> Vec<String> {
+        let mut texts = Vec::new();
+        while let Ok(chunk) = rx.try_recv() {
+            match chunk {
+                crate::TokenChunk::Text(text) => texts.push(text),
+                crate::TokenChunk::RateLimitSnapshot(_) => panic!("unexpected rate-limit chunk"),
+            }
+        }
+        texts
+    }
+
+    /// Measured gateway shape: thought summaries in `delta.content` flagged
+    /// `extra_content.google.thought`, then answer text, then an empty final
+    /// chunk carrying a message-level `thought_signature`.
+    #[tokio::test]
+    async fn gemini_thought_summaries_count_as_progress_but_never_become_text() {
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        let events = [
+            gemini_thought_chunk(GEMINI_THOUGHTS[0]),
+            gemini_thought_chunk(GEMINI_THOUGHTS[1]),
+            gemini_text_chunk("The answer "),
+            gemini_text_chunk("is 42."),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"role":"assistant","content":"","extra_content":{"google":{"thought_signature":"TEXT-SIGNATURE"}}},"finish_reason":"stop"}]}).to_string(),
+            serde_json::json!({"id":"g-1","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":95,"completion_tokens_details":{"reasoning_tokens":80}}}).to_string(),
+            "[DONE]".to_string(),
+        ];
+        for event in &events {
+            acc.process_event(event, &tx).await.unwrap();
+        }
+        let response = acc.into_response_for_model("google/gemini-4-neon").unwrap();
+        assert_eq!(drain_text_chunks(&mut rx), ["The answer ", "is 42."]);
+        assert_eq!(
+            response.content,
+            vec![ContentBlock::text("The answer is 42.")]
+        );
+        assert!(response.end_turn);
+        assert!(response.provider_replay.is_none());
+        assert_eq!(response.usage.reasoning_tokens, Some(80));
+        let telemetry = &response.stream_telemetry;
+        assert_eq!(telemetry.provider_event_count, 6);
+        assert_eq!(telemetry.generation_event_count, 4);
+        assert_eq!(telemetry.visible_text_event_count, 2);
+        assert_eq!(
+            telemetry.output_kind,
+            crate::StreamTelemetryOutputKind::Mixed
+        );
+        let serialized = format!("{:?}", response.content);
+        for private in ["PRIVATE-THOUGHT", "TEXT-SIGNATURE"] {
+            assert!(!serialized.contains(private));
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_thought_only_stream_is_an_empty_response() {
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        for event in [
+            gemini_thought_chunk(GEMINI_THOUGHTS[0]),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"refusal":"PRIVATE-THOUGHT-REFUSAL","extra_content":{"google":{"thought":true}}}}]}).to_string(),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}]}).to_string(),
+        ] {
+            acc.process_event(&event, &tx).await.unwrap();
+        }
+        assert_eq!(
+            acc.into_response().unwrap_err().kind,
+            crate::LlmErrorKind::InvalidResponse
+        );
+        assert!(drain_text_chunks(&mut rx).is_empty());
+    }
+
+    #[tokio::test]
+    async fn gemini_content_flagged_not_thought_stays_visible() {
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        for event in [
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"content":"OK","extra_content":{"google":{"thought":false}}},"finish_reason":"stop"}]}).to_string(),
+        ] {
+            acc.process_event(&event, &tx).await.unwrap();
+        }
+        assert_eq!(drain_text_chunks(&mut rx), ["OK"]);
+        assert_eq!(
+            acc.into_response().unwrap().content,
+            vec![ContentBlock::text("OK")]
+        );
+    }
+
+    /// Thoughts precede a signed tool call; the next turn replays the tool
+    /// signature but carries no thought text.
+    #[tokio::test]
+    async fn gemini_thoughts_before_signed_tool_call_replay_only_the_signature() {
+        let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
+        let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+        for event in [
+            gemini_thought_chunk(GEMINI_THOUGHTS[0]),
+            gemini_thought_chunk(GEMINI_THOUGHTS[1]),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"extra_content":{"google":{"thought_signature":"TOOL-SIGNATURE"}},"function":{"arguments":"{\"number\":7}","name":"report_number"},"id":"call_1","type":"function"}]}}]}).to_string(),
+            serde_json::json!({"id":"g-1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":"stop"}]}).to_string(),
+            "[DONE]".to_string(),
+        ] {
+            acc.process_event(&event, &tx).await.unwrap();
+        }
+        assert!(drain_text_chunks(&mut rx).is_empty());
+        let response = acc.into_response_for_model("google/gemini-4-neon").unwrap();
+        assert_eq!(response.content.len(), 1);
+        assert!(!response.end_turn);
+        let Some(ProviderReplayUpdate::ChatCompletions(set)) = response.provider_replay else {
+            panic!("tool signature retained")
+        };
+        assert_eq!(set.tool_signatures[0].signature, "TOOL-SIGNATURE");
+
+        let mut request = empty_request();
+        request.effective_effort =
+            phoenix_core::domain::llm_types::EffectiveEffort::explicit(ModelEffort::Medium);
+        request.messages.push(LlmMessage {
+            source_message_id: Some("owner".into()),
+            role: MessageRole::Assistant,
+            content: response.content,
+        });
+        request.messages.push(LlmMessage {
+            source_message_id: None,
+            role: MessageRole::User,
+            content: vec![ContentBlock::ToolResult {
+                tool_use_id: "call_1".into(),
+                content: "{\"reported\":7}".into(),
+                is_error: false,
+                images: vec![],
+            }],
+        });
+        request
+            .output_replay
+            .push(set.with_owner_message_id("owner".into()).into());
+        validate_chat_replay(&request, "google/gemini-4-neon").unwrap();
+        let wire = streaming_chat_wire(&request, ChatRoute::GeminiGateway);
+        let assistant = &wire["messages"][0];
+        assert_eq!(assistant["role"], "assistant");
+        assert!(assistant.get("content").is_none());
+        assert_eq!(
+            assistant["tool_calls"][0]["extra_content"]["google"],
+            serde_json::json!({"thought_signature":"TOOL-SIGNATURE"})
+        );
+        assert!(!wire.to_string().contains("PRIVATE-THOUGHT"));
+        assert_eq!(
+            wire["extra_body"]["google"]["thinking_config"]["thinking_level"],
+            "MEDIUM"
+        );
     }
 
     fn assert_chat_batch_continuation(response: &LlmResponse, ids: &[&str]) {
