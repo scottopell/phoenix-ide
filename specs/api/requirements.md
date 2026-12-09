@@ -253,7 +253,7 @@ AND apply appropriate cache headers
 
 ### REQ-API-012: Reconnect Replay Buffer
 
-WHEN the server emits a replayable non-Message SSE event (token, state_change, message_updated, agent_done, conversation_update, conversation_became_terminal, product_conversation_lifecycle, continuation_boundary, work_scope_update, error, browser_session_state, rate_limit_snapshot, llm_first_byte, llm_attempt)
+WHEN the server emits a replayable non-Message SSE event (token, state_change, message_updated, agent_done, conversation_update, conversation_became_terminal, product_conversation_lifecycle, continuation_boundary, work_scope_update, error, browser_session_state, rate_limit_snapshot, llm_first_byte, llm_attempt, sub_agent_activity)
 THE SYSTEM SHALL retain the event in a root-keyed in-memory ring buffer until the next persisted transcript-anchor broadcast replaces it (anchor reset)
 
 WHEN the server emits `steer_message_queued` or `steer_message_cancelled`
@@ -294,7 +294,7 @@ THE SYSTEM SHALL include in the init payload:
 - `pending_truncated`: whether the ring overflowed since the anchor
 - `last_sequence_id`: the same RootStreamLedger-derived root-stream watermark used by live delivery
 
-WHEN the server emits any sequenced aggregate-bound live SSE carrier (message, token, state_change, message_updated, agent_done, conversation_became_terminal, conversation_update, product_conversation_lifecycle, continuation_boundary, work_scope_update, error, browser_session_state, rate_limit_snapshot, llm_first_byte, llm_attempt)
+WHEN the server emits any sequenced aggregate-bound live SSE carrier (message, token, state_change, message_updated, agent_done, conversation_became_terminal, conversation_update, product_conversation_lifecycle, continuation_boundary, work_scope_update, error, browser_session_state, rate_limit_snapshot, llm_first_byte, llm_attempt, sub_agent_activity)
 THE SYSTEM SHALL materialize one closed typed aggregate-bound live envelope for that carrier
 AND SHALL allocate or reuse one root-stream sequence_id from the RootStreamLedger before broadcast
 AND SHALL carry the root ProductConversation id plus that `root_sequence_id` on the live envelope

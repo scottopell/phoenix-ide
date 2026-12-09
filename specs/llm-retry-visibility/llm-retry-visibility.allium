@@ -73,6 +73,11 @@
 -- contract enforced by the sse_wire replay-ring whitelist; modelled
 -- here as the LlmAttemptReplayEligible invariant cross-referencing
 -- sse_wire.
+-- REQ-LRV-009 (silent-stall retry cap) is modelled by the
+-- LlmAttemptFailure entity, the SilentStallSkipsAutomaticRetry rule and
+-- the SilentStallNeverSchedulesRetry invariant.
+-- REQ-LRV-010 (retryable attempt failure logging) is modelled by the
+-- RetryableAttemptFailureLogged rule.
 
 ------------------------------------------------------------
 -- Enumerations
@@ -87,6 +92,31 @@ enum LlmAttemptReason {
     | network
     | timed_out
     | server_overloaded
+}
+
+-- The failure kinds of one LLM attempt that reach the generic retry
+-- decision. Selected-model overload has its own event and policy and is
+-- not listed; other_kind covers every kind with no automatic retry policy.
+enum LlmAttemptFailureKind {
+    rate_limit
+    | server_error
+    | network
+    | timed_out
+    | invalid_response
+    | other_kind
+}
+
+------------------------------------------------------------
+-- Config
+------------------------------------------------------------
+
+config {
+    -- Minimum duration of an attempt with zero provider events that makes
+    -- an identical retry pointless (SILENT_STALL_THRESHOLD). Inclusive.
+    silent_stall_threshold_ms: Integer = 120000
+
+    -- Byte budget for the error text in the retryable-failure WARN line.
+    retryable_failure_log_error_bytes: Integer = 500
 }
 
 ------------------------------------------------------------
@@ -181,6 +211,32 @@ entity PersistedAssistantMessage {
     retry_count:     Integer
 }
 
+-- One failed LLM attempt as judged by the state machine. The executor
+-- supplies the timing only for a finalized attempt on a streaming
+-- transport (HTTP SSE or WebSocket); `observed` is false otherwise, and
+-- the timing fields are then zero and carry no meaning.
+--
+-- Field semantics:
+--   attempt_elapsed_ms / attempt_provider_events: this attempt alone.
+--   episode_elapsed_ms / episode_provider_events: from the dispatch of
+--       attempt 1 to this failure, backoff included, events summed across
+--       the attempts.
+--   silent_stall:    set by SilentStallSkipsAutomaticRetry.
+--   retry_scheduled: true iff the transition that consumed this failure
+--       emitted Effect::ScheduleRetry.
+entity LlmAttemptFailure {
+    conversation_id:         String
+    attempt:                 Integer
+    kind:                    LlmAttemptFailureKind
+    observed:                Boolean
+    attempt_elapsed_ms:      Integer
+    attempt_provider_events: Integer
+    episode_elapsed_ms:      Integer
+    episode_provider_events: Integer
+    silent_stall:            Boolean
+    retry_scheduled:         Boolean
+}
+
 ------------------------------------------------------------
 -- Helpers (pure functions referenced by the rules below)
 ------------------------------------------------------------
@@ -224,6 +280,26 @@ entity PersistedAssistantMessage {
 --   max_attempts_for(reason: LlmAttemptReason) -> Integer
 --       Returns 5 for server_overloaded and 3 for every generic retry reason.
 --       The value is carried by Effect::ScheduleRetry and LlmAttempt.
+--
+--   format_elapsed(ms: Integer) -> String
+--       Whole seconds as "42s" below a minute, "15m 04s" below an hour,
+--       otherwise "1h 02m" (format_elapsed_ms in transition.rs).
+--
+--   retry_terminal_text(attempt: Integer, episode_elapsed_ms: Integer,
+--                       episode_provider_events: Integer,
+--                       message: String) -> String
+--       "Failed after <attempt> attempt[s] (<format_elapsed(episode_elapsed_ms)>
+--       elapsed, <episode_provider_events> provider event[s]): <message>",
+--       singular when the count is one (retry_terminal_message).
+--
+--   silent_stall_suffix(attempt_elapsed_ms: Integer) -> String
+--       " Automatic retry skipped: the last attempt received no provider
+--       events for <format_elapsed(attempt_elapsed_ms)>, so an identical
+--       request is likely to stall again."
+--
+--   truncate_on_char_boundary(text: String, max_bytes: Integer) -> String
+--       text unchanged when it fits; otherwise its longest UTF-8 prefix of
+--       at most max_bytes followed by "…" (text_bounds::truncate_with_marker).
 --
 ------------------------------------------------------------
 
@@ -294,6 +370,107 @@ rule RuntimeEmitsLlmAttemptOnScheduleRetry {
         -- whitelist includes "llm_attempt"). Without this, a client
         -- reconnecting mid-backoff would lose the retry context
         -- (REQ-LRV-001 rationale).
+}
+
+------------------------------------------------------------
+-- Rules — silent-stall retry cap and failure reporting
+------------------------------------------------------------
+
+-- REQ-LRV-009: a silent stall ends automatic retry at once. The state
+-- machine reaches the request's terminal state (Error for a conversation,
+-- Failed with NotifyParent for a sub-agent) with the attempt's own error
+-- kind, which stays user-resumable. No ScheduleRetry and therefore no
+-- LlmAttempt is emitted, so RuntimeEmitsLlmAttemptOnScheduleRetry and
+-- RetryMaximumMatchesReason are untouched by this path.
+--
+-- Event shape: LlmAttemptFailed(conv_id, attempt, kind, message).
+-- The observation fields are read from the LlmAttemptFailure entity the
+-- executor populated for the same (conv_id, attempt).
+rule SilentStallSkipsAutomaticRetry {
+    when: LlmAttemptFailed(conv_id, attempt, kind, message)
+
+    let failure = LlmAttemptFailure{conversation_id: conv_id, attempt: attempt}
+
+    requires: kind in { server_error, network, timed_out }
+    requires: failure.observed = true
+    requires: failure.attempt_provider_events = 0
+    requires: failure.attempt_elapsed_ms >= config.silent_stall_threshold_ms
+
+    ensures: failure.silent_stall = true
+    ensures: failure.retry_scheduled = false
+    ensures: AutomaticRetryEnded(
+        conv_id,
+        kind,
+        retry_terminal_text(attempt, failure.episode_elapsed_ms,
+                            failure.episode_provider_events, message)
+            + silent_stall_suffix(failure.attempt_elapsed_ms))
+
+    @guidance
+        -- Implementation: ErrorKind::auto_retry_policy_after returns
+        -- NoAutoRetry when ErrorKind::is_silent_stall_failure holds for the
+        -- observation's attempt timing; retry_policy(kind, observation) in
+        -- transition.rs is the single decision point for the core retry
+        -- and exhaustion arms, the continuation arms, the sub-agent
+        -- exhaustion guard, and a generic transient failure during a
+        -- selected-model overload retry (continue_overload_after_mixed_transient).
+        -- The executor builds LlmFailureObservation only for HttpSse and
+        -- Websocket transports; continuation-summary requests are
+        -- non-streaming and never observed.
+}
+
+-- REQ-LRV-009: a generic auto-retryable failure that ends automatic
+-- retry for any other reason (attempt exhaustion) reports the episode
+-- telemetry when the attempt was observed, and the bare attempt count
+-- otherwise.
+rule ExhaustedRetryReportsObservedTelemetry {
+    when: LlmAttemptFailed(conv_id, attempt, kind, message)
+
+    let failure = LlmAttemptFailure{conversation_id: conv_id, attempt: attempt}
+
+    requires: kind in { rate_limit, server_error, network, timed_out, invalid_response }
+    requires: attempt >= 3
+    requires: failure.silent_stall = false
+    requires: failure.observed = true
+
+    ensures: failure.retry_scheduled = false
+    ensures: AutomaticRetryEnded(
+        conv_id,
+        kind,
+        retry_terminal_text(attempt, failure.episode_elapsed_ms,
+                            failure.episode_provider_events, message))
+}
+
+-- REQ-LRV-010: every provider error of a kind with an automatic retry
+-- policy is logged once at WARN by the executor's request task, for
+-- conversation-turn and continuation requests alike, before the state
+-- machine decides whether to retry.
+--
+-- Event shape: ProviderAttemptErrored(conv_id, model, access_plan,
+--     attempt, kind, observed, elapsed_ms, provider_events, streaming,
+--     error_text). `kind` here is the provider error classification,
+--     which includes server_overloaded.
+rule RetryableAttemptFailureLogged {
+    when: ProviderAttemptErrored(conv_id, model, access_plan, attempt, kind, observed, elapsed_ms, provider_events, streaming, error_text)
+
+    requires: kind in { rate_limit, server_error, network, timed_out, invalid_response, server_overloaded }
+
+    let silent_stall = kind in { server_error, network, timed_out }
+        and observed = true
+        and streaming = true
+        and provider_events = 0
+        and elapsed_ms >= config.silent_stall_threshold_ms
+
+    ensures: RetryableLlmAttemptFailedWarned(
+        conv_id, model, access_plan, attempt, kind,
+        elapsed_ms, provider_events, silent_stall,
+        truncate_on_char_boundary(error_text, config.retryable_failure_log_error_bytes))
+
+    @guidance
+        -- tracing::warn!("Retryable LLM attempt failed") from
+        -- RetryableFailureLog::emit under the phoenix_ide::runtime::executor
+        -- target, which DEFAULT_LOG_FILTER keeps. elapsed_ms and
+        -- provider_event_count are recorded empty when the attempt's
+        -- metrics were not finalized (observed = false).
 }
 
 ------------------------------------------------------------
@@ -569,6 +746,24 @@ surface RetryCountPersistedSurface {
         -- LlmRequesting/AwaitingContinuation.
 }
 
+-- REQ-LRV-009: a silent stall is never followed by Effect::ScheduleRetry,
+-- and therefore never by an LlmAttempt broadcast for that failure.
+invariant SilentStallNeverSchedulesRetry {
+    for failure in LlmAttemptFailures:
+        failure.silent_stall implies not failure.retry_scheduled
+}
+
+-- REQ-LRV-009: only an observed streaming server/network/timeout attempt
+-- with zero events for at least the threshold is a silent stall.
+invariant SilentStallMatchesDefinition {
+    for failure in LlmAttemptFailures:
+        failure.silent_stall implies (
+            failure.kind in { server_error, network, timed_out }
+            and failure.observed
+            and failure.attempt_provider_events = 0
+            and failure.attempt_elapsed_ms >= config.silent_stall_threshold_ms)
+}
+
 invariant RetryMaximumMatchesReason {
     for conv_id in TurnRetryContext:
         TurnRetryContext{conversation_id: conv_id}.retry.max_attempts
@@ -585,10 +780,10 @@ invariant RetryMaximumMatchesReason {
 
 deferred CrossConversationRetryRollup    -- see: ui/src/pages/
     -- A parent-view aggregation ("this parent's sub-agents are
-    -- collectively retrying") is potentially useful for the
-    -- aggregate-dashboard feature but out of scope for v1. The
-    -- per-conversation TurnRetryContext entity is the precondition
-    -- for any such rollup.
+    -- collectively retrying") in the parent's StateBar or an aggregate
+    -- dashboard is out of scope. Each pending child's own retry reaches
+    -- the parent only as its per-child sub_agent_activity projection
+    -- (specs/subagents/ REQ-SA-013), shown on that child's pending card.
     -- Location: would live in ui/src/pages/
 
 deferred PerToolRetryBadge    -- see: ui/src/components/MessageComponents.tsx
@@ -657,8 +852,10 @@ deferred ReplayRingMembershipStructural    -- see: specs/sse_wire/
 --     variant (parallel representation), a free-form JSON key
 --     (loss of compile-time shape).
 --
---   - Sub-agent retries: parent stays mute (REQ-LRV-004). Each
---     conversation's SSE stream carries only its own retries.
+--   - Sub-agent retries: LlmAttempt stays on the child's stream and
+--     the parent's StateBar shows only the parent's own retry context
+--     (REQ-LRV-004). The parent stream carries a per-child
+--     sub_agent_activity projection for pending cards (REQ-SA-013).
 --     Cross-conversation rollups deferred.
 --
 --   - Cancellation during backoff: no new event needed — the

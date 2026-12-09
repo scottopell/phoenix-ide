@@ -129,9 +129,18 @@ AND SHALL NOT settle or resume the parent while any admitted child remains pendi
 WHEN a sub-agent result arrives before the parent is ready to receive it
 THE SYSTEM SHALL buffer the result without losing it
 
+WHEN a child fails because automatic LLM retry ended
+THE SYSTEM SHALL deliver failure text that reports the attempt count and,
+when the failed attempt's timing was observed, the elapsed time and provider
+event count, in the formats of `specs/llm-retry-visibility/requirements.md`
+REQ-LRV-009
+AND the parent-facing summary SHALL print a failure text that already begins
+with `Failed ` as is, and prefix any other failure text with `Failed: `
+
 **Rationale:** Users need reliable aggregation regardless of completion
 order. The parent LLM receives all outcomes (successes and failures) to
-make informed decisions.
+make informed decisions. A failure that says it stalled for five minutes
+with no provider events tells the parent not to respawn the identical call.
 
 ---
 
@@ -438,3 +447,73 @@ the work. A run remains a bounded delegation with durable completion and ownersh
 **Dependencies:** REQ-SA-003, REQ-SA-004, REQ-SA-005, REQ-SA-006, REQ-SA-010,
 REQ-PROJ-008, REQ-PROJ-WS-001, REQ-BED-008, REQ-BED-026, REQ-BED-030,
 REQ-BED-033, REQ-GR-007
+
+---
+
+### REQ-SA-013: Live Pending-Child Activity
+
+WHEN a sub-agent changes state
+THE SYSTEM SHALL record the child's current activity and, while the parent has
+a live stream, publish it on the parent's SSE stream as a `sub_agent_activity`
+event carrying the child's full current activity, not a delta:
+`agent_id` (the run identity, matching the parent's pending entry),
+`child_id`, the child's `state` in the `state_change` shape,
+`state_updated_at`, and `retry`
+AND SHALL set `retry` to `{attempt, max_attempts, reason, retry_at}` from the
+child's latest scheduled automatic retry, where `attempt` is the attempt the
+retry is scheduled for and `retry_at` is when that attempt is dispatched
+AND SHALL clear `retry` once the child is no longer in that retried request
+(it receives a response, runs tools, reaches a terminal state, or starts a
+fresh first attempt)
+AND SHALL NOT add to or persist anything in the parent's state
+
+WHEN a client subscribes to a parent's stream
+THE SYSTEM SHALL include in `init.sub_agent_activity` the latest recorded
+activity of each live child named in the parent's current pending list, in
+pending order
+AND SHALL omit a pending child with no recorded activity or whose live run is
+not the pending run
+
+WHEN a `sub_agent_activity` event is broadcast
+THE SYSTEM SHALL append it to the parent's replay ring
+AND SHALL deliver it to token-shared transcript streams
+
+WHEN a client receives activity
+THE SYSTEM SHALL replace its held activity with each `init` snapshot
+AND SHALL replace one run's activity with each later event unless the event's
+`state_updated_at` is older than the held one
+AND SHALL clear all held activity on `agent_done`
+
+WHEN the web client renders a pending sub-agent card whose run has activity
+THE SYSTEM SHALL show one status line that updates every second:
+
+- before `retry_at`: `retry 2/3 server error in 3s`
+- from `retry_at`: `attempt 2/3 (server error) · 4m 10s`
+- without a retry: the child's compact phase and time since
+  `state_updated_at`, e.g. `model wait · 42s`
+
+AND SHALL word the retry reason with the shared retry reason text
+(`rate limit`, `server error`, `model overloaded`, `network error`,
+`request timeout`) and durations as `4s`, `1m 4s` or `2m`
+
+WHEN the iOS client shows the state detail of a parent awaiting sub-agents
+AND at least one pending run has activity
+THE SYSTEM SHALL show the `Sub-agents: N done, M running` line followed by one
+line per pending run with activity, in pending order, as
+`<status> — <first line of the task>` (the status alone when the task is
+empty), using the web wording for retries and the child's own state line
+otherwise, e.g. `Thinking… · 42s`, with durations as `42s`, `4m 10s`, `4m` or
+`1h 02m`
+
+WHEN a parent's StateBar renders while a child retries
+THE SYSTEM SHALL show only the parent's own retry context
+(`specs/llm-retry-visibility/requirements.md` REQ-LRV-004)
+
+**Rationale:** Before a child finishes, a parent card that only says
+"running" cannot distinguish a child making progress from one backing off or
+stalled. The child owns its activity and pushes it, so the parent keeps no
+cache that could go stale and nothing volatile enters the parent's durable
+state. The `init` snapshot covers a backoff with no other events whose live
+event fell out of an overflowed replay ring. See ADR-368.
+
+**Dependencies:** REQ-SA-004, REQ-LRV-004, REQ-LRV-009

@@ -15,9 +15,11 @@ backoff via `Effect::ScheduleRetry { delay, attempt }`, and emits an
 `Effect::NotifyStateChange`. The executor's `Effect::ScheduleRetry`
 handler (`ConversationRuntime::execute_effect`) spawns a sleep task that emits
 `EffectOutcome::RetryTimeout` to drive `RetryTimeout -> RequestLlm`
-when the delay elapses.
+when the delay elapses. A `ServerError`, `Network` or `TimedOut` attempt
+that streamed nothing for at least two minutes is a silent stall and is
+never retried automatically (REQ-LRV-009).
 
-The state's `attempt` field is already surfaced on the wire as part of
+The state's `attempt` field is surfaced on the wire as part of
 the `StateChange.state` payload (clients can read `state.attempt`).
 The retry-attempt projection carries the following context between the executor and the client:
 
@@ -40,7 +42,7 @@ WHEN the state machine schedules a retry for a retryable `LlmError`
 (`Effect::ScheduleRetry` is emitted from either `handle_core_error_retry`
 during `LlmRequesting` or `handle_core_continuation` during
 `AwaitingContinuation`)
-THE SYSTEM SHALL emit a new SSE event `LlmAttempt` carrying the retry
+THE SYSTEM SHALL emit an SSE event `LlmAttempt` carrying the retry
 context, immediately before the spawned backoff sleep begins
 
 **Wire shape (additive — see design.md for exact field types):**
@@ -81,6 +83,9 @@ THE SYSTEM SHALL NOT emit `LlmAttempt`
 WHEN the generic policy schedules a retry
 THE SYSTEM SHALL emit `max_attempts = 3` and use nominal waits of 2 and 4 seconds
 
+WHEN a failed attempt is a silent stall (REQ-LRV-009)
+THE SYSTEM SHALL NOT schedule a retry or emit `LlmAttempt` for it
+
 WHEN selected-model overload schedules a retry
 THE SYSTEM SHALL emit reason `ServerOverloaded`, `max_attempts = 5`, and the persisted remaining backoff
 
@@ -116,14 +121,17 @@ only — NOT on the parent's
 WHEN a user views the parent conversation while a sub-agent is
 retrying
 THE SYSTEM SHALL display the parent's own retry context (which may be
-absent), NOT a roll-up of the sub-agent's retries
+absent) in the parent's StateBar, NOT a roll-up of the sub-agent's retries
 
-**Rationale:** Phoenix sub-agents run as independent conversations with their own SSE streams and state machines. Cross-conversation retry rollups (e.g. "this parent's sub-agent is retrying") are a separate
-aggregate-dashboard concern (see the
+WHEN a pending sub-agent schedules a retry or changes state
+THE SYSTEM SHALL carry that child's retry and phase to the parent only as
+the per-child `sub_agent_activity` projection defined by
+`specs/subagents/requirements.md` REQ-SA-013, rendered on that child's
+pending card and never in the parent's retry context
+
+**Rationale:** Phoenix sub-agents run as independent conversations with their own SSE streams and state machines. A parent's StateBar describes the parent's own request; mixing a child's backoff into it would misstate what the parent is doing. A child's retry still matters to someone watching the parent, so it appears on that child's own pending card. A cross-conversation view of stuck agents remains a separate aggregate-dashboard concern (see the
 `AggregateActivityDashboard` deferred entry in
-`working-phase-visibility.allium`). Keeping each conversation's
-retry context isolated avoids leakage of sub-agent details into a
-parent view that wasn't asked for them.
+`working-phase-visibility.allium`).
 
 ---
 
@@ -226,15 +234,114 @@ AND SHALL NOT imply that another retry remains scheduled
 
 ---
 
+### REQ-LRV-009: Silent-Stall Retry Cap
+
+A *silent stall* is a failed LLM attempt that meets all of these conditions:
+
+- its error kind is `ServerError`, `Network` or `TimedOut`;
+- it ran on a streaming transport (HTTP SSE or WebSocket);
+- it received zero provider stream events;
+- it lasted at least 120 seconds (`SILENT_STALL_THRESHOLD`; the bound is
+  inclusive, so 119,999 ms is not a stall and 120,000 ms is).
+
+WHEN a failed attempt is a silent stall
+THE SYSTEM SHALL NOT schedule an automatic retry on any path, including a
+sub-agent request and a generic transient failure during a selected-model
+overload retry
+AND SHALL NOT emit `Effect::ScheduleRetry` or `LlmAttempt` for it
+AND SHALL move the request to its terminal state (`Error` for a conversation,
+`Failed` for a sub-agent) with the attempt's own `ErrorKind`, which remains
+user-resumable
+
+WHEN an attempt ran on a non-streaming transport, including a
+continuation-summary request
+THE SYSTEM SHALL NOT treat it as a silent stall, because such a transport
+reports zero provider events whether or not the provider responded
+
+WHEN an attempt fails with `RateLimit`, `InvalidResponse`, `ServerOverloaded`,
+or a kind with no automatic retry policy
+THE SYSTEM SHALL apply that kind's own policy regardless of elapsed time or
+event count
+
+WHEN a failure of a generic auto-retryable kind (`RateLimit`, `ServerError`,
+`Network`, `TimedOut`, `InvalidResponse`) ends automatic retry, including
+a silent stall that ends a selected-model overload retry
+AND the executor observed the failed streaming attempt's timing
+THE SYSTEM SHALL report it as
+`Failed after N attempt[s] (<elapsed> elapsed, M provider event[s]): <provider message>`
+where N is the attempt that failed, `<elapsed>` spans from the first
+attempt's dispatch to this failure including backoff, and M sums provider
+events across those attempts
+AND SHALL use the singular `attempt` / `provider event` for a count of one
+AND SHALL format each duration as `42s` under a minute, `15m 04s` under an
+hour, and `1h 02m` otherwise
+
+WHEN the failed attempt was a silent stall
+THE SYSTEM SHALL append
+` Automatic retry skipped: the last attempt received no provider events for <attempt elapsed>, so an identical request is likely to stall again.`
+where `<attempt elapsed>` is that attempt's own duration
+
+WHEN no attempt timing was observed
+THE SYSTEM SHALL report `Failed after N attempt[s]: <provider message>`
+
+Examples:
+
+- `Failed after 3 attempts (15m 04s elapsed, 7 provider events): Server error 500: boom`
+- `Failed after 1 attempt (5m 01s elapsed, 0 provider events): Server error 503: … Automatic retry skipped: the last attempt received no provider events for 5m 01s, so an identical request is likely to stall again.`
+
+**Rationale:** An attempt that receives nothing for two minutes most likely
+hit an idle limit for that model and request, so resending identical bytes
+most likely stalls again and costs minutes per try. Stopping costs one user
+resume or a parent choosing a different model. The decision needs no
+persisted state: the reducer judges each failure from its own observation,
+so the generic maximum and waits stay unchanged for fast failures. The
+telemetry in the failure text lets the user, and a parent model reading a
+child's failure, see that the request stalled rather than failed fast.
+See ADR-368.
+
+---
+
+### REQ-LRV-010: Retryable Attempt Failure Logging
+
+WHEN a provider request for a conversation turn or a continuation summary
+returns an error whose kind has an automatic retry policy (`Network`,
+`TimedOut`, `RateLimit`, `ServerError`, `InvalidResponse`,
+`ServerOverloaded`)
+THE SYSTEM SHALL emit exactly one WARN log event,
+`Retryable LLM attempt failed`, under the `phoenix_ide::runtime::executor`
+target, which the default log filter keeps
+AND SHALL include the fields `conversation_id`, `model`, `access_plan`,
+`attempt`, `error_kind`, `elapsed_ms`, `provider_event_count`,
+`silent_stall` and `error`
+AND SHALL leave `elapsed_ms` and `provider_event_count` empty when the
+attempt's metrics were not finalized
+AND SHALL set `silent_stall` true exactly when the attempt meets the
+REQ-LRV-009 silent-stall definition
+AND SHALL bound `error` to its first 500 bytes, cut back to a UTF-8
+character boundary and followed by `…` when truncated
+
+WHEN the error's kind has no automatic retry policy
+THE SYSTEM SHALL NOT emit this event
+
+**Rationale:** Retryable failures are the ones that otherwise leave no
+trace: the turn may recover, or fail minutes later with only the last
+message. One line per failed attempt, with its duration and event count,
+lets an operator tell a fast 5xx from a silent stall. The line records the
+attempt, not the retry decision; that stays with the state machine, and
+`silent_stall=true` records why no retry followed.
+
+---
+
 ## Out of Scope
 
 - Provider-specific retry budgets beyond the semantic distinction between generic transient failures and selected-model overload.
 - A server-pushed countdown clock; clients derive remaining time from persisted retry timing and elapsed time.
 - A retry-events query API ("show me all retries for conversation X").
   The `display_data.retry_count` badge (REQ-LRV-006) plus
-  server-side logs cover diagnostics needs at v1.
-- Cross-conversation retry rollups (parent showing sub-agent's
-  retries) — deferred per REQ-LRV-004's rationale.
+  server-side logs (REQ-LRV-010) cover diagnostics needs.
+- Cross-conversation retry rollups (a parent's StateBar or an
+  aggregate view summarizing child retries). Each pending child's own
+  retry appears only on its pending card (REQ-LRV-004, REQ-SA-013).
 - Per-tool retry badges (a tool widget showing "this tool's
   underlying LLM turn retried 2x") — deferred per
   `working-phase-visibility.allium`'s `PerArtifactRetryBadge`

@@ -553,6 +553,7 @@ rule WatchdogResetOnAnyEvent {
         --
         --   llm_first_byte (working-phase-visibility)
         --   llm_attempt    (llm-retry-visibility, sibling spec)
+        --   sub_agent_activity (subagents REQ-SA-013)
         --   ping           (server keep-alive, see design.md
         --                   "Server keep-alive observation")
         --
