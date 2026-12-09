@@ -1,0 +1,311 @@
+{
+  "_about": "Phoenix API messages as a dev server sent them (GET /api/conversations/{id}) for tmux and tmux_run calls a real model made; the conversation's working directory is replaced by /repo, nothing else is changed.",
+  "tmux_new_session_call": {
+    "message_id": "7a9ba44f-bfb9-4db9-8c7d-a9e22643cd5d",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 9,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_eba3a970ea06494d86d6ec0e11f1c61b",
+        "name": "tmux",
+        "input": {
+          "args": [
+            "new-session",
+            "-d",
+            "-s",
+            "probe"
+          ],
+          "wait_seconds": 30
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 8762,
+      "output_tokens": 33,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 0
+    },
+    "created_at": "2026-12-08T22:21:47.424247Z"
+  },
+  "tmux_new_session_result": {
+    "message_id": "tool-result:36:7a9ba44f-bfb9-4db9-8c7d-a9e22643cd5d:call_eba3a970ea06494d86d6ec0e11f1c61b",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 10,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_eba3a970ea06494d86d6ec0e11f1c61b",
+      "content": "{\"status\":\"ok\",\"exit_code\":0,\"duration_ms\":7,\"stdout\":\"\",\"stderr\":\"\",\"truncated\":false}",
+      "is_error": false
+    },
+    "display_data": {
+      "status": "ok",
+      "exit_code": 0,
+      "duration_ms": 42,
+      "stdout": "",
+      "stderr": "",
+      "truncated": false
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:21:47.471736Z"
+  },
+  "tmux_list_sessions_call": {
+    "message_id": "5ebf9d79-4ff7-4572-8acb-a3fa24368e50",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 17,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_c7cec51648024831a79e4f94f04e3ca7",
+        "name": "tmux",
+        "input": {
+          "args": [
+            "list-sessions"
+          ],
+          "wait_seconds": 30
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 254,
+      "output_tokens": 26,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 8576
+    },
+    "created_at": "2026-12-08T22:21:50.475520Z"
+  },
+  "tmux_list_sessions_result": {
+    "message_id": "tool-result:36:5ebf9d79-4ff7-4572-8acb-a3fa24368e50:call_c7cec51648024831a79e4f94f04e3ca7",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 18,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_c7cec51648024831a79e4f94f04e3ca7",
+      "content": "{\"status\":\"ok\",\"exit_code\":0,\"duration_ms\":6,\"stdout\":\"main: 1 windows (created Tue Dec  8 17:21:47 2026)\\nprobe: 1 windows (created Tue Dec  8 17:21:47 2026)\\n\",\"stderr\":\"\",\"truncated\":false}",
+      "is_error": false
+    },
+    "display_data": {
+      "status": "ok",
+      "exit_code": 0,
+      "duration_ms": 18,
+      "stdout": "main: 1 windows (created Tue Dec  8 17:21:47 2026)\nprobe: 1 windows (created Tue Dec  8 17:21:47 2026)\n",
+      "stderr": "",
+      "truncated": false
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:21:50.498148Z"
+  },
+  "tmux_unknown_command_call": {
+    "message_id": "1b6d5ee8-e28a-4577-9b89-945cc69855a0",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 25,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_6e56194467b645d499182d0d3ab3a3e8",
+        "name": "tmux",
+        "input": {
+          "args": [
+            "no-such-command"
+          ],
+          "wait_seconds": 30
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 8938,
+      "output_tokens": 27,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 0
+    },
+    "created_at": "2026-12-08T22:21:51.756381Z"
+  },
+  "tmux_unknown_command_result": {
+    "message_id": "tool-result:36:1b6d5ee8-e28a-4577-9b89-945cc69855a0:call_6e56194467b645d499182d0d3ab3a3e8",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 26,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_6e56194467b645d499182d0d3ab3a3e8",
+      "content": "{\"status\":\"ok\",\"exit_code\":1,\"duration_ms\":5,\"stdout\":\"\",\"stderr\":\"unknown command: no-such-command\\n\",\"truncated\":false}",
+      "is_error": false
+    },
+    "display_data": {
+      "status": "ok",
+      "exit_code": 1,
+      "duration_ms": 17,
+      "stdout": "",
+      "stderr": "unknown command: no-such-command\n",
+      "truncated": false
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:21:51.782275Z"
+  },
+  "tmux_run_started_call": {
+    "message_id": "3eabaeb5-4517-4287-b1e4-8ed35f0a4a24",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 33,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_aed5844e1f444219864bff584270e9ff",
+        "name": "tmux_run",
+        "input": {
+          "cmd": "ls",
+          "name": "lister",
+          "keep_open_on_exit": true
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 305,
+      "output_tokens": 31,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 8704
+    },
+    "created_at": "2026-12-08T22:21:53.188494Z"
+  },
+  "tmux_run_started_result": {
+    "message_id": "tool-result:36:3eabaeb5-4517-4287-b1e4-8ed35f0a4a24:call_aed5844e1f444219864bff584270e9ff",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 34,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_aed5844e1f444219864bff584270e9ff",
+      "content": "{\"status\":\"started\",\"window_name\":\"lister\",\"window_id\":\"@2\",\"cwd\":\"/repo\",\"command\":\"ls\",\"exit_code\":null,\"captured_output\":{\"stdout\":\"\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\",\"stderr\":\"\",\"truncated\":false}}",
+      "is_error": false
+    },
+    "display_data": {
+      "status": "started",
+      "window_name": "lister",
+      "window_id": "@2",
+      "cwd": "/repo",
+      "command": "ls",
+      "exit_code": null,
+      "captured_output": {
+        "stdout": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+        "stderr": "",
+        "truncated": false
+      },
+      "duration_ms": 24
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:21:53.221221Z"
+  },
+  "tmux_run_keep_open_false_call": {
+    "message_id": "983ccd4c-dc40-41af-91e7-14f5368e411f",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 41,
+    "message_type": "agent",
+    "content": [
+      {
+        "type": "tool_use",
+        "id": "call_2d00d5e4d4054abc91bb4b8556ec0c54",
+        "name": "tmux_run",
+        "input": {
+          "cmd": "sleep 1; echo ready; sleep 30",
+          "name": "waiter",
+          "keep_open_on_exit": false
+        }
+      }
+    ],
+    "display_data": null,
+    "usage_data": {
+      "input_tokens": 482,
+      "output_tokens": 40,
+      "reasoning_tokens": 0,
+      "cache_creation_tokens": 0,
+      "cache_read_tokens": 8704
+    },
+    "created_at": "2026-12-08T22:21:54.774562Z"
+  },
+  "tmux_run_keep_open_false_result": {
+    "message_id": "tool-result:36:983ccd4c-dc40-41af-91e7-14f5368e411f:call_2d00d5e4d4054abc91bb4b8556ec0c54",
+    "origin": {
+      "kind": "system_generated"
+    },
+    "event_presentation": null,
+    "question_resolution": null,
+    "conversation_id": "e14bbd24-3d7d-4a5e-93cc-fe12c23cd9c6",
+    "sequence_id": 42,
+    "message_type": "tool",
+    "content": {
+      "tool_use_id": "call_2d00d5e4d4054abc91bb4b8556ec0c54",
+      "content": "{\"status\":\"started\",\"window_name\":\"waiter\",\"window_id\":\"@3\",\"cwd\":\"/repo\",\"command\":\"sleep 1; echo ready; sleep 30\",\"exit_code\":null,\"captured_output\":{\"stdout\":\"\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\\n\",\"stderr\":\"\",\"truncated\":false}}",
+      "is_error": false
+    },
+    "display_data": {
+      "status": "started",
+      "window_name": "waiter",
+      "window_id": "@3",
+      "cwd": "/repo",
+      "command": "sleep 1; echo ready; sleep 30",
+      "exit_code": null,
+      "captured_output": {
+        "stdout": "\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n\n",
+        "stderr": "",
+        "truncated": false
+      },
+      "duration_ms": 26
+    },
+    "usage_data": null,
+    "created_at": "2026-12-08T22:21:54.805003Z"
+  }
+}

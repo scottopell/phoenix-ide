@@ -1,0 +1,40 @@
+import XCTest
+
+extension PhoenixMobileFixtureUITests {
+    /// Terminal calls and results, each as the server sends it, from the end of the
+    /// transcript up to its top: one launch, each place captured in light and in dark.
+    func testTerminalResultsCaptureEachAppearance() throws {
+        let expected = [
+            "tool.tmux.use", "tool.tmuxRun.use", "tool.tmux.result", "tool.tmuxRun.result",
+            "tool.terminal.error", "tool.terminal.commands", "tool.genericResult",
+        ]
+        launchFixtureFollowingTheDevice(.terminal)
+        XCTAssertTrue(element("fixture.ready.terminal").appears(within: 10))
+        pause(1)
+        var seen = Set(expected.filter { element($0).exists })
+        attachScreenshotInEachAppearance(named: "fixture-terminal")
+        // From inside the transcript, which ends near the screen's middle on a tall phone.
+        let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.45))
+        for step in 1...6 {
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+            pause(0.6)
+            seen.formUnion(expected.filter { element($0).exists })
+            attachScreenshotInEachAppearance(named: "fixture-terminal-up\(step)")
+        }
+        XCTAssertEqual(Set(expected).subtracting(seen), [], "each kind of card is shown")
+
+        // A long output opens in full.
+        let showAll = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show all'")).firstMatch
+        let down = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.42))
+        let up = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
+        for _ in 0..<16 where !(showAll.exists && showAll.isHittable) {
+            down.press(forDuration: 0.05, thenDragTo: up, withVelocity: .slow, thenHoldForDuration: 0.3)
+            pause(0.4)
+        }
+        XCTAssertTrue(showAll.isHittable, "the server log has a Show all")
+        showAll.tap()
+        XCTAssertTrue(app.buttons["Show less"].appears(within: 2))
+        attachScreenshotInEachAppearance(named: "fixture-terminal-opened")
+    }
+}

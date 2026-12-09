@@ -134,7 +134,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
-    private func averageBrightness(_ image: UIImage) throws -> Double {
+    func averageBrightness(_ image: UIImage) throws -> Double {
         let source = try XCTUnwrap(image.cgImage)
         var pixel = [UInt8](repeating: 0, count: 4)
         let context = try XCTUnwrap(CGContext(
@@ -1096,6 +1096,46 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// Launches `fixture` once, following the device's appearance, which
+    /// `attachScreenshotInEachAppearance(named:)` changes while it runs. The device is
+    /// put back in light when the test ends.
+    func launchFixtureFollowingTheDevice(_ fixture: FixtureID) {
+        XCUIDevice.shared.appearance = .light
+        addTeardownBlock { XCUIDevice.shared.appearance = .light }
+        app.terminate()
+        launchFixture(fixture, ["-fixture-system-appearance"])
+    }
+
+    /// The screen as it is, in light and then in dark, without launching again. Each
+    /// screenshot is taken once the screen is drawn in its appearance, which takes the
+    /// device about two seconds, and longer on a loaded machine.
+    func attachScreenshotInEachAppearance(named name: String, file: StaticString = #filePath, line: UInt = #line) {
+        for (appearance, suffix) in [(XCUIDevice.Appearance.light, "light"), (.dark, "dark")] {
+            XCUIDevice.shared.appearance = appearance
+            let dark = appearance == .dark
+            // Drawn in it, and no longer crossfading: two shots a quarter second apart
+            // agree.
+            var shot = XCUIScreen.main.screenshot()
+            var brightness = (try? averageBrightness(shot.image)) ?? -1
+            let end = Date().addingTimeInterval(8)
+            while Date() < end {
+                pause(0.25)
+                let next = XCUIScreen.main.screenshot()
+                let nextBrightness = (try? averageBrightness(next.image)) ?? -1
+                let settled = abs(nextBrightness - brightness) < 0.01 && (nextBrightness < 0.5) == dark
+                shot = next
+                brightness = nextBrightness
+                if settled { break }
+            }
+            XCTAssertEqual(brightness < 0.5, dark, "\(name) in \(suffix): brightness \(brightness)", file: file, line: line)
+            let attachment = XCTAttachment(screenshot: shot)
+            attachment.name = "\(name)-\(suffix)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        XCUIDevice.shared.appearance = .light
+    }
+
     func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
@@ -1126,6 +1166,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readFile = "read-file"
         case images
         case subAgents = "subagents"
+        case terminal
     }
 }
 

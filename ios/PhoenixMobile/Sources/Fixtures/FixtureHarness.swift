@@ -8,6 +8,16 @@ enum FixtureAppLaunch {
         arguments.contains("-fixture-dark")
     }
 
+    /// The fixture follows the device's appearance, which a test can change while the
+    /// app runs, instead of the one its launch names.
+    static let systemAppearanceFlag = "-fixture-system-appearance"
+
+    /// The appearance the fixture is drawn in: nil follows the device's.
+    static func colorScheme(in arguments: [String]) -> ColorScheme? {
+        if arguments.contains(systemAppearanceFlag) { return nil }
+        return isDark(in: arguments) ? .dark : .light
+    }
+
     static func isRequested(in arguments: [String]) -> Bool {
         arguments.contains(flag)
     }
@@ -92,6 +102,7 @@ struct FixtureScenario: Identifiable {
         case readFile = "read-file"
         case images
         case subAgents = "subagents"
+        case terminal
     }
 
     enum Payload {
@@ -136,6 +147,7 @@ struct FixtureScenario: Identifiable {
         .readFileScenario,
         .imagesScenario,
         .subAgentsScenario,
+        .terminalScenario,
         .offlineScenario,
         .cachedScenario,
         .readOnlyScenario,
@@ -188,8 +200,7 @@ struct FixtureRootView: View {
         NavigationStack {
             FixtureScenarioView(scenario: FixtureScenario.scenario(for: selection))
         }
-        .preferredColorScheme(
-            FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments) ? .dark : .light)
+        .preferredColorScheme(FixtureAppLaunch.colorScheme(in: ProcessInfo.processInfo.arguments))
         .accessibilityIdentifier("fixture.root.\(selection.rawValue)")
     }
 }

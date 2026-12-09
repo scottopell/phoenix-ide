@@ -27,7 +27,10 @@ enum ToolRenderer: Equatable {
     case spawnAgents
     case continueSubagent
     case submit
+    case terminalCommands
     case think
+    case tmux
+    case tmuxRun
     case generic
 
     /// Each tool with a renderer of its own, one line per tool, sorted by name.
@@ -42,7 +45,11 @@ enum ToolRenderer: Equatable {
         "submit_error": .submit,
         "submit_partial": .submit,
         "submit_result": .submit,
+        "terminal_command_history": .terminalCommands,
+        "terminal_last_command": .terminalCommands,
         "think": .think,
+        "tmux": .tmux,
+        "tmux_run": .tmuxRun,
     ]
 
     private static let byName = Dictionary(uniqueKeysWithValues: table.map { ($0.key, $0.value) })
@@ -74,7 +81,11 @@ struct ToolUseBlockView: View {
             ContinueSubagentUseCard(block: block)
         case .submit:
             SubmitUseCard(toolName: block["name"]?.stringValue ?? "", block: block)
-        case .images, .readFile, .generic:
+        case .tmux:
+            TmuxUseCard(block: block)
+        case .tmuxRun:
+            TmuxRunUseCard(block: block)
+        case .images, .readFile, .terminalCommands, .generic:
             GenericToolUseCard(block: block)
         }
     }
@@ -90,7 +101,8 @@ struct ToolResultMessageView: View {
     var displayData: JSONValue?
 
     var body: some View {
-        switch ToolRenderer(toolName: toolUse?.name) {
+        let renderer = ToolRenderer(toolName: toolUse?.name)
+        switch renderer {
         case .think:
             // The think result is a fixed boilerplate string ("Thoughts
             // recorded…") aimed at the LLM, not the user; the ThinkCard
@@ -149,6 +161,19 @@ struct ToolResultMessageView: View {
         case .submit:
             // The result repeats what was submitted, which the call's card shows.
             if isError {
+                GenericToolResultCard(content: content)
+            }
+        case .tmux, .tmuxRun, .terminalCommands:
+            switch TerminalResult(renderer: renderer, isError: isError, displayData: displayData, text: resultText) {
+            case .tmux(let result):
+                TmuxResultCard(result: result)
+            case .tmuxRun(let result):
+                TmuxRunResultCard(result: result)
+            case .error(let error):
+                TerminalErrorCard(error: error)
+            case .commands(let records):
+                TerminalCommandsCard(records: records)
+            case .asIs:
                 GenericToolResultCard(content: content)
             }
         case .generic:
