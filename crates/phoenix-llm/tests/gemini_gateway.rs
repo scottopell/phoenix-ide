@@ -18,6 +18,28 @@ const GEMINI_MODELS: [&str; 5] = [
     "google/gemini-3.8-flash",
 ];
 
+/// A credential helper resolves in the background; until it finishes, calls
+/// fail with `recovery_in_progress` and must be retried.
+async fn retry_while_authenticating<F, Fut>(
+    mut call: F,
+) -> Result<phoenix_core::domain::llm_types::LlmResponse, phoenix_llm::LlmError>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<
+        Output = Result<phoenix_core::domain::llm_types::LlmResponse, phoenix_llm::LlmError>,
+    >,
+{
+    for _ in 0..120 {
+        match call().await {
+            Err(error) if error.recovery_in_progress => {
+                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+            }
+            other => return other,
+        }
+    }
+    call().await
+}
+
 #[tokio::test]
 #[allow(clippy::too_many_lines)]
 #[ignore = "uses configured gateway credentials and incurs small inference charges"]
@@ -53,9 +75,9 @@ async fn gemini_gateway_signed_tool_rounds() {
                 {}
             });
             let response = if streaming {
-                client.complete_streaming(&request, &tx).await
+                retry_while_authenticating(|| client.complete_streaming(&request, &tx)).await
             } else {
-                client.complete(&request).await
+                retry_while_authenticating(|| client.complete(&request)).await
             }
             .expect("first gateway tool call succeeds");
             assert!(!response.end_turn);
@@ -241,17 +263,94 @@ async fn complete_image_probe(
                 .is_some()
             {}
         });
-        let response = client
-            .complete_streaming(request, &tx)
+        let response = retry_while_authenticating(|| client.complete_streaming(request, &tx))
             .await
             .expect("gateway image exchange succeeds");
         drop(tx);
         drain.await.unwrap();
         response
     } else {
-        client
-            .complete(request)
+        retry_while_authenticating(|| client.complete(request))
             .await
             .expect("gateway image exchange succeeds")
+    }
+}
+
+#[tokio::test]
+#[ignore = "uses configured gateway credentials and incurs small inference charges"]
+async fn gemini_gateway_streams_thought_summaries_as_progress() {
+    use phoenix_core::domain::llm_types::StreamTelemetryOutputKind;
+
+    let config = LlmConfig::from_env(std::sync::Arc::new(
+        phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect(),
+    ));
+    let registry = ModelRegistry::new(&config);
+    let efforts = [
+        EffectiveEffort::native_unknown(),
+        EffectiveEffort::explicit(ModelEffort::Low),
+        EffectiveEffort::explicit(ModelEffort::Medium),
+        EffectiveEffort::explicit(ModelEffort::High),
+    ];
+    for model in GEMINI_MODELS {
+        let client = registry
+            .get(model)
+            .expect("Gemini gateway model registered");
+        for effort in efforts {
+            let request = LlmRequest {
+                system: vec![SystemContent::new("Think carefully, then answer with only the final integer.")],
+                messages: vec![LlmMessage { source_message_id: None, role: MessageRole::User, content: vec![ContentBlock::text("Find the smallest positive integer x with x mod 7 = 3, x mod 11 = 5, and x mod 13 = 4.")] }],
+                provider_replay: None,
+                output_replay: vec![],
+                tool_availability: ToolAvailability::all(vec![]),
+                max_tokens: 16_384,
+                effective_effort: effort,
+                service_tier: EffectiveServiceTier::Standard,
+                telemetry: None,
+                cache_key: PromptCacheKey::ephemeral(),
+            };
+            let (tx, mut rx) = tokio::sync::mpsc::channel(128);
+            let drain = tokio::spawn(async move {
+                let mut text = String::new();
+                while let Some(chunk) =
+                    tokio::time::timeout(std::time::Duration::from_secs(660), rx.recv())
+                        .await
+                        .expect("live gateway stream closes within its request deadline")
+                {
+                    if let phoenix_llm::TokenChunk::Text(delta) = chunk {
+                        text.push_str(&delta);
+                    }
+                }
+                text
+            });
+            let response = retry_while_authenticating(|| client.complete_streaming(&request, &tx))
+                .await
+                .expect("thought-summary stream succeeds");
+            drop(tx);
+            let streamed = drain.await.unwrap();
+            let [ContentBlock::Text { text }] = response.content.as_slice() else {
+                panic!("{model}: expected exactly one text block")
+            };
+            assert_eq!(&streamed, text, "{model}: streamed text is the answer only");
+            assert!(!text.trim().is_empty(), "{model}: {effort:?}");
+            let telemetry = &response.stream_telemetry;
+            // Mixed = thought summaries (reasoning) arrived before the answer
+            // text. Lower levels may answer without thinking at all.
+            if effort == EffectiveEffort::explicit(ModelEffort::High) {
+                assert_eq!(
+                    telemetry.output_kind,
+                    StreamTelemetryOutputKind::Mixed,
+                    "{model}: {effort:?}"
+                );
+            }
+            println!(
+                "{model}: effort={effort:?} output_kind={:?} first_event_ms={:?} first_text_ms={:?} max_gap_ms={:?} events={} reasoning_tokens={:?}",
+                telemetry.output_kind,
+                telemetry.dispatch_to_first_provider_event_ms,
+                telemetry.dispatch_to_first_visible_text_ms,
+                telemetry.max_provider_gap_ms,
+                telemetry.provider_event_count,
+                response.usage.reasoning_tokens,
+            );
+        }
     }
 }

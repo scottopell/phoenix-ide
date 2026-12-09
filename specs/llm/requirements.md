@@ -782,6 +782,30 @@ The HTTP/SSE and WebSocket transports SHALL apply the same terminal normalizatio
 
 **Rationale:** Reasoning is authentic private provider output, not public transcript text. A completed reasoning-only turn is legitimate when usage and terminal shape prove it, while missing terminal content and pre-terminal EOF remain evidence of transport/provider loss.
 
+#### REQ-LLM-009b: Gemini Thought Summaries Keep Long Streams Active
+
+WHEN Phoenix streams a request for a built-in Gemini model through a configured Chat Completions endpoint other than Google's own
+THE SYSTEM SHALL request provider thought summaries through `extra_body.google.thinking_config.include_thoughts`
+AND SHALL encode an explicit reasoning-effort override as that configuration's `thinking_level` (`LOW`, `MEDIUM`, or `HIGH`), omitting the level for the model's native default
+AND SHALL NOT also send the top-level `reasoning_effort` field
+
+WHEN that request carries an explicit reasoning-effort override with no Gemini thinking-level equivalent
+THE SYSTEM SHALL reject the request before provider I/O
+AND SHALL NOT drop or substitute the override
+
+WHEN a Chat Completions stream delta is marked `extra_content.google.thought = true`
+THE SYSTEM SHALL count the delta as provider and reasoning progress in stream telemetry
+AND SHALL NOT deliver its text as streamed output, include it in normalized content, persist it, or replay it in a later request
+
+WHEN a Chat Completions stream delta carries a message-level Google `thought_signature`
+THE SYSTEM SHALL log and drop it
+AND SHALL continue to retain and replay tool-call thought signatures as REQ-LLM-005 requires
+
+WHEN a Gemini request is non-streaming or targets Google's own endpoint
+THE SYSTEM SHALL keep the top-level `reasoning_effort` field and SHALL NOT request thought summaries
+
+**Rationale:** With top-level `reasoning_effort`, Gemini sends no stream bytes while it thinks, so proxies and gateways close idle connections on long turns. Thought summaries arrive every few seconds and keep the connection active. Gemini rejects requests that set both controls. Phoenix has no surface for readable provider thinking and keeps it out of public content, so summaries serve only as progress. Google's own endpoint is not known to mark thoughts with the same flag; requesting summaries there could leak them into answer text. A buffered response gains nothing from interim progress. Summaries do not renew the absolute attempt deadline (REQ-LLM-011).
+
 ---
 
 ### REQ-LLM-010: Native Codex Authentication

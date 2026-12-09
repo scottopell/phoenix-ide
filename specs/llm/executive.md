@@ -135,6 +135,39 @@ specifications, dev.py tests, and API end-to-end tests. Six checks were skipped:
 four unchanged UI lanes and optional ast-grep/cargo-deny, which were unavailable.
 No production deployment is claimed.
 
+## Gemini thought-summary streaming (2026-12-09)
+
+Streaming requests for the five built-in Gemini models on a gateway endpoint now
+send `extra_body.google.thinking_config` with `include_thoughts: true` and
+`thinking_level` LOW/MEDIUM/HIGH (omitted for the native default) instead of
+top-level `reasoning_effort`. Before this change those streams sent no bytes
+until thinking finished, so long turns hit 300-second idle cutoffs at
+intermediaries. Deltas flagged `extra_content.google.thought` count as provider
+and reasoning progress, and their text is dropped. It never streams, persists,
+or replays. Message-level text signatures are dropped; tool-call signatures
+replay as before. Non-streaming requests and Google's own endpoint keep
+`reasoning_effort`. The direct endpoint has not been probed (task 38010), and
+showing thinking live is a separate product question (task 38011).
+[ADR-369](../adrs/369_stream-gemini-thought-summaries-as-progress-only.md)
+records the decision.
+
+The ignored `gemini_gateway_streams_thought_summaries_as_progress` probe ran all
+five models at native/low/medium/high on the configured gateway. Every request
+was accepted. For 18 of 20, reasoning progress was recorded before or with the
+answer text. Carbon and Argon at LOW answered without thinking. On the Gemini 4
+models, the first event usually arrived in roughly 1-7 s, up to 14 s before the
+first answer text, with event gaps under 9 s. Earlier runs saw Carbon's first
+event at 30-120 s, which looks like provider queueing. Gemini 3.8 Flash at LOW and HIGH
+sent its summary in the same moment as the answer (about 12 s), so this short
+prompt does not show Flash keeping a stream active. With the new request shape,
+the existing signed-tool-round and tool-result-image probes passed for every
+model in both streaming and non-streaming modes. Unit fixtures cover the
+request matrix, rejection of unrepresentable levels, interleaved thoughts and
+answer text, a thought-only stream, thoughts before signed tool calls, and
+replay without thought text. These short probes do not establish behavior on
+turns longer than five minutes. Turns stay bounded by the absolute attempt
+deadline (REQ-LLM-011).
+
 ## Direct Google tool-result images (2026-11-29)
 
 On Google's own Chat Completions endpoint, tool-result images follow the tool
@@ -315,6 +348,7 @@ Coordinator Bash and watch listing publish disjoint closed operation variants un
 | **REQ-LLM-008:** Request Observability | ✅ Complete | Provider-centric TTFT is measured at each request-dispatch boundary through the first generation-bearing provider event across Anthropic SSE, OpenAI Responses SSE/WebSocket, and OpenAI Chat Completions SSE transports; content-free per-attempt metrics persist relationally and the usage dashboard reports bounded first-attempt/retry percentiles, threshold rates, trends, and provider/model/transport comparisons |
 | **REQ-LLM-008a:** Reasoning Effort in Request Observability | ✅ Complete | Request spans distinguish explicit, known-native, unknown-native, and unsupported effort states |
 | **REQ-LLM-009:** Streaming Responses | ✅ Complete | Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions stream into the shared normalized response contract |
+| **REQ-LLM-009b:** Gemini Thought Summaries Keep Long Streams Active | ✅ Complete | Gateway-route streaming Gemini requests use `streaming_chat_reasoning_control`; flagged deltas are progress only. Unit: `streaming_gateway_gemini_requests_thought_summaries_instead_of_reasoning_effort`, `streaming_non_gateway_routes_keep_reasoning_effort`, `gemini_thinking_level_rejects_efforts_it_cannot_represent`, `gemini_thought_summaries_count_as_progress_but_never_become_text`, `gemini_thoughts_before_signed_tool_call_replay_only_the_signature`. Live: ignored `gemini_gateway_streams_thought_summaries_as_progress`. Google's own endpoint is not enabled (task 38010). |
 | **REQ-LLM-010:** Native Codex Authentication | ✅ Complete | Phoenix-owned OAuth credential is the sole Codex auth source. Provider auth rejection invalidates the exact bearer on the account-bound route, covered by `codex_stream_401_forces_refresh_before_the_next_request` and `account_bound_rejection_forces_refresh_only_for_the_rejected_bearer`. |
 | **REQ-LLM-011:** Absolute Provider-Attempt Deadline | ✅ Complete | One ten-minute service deadline covers credential resolution, WebSocket activity/recovery, HTTP/SSE fallback, body consumption, and normalization without renewal |
 | **REQ-LLM-012:** Total and Idempotent Attempt Outcomes | ✅ Complete | Timeout is distinct from cancellation/network failure; terminal capture and persistence are first-winner/idempotent |

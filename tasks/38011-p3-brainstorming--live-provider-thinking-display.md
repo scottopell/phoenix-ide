@@ -1,0 +1,3 @@
+Phoenix cannot show provider thinking while it streams. `TokenChunk` has only `Text` and `RateLimitSnapshot`. Anthropic thinking stays in private replay. iOS hides `thinking` blocks, and REQ-LLM-005 keeps readable thinking out of public messages, transcripts, search and exports. Gemini thought summaries (ADR-369), Anthropic thinking deltas, and Responses reasoning summaries are all dropped after counting as progress.
+
+Decide whether to show live thinking for every provider. One shape: a new `TokenChunk::Thinking` and SSE wire event, an ephemeral display in web and iOS that is never persisted, and an amendment to the REQ-LLM-005 privacy rule. Needs a product decision before implementation.
