@@ -368,6 +368,7 @@ fn arb_llm_error_event() -> impl Strategy<Value = Event> {
             recovery_in_progress: false,
             observed_at: chrono::Utc::now(),
             resets_at: None,
+            observation: None,
         }
     })
 }
@@ -849,6 +850,7 @@ proptest! {
             recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
         resets_at: None,
+        observation: None,
         };
 
         let result = transition(&state, &test_context(), event);
@@ -862,6 +864,70 @@ proptest! {
                 prop_assert_eq!(new_attempt, attempt + 1);
             }
             _ => prop_assert!(false, "Should stay in LlmRequesting with incremented attempt"),
+        }
+    }
+
+    // A silent stall (no provider events for at least the threshold) of a
+    // server/network/timeout error is never automatically retried, from any
+    // state, for parents and sub-agents alike.
+    #[test]
+    fn prop_silent_stall_never_schedules_retry(
+        state in prop_oneof![
+            arb_state(),
+            (1u32..=phoenix_core::domain::retry_policy::OVERLOAD_MAX_ATTEMPTS).prop_map(|attempt| {
+                let at = chrono::Utc::now();
+                ConvState::ServerOverloadRetrying {
+                    retry: ServerOverloadRetry {
+                        target: ServerOverloadTarget::Ordinary,
+                        phase: ServerOverloadPhase::InFlight,
+                        attempt,
+                        started_at: at,
+                        deadline_at: at + chrono::Duration::seconds(120),
+                        logical_request_id: "logical-request".to_string(),
+                        model_id: "test-model".to_string(),
+                    },
+                }
+            }),
+        ],
+        error_kind in prop_oneof![
+            Just(ErrorKind::ServerError),
+            Just(ErrorKind::Network),
+            Just(ErrorKind::TimedOut),
+        ],
+        attempt in 1u32..5,
+        attempt_ms in 120_000u64..3_600_000,
+        episode_extra_ms in 0u64..600_000,
+        episode_events in 0u32..1_000,
+        is_sub_agent in any::<bool>(),
+        message in "[a-zA-Z ]{1,30}",
+    ) {
+        let mut context = test_context();
+        context.is_sub_agent = is_sub_agent;
+        let event = Event::LlmError {
+            message,
+            error_kind,
+            attempt,
+            recovery_in_progress: false,
+            observed_at: chrono::Utc::now(),
+            resets_at: None,
+            observation: Some(phoenix_core::domain::retry_policy::LlmFailureObservation {
+                attempt: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                    elapsed_ms: attempt_ms,
+                    provider_event_count: 0,
+                },
+                episode: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                    elapsed_ms: attempt_ms + episode_extra_ms,
+                    provider_event_count: episode_events,
+                },
+            }),
+        };
+        if let Ok(result) = transition(&state, &context, event) {
+            prop_assert!(
+                !result.effects.iter().any(|effect| matches!(effect, Effect::ScheduleRetry { .. })),
+                "silent stall scheduled a retry from {:?}: {:?}",
+                state,
+                result.effects
+            );
         }
     }
 
@@ -881,6 +947,7 @@ proptest! {
             recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
         resets_at: None,
+        observation: None,
         };
 
         let result = transition(&state, &test_context(), event);
@@ -908,6 +975,7 @@ proptest! {
             recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
         resets_at: None,
+        observation: None,
         };
 
         let result = transition(&state, &test_context(), event);
@@ -1270,6 +1338,7 @@ fn test_retry_cycle() {
             recovery_in_progress: false,
             observed_at: chrono::Utc::now(),
             resets_at: None,
+            observation: None,
         },
     )
     .unwrap();

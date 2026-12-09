@@ -16257,7 +16257,9 @@ fn build_sub_agent_fan_in(
                     || "Turn budget exhausted. No progress report was submitted.".into(),
                     |report| format!("Turn budget exhausted. {report}"),
                 ),
-                SubAgentOutcome::Failure { error, .. } => format!("Failed: {error}"),
+                SubAgentOutcome::Failure { error, .. } => {
+                    phoenix_core::domain::sub_agent_result::render_sub_agent_failure(error)
+                }
                 SubAgentOutcome::TimedOut => {
                     "Timed out: sub-agent exceeded its time limit".to_string()
                 }

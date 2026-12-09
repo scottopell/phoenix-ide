@@ -30,7 +30,7 @@ use phoenix_core::domain::db_schema::{AskReference, ErrorKind, ToolResult, Usage
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
-    AutoRetryPolicy, GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
+    AutoRetryPolicy, LlmFailureObservation, GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
 };
 use phoenix_core::domain::sub_agent_result::{continued_child_result, continued_child_run_id};
 use phoenix_core::domain::tool_round::{
@@ -542,6 +542,7 @@ pub fn transition(
                 message,
                 error_kind,
                 observed_at,
+                observation,
                 ..
             } = &event
             {
@@ -550,6 +551,8 @@ pub fn transition(
                         retry,
                         context,
                         message,
+                        error_kind,
+                        observation.as_ref(),
                         *observed_at,
                     )?;
                     return Ok(if context.is_sub_agent {
@@ -625,6 +628,8 @@ pub fn transition(
                             retry,
                             context,
                             message,
+                            error_kind,
+                            None,
                             *observed_at,
                         );
                     }
@@ -2259,8 +2264,19 @@ fn continue_overload_after_mixed_transient(
     retry: &ServerOverloadRetry,
     _context: &ConvContext,
     message: &str,
+    error_kind: &ErrorKind,
+    observation: Option<&LlmFailureObservation>,
     observed_at: chrono::DateTime<chrono::Utc>,
 ) -> Result<TransitionResult, TransitionError> {
+    if retry_policy(error_kind, observation).is_none() {
+        return overload_terminal(
+            retry,
+            retry_terminal_message(error_kind, retry.attempt, message, observation),
+            error_kind.clone(),
+            None,
+        )
+        .map(CoreTransitionResult::into_conv_result);
+    }
     let next_attempt = retry.attempt + 1;
     if next_attempt > OVERLOAD_MAX_ATTEMPTS {
         return overload_terminal(
@@ -2488,11 +2504,15 @@ fn handle_core_error_retry(
             CoreEvent::LlmError {
                 ref error_kind,
                 resets_at,
+                ref observation,
                 ..
             },
-        ) if retry_policy(error_kind).is_some_and(|policy| *attempt < policy.max_attempts()) => {
+        ) if retry_policy(error_kind, observation.as_ref())
+            .is_some_and(|policy| *attempt < policy.max_attempts()) =>
+        {
             let new_attempt = attempt + 1;
-            let policy = retry_policy(error_kind).expect("retry guard established policy");
+            let policy = retry_policy(error_kind, observation.as_ref())
+                .expect("retry guard established policy");
             let delay = retry_delay(policy, new_attempt, &context.conversation_id);
             let reason = error_kind_to_attempt_reason(error_kind);
 
@@ -2517,14 +2537,12 @@ fn handle_core_error_retry(
                 message,
                 error_kind,
                 resets_at,
+                observation,
                 ..
             },
         ) => {
-            let error_message = if error_kind.is_auto_retryable() {
-                format!("Failed after {attempt} attempts: {message}")
-            } else {
-                message
-            };
+            let error_message =
+                retry_terminal_message(&error_kind, *attempt, &message, observation.as_ref());
 
             Ok(CoreTransitionResult::new(CoreState::Error {
                 message: error_message.clone(),
@@ -2584,13 +2602,15 @@ fn handle_core_continuation(
             CoreEvent::LlmError {
                 ref error_kind,
                 resets_at,
+                ref observation,
                 ..
             },
-        ) if retry_policy(error_kind)
+        ) if retry_policy(error_kind, observation.as_ref())
             .is_some_and(|policy| request.attempt < policy.max_attempts()) =>
         {
             let new_attempt = request.attempt + 1;
-            let policy = retry_policy(error_kind).expect("retry guard established policy");
+            let policy = retry_policy(error_kind, observation.as_ref())
+                .expect("retry guard established policy");
             let delay = retry_delay(policy, new_attempt, &context.conversation_id);
             let reason = error_kind_to_attempt_reason(error_kind);
             let mut next_request = request.clone();
@@ -3866,10 +3886,10 @@ pub fn transition_parent(
                 ..
             }),
         ) if request.operation_id == operation_id
-            && retry_policy(&error_kind)
+            && retry_policy(&error_kind, None)
                 .is_some_and(|policy| request.attempt < policy.max_attempts()) =>
         {
-            let policy = retry_policy(&error_kind).expect("retry guard established policy");
+            let policy = retry_policy(&error_kind, None).expect("retry guard established policy");
             let mut next_request = request.clone();
             next_request.attempt += 1;
             let attempt = next_request.attempt;
@@ -3922,9 +3942,10 @@ pub fn transition_parent(
             ParentEvent::Core(CoreEvent::LlmError {
                 ref message,
                 ref error_kind,
+                ref observation,
                 ..
             }),
-        ) if retry_policy(error_kind)
+        ) if retry_policy(error_kind, observation.as_ref())
             .is_none_or(|policy| request.attempt >= policy.max_attempts()) =>
         {
             Ok(ParentTransitionResult::new(ParentState::Core(
@@ -4270,14 +4291,14 @@ pub fn transition_sub_agent(
             SubAgentEvent::Core(CoreEvent::LlmError {
                 message,
                 error_kind,
+                observation,
                 ..
             }),
-        ) if retry_policy(&error_kind).is_none_or(|policy| *attempt >= policy.max_attempts()) => {
-            let error_message = if error_kind.is_auto_retryable() {
-                format!("Failed after {attempt} attempts: {message}")
-            } else {
-                message
-            };
+        ) if retry_policy(&error_kind, observation.as_ref())
+            .is_none_or(|policy| *attempt >= policy.max_attempts()) =>
+        {
+            let error_message =
+                retry_terminal_message(&error_kind, *attempt, &message, observation.as_ref());
             Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
                 error: error_message.clone(),
                 error_kind: error_kind.clone(),
@@ -4552,7 +4573,7 @@ pub fn handle_outcome(
     outcome: EffectOutcome,
 ) -> Result<TransitionResult, InvalidOutcome> {
     let event = match outcome {
-        EffectOutcome::Llm(llm) => llm_outcome_to_event(llm.reject_invalid_tool_calls(), state),
+        EffectOutcome::Llm(llm) => return handle_llm_outcome(state, context, llm, None),
         EffectOutcome::Tool(tool) => tool_outcome_to_event(tool),
         EffectOutcome::SubAgent { agent_id, outcome } => {
             Event::SubAgentResult { agent_id, outcome }
@@ -4568,10 +4589,33 @@ pub fn handle_outcome(
     })
 }
 
+/// [`handle_outcome`] for an LLM outcome, with the failed attempt's timing
+/// when the executor observed it.
+///
+/// # Errors
+///
+/// Returns [`InvalidOutcome`] when the outcome is not valid for the current
+/// state.
+pub fn handle_llm_outcome(
+    state: &ConvState,
+    context: &ConvContext,
+    outcome: LlmOutcome,
+    observation: Option<LlmFailureObservation>,
+) -> Result<TransitionResult, InvalidOutcome> {
+    let event = llm_outcome_to_event(outcome.reject_invalid_tool_calls(), state, observation);
+    transition(state, context, event).map_err(|e| InvalidOutcome {
+        reason: e.to_string(),
+    })
+}
+
 /// Convert `LlmOutcome` to the equivalent `Event` for delegation to `transition()`.
 #[allow(clippy::too_many_lines)] // Pure-data dispatch over a wide LlmOutcome enum
 #[must_use]
-pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
+pub fn llm_outcome_to_event(
+    outcome: LlmOutcome,
+    state: &ConvState,
+    observation: Option<LlmFailureObservation>,
+) -> Event {
     let observed_at = chrono::Utc::now();
     match outcome {
         LlmOutcome::Response {
@@ -4600,6 +4644,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at,
+                observation,
             }
         }
         LlmOutcome::UsageLimitReached { details, message } => {
@@ -4616,6 +4661,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 // retry — usage-limit is non-retryable and never reaches
                 // `Effect::ScheduleRetry`.
                 resets_at: details.resets_at,
+                observation: None,
             }
         }
         LlmOutcome::ServerError { status, body } => {
@@ -4627,6 +4673,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation,
             }
         }
         LlmOutcome::InvalidResponse { message } => {
@@ -4638,6 +4685,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation,
             }
         }
         LlmOutcome::ServerOverloaded {
@@ -4662,6 +4710,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation,
             }
         }
         LlmOutcome::TimedOut { message } => {
@@ -4673,6 +4722,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation,
             }
         }
         LlmOutcome::TokenBudgetExceeded => {
@@ -4684,6 +4734,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::AuthError {
@@ -4698,6 +4749,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::RequestRejected { message } => {
@@ -4709,6 +4761,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::ContentFiltered { message } => {
@@ -4720,6 +4773,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::PromptRejected { message } => {
@@ -4731,6 +4785,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::OutputTokensExhausted { message } => {
@@ -4742,6 +4797,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::ConnectivityUnavailable { message } => {
@@ -4753,6 +4809,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
         LlmOutcome::Cancelled => {
@@ -4764,6 +4821,7 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 recovery_in_progress: false,
                 observed_at,
                 resets_at: None,
+                observation: None,
             }
         }
     }
@@ -4979,11 +5037,71 @@ impl RetryPolicy {
     }
 }
 
-fn retry_policy(kind: &ErrorKind) -> Option<RetryPolicy> {
-    let policy = kind.auto_retry_policy();
+fn retry_policy(
+    kind: &ErrorKind,
+    observation: Option<&LlmFailureObservation>,
+) -> Option<RetryPolicy> {
+    let policy = kind.auto_retry_policy_after(observation);
     policy
         .allows_auto_retry()
         .then_some(RetryPolicy { kind: policy })
+}
+
+/// Terminal text for an LLM error that ends automatic retry. Kinds without an
+/// automatic retry policy keep the provider message verbatim.
+fn retry_terminal_message(
+    error_kind: &ErrorKind,
+    attempt: u32,
+    message: &str,
+    observation: Option<&LlmFailureObservation>,
+) -> String {
+    if !error_kind.is_auto_retryable() {
+        return message.to_owned();
+    }
+    let attempts = plural(attempt, "attempt", "attempts");
+    let Some(observation) = observation else {
+        return format!("Failed after {attempt} {attempts}: {message}");
+    };
+    let episode = observation.episode;
+    let events = plural(
+        episode.provider_event_count,
+        "provider event",
+        "provider events",
+    );
+    let suffix = if error_kind.is_silent_stall_failure(&observation.attempt) {
+        format!(
+            " Automatic retry skipped: the last attempt received no provider events for {}, \
+             so an identical request is likely to stall again.",
+            format_elapsed_ms(observation.attempt.elapsed_ms)
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "Failed after {attempt} {attempts} ({} elapsed, {} {events}): {message}{suffix}",
+        format_elapsed_ms(episode.elapsed_ms),
+        episode.provider_event_count,
+    )
+}
+
+fn plural(count: u32, singular: &'static str, plural: &'static str) -> &'static str {
+    if count == 1 {
+        singular
+    } else {
+        plural
+    }
+}
+
+/// `42s` below a minute, `15m 04s` below an hour, otherwise `1h 02m`.
+fn format_elapsed_ms(elapsed_ms: u64) -> String {
+    let secs = elapsed_ms / 1_000;
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3_600, (secs % 3_600) / 60)
+    }
 }
 
 fn retry_delay(policy: RetryPolicy, attempt: u32, conversation_id: &str) -> Duration {
@@ -5987,6 +6105,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at,
                     resets_at: None,
+                    observation: None,
                 },
                 ServerOverloadTarget::Continuation { operation_id, .. } => {
                     Event::ContinuationError {
@@ -6065,6 +6184,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at: at + chrono::Duration::seconds(1),
                     resets_at: None,
+                    observation: None,
                 },
                 ServerOverloadTarget::Continuation { operation_id, .. } => {
                     Event::ContinuationError {
@@ -6123,6 +6243,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: at + chrono::Duration::seconds(1),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -6181,6 +6302,7 @@ mod tests {
                 recovery_in_progress: true,
                 observed_at: at + chrono::Duration::seconds(9),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -6452,6 +6574,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
                 ErrorKind::InvalidRequest,
                 "request rejected",
@@ -7135,6 +7258,7 @@ mod tests {
                 message: "You've hit your usage limit.".to_string(),
             },
             &ConvState::LlmRequesting { attempt: 1 },
+            None,
         );
         assert!(
             matches!(
@@ -7164,6 +7288,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: Some(resets),
+                observation: None,
             },
         )
         .expect("usage-limit LlmError must transition to Error");
@@ -7193,6 +7318,7 @@ mod tests {
                 recovery_in_progress: true,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -7243,6 +7369,7 @@ mod tests {
                 recovery_in_progress: true,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -7502,6 +7629,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -7530,6 +7658,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -7566,6 +7695,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -7594,6 +7724,429 @@ mod tests {
         assert!(first.iter().sum::<Duration>() <= Duration::from_secs(75));
     }
 
+    fn silent_stall_observation(attempt_ms: u64, attempt_events: u32) -> LlmFailureObservation {
+        LlmFailureObservation {
+            attempt: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                elapsed_ms: attempt_ms,
+                provider_event_count: attempt_events,
+            },
+            episode: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                elapsed_ms: attempt_ms + 400,
+                provider_event_count: attempt_events,
+            },
+        }
+    }
+
+    fn observed_llm_error(
+        error_kind: ErrorKind,
+        attempt: u32,
+        message: &str,
+        observation: Option<LlmFailureObservation>,
+    ) -> Event {
+        Event::LlmError {
+            message: message.to_string(),
+            error_kind,
+            attempt,
+            recovery_in_progress: false,
+            observed_at: chrono::Utc::now(),
+            resets_at: None,
+            observation,
+        }
+    }
+
+    fn schedules_retry(result: &TransitionResult) -> bool {
+        result
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ScheduleRetry { .. }))
+    }
+
+    const SILENT_STALL_SUFFIX: &str = " Automatic retry skipped: the last attempt received no \
+        provider events for 5m 01s, so an identical request is likely to stall again.";
+
+    #[test]
+    fn silent_stall_terminalizes_server_network_and_timeout_without_retry() {
+        for kind in [
+            ErrorKind::ServerError,
+            ErrorKind::Network,
+            ErrorKind::TimedOut,
+        ] {
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &test_context(),
+                observed_llm_error(
+                    kind.clone(),
+                    1,
+                    "idle cutoff",
+                    Some(silent_stall_observation(301_000, 0)),
+                ),
+            )
+            .unwrap();
+            assert!(!schedules_retry(&result), "{kind:?} scheduled a retry");
+            let ConvState::Error {
+                message,
+                error_kind,
+                ..
+            } = &result.new_state
+            else {
+                panic!("{kind:?} did not terminalize: {:?}", result.new_state);
+            };
+            assert_eq!(error_kind, &kind);
+            assert!(error_kind.is_user_resumable());
+            assert_eq!(
+                message,
+                &format!(
+                    "Failed after 1 attempt (5m 01s elapsed, 0 provider events): idle cutoff{SILENT_STALL_SUFFIX}"
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn silent_stall_threshold_boundary_and_events_decide_retry() {
+        for (elapsed_ms, events, retries) in
+            [(119_999, 0, true), (120_000, 0, false), (600_000, 1, true)]
+        {
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &test_context(),
+                observed_llm_error(
+                    ErrorKind::ServerError,
+                    1,
+                    "Server error 500: x",
+                    Some(silent_stall_observation(elapsed_ms, events)),
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                schedules_retry(&result),
+                retries,
+                "elapsed {elapsed_ms}ms, {events} events"
+            );
+            assert_eq!(
+                matches!(result.new_state, ConvState::LlmRequesting { attempt: 2 }),
+                retries
+            );
+        }
+    }
+
+    #[test]
+    fn missing_observation_keeps_generic_retry_and_failure_text() {
+        let retry = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &test_context(),
+            observed_llm_error(ErrorKind::Network, 1, "reset", None),
+        )
+        .unwrap();
+        assert!(schedules_retry(&retry));
+        let exhausted = transition(
+            &ConvState::LlmRequesting {
+                attempt: MAX_RETRY_ATTEMPTS,
+            },
+            &test_context(),
+            observed_llm_error(ErrorKind::Network, MAX_RETRY_ATTEMPTS, "reset", None),
+        )
+        .unwrap();
+        assert!(matches!(
+            &exhausted.new_state,
+            ConvState::Error { message, .. } if message == "Failed after 3 attempts: reset"
+        ));
+    }
+
+    #[test]
+    fn exhausted_retry_reports_episode_telemetry() {
+        let observation = LlmFailureObservation {
+            attempt: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                elapsed_ms: 2_000,
+                provider_event_count: 0,
+            },
+            episode: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                elapsed_ms: 904_500,
+                provider_event_count: 7,
+            },
+        };
+        let result = transition(
+            &ConvState::LlmRequesting {
+                attempt: MAX_RETRY_ATTEMPTS,
+            },
+            &test_context(),
+            observed_llm_error(
+                ErrorKind::ServerError,
+                MAX_RETRY_ATTEMPTS,
+                "Server error 500: boom",
+                Some(observation),
+            ),
+        )
+        .unwrap();
+        assert!(matches!(
+            &result.new_state,
+            ConvState::Error { message, error_kind: ErrorKind::ServerError, .. }
+                if message == "Failed after 3 attempts (15m 04s elapsed, 7 provider events): Server error 500: boom"
+        ));
+    }
+
+    #[test]
+    fn silent_stall_observation_does_not_change_other_retry_policies() {
+        let stalled = silent_stall_observation(301_000, 0);
+        for kind in [
+            ErrorKind::RateLimit,
+            ErrorKind::InvalidResponse,
+            ErrorKind::ServerOverloaded,
+            ErrorKind::Auth,
+        ] {
+            for attempt in [1, MAX_RETRY_ATTEMPTS] {
+                let state = ConvState::LlmRequesting { attempt };
+                let with = transition(
+                    &state,
+                    &test_context(),
+                    observed_llm_error(kind.clone(), attempt, "m", Some(stalled)),
+                );
+                let without = transition(
+                    &state,
+                    &test_context(),
+                    observed_llm_error(kind.clone(), attempt, "m", None),
+                );
+                let decisions = |r: &Result<TransitionResult, TransitionError>| {
+                    r.as_ref()
+                        .map(|r| (format!("{:?}", r.new_state), schedules_retry(r)))
+                        .map_err(ToString::to_string)
+                };
+                if matches!(kind, ErrorKind::RateLimit | ErrorKind::InvalidResponse) {
+                    assert_eq!(schedules_retry(with.as_ref().unwrap()), attempt == 1);
+                }
+                if attempt == MAX_RETRY_ATTEMPTS && kind.is_generic_auto_retryable() {
+                    // Exhaustion text gains telemetry; the decision does not change.
+                    assert_eq!(
+                        decisions(&with).map(|(_, retry)| retry),
+                        decisions(&without).map(|(_, retry)| retry)
+                    );
+                } else {
+                    assert_eq!(decisions(&with), decisions(&without), "{kind:?} {attempt}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sub_agent_silent_stall_fails_and_notifies_parent_with_enriched_text() {
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &sub_agent_context(),
+            observed_llm_error(
+                ErrorKind::Network,
+                1,
+                "stream closed",
+                Some(silent_stall_observation(301_000, 0)),
+            ),
+        )
+        .unwrap();
+        let expected = format!(
+            "Failed after 1 attempt (5m 01s elapsed, 0 provider events): stream closed{SILENT_STALL_SUFFIX}"
+        );
+        assert!(!schedules_retry(&result));
+        assert!(matches!(
+            &result.new_state,
+            ConvState::Failed { error, error_kind: ErrorKind::Network } if *error == expected
+        ));
+        assert!(result.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::NotifyParent {
+                outcome: SubAgentOutcome::Failure { error, error_kind: ErrorKind::Network },
+            } if *error == expected
+        )));
+    }
+
+    #[test]
+    fn sub_agent_fast_failure_still_retries_with_observation() {
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &sub_agent_context(),
+            observed_llm_error(
+                ErrorKind::Network,
+                1,
+                "reset",
+                Some(silent_stall_observation(100, 0)),
+            ),
+        )
+        .unwrap();
+        assert!(schedules_retry(&result));
+    }
+
+    #[test]
+    fn continuation_errors_keep_generic_retry() {
+        let result = transition(
+            &ConvState::AwaitingContinuation {
+                request: ContinuationSummaryRequest {
+                    operation_id: "continuation-op".to_string(),
+                    rejected_tool_calls: vec![],
+                    attempt: 1,
+                },
+            },
+            &test_context(),
+            Event::ContinuationError {
+                operation_id: "continuation-op".to_string(),
+                message: "upstream 500".to_string(),
+                error_kind: ErrorKind::ServerError,
+                observed_at: chrono::Utc::now(),
+                resets_at: None,
+            },
+        )
+        .unwrap();
+        assert!(schedules_retry(&result));
+    }
+
+    #[test]
+    fn mixed_transient_silent_stall_terminalizes_overload_incident() {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let state = ConvState::ServerOverloadRetrying {
+            retry: ServerOverloadRetry {
+                target: ServerOverloadTarget::Ordinary,
+                phase: ServerOverloadPhase::InFlight,
+                attempt: 2,
+                started_at: at,
+                deadline_at: at + chrono::Duration::seconds(120),
+                logical_request_id: "logical-request".to_string(),
+                model_id: "test-model".to_string(),
+            },
+        };
+        let event = || {
+            observed_llm_error(
+                ErrorKind::ServerError,
+                2,
+                "Server error 500: idle",
+                Some(silent_stall_observation(301_000, 0)),
+            )
+        };
+        let expected = format!(
+            "Failed after 2 attempts (5m 01s elapsed, 0 provider events): Server error 500: idle{SILENT_STALL_SUFFIX}"
+        );
+
+        let parent = transition(&state, &test_context(), event()).unwrap();
+        assert!(!schedules_retry(&parent));
+        assert!(matches!(
+            &parent.new_state,
+            ConvState::Error { message, error_kind: ErrorKind::ServerError, .. } if *message == expected
+        ));
+
+        let child = transition(&state, &sub_agent_context(), event()).unwrap();
+        assert!(!schedules_retry(&child));
+        assert!(matches!(
+            &child.new_state,
+            ConvState::Failed { error, error_kind: ErrorKind::ServerError } if *error == expected
+        ));
+        assert!(child.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::NotifyParent {
+                outcome: SubAgentOutcome::Failure { error, .. },
+            } if *error == expected
+        )));
+    }
+
+    #[test]
+    fn fast_failures_keep_generic_waits_and_attempt_bound_with_observation() {
+        for (attempt, expected) in [(1, Duration::from_secs(2)), (2, Duration::from_secs(4))] {
+            let result = transition(
+                &ConvState::LlmRequesting { attempt },
+                &test_context(),
+                observed_llm_error(
+                    ErrorKind::ServerError,
+                    attempt,
+                    "Server error 500: x",
+                    Some(silent_stall_observation(1_500, 0)),
+                ),
+            )
+            .unwrap();
+            assert!(result.effects.iter().any(|effect| matches!(
+                effect,
+                Effect::ScheduleRetry {
+                    delay,
+                    attempt: scheduled,
+                    max_attempts: MAX_RETRY_ATTEMPTS,
+                    ..
+                } if *scheduled == attempt + 1 && *delay == expected
+            )));
+        }
+    }
+
+    #[test]
+    fn llm_outcome_observation_reaches_generic_retryable_errors_only() {
+        let observation = silent_stall_observation(301_000, 0);
+        let state = ConvState::LlmRequesting { attempt: 1 };
+        let observed = |outcome| {
+            let Event::LlmError { observation, .. } =
+                llm_outcome_to_event(outcome, &state, Some(observation))
+            else {
+                panic!("expected LlmError");
+            };
+            observation
+        };
+        for outcome in [
+            LlmOutcome::RateLimited {
+                retry_after: None,
+                resets_at: None,
+            },
+            LlmOutcome::ServerError {
+                status: 500,
+                body: "x".into(),
+            },
+            LlmOutcome::InvalidResponse {
+                message: "x".into(),
+            },
+            LlmOutcome::NetworkError {
+                message: "x".into(),
+            },
+            LlmOutcome::TimedOut {
+                message: "x".into(),
+            },
+        ] {
+            assert_eq!(observed(outcome), Some(observation));
+        }
+        for outcome in [
+            LlmOutcome::AuthError {
+                message: "x".into(),
+                recovery_in_progress: false,
+            },
+            LlmOutcome::RequestRejected {
+                message: "x".into(),
+            },
+            LlmOutcome::Cancelled,
+        ] {
+            assert_eq!(observed(outcome), None);
+        }
+    }
+
+    #[test]
+    fn retry_terminal_message_formats_durations_and_counts() {
+        assert_eq!(format_elapsed_ms(42_999), "42s");
+        assert_eq!(format_elapsed_ms(60_000), "1m 00s");
+        assert_eq!(format_elapsed_ms(904_000), "15m 04s");
+        assert_eq!(format_elapsed_ms(3_720_000), "1h 02m");
+        let one_event = LlmFailureObservation {
+            attempt: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                elapsed_ms: 42_000,
+                provider_event_count: 1,
+            },
+            episode: phoenix_core::domain::retry_policy::LlmAttemptTiming {
+                elapsed_ms: 42_000,
+                provider_event_count: 1,
+            },
+        };
+        assert_eq!(
+            retry_terminal_message(&ErrorKind::Network, 1, "reset", Some(&one_event)),
+            "Failed after 1 attempt (42s elapsed, 1 provider event): reset"
+        );
+        assert_eq!(
+            retry_terminal_message(&ErrorKind::Auth, 1, "denied", Some(&one_event)),
+            "denied"
+        );
+        assert_eq!(
+            retry_terminal_message(&ErrorKind::RateLimit, 3, "Rate limited", None),
+            "Failed after 3 attempts: Rate limited"
+        );
+    }
+
     #[test]
     fn generic_retry_delays_remain_two_then_four_seconds() {
         let context = test_context();
@@ -7608,6 +8161,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
             )
             .unwrap();
@@ -7636,6 +8190,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         );
         assert!(matches!(
@@ -7764,6 +8319,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
             )
             .unwrap();
@@ -7799,6 +8355,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -7896,6 +8453,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
             )
             .unwrap();
@@ -9151,6 +9709,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -9220,6 +9779,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -9382,6 +9942,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -9417,6 +9978,7 @@ mod tests {
                     recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
             )
             .unwrap();
@@ -9454,6 +10016,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();
@@ -9489,6 +10052,7 @@ mod tests {
                 recovery_in_progress: false,
                 observed_at: chrono::Utc::now(),
                 resets_at: None,
+                observation: None,
             },
         )
         .unwrap();

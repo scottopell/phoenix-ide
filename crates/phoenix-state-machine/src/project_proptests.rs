@@ -682,6 +682,7 @@ mod random_walk {
                             recovery_in_progress: recovery,
                             observed_at: chrono::Utc::now(),
                             resets_at: None,
+                            observation: None,
                         }
                     }
                     2 => Event::UserCancel {
@@ -847,6 +848,7 @@ mod random_walk {
                         recovery_in_progress: false,
                         observed_at: chrono::Utc::now(),
                         resets_at: None,
+                        observation: None,
                     }
                 }
                 _ => Event::UserCancel {
