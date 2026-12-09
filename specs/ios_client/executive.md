@@ -86,10 +86,10 @@ do not block that migration.
 
 | Section | Status | Task |
 |---|---|---|
-| Program completion owner | In progress | `tasks/04011-p1-in-progress--ios-vnext-productconversation-expansion.md` |
-| ProductConversation migration | List, cache and navigation identity shipped; open-conversation composition is in an open pull request | `tasks/04004-p1-in-progress--ios-vnext-productconversation-migration.md` |
+| Program completion owner | Closed: the sections are tracked by their own tasks | `tasks/04011-p1-done--ios-vnext-productconversation-expansion.md` |
+| ProductConversation migration | List, cache, navigation identity and History shipped; an open conversation's earlier contexts are not shown (`tasks/43012-p2-ready--ios-open-conversation-earlier-contexts.md`) | `tasks/04004-p1-done--ios-vnext-productconversation-migration.md` |
 | Deterministic rendering fixture harness | Complete | `tasks/04005-p1-done--ios-vnext-rendering-fixture-harness.md` |
-| Conversation status and actions | Blocked by ProductConversation migration | `tasks/04006-p2-blocked--ios-vnext-conversation-status-actions.md` |
+| Conversation status and actions | Ready | `tasks/04006-p2-ready--ios-vnext-conversation-status-actions.md` |
 | Tool-output rendering | Ready | `tasks/04007-p2-ready--ios-vnext-tool-output-rendering.md` |
 | Durable composer draft | Ready | `tasks/42003-p1-ready--ios-durable-composer-draft.md` |
 | Status indicator and state row | Complete; glanceability, VoiceOver, the real keyboard and iOS 17 unverified | `tasks/42004-p1-done--ios-status-indicator-and-state-row.md` |
