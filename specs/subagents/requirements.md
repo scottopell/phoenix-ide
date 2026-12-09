@@ -134,8 +134,8 @@ THE SYSTEM SHALL deliver failure text that reports the attempt count and,
 when the failed attempt's timing was observed, the elapsed time and provider
 event count, in the formats of `specs/llm-retry-visibility/requirements.md`
 REQ-LRV-009
-AND the parent-facing summary SHALL print a failure text that already begins
-with `Failed ` as is, and prefix any other failure text with `Failed: `
+AND the parent-facing summary SHALL print a failure text that begins with
+`Failed after ` as is, and prefix any other failure text with `Failed: `
 
 **Rationale:** Users need reliable aggregation regardless of completion
 order. The parent LLM receives all outcomes (successes and failures) to
@@ -452,13 +452,17 @@ REQ-BED-033, REQ-GR-007
 
 ### REQ-SA-013: Live Pending-Child Activity
 
-WHEN a sub-agent changes state
+WHEN a sub-agent changes state, or its executor starts (including for a run
+recovered after a restart)
 THE SYSTEM SHALL record the child's current activity and, while the parent has
 a live stream, publish it on the parent's SSE stream as a `sub_agent_activity`
 event carrying the child's full current activity, not a delta:
 `agent_id` (the run identity, matching the parent's pending entry),
-`child_id`, the child's `state` in the `state_change` shape,
-`state_updated_at`, and `retry`
+`child_id`, `state` (the child's state kind, the `state_change` event's
+`state.type` string), `tool` (the name of the tool the child is running
+while its state is `tool_executing`, otherwise null), `state_updated_at`,
+and `retry`
+AND SHALL NOT carry the child's full state, tool inputs or tool outputs
 AND SHALL set `retry` to `{attempt, max_attempts, reason, retry_at}` from the
 child's latest scheduled automatic retry, where `attempt` is the attempt the
 retry is scheduled for and `retry_at` is when that attempt is dispatched
@@ -476,7 +480,10 @@ not the pending run
 
 WHEN a `sub_agent_activity` event is broadcast
 THE SYSTEM SHALL append it to the parent's replay ring
-AND SHALL deliver it to token-shared transcript streams
+AND SHALL NOT deliver it to token-shared transcript streams
+
+WHEN a token-shared transcript stream subscribes to a parent
+THE SYSTEM SHALL send an empty `init.sub_agent_activity`
 
 WHEN a client receives activity
 THE SYSTEM SHALL replace its held activity with each `init` snapshot
@@ -489,7 +496,9 @@ THE SYSTEM SHALL show one status line that updates every second:
 
 - before `retry_at`: `retry 2/3 server error in 3s`
 - from `retry_at`: `attempt 2/3 (server error) · 4m 10s`
-- without a retry: the child's compact phase and time since
+- without a retry, while a tool runs: `running <tool>` and time since
+  `state_updated_at`, e.g. `running bash · 12s`
+- otherwise: the compact label for the child's state kind and time since
   `state_updated_at`, e.g. `model wait · 42s`
 
 AND SHALL word the retry reason with the shared retry reason text
@@ -501,9 +510,13 @@ AND at least one pending run has activity
 THE SYSTEM SHALL show the `Sub-agents: N done, M running` line followed by one
 line per pending run with activity, in pending order, as
 `<status> — <first line of the task>` (the status alone when the task is
-empty), using the web wording for retries and the child's own state line
-otherwise, e.g. `Thinking… · 42s`, with durations as `42s`, `4m 10s`, `4m` or
-`1h 02m`
+empty), using the web wording for retries; otherwise `Running <tool>` (the
+tool name with underscores as spaces) while a tool runs, `Running tool` for
+`tool_executing` without a tool name, `Running sub-agents` for
+`awaiting_sub_agents`, and the state area's line for any other kind, e.g.
+`Thinking…`, falling back to `Working…`; each followed by ` · ` and the time
+since `state_updated_at`, e.g. `Running bash · 12s` or `Thinking… · 42s`,
+with durations as `42s`, `4m 10s`, `4m` or `1h 02m`
 
 WHEN a parent's StateBar renders while a child retries
 THE SYSTEM SHALL show only the parent's own retry context
@@ -514,6 +527,11 @@ THE SYSTEM SHALL show only the parent's own retry context
 stalled. The child owns its activity and pushes it, so the parent keeps no
 cache that could go stale and nothing volatile enters the parent's durable
 state. The `init` snapshot covers a backoff with no other events whose live
-event fell out of an overflowed replay ring. See ADR-368.
+event fell out of an overflowed replay ring, and the startup publication
+makes a recovered child waiting out a restored overload backoff appear in
+it. The state kind and tool name are enough for a status line; the full child
+state would put bulk tool inputs and outputs into the parent's stream and
+replay ring. Pending children are not part of a shared transcript. See
+ADR-368.
 
 **Dependencies:** REQ-SA-004, REQ-LRV-004, REQ-LRV-009

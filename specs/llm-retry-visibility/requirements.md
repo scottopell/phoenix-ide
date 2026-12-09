@@ -236,11 +236,13 @@ AND SHALL NOT imply that another retry remains scheduled
 
 ### REQ-LRV-009: Silent-Stall Retry Cap
 
-A *silent stall* is a failed LLM attempt that meets all of these conditions:
+A *silent stall* is a failed conversation-turn LLM attempt that meets all of
+these conditions:
 
 - its error kind is `ServerError`, `Network` or `TimedOut`;
-- it ran on a streaming transport (HTTP SSE or WebSocket);
-- it received zero provider stream events;
+- it ended on a streaming transport (HTTP SSE or WebSocket);
+- it received zero provider stream events, counting events received on any
+  transport the attempt fell back from as well as on the one it ended on;
 - it lasted at least 120 seconds (`SILENT_STALL_THRESHOLD`; the bound is
   inclusive, so 119,999 ms is not a stall and 120,000 ms is).
 
@@ -253,10 +255,14 @@ AND SHALL move the request to its terminal state (`Error` for a conversation,
 `Failed` for a sub-agent) with the attempt's own `ErrorKind`, which remains
 user-resumable
 
-WHEN an attempt ran on a non-streaming transport, including a
-continuation-summary request
+WHEN an attempt ended on a non-streaming transport
 THE SYSTEM SHALL NOT treat it as a silent stall, because such a transport
 reports zero provider events whether or not the provider responded
+
+WHEN a continuation-summary request fails
+THE SYSTEM SHALL NOT judge it for a silent stall, whatever its transport,
+event count or duration
+AND SHALL apply the continuation retry policy for its error kind
 
 WHEN an attempt fails with `RateLimit`, `InvalidResponse`, `ServerOverloaded`,
 or a kind with no automatic retry policy
@@ -271,7 +277,7 @@ THE SYSTEM SHALL report it as
 `Failed after N attempt[s] (<elapsed> elapsed, M provider event[s]): <provider message>`
 where N is the attempt that failed, `<elapsed>` spans from the first
 attempt's dispatch to this failure including backoff, and M sums provider
-events across those attempts
+events across those attempts, each counted as in the silent-stall definition
 AND SHALL use the singular `attempt` / `provider event` for a count of one
 AND SHALL format each duration as `42s` under a minute, `15m 04s` under an
 hour, and `1h 02m` otherwise
@@ -307,16 +313,20 @@ WHEN a provider request for a conversation turn or a continuation summary
 returns an error whose kind has an automatic retry policy (`Network`,
 `TimedOut`, `RateLimit`, `ServerError`, `InvalidResponse`,
 `ServerOverloaded`)
-THE SYSTEM SHALL emit exactly one WARN log event,
+THE SYSTEM SHALL emit at most one WARN log event per failed attempt,
 `Retryable LLM attempt failed`, under the `phoenix_ide::runtime::executor`
-target, which the default log filter keeps
+target, which the default log filter keeps, and SHALL emit it for every such
+attempt except one whose timeout races a user cancellation, which may log none
 AND SHALL include the fields `conversation_id`, `model`, `access_plan`,
 `attempt`, `error_kind`, `elapsed_ms`, `provider_event_count`,
 `silent_stall` and `error`
 AND SHALL leave `elapsed_ms` and `provider_event_count` empty when the
 attempt's metrics were not finalized
-AND SHALL set `silent_stall` true exactly when the attempt meets the
-REQ-LRV-009 silent-stall definition
+AND SHALL report in `provider_event_count` the events received on every
+transport the attempt used, including one it fell back from
+AND SHALL set `silent_stall` true exactly when a conversation-turn attempt
+meets the REQ-LRV-009 silent-stall definition, and false for every
+continuation-summary attempt
 AND SHALL bound `error` to its first 500 bytes, cut back to a UTF-8
 character boundary and followed by `…` when truncated
 

@@ -212,12 +212,15 @@ entity PersistedAssistantMessage {
 }
 
 -- One failed LLM attempt as judged by the state machine. The executor
--- supplies the timing only for a finalized attempt on a streaming
--- transport (HTTP SSE or WebSocket); `observed` is false otherwise, and
+-- supplies the timing only for a finalized conversation-turn attempt that
+-- ended on a streaming transport (HTTP SSE or WebSocket); `observed` is
+-- false otherwise, including for every continuation-summary attempt, and
 -- the timing fields are then zero and carry no meaning.
 --
 -- Field semantics:
---   attempt_elapsed_ms / attempt_provider_events: this attempt alone.
+--   attempt_elapsed_ms / attempt_provider_events: this attempt alone;
+--       its events include those received on a transport it fell back
+--       from.
 --   episode_elapsed_ms / episode_provider_events: from the dispatch of
 --       attempt 1 to this failure, backoff included, events summed across
 --       the attempts.
@@ -413,9 +416,13 @@ rule SilentStallSkipsAutomaticRetry {
         -- and exhaustion arms, the continuation arms, the sub-agent
         -- exhaustion guard, and a generic transient failure during a
         -- selected-model overload retry (continue_overload_after_mixed_transient).
-        -- The executor builds LlmFailureObservation only for HttpSse and
-        -- Websocket transports; continuation-summary requests are
-        -- non-streaming and never observed.
+        -- The executor builds LlmFailureObservation only for an attempt that
+        -- ended on HttpSse or Websocket, adding
+        -- LlmAttemptCapture::earlier_transport_provider_events to the final
+        -- transport's count (streaming_attempt_timing). Continuation-summary
+        -- requests are not judged for a silent stall: their failures reach
+        -- the reducer as ContinuationFailed, which carries no observation,
+        -- so the continuation retry arms call retry_policy(kind, None).
 }
 
 -- REQ-LRV-009: a generic auto-retryable failure that ends automatic
@@ -440,29 +447,35 @@ rule ExhaustedRetryReportsObservedTelemetry {
                             failure.episode_provider_events, message))
 }
 
--- REQ-LRV-010: every provider error of a kind with an automatic retry
--- policy is logged once at WARN by the executor's request task, for
--- conversation-turn and continuation requests alike, before the state
--- machine decides whether to retry.
+-- REQ-LRV-010: a provider error of a kind with an automatic retry policy
+-- is logged at most once at WARN by the executor's request task, for
+-- conversation-turn and continuation-summary requests alike, before the
+-- state machine decides whether to retry. Only a turn attempt can be
+-- flagged as a silent stall.
 --
 -- Event shape: ProviderAttemptErrored(conv_id, model, access_plan,
---     attempt, kind, observed, elapsed_ms, provider_events, streaming,
---     error_text). `kind` here is the provider error classification,
---     which includes server_overloaded.
+--     attempt, kind, continuation_summary, observed, elapsed_ms,
+--     provider_events, earlier_transport_events, streaming, error_text).
+--     `kind` here is the provider error classification, which includes
+--     server_overloaded. provider_events counts the transport the attempt
+--     ended on; earlier_transport_events counts transports it fell back
+--     from. The logged count is their sum.
 rule RetryableAttemptFailureLogged {
-    when: ProviderAttemptErrored(conv_id, model, access_plan, attempt, kind, observed, elapsed_ms, provider_events, streaming, error_text)
+    when: ProviderAttemptErrored(conv_id, model, access_plan, attempt, kind, continuation_summary, observed, elapsed_ms, provider_events, earlier_transport_events, streaming, error_text)
 
     requires: kind in { rate_limit, server_error, network, timed_out, invalid_response, server_overloaded }
 
+    let attempt_events = provider_events + earlier_transport_events
     let silent_stall = kind in { server_error, network, timed_out }
+        and continuation_summary = false
         and observed = true
         and streaming = true
-        and provider_events = 0
+        and attempt_events = 0
         and elapsed_ms >= config.silent_stall_threshold_ms
 
     ensures: RetryableLlmAttemptFailedWarned(
         conv_id, model, access_plan, attempt, kind,
-        elapsed_ms, provider_events, silent_stall,
+        elapsed_ms, attempt_events, silent_stall,
         truncate_on_char_boundary(error_text, config.retryable_failure_log_error_bytes))
 
     @guidance
@@ -470,7 +483,11 @@ rule RetryableAttemptFailureLogged {
         -- RetryableFailureLog::emit under the phoenix_ide::runtime::executor
         -- target, which DEFAULT_LOG_FILTER keeps. elapsed_ms and
         -- provider_event_count are recorded empty when the attempt's
-        -- metrics were not finalized (observed = false).
+        -- metrics were not finalized (observed = false). The request task
+        -- passes FailedLlmRequest::Turn (with the earlier-transport count)
+        -- or FailedLlmRequest::ContinuationSummary, which always logs
+        -- silent_stall=false. An attempt whose timeout races a user
+        -- cancellation may log no line.
 }
 
 ------------------------------------------------------------

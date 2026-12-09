@@ -28,8 +28,10 @@ The code shape at the time bounded the options:
   finalized `LlmAttemptMetrics`, which went to `llm_request_metrics`.
 - `LlmRequesting` keeps only `attempt`. The emitted `LlmAttempt` must carry
   `max_attempts = max_attempts_for(reason)`, with 2 s / 4 s generic waits.
-- Continuation summaries use non-streaming `complete()`, whose metrics
-  report zero provider events whether or not the provider answered.
+- Continuation summaries run in their own request task and reach the
+  reducer as `ContinuationFailed`, separate from the turn's `LlmError`.
+- An attempt can fall back from one transport to another; its finalized
+  metrics count only the provider events of the transport it ended on.
 - The child's failure text is `ConvState::Failed.error`. Every route to
   the parent (live `NotifyParent`, the `terminal_sub_agent_outcome`
   rebuild, `continue_subagent`) and all three summary renderers (core,
@@ -66,9 +68,14 @@ The code shape at the time bounded the options:
 ### Where timing is observed
 
 1. **Every transport.** Non-streaming responses report zero events by
-   construction, so every slow continuation would be misjudged as a stall.
+   construction, so every slow non-streaming request would be misjudged as
+   a stall.
 2. **Streaming transports only (HTTP SSE, WebSocket).** Non-streaming
    attempts carry no observation and keep their existing policy.
+3. **Turn requests and continuation summaries alike.** Continuation
+   failures use a separate event, `ContinuationFailed`, that carries no
+   timing, so judging them means threading an observation through a second
+   request path. The stall that prompted this ADR was a turn request.
 
 ### Carrying telemetry to the parent
 
@@ -91,6 +98,17 @@ The code shape at the time bounded the options:
    to a `watch` on its own runtime handle and asks `RuntimeManager` to
    broadcast it on the live parent's stream. The parent's `init` reads the
    watches of the children in its current pending list.
+
+### Activity payload
+
+1. **The child's full state, in the `state_change` shape.** Lets clients
+   reuse their state renderers, but a `tool_executing` state carries the
+   running tool's whole input and the results of tools already completed
+   in its batch. Every child transition would copy that bulk into the
+   parent's stream and replay ring.
+2. **A compact projection.** The child's state kind (the `state_change`
+   `state.type` string) and, while it runs tools, the running tool's name.
+   Enough for a one-line status; nothing bulky.
 
 ### Retryable-failure logging
 
@@ -118,33 +136,52 @@ happening to agree.
 
 **120 s, inclusive**, as one constant `SILENT_STALL_THRESHOLD`.
 
-**Streaming transports only.** The executor builds an
-`LlmFailureObservation` (attempt and episode timing) from the finalized
-metrics of streaming attempts and passes it with `Event::LlmError`.
-`retry_policy(kind, observation)` is the single decision point.
+**Streaming transports only, and conversation-turn requests only.** The
+executor builds an `LlmFailureObservation` (attempt and episode timing)
+from the finalized metrics of a turn attempt that ended on a streaming
+transport and passes it with `Event::LlmError`. An attempt's event count
+includes events received on a transport it fell back from, so events seen
+before a fallback rule out a stall. `retry_policy(kind, observation)` is the
+single decision point. Continuation-summary failures arrive as
+`ContinuationFailed` with no observation, so they are never judged for a
+silent stall, whatever their transport, and their WARN line reports
+`silent_stall=false`. The retry episode restarts when an attempt-1 request
+is dispatched, and every attempt in it, including one that got a response,
+adds its events.
 
 **Telemetry in the failure string** (option 2):
 `Failed after N attempt[s] (<elapsed> elapsed, M provider event[s]): <message>`,
 plus a fixed sentence when the retry was skipped for a stall. All three
 renderers call one shared `render_sub_agent_failure`, which prints a text
-that already begins `Failed ` unchanged and prefixes any other text with
-`Failed: `, so no renderer prints `Failed: Failed`.
+that begins `Failed after ` unchanged and prefixes any other text with
+`Failed: `, so no renderer prints `Failed: Failed after`. Other text that
+happens to begin `Failed` (such as `Failed to refresh token`) keeps the
+prefix.
 
-**Child-owned watch plus push** (option 3). A new ephemeral SSE event,
-`sub_agent_activity`, carries the child's full current activity (state,
-time of the last state change, latest scheduled retry). It is appended to
-the parent's replay ring and allowed on shared-transcript streams. `init`
-gains `sub_agent_activity`, read from the pending children's watches, so a
-backoff whose event fell out of an overflowed ring is still shown. The
-watch is the only source for both paths, so there is no parent cache to
-clear and nothing is added to the parent's persisted state.
-`PendingSubAgent` is unchanged. The parent's StateBar still shows only the
-parent's own retry.
+**Child-owned watch plus push** (option 3) **with a compact payload**
+(option 2). A new ephemeral SSE event, `sub_agent_activity`, carries the
+child's full current activity: its state kind, the running tool's name
+while it runs tools, the time of the last state change and the latest
+scheduled retry. It never carries the child's full state, tool inputs or
+tool outputs, which keeps that bulk out of the parent's stream and replay
+ring. The wire type `SubAgentActivity` is also the value held in the watch,
+so there is one representation. The event is appended to the parent's
+replay ring. Token-shared transcript streams do not receive it and get an
+empty `init.sub_agent_activity`, because pending children are not part of a
+shared transcript. `init` gains `sub_agent_activity`, read from the pending
+children's watches, so a backoff whose event fell out of an overflowed ring
+is still shown. A child also publishes once when its executor starts, so a
+recovered child waiting out a restored overload backoff appears in the
+parent's `init`. The watch is the only source for both paths, so there is
+no parent cache to clear and nothing is added to the parent's persisted
+state. `PendingSubAgent` is unchanged. The parent's StateBar still shows
+only the parent's own retry.
 
-**WARN under the executor target** (option 2): one
-`Retryable LLM attempt failed` line per auto-retryable provider error, in
-both the turn and continuation request tasks, with duration, event count
-and a `silent_stall` flag. Whether a retry follows stays the reducer's
+**WARN under the executor target** (option 2): at most one
+`Retryable LLM attempt failed` line per failed attempt with an
+auto-retryable provider error, in both the turn and continuation request
+tasks, with duration, event count and a `silent_stall` flag (always false
+for a continuation summary). Whether a retry follows stays the reducer's
 decision. The default log filter is left as is; its gap for extracted
 crates is a separate follow-up.
 
@@ -152,7 +189,7 @@ crates is a separate follow-up.
 
 - **Positive:** A silent stall now costs one idle timeout instead of three.
   The failure text tells the user and a parent model that the request
-  stalled rather than failed fast. Operators see one WARN per failed
+  stalled rather than failed fast. Operators see a WARN per failed
   attempt with its duration and event count. A parent's pending card shows
   each child's phase, countdown to the next attempt, or in-flight retry.
   Wire, TypeScript and Swift types for errors and parent state are
@@ -162,9 +199,11 @@ crates is a separate follow-up.
   two minutes on a streaming transport is treated as stalled. Telemetry in
   a string cannot be queried structurally; a future consumer that needs it
   structured must parse the text or add a typed field. Activity is
-  in-memory: after a restart, a parent shows nothing for a child until the
-  child's next state change. A user cancel that loses a race to an attempt
-  timeout produces no WARN. Logs from `phoenix_llm` and other extracted
+  in-memory: after a restart, a child's card shows nothing until the
+  child's executor starts, and its retry countdown returns only with its
+  next scheduled retry. Clients cannot render richer child detail (tool
+  arguments, counts) from the event; they show the kind and tool name. A
+  user cancel that loses a race to an attempt timeout may produce no WARN. Logs from `phoenix_llm` and other extracted
   crates are still dropped by default.
 - **Neutral:** Continuation summaries are never judged as stalls. The
   generic maximum (3) and waits (2 s, 4 s) are unchanged for fast
@@ -180,6 +219,7 @@ crates is a separate follow-up.
   `ErrorKind::auto_retry_policy_after`, `retry_policy`,
   `retry_terminal_message`, `LlmRetryEpisode`, `streaming_attempt_timing`,
   `RetryableFailureLog`, `render_sub_agent_failure`,
-  `LiveSubAgentActivity`, `RuntimeManager::publish_sub_agent_activity`,
+  `FailedLlmRequest`, `LlmAttemptCapture::earlier_transport_provider_events`,
+  `SubAgentActivity::of_child`, `RuntimeManager::publish_sub_agent_activity`,
   `RuntimeManager::sub_agent_activity_snapshot`,
-  `SseWireEvent::SubAgentActivity`.
+  `SseWireEvent::SubAgentActivity`, `SseStreamAudience`.
