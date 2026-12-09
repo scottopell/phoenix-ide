@@ -168,6 +168,11 @@ replay without thought text. These short probes do not establish behavior on
 turns longer than five minutes. Turns stay bounded by the absolute attempt
 deadline (REQ-LLM-011).
 
+Provider TTFT (REQ-LLM-008) runs to the first generation-bearing event, which
+is a thought summary on these streams. Gateway Gemini TTFT percentiles drop
+sharply at this change even though answer text comes no sooner.
+`dispatch_to_first_visible_text_ms` still measures the answer.
+
 ## Direct Google tool-result images (2026-11-29)
 
 On Google's own Chat Completions endpoint, tool-result images follow the tool

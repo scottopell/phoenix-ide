@@ -334,8 +334,8 @@ async fn gemini_gateway_streams_thought_summaries_as_progress() {
             assert_eq!(&streamed, text, "{model}: streamed text is the answer only");
             assert!(!text.trim().is_empty(), "{model}: {effort:?}");
             let telemetry = &response.stream_telemetry;
-            // Mixed = thought summaries (reasoning) arrived before the answer
-            // text. Lower levels may answer without thinking at all.
+            // Mixed = the stream carried both thought summaries (reasoning) and
+            // answer text. Lower levels may answer without thinking at all.
             if effort == EffectiveEffort::explicit(ModelEffort::High) {
                 assert_eq!(
                     telemetry.output_kind,

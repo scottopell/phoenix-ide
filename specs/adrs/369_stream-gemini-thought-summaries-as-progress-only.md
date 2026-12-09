@@ -74,6 +74,9 @@ stays a separate decision.
   signatures and tool-result images.
 - **Neutral:** Google's own endpoint keeps the silent-thinking behavior until it
   is probed.
+- **Neutral:** provider TTFT (REQ-LLM-008) stops at the first thought summary on
+  these streams, so it drops even though answer text arrives no sooner.
+  Time to first visible text still measures the answer.
 
 ## References
 

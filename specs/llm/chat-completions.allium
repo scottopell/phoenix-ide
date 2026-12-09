@@ -560,6 +560,7 @@ rule GeminiThoughtDeltaOmitted {
     when: ChatThoughtDeltaReceived(stream, bytes)
 
     requires: stream.status = accumulating
+    requires: bytes > 0
 
     ensures: stream.text = stream.text
     ensures: ChatPrivateReasoningOmission.created(

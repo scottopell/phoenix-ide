@@ -804,7 +804,7 @@ AND SHALL continue to retain and replay tool-call thought signatures as REQ-LLM-
 WHEN a Gemini request is non-streaming or targets Google's own endpoint
 THE SYSTEM SHALL keep the top-level `reasoning_effort` field and SHALL NOT request thought summaries
 
-**Rationale:** With top-level `reasoning_effort`, Gemini sends no stream bytes while it thinks, so proxies and gateways close idle connections on long turns. Thought summaries arrive every few seconds and keep the connection active. Gemini rejects requests that set both controls. Phoenix has no surface for readable provider thinking and keeps it out of public content, so summaries serve only as progress. Google's own endpoint keeps `reasoning_effort` because its thought marking is unverified, and an unmarked summary would be treated as answer text. A buffered response gains nothing from interim progress. Summaries do not renew the absolute attempt deadline (REQ-LLM-011).
+**Rationale:** With top-level `reasoning_effort`, Gemini sends no stream bytes while it thinks, so proxies and gateways close idle connections on long turns. Thought summaries arrive every few seconds and keep the connection active. Gemini rejects requests that set both controls. REQ-LLM-005 keeps readable thinking out of public content, so summaries serve only as progress. Google's own endpoint keeps `reasoning_effort` so an unmarked summary can never be treated as answer text; ADR-369 records why. A buffered response gains nothing from interim progress. Summaries do not renew the absolute attempt deadline (REQ-LLM-011).
 
 ---
 
