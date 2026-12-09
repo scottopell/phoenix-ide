@@ -19,7 +19,7 @@ import SwiftUI
 // (tool_use_id -> ToolUseRef) because result messages carry only the id.
 
 /// The renderer a tool's calls and results are drawn with.
-enum ToolRenderer: Equatable {
+enum ToolRenderer: Equatable, CaseIterable {
     case bash
     case images
     case patch
@@ -27,7 +27,10 @@ enum ToolRenderer: Equatable {
     case spawnAgents
     case continueSubagent
     case submit
+    case terminalCommands
     case think
+    case tmux
+    case tmuxRun
     case generic
 
     /// Each tool with a renderer of its own, one line per tool, sorted by name.
@@ -42,7 +45,11 @@ enum ToolRenderer: Equatable {
         "submit_error": .submit,
         "submit_partial": .submit,
         "submit_result": .submit,
+        "terminal_command_history": .terminalCommands,
+        "terminal_last_command": .terminalCommands,
         "think": .think,
+        "tmux": .tmux,
+        "tmux_run": .tmuxRun,
     ]
 
     private static let byName = Dictionary(uniqueKeysWithValues: table.map { ($0.key, $0.value) })
@@ -56,26 +63,66 @@ enum ToolRenderer: Equatable {
 struct ToolUseBlockView: View {
     let block: JSONValue
 
+    static func drawing(_ block: JSONValue) -> ToolDrawing<ToolCallCard> {
+        switch ToolCallCard(block) {
+        case .generic: return .generic
+        case let card: return .own(card, raw: .call(block["input"]))
+        }
+    }
+
     var body: some View {
-        switch ToolRenderer(toolName: block["name"]?.stringValue) {
-        case .think:
-            ThinkCard(block: block)
-        case .bash:
-            BashUseCard(block: block)
-        case .patch:
-            PatchUseCard(block: block)
-        case .spawnAgents:
-            if let tasks = SubAgentTask.all(block["input"]) {
-                SpawnAgentsUseCard(tasks: tasks)
-            } else {
-                GenericToolUseCard(block: block)
-            }
-        case .continueSubagent:
-            ContinueSubagentUseCard(block: block)
-        case .submit:
-            SubmitUseCard(toolName: block["name"]?.stringValue ?? "", block: block)
-        case .images, .readFile, .generic:
-            GenericToolUseCard(block: block)
+        switch Self.drawing(block) {
+        case .hidden: EmptyView()
+        case .generic: GenericToolUseCard(block: block)
+        case .own(let card, let raw): ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
+        }
+    }
+}
+
+/// What a tool call is drawn as: a card of its own, or the generic card.
+enum ToolCallCard {
+    case think
+    case bash
+    case patch
+    case spawnAgents([SubAgentTask])
+    case continueSubagent
+    case submit(toolName: String)
+    case tmux
+    case tmuxRun
+    case generic
+
+    init(_ block: JSONValue) {
+        let name = block["name"]?.stringValue
+        switch ToolRenderer(toolName: name) {
+        case .think: self = .think
+        case .bash: self = .bash
+        case .patch: self = .patch
+        case .spawnAgents: self = SubAgentTask.all(block["input"]).map { .spawnAgents($0) } ?? .generic
+        case .continueSubagent: self = .continueSubagent
+        case .submit: self = .submit(toolName: name ?? "")
+        case .tmux: self = .tmux
+        case .tmuxRun: self = .tmuxRun
+        case .images, .readFile, .terminalCommands, .generic: self = .generic
+        }
+    }
+}
+
+/// A call's own card. `ToolUseBlockView` puts each in a `ToolRawMenu`.
+private struct NativeToolCall: View {
+    let card: ToolCallCard
+    let block: JSONValue
+
+    var body: some View {
+        switch card {
+        case .think: ThinkCard(block: block)
+        case .bash: BashUseCard(block: block)
+        case .patch: PatchUseCard(block: block)
+        case .spawnAgents(let tasks): SpawnAgentsUseCard(tasks: tasks)
+        case .continueSubagent: ContinueSubagentUseCard(block: block)
+        case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
+        case .tmux: TmuxUseCard(block: block)
+        case .tmuxRun: TmuxRunUseCard(block: block)
+        case .generic: GenericToolUseCard(block: block)
         }
     }
 }
@@ -89,83 +136,122 @@ struct ToolResultMessageView: View {
     /// The result message's `display_data`: UI data some tools attach.
     var displayData: JSONValue?
 
+    static func drawing(content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?) -> ToolDrawing<ToolResultCard> {
+        switch ToolResultCard(content: content, toolUse: toolUse, displayData: displayData) {
+        case .hidden: return .hidden
+        case .generic: return .generic
+        case let card: return .own(card, raw: .result(content))
+        }
+    }
+
     var body: some View {
-        switch ToolRenderer(toolName: toolUse?.name) {
+        switch Self.drawing(content: content, toolUse: toolUse, displayData: displayData) {
+        case .hidden: EmptyView()
+        case .generic: GenericToolResultCard(content: content)
+        case .own(let card, let raw): ToolRawMenu(raw: raw) { NativeToolResult(card: card) }
+        }
+    }
+}
+
+/// What a tool result is drawn as: a card of its own, the generic card, or nothing.
+enum ToolResultCard {
+    case bash(BashResult, isError: Bool)
+    case readFile(ReadFileDisplay, ReadFileText)
+    case patch(PatchDisplay, PatchNotes)
+    case images([ToolResultImage], caption: String, detail: String)
+    case subAgentSummary(SubAgentSummary)
+    case subAgentsStarted([SubAgentTask])
+    case tmux(TmuxResult)
+    case tmuxRun(TmuxRunResult)
+    case terminalError(TerminalError)
+    case terminalCommands([TerminalCommandRecord])
+    case generic
+    case hidden
+
+    init(content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?) {
+        let isError = content["is_error"]?.boolValue
+            ?? (content["error"] != nil && content["error"] != .null)
+        let text = content["content"]?.stringValue
+            ?? content["result"]?.stringValue
+            ?? content["error"]?.stringValue
+            ?? ""
+        let renderer = ToolRenderer(toolName: toolUse?.name)
+        switch renderer {
         case .think:
             // The think result is a fixed boilerplate string ("Thoughts
             // recorded…") aimed at the LLM, not the user; the ThinkCard
             // already shows the substance. Suppress unless it errored.
-            if isError {
-                GenericToolResultCard(content: content)
-            }
+            self = isError ? .generic : .hidden
         case .bash:
-            if let result = BashResult(resultText: resultText) {
-                BashResultCard(result: result, isError: isError)
-            } else {
-                // Unparseable envelope (e.g. plain-text legacy output):
-                // degrade to the generic card, never to nothing.
-                GenericToolResultCard(content: content)
-            }
+            // Unparseable envelope (e.g. plain-text legacy output):
+            // degrade to the generic card, never to nothing.
+            self = BashResult(resultText: text).map { .bash($0, isError: isError) } ?? .generic
         case .readFile:
             // An error has no display data; data that is not a read_file's is shown as it is.
             if !isError, let display = ReadFileDisplay(displayData) {
-                ReadFileResultCard(display: display, text: ReadFileText(resultText))
+                self = .readFile(display, ReadFileText(text))
             } else {
-                GenericToolResultCard(content: content)
+                self = .generic
             }
         case .patch:
             // A failed patch has no diff; data that is not a patch's, as from an older
             // server, is shown as it is.
             if !isError, let display = PatchDisplay(displayData) {
-                PatchResultCard(display: display, notes: PatchNotes(resultText))
+                self = .patch(display, PatchNotes(text))
             } else {
-                GenericToolResultCard(content: content)
+                self = .generic
             }
         case .images:
             let images = ToolResultImage.all(content: content, displayData: displayData)
-            if !isError, !images.isEmpty {
-                ImageResultCard(
-                    images: images,
+            self = !isError && !images.isEmpty
+                ? .images(
+                    images,
                     caption: ImageResultCard.caption(toolName: toolUse?.name ?? "", input: toolUse?.input),
-                    detail: ImageResultCard.detail(resultText))
-            } else {
-                GenericToolResultCard(content: content)
-            }
+                    detail: ImageResultCard.detail(text))
+                : .generic
         case .spawnAgents:
             switch SpawnAgentsResult(isError: isError, displayData: displayData, input: toolUse?.input) {
-            case .summary(let summary):
-                SubAgentSummaryCard(summary: summary)
-            case .started(let tasks):
-                SubAgentStartedCard(tasks: tasks)
-            case .asIs:
-                GenericToolResultCard(content: content)
+            case .summary(let summary): self = .subAgentSummary(summary)
+            case .started(let tasks): self = .subAgentsStarted(tasks)
+            case .asIs: self = .generic
             }
         case .continueSubagent:
-            if !isError, let summary = SubAgentSummary(displayData) {
-                SubAgentSummaryCard(summary: summary)
-            } else {
-                GenericToolResultCard(content: content)
-            }
+            self = !isError ? SubAgentSummary(displayData).map { .subAgentSummary($0) } ?? .generic : .generic
         case .submit:
             // The result repeats what was submitted, which the call's card shows.
-            if isError {
-                GenericToolResultCard(content: content)
+            self = isError ? .generic : .hidden
+        case .tmux, .tmuxRun, .terminalCommands:
+            switch TerminalResult(renderer: renderer, isError: isError, displayData: displayData, text: text) {
+            case .tmux(let result): self = .tmux(result)
+            case .tmuxRun(let result): self = .tmuxRun(result)
+            case .error(let error): self = .terminalError(error)
+            case .commands(let records): self = .terminalCommands(records)
+            case .asIs: self = .generic
             }
         case .generic:
-            GenericToolResultCard(content: content)
+            self = .generic
         }
     }
+}
 
-    private var isError: Bool {
-        content["is_error"]?.boolValue
-            ?? (content["error"] != nil && content["error"] != .null)
-    }
+/// A result's own card. `ToolResultMessageView` puts each in a `ToolRawMenu`.
+private struct NativeToolResult: View {
+    let card: ToolResultCard
 
-    private var resultText: String {
-        content["content"]?.stringValue
-            ?? content["result"]?.stringValue
-            ?? content["error"]?.stringValue
-            ?? ""
+    var body: some View {
+        switch card {
+        case .bash(let result, let isError): BashResultCard(result: result, isError: isError)
+        case .readFile(let display, let text): ReadFileResultCard(display: display, text: text)
+        case .patch(let display, let notes): PatchResultCard(display: display, notes: notes)
+        case .images(let images, let caption, let detail): ImageResultCard(images: images, caption: caption, detail: detail)
+        case .subAgentSummary(let summary): SubAgentSummaryCard(summary: summary)
+        case .subAgentsStarted(let tasks): SubAgentStartedCard(tasks: tasks)
+        case .tmux(let result): TmuxResultCard(result: result)
+        case .tmuxRun(let result): TmuxRunResultCard(result: result)
+        case .terminalError(let error): TerminalErrorCard(error: error)
+        case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .generic, .hidden: EmptyView()
+        }
     }
 }
 
@@ -195,7 +281,7 @@ struct ThinkCard: View {
                     .font(.callout.italic())
                     .foregroundStyle(.secondary)
                     .lineLimit(expanded ? nil : 4)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(thoughts)
             }
         }
         .padding(.vertical, 2)
@@ -225,7 +311,7 @@ struct BashUseCard: View {
                 Text(command)
                     .font(.caption.monospaced())
                     .lineLimit(expanded ? nil : 2)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(command)
                 Spacer(minLength: 0)
                 if let label {
                     Text(label)
@@ -426,7 +512,7 @@ struct BashResultCard: View {
                     ScrollView([.horizontal, .vertical]) {
                         Text(result.outputText)
                             .font(.caption.monospaced())
-                            .textSelection(.enabled)
+                            .toolTextSelectable(result.outputText)
                     }
                     .frame(maxHeight: 300)
                 } else {

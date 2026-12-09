@@ -19,7 +19,11 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "submit_result"), .submit)
         XCTAssertEqual(ToolRenderer(toolName: "submit_partial"), .submit)
         XCTAssertEqual(ToolRenderer(toolName: "submit_error"), .submit)
+        XCTAssertEqual(ToolRenderer(toolName: "terminal_command_history"), .terminalCommands)
+        XCTAssertEqual(ToolRenderer(toolName: "terminal_last_command"), .terminalCommands)
         XCTAssertEqual(ToolRenderer(toolName: "think"), .think)
+        XCTAssertEqual(ToolRenderer(toolName: "tmux"), .tmux)
+        XCTAssertEqual(ToolRenderer(toolName: "tmux_run"), .tmuxRun)
         XCTAssertEqual(ToolRenderer(toolName: "github__create_issue"), .generic)
         XCTAssertEqual(ToolRenderer(toolName: nil), .generic)
     }
