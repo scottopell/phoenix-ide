@@ -464,8 +464,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let y = last.frame.midY / app.frame.height
         let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.8, dy: y))
         let to = app.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: y))
-        for _ in 0..<3 where last.frame.maxX > app.frame.maxX { from.press(forDuration: 0.05, thenDragTo: to) }
-        XCTAssertLessThanOrEqual(last.frame.maxX, app.frame.maxX)
+        for _ in 0..<3 where last.frame.maxX > app.frame.maxX + Self.frameTolerance { from.press(forDuration: 0.05, thenDragTo: to) }
+        XCTAssertLessThanOrEqual(last.frame.maxX, app.frame.maxX + Self.frameTolerance)
         XCTAssertEqual(last.frame.minY, top, accuracy: 2, "the page moved")
         XCTAssertEqual(element("markdown.copyTable").frame.minX, copy.minX, accuracy: 2, "the page moved")
         attachScreenshot(named: "fixture-markdown-table-end")
@@ -479,7 +479,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(button.isHittable)
         XCTAssertEqual(button.value as? String, "Collapsed")
         XCTAssertEqual(button.label, "Closed, with emphasis and code")
-        XCTAssertGreaterThanOrEqual(button.frame.height, 44)
+        assertTapTarget(button.frame.height)
         let body = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'Hidden until'")).firstMatch
         XCTAssertFalse(body.exists)
@@ -944,7 +944,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             let chip = element("annotations.chip")
             XCTAssertTrue(chip.waitForExistence(timeout: 5))
             XCTAssertTrue(chip.label.contains("4 notes"), chip.label)
-            XCTAssertGreaterThanOrEqual(chip.frame.height, 44)
+            assertTapTarget(chip.frame.height)
             attachScreenshot(named: "sheet-\(name)-1-chip")
 
             chip.tap()
@@ -954,7 +954,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
             let remove = element("annotations.remove.2")
             XCTAssertTrue(remove.exists)
-            XCTAssertGreaterThanOrEqual(min(remove.frame.width, remove.frame.height), 44)
+            assertTapTarget(min(remove.frame.width, remove.frame.height))
             // Where the button was, not the button: a repeated tap lands on what replaced it.
             let point = app.coordinate(withNormalizedOffset: .zero)
                 .withOffset(CGVector(dx: remove.frame.midX, dy: remove.frame.midY))
@@ -1066,6 +1066,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             transcript.swipeUp()
         }
         return target.exists
+    }
+
+    /// Frames read back from the app are floats that can land a hair off the point
+    /// they were laid out on (43.99999999999997 for 44).
+    static let frameTolerance: CGFloat = 0.5
+
+    /// At least the 44 pt a control needs to be tapped.
+    func assertTapTarget(_ size: CGFloat, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertGreaterThanOrEqual(size, 44 - Self.frameTolerance, file: file, line: line)
     }
 
     func element(_ identifier: String) -> XCUIElement {
