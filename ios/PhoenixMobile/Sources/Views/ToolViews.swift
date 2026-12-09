@@ -24,6 +24,9 @@ enum ToolRenderer: Equatable {
     case images
     case patch
     case readFile
+    case spawnAgents
+    case continueSubagent
+    case submit
     case think
     case generic
 
@@ -31,9 +34,14 @@ enum ToolRenderer: Equatable {
     static let table: KeyValuePairs<String, ToolRenderer> = [
         "bash": .bash,
         "browser_take_screenshot": .images,
+        "continue_subagent": .continueSubagent,
         "patch": .patch,
         "read_file": .readFile,
         "read_image": .images,
+        "spawn_agents": .spawnAgents,
+        "submit_error": .submit,
+        "submit_partial": .submit,
+        "submit_result": .submit,
         "think": .think,
     ]
 
@@ -56,6 +64,16 @@ struct ToolUseBlockView: View {
             BashUseCard(block: block)
         case .patch:
             PatchUseCard(block: block)
+        case .spawnAgents:
+            if let tasks = SubAgentTask.all(block["input"]) {
+                SpawnAgentsUseCard(tasks: tasks)
+            } else {
+                GenericToolUseCard(block: block)
+            }
+        case .continueSubagent:
+            ContinueSubagentUseCard(block: block)
+        case .submit:
+            SubmitUseCard(toolName: block["name"]?.stringValue ?? "", block: block)
         case .images, .readFile, .generic:
             GenericToolUseCard(block: block)
         }
@@ -111,6 +129,26 @@ struct ToolResultMessageView: View {
                     caption: ImageResultCard.caption(toolName: toolUse?.name ?? "", input: toolUse?.input),
                     detail: ImageResultCard.detail(resultText))
             } else {
+                GenericToolResultCard(content: content)
+            }
+        case .spawnAgents:
+            switch SpawnAgentsResult(isError: isError, displayData: displayData, input: toolUse?.input) {
+            case .summary(let summary):
+                SubAgentSummaryCard(summary: summary)
+            case .started(let tasks):
+                SubAgentStartedCard(tasks: tasks)
+            case .asIs:
+                GenericToolResultCard(content: content)
+            }
+        case .continueSubagent:
+            if !isError, let summary = SubAgentSummary(displayData) {
+                SubAgentSummaryCard(summary: summary)
+            } else {
+                GenericToolResultCard(content: content)
+            }
+        case .submit:
+            // The result repeats what was submitted, which the call's card shows.
+            if isError {
                 GenericToolResultCard(content: content)
             }
         case .generic:
