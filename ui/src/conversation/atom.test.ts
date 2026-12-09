@@ -5,8 +5,11 @@ import {
   type ConversationAtom,
   type SSEAction,
   type InitPayload,
+  type SubAgentActivityView,
+  subAgentActivityFromWire,
 } from './atom';
 import type { Conversation, Message } from '../api';
+import type { SubAgentActivityData } from '../sseSchemas';
 import { derivePendingMessages, type QueuedMessage } from '../hooks/useMessageQueue';
 
 it('clears invocation progress when a new assistant round reuses the tool ID', () => {
@@ -80,6 +83,7 @@ function makeInitPayload(overrides: Partial<InitPayload> = {}): InitPayload {
     pendingEvents: [],
     pendingTruncated: false,
     transcriptCoverage: overrides.transcriptCoverage ?? 'complete',
+    subAgentActivity: [],
     ...overrides,
   };
 }
@@ -682,6 +686,141 @@ describe('conversationReducer', () => {
   // text, current-tool state, and eager assistant Messages. See
   // `specs/conversation_atom/conversation_atom.allium` SseInitFreshConnect
   // and SseInitReconnectMerge.
+  describe('sse_sub_agent_activity', () => {
+    const T0 = Date.parse('2026-06-01T12:00:00.000Z');
+    function wireActivity(agentId: string, stateUpdatedAt: string, retry: SubAgentActivityData['retry'] = null) {
+      return {
+        agent_id: agentId,
+        child_id: `child-${agentId}`,
+        state: 'llm_requesting' as const,
+        tool: null,
+        state_updated_at: stateUpdatedAt,
+        retry,
+      };
+    }
+    function view(agentId: string, stateUpdatedAt: number): SubAgentActivityView {
+      return {
+        agentId,
+        childId: `child-${agentId}`,
+        state: 'llm_requesting',
+        tool: null,
+        stateUpdatedAt,
+        retry: null,
+      };
+    }
+
+    it('converts the wire shape at the boundary', () => {
+      expect(subAgentActivityFromWire(wireActivity('run-1', '2026-06-01T12:00:00.000Z', {
+        attempt: 2, max_attempts: 3, reason: 'server_error' as const, retry_at: '2026-06-01T12:00:03.000Z',
+      }))).toEqual({
+        agentId: 'run-1',
+        childId: 'child-run-1',
+        state: 'llm_requesting',
+        tool: null,
+        stateUpdatedAt: T0,
+        retry: { attempt: 2, maxAttempts: 3, reason: 'server_error', retryAt: T0 + 3_000 },
+      });
+    });
+
+    it('Init replaces the activity map with its snapshot', () => {
+      const atom: ConversationAtom = {
+        ...createInitialAtom(),
+        subAgentActivity: { stale: view('stale', T0) },
+      };
+      const next = dispatch(atom, {
+        type: 'sse_init',
+        payload: makeInitPayload({ subAgentActivity: [view('run-1', T0), view('run-2', T0 + 1)] }),
+      });
+      expect(Object.keys(next.subAgentActivity).sort()).toEqual(['run-1', 'run-2']);
+      expect(next.subAgentActivity['run-2']?.stateUpdatedAt).toBe(T0 + 1);
+    });
+
+    it('upserts by agent id, leaving other children untouched', () => {
+      const other = view('run-2', T0);
+      const atom: ConversationAtom = {
+        ...createInitialAtom(),
+        lastAppliedEventSeq: 9,
+        subAgentActivity: { 'run-1': view('run-1', T0), 'run-2': other },
+      };
+      const updated = { ...view('run-1', T0 + 5_000), state: 'tool_executing' as const, tool: 'bash' };
+      const next = dispatch(atom, { type: 'sse_sub_agent_activity', sequenceId: 10, activity: updated });
+      expect(next.subAgentActivity['run-1']).toBe(updated);
+      expect(next.subAgentActivity['run-2']).toBe(other);
+      expect(next.lastAppliedEventSeq).toBe(10);
+      expect(next.turnRetryContext).toBeNull();
+    });
+
+    it('never feeds the parent turnRetryContext', () => {
+      const next = dispatch(createInitialAtom(), {
+        type: 'sse_sub_agent_activity',
+        sequenceId: 1,
+        activity: subAgentActivityFromWire(wireActivity('run-1', '2026-06-01T12:00:00.000Z', {
+          attempt: 2, max_attempts: 3, reason: 'rate_limit' as const, retry_at: '2026-06-01T12:00:03.000Z',
+        })),
+      });
+      expect(next.subAgentActivity['run-1']?.retry?.attempt).toBe(2);
+      expect(next.turnRetryContext).toBeNull();
+    });
+
+    it('replays a pending sub_agent_activity entry through the same path', () => {
+      const payload = makeInitPayload({
+        lastAppliedEventSeq: 6,
+        pendingAnchorSequenceId: 5,
+        pendingEvents: [{
+          type: 'sub_agent_activity',
+          sequence_id: 6,
+          activity: wireActivity('run-1', '2026-06-01T12:00:00.000Z', {
+            attempt: 2, max_attempts: 3, reason: 'server_error' as const, retry_at: '2026-06-01T12:00:03.000Z',
+          }),
+        }],
+      });
+      const next = dispatch(createInitialAtom(), { type: 'sse_init', payload });
+      expect(next.subAgentActivity['run-1']?.retry).toEqual({
+        attempt: 2, maxAttempts: 3, reason: 'server_error', retryAt: T0 + 3_000,
+      });
+      expect(next.lastAppliedEventSeq).toBe(6);
+    });
+
+    it('a replayed entry older than the Init snapshot does not regress it', () => {
+      const snapshot = view('run-1', T0 + 10_000);
+      const payload = makeInitPayload({
+        lastAppliedEventSeq: 6,
+        pendingAnchorSequenceId: 5,
+        subAgentActivity: [snapshot],
+        pendingEvents: [{
+          type: 'sub_agent_activity',
+          sequence_id: 6,
+          activity: wireActivity('run-1', '2026-06-01T12:00:00.000Z', {
+            attempt: 2, max_attempts: 3, reason: 'server_error' as const, retry_at: '2026-06-01T12:00:03.000Z',
+          }),
+        }],
+      });
+      const next = dispatch(createInitialAtom(), { type: 'sse_init', payload });
+      expect(next.subAgentActivity['run-1']).toBe(snapshot);
+      // The sequence slot is still consumed so later live events stay contiguous.
+      expect(next.lastAppliedEventSeq).toBe(6);
+    });
+
+    it('drops a malformed pending entry without breaking Init', () => {
+      const payload = makeInitPayload({
+        lastAppliedEventSeq: 6,
+        pendingAnchorSequenceId: 5,
+        pendingEvents: [{ type: 'sub_agent_activity', sequence_id: 6, activity: { agent_id: 'run-1' } }],
+      });
+      const next = dispatch(createInitialAtom(), { type: 'sse_init', payload });
+      expect(next.subAgentActivity).toEqual({});
+    });
+
+    it('agent_done clears activity', () => {
+      const atom: ConversationAtom = {
+        ...createInitialAtom(),
+        lastAppliedEventSeq: 3,
+        subAgentActivity: { 'run-1': view('run-1', T0) },
+      };
+      expect(dispatch(atom, { type: 'sse_agent_done', sequenceId: 4 }).subAgentActivity).toEqual({});
+    });
+  });
+
   describe('sse_init pending replay', () => {
     // Pending replay tokens belong to the in-flight attempt, so they carry
     // the same request_id as the preserved streamingBuffer fixtures

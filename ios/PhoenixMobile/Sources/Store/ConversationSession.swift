@@ -48,6 +48,9 @@ final class ConversationSession {
     /// While a reply streams: the sequence of its first token. Messages after it, which
     /// do not end the reply, are drawn below it until it ends (REQ-IOS-028).
     private(set) var streamStartSequence: Int64?
+    /// Live status of pending sub-agent runs, keyed by run id. Init replaces
+    /// it, `sub_agent_activity` upserts, and the turn's end clears it.
+    private(set) var subAgentActivity: [String: SubAgentActivity] = [:]
     private(set) var lastErrorToast: String?
     private(set) var isHardDeleted = false
     /// The server answered the last attempt that it has no such conversation. That is
@@ -901,6 +904,9 @@ final class ConversationSession {
                 streamStartSequence = nil
             }
             pendingMessagePatches.removeAll()
+            subAgentActivity = Dictionary(
+                snap.subAgentActivity.map { ($0.agentId, $0) },
+                uniquingKeysWith: { _, latest in latest })
             // Replay the ring through the same reducer so an in-flight turn
             // (streaming text, tool phase) survives the reconnect. The
             // replay floor is the ring anchor — ring entries sit in
@@ -1078,6 +1084,7 @@ final class ConversationSession {
             durableMessageSequenceCeiling = max(durableMessageSequenceCeiling, seq)
             endStreaming(as: nil)
             agentWorking = false
+            subAgentActivity = [:]
             // agent_done can close a turn without a trailing idle
             // state_change; leave resting/needs-action states alone but
             // clear in-flight ones so the spinner doesn't outlive the turn.
@@ -1141,6 +1148,10 @@ final class ConversationSession {
         case .conversationBecameTerminal(let seq):
             _ = applyIfNewer(seq)
 
+        case .subAgentActivity(let seq, let activity):
+            guard applyIfNewer(seq) else { return }
+            SubAgentActivity.upsert(activity, into: &subAgentActivity)
+
         case .conversationHardDeleted(let seq, let deletedConversationId):
             guard deletedConversationId == conversationId, applyIfNewer(seq) else { return }
             handleHardDeletion()
@@ -1174,6 +1185,7 @@ final class ConversationSession {
         presentationMode = "done"
         agentWorking = false
         endStreaming(as: nil)
+        subAgentActivity = [:]
         pendingMessagePatches.removeAll()
         toolUseIndex = [:]
         actionAttempt = nil

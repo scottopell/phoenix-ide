@@ -509,6 +509,7 @@ AND SHALL NOT use a catch-all or unknown classification
 WHEN error is retryable under the generic automatic runtime policy (network timeout, transient rate-limit throttle, server error)
 THE SYSTEM SHALL include retry-after hint when available
 AND SHALL use 3 total attempts with nominal waits of 2 seconds and 4 seconds
+AND SHALL NOT automatically retry a silent stall (`specs/llm-retry-visibility/requirements.md` REQ-LRV-009)
 
 WHEN error is retryable under the selected-model overload policy
 THE SYSTEM SHALL classify it separately from the generic automatic runtime policy

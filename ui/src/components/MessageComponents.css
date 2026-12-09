@@ -189,3 +189,18 @@
     overflow-wrap: anywhere;
   }
 }
+
+.subagent-live-status {
+  margin: 0 10px 8px 40px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.subagent-live-status.retrying {
+  color: var(--accent-yellow);
+}

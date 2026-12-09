@@ -9,6 +9,8 @@ enum StateDetail: Equatable {
         case status(String)
         /// Counts down, so its text depends on the time it is shown.
         case overloadRetry(attempt: Int, maxAttempts: Int, retryAt: String?)
+        /// The counts, then one timed line per pending child with live activity.
+        case subAgents(summary: String, children: [SubAgentLine])
 
         func text(now: Date) -> String {
             switch self {
@@ -17,7 +19,22 @@ enum StateDetail: Equatable {
             case .overloadRetry(let attempt, let maxAttempts, let retryAt):
                 return StateDetailBody.overloadRetryText(
                     attempt: attempt, maxAttempts: maxAttempts, retryAt: retryAt, now: now)
+            case .subAgents(let summary, let children):
+                return ([summary] + children.map { $0.text(now: now) }).joined(separator: "\n")
             }
+        }
+    }
+
+    struct SubAgentLine: Equatable, Identifiable {
+        /// First line of the child's task, or empty.
+        var task: String
+        var activity: SubAgentActivity
+
+        var id: String { activity.agentId }
+
+        func text(now: Date) -> String {
+            let status = SubAgentStatusText.line(activity, now: now)
+            return task.isEmpty ? status : "\(status) — \(task)"
         }
     }
 
@@ -52,7 +69,8 @@ enum StateDetail: Equatable {
     case openConversation(String)
 
     static func resolve(
-        state: ConversationState, presentationMode: String, agentWorking: Bool, payload: JSONValue?
+        state: ConversationState, presentationMode: String, agentWorking: Bool, payload: JSONValue?,
+        subAgentActivity: [String: SubAgentActivity] = [:]
     ) -> StateDetail {
         switch state {
         case .toolExecuting(let name, let pending, let completed):
@@ -68,7 +86,11 @@ enum StateDetail: Equatable {
                 .overloadRetry(attempt: attempt, maxAttempts: maxAttempts, retryAt: retryAt),
                 completed: nil)
         case .awaitingSubAgents(let pending, let completed):
-            return status("Sub-agents: \(completed) done, \(pending) running")
+            let summary = "Sub-agents: \(completed) done, \(pending) running"
+            let children = subAgentLines(payload: payload, activity: subAgentActivity)
+            return children.isEmpty
+                ? status(summary)
+                : .working(.subAgents(summary: summary, children: children), completed: nil)
         case .awaitingUserResponse(let questions, let requestId):
             return .card(questions.isEmpty
                 ? .emptyQuestions(requestId: requestId)
@@ -115,6 +137,81 @@ enum StateDetail: Equatable {
 
     private static func status(_ text: String) -> StateDetail {
         .working(.status(text), completed: nil)
+    }
+
+    /// The parent's pending runs, in its order, that have live activity.
+    private static func subAgentLines(
+        payload: JSONValue?, activity: [String: SubAgentActivity]
+    ) -> [SubAgentLine] {
+        guard !activity.isEmpty else { return [] }
+        return (payload?["pending"]?.arrayValue ?? []).compactMap { pending in
+            guard let agentId = pending["agent_id"]?.stringValue,
+                  let live = activity[agentId]
+            else { return nil }
+            let task = (pending["task"]?.stringValue ?? "")
+                .split(whereSeparator: \.isNewline)
+                .first
+                .map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            return SubAgentLine(task: task, activity: live)
+        }
+    }
+}
+
+/// One pending child's live status line, as the web's pending sub-agent card
+/// words it:
+/// - backing off: `retry 2/3 server error in 3s`
+/// - retry in flight: `attempt 2/3 (server error) · 4m 10s`
+/// - running a tool: `Running bash · 12s`
+/// - otherwise: the child's state line and the time it has been in it, `Thinking… · 42s`
+enum SubAgentStatusText {
+    static func line(_ activity: SubAgentActivity, now: Date) -> String {
+        if let retry = activity.retry, let retryAt = retry.retryAt {
+            let attempt = "\(retry.attempt)/\(retry.maxAttempts)"
+            if now < retryAt {
+                let wait = Int(ceil(retryAt.timeIntervalSince(now)))
+                return "retry \(attempt) \(retry.reason.text) in \(elapsed(seconds: wait))"
+            }
+            let inFlight = Int(now.timeIntervalSince(retryAt))
+            return "attempt \(attempt) (\(retry.reason.text)) · \(elapsed(seconds: inFlight))"
+        }
+        let phase = phaseText(state: activity.state, tool: activity.tool, now: now)
+        guard let since = activity.stateUpdatedAt else { return phase }
+        return "\(phase) · \(elapsed(seconds: max(0, Int(now.timeIntervalSince(since)))))"
+    }
+
+    /// `42s`, `4m 10s`, `4m`, `1h 02m`.
+    static func elapsed(seconds: Int) -> String {
+        if seconds < 60 { return "\(seconds)s" }
+        if seconds < 3600 {
+            let rest = seconds % 60
+            return rest > 0 ? "\(seconds / 60)m \(rest)s" : "\(seconds / 60)m"
+        }
+        let minutes = (seconds % 3600) / 60
+        return "\(seconds / 3600)h \(minutes < 10 ? "0" : "")\(minutes)m"
+    }
+
+    /// The line the state area would show for the child's state kind, or the
+    /// tool it is running.
+    static func phaseText(state kind: String?, tool: String?, now: Date) -> String {
+        if let tool {
+            return "Running \(tool.replacingOccurrences(of: "_", with: " "))"
+        }
+        // A bare kind has no counts for the state area's tool or sub-agent lines.
+        switch kind {
+        case "tool_executing": return "Running tool"
+        case "awaiting_sub_agents": return "Running sub-agents"
+        default: break
+        }
+        let state = ConversationState.parse(kind.map(JSONValue.string))
+        switch StateDetail.resolve(
+            state: state, presentationMode: "working", agentWorking: true, payload: nil) {
+        case .working(let line, _):
+            return line.text(now: now)
+        case .card(.error):
+            return StateCardText.errorTitle
+        case .none, .card, .openConversation:
+            return "Waiting"
+        }
     }
 }
 

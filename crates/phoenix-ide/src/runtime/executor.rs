@@ -32,8 +32,9 @@ use crate::state_machine::state::{
     SubAgentMode, SubAgentOutcome, SubAgentResult, ToolCall, ToolInput,
 };
 use crate::state_machine::{
-    handle_outcome, tool_result_message_id, transition, CheckpointData, ConvContext, ConvState,
-    Effect, Event, SteeringDrainMessage, SteeringDrainPostCommit, StepResult,
+    handle_llm_outcome, handle_outcome, tool_result_message_id, transition, CheckpointData,
+    ConvContext, ConvState, Effect, Event, SteeringDrainMessage, SteeringDrainPostCommit,
+    StepResult,
 };
 use crate::system_prompt::{
     build_system_prompt_with_turn_context, ModeContext, OrdinaryTurnContext,
@@ -42,6 +43,7 @@ use crate::tools::{BashProgressSink, BrowserSessionManager, ToolContext};
 use chrono::{DateTime, Utc};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
 use phoenix_core::domain::db_schema::{tool_result_message_content, FinalizedToolResult};
+use phoenix_core::domain::retry_policy::{LlmAttemptTiming, LlmFailureObservation};
 use phoenix_llm::{
     ContentBlock, LlmMessage, LlmRequest, MessageRole, ModelRegistry, PromptCacheKey, SystemContent,
 };
@@ -2065,7 +2067,9 @@ fn render_sub_agent_summary(results: &[SubAgentResult]) -> String {
                 SubAgentOutcome::ImplicitCompletion { result } => {
                     format!("Completed implicitly: {result}")
                 }
-                SubAgentOutcome::Failure { error, .. } => format!("Failed: {error}"),
+                SubAgentOutcome::Failure { error, .. } => {
+                    phoenix_core::domain::sub_agent_result::render_sub_agent_failure(error)
+                }
                 SubAgentOutcome::BudgetExhausted { report } => {
                     let report = report
                         .as_deref()
@@ -2435,6 +2439,465 @@ fn sub_agent_terminal_cause(outcome: &SubAgentOutcome) -> phoenix_db::SubAgentTe
     }
 }
 
+/// [`handle_outcome`], passing the failed attempt's observation to LLM outcomes.
+fn reduce_outcome(
+    state: &ConvState,
+    context: &ConvContext,
+    outcome: EffectOutcome,
+    llm_observation: Option<LlmFailureObservation>,
+) -> Result<
+    crate::state_machine::transition::TransitionResult,
+    crate::state_machine::outcome::InvalidOutcome,
+> {
+    match outcome {
+        EffectOutcome::Llm(llm) => handle_llm_outcome(state, context, llm, llm_observation),
+        other => handle_outcome(state, context, other),
+    }
+}
+
+/// Start time and summed provider events of the LLM requests since the last
+/// attempt-1 dispatch.
+#[derive(Debug, Clone, Copy)]
+struct LlmRetryEpisode {
+    started_at: std::time::Instant,
+    provider_event_count: u32,
+}
+
+impl LlmRetryEpisode {
+    fn start(started_at: std::time::Instant) -> Self {
+        Self {
+            started_at,
+            provider_event_count: 0,
+        }
+    }
+
+    /// Adds a finalized attempt to the episode and returns its failure
+    /// observation, which exists only for streaming transports.
+    fn observe(
+        &mut self,
+        metrics: &phoenix_llm::LlmAttemptMetrics,
+        earlier_stream_events: u32,
+        now: std::time::Instant,
+    ) -> Option<LlmFailureObservation> {
+        self.provider_event_count = self.provider_event_count.saturating_add(
+            metrics
+                .stream
+                .provider_event_count
+                .saturating_add(earlier_stream_events),
+        );
+        let attempt = streaming_attempt_timing(metrics, earlier_stream_events)?;
+        Some(LlmFailureObservation {
+            attempt,
+            episode: LlmAttemptTiming {
+                elapsed_ms: u64::try_from(
+                    now.saturating_duration_since(self.started_at).as_millis(),
+                )
+                .unwrap_or(u64::MAX),
+                provider_event_count: self.provider_event_count,
+            },
+        })
+    }
+}
+
+/// Timing of a finalized attempt, counting events received on every transport
+/// the attempt used. Non-streaming transports report zero provider events by
+/// construction, so their timing says nothing about a silent stream and is
+/// withheld.
+fn streaming_attempt_timing(
+    metrics: &phoenix_llm::LlmAttemptMetrics,
+    earlier_stream_events: u32,
+) -> Option<LlmAttemptTiming> {
+    match metrics.transport {
+        phoenix_llm::LlmTransport::HttpSse | phoenix_llm::LlmTransport::Websocket => {
+            Some(LlmAttemptTiming {
+                elapsed_ms: metrics.total_duration_ms,
+                provider_event_count: metrics
+                    .stream
+                    .provider_event_count
+                    .saturating_add(earlier_stream_events),
+            })
+        }
+        phoenix_llm::LlmTransport::HttpJson | phoenix_llm::LlmTransport::InProcess => None,
+    }
+}
+
+/// Whether a retry scheduled while in `scheduled_in` still describes the
+/// request `state` is making. Moving to another state (a response, a tool
+/// round, compaction, a terminal state) or a fresh attempt 1 ends it.
+fn retry_context_survives(
+    state: &ConvState,
+    scheduled_in: phoenix_core::domain::sm_state::ConvStateKind,
+) -> bool {
+    state.kind() == scheduled_in && !matches!(state, ConvState::LlmRequesting { attempt: 1 })
+}
+
+/// Byte budget for the error text carried by a retryable-failure WARN line.
+const RETRYABLE_FAILURE_LOG_ERROR_BYTES: usize = 500;
+
+/// Which request a failed attempt belonged to. Only conversation-turn
+/// requests are judged for a silent stall.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FailedLlmRequest {
+    Turn { earlier_stream_events: u32 },
+    ContinuationSummary { earlier_stream_events: u32 },
+}
+
+/// Fields of the WARN line for one failed auto-retryable LLM attempt.
+#[derive(Debug, PartialEq)]
+struct RetryableFailureLog {
+    error_kind: crate::db::ErrorKind,
+    elapsed_ms: Option<u64>,
+    provider_event_count: Option<u32>,
+    silent_stall: bool,
+    error: String,
+}
+
+impl RetryableFailureLog {
+    /// `None` for kinds that are never automatically retried.
+    fn new(
+        kind: phoenix_llm::LlmErrorKind,
+        message: &str,
+        metrics: Option<&phoenix_llm::LlmAttemptMetrics>,
+        request: FailedLlmRequest,
+    ) -> Option<Self> {
+        if !kind.is_auto_retryable() {
+            return None;
+        }
+        let error_kind = llm_error_to_db_error(kind);
+        let (silent_stall, earlier_stream_events) = match request {
+            FailedLlmRequest::Turn {
+                earlier_stream_events,
+            } => (
+                metrics
+                    .and_then(|metrics| streaming_attempt_timing(metrics, earlier_stream_events))
+                    .is_some_and(|attempt| error_kind.is_silent_stall_failure(&attempt)),
+                earlier_stream_events,
+            ),
+            FailedLlmRequest::ContinuationSummary {
+                earlier_stream_events,
+            } => (false, earlier_stream_events),
+        };
+        Some(Self {
+            error_kind,
+            elapsed_ms: metrics.map(|metrics| metrics.total_duration_ms),
+            provider_event_count: metrics.map(|metrics| {
+                metrics
+                    .stream
+                    .provider_event_count
+                    .saturating_add(earlier_stream_events)
+            }),
+            silent_stall,
+            error: phoenix_core::text_bounds::truncate_with_marker(
+                message,
+                RETRYABLE_FAILURE_LOG_ERROR_BYTES,
+                "…",
+            ),
+        })
+    }
+
+    fn emit(&self, conversation_id: &str, model: &str, access_plan: Option<&str>, attempt: u32) {
+        tracing::warn!(
+            conversation_id,
+            model,
+            access_plan,
+            attempt,
+            error_kind = ?self.error_kind,
+            elapsed_ms = self.elapsed_ms,
+            provider_event_count = self.provider_event_count,
+            silent_stall = self.silent_stall,
+            error = %self.error,
+            "Retryable LLM attempt failed"
+        );
+    }
+}
+
+fn warn_retryable_llm_failure(
+    error: &phoenix_llm::LlmError,
+    metrics: Option<&phoenix_llm::LlmAttemptMetrics>,
+    request: FailedLlmRequest,
+    conversation_id: &str,
+    model: &str,
+    access_plan: Option<&str>,
+    attempt: u32,
+) {
+    if let Some(log) = RetryableFailureLog::new(error.kind, &error.message, metrics, request) {
+        log.emit(conversation_id, model, access_plan, attempt);
+    }
+}
+
+#[cfg(test)]
+mod retryable_failure_log_tests {
+    use super::*;
+
+    fn metrics(
+        transport: phoenix_llm::LlmTransport,
+        total_duration_ms: u64,
+        provider_event_count: u32,
+    ) -> phoenix_llm::LlmAttemptMetrics {
+        let mut stream = phoenix_core::domain::llm_types::ProviderStreamTelemetry::non_streaming();
+        stream.provider_event_count = provider_event_count;
+        phoenix_llm::LlmAttemptMetrics {
+            capacity_plan_id: None,
+            conversation_id: "conv".into(),
+            root_conversation_id: "conv".into(),
+            request_id: "req".into(),
+            retry_attempt: 1,
+            provider: "openai".into(),
+            model: "model".into(),
+            transport,
+            total_duration_ms,
+            stream,
+            outcome: phoenix_llm::LlmAttemptOutcome::ServerError,
+        }
+    }
+
+    #[test]
+    fn silent_streaming_server_error_is_flagged() {
+        let metrics = metrics(phoenix_llm::LlmTransport::HttpSse, 301_200, 0);
+        let log = RetryableFailureLog::new(
+            phoenix_llm::LlmErrorKind::ServerError,
+            "Server disconnected without sending a response",
+            Some(&metrics),
+            FailedLlmRequest::Turn {
+                earlier_stream_events: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            log,
+            RetryableFailureLog {
+                error_kind: crate::db::ErrorKind::ServerError,
+                elapsed_ms: Some(301_200),
+                provider_event_count: Some(0),
+                silent_stall: true,
+                error: "Server disconnected without sending a response".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn fast_or_eventful_or_non_streaming_failures_are_not_silent_stalls() {
+        for metrics in [
+            metrics(phoenix_llm::LlmTransport::HttpSse, 100, 0),
+            metrics(phoenix_llm::LlmTransport::Websocket, 301_000, 3),
+            metrics(phoenix_llm::LlmTransport::HttpJson, 301_000, 0),
+        ] {
+            let log = RetryableFailureLog::new(
+                phoenix_llm::LlmErrorKind::Network,
+                "reset",
+                Some(&metrics),
+                FailedLlmRequest::Turn {
+                    earlier_stream_events: 0,
+                },
+            )
+            .unwrap();
+            assert!(!log.silent_stall);
+        }
+        let silent = metrics(phoenix_llm::LlmTransport::HttpSse, 301_000, 0);
+        let log = RetryableFailureLog::new(
+            phoenix_llm::LlmErrorKind::Network,
+            "reset",
+            Some(&silent),
+            FailedLlmRequest::Turn {
+                earlier_stream_events: 2,
+            },
+        )
+        .unwrap();
+        assert!(
+            !log.silent_stall,
+            "events on an earlier stream rule out a stall"
+        );
+        assert_eq!(log.provider_event_count, Some(2));
+        let log = RetryableFailureLog::new(
+            phoenix_llm::LlmErrorKind::Network,
+            "reset",
+            Some(&silent),
+            FailedLlmRequest::ContinuationSummary {
+                earlier_stream_events: 0,
+            },
+        )
+        .unwrap();
+        assert!(!log.silent_stall, "continuation summaries are not judged");
+        let log = RetryableFailureLog::new(
+            phoenix_llm::LlmErrorKind::TimedOut,
+            "deadline",
+            None,
+            FailedLlmRequest::Turn {
+                earlier_stream_events: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            (log.elapsed_ms, log.provider_event_count, log.silent_stall),
+            (None, None, false)
+        );
+    }
+
+    #[test]
+    fn non_retryable_kinds_are_not_logged() {
+        for kind in [
+            phoenix_llm::LlmErrorKind::Auth,
+            phoenix_llm::LlmErrorKind::InvalidRequest,
+            phoenix_llm::LlmErrorKind::ConnectivityUnavailable,
+            phoenix_llm::LlmErrorKind::UsageLimitReached,
+        ] {
+            assert_eq!(
+                RetryableFailureLog::new(
+                    kind,
+                    "nope",
+                    None,
+                    FailedLlmRequest::Turn {
+                        earlier_stream_events: 0
+                    }
+                ),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn long_errors_are_truncated_on_a_char_boundary() {
+        let message = "é".repeat(400);
+        let log = RetryableFailureLog::new(
+            phoenix_llm::LlmErrorKind::ServerError,
+            &message,
+            None,
+            FailedLlmRequest::Turn {
+                earlier_stream_events: 0,
+            },
+        )
+        .unwrap();
+        assert_eq!(log.error, format!("{}…", "é".repeat(250)));
+    }
+}
+
+#[cfg(test)]
+mod llm_retry_episode_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    fn metrics(
+        transport: phoenix_llm::LlmTransport,
+        total_duration_ms: u64,
+        provider_event_count: u32,
+    ) -> phoenix_llm::LlmAttemptMetrics {
+        let mut stream = phoenix_core::domain::llm_types::ProviderStreamTelemetry::non_streaming();
+        stream.provider_event_count = provider_event_count;
+        phoenix_llm::LlmAttemptMetrics {
+            capacity_plan_id: None,
+            conversation_id: "conv".into(),
+            root_conversation_id: "conv".into(),
+            request_id: "req".into(),
+            retry_attempt: 1,
+            provider: "anthropic".into(),
+            model: "model".into(),
+            transport,
+            total_duration_ms,
+            stream,
+            outcome: phoenix_llm::LlmAttemptOutcome::ServerError,
+        }
+    }
+
+    #[test]
+    fn episode_sums_events_and_spans_backoff_across_attempts() {
+        let start = Instant::now();
+        let mut episode = LlmRetryEpisode::start(start);
+        let first = episode
+            .observe(
+                &metrics(phoenix_llm::LlmTransport::HttpSse, 1_000, 4),
+                0,
+                start + Duration::from_millis(1_000),
+            )
+            .unwrap();
+        assert_eq!(
+            first,
+            LlmFailureObservation {
+                attempt: LlmAttemptTiming {
+                    elapsed_ms: 1_000,
+                    provider_event_count: 4,
+                },
+                episode: LlmAttemptTiming {
+                    elapsed_ms: 1_000,
+                    provider_event_count: 4,
+                },
+            }
+        );
+        let second = episode
+            .observe(
+                &metrics(phoenix_llm::LlmTransport::Websocket, 301_000, 0),
+                0,
+                start + Duration::from_millis(304_000),
+            )
+            .unwrap();
+        assert_eq!(
+            second,
+            LlmFailureObservation {
+                attempt: LlmAttemptTiming {
+                    elapsed_ms: 301_000,
+                    provider_event_count: 0,
+                },
+                episode: LlmAttemptTiming {
+                    elapsed_ms: 304_000,
+                    provider_event_count: 4,
+                },
+            }
+        );
+        assert!(second.is_silent_stall());
+    }
+
+    #[test]
+    fn events_before_a_transport_fallback_rule_out_a_silent_stall() {
+        let start = Instant::now();
+        let mut episode = LlmRetryEpisode::start(start);
+        let observation = episode
+            .observe(
+                &metrics(phoenix_llm::LlmTransport::HttpSse, 130_000, 0),
+                7,
+                start + Duration::from_secs(130),
+            )
+            .unwrap();
+        assert_eq!(observation.attempt.provider_event_count, 7);
+        assert!(!observation.is_silent_stall());
+    }
+
+    #[test]
+    fn non_streaming_transports_yield_no_observation() {
+        let start = Instant::now();
+        for transport in [
+            phoenix_llm::LlmTransport::HttpJson,
+            phoenix_llm::LlmTransport::InProcess,
+        ] {
+            let mut episode = LlmRetryEpisode::start(start);
+            assert_eq!(
+                episode.observe(
+                    &metrics(transport, 301_000, 0),
+                    0,
+                    start + Duration::from_secs(301)
+                ),
+                None
+            );
+            assert!(streaming_attempt_timing(&metrics(transport, 301_000, 0), 0).is_none());
+        }
+    }
+
+    #[test]
+    fn sub_agent_summary_does_not_double_prefix_retry_failures() {
+        let summary = render_sub_agent_summary(&[SubAgentResult {
+            agent_id: "agent".into(),
+            child_id: None,
+            task: "task".into(),
+            outcome: SubAgentOutcome::Failure {
+                error: "Failed after 3 attempts: Server error 503: busy".into(),
+                error_kind: crate::db::ErrorKind::ServerError,
+            },
+        }]);
+        assert!(
+            summary.ends_with("\nFailed after 3 attempts: Server error 503: busy"),
+            "{summary}"
+        );
+    }
+}
+
 struct PendingSubAgentActivation {
     child_ids: Vec<String>,
     sender: oneshot::Sender<()>,
@@ -2550,6 +3013,8 @@ where
     llm_task_handle: Option<tokio::task::JoinHandle<()>>,
     /// Active provider attempt retained outside the task for cancellation metrics.
     active_llm_attempt: Option<phoenix_llm::LlmAttemptCapture>,
+    /// Reset on each attempt-1 dispatch; feeds `LlmFailureObservation.episode`.
+    llm_retry_episode: Option<LlmRetryEpisode>,
     /// Abort handle for the in-flight retry-backoff timer spawned by
     /// `Effect::ScheduleRetry`. Kept so a transition out of the
     /// retry-scheduling state can proactively abort the timer task before it
@@ -2619,6 +3084,13 @@ where
     retry_outcome_rx: mpsc::Receiver<(u64, u32)>,
     /// Durable parent address and in-process dispatcher (sub-agent only).
     parent_dispatch: Option<(String, Arc<dyn crate::runtime::ConversationEventDispatcher>)>,
+    /// This run's published activity (sub-agent only).
+    sub_agent_activity: Option<Arc<watch::Sender<Option<crate::api::wire::SubAgentActivity>>>>,
+    /// Retry last scheduled within the current request (sub-agent only).
+    sub_agent_retry: Option<(
+        phoenix_core::domain::sm_state::ConvStateKind,
+        crate::api::wire::SubAgentRetry,
+    )>,
     /// Channel to request sub-agent spawning (parent only)
     spawn_tx: Option<mpsc::Sender<SubAgentSpawnRequest>>,
     /// Channel to request sub-agent cancellation (parent only)
@@ -2854,6 +3326,7 @@ where
             exhausted_maintenance: false,
             llm_task_handle: None,
             active_llm_attempt: None,
+            llm_retry_episode: None,
             retry_timer_handle: None,
             turn_span: None,
             turn_trigger: super::TurnTriggerSlot::default(),
@@ -2868,6 +3341,8 @@ where
             retry_outcome_tx,
             retry_outcome_rx,
             parent_dispatch: None,
+            sub_agent_activity: None,
+            sub_agent_retry: None,
             spawn_tx: None,
             cancel_tx: None,
             sub_agent_result_buffer: Vec::new(),
@@ -3093,6 +3568,37 @@ where
         self
     }
 
+    pub fn with_sub_agent_activity(
+        mut self,
+        activity: Arc<watch::Sender<Option<crate::api::wire::SubAgentActivity>>>,
+    ) -> Self {
+        self.sub_agent_activity = Some(activity);
+        self
+    }
+
+    /// Record this child's current phase and show it on the parent's stream.
+    async fn publish_sub_agent_activity(&mut self) {
+        let Some(sender) = &self.sub_agent_activity else {
+            return;
+        };
+        self.sub_agent_retry = self
+            .sub_agent_retry
+            .filter(|(scheduled_in, _)| retry_context_survives(&self.state, *scheduled_in));
+        let activity = crate::api::wire::SubAgentActivity::of_child(
+            self.context.sub_agent_run_id().to_string(),
+            self.context.conversation_id.clone(),
+            &self.state,
+            self.state_updated_at,
+            self.sub_agent_retry.map(|(_, retry)| retry),
+        );
+        sender.send_replace(Some(activity.clone()));
+        if let Some((parent_conversation_id, dispatcher)) = &self.parent_dispatch {
+            dispatcher
+                .publish_sub_agent_activity(parent_conversation_id, activity)
+                .await;
+        }
+    }
+
     pub fn with_agent_config(mut self, config: phoenix_agents::AgentConfig) -> Self {
         self.agent_config = config;
         self.spawn_catalog = None;
@@ -3307,6 +3813,9 @@ where
                 }
             }
         }
+
+        // A recovered child may wait a long time before its next transition.
+        self.publish_sub_agent_activity().await;
 
         if matches!(self.state.step_result(), StepResult::Terminal(_)) {
             if self.exhausted_maintenance
@@ -3975,10 +4484,27 @@ where
         }
 
         self.llm_task_handle = None;
-        self.active_llm_attempt = None;
-        if let Err(error) = self.process_outcome(EffectOutcome::Llm(llm_outcome)).await {
+        let observation = self
+            .active_llm_attempt
+            .take()
+            .and_then(|capture| self.observe_llm_attempt(&capture));
+        if let Err(error) = self.process_llm_outcome(llm_outcome, observation).await {
             tracing::warn!(%error, "Outcome rejected by state machine");
         }
+    }
+
+    /// Adds a finished attempt to the retry episode; returns its observation
+    /// when the attempt streamed.
+    fn observe_llm_attempt(
+        &mut self,
+        capture: &phoenix_llm::LlmAttemptCapture,
+    ) -> Option<LlmFailureObservation> {
+        let metrics = capture.finalized()?;
+        self.llm_retry_episode.as_mut()?.observe(
+            &metrics,
+            capture.earlier_stream_provider_events(),
+            std::time::Instant::now(),
+        )
     }
 
     fn recovery_exit_disposition(&self) -> Option<RuntimeExitDisposition> {
@@ -4170,6 +4696,26 @@ where
     /// are logged and discarded — state unchanged.
     #[allow(clippy::large_futures)]
     async fn process_outcome(&mut self, outcome: EffectOutcome) -> Result<(), String> {
+        self.process_observed_outcome(outcome, None).await
+    }
+
+    #[allow(clippy::large_futures)]
+    async fn process_llm_outcome(
+        &mut self,
+        outcome: LlmOutcome,
+        observation: Option<LlmFailureObservation>,
+    ) -> Result<(), String> {
+        self.process_observed_outcome(EffectOutcome::Llm(outcome), observation)
+            .await
+    }
+
+    /// `llm_observation` describes the attempt behind an `EffectOutcome::Llm`.
+    #[allow(clippy::large_futures)]
+    async fn process_observed_outcome(
+        &mut self,
+        outcome: EffectOutcome,
+        llm_observation: Option<LlmFailureObservation>,
+    ) -> Result<(), String> {
         if self.fatal_local_authority_fence.is_closed()
             && (self
                 .fatal_local_authority_fence
@@ -4233,7 +4779,7 @@ where
             }
         }
 
-        let result = match handle_outcome(&self.state, &self.context, outcome) {
+        let result = match reduce_outcome(&self.state, &self.context, outcome, llm_observation) {
             Ok(r) => {
                 if is_llm_outcome {
                     self.pending_provider_replay_update =
@@ -4425,18 +4971,22 @@ where
                         );
                         if metrics.outcome == phoenix_llm::LlmAttemptOutcome::TimedOut {
                             self.abort_active_llm_task();
-                            self.active_llm_attempt = None;
+                            let observation = self
+                                .active_llm_attempt
+                                .take()
+                                .and_then(|capture| self.observe_llm_attempt(&capture));
                             drop(persist_llm_metrics_independently(
                                 self.storage.clone(),
                                 metrics,
                                 self.fatal_external_effect_cancellation.clone(),
                                 self.context.access_plan.clone(),
                             ));
-                            return Box::pin(self.process_outcome(EffectOutcome::Llm(
+                            return Box::pin(self.process_llm_outcome(
                                 LlmOutcome::TimedOut {
                                     message: "LLM provider attempt timed out".to_string(),
                                 },
-                            )))
+                                observation,
+                            ))
                             .await;
                         }
                         return Ok(());
@@ -9063,6 +9613,18 @@ where
                     _ => delay,
                 };
                 let backing_off_ms = u64::try_from(remaining_delay.as_millis()).unwrap_or(u64::MAX);
+                if self.sub_agent_activity.is_some() {
+                    self.sub_agent_retry = Some((
+                        self.state.kind(),
+                        crate::api::wire::SubAgentRetry {
+                            attempt,
+                            max_attempts,
+                            reason,
+                            retry_at: Utc::now()
+                                + chrono::Duration::from_std(remaining_delay).unwrap_or_default(),
+                        },
+                    ));
+                }
                 let _ = self
                     .broadcast_tx
                     .admitted_publication(admitted)
@@ -9452,6 +10014,7 @@ where
                         "broadcasted conversation state_change"
                     );
                 }
+                self.publish_sub_agent_activity().await;
                 Ok(None)
             }
             ControlEffect::NotifyAgentDone => {
@@ -9624,6 +10187,7 @@ where
             recovery_in_progress: false,
             observed_at: chrono::Utc::now(),
             resets_at: None,
+            observation: None,
         }
     }
 
@@ -9716,6 +10280,7 @@ where
             recovery_in_progress: false,
             observed_at: chrono::Utc::now(),
             resets_at: None,
+            observation: None,
         })
         .await
     }
@@ -9893,6 +10458,9 @@ where
             }
             _ => 1,
         };
+        if retry_attempt == 1 {
+            self.llm_retry_episode = None;
+        }
         let overload_incident = match &self.state {
             ConvState::ServerOverloadRetrying { retry }
                 if matches!(
@@ -10141,7 +10709,11 @@ where
                 self.active_llm_attempt = None;
                 self.pending_provider_replay_update = None;
                 return Ok(Some(
-                    crate::state_machine::transition::llm_outcome_to_event(outcome, &self.state),
+                    crate::state_machine::transition::llm_outcome_to_event(
+                        outcome,
+                        &self.state,
+                        None,
+                    ),
                 ));
             }
         };
@@ -10451,6 +11023,7 @@ where
                     error_kind: crate::db::ErrorKind::PlannedContextPressure,
                     attempt: retry_attempt, recovery_in_progress: false,
                     observed_at: Utc::now(), resets_at: None,
+                    observation: None,
                 }));
             }
         }
@@ -10634,7 +11207,20 @@ where
                         request_id: request_id.clone(),
                     }
                 }
-                Err(e) => llm_error_to_outcome(e, &request_id, &model_id),
+                Err(e) => {
+                    warn_retryable_llm_failure(
+                        &e,
+                        attempt_capture.finalized().as_ref(),
+                        FailedLlmRequest::Turn {
+                            earlier_stream_events: attempt_capture.earlier_stream_provider_events(),
+                        },
+                        &conv_id,
+                        &model_id,
+                        access_plan.as_deref(),
+                        retry_attempt,
+                    );
+                    llm_error_to_outcome(e, &request_id, &model_id)
+                }
             };
 
             let finalized_metrics = attempt_capture.finalized();
@@ -10733,6 +11319,9 @@ where
             }
         });
         self.active_llm_attempt = Some(attempt_capture);
+        if self.llm_retry_episode.is_none() {
+            self.llm_retry_episode = Some(LlmRetryEpisode::start(std::time::Instant::now()));
+        }
         self.llm_task_handle = Some(handle);
 
         // Forward the typed outcome, generation-tagged — a dropped sender
@@ -12888,6 +13477,17 @@ where
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Continuation LLM request failed");
+                    warn_retryable_llm_failure(
+                        &e,
+                        finalized_metrics.as_ref(),
+                        FailedLlmRequest::ContinuationSummary {
+                            earlier_stream_events: attempt_capture.earlier_stream_provider_events(),
+                        },
+                        &conv_id,
+                        &model_id,
+                        access_plan.as_deref(),
+                        retry_attempt,
+                    );
                     let event = continuation_error_to_event(
                         e,
                         operation_id,
@@ -14698,6 +15298,7 @@ fn continuation_error_to_event(
             recovery_in_progress: true,
             observed_at: chrono::Utc::now(),
             resets_at: error.quota.as_ref().and_then(|quota| quota.resets_at),
+            observation: None,
         }
     } else {
         Event::ContinuationError {
@@ -19022,6 +19623,7 @@ mod authoritative_user_message_effect_tests {
                     recovery_in_progress: false,
                     observed_at: chrono::Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
                 ConvState::Error {
                     message: "provider failed".to_string(),
@@ -20519,6 +21121,187 @@ mod authoritative_user_message_effect_tests {
         assert!(rt.llm_task_handle.is_some());
         rt.abort_external_effects().await;
         assert!(rt.llm_task_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn sub_agent_activity_carries_the_retry_until_the_request_ends() {
+        let (mut rt, _storage, _broadcast_rx) = runtime(
+            DirectTurnMaterializationEligibility::Fresh,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        let sender = Arc::new(watch::Sender::new(None));
+        let mut activity = sender.subscribe();
+        rt = rt.with_sub_agent_activity(Arc::clone(&sender));
+        let retry = crate::api::wire::SubAgentRetry {
+            attempt: 2,
+            max_attempts: 3,
+            reason: phoenix_llm::LlmAttemptReason::ServerError,
+            retry_at: Utc::now(),
+        };
+        rt.sub_agent_retry = Some((
+            phoenix_core::domain::sm_state::ConvStateKind::LlmRequesting,
+            retry,
+        ));
+        rt.state = ConvState::LlmRequesting { attempt: 2 };
+        rt.publish_sub_agent_activity().await;
+        let published = activity.borrow_and_update().clone().unwrap();
+        assert_eq!(published.child_id, rt.context.conversation_id);
+        assert_eq!(published.retry, Some(retry));
+
+        rt.state = ConvState::Idle;
+        rt.publish_sub_agent_activity().await;
+        let published = activity.borrow_and_update().clone().unwrap();
+        assert_eq!(
+            published.state,
+            phoenix_core::domain::sm_state::ConvStateKind::Idle
+        );
+        assert_eq!(published.retry, None);
+        assert_eq!(rt.sub_agent_retry, None);
+    }
+
+    #[test]
+    fn retry_context_ends_with_the_request() {
+        use phoenix_core::domain::sm_state::ConvStateKind;
+        let requesting = ConvStateKind::LlmRequesting;
+        assert!(retry_context_survives(
+            &ConvState::LlmRequesting { attempt: 2 },
+            requesting
+        ));
+        assert!(!retry_context_survives(
+            &ConvState::LlmRequesting { attempt: 1 },
+            requesting
+        ));
+        assert!(!retry_context_survives(&ConvState::Idle, requesting));
+        // A turn retry does not describe a later compaction request.
+        assert!(!retry_context_survives(
+            &ConvState::AwaitingContinuation {
+                request: phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                    operation_id: "compaction".into(),
+                    rejected_tool_calls: Vec::new(),
+                    attempt: 2,
+                },
+            },
+            requesting
+        ));
+    }
+
+    async fn process_failed_attempt(
+        transport: phoenix_llm::LlmTransport,
+        attempt_duration: std::time::Duration,
+    ) -> ConvState {
+        process_attempt_outcome(
+            transport,
+            attempt_duration,
+            1,
+            LlmOutcome::NetworkError {
+                message: "stream closed".to_string(),
+            },
+        )
+        .await
+    }
+
+    async fn process_attempt_outcome(
+        transport: phoenix_llm::LlmTransport,
+        attempt_duration: std::time::Duration,
+        attempt: u32,
+        outcome: LlmOutcome,
+    ) -> ConvState {
+        let (mut rt, _storage, _broadcast_rx) = runtime(
+            DirectTurnMaterializationEligibility::Fresh,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        rt.state = ConvState::LlmRequesting { attempt };
+        let capture = phoenix_llm::LlmAttemptCapture::new();
+        let telemetry = phoenix_llm::LlmRequestTelemetry {
+            capacity_plan_id: None,
+            conversation_id: rt.context.conversation_id.clone(),
+            root_conversation_id: rt.context.root_conversation_id.clone(),
+            request_id: "silent-attempt".to_string(),
+            retry_attempt: 1,
+            attempt_capture: capture.clone(),
+        };
+        capture.begin(&telemetry, "anthropic", "test-model", transport);
+        let _ = capture.finalize_timed_out(attempt_duration);
+        rt.active_llm_attempt = Some(capture);
+        rt.llm_retry_episode = Some(LlmRetryEpisode::start(std::time::Instant::now()));
+        rt.process_generation_tagged_llm_outcome(rt.llm_request_generation, outcome)
+            .await;
+        assert!(rt.active_llm_attempt.is_none());
+        rt.state
+    }
+
+    #[tokio::test]
+    async fn malformed_response_attempts_keep_their_telemetry() {
+        let state = process_attempt_outcome(
+            phoenix_llm::LlmTransport::HttpSse,
+            std::time::Duration::from_secs(5),
+            3,
+            LlmOutcome::Response {
+                content: Vec::new(),
+                provider_replay: None,
+                tool_calls: vec![ToolCall::new(
+                    "orphan-tool",
+                    ToolInput::from_name_and_value(
+                        "bash",
+                        serde_json::json!({"op": "run", "cmd": "ls"}),
+                    ),
+                )],
+                end_turn: false,
+                usage: phoenix_llm::Usage::default(),
+                request_id: "malformed".to_string(),
+            },
+        )
+        .await;
+        let ConvState::Error {
+            message,
+            error_kind: crate::db::ErrorKind::InvalidResponse,
+            ..
+        } = &state
+        else {
+            panic!("malformed response did not exhaust retries: {state:?}");
+        };
+        assert!(
+            message.starts_with("Failed after 3 attempts ("),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn silent_streaming_attempt_metrics_stop_automatic_retry() {
+        let state = process_failed_attempt(
+            phoenix_llm::LlmTransport::HttpSse,
+            std::time::Duration::from_secs(301),
+        )
+        .await;
+        let ConvState::Error {
+            message,
+            error_kind: crate::db::ErrorKind::Network,
+            ..
+        } = &state
+        else {
+            panic!("silent stall did not terminalize: {state:?}");
+        };
+        assert!(message.starts_with("Failed after 1 attempt ("), "{message}");
+        assert!(
+            message.ends_with(
+                "stream closed Automatic retry skipped: the last attempt received no provider \
+                 events for 5m 01s, so an identical request is likely to stall again."
+            ),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn non_streaming_attempt_metrics_keep_automatic_retry() {
+        let state = process_failed_attempt(
+            phoenix_llm::LlmTransport::HttpJson,
+            std::time::Duration::from_secs(301),
+        )
+        .await;
+        assert!(
+            matches!(state, ConvState::LlmRequesting { attempt: 2 }),
+            "{state:?}"
+        );
     }
 
     #[tokio::test]
@@ -29071,6 +29854,7 @@ mod steer_drain_detector_tests {
                     recovery_in_progress: false,
                     observed_at: Utc::now(),
                     resets_at: None,
+                    observation: None,
                 },
                 0,
             ),
@@ -33239,6 +34023,7 @@ mod retry_timer_epoch_tests {
             recovery_in_progress: false,
             observed_at: chrono::Utc::now(),
             resets_at: None,
+            observation: None,
         }
     }
 

@@ -4,7 +4,8 @@ import { reconcileOpening } from './opening';
 import type { ConversationState, Message, Conversation, QueuedSteeringMessage } from '../api';
 import type { ErrorPresentation } from '../errorPresentation';
 import type { BashToolProgress } from '../generated/sse';
-import type { WorkScopeInventory } from '../generated/sse';
+import type { LlmAttemptReason, WorkScopeInventory } from '../generated/sse';
+import type { ConvStateKind } from '../generated/ConvStateKind';
 import {
   SseTokenDataSchema,
   SseStateChangeDataSchema,
@@ -21,6 +22,8 @@ import {
   SseRateLimitSnapshotDataSchema,
   SseWorkScopeUpdateDataSchema,
   SseErrorDataSchema,
+  SseSubAgentActivityDataSchema,
+  type SubAgentActivityData,
 } from '../sseSchemas';
 import { getToolActivity } from './toolActivity';
 import { parseConversationState } from '../utils';
@@ -37,6 +40,41 @@ export interface StreamingBuffer {
    *  an in-place keyed update on a single render unit, symmetric to
    *  REQ-MLRU-001's pending_user → user pattern. */
   requestId: string;
+}
+
+/** A pending child's live status as projected onto the parent's stream
+ *  (`sub_agent_activity`). Timestamps are unix ms, converted from the wire's
+ *  RFC3339 strings once at the boundary. */
+export interface SubAgentActivityView {
+  agentId: string;
+  childId: string;
+  state: ConvStateKind;
+  tool: string | null;
+  stateUpdatedAt: number;
+  retry: {
+    attempt: number;
+    maxAttempts: number;
+    reason: LlmAttemptReason;
+    retryAt: number;
+  } | null;
+}
+
+export function subAgentActivityFromWire(wire: SubAgentActivityData): SubAgentActivityView {
+  return {
+    agentId: wire.agent_id,
+    childId: wire.child_id,
+    state: wire.state,
+    tool: wire.tool,
+    stateUpdatedAt: Date.parse(wire.state_updated_at),
+    retry: wire.retry
+      ? {
+          attempt: wire.retry.attempt,
+          maxAttempts: wire.retry.max_attempts,
+          reason: wire.retry.reason,
+          retryAt: Date.parse(wire.retry.retry_at),
+        }
+      : null,
+  };
 }
 
 export type UIError =
@@ -145,7 +183,7 @@ export interface ConversationAtom {
   turnRetryContext: {
     attempt: number;
     maxAttempts: number;
-    reason: 'rate_limit' | 'server_error' | 'server_overloaded' | 'network' | 'timed_out';
+    reason: LlmAttemptReason;
     /** Human-rendered reason ("rate limit", "server error",
      *  "model overloaded", "network error"). Source of truth lives on the client because
      *  the wire transport is the snake_case enum. */
@@ -179,6 +217,11 @@ export interface ConversationAtom {
    *  (REQ-WSUI-007), so the reducer replaces this field wholesale rather than
    *  merging — there is no partial state to reconcile. */
   workScope: WorkScopeInventory | null;
+  /** Latest live activity per pending sub-agent run, keyed by `agentId`.
+   *  Replaced by each Init snapshot, upserted by `sub_agent_activity`
+   *  events, cleared on `agent_done`. The parent's own retry context stays
+   *  in `turnRetryContext`; this never feeds the StateBar. */
+  subAgentActivity: Readonly<Record<string, SubAgentActivityView>>;
 }
 
 export interface InitPayload {
@@ -211,6 +254,8 @@ export interface InitPayload {
 
   pendingTruncated: boolean;
   transcriptCoverage: 'complete' | 'tail' | 'preserve';
+  /** Activity snapshot for the children pending at subscribe time. */
+  subAgentActivity: SubAgentActivityView[];
 }
 
 // Task 02675: every wire-originated SSE action carries a `sequenceId` from
@@ -289,7 +334,7 @@ export type SSEAction =
       sequenceId: number;
       attempt: number;
       maxAttempts: number;
-      reason: 'rate_limit' | 'server_error' | 'server_overloaded' | 'network' | 'timed_out';
+      reason: LlmAttemptReason;
       backingOffMs: number;
       /** unix ms; null when the wire omitted the field. */
       resetsAt: number | null;
@@ -318,6 +363,12 @@ export type SSEAction =
       type: 'sse_work_scope_update';
       sequenceId: number;
       inventory: WorkScopeInventory;
+      epoch?: number;
+    }
+  | {
+      type: 'sse_sub_agent_activity';
+      sequenceId: number;
+      activity: SubAgentActivityView;
       epoch?: number;
     }
   // `sequenceId` is present when the error originated on the wire (server's
@@ -438,6 +489,7 @@ export function createInitialAtom(): ConversationAtom {
     connectionEpoch: null,
     connectionState: 'connecting',
     workScope: null,
+    subAgentActivity: {},
   };
 }
 
@@ -446,9 +498,7 @@ export function createInitialAtom(): ConversationAtom {
  *  the user-facing strings the StateBar appends in `(retry K/N <reason>)`.
  *  Specs: `specs/llm-retry-visibility/` REQ-LRV-002 + the consumer's
  *  `render_retry_modifier_for` helper. */
-function reasonText(
-  reason: 'rate_limit' | 'server_error' | 'server_overloaded' | 'network' | 'timed_out',
-): string {
+export function llmAttemptReasonText(reason: LlmAttemptReason): string {
   switch (reason) {
     case 'rate_limit':
       return 'rate limit';
@@ -836,6 +886,7 @@ function applyWireActionBody(atom: ConversationAtom, action: SSEAction): Convers
         firstByteRequestId: null,
         turnRetryContext: null,
         liveBashProgress: {},
+        subAgentActivity: {},
       };
     case 'sse_llm_first_byte':
       return { ...atom, firstByteRequestId: action.requestId };
@@ -846,7 +897,7 @@ function applyWireActionBody(atom: ConversationAtom, action: SSEAction): Convers
           attempt: action.attempt,
           maxAttempts: action.maxAttempts,
           reason: action.reason,
-          reasonText: reasonText(action.reason),
+          reasonText: llmAttemptReasonText(action.reason),
           backingOffMs: action.backingOffMs,
           resetsAt: action.resetsAt,
         },
@@ -904,6 +955,15 @@ function applyWireActionBody(atom: ConversationAtom, action: SSEAction): Convers
       };
     case 'sse_work_scope_update':
       return { ...atom, workScope: action.inventory };
+    case 'sse_sub_agent_activity': {
+      const existing = atom.subAgentActivity[action.activity.agentId];
+      // A replayed ring entry can be older than the Init snapshot it follows.
+      if (existing && action.activity.stateUpdatedAt < existing.stateUpdatedAt) return atom;
+      return {
+        ...atom,
+        subAgentActivity: { ...atom.subAgentActivity, [action.activity.agentId]: action.activity },
+      };
+    }
     case 'sse_error': {
       const next = {
         ...atom,
@@ -1232,6 +1292,20 @@ function applyPendingEvent(atom: ConversationAtom, entry: unknown): Conversation
         inventory: res.output.inventory,
       });
     }
+    case 'sub_agent_activity': {
+      const res = v.safeParse(SseSubAgentActivityDataSchema, entry);
+      if (!res.success) {
+        if (import.meta.env.DEV) {
+          console.warn('[sse] dropping malformed pending sub_agent_activity entry', { issues: res.issues });
+        }
+        return atom;
+      }
+      return conversationReducer(atom, {
+        type: 'sse_sub_agent_activity',
+        sequenceId: res.output.sequence_id,
+        activity: subAgentActivityFromWire(res.output.activity),
+      });
+    }
     case 'steer_message_queued': {
       const res = v.safeParse(SseSteerMessageQueuedDataSchema, entry);
       if (!res.success) {
@@ -1458,6 +1532,7 @@ export function conversationReducer(
         // genuinely mid-backoff, the replayed `llm_attempt` in Phase 2
         // re-stamps it.
         turnRetryContext: null,
+        subAgentActivity: Object.fromEntries(p.subAgentActivity.map((activity) => [activity.agentId, activity])),
       };
 
       next = materializeMessages(next, mergedMessages);
@@ -1511,6 +1586,7 @@ export function conversationReducer(
     case 'sse_steer_message_queued':
     case 'sse_steer_message_cancelled':
     case 'sse_work_scope_update':
+    case 'sse_sub_agent_activity':
       return applyContiguousWireAction(atom, action);
 
     case 'sse_sequence_consumed':

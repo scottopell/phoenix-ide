@@ -8,7 +8,8 @@
 --        dual to conversation_atom.allium (the client-side reducer).
 --
 -- Includes: All SSE event types (init, message, message_updated,
---           state_change, token, llm_first_byte, llm_attempt, agent_done,
+--           state_change, token, llm_first_byte, llm_attempt,
+--           sub_agent_activity, agent_done,
 --           conversation_became_terminal, conversation_hard_deleted,
 --           conversation_update, browser_session_state, bash_tool_progress,
 --           work_scope_update, steer_message_queued,
@@ -140,9 +141,47 @@ value InitSnapshot {
     -- restart. Token-shared transcript streams emit an empty list because
     -- pending steering input is not part of the published transcript.
     steering_messages: List<SteeringMessage>
+    -- Latest activity of each live child named in this conversation's
+    -- current pending sub-agent list, in pending order
+    -- (specs/subagents/ REQ-SA-013). Read from each child's own activity
+    -- watch at subscribe time, so a backoff whose live sub_agent_activity
+    -- event fell out of an overflowed ReplayRing is still shown. Empty for
+    -- a conversation with no pending children. Token-shared transcript
+    -- streams emit an empty list because pending children are not part of
+    -- the published transcript.
+    sub_agent_activity: List<SubAgentActivity>
     -- product_conversation_lifecycle is the authoritative aggregate snapshot;
     -- conversation, messages, agent_working, display_state,
     -- context_window_size, model_context_window, project_name: opaque at this level.
+}
+
+-- One pending sub-agent's live activity, projected onto its parent's
+-- stream (specs/subagents/ REQ-SA-013). Each sub_agent_activity event and
+-- each init.sub_agent_activity entry carries the child's full current
+-- activity, not a delta. agent_id is the run identity matching the
+-- parent's pending entry; child_id is the child transcript. state is the
+-- child's state kind (ConvStateKind, the state_change event's state.type
+-- string); tool is the name of the tool the child is running while state
+-- is tool_executing, and null otherwise. The child's full state, tool
+-- inputs and tool outputs are never carried.
+value SubAgentActivity {
+    agent_id: String
+    child_id: String
+    state: String
+    tool: String?
+    state_updated_at: Timestamp
+    retry: SubAgentRetry?
+}
+
+-- The automatic retry a pending child last scheduled in its current
+-- request. attempt is the attempt the retry is scheduled for; retry_at is
+-- when that attempt is dispatched. reason uses the llm_attempt reason
+-- vocabulary (specs/llm-retry-visibility/ REQ-LRV-002).
+value SubAgentRetry {
+    attempt: Integer
+    max_attempts: Integer
+    reason: String
+    retry_at: Timestamp
 }
 
 value SteeringMessage {
@@ -164,7 +203,7 @@ value SteeringMessage {
 --   "conversation_update", "error", "browser_session_state",
 --   "steer_message_queued", "steer_message_cancelled", "rate_limit_snapshot",
 --   "conversation_hard_deleted", "bash_tool_progress", "work_scope_update",
---   "llm_first_byte", "llm_attempt"
+--   "llm_first_byte", "llm_attempt", "sub_agent_activity"
 --
 -- Ring eligibility (which events can appear as a PendingEventEntry):
 --   - "message" enters the ring via the eager-assistant path
@@ -173,7 +212,7 @@ value SteeringMessage {
 --     "conversation_update", "conversation_became_terminal",
 --     "error", "browser_session_state", "rate_limit_snapshot",
 --     "work_scope_update",
---     "llm_first_byte", "llm_attempt" enter
+--     "llm_first_byte", "llm_attempt", "sub_agent_activity" enter
 --     via the ephemeral path (EphemeralEventAppendedToReplayRing
 --     below) through `SseBroadcaster::send_seq`, which appends to the
 --     ring (`runtime.rs::send_with_ring` with `RingOp::Append`).
@@ -363,7 +402,8 @@ enum AggregateBoundLiveCarrierKind {
     conversation_became_terminal |
     conversation_update | product_conversation_lifecycle |
     continuation_boundary | work_scope_update | error |
-    browser_session_state | rate_limit_snapshot | llm_first_byte | llm_attempt
+    browser_session_state | rate_limit_snapshot | llm_first_byte | llm_attempt |
+    sub_agent_activity
 }
 
 
@@ -481,7 +521,9 @@ rule StreamOpened {
         -- reconciliation tolerates both. A token-shared transcript stream
         -- carries an empty steering_messages list and filters both steering
         -- mutation variants from its pending replay and live broadcast path;
-        -- unpublished input is never part of the shared transcript.
+        -- unpublished input is never part of the shared transcript. It
+        -- likewise carries an empty sub_agent_activity list and filters
+        -- sub_agent_activity from both paths.
         --
         -- init_sent is set true atomically with last_delivered_seq
         -- at creation, enforcing InitAlwaysFirst by construction:
@@ -740,7 +782,8 @@ rule PersistedMessageClearsReplayRing {
 -- Replayable non-Message broadcasts append to the ring. Includes:
 -- token, state_change, message_updated, agent_done, conversation_update,
 -- conversation_became_terminal, error, browser_session_state,
--- rate_limit_snapshot, work_scope_update, llm_first_byte, llm_attempt.
+-- rate_limit_snapshot, work_scope_update, llm_first_byte, llm_attempt,
+-- sub_agent_activity.
 -- Excludes Init (per-stream, never broadcast) and BashToolProgress
 -- (replaceable live progress), steering queue mutations (durable-state-
 -- subsumed live projections), and ConversationHardDeleted (terminal live
@@ -763,6 +806,16 @@ rule PersistedMessageClearsReplayRing {
 -- but the retry reason and resets_at are lost, violating
 -- REQ-LRV-001's reconnect-correctness rationale.
 --
+-- `sub_agent_activity` (introduced by specs/subagents/ REQ-SA-013) is
+-- broadcast on the parent's stream and replays through the same ring so
+-- its sequence coverage matches every other live carrier. Replay is not
+-- the only recovery path: init.sub_agent_activity re-reads each pending
+-- child's current activity, so an overflowed ring loses nothing the
+-- pending cards need. A replayed entry older than the init snapshot is
+-- discarded by the client (its state_updated_at is older). A token-shared
+-- transcript stream drops sub_agent_activity from its pending replay as
+-- well as its live path.
+--
 -- Append happens atomically with broadcast: the entry's seq IS the
 -- envelope seq the live subscribers receive.
 rule EphemeralEventAppendedToReplayRing {
@@ -774,7 +827,7 @@ rule EphemeralEventAppendedToReplayRing {
         "continuation_boundary", "work_scope_update", "error",
         "browser_session_state", "conversation_became_terminal",
         "rate_limit_snapshot", "work_scope_update",
-        "llm_first_byte", "llm_attempt"
+        "llm_first_byte", "llm_attempt", "sub_agent_activity"
     }
 
     let ring = ReplayRing{conversation_id: conv_id}
@@ -1040,7 +1093,8 @@ rule AggregateBoundLiveCarrierEnvelopeAllocated {
         conversation_became_terminal,
         conversation_update, product_conversation_lifecycle,
         continuation_boundary, work_scope_update, error,
-        browser_session_state, rate_limit_snapshot, llm_first_byte, llm_attempt
+        browser_session_state, rate_limit_snapshot, llm_first_byte, llm_attempt,
+        sub_agent_activity
     }
 
     ensures: AggregateBoundLiveEvent(
@@ -1063,7 +1117,9 @@ rule AggregateBoundLiveCarrierEnvelopeAllocated {
         -- Member-scoped carriers (`message`, `state_change`, `token`, `message_updated`,
         -- `agent_done`, `conversation_became_terminal`, `conversation_update`,
         -- `error`, `browser_session_state`, `rate_limit_snapshot`, `llm_first_byte`,
-        -- `llm_attempt`) carry the emitting member conversation id; aggregate-native
+        -- `llm_attempt`, `sub_agent_activity`) carry the emitting member conversation
+        -- id; for `sub_agent_activity` that is the parent conversation whose stream
+        -- carries it, not the child the payload describes; aggregate-native
         -- carriers (`product_conversation_lifecycle`, `continuation_boundary`,
         -- `work_scope_update`) carry null there.
         --
@@ -1082,7 +1138,7 @@ rule AggregateBoundMemberLiveCarrierClaimsRootSequence {
         "conversation_became_terminal",
         "conversation_update", "error", "browser_session_state",
         "rate_limit_snapshot", "llm_first_byte",
-        "llm_attempt"
+        "llm_attempt", "sub_agent_activity"
     }
     requires: member_sequence_id > 0
 
@@ -1337,6 +1393,45 @@ rule LlmAttemptClaimsRootSequence {
     )
 }
 
+rule SubAgentActivityClaimsRootSequence {
+    when: AggregateBoundMemberEventProduced(conv_id, "sub_agent_activity", payload_identity, seq)
+
+    requires: seq > 0
+
+    ensures: RootProjectedEventCommitted(
+        root_conversation_id: DurableRootOf(conv_id),
+        projected_kind: "sub_agent_activity",
+        payload_identity: payload_identity,
+        root_sequence_id: seq
+    )
+}
+
+-- A pending child's activity change is broadcast on its parent's stream as
+-- sub_agent_activity (specs/subagents/ REQ-SA-013). The parent's state is
+-- not touched: the event is a projection of the child's own activity. Only
+-- authenticated streams receive it; token-shared transcript streams do not.
+rule SubAgentActivityBroadcast {
+    when: SubAgentActivityChanged(parent_conv_id, activity, seq)
+
+    requires: seq > 0
+
+    ensures:
+        for stream in SseStreams where conversation_id = parent_conv_id and status = open and init_sent:
+            stream.last_delivered_seq = seq
+
+    @guidance
+        -- RuntimeManager::publish_sub_agent_activity, called by the child
+        -- executor on each state change and once at executor startup (so a
+        -- recovered child appears in the next init), sends through the
+        -- parent's existing broadcaster (admitted publication,
+        -- RingOp::Append). A parent with no live or reserved broadcaster has
+        -- no subscriber and publishes nothing. SseStream does not model the
+        -- stream audience, so the ensures above describes authenticated
+        -- streams: SseStreamAudience::allows withholds the event from
+        -- token-shared transcript streams, and SseStreamAudience::prepare
+        -- empties their init.sub_agent_activity.
+}
+
 -- When an LLM turn completes, agent_done is broadcast. The client uses
 -- this to clear the streaming buffer and transition phase to idle.
 rule AgentDoneBroadcast {
@@ -1524,7 +1619,7 @@ invariant AggregateBoundLiveEnvelopeCoversClosedCarrierSet {
             conversation_update, product_conversation_lifecycle,
             continuation_boundary, work_scope_update, error, browser_session_state,
             rate_limit_snapshot, llm_first_byte,
-            llm_attempt
+            llm_attempt, sub_agent_activity
         }
 }
 

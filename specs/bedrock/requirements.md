@@ -389,6 +389,10 @@ THE SYSTEM SHALL use 3 total attempts with nominal waits of 2 seconds and 4 seco
 AND remain in LLM requesting state during retries
 AND display retry status to user
 
+WHEN a failed attempt is a silent stall (a server, network or timeout error with no provider events for at least 120 seconds on a streaming transport, `specs/llm-retry-visibility/requirements.md` REQ-LRV-009)
+THE SYSTEM SHALL NOT retry it automatically
+AND SHALL transition to the terminal error state with the same user-resumable error kind
+
 WHEN an in-flight conversation-turn or continuation-summary request fails with selected-model overload
 THE SYSTEM SHALL apply the single bounded overload loop defined by REQ-LLM-006b
 AND SHALL preserve the selected model and logical operation identity

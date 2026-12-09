@@ -3255,6 +3255,43 @@ describe('SubAgentStatus inline activity', () => {
     expect(api.getConversation).toHaveBeenCalledTimes(1);
   });
 
+  it('shows a ticking live status line only on pending cards with activity', () => {
+    vi.useFakeTimers();
+    try {
+      const t0 = Date.parse('2026-06-01T12:00:00.000Z');
+      vi.setSystemTime(t0);
+      const state: ConversationState = {
+        type: 'awaiting_sub_agents',
+        pending: [
+          { agent_id: 'run-retry', task: 'Retrying child' },
+          { agent_id: 'run-quiet', task: 'Child without activity' },
+        ],
+        completed_results: [
+          { agent_id: 'run-done', task: 'Finished child', outcome: { type: 'success', result: 'ok' } },
+        ],
+      };
+      const activity = {
+        'run-retry': {
+          agentId: 'run-retry', childId: 'run-retry', state: 'llm_requesting' as const, tool: null,
+          stateUpdatedAt: t0, retry: { attempt: 2, maxAttempts: 3, reason: 'server_error' as const, retryAt: t0 + 3_000 },
+        },
+        'run-done': {
+          agentId: 'run-done', childId: 'run-done', state: 'llm_requesting' as const, tool: null,
+          stateUpdatedAt: t0, retry: null,
+        },
+      };
+      render(<MemoryRouter><SubAgentStatus stateData={state} activity={activity} /></MemoryRouter>);
+      const lines = screen.getAllByTestId('subagent-live-status');
+      expect(lines).toHaveLength(1);
+      expect(lines[0]).toHaveTextContent('retry 2/3 server error in 3s');
+      expect(lines[0]).toHaveClass('retrying');
+      act(() => { vi.advanceTimersByTime(4_000); });
+      expect(lines[0]).toHaveTextContent('attempt 2/3 (server error) · 1s');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the delegated task inspectable when child loading fails without substituting a parent model', async () => {
     const task = 'Task still available\n  even if the child cannot be loaded';
     (api.getConversation as ReturnType<typeof vi.fn>).mockRejectedValueOnce(new Error('Child snapshot unavailable'));

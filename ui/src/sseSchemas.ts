@@ -63,7 +63,13 @@ import type {
   BashErrorResponse as WireBashErrorResponse,
   TmuxToolResponse as WireTmuxToolResponse,
   TmuxErrorResponse as WireTmuxErrorResponse,
+  LlmAttemptReason as WireLlmAttemptReason,
+  SseWireEvent,
 } from './generated/sse';
+import type { SubAgentActivity as WireSubAgentActivity } from './generated/SubAgentActivity';
+import type { ConvStateKind as WireConvStateKind } from './generated/ConvStateKind';
+
+type WireSubAgentActivityData = Omit<Extract<SseWireEvent, { type: 'sub_agent_activity' }>, 'type'>;
 
 // ---------------------------------------------------------------------------
 // Supporting schemas for objects reused across event envelopes. These
@@ -285,6 +291,60 @@ export const QueuedSteeringMessageSchema = v.pipe(
 // time if the schema's InferOutput drifts from the Rust-derived type.
 // ---------------------------------------------------------------------------
 
+const LLM_ATTEMPT_REASON_OPTIONS = [
+  'rate_limit',
+  'server_error',
+  'server_overloaded',
+  'network',
+  'timed_out',
+] as const satisfies readonly WireLlmAttemptReason[];
+
+// Exhaustive over the Rust-derived kind union: a new state kind fails to
+// compile here until it is listed.
+const CONV_STATE_KINDS: Record<WireConvStateKind, true> = {
+  idle: true,
+  llm_requesting: true,
+  server_overload_retrying: true,
+  tool_executing: true,
+  cancelling_tool: true,
+  awaiting_sub_agents: true,
+  cancelling_sub_agents: true,
+  error: true,
+  awaiting_continuation: true,
+  recoverable_continuation_failure: true,
+  awaiting_recovery: true,
+  awaiting_task_approval: true,
+  awaiting_user_response: true,
+  context_exhausted: true,
+  handed_off: true,
+  terminal: true,
+  completed: true,
+  failed: true,
+  provisioning: true,
+  creation_failed: true,
+  creation_cancelled: true,
+  seeded_llm_requesting: true,
+};
+
+const CONV_STATE_KIND_OPTIONS = Object.keys(CONV_STATE_KINDS) as WireConvStateKind[];
+
+/** One pending child's live activity, projected onto the parent's stream.
+ *  `state` is the child's state kind; `tool` names the tool it is running
+ *  while in `tool_executing`. Specs: `specs/llm-retry-visibility/` REQ-LRV-004. */
+export const SubAgentActivitySchema = v.looseObject({
+  agent_id: v.string(),
+  child_id: v.string(),
+  state: v.picklist(CONV_STATE_KIND_OPTIONS),
+  tool: v.nullable(v.string()),
+  state_updated_at: v.string(),
+  retry: v.nullable(v.looseObject({
+    attempt: v.number(),
+    max_attempts: v.number(),
+    reason: v.picklist(LLM_ATTEMPT_REASON_OPTIONS),
+    retry_at: v.string(),
+  })),
+}) satisfies v.GenericSchema<unknown, WireSubAgentActivity>;
+
 // Every event schema below carries `sequence_id: v.number()` as a required
 // field (task 02675). The client's reducer routes every action through a
 // single `applyIfNewer(atom, sequence_id, apply)` helper, so a missing or
@@ -335,6 +395,9 @@ export const SseInitDataSchema = v.looseObject({
   pending_anchor_sequence_id: v.number(),
   pending_events: v.array(v.unknown()),
   pending_truncated: v.boolean(),
+  // Snapshot of live activity for the children pending at subscribe time.
+  // Missing (older server) decodes as no activity.
+  sub_agent_activity: v.optional(v.array(SubAgentActivitySchema), []),
 }) satisfies v.GenericSchema<unknown, WireInitData>;
 
 /** `message`: a newly-created message joins the conversation.
@@ -457,7 +520,7 @@ export const SseLlmAttemptDataSchema = v.looseObject({
   sequence_id: v.number(),
   attempt: v.number(),
   max_attempts: v.number(),
-  reason: v.picklist(['rate_limit', 'server_error', 'server_overloaded', 'network', 'timed_out']),
+  reason: v.picklist(LLM_ATTEMPT_REASON_OPTIONS),
   backing_off_ms: v.number(),
   /** RFC3339 string when known; omitted from JSON when None on the
    *  Rust side (`skip_serializing_if = "Option::is_none"`). */
@@ -624,6 +687,13 @@ export const SseWorkScopeUpdateDataSchema = v.pipe(
   ),
 ) satisfies v.GenericSchema<unknown, WireWorkScopeUpdateData>;
 
+/** `sub_agent_activity`: a pending child's latest state and retry context,
+ *  broadcast on the parent's stream. Ephemeral; rides the replay ring. */
+export const SseSubAgentActivityDataSchema = v.looseObject({
+  sequence_id: v.number(),
+  activity: SubAgentActivitySchema,
+}) satisfies v.GenericSchema<unknown, WireSubAgentActivityData>;
+
 // ---------------------------------------------------------------------------
 // Chain Q&A wire-event schemas (Phoenix Chains v1, REQ-CHN-004 / 005).
 //
@@ -722,6 +792,8 @@ export type SseSteerMessageQueuedData = v.InferOutput<typeof SseSteerMessageQueu
 export type SseSteerMessageCancelledData = v.InferOutput<typeof SseSteerMessageCancelledDataSchema>;
 export type SseRateLimitSnapshotData = v.InferOutput<typeof SseRateLimitSnapshotDataSchema>;
 export type SseWorkScopeUpdateData = v.InferOutput<typeof SseWorkScopeUpdateDataSchema>;
+export type SubAgentActivityData = v.InferOutput<typeof SubAgentActivitySchema>;
+export type SseSubAgentActivityData = v.InferOutput<typeof SseSubAgentActivityDataSchema>;
 export type QuotaDetails = v.InferOutput<typeof QuotaDetailsSchema>;
 export type RateLimitWindow = v.InferOutput<typeof RateLimitWindowSchema>;
 export type CreditsSnapshot = v.InferOutput<typeof CreditsSnapshotSchema>;

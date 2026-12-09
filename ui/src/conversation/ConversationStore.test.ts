@@ -48,6 +48,7 @@ function transcriptInit(rowId: string, transcriptCoverage: InitPayload['transcri
     pendingEvents: [],
     pendingTruncated: false,
     transcriptCoverage,
+    subAgentActivity: [],
   };
 }
 

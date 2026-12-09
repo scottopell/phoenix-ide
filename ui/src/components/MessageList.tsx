@@ -15,7 +15,7 @@ import {
 } from 'react';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
 import { useDensity } from '../hooks/useDensity';
-import { useLiveBashProgressForToolIds } from '../conversation';
+import { useLiveBashProgressForToolIds, useSubAgentActivity } from '../conversation';
 import {
   FindBar,
   activeSessionMatchIndex,
@@ -70,6 +70,7 @@ import {
   type HistoricalUnit,
   type TailUnit,
   type RenderUnit,
+  type SubAgentStatusData,
 } from '../conversation/renderUnits';
 import {
   buildConversationChapters,
@@ -431,6 +432,11 @@ function renderHistoricalUnit(
   }
 }
 
+function ConnectedSubAgentStatus({ slug, stateData }: { slug: string | undefined; stateData: SubAgentStatusData }) {
+  const activity = useSubAgentActivity(slug ?? null);
+  return <SubAgentStatus stateData={stateData} activity={activity} />;
+}
+
 function renderTailUnit(
   unit: TailUnit,
   slug: string | undefined,
@@ -439,7 +445,7 @@ function renderTailUnit(
 ): JSX.Element | null {
   switch (unit.kind) {
     case 'sub_agent_status':
-      return <SubAgentStatus stateData={unit.state} />;
+      return <ConnectedSubAgentStatus slug={slug} stateData={unit.state} />;
     case 'streaming_agent':
       if (!slug) return null;
       return (

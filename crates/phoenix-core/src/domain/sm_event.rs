@@ -2,6 +2,7 @@
 
 use super::conversation_goal::ToolRoundResult;
 use crate::domain::db_schema::{ErrorKind, FileAttachment, ImageData, ToolResult};
+use crate::domain::retry_policy::LlmFailureObservation;
 use crate::domain::skill_invocation::SkillInvocation;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
@@ -603,6 +604,9 @@ pub enum Event {
         /// network/server-error retries and for rate-limit errors whose
         /// upstream response didn't include the reset timestamp.
         resets_at: Option<chrono::DateTime<chrono::Utc>>,
+        /// Timing of the failed streaming attempt; `None` when the failure
+        /// did not come from a finalized streaming attempt.
+        observation: Option<LlmFailureObservation>,
     },
     ServerOverloaded {
         message: String,
@@ -900,6 +904,7 @@ pub enum CoreEvent {
         observed_at: DateTime<Utc>,
         /// Quota reset timestamp; see `Event::LlmError::resets_at`.
         resets_at: Option<chrono::DateTime<chrono::Utc>>,
+        observation: Option<LlmFailureObservation>,
     },
     ServerOverloaded {
         message: String,
@@ -1123,6 +1128,7 @@ impl TryFrom<Event> for ParentEvent {
                 recovery_in_progress,
                 observed_at,
                 resets_at,
+                observation,
             } => Ok(ParentEvent::Core(CoreEvent::LlmError {
                 message,
                 error_kind,
@@ -1130,6 +1136,7 @@ impl TryFrom<Event> for ParentEvent {
                 recovery_in_progress,
                 observed_at,
                 resets_at,
+                observation,
             })),
             Event::ServerOverloaded {
                 message,
@@ -1351,6 +1358,7 @@ impl TryFrom<Event> for SubAgentEvent {
                 recovery_in_progress,
                 observed_at,
                 resets_at,
+                observation,
             } => Ok(SubAgentEvent::Core(CoreEvent::LlmError {
                 message,
                 error_kind,
@@ -1358,6 +1366,7 @@ impl TryFrom<Event> for SubAgentEvent {
                 recovery_in_progress,
                 observed_at,
                 resets_at,
+                observation,
             })),
             Event::ServerOverloaded {
                 message,

@@ -4,7 +4,8 @@ use crate::domain::instance_identity::InstanceId;
 use crate::domain::llm_types::ContentBlock;
 use crate::domain::product_conversation::ProductConversationId;
 use crate::domain::retry_policy::{
-    AutoRetryPolicy, UserResumePolicy, GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
+    AutoRetryPolicy, LlmAttemptTiming, LlmFailureObservation, UserResumePolicy,
+    GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
 };
 pub use crate::domain::sm_state::ConvState;
 use crate::work_scope::{RuntimeRole, WorkScopeId};
@@ -768,6 +769,30 @@ impl ErrorKind {
     #[must_use]
     pub fn is_auto_retryable(&self) -> bool {
         self.auto_retry_policy().allows_auto_retry()
+    }
+
+    /// A failed attempt of this kind that matches
+    /// [`LlmAttemptTiming::is_silent_stall`] is never automatically retried.
+    /// Rate limits, invalid responses and overload keep their own policies.
+    #[must_use]
+    pub fn is_silent_stall_failure(&self, attempt: &LlmAttemptTiming) -> bool {
+        matches!(self, Self::ServerError | Self::Network | Self::TimedOut)
+            && attempt.is_silent_stall()
+    }
+
+    /// [`Self::auto_retry_policy`] for one failed attempt, given its observed
+    /// timing when known.
+    #[must_use]
+    pub fn auto_retry_policy_after(
+        &self,
+        observation: Option<&LlmFailureObservation>,
+    ) -> AutoRetryPolicy {
+        if observation.is_some_and(|observation| self.is_silent_stall_failure(&observation.attempt))
+        {
+            AutoRetryPolicy::NoAutoRetry
+        } else {
+            self.auto_retry_policy()
+        }
     }
 
     /// Whether this error participates in the generic short retry loop exposed
@@ -3091,6 +3116,44 @@ mod conv_mode_tests {
 #[cfg(test)]
 mod error_kind_tests {
     use super::*;
+
+    #[test]
+    fn silent_stall_skips_retry_only_for_server_network_and_timeout() {
+        let stalled = LlmFailureObservation {
+            attempt: LlmAttemptTiming {
+                elapsed_ms: 120_000,
+                provider_event_count: 0,
+            },
+            episode: LlmAttemptTiming {
+                elapsed_ms: 120_000,
+                provider_event_count: 0,
+            },
+        };
+        for kind in [
+            ErrorKind::ServerError,
+            ErrorKind::Network,
+            ErrorKind::TimedOut,
+        ] {
+            assert!(kind.is_silent_stall_failure(&stalled.attempt));
+            assert_eq!(
+                kind.auto_retry_policy_after(Some(&stalled)),
+                AutoRetryPolicy::NoAutoRetry
+            );
+            assert_eq!(kind.auto_retry_policy_after(None), kind.auto_retry_policy());
+        }
+        for kind in [
+            ErrorKind::RateLimit,
+            ErrorKind::InvalidResponse,
+            ErrorKind::ServerOverloaded,
+            ErrorKind::Auth,
+        ] {
+            assert!(!kind.is_silent_stall_failure(&stalled.attempt));
+            assert_eq!(
+                kind.auto_retry_policy_after(Some(&stalled)),
+                kind.auto_retry_policy()
+            );
+        }
+    }
 
     #[test]
     fn overload_is_not_exposed_as_generic_auto_retryable() {

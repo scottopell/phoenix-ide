@@ -110,6 +110,7 @@ enum PhoenixEvent: Sendable {
     case errorEvent(seq: Int64, message: String, retryable: Bool)
     case conversationBecameTerminal(seq: Int64)
     case conversationHardDeleted(seq: Int64, conversationId: String)
+    case subAgentActivity(seq: Int64, activity: SubAgentActivity)
     case other(type: String, seq: Int64?)
 
     struct InitSnapshot: Sendable {
@@ -135,6 +136,9 @@ enum PhoenixEvent: Sendable {
         var pendingTruncated: Bool
         var transcriptGeneration: Int64 = 1
         var transcriptCoverage: TranscriptCoverage = .complete
+        /// Live status of the children pending at subscribe time. Older
+        /// servers omit it.
+        var subAgentActivity: [SubAgentActivity] = []
     }
 
     /// Decode from an SSE frame. `frame.event` carries the type name; the
@@ -171,6 +175,8 @@ enum PhoenixEvent: Sendable {
                 var pending_truncated: Bool?
                 var transcript_generation: Int64?
                 var transcript_coverage: String?
+                // Entries stay raw so that one unreadable entry cannot fail the snapshot.
+                var sub_agent_activity: [JSONValue]?
             }
             guard let wire = try? JSONDecoder().decode(InitWire.self, from: rawData) else {
                 return nil
@@ -189,7 +195,8 @@ enum PhoenixEvent: Sendable {
                     transcriptGeneration: wire.transcript_generation
                         ?? wire.conversation.transcript_generation ?? 1,
                     transcriptCoverage: InitSnapshot.TranscriptCoverage(
-                        rawValue: wire.transcript_coverage ?? "complete") ?? .complete))
+                        rawValue: wire.transcript_coverage ?? "complete") ?? .complete,
+                    subAgentActivity: (wire.sub_agent_activity ?? []).compactMap(SubAgentActivity.parse)))
 
         case "message":
             struct MessageWire: Codable {
@@ -248,6 +255,10 @@ enum PhoenixEvent: Sendable {
         case "conversation_hard_deleted":
             guard let conversationId = json["conversation_id"]?.stringValue else { return nil }
             return .conversationHardDeleted(seq: seq, conversationId: conversationId)
+
+        case "sub_agent_activity":
+            guard let activity = json["activity"].flatMap(SubAgentActivity.parse) else { return nil }
+            return .subAgentActivity(seq: seq, activity: activity)
 
         default:
             return .other(type: type, seq: seq)

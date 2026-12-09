@@ -213,6 +213,12 @@ contract ParentTerminalAcceptance {
 -- Enumerations
 ------------------------------------------------------------
 
+-- ErrorClass classifies one failed attempt for automatic retry, judged from
+-- its error kind and, when observed, its timing. A silent stall
+-- (specs/llm-retry-visibility/ REQ-LRV-009: server_error, network or
+-- timed_out with zero provider events for at least 120 seconds on a
+-- streaming transport) is non_retryable while its error_kind keeps its
+-- user-resume policy.
 enum ErrorClass { retryable | non_retryable }
 enum CloseFailureAuthority { attempt_interrupted | resource_failure | execution_failure | completion_failure | explicitly_suppressed | source_authority_lost }
 enum ConversationErrorKind {
