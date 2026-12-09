@@ -1118,8 +1118,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             var shot = XCUIScreen.main.screenshot()
             var brightness = (try? averageBrightness(shot.image)) ?? -1
             let end = Date().addingTimeInterval(8)
+            var askedAgain = false
             while Date() < end {
                 pause(0.25)
+                // The device now and then lets a change pass: asked again once.
+                if !askedAgain, end.timeIntervalSinceNow < 5, (brightness < 0.5) != dark {
+                    XCUIDevice.shared.appearance = appearance == .dark ? .light : .dark
+                    XCUIDevice.shared.appearance = appearance
+                    askedAgain = true
+                }
                 let next = XCUIScreen.main.screenshot()
                 let nextBrightness = (try? averageBrightness(next.image)) ?? -1
                 let settled = abs(nextBrightness - brightness) < 0.01 && (nextBrightness < 0.5) == dark
