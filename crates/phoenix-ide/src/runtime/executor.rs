@@ -2476,16 +2476,16 @@ impl LlmRetryEpisode {
     fn observe(
         &mut self,
         metrics: &phoenix_llm::LlmAttemptMetrics,
-        earlier_transport_events: u32,
+        earlier_stream_events: u32,
         now: std::time::Instant,
     ) -> Option<LlmFailureObservation> {
         self.provider_event_count = self.provider_event_count.saturating_add(
             metrics
                 .stream
                 .provider_event_count
-                .saturating_add(earlier_transport_events),
+                .saturating_add(earlier_stream_events),
         );
-        let attempt = streaming_attempt_timing(metrics, earlier_transport_events)?;
+        let attempt = streaming_attempt_timing(metrics, earlier_stream_events)?;
         Some(LlmFailureObservation {
             attempt,
             episode: LlmAttemptTiming {
@@ -2505,7 +2505,7 @@ impl LlmRetryEpisode {
 /// withheld.
 fn streaming_attempt_timing(
     metrics: &phoenix_llm::LlmAttemptMetrics,
-    earlier_transport_events: u32,
+    earlier_stream_events: u32,
 ) -> Option<LlmAttemptTiming> {
     match metrics.transport {
         phoenix_llm::LlmTransport::HttpSse | phoenix_llm::LlmTransport::Websocket => {
@@ -2514,7 +2514,7 @@ fn streaming_attempt_timing(
                 provider_event_count: metrics
                     .stream
                     .provider_event_count
-                    .saturating_add(earlier_transport_events),
+                    .saturating_add(earlier_stream_events),
             })
         }
         phoenix_llm::LlmTransport::HttpJson | phoenix_llm::LlmTransport::InProcess => None,
@@ -2539,7 +2539,7 @@ const RETRYABLE_FAILURE_LOG_ERROR_BYTES: usize = 500;
 /// requests are judged for a silent stall.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailedLlmRequest {
-    Turn { earlier_transport_events: u32 },
+    Turn { earlier_stream_events: u32 },
     ContinuationSummary,
 }
 
@@ -2565,14 +2565,14 @@ impl RetryableFailureLog {
             return None;
         }
         let error_kind = llm_error_to_db_error(kind);
-        let (silent_stall, earlier_transport_events) = match request {
+        let (silent_stall, earlier_stream_events) = match request {
             FailedLlmRequest::Turn {
-                earlier_transport_events,
+                earlier_stream_events,
             } => (
                 metrics
-                    .and_then(|metrics| streaming_attempt_timing(metrics, earlier_transport_events))
+                    .and_then(|metrics| streaming_attempt_timing(metrics, earlier_stream_events))
                     .is_some_and(|attempt| error_kind.is_silent_stall_failure(&attempt)),
-                earlier_transport_events,
+                earlier_stream_events,
             ),
             FailedLlmRequest::ContinuationSummary => (false, 0),
         };
@@ -2583,7 +2583,7 @@ impl RetryableFailureLog {
                 metrics
                     .stream
                     .provider_event_count
-                    .saturating_add(earlier_transport_events)
+                    .saturating_add(earlier_stream_events)
             }),
             silent_stall,
             error: phoenix_core::text_bounds::truncate_with_marker(
@@ -2658,7 +2658,7 @@ mod retryable_failure_log_tests {
             "Server disconnected without sending a response",
             Some(&metrics),
             FailedLlmRequest::Turn {
-                earlier_transport_events: 0,
+                earlier_stream_events: 0,
             },
         )
         .unwrap();
@@ -2686,7 +2686,7 @@ mod retryable_failure_log_tests {
                 "reset",
                 Some(&metrics),
                 FailedLlmRequest::Turn {
-                    earlier_transport_events: 0,
+                    earlier_stream_events: 0,
                 },
             )
             .unwrap();
@@ -2698,13 +2698,13 @@ mod retryable_failure_log_tests {
             "reset",
             Some(&silent),
             FailedLlmRequest::Turn {
-                earlier_transport_events: 2,
+                earlier_stream_events: 2,
             },
         )
         .unwrap();
         assert!(
             !log.silent_stall,
-            "events on an earlier transport rule out a stall"
+            "events on an earlier stream rule out a stall"
         );
         assert_eq!(log.provider_event_count, Some(2));
         let log = RetryableFailureLog::new(
@@ -2720,7 +2720,7 @@ mod retryable_failure_log_tests {
             "deadline",
             None,
             FailedLlmRequest::Turn {
-                earlier_transport_events: 0,
+                earlier_stream_events: 0,
             },
         )
         .unwrap();
@@ -2744,7 +2744,7 @@ mod retryable_failure_log_tests {
                     "nope",
                     None,
                     FailedLlmRequest::Turn {
-                        earlier_transport_events: 0
+                        earlier_stream_events: 0
                     }
                 ),
                 None
@@ -2760,7 +2760,7 @@ mod retryable_failure_log_tests {
             &message,
             None,
             FailedLlmRequest::Turn {
-                earlier_transport_events: 0,
+                earlier_stream_events: 0,
             },
         )
         .unwrap();
@@ -4496,7 +4496,7 @@ where
         let metrics = capture.finalized()?;
         self.llm_retry_episode.as_mut()?.observe(
             &metrics,
-            capture.earlier_transport_provider_events(),
+            capture.earlier_stream_provider_events(),
             std::time::Instant::now(),
         )
     }
@@ -11203,8 +11203,7 @@ where
                         &e,
                         attempt_capture.finalized().as_ref(),
                         FailedLlmRequest::Turn {
-                            earlier_transport_events: attempt_capture
-                                .earlier_transport_provider_events(),
+                            earlier_stream_events: attempt_capture.earlier_stream_provider_events(),
                         },
                         &conv_id,
                         &model_id,

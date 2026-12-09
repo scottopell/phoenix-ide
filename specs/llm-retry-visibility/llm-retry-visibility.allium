@@ -219,8 +219,8 @@ entity PersistedAssistantMessage {
 --
 -- Field semantics:
 --   attempt_elapsed_ms / attempt_provider_events: this attempt alone;
---       its events include those received on a transport it fell back
---       from.
+--       its events include those received on an earlier stream of the
+--       attempt (a reconnect or a transport fallback).
 --   episode_elapsed_ms / episode_provider_events: from the dispatch of
 --       attempt 1 to this failure, backoff included, events summed across
 --       the attempts.
@@ -418,7 +418,7 @@ rule SilentStallSkipsAutomaticRetry {
         -- selected-model overload retry (continue_overload_after_mixed_transient).
         -- The executor builds LlmFailureObservation only for an attempt that
         -- ended on HttpSse or Websocket, adding
-        -- LlmAttemptCapture::earlier_transport_provider_events to the final
+        -- LlmAttemptCapture::earlier_stream_provider_events to the final
         -- transport's count (streaming_attempt_timing). Continuation-summary
         -- requests are not judged for a silent stall: their failures reach
         -- the reducer as ContinuationFailed, which carries no observation,
@@ -455,17 +455,17 @@ rule ExhaustedRetryReportsObservedTelemetry {
 --
 -- Event shape: ProviderAttemptErrored(conv_id, model, access_plan,
 --     attempt, kind, continuation_summary, observed, elapsed_ms,
---     provider_events, earlier_transport_events, streaming, error_text).
+--     provider_events, earlier_stream_events, streaming, error_text).
 --     `kind` here is the provider error classification, which includes
 --     server_overloaded. provider_events counts the transport the attempt
---     ended on; earlier_transport_events counts transports it fell back
---     from. The logged count is their sum.
+--     ended on; earlier_stream_events counts streams it replaced (a
+--     reconnect or a transport fallback). The logged count is their sum.
 rule RetryableAttemptFailureLogged {
-    when: ProviderAttemptErrored(conv_id, model, access_plan, attempt, kind, continuation_summary, observed, elapsed_ms, provider_events, earlier_transport_events, streaming, error_text)
+    when: ProviderAttemptErrored(conv_id, model, access_plan, attempt, kind, continuation_summary, observed, elapsed_ms, provider_events, earlier_stream_events, streaming, error_text)
 
     requires: kind in { rate_limit, server_error, network, timed_out, invalid_response, server_overloaded }
 
-    let attempt_events = provider_events + earlier_transport_events
+    let attempt_events = provider_events + earlier_stream_events
     let silent_stall = kind in { server_error, network, timed_out }
         and continuation_summary = false
         and observed = true
@@ -484,7 +484,7 @@ rule RetryableAttemptFailureLogged {
         -- target, which DEFAULT_LOG_FILTER keeps. elapsed_ms and
         -- provider_event_count are recorded empty when the attempt's
         -- metrics were not finalized (observed = false). The request task
-        -- passes FailedLlmRequest::Turn (with the earlier-transport count)
+        -- passes FailedLlmRequest::Turn (with the earlier-stream count)
         -- or FailedLlmRequest::ContinuationSummary, which always logs
         -- silent_stall=false. An attempt whose timeout races a user
         -- cancellation may log no line.

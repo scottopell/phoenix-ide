@@ -242,7 +242,8 @@ these conditions:
 - its error kind is `ServerError`, `Network` or `TimedOut`;
 - it ended on a streaming transport (HTTP SSE or WebSocket);
 - it received zero provider stream events, counting events received on any
-  transport the attempt fell back from as well as on the one it ended on;
+  earlier stream of the attempt (a reconnect or a transport fallback) as well
+  as on the one it ended on;
 - it lasted at least 120 seconds (`SILENT_STALL_THRESHOLD`; the bound is
   inclusive, so 119,999 ms is not a stall and 120,000 ms is).
 
@@ -323,7 +324,7 @@ AND SHALL include the fields `conversation_id`, `model`, `access_plan`,
 AND SHALL leave `elapsed_ms` and `provider_event_count` empty when the
 attempt's metrics were not finalized
 AND SHALL report in `provider_event_count` the events received on every
-transport the attempt used, including one it fell back from
+stream the attempt used, including ones a reconnect or fallback replaced
 AND SHALL set `silent_stall` true exactly when a conversation-turn attempt
 meets the REQ-LRV-009 silent-stall definition, and false for every
 continuation-summary attempt

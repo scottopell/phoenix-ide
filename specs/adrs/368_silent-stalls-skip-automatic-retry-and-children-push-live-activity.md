@@ -140,8 +140,9 @@ happening to agree.
 executor builds an `LlmFailureObservation` (attempt and episode timing)
 from the finalized metrics of a turn attempt that ended on a streaming
 transport and passes it with `Event::LlmError`. An attempt's event count
-includes events received on a transport it fell back from, so events seen
-before a fallback rule out a stall. `retry_policy(kind, observation)` is the
+includes events received on an earlier stream of the same attempt (a
+reconnect or a transport fallback), so events seen before either rule out a
+stall. `retry_policy(kind, observation)` is the
 single decision point. Continuation-summary failures arrive as
 `ContinuationFailed` with no observation, so they are never judged for a
 silent stall, whatever their transport, and their WARN line reports
@@ -219,7 +220,7 @@ crates is a separate follow-up.
   `ErrorKind::auto_retry_policy_after`, `retry_policy`,
   `retry_terminal_message`, `LlmRetryEpisode`, `streaming_attempt_timing`,
   `RetryableFailureLog`, `render_sub_agent_failure`,
-  `FailedLlmRequest`, `LlmAttemptCapture::earlier_transport_provider_events`,
+  `FailedLlmRequest`, `LlmAttemptCapture::earlier_stream_provider_events`,
   `SubAgentActivity::of_child`, `RuntimeManager::publish_sub_agent_activity`,
   `RuntimeManager::sub_agent_activity_snapshot`,
   `SseWireEvent::SubAgentActivity`, `SseStreamAudience`.

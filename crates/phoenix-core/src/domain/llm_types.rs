@@ -448,11 +448,21 @@ pub struct LlmAttemptCapture(Arc<Mutex<LlmAttemptCaptureState>>);
 #[derive(Debug, Clone, Default)]
 struct LlmAttemptCaptureState {
     progress: Option<ProviderStreamTelemetry>,
-    /// Provider events received on transports this attempt has since left.
-    earlier_transport_provider_events: u32,
+    /// Provider events received on streams this attempt has since replaced.
+    earlier_stream_provider_events: u32,
     transport: Option<LlmTransport>,
     identity: Option<LlmAttemptIdentity>,
     finalized: Option<LlmAttemptMetrics>,
+}
+
+impl LlmAttemptCaptureState {
+    fn retire_stream_progress(&mut self) {
+        if let Some(progress) = self.progress.take() {
+            self.earlier_stream_provider_events = self
+                .earlier_stream_provider_events
+                .saturating_add(progress.provider_event_count);
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -490,12 +500,16 @@ impl LlmAttemptCapture {
         if let Ok(mut state) = self.0.lock() {
             if state.transport != Some(transport) {
                 state.transport = Some(transport);
-                if let Some(progress) = state.progress.take() {
-                    state.earlier_transport_provider_events = state
-                        .earlier_transport_provider_events
-                        .saturating_add(progress.provider_event_count);
-                }
+                state.retire_stream_progress();
             }
+        }
+    }
+
+    /// A fresh provider stream of this attempt starts; the previous stream's
+    /// events stay counted toward the attempt.
+    pub fn begin_stream(&self) {
+        if let Ok(mut state) = self.0.lock() {
+            state.retire_stream_progress();
         }
     }
 
@@ -598,13 +612,14 @@ impl LlmAttemptCapture {
         self.0.lock().ok()?.progress.clone()
     }
 
-    /// Provider events this attempt received before switching to its final
-    /// transport. The finalized metrics count only the final transport.
+    /// Provider events this attempt received on streams before its final one
+    /// (a reconnect or a transport fallback). The finalized metrics count only
+    /// the final stream.
     #[must_use]
-    pub fn earlier_transport_provider_events(&self) -> u32 {
+    pub fn earlier_stream_provider_events(&self) -> u32 {
         self.0
             .lock()
-            .map_or(0, |state| state.earlier_transport_provider_events)
+            .map_or(0, |state| state.earlier_stream_provider_events)
     }
 
     #[must_use]
@@ -1356,5 +1371,32 @@ mod capacity_usage_observation_tests {
         );
         assert!(cache_zero.input_total && cache_zero.cache_read);
         assert!(!UsageObservation::chat(&serde_json::Value::Null).input_total);
+    }
+}
+
+#[cfg(test)]
+mod stream_replacement_tests {
+    use super::*;
+
+    fn progress(provider_event_count: u32) -> ProviderStreamTelemetry {
+        let mut progress = ProviderStreamTelemetry::non_streaming();
+        progress.provider_event_count = provider_event_count;
+        progress
+    }
+
+    #[test]
+    fn replaced_streams_keep_their_events_counted() {
+        let capture = LlmAttemptCapture::new();
+        capture.set_transport(LlmTransport::Websocket);
+        capture.publish_progress(progress(3));
+        // A reconnect on the same transport starts a fresh stream.
+        capture.begin_stream();
+        assert_eq!(capture.earlier_stream_provider_events(), 3);
+        capture.publish_progress(progress(2));
+        // A fallback to another transport replaces that stream too.
+        capture.set_transport(LlmTransport::HttpSse);
+        assert_eq!(capture.earlier_stream_provider_events(), 5);
+        capture.begin_stream();
+        assert_eq!(capture.earlier_stream_provider_events(), 5);
     }
 }

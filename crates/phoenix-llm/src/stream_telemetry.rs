@@ -58,6 +58,9 @@ pub(crate) struct StreamTelemetryRecorder {
 
 impl StreamTelemetryRecorder {
     pub(crate) fn new(dispatch_at: Instant, capture: Option<LlmAttemptCapture>) -> Self {
+        if let Some(capture) = &capture {
+            capture.begin_stream();
+        }
         Self {
             dispatch_at,
             capture,
