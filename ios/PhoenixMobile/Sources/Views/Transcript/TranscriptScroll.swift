@@ -106,6 +106,9 @@ final class TranscriptScrollBridge: NSObject {
     private var layoutChanges = 0
     private var layoutChangesAtCommit = 0
     private var idle: CFRunLoopObserver?
+    /// The transcript has shown its first messages at its end. Before then the view is
+    /// still settling, empty or estimated, and no move without a gesture is the reader's.
+    private(set) var endShown = false
 
     #if DEBUG
     /// Moves made while set are taken as made by the reader's finger.
@@ -165,6 +168,9 @@ final class TranscriptScrollBridge: NSObject {
         }
     }
 
+    /// The transcript's first messages have been shown at its end.
+    func showedEnd() { endShown = true }
+
     /// No scroll view to watch: the transcript follows and never sees a reader.
     func notFound() {
         Self.log.error("No scroll view around the transcript: reader moves are not seen")
@@ -189,8 +195,9 @@ final class TranscriptScrollBridge: NSObject {
     /// During a gesture, a move that leaves the tail is the reader's, unless the content,
     /// the view or its insets changed with it: a finger held still while the reply grows
     /// moves nothing itself. Without one, only a move to the top is: a tap on the status
-    /// bar, as nothing of the transcript's or of its layout takes it there with the end
-    /// away from the edge.
+    /// bar. It is the layout's when the content, the view or its insets changed with it,
+    /// as when an empty transcript is pinned to its bottom edge while its first messages
+    /// load, and before the transcript has shown its end at all.
     private func offsetChanged(_ view: UIScrollView, from old: CGFloat, to new: CGFloat) {
         // The keyboard changes the insets, and the offset with them.
         let resized = layoutChanges != layoutChangesAtCommit
@@ -207,7 +214,7 @@ final class TranscriptScrollBridge: NSObject {
             if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
                 reader(.readerLeftTail)
             }
-        } else if new < old, abs(new + view.adjustedContentInset.top) < 0.5,
+        } else if endShown, !resized, new < old, abs(new + view.adjustedContentInset.top) < 0.5,
                   !TranscriptScroll.atTail(below: targetBelow())
         {
             reader(.readerSettled(atTail: false))

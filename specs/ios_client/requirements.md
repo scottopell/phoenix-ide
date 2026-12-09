@@ -1393,6 +1393,10 @@ their own binding and persistence rules in REQ-IOS-021.
 
 ### REQ-IOS-028: Transcript Follows Its Tail
 
+WHEN a conversation opens
+THE SYSTEM SHALL show its end with its first messages and follow its tail, whatever
+the layout does to the view while they load
+
 WHILE the transcript follows its tail and a reply grows
 THE SYSTEM SHALL keep the reply's end in view, with what is queued below it
 while that takes at most half the view
@@ -1455,4 +1459,7 @@ follower for a reader. Where a gesture ends decides, not each movement during it
 a flick and the bounce back from past the end move the view both ways. A move
 without a gesture is never told apart from the layout's own by its timing: the
 layout moves the view without any signal, so only a gesture, or arriving at the
-top, which no layout of a long transcript does, is the reader's.
+top, is the reader's. Arriving at the top is the layout's when the content, the
+view or its insets change with the move, as when an empty transcript is pinned to
+its bottom edge while its first messages load, and before the transcript has shown
+its first messages at its end.
