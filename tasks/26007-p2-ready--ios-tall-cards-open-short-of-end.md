@@ -30,3 +30,11 @@ the last message just above the composer. `testPatchResultsCaptureEachAppearance
 
 The fixture with the taller rows opens at its end, with a UI test that adds
 height under the last cards and asserts the last message is above the composer.
+
+## Seen in the app (2026-12-09, iPhone 17 Pro simulator, dev server)
+
+The seeded 484-message conversation `fixture-heavy-prod-shape` opened with the
+"New messages" control showing and its last row under the composer, i.e. short of
+its end, at shipped card heights. Three slow swipes down over 4.5 s left the
+screen unchanged; not diagnosed whether the swipes missed or the main thread was
+busy. Captures: coordinator notes folder `ios-compact-rendering/ios-density-heavy-*.png`.
