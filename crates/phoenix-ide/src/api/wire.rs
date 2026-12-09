@@ -465,27 +465,44 @@ pub enum SseWireEvent {
 }
 
 /// Live phase of one pending sub-agent, as shown on its parent's stream.
-#[derive(Debug, Clone, Serialize, TS)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[ts(export, export_to = "../../../ui/src/generated/")]
 pub struct SubAgentActivity {
     /// Matches `PendingSubAgent.agent_id` in the parent's state.
     pub agent_id: String,
     pub child_id: String,
-    /// The child's state in the same shape as `StateChange.state`.
-    #[ts(type = "unknown")]
-    pub state: Value,
+    /// The child's state, as `StateChange.state.type`.
+    pub state: phoenix_core::domain::sm_state::ConvStateKind,
+    /// The tool the child is running, while it runs tools.
+    pub tool: Option<String>,
     pub state_updated_at: DateTime<Utc>,
     pub retry: Option<SubAgentRetry>,
 }
 
-impl From<crate::runtime::LiveSubAgentActivity> for SubAgentActivity {
-    fn from(activity: crate::runtime::LiveSubAgentActivity) -> Self {
+impl SubAgentActivity {
+    #[must_use]
+    pub fn of_child(
+        agent_id: String,
+        child_id: String,
+        state: &crate::state_machine::state::ConvState,
+        state_updated_at: DateTime<Utc>,
+        retry: Option<SubAgentRetry>,
+    ) -> Self {
+        let tool =
+            if let crate::state_machine::state::ConvState::ToolExecuting { current_tool, .. } =
+                state
+            {
+                Some(current_tool.name().to_string())
+            } else {
+                None
+            };
         Self {
-            agent_id: activity.agent_id,
-            child_id: activity.child_id,
-            state: crate::runtime::public_conversation_state(&activity.state),
-            state_updated_at: activity.state_updated_at,
-            retry: activity.retry,
+            agent_id,
+            child_id,
+            state: state.kind(),
+            tool,
+            state_updated_at,
+            retry,
         }
     }
 }
@@ -593,10 +610,7 @@ impl SseWireEvent {
                         .collect(),
                     pending_truncated,
                     opening,
-                    sub_agent_activity: sub_agent_activity
-                        .into_iter()
-                        .map(SubAgentActivity::from)
-                        .collect(),
+                    sub_agent_activity,
                 }
             }
             SseEvent::Message { message, opening } => {
@@ -757,7 +771,7 @@ impl SseWireEvent {
                 activity,
             } => SseWireEvent::SubAgentActivity {
                 sequence_id,
-                activity: SubAgentActivity::from(activity),
+                activity,
             },
         }
     }

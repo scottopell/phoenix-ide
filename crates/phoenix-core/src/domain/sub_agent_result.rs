@@ -9,11 +9,12 @@ pub fn continued_child_run_id(assistant_message_id: &str, tool_use_id: &str) -> 
     )
 }
 
-/// Summary line for a failed sub-agent. Errors that already read as a failure
-/// sentence (`Failed after 3 attempts …`) are not prefixed a second time.
+/// Summary line for a failed sub-agent. Retry-exhaustion text already reads
+/// as a failure sentence (`Failed after 3 attempts …`) and is not prefixed a
+/// second time.
 #[must_use]
 pub fn render_sub_agent_failure(error: &str) -> String {
-    if error.starts_with("Failed ") {
+    if error.starts_with("Failed after ") {
         error.to_owned()
     } else {
         format!("Failed: {error}")
@@ -63,6 +64,10 @@ mod tests {
         assert_eq!(
             render_sub_agent_failure("Cancelled by parent"),
             "Failed: Cancelled by parent"
+        );
+        assert_eq!(
+            render_sub_agent_failure("Failed to refresh token"),
+            "Failed: Failed to refresh token"
         );
         assert_eq!(
             render_sub_agent_failure("Failed after 3 attempts: Server error 500: boom"),

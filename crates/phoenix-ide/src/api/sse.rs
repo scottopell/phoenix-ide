@@ -31,9 +31,9 @@ impl SseStreamAudience {
         match self {
             Self::Authenticated => true,
             Self::SharedTranscript => match event {
-                SseEvent::SteerMessageQueued { .. } | SseEvent::SteerMessageCancelled { .. } => {
-                    false
-                }
+                SseEvent::SteerMessageQueued { .. }
+                | SseEvent::SteerMessageCancelled { .. }
+                | SseEvent::SubAgentActivity { .. } => false,
                 SseEvent::Init { .. }
                 | SseEvent::Message { .. }
                 | SseEvent::MessageUpdated { .. }
@@ -41,7 +41,6 @@ impl SseStreamAudience {
                 | SseEvent::Token { .. }
                 | SseEvent::LlmFirstByte { .. }
                 | SseEvent::LlmAttempt { .. }
-                | SseEvent::SubAgentActivity { .. }
                 | SseEvent::AgentDone { .. }
                 | SseEvent::ConversationBecameTerminal { .. }
                 | SseEvent::ConversationUpdate { .. }
@@ -64,10 +63,12 @@ impl SseStreamAudience {
                 steering_messages,
                 pending_events,
                 opening,
+                sub_agent_activity,
                 ..
             } = &mut event
             {
                 steering_messages.clear();
+                sub_agent_activity.clear();
                 if matches!(
                     opening,
                     Some(super::types::ContinuationOpeningView::Pending { .. })
@@ -630,11 +631,12 @@ mod tests {
         }
     }
 
-    fn legacy_sub_agent_activity_to_json(activity: &crate::runtime::LiveSubAgentActivity) -> Value {
+    fn legacy_sub_agent_activity_to_json(activity: &crate::api::wire::SubAgentActivity) -> Value {
         json!({
             "agent_id": activity.agent_id,
             "child_id": activity.child_id,
-            "state": crate::runtime::public_conversation_state(&activity.state),
+            "state": activity.state,
+            "tool": activity.tool,
             "state_updated_at": activity.state_updated_at,
             "retry": activity.retry.map(|retry| json!({
                 "attempt": retry.attempt,
@@ -1339,14 +1341,14 @@ mod tests {
 
     fn fixture_sub_agent_activity(
         retry: Option<crate::api::wire::SubAgentRetry>,
-    ) -> crate::runtime::LiveSubAgentActivity {
-        crate::runtime::LiveSubAgentActivity {
-            agent_id: "run-1".to_string(),
-            child_id: "child-1".to_string(),
-            state: ConvState::LlmRequesting { attempt: 2 },
-            state_updated_at: ts(),
+    ) -> crate::api::wire::SubAgentActivity {
+        crate::api::wire::SubAgentActivity::of_child(
+            "run-1".to_string(),
+            "child-1".to_string(),
+            &ConvState::LlmRequesting { attempt: 2 },
+            ts(),
             retry,
-        }
+        )
     }
 
     #[test]
@@ -1365,8 +1367,8 @@ mod tests {
         assert_eq!(wire["type"], "sub_agent_activity");
         assert_eq!(wire["activity"]["agent_id"], "run-1");
         assert_eq!(wire["activity"]["child_id"], "child-1");
-        assert_eq!(wire["activity"]["state"]["type"], "llm_requesting");
-        assert_eq!(wire["activity"]["state"]["attempt"], 2);
+        assert_eq!(wire["activity"]["state"], "llm_requesting");
+        assert_eq!(wire["activity"]["tool"], Value::Null);
         assert_eq!(wire["activity"]["retry"]["reason"], "server_error");
         assert_eq!(wire["activity"]["retry"]["max_attempts"], 3);
     }
@@ -1408,12 +1410,46 @@ mod tests {
     }
 
     #[test]
-    fn shared_transcript_receives_sub_agent_activity() {
+    fn shared_transcript_omits_sub_agent_activity() {
         let event = SseEvent::SubAgentActivity {
             sequence_id: 34,
             activity: fixture_sub_agent_activity(None),
         };
-        assert!(SseStreamAudience::SharedTranscript.allows(&event));
+        assert!(!SseStreamAudience::SharedTranscript.allows(&event));
+        assert!(SseStreamAudience::Authenticated.allows(&event));
+    }
+
+    #[test]
+    fn sub_agent_activity_names_the_running_tool() {
+        let state = ConvState::ToolExecuting {
+            current_tool: crate::state_machine::state::ToolCall::new(
+                "tool-1",
+                crate::state_machine::state::ToolInput::from_name_and_value(
+                    "bash",
+                    json!({"op": "run", "cmd": "ls"}),
+                ),
+            ),
+            remaining_tools: Vec::new(),
+            completed_results: Vec::new(),
+            pending_sub_agents: Vec::new(),
+            assistant_message: crate::state_machine::state::AssistantMessage::new(
+                "assistant-1".to_string(),
+                Vec::new(),
+                None,
+                None,
+            ),
+        };
+        let activity = crate::api::wire::SubAgentActivity::of_child(
+            "run-1".to_string(),
+            "child-1".to_string(),
+            &state,
+            ts(),
+            None,
+        );
+        assert_eq!(activity.tool.as_deref(), Some("bash"));
+        let wire = serde_json::to_value(&activity).unwrap();
+        assert_eq!(wire["state"], "tool_executing");
+        assert!(wire.get("current_tool").is_none());
     }
 
     #[test]

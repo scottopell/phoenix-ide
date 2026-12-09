@@ -448,6 +448,8 @@ pub struct LlmAttemptCapture(Arc<Mutex<LlmAttemptCaptureState>>);
 #[derive(Debug, Clone, Default)]
 struct LlmAttemptCaptureState {
     progress: Option<ProviderStreamTelemetry>,
+    /// Provider events received on transports this attempt has since left.
+    earlier_transport_provider_events: u32,
     transport: Option<LlmTransport>,
     identity: Option<LlmAttemptIdentity>,
     finalized: Option<LlmAttemptMetrics>,
@@ -488,7 +490,11 @@ impl LlmAttemptCapture {
         if let Ok(mut state) = self.0.lock() {
             if state.transport != Some(transport) {
                 state.transport = Some(transport);
-                state.progress = None;
+                if let Some(progress) = state.progress.take() {
+                    state.earlier_transport_provider_events = state
+                        .earlier_transport_provider_events
+                        .saturating_add(progress.provider_event_count);
+                }
             }
         }
     }
@@ -590,6 +596,15 @@ impl LlmAttemptCapture {
     #[must_use]
     pub fn progress(&self) -> Option<ProviderStreamTelemetry> {
         self.0.lock().ok()?.progress.clone()
+    }
+
+    /// Provider events this attempt received before switching to its final
+    /// transport. The finalized metrics count only the final transport.
+    #[must_use]
+    pub fn earlier_transport_provider_events(&self) -> u32 {
+        self.0
+            .lock()
+            .map_or(0, |state| state.earlier_transport_provider_events)
     }
 
     #[must_use]

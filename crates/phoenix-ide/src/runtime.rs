@@ -153,7 +153,7 @@ pub(crate) trait ConversationEventDispatcher: Send + Sync + 'static {
     async fn publish_sub_agent_activity(
         &self,
         _parent_conversation_id: &str,
-        _activity: LiveSubAgentActivity,
+        _activity: crate::api::wire::SubAgentActivity,
     ) {
     }
 }
@@ -209,7 +209,7 @@ impl ConversationEventDispatcher for AddressedConversationEventDispatcher {
     async fn publish_sub_agent_activity(
         &self,
         parent_conversation_id: &str,
-        activity: LiveSubAgentActivity,
+        activity: crate::api::wire::SubAgentActivity,
     ) {
         self.manager
             .publish_sub_agent_activity(parent_conversation_id, activity)
@@ -959,17 +959,7 @@ pub(crate) struct LiveSubAgentRun {
     id: String,
     retired: tokio_util::sync::CancellationToken,
     /// Latest activity of this run; `None` until its first state change.
-    activity: Arc<watch::Sender<Option<LiveSubAgentActivity>>>,
-}
-
-/// One sub-agent's current phase, published to its parent's stream.
-#[derive(Debug, Clone)]
-pub struct LiveSubAgentActivity {
-    pub agent_id: String,
-    pub child_id: String,
-    pub state: ConvState,
-    pub state_updated_at: DateTime<Utc>,
-    pub retry: Option<crate::api::wire::SubAgentRetry>,
+    activity: Arc<watch::Sender<Option<crate::api::wire::SubAgentActivity>>>,
 }
 
 /// Capacity of the per-conversation SSE broadcast channel.
@@ -2275,7 +2265,7 @@ pub enum SseEvent {
         pending_truncated: bool,
         opening: Option<crate::api::ContinuationOpeningView>,
         /// Activity of the sub-agents this conversation is waiting on.
-        sub_agent_activity: Vec<LiveSubAgentActivity>,
+        sub_agent_activity: Vec<crate::api::wire::SubAgentActivity>,
     },
     /// A newly-persisted message joins the conversation. Uses `message.sequence_id`
     /// as its envelope `sequence_id` — no separate field needed because
@@ -2462,7 +2452,7 @@ pub enum SseEvent {
     /// retry. Published by the child; the parent's state is unchanged.
     SubAgentActivity {
         sequence_id: i64,
-        activity: LiveSubAgentActivity,
+        activity: crate::api::wire::SubAgentActivity,
     },
 }
 
@@ -8258,7 +8248,7 @@ impl RuntimeManager {
     pub(crate) async fn publish_sub_agent_activity(
         &self,
         parent_conversation_id: &str,
-        activity: LiveSubAgentActivity,
+        activity: crate::api::wire::SubAgentActivity,
     ) {
         let Ok(mut admitted) = self.acquire_local_authority_pass() else {
             return;
@@ -8289,7 +8279,7 @@ impl RuntimeManager {
     pub(crate) async fn sub_agent_activity_snapshot(
         &self,
         conversation_id: &str,
-    ) -> Vec<LiveSubAgentActivity> {
+    ) -> Vec<crate::api::wire::SubAgentActivity> {
         let runtimes = self.runtimes.read().await;
         let Some(parent) = runtimes.get(conversation_id) else {
             return Vec::new();
@@ -11007,13 +10997,15 @@ mod scope_liveness_tests {
         LiveSubAgentRun {
             id: id.to_string(),
             retired: tokio_util::sync::CancellationToken::new(),
-            activity: Arc::new(watch::Sender::new(Some(LiveSubAgentActivity {
-                agent_id: id.to_string(),
-                child_id: child_id.to_string(),
-                state: ConvState::LlmRequesting { attempt: 2 },
-                state_updated_at: Utc::now(),
-                retry: None,
-            }))),
+            activity: Arc::new(watch::Sender::new(Some(
+                crate::api::wire::SubAgentActivity::of_child(
+                    id.to_string(),
+                    child_id.to_string(),
+                    &ConvState::LlmRequesting { attempt: 2 },
+                    Utc::now(),
+                    None,
+                ),
+            ))),
         }
     }
 
