@@ -11,15 +11,15 @@ extension PhoenixMobileFixtureUITests {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.subAgents, dark: dark)
-            XCTAssertTrue(element("fixture.ready.subagents").waitForExistence(timeout: 10))
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            XCTAssertTrue(element("fixture.ready.subagents").appears(within: 10))
+            pause(1)
             var seen = Set(expected.filter { element($0).exists })
             attachScreenshot(named: "fixture-subagents-\(name)")
             let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.55))
             let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.2))
             for step in 1...5 {
                 high.press(forDuration: 0.05, thenDragTo: low, withVelocity: .fast, thenHoldForDuration: 0)
-                RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+                pause(0.6)
                 seen.formUnion(expected.filter { element($0).exists })
                 attachScreenshot(named: "fixture-subagents-\(name)-up\(step)")
             }
@@ -33,12 +33,12 @@ extension PhoenixMobileFixtureUITests {
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
         for _ in 0..<16 where !(continuation.exists && continuation.isHittable) {
             start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            pause(0.4)
         }
         XCTAssertTrue(continuation.isHittable)
         XCTAssertFalse(continuation.label.contains("Sub-agent run-2"))
         continuation.tap()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        pause(0.5)
         XCTAssertTrue(continuation.label.contains("Sub-agent run-2"), continuation.label)
         attachScreenshot(named: "fixture-subagents-dark-continue-opened")
 
@@ -46,12 +46,12 @@ extension PhoenixMobileFixtureUITests {
         let started = element("tool.subagents.started")
         for _ in 0..<16 where !(started.exists && started.isHittable) {
             start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
-            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            pause(0.4)
         }
         XCTAssertTrue(started.isHittable)
         let closed = started.frame.height
         started.tap()
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        pause(0.5)
         XCTAssertGreaterThan(started.frame.height, closed + 20, "the long task opened")
         attachScreenshot(named: "fixture-subagents-dark-task-opened")
     }
