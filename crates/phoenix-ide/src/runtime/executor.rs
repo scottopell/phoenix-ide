@@ -2521,15 +2521,14 @@ fn streaming_attempt_timing(
     }
 }
 
-/// Whether a scheduled retry still describes the request `state` is making.
-/// Leaving the request (a response, a tool round, a terminal state) or
-/// starting a fresh attempt 1 ends it.
-fn retry_context_survives(state: &ConvState) -> bool {
-    match state {
-        ConvState::LlmRequesting { attempt } => *attempt > 1,
-        ConvState::ServerOverloadRetrying { .. } | ConvState::AwaitingContinuation { .. } => true,
-        _ => false,
-    }
+/// Whether a retry scheduled while in `scheduled_in` still describes the
+/// request `state` is making. Moving to another state (a response, a tool
+/// round, compaction, a terminal state) or a fresh attempt 1 ends it.
+fn retry_context_survives(
+    state: &ConvState,
+    scheduled_in: phoenix_core::domain::sm_state::ConvStateKind,
+) -> bool {
+    state.kind() == scheduled_in && !matches!(state, ConvState::LlmRequesting { attempt: 1 })
 }
 
 /// Byte budget for the error text carried by a retryable-failure WARN line.
@@ -2540,7 +2539,7 @@ const RETRYABLE_FAILURE_LOG_ERROR_BYTES: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FailedLlmRequest {
     Turn { earlier_stream_events: u32 },
-    ContinuationSummary,
+    ContinuationSummary { earlier_stream_events: u32 },
 }
 
 /// Fields of the WARN line for one failed auto-retryable LLM attempt.
@@ -2574,7 +2573,9 @@ impl RetryableFailureLog {
                     .is_some_and(|attempt| error_kind.is_silent_stall_failure(&attempt)),
                 earlier_stream_events,
             ),
-            FailedLlmRequest::ContinuationSummary => (false, 0),
+            FailedLlmRequest::ContinuationSummary {
+                earlier_stream_events,
+            } => (false, earlier_stream_events),
         };
         Some(Self {
             error_kind,
@@ -2711,7 +2712,9 @@ mod retryable_failure_log_tests {
             phoenix_llm::LlmErrorKind::Network,
             "reset",
             Some(&silent),
-            FailedLlmRequest::ContinuationSummary,
+            FailedLlmRequest::ContinuationSummary {
+                earlier_stream_events: 0,
+            },
         )
         .unwrap();
         assert!(!log.silent_stall, "continuation summaries are not judged");
@@ -3084,7 +3087,10 @@ where
     /// This run's published activity (sub-agent only).
     sub_agent_activity: Option<Arc<watch::Sender<Option<crate::api::wire::SubAgentActivity>>>>,
     /// Retry last scheduled within the current request (sub-agent only).
-    sub_agent_retry: Option<crate::api::wire::SubAgentRetry>,
+    sub_agent_retry: Option<(
+        phoenix_core::domain::sm_state::ConvStateKind,
+        crate::api::wire::SubAgentRetry,
+    )>,
     /// Channel to request sub-agent spawning (parent only)
     spawn_tx: Option<mpsc::Sender<SubAgentSpawnRequest>>,
     /// Channel to request sub-agent cancellation (parent only)
@@ -3577,13 +3583,13 @@ where
         };
         self.sub_agent_retry = self
             .sub_agent_retry
-            .filter(|_| retry_context_survives(&self.state));
+            .filter(|(scheduled_in, _)| retry_context_survives(&self.state, *scheduled_in));
         let activity = crate::api::wire::SubAgentActivity::of_child(
             self.context.sub_agent_run_id().to_string(),
             self.context.conversation_id.clone(),
             &self.state,
             self.state_updated_at,
-            self.sub_agent_retry,
+            self.sub_agent_retry.map(|(_, retry)| retry),
         );
         sender.send_replace(Some(activity.clone()));
         if let Some((parent_conversation_id, dispatcher)) = &self.parent_dispatch {
@@ -9608,13 +9614,16 @@ where
                 };
                 let backing_off_ms = u64::try_from(remaining_delay.as_millis()).unwrap_or(u64::MAX);
                 if self.sub_agent_activity.is_some() {
-                    self.sub_agent_retry = Some(crate::api::wire::SubAgentRetry {
-                        attempt,
-                        max_attempts,
-                        reason,
-                        retry_at: Utc::now()
-                            + chrono::Duration::from_std(remaining_delay).unwrap_or_default(),
-                    });
+                    self.sub_agent_retry = Some((
+                        self.state.kind(),
+                        crate::api::wire::SubAgentRetry {
+                            attempt,
+                            max_attempts,
+                            reason,
+                            retry_at: Utc::now()
+                                + chrono::Duration::from_std(remaining_delay).unwrap_or_default(),
+                        },
+                    ));
                 }
                 let _ = self
                     .broadcast_tx
@@ -13471,7 +13480,9 @@ where
                     warn_retryable_llm_failure(
                         &e,
                         finalized_metrics.as_ref(),
-                        FailedLlmRequest::ContinuationSummary,
+                        FailedLlmRequest::ContinuationSummary {
+                            earlier_stream_events: attempt_capture.earlier_stream_provider_events(),
+                        },
                         &conv_id,
                         &model_id,
                         access_plan.as_deref(),
@@ -21127,7 +21138,10 @@ mod authoritative_user_message_effect_tests {
             reason: phoenix_llm::LlmAttemptReason::ServerError,
             retry_at: Utc::now(),
         };
-        rt.sub_agent_retry = Some(retry);
+        rt.sub_agent_retry = Some((
+            phoenix_core::domain::sm_state::ConvStateKind::LlmRequesting,
+            retry,
+        ));
         rt.state = ConvState::LlmRequesting { attempt: 2 };
         rt.publish_sub_agent_activity().await;
         let published = activity.borrow_and_update().clone().unwrap();
@@ -21147,13 +21161,28 @@ mod authoritative_user_message_effect_tests {
 
     #[test]
     fn retry_context_ends_with_the_request() {
-        assert!(retry_context_survives(&ConvState::LlmRequesting {
-            attempt: 2
-        }));
-        assert!(!retry_context_survives(&ConvState::LlmRequesting {
-            attempt: 1
-        }));
-        assert!(!retry_context_survives(&ConvState::Idle));
+        use phoenix_core::domain::sm_state::ConvStateKind;
+        let requesting = ConvStateKind::LlmRequesting;
+        assert!(retry_context_survives(
+            &ConvState::LlmRequesting { attempt: 2 },
+            requesting
+        ));
+        assert!(!retry_context_survives(
+            &ConvState::LlmRequesting { attempt: 1 },
+            requesting
+        ));
+        assert!(!retry_context_survives(&ConvState::Idle, requesting));
+        // A turn retry does not describe a later compaction request.
+        assert!(!retry_context_survives(
+            &ConvState::AwaitingContinuation {
+                request: phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                    operation_id: "compaction".into(),
+                    rejected_tool_calls: Vec::new(),
+                    attempt: 2,
+                },
+            },
+            requesting
+        ));
     }
 
     async fn process_failed_attempt(
