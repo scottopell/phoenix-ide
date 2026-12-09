@@ -1463,3 +1463,48 @@ top, is the reader's. Arriving at the top is the layout's when the content, the
 view or its insets change with the move, as when an empty transcript is pinned to
 its bottom edge while its first messages load, and before the transcript has shown
 its first messages at its end.
+
+---
+
+### REQ-IOS-029: Machine-Made Inputs Collapse
+
+A user message whose typed origin is system-generated (sub-agent results, Ember
+tracking observations, automatic continuations) is written by Phoenix, not by the
+reader. The transcript reads alike on the web and iOS: the web's rule is
+[REQ-CONV-023a](../conversation-ui/requirements.md).
+
+THE SYSTEM SHALL render a system-generated input as one muted row by default,
+naming its origin ("System input"), a summary and its time
+AND use as the summary an Ember tracking observation's captured active count,
+review-flagged count and captured review topic, and for any other input its text
+on one line, cut with an ellipsis to the web's 80-character budget
+AND keep the origin, the summary and the time on one line, the summary cut at its
+end where the line is too narrow
+AND make the row a touch target at least 44 points tall
+
+WHEN the reader taps the row
+THE SYSTEM SHALL show the input's full content in place, selectable and copyable,
+with its attachments
+AND keep it open while the conversation is shown, including after the row is
+scrolled away and back
+
+WHEN the reader taps an open row
+THE SYSTEM SHALL collapse it again
+
+THE SYSTEM SHALL expose the row to assistive technology as one button naming its
+origin and summary, with its collapsed or expanded state
+
+WHEN a continuation carries a handoff summary, or a system message carries a
+product handoff
+THE SYSTEM SHALL render it as one "Context boundary · Review handoff" row with the
+handoff shown on demand, as the web's completed continuation boundary
+
+THE SYSTEM SHALL keep their own presentations for scheduled-reminder deliveries,
+subscription events and a sub-agent's opening task; only system-generated inputs
+collapse
+
+The time follows the web's message time: the time of day for today, otherwise the
+date. Unlike the web's narrow layout, which lets the summary wrap beneath the origin
+([ADR-303](../adrs/303_compact-system-input-summary-may-wrap.md)), the row stays one
+line: on a phone the point of the row is that it takes one line. Which inputs collapse is decided only by the typed origin, never by the text;
+the text decides only the summary.
