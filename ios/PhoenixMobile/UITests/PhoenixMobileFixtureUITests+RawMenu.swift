@@ -26,22 +26,14 @@ extension PhoenixMobileFixtureUITests {
     }
 
     /// Text inside a card of its own can still be copied by a long press on it, as before.
-    /// The copy is read back by pasting it into the composer: the runner reading the
-    /// pasteboard itself would wait on the system's paste prompt.
     func testTextInACardCanStillBeCopied() throws {
         let output = try pressTerminalOutput()
         let copy = app.buttons["Copy"]
         XCTAssertTrue(copy.appears(within: 3), "the text's menu offers Copy")
         copy.tap()
-        XCTAssertTrue(copy.vanishes(within: 3))
-        let composer = element("fixture.composer")
-        composer.tap()
-        composer.doubleTap()
-        let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@ AND (elementType == %d OR elementType == %d)",
-            "Paste", XCUIElement.ElementType.menuItem.rawValue, XCUIElement.ElementType.button.rawValue)).firstMatch
-        XCTAssertTrue(paste.appears(within: 3), "the composer's edit menu offers Paste")
-        paste.tap()
-        let value = composer.value as? String ?? ""
-        XCTAssertTrue(value.contains(output.label), "the pressed text is copied: \(value)")
+        let copied = element("fixture.clipboard")
+        let deadline = Date().addingTimeInterval(3)
+        while (copied.value as? String) != output.label, Date() < deadline { pause(0.2) }
+        XCTAssertEqual(copied.value as? String, output.label, "the pressed text is copied")
     }
 }

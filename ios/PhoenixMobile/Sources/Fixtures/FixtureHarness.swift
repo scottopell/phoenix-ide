@@ -209,6 +209,30 @@ struct FixtureRootView: View {
                 .accessibilityIdentifier("fixture.appearance")
             }
         }
+        .overlay(alignment: .bottomLeading) { FixtureClipboardReadout() }
+    }
+}
+
+/// What the fixture last copied, read by UI tests: the fixture copies to a pasteboard
+/// of its own, which a test runner reading the system's would wait on a paste prompt for.
+private struct FixtureClipboardReadout: View {
+    @State private var copied = ""
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .accessibilityElement()
+            .accessibilityLabel("Copied")
+            .accessibilityValue(copied)
+            .accessibilityIdentifier("fixture.clipboard")
+            .task {
+                let own = UIPasteboard.withUniqueName()
+                Clipboard.pasteboard = own
+                while !Task.isCancelled {
+                    copied = own.string ?? ""
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
     }
 }
 
