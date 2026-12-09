@@ -32,6 +32,7 @@ where
     for _ in 0..120 {
         match call().await {
             Err(error) if error.recovery_in_progress => {
+                // test-timing-allow: the live credential helper exposes no completion signal; poll it
                 tokio::time::sleep(std::time::Duration::from_millis(500)).await;
             }
             other => return other,
