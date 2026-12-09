@@ -23,6 +23,7 @@ import type { MessageType } from './generated/MessageType';
 import { InputOriginSchema, MESSAGE_TYPE_OPTIONS, ProductConversationsSnapshotSchema, QueuedSteeringMessageSchema } from './sseSchemas';
 import {
   SseInitDataSchema,
+  SseSubAgentActivityDataSchema,
   SseMessageDataSchema,
   SseMessageUpdatedDataSchema,
   SseStateChangeDataSchema,
@@ -156,6 +157,39 @@ describe('parseEvent', () => {
         expect(res.data.sequence_id).toBe(0);
       }
       expect(actions).toHaveLength(0);
+    });
+
+    it('decodes the sub-agent activity snapshot, defaulting to none when absent', () => {
+      const { dispatch } = mockDispatch();
+      const absent = parseEvent(SseInitDataSchema, makeEvent(validInit), 'init', dispatch);
+      expect(absent.ok && absent.data.sub_agent_activity).toEqual([]);
+      const activity = {
+        agent_id: 'run-1', child_id: 'child-1', state: { type: 'awaiting_llm' },
+        state_updated_at: '2026-06-01T12:00:00Z',
+        retry: { attempt: 2, max_attempts: 3, reason: 'server_error', retry_at: '2026-06-01T12:00:03Z' },
+      };
+      const present = parseEvent(SseInitDataSchema, makeEvent({ ...validInit, sub_agent_activity: [activity] }), 'init', dispatch);
+      expect(present.ok && present.data.sub_agent_activity).toEqual([activity]);
+    });
+
+    it('rejects a sub_agent_activity event with an unknown retry reason', () => {
+      inProdMode(() => {
+        const { dispatch } = mockDispatch();
+        const res = parseEvent(
+          SseSubAgentActivityDataSchema,
+          makeEvent({
+            sequence_id: 4,
+            activity: {
+              agent_id: 'run-1', child_id: 'child-1', state: { type: 'awaiting_llm' },
+              state_updated_at: '2026-06-01T12:00:00Z',
+              retry: { attempt: 2, max_attempts: 3, reason: 'cosmic_rays', retry_at: '2026-06-01T12:00:03Z' },
+            },
+          }),
+          'sub_agent_activity',
+          dispatch,
+        );
+        expect(res.ok).toBe(false);
+      });
     });
 
     it('tolerates extra top-level wire fields (forward compat)', () => {

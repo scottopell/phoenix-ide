@@ -12,6 +12,7 @@ export {
   useConversationSnapshot,
   useConversationsList,
   useWorkScope,
+  useSubAgentActivity,
 } from './useConversationAtom';
 export type { ConversationPageView } from './useConversationAtom';
 export { conversationReducer, createInitialAtom } from './atom';

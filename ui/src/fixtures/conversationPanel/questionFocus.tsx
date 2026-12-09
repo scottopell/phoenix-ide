@@ -17,7 +17,7 @@ function payload(sequence = 1): InitPayload {
   return { opening: null, conversation: { ...conversationPanelFixtureData.conversations[0]!, id: 'focus-fixture', state: structuredClone(phase) },
     messages: [], steeringMessages: [], phase: structuredClone(phase), contextWindow: { used: 0 },
     transcriptGeneration: 1, streamIncarnation: 'focus-fixture', lastAppliedEventSeq: sequence,
-    pendingAnchorSequenceId: sequence, pendingEvents: [], pendingTruncated: false, transcriptCoverage: 'complete' };
+    pendingAnchorSequenceId: sequence, pendingEvents: [], pendingTruncated: false, transcriptCoverage: 'complete', subAgentActivity: [] };
 }
 
 export function QuestionFocusFixture() {

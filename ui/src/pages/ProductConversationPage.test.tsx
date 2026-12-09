@@ -789,7 +789,7 @@ describe('ProductConversationPage', () => {
         opening: mode === 'init' ? accepted : null, phase: { type: 'idle' }, contextWindow: { used: 0 }, transcriptGeneration: 1,
         streamIncarnation: 'typed-opening', lastAppliedEventSeq: mode === 'init' ? 2 : 1, pendingAnchorSequenceId: mode === 'init' ? 2 : 0,
         pendingEvents: mode === 'replay' ? [{ type: 'message', message: opening, sequence_id: 1, opening: accepted }] : [],
-        pendingTruncated: false, transcriptCoverage: 'tail',
+        pendingTruncated: false, transcriptCoverage: 'tail', subAgentActivity: [],
       } });
     });
     await waitFor(() => expect(embeddedConversationPageSpy.mock.lastCall?.[0]?.mutationEnabled).toBe(true));

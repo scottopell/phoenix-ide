@@ -331,6 +331,28 @@ export function useWorkScope(slug: string | null): WorkScopeInventory | null {
   return useSyncExternalStore(subscribe, getSnapshot);
 }
 
+const EMPTY_SUB_AGENT_ACTIVITY: ConversationAtom['subAgentActivity'] = {};
+
+/**
+ * Subscribes to just the per-child live activity (`subAgentActivity`) for
+ * `slug`, so a child's status update re-renders only the sub-agent cards.
+ * The reducer replaces the record by reference only when an entry changes.
+ */
+export function useSubAgentActivity(slug: string | null): ConversationAtom['subAgentActivity'] {
+  const store = useConversationStore();
+
+  const subscribe = useCallback(
+    (listener: () => void) => (slug ? store.subscribe(slug, listener) : () => {}),
+    [store, slug],
+  );
+  const getSnapshot = useCallback(
+    () => (slug ? store.getSnapshot(slug).subAgentActivity : EMPTY_SUB_AGENT_ACTIVITY),
+    [store, slug],
+  );
+
+  return useSyncExternalStore(subscribe, getSnapshot);
+}
+
 /**
  * Returns `{ active, archived }` arrays of the top-level Conversation
  * snapshots the store currently holds, sorted by `updated_at DESC`.

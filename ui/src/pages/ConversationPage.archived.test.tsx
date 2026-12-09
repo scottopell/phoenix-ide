@@ -88,6 +88,7 @@ function makeConnectionInit(conversation: Conversation): InitPayload {
     pendingEvents: [],
     pendingTruncated: false,
     transcriptCoverage: 'complete',
+    subAgentActivity: [],
   };
 }
 

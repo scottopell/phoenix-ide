@@ -31,6 +31,8 @@ import { SyntaxHighlighter, oneDark, oneLight } from '../utils/syntaxHighlighter
 import { api } from '../api';
 import type { Message, InputOrigin, ContentBlock, ToolResultContent, SubAgentResult } from '../api';
 import { agentTurnsInHistoricalUnit, buildHistoricalUnits, type AgentTurnUnit, type SubAgentStatusData } from '../conversation/renderUnits';
+import type { ConversationAtom, SubAgentActivityView } from '../conversation/atom';
+import { formatSubAgentLiveStatus } from './subAgentLiveStatus';
 import { inputOriginPresentation } from '../conversation/inputOriginPresentation';
 import { cacheDB } from '../cache';
 import type { PendingUserMessage } from '../hooks';
@@ -3453,11 +3455,27 @@ function ChildConversationActivity({ agentId, task, expanded, running, finalResu
   );
 }
 
+/** Live status line for a pending child; ticks once per second. */
+function SubAgentLiveStatus({ activity }: { activity: SubAgentActivityView }) {
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
+    return () => window.clearInterval(timer);
+  }, []);
+  const retrying = activity.retry !== null;
+  return (
+    <div className={`subagent-live-status${retrying ? ' retrying' : ''}`} data-testid="subagent-live-status">
+      {formatSubAgentLiveStatus(activity, nowMs)}
+    </div>
+  );
+}
+
 function SubAgentActivityCard({
   runId,
   childId,
   task,
   outcome,
+  liveActivity,
   revealRequest = null,
   activeHighlight = null,
 }: {
@@ -3465,6 +3483,7 @@ function SubAgentActivityCard({
   childId: string;
   task: string;
   outcome: SubAgentResult['outcome'] | null;
+  liveActivity?: SubAgentActivityView | undefined;
   revealRequest?: AgentTextRevealRequest | null;
   activeHighlight?: AgentTextHighlight | null;
 }) {
@@ -3504,6 +3523,7 @@ function SubAgentActivityCard({
         </button>
         <OpenConversationButton agentId={childId} task={task} />
       </div>
+      {!isActive && running && liveActivity && <SubAgentLiveStatus activity={liveActivity} />}
       {!isActive && resultDetail && !expanded && (
         <div className="subagent-result preview">{truncate(resultDetail, 180)}</div>
       )}
@@ -3688,7 +3708,14 @@ function OpenConversationButton({
 
 export const SubAgentStatus = memo(SubAgentStatusImpl);
 
-function SubAgentStatusImpl({ stateData }: { stateData: SubAgentStatusData }) {
+function SubAgentStatusImpl({
+  stateData,
+  activity,
+}: {
+  stateData: SubAgentStatusData;
+  /** Live per-child activity keyed by run id; absent renders cards without a status line. */
+  activity?: ConversationAtom['subAgentActivity'];
+}) {
   const { pending, completed_results: completed } = stateData;
   const total = pending.length + completed.length;
   const agents = [
@@ -3722,6 +3749,7 @@ function SubAgentStatusImpl({ stateData }: { stateData: SubAgentStatusData }) {
             childId={agent.childId}
             task={agent.task}
             outcome={agent.outcome}
+            liveActivity={agent.outcome === null ? activity?.[agent.runId] : undefined}
           />
         ))}
       </div>

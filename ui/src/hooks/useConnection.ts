@@ -1,7 +1,7 @@
 import { useState, useCallback, useEffect, useRef, type Dispatch } from 'react';
 import * as v from 'valibot';
 import type { SseInitData } from '../api';
-import type { SSEAction, InitPayload } from '../conversation/atom';
+import { subAgentActivityFromWire, type SSEAction, type InitPayload } from '../conversation/atom';
 import { parseConversationState } from '../utils';
 import { generateUUID } from '../utils/uuid';
 import { notifyCloseSnapshotChanged, notifyConversationStateChange } from '../notifications';
@@ -24,6 +24,7 @@ import {
   SseSteerMessageCancelledDataSchema,
   SseRateLimitSnapshotDataSchema,
   SseWorkScopeUpdateDataSchema,
+  SseSubAgentActivityDataSchema,
 } from '../sseSchemas';
 import { setCodexQuota } from '../codexQuota';
 import {
@@ -206,6 +207,7 @@ function transformInitData(raw: SseInitData): InitPayload {
     pendingEvents: raw.pending_events,
     pendingTruncated: raw.pending_truncated,
     transcriptCoverage: raw.transcript_coverage,
+    subAgentActivity: raw.sub_agent_activity.map(subAgentActivityFromWire),
   };
 }
 
@@ -682,6 +684,23 @@ export function useConnection({
               inventory: res.data.inventory,
             });
             notifyCloseSnapshotChanged(convId, 'stream');
+          });
+
+          // Live status of one pending child, for its card in this
+          // (parent) conversation. Never feeds the parent's StateBar.
+          on('sub_agent_activity', (e) => {
+            const res = parseEvent(
+              SseSubAgentActivityDataSchema,
+              e,
+              'sub_agent_activity',
+              stampedDispatch,
+            );
+            if (!res.ok) return;
+            stampedDispatch({
+              type: 'sse_sub_agent_activity',
+              sequenceId: res.data.sequence_id,
+              activity: subAgentActivityFromWire(res.data.activity),
+            });
           });
 
           // REQ-BED-032 step 6: hard-delete cascade emits this on the

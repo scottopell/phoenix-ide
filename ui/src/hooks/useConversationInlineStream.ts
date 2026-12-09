@@ -20,10 +20,11 @@ import {
   SseRateLimitSnapshotDataSchema,
   SseWorkScopeUpdateDataSchema,
   SseTokenDataSchema,
+  SseSubAgentActivityDataSchema,
   type SseInitData,
 } from '../sseSchemas';
 import { parseConversationState, isAgentWorking } from '../utils';
-import { conversationReducer, createInitialAtom, type ConversationAtom, type InitPayload } from '../conversation/atom';
+import { conversationReducer, createInitialAtom, subAgentActivityFromWire, type ConversationAtom, type InitPayload } from '../conversation/atom';
 import { setCodexQuota } from '../codexQuota';
 import * as v from 'valibot';
 
@@ -76,6 +77,7 @@ function transformInitData(raw: SseInitData): InitPayload {
     pendingEvents: raw.pending_events,
     pendingTruncated: raw.pending_truncated,
     transcriptCoverage: raw.transcript_coverage,
+    subAgentActivity: raw.sub_agent_activity.map(subAgentActivityFromWire),
   };
 }
 
@@ -126,6 +128,7 @@ function snapshotPayload(conversation: Conversation, messages: Message[], contex
     pendingEvents: [],
     pendingTruncated: false,
     transcriptCoverage: 'complete',
+    subAgentActivity: [],
   };
 }
 
@@ -384,6 +387,21 @@ export function useConversationInlineStream(conversationId: string, enabled: boo
 
       source.addEventListener('work_scope_update', (event) => {
         consumeSequencedEvent(event, SseWorkScopeUpdateDataSchema, dispatch);
+      });
+
+      source.addEventListener('sub_agent_activity', (event) => {
+        const raw = parseEventData(event);
+        if (raw === null) return;
+        const res = v.safeParse(SseSubAgentActivityDataSchema, raw);
+        if (!res.success) return;
+        dispatch({
+          type: 'atom',
+          atomAction: {
+            type: 'sse_sub_agent_activity',
+            sequenceId: res.output.sequence_id,
+            activity: subAgentActivityFromWire(res.output.activity),
+          },
+        });
       });
 
       source.addEventListener('error', (event) => {

@@ -207,6 +207,14 @@ const compactStateLabels = {
   context_exhausted: 'context full',
 } satisfies Record<ConversationState['type'], string>;
 
+/** Format whole seconds as a compact duration: `4s`, `1m 4s`, `2m`. */
+export function formatElapsed(seconds: number): string {
+  if (seconds < 60) return `${seconds}s`;
+  const m = Math.floor(seconds / 60);
+  const s = seconds % 60;
+  return s > 0 ? `${m}m ${s}s` : `${m}m`;
+}
+
 export function getCompactStateDescription(state: ConversationState): string {
   if (state.type === 'awaiting_sub_agents') {
     const completed = state.completed_results.length;

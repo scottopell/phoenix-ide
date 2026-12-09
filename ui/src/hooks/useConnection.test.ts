@@ -40,6 +40,7 @@ const WIRE_EVENT_TYPES: Record<SseWireEvent['type'], true> = {
   steer_message_cancelled: true,
   rate_limit_snapshot: true,
   work_scope_update: true,
+  sub_agent_activity: true,
 };
 
 // ---------------------------------------------------------------------------

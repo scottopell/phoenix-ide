@@ -451,7 +451,7 @@ describe('ProductConversationPage atom-owned ordinary finalization', () => {
       opening: null, steeringMessages: [], phase: { type: 'llm_requesting', attempt: 1 }, contextWindow: { used: 0 },
       transcriptGeneration: 1, streamIncarnation: 'retry-stream',
       lastAppliedEventSeq: 10, pendingAnchorSequenceId: 10, pendingEvents: [], pendingTruncated: false,
-      transcriptCoverage: 'complete',
+      transcriptCoverage: 'complete', subAgentActivity: [],
     };
     act(() => hydration.dispatch({ type: 'sse_init', epoch: 0, connectionId, payload }));
     act(() => hydration.dispatch({ type: 'sse_init', epoch: 1, connectionId: previousConnectionId, payload }));

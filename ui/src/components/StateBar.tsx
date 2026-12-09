@@ -26,7 +26,7 @@ import {
 import type { ConversationPrStatusHandle } from "../hooks/useConversationPrStatus";
 import type { ConnectionState } from "../hooks";
 import { useIsCompactLayout } from "../hooks";
-import { getCompactStateDescription, getStateDescription, isAgentWorking } from "../utils";
+import { formatElapsed, getCompactStateDescription, getStateDescription, isAgentWorking } from "../utils";
 import {
   getConversationIdentity,
 } from '../utils/conversationIdentity';
@@ -274,17 +274,6 @@ function modelLockReason(state: ConversationState): string | null {
     default:
       return 'Model, effort, and speed are locked until the current operation settles.';
   }
-}
-
-/** Format elapsed seconds as a compact duration string.
- *  < 60s  -> "4s"
- *  >= 60s -> "1m 4s" (seconds part omitted when 0: "2m")
- */
-function formatElapsed(seconds: number): string {
-  if (seconds < 60) return `${seconds}s`;
-  const m = Math.floor(seconds / 60);
-  const s = seconds % 60;
-  return s > 0 ? `${m}m ${s}s` : `${m}m`;
 }
 
 /** The status label split by truncation policy: `reason` and `modifier` may be
