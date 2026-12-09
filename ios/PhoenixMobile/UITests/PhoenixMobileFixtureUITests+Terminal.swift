@@ -6,7 +6,7 @@ extension PhoenixMobileFixtureUITests {
     func testTerminalResultsCaptureEachAppearance() throws {
         let expected = [
             "tool.tmux.use", "tool.tmuxRun.use", "tool.tmux.result", "tool.tmuxRun.result",
-            "tool.terminal.error", "tool.terminal.commands", "tool.genericResult",
+            "tool.terminal.error", "tool.terminal.commands", "tool.terminal.startedAt", "tool.genericResult",
         ]
         launchFixtureFollowingTheDevice(.terminal)
         XCTAssertTrue(element("fixture.ready.terminal").appears(within: 10))

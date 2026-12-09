@@ -123,6 +123,9 @@ struct TerminalCommandRecord: Decodable, Equatable {
     let duration_ms: Int
     let started_at: Int
 
+    /// When the command started: `started_at` is in seconds since 1970.
+    var startedAt: Date { Date(timeIntervalSince1970: TimeInterval(started_at)) }
+
     /// The records of a result: one object, or an array of them.
     static func all(_ text: String) -> [TerminalCommandRecord]? {
         guard let data = text.data(using: .utf8) else { return nil }
@@ -414,6 +417,10 @@ struct TerminalCommandsCard: View {
                         title: "$ \(record.command)",
                         outcome: code.map { "exited \($0) · \(terminalDuration(record.duration_ms))" } ?? terminalDuration(record.duration_ms),
                         outcomeColor: code.map { $0 == 0 ? .green : .red } ?? .secondary)
+                    Text("started \(record.startedAt.formatted(date: .abbreviated, time: .standard))")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("tool.terminal.startedAt")
                     let output = terminalOutput(record.output)
                     if !output.isEmpty {
                         TerminalOutputBlock(text: output)

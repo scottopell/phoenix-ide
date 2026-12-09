@@ -105,6 +105,11 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(TerminalOutputBlock.lines("a\n\nb").count, 3, "blank lines are kept")
     }
 
+    func testACommandsStartIsSecondsSince1970() {
+        let record = TerminalCommandRecord(command: "ls", output: "", exit_code: 0, duration_ms: 1, started_at: 1_796_775_591)
+        XCTAssertEqual(record.startedAt.timeIntervalSince1970, 1_796_775_591)
+    }
+
     func testADurationIsShort() {
         XCTAssertEqual(terminalDuration(420), "420 ms")
         XCTAssertEqual(terminalDuration(4_200), "4.2 s")
