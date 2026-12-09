@@ -71,6 +71,23 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(terminalOutput("  indented"), "  indented", "leading space is kept")
     }
 
+    /// A run that is ready, or not ready in time, can have exited too: its code is shown.
+    func testARunsExitCodeIsShownWithItsStage() {
+        func run(_ status: String, _ exit: Int?) -> TmuxRunResult {
+            TmuxRunResult(status: status, window_name: "w", window_id: "@1", cwd: "/repo", command: "x", exit_code: exit,
+                          captured_output: .init(stdout: "", stderr: "", truncated: false))
+        }
+        XCTAssertEqual(run("ready", 7).outcomeLabel, "ready · exited 7")
+        XCTAssertTrue(run("ready", 7).outcomeFailed)
+        XCTAssertEqual(run("ready", nil).outcomeLabel, "ready")
+        XCTAssertFalse(run("ready", nil).outcomeFailed)
+        XCTAssertEqual(run("readiness_timed_out", 0).outcomeLabel, "not ready in time · exited 0")
+        XCTAssertFalse(run("readiness_timed_out", 0).outcomeFailed)
+        XCTAssertEqual(run("exited", 101).outcomeLabel, "exited 101")
+        XCTAssertTrue(run("start_failed", nil).outcomeFailed)
+        XCTAssertEqual(run("started", nil).outcomeLabel, "started")
+    }
+
     func testADurationIsShort() {
         XCTAssertEqual(terminalDuration(420), "420 ms")
         XCTAssertEqual(terminalDuration(4_200), "4.2 s")

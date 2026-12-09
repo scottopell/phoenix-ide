@@ -49,6 +49,39 @@ struct TmuxRunResult: Decodable, Equatable {
     }
 }
 
+extension TmuxRunResult {
+    /// How far the run got, and its exit code whenever it has one: a run can be ready,
+    /// or not ready in time, and have exited too.
+    var outcomeLabel: String {
+        let stage: String
+        switch status {
+        // The result is written once, when the command has started: whether it still runs
+        // is not known here.
+        case "started": stage = "started"
+        case "ready": stage = "ready"
+        case "exited": return "exited \(exit_code ?? 0)"
+        case "readiness_timed_out": stage = "not ready in time"
+        case "start_failed": stage = "failed to start"
+        default: stage = status
+        }
+        return exit_code.map { "\(stage) · exited \($0)" } ?? stage
+    }
+
+    /// It exited with a code other than 0, or did not start.
+    var outcomeFailed: Bool {
+        status == "start_failed" || (exit_code.map { $0 != 0 } ?? false)
+    }
+
+    fileprivate var outcomeColor: Color {
+        switch status {
+        case "started": .blue
+        case "ready", "exited": .green
+        case "readiness_timed_out": .orange
+        default: .secondary
+        }
+    }
+}
+
 /// A tmux or tmux_run failure (`TmuxErrorResponse`): a stable id and a message.
 struct TerminalError: Decodable, Equatable {
     let error: String
@@ -171,19 +204,24 @@ private struct TerminalHeader: View {
     let title: String
     let outcome: String
     let outcomeColor: Color
+    @State private var expanded = false
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
             Text(title)
                 .font(.caption.monospaced())
-                .lineLimit(2)
+                .lineLimit(expanded ? nil : 2)
                 .truncationMode(.middle)
+                .textSelection(.enabled)
             Spacer(minLength: 4)
             Text(outcome)
                 .font(.caption2.weight(.semibold))
                 .foregroundStyle(outcomeColor)
         }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "" : "Shows the whole command")
     }
 }
 
@@ -263,20 +301,7 @@ struct TmuxResultCard: View {
 struct TmuxRunResultCard: View {
     let result: TmuxRunResult
 
-    private var outcome: (String, Color) {
-        switch result.status {
-        // The result is written once, when the command has started: whether it still runs
-        // is not known here.
-        case "started": return ("started", .blue)
-        case "ready": return ("ready", .green)
-        case "exited":
-            let code = result.exit_code ?? 0
-            return ("exited \(code)", code == 0 ? .green : .red)
-        case "readiness_timed_out": return ("not ready in time", .orange)
-        case "start_failed": return ("failed to start", .red)
-        default: return (result.status, .secondary)
-        }
-    }
+    private var outcome: (String, Color) { (result.outcomeLabel, result.outcomeFailed ? .red : result.outcomeColor) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

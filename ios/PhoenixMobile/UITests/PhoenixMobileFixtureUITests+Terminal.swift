@@ -36,5 +36,18 @@ extension PhoenixMobileFixtureUITests {
         showAll.tap()
         XCTAssertTrue(app.buttons["Show less"].appears(within: 2))
         attachScreenshotInEachAppearance(named: "fixture-terminal-opened")
+
+        // A long command opens in full on a tap.
+        let longCommand = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "$ cd ios/PhoenixMobile")).firstMatch
+        for _ in 0..<16 where !(longCommand.exists && longCommand.isHittable) {
+            down.press(forDuration: 0.05, thenDragTo: up, withVelocity: .slow, thenHoldForDuration: 0.3)
+            pause(0.4)
+        }
+        XCTAssertTrue(longCommand.isHittable, "the long command's header")
+        let closedHeight = longCommand.frame.height
+        longCommand.tap()
+        pause(0.5)
+        XCTAssertGreaterThan(longCommand.frame.height, closedHeight + 10, "the long command opened")
+        attachScreenshotInEachAppearance(named: "fixture-terminal-command-opened")
     }
 }

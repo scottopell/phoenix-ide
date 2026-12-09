@@ -43,7 +43,7 @@ extension FixtureScenario {
         let serverLog = (1...30).map { "[server] request \($0) served in \($0 * 3) ms" }.joined(separator: "\n")
         let blank = String(repeating: "\n", count: 24)
         let one = #"{"command":"cargo test -p phoenix-tools","output":"test result: ok. 412 passed; 0 failed","exit_code":0,"duration_ms":48210,"started_at":1796775591}"#
-        let history = #"[{"command":"git status --short","output":" M src/lib.rs","exit_code":0,"duration_ms":31,"started_at":1796775500},{"command":"cargo build","output":"error[E0425]: cannot find value `x` in this scope","exit_code":101,"duration_ms":9120,"started_at":1796775520}]"#
+        let history = #"[{"command":"cd ios/PhoenixMobile && xcodebuild test -scheme PhoenixMobile -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -only-testing:PhoenixMobileTests/TerminalViewTests -resultBundlePath /tmp/terminal.xcresult","output":"** TEST SUCCEEDED **","exit_code":0,"duration_ms":61200,"started_at":1796775480},{"command":"git status --short","output":" M src/lib.rs","exit_code":0,"duration_ms":31,"started_at":1796775500},{"command":"cargo build","output":"error[E0425]: cannot find value `x` in this scope","exit_code":101,"duration_ms":9120,"started_at":1796775520}]"#
         let listed = tmux("ok", 0, 6, sessions)
         let failed = tmux("ok", 1, 5, "", "unknown command: no-such-command\n")
         let timedOut = tmux("timed_out", nil, 30000, "", "")
