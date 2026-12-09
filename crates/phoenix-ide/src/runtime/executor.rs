@@ -2704,6 +2704,8 @@ where
     /// Credential helper for recovery settlement (REQ-BED-030).
     /// When the state is `AwaitingRecovery`, the select loop awaits `settled.notified()`.
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
+    /// Probe of the pinned access plan, consulted when the helper fails.
+    connectivity_checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
     agent_config: phoenix_agents::AgentConfig,
     spawn_catalog: Option<super::agent_execution::SpawnCatalog>,
     spawn_parent_parallel_work_qualified: Option<bool>,
@@ -2904,6 +2906,7 @@ where
             direct_turn_cancellation_initiated: false,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
+            connectivity_checker: None,
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
             spawn_parent_parallel_work_qualified: None,
@@ -3012,6 +3015,14 @@ where
         helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     ) -> Self {
         self.credential_helper = helper;
+        self
+    }
+
+    pub fn with_connectivity_checker(
+        mut self,
+        checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
+    ) -> Self {
+        self.connectivity_checker = checker;
         self
     }
 
@@ -3442,6 +3453,7 @@ where
                 if let Err(error) = self
                     .process_startup_event(Event::CredentialHelperFailed {
                         message: "Credential helper not available after restart".to_string(),
+                        cause: crate::state_machine::event::CredentialFailureCause::HelperFailed,
                     })
                     .await
                 {
@@ -3890,16 +3902,48 @@ where
                 Event::CredentialBecameAvailable {
                     observed_at: Utc::now(),
                 }
+            } else if status == phoenix_llm::credential_helper::CredentialStatus::Running {
+                // Another request started a run after this wake-up; keep waiting.
+                return Ok(());
             } else {
                 tracing::info!(
                     ?status,
                     "Credential helper settled without valid credential"
                 );
-                Event::CredentialHelperFailed {
-                    message: "Authentication failed — click Retry to try again".to_string(),
-                }
+                self.credential_failure_event(status).await
             };
         Box::pin(self.process_event_with_authority(event, authority)).await
+    }
+
+    /// `CredentialHelperFailed` for a helper that settled with `status`,
+    /// naming the access plan's probe when it is unreachable.
+    async fn credential_failure_event(
+        &self,
+        status: phoenix_llm::credential_helper::CredentialStatus,
+    ) -> Event {
+        use crate::state_machine::event::CredentialFailureCause;
+        if status == phoenix_llm::credential_helper::CredentialStatus::Failed {
+            if let Some(checker) = &self.connectivity_checker {
+                if let phoenix_llm::ProbeOutcome::Unreachable(failure) = checker
+                    .check(phoenix_llm::CheckFreshness::ReuseRecent)
+                    .await
+                {
+                    tracing::info!(
+                        target = failure.target(),
+                        reason = failure.reason().category(),
+                        "Credential helper failed and access plan probe is unreachable"
+                    );
+                    return Event::CredentialHelperFailed {
+                        message: checker.user_message(&failure),
+                        cause: CredentialFailureCause::ConnectivityUnavailable,
+                    };
+                }
+            }
+        }
+        Event::CredentialHelperFailed {
+            message: "Authentication failed — click Retry to try again".to_string(),
+            cause: CredentialFailureCause::HelperFailed,
+        }
     }
 
     /// Broadcast `ConversationBecameTerminal`.
@@ -14684,6 +14728,9 @@ fn llm_error_to_db_error(kind: phoenix_llm::LlmErrorKind) -> crate::db::ErrorKin
         phoenix_llm::LlmErrorKind::OutputTokensExhausted => {
             crate::db::ErrorKind::OutputTokensExhausted
         }
+        phoenix_llm::LlmErrorKind::ConnectivityUnavailable => {
+            crate::db::ErrorKind::ConnectivityUnavailable
+        }
     }
 }
 
@@ -14774,6 +14821,9 @@ fn llm_error_to_outcome(
             message: error.message,
         },
         LlmErrorKind::OutputTokensExhausted => LlmOutcome::OutputTokensExhausted {
+            message: error.message,
+        },
+        LlmErrorKind::ConnectivityUnavailable => LlmOutcome::ConnectivityUnavailable {
             message: error.message,
         },
     }
@@ -15047,6 +15097,10 @@ mod error_mapping_tests {
             crate::db::ErrorKind::ContentFilter
         );
         assert_eq!(
+            llm_error_to_db_error(LlmErrorKind::ConnectivityUnavailable),
+            crate::db::ErrorKind::ConnectivityUnavailable
+        );
+        assert_eq!(
             llm_error_to_db_error(LlmErrorKind::ContextWindowExceeded),
             crate::db::ErrorKind::ContextExhausted
         );
@@ -15137,6 +15191,11 @@ mod error_mapping_tests {
             (
                 LlmErrorKind::InvalidRequest,
                 crate::db::ErrorKind::InvalidRequest,
+                true,
+            ),
+            (
+                LlmErrorKind::ConnectivityUnavailable,
+                crate::db::ErrorKind::ConnectivityUnavailable,
                 true,
             ),
         ] {
@@ -33562,6 +33621,309 @@ mod retry_timer_epoch_tests {
                 ..
             }
         ));
+    }
+
+    fn command_probe_checker(command: &str) -> Arc<phoenix_llm::ConnectivityChecker> {
+        let toml = format!(
+            "[access.gateway]\nauth = {{ kind = \"env\", var = \"GW_KEY\" }}\n\
+             endpoints = {{ anthropic = \"https://gw.example.test/v1/messages\" }}\n\
+             connectivity_probe = {{ kind = \"command\", command = \"{command}\", \
+             message = \"Connect to the VPN\" }}\n"
+        );
+        phoenix_llm::ModelRegistry::for_test_declared(&toml, &[("GW_KEY", "k")])
+            .connectivity_checker_for_plan("gateway")
+            .expect("gateway declares a probe")
+    }
+
+    #[tokio::test]
+    async fn credential_helper_failure_with_unreachable_probe_is_connectivity_error() {
+        let helper =
+            phoenix_llm::CredentialHelper::new("exit 1".to_string(), Duration::from_secs(60));
+        let stream = Arc::clone(&helper).run_and_stream().await;
+        let _events: Vec<_> = tokio_stream::StreamExt::collect(stream).await;
+        helper.wait_for_settlement().await;
+
+        for (probe, expected_kind) in [
+            ("exit 3", crate::db::ErrorKind::ConnectivityUnavailable),
+            ("true", crate::db::ErrorKind::Auth),
+        ] {
+            let mut rt = runtime_requesting()
+                .with_credential_helper(Some(Arc::clone(&helper)))
+                .with_connectivity_checker(Some(command_probe_checker(probe)));
+            rt.state = ConvState::AwaitingRecovery {
+                message: "Waiting for authentication".into(),
+                error_kind: crate::db::ErrorKind::Auth,
+                recovery_kind: phoenix_core::domain::sm_state::RecoveryKind::Credential,
+                resume: phoenix_core::domain::sm_state::RecoveryResumeTarget::ConversationTurn,
+            };
+
+            rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+                .await
+                .unwrap();
+
+            match &rt.state {
+                ConvState::Error {
+                    error_kind,
+                    message,
+                    ..
+                } => {
+                    assert_eq!(*error_kind, expected_kind, "probe {probe}");
+                    if expected_kind == crate::db::ErrorKind::ConnectivityUnavailable {
+                        assert!(message.contains("Connect to the VPN"), "{message}");
+                    }
+                }
+                other => panic!("probe {probe}: expected Error, got {other:?}"),
+            }
+        }
+    }
+
+    /// Credential helper printing `tok-N` for its Nth run, already holding `tok-1`.
+    async fn primed_counting_helper(dir: &std::path::Path) -> Arc<phoenix_llm::CredentialHelper> {
+        use phoenix_llm::CredentialSource;
+        let counter = dir.join("runs");
+        let helper = phoenix_llm::CredentialHelper::new(
+            format!(
+                "n=$(cat '{0}' 2>/dev/null || echo 0); n=$((n+1)); echo $n > '{0}'; printf 'tok-%s\\n' $n",
+                counter.display()
+            ),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(helper.get().await, None);
+        helper.wait_for_settlement().await;
+        assert_eq!(helper.get().await.as_deref(), Some("tok-1"));
+        helper
+    }
+
+    struct ServiceClient(Arc<dyn phoenix_llm::LlmService>);
+
+    #[async_trait::async_trait]
+    impl LlmClient for ServiceClient {
+        fn freeze_for_request(
+            self: Arc<Self>,
+        ) -> Result<Arc<dyn LlmClient>, phoenix_llm::LlmError> {
+            Ok(self)
+        }
+        fn model_id(&self) -> &'static str {
+            "test-model"
+        }
+        async fn complete(
+            &self,
+            request: &LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.0.complete(request).await
+        }
+        async fn complete_streaming(
+            &self,
+            request: &LlmRequest,
+            chunk_tx: &mpsc::Sender<phoenix_llm::TokenChunk>,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.0.complete_streaming(request, chunk_tx).await
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn helper_stream_rejection_recovers_through_awaiting_recovery() {
+        use axum::{http::HeaderMap, http::StatusCode, routing::post, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+
+        let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&keys);
+        let app = Router::new().route(
+            "/messages",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let key = headers
+                        .get("x-api-key")
+                        .map(|v| v.to_str().unwrap().to_owned())
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(key.clone());
+                    if key == "tok-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [("content-type", "application/json")],
+                            r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#.to_string(),
+                        );
+                    }
+                    let events = [
+                        ("message_start", r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5","usage":{"input_tokens":3}}}"#),
+                        ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+                        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#),
+                        ("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+                        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#),
+                        ("message_stop", r#"{"type":"message_stop"}"#),
+                    ];
+                    let body = events.iter().fold(String::new(), |mut body, (event, data)| {
+                        use std::fmt::Write as _;
+                        let _ = write!(body, "event: {event}\ndata: {data}\n\n");
+                        body
+                    });
+                    (StatusCode::OK, [("content-type", "text/event-stream")], body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/messages", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let spec = phoenix_llm::all_models()
+            .into_iter()
+            .find(|spec| spec.id == "claude-sonnet-5-5")
+            .unwrap();
+        let service = phoenix_llm::LlmServiceImpl::new(
+            spec,
+            phoenix_llm::LlmAuth::new(
+                Arc::clone(&helper) as Arc<dyn phoenix_llm::CredentialSource>,
+                phoenix_llm::AuthStyle::ApiKey,
+            ),
+            Some(url),
+            None,
+            None,
+            vec![],
+            std::collections::BTreeMap::new(),
+        );
+        let storage = Arc::new(InMemoryStorage::new());
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let mut rt = ConversationRuntime::new(
+            ConvContext::new(
+                "conv-helper-recovery",
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                Some("anthropic".into()),
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            storage,
+            Arc::new(ServiceClient(Arc::new(service))),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            mpsc::channel::<Event>(1).0,
+            SseBroadcaster::new(16, 0),
+        )
+        .with_credential_helper(Some(Arc::clone(&helper)));
+
+        rt.execute_effect(Effect::RequestLlm).await.unwrap();
+        let (generation, outcome) =
+            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            LlmOutcome::AuthError {
+                recovery_in_progress: true,
+                ..
+            }
+        ));
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+        assert!(
+            matches!(rt.state, ConvState::AwaitingRecovery { .. }),
+            "state was {:?}",
+            rt.state
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+            .await
+            .unwrap();
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(matches!(rt.state, ConvState::LlmRequesting { .. }));
+
+        let (generation, outcome) =
+            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(outcome, LlmOutcome::Response { .. }),
+            "outcome was {outcome:?}"
+        );
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+        assert!(
+            matches!(rt.state, ConvState::Idle),
+            "state was {:?}",
+            rt.state
+        );
+        assert_eq!(*keys.lock().unwrap(), vec!["tok-1", "tok-2"]);
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn awaiting_recovery_with_newer_cached_token_resumes_without_waiting() {
+        use phoenix_llm::CredentialSource;
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        // Another request already refreshed: tok-2 is cached.
+        helper.on_rejected("tok-1").await;
+        helper.wait_for_settlement().await;
+        // This request's late rejection of tok-1 keeps tok-2.
+        assert_eq!(
+            helper.on_rejected("tok-1").await,
+            phoenix_llm::RejectionRecovery::AwaitSettlement
+        );
+
+        let mut rt = runtime_requesting().with_credential_helper(Some(Arc::clone(&helper)));
+        rt.process_outcome(EffectOutcome::Llm(LlmOutcome::AuthError {
+            message: "refreshing".into(),
+            recovery_in_progress: true,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+
+        tokio::time::timeout(Duration::from_millis(100), helper.wait_for_settlement())
+            .await
+            .expect("a cached newer token must not block settlement");
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(matches!(rt.state, ConvState::LlmRequesting { attempt: 1 }));
+        assert_eq!(helper.get().await.as_deref(), Some("tok-2"));
+        if let Some(task) = rt.llm_task_handle.take() {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn settlement_while_another_run_is_in_progress_keeps_waiting() {
+        use phoenix_llm::CredentialSource;
+        let helper = phoenix_llm::CredentialHelper::new(
+            "sleep 5; printf 'tok\\n'".to_string(),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(helper.get().await, None);
+        assert!(helper.is_recovering().await);
+
+        let mut rt = runtime_requesting().with_credential_helper(Some(Arc::clone(&helper)));
+        rt.process_outcome(EffectOutcome::Llm(LlmOutcome::AuthError {
+            message: "refreshing".into(),
+            recovery_in_progress: true,
+        }))
+        .await
+        .unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+
+        // A wake-up that finds the helper running again must not fail the turn.
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(
+            matches!(rt.state, ConvState::AwaitingRecovery { .. }),
+            "state was {:?}",
+            rt.state
+        );
     }
 
     #[tokio::test]

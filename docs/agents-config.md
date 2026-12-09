@@ -104,7 +104,7 @@ are rejected, and no field can hold a secret.
 
 | Field | Meaning |
 | --- | --- |
-| `auth` (required) | `{ kind = "codex_oauth" }`: Phoenix's Codex login; at most one plan; built-in OpenAI Responses models only; no `endpoints`, `models_url`, `names` or `request_tags`. `{ kind = "env", var, header? }`: key read from that environment variable at startup; if it is unset the plan is unavailable and its status names the variable. `{ kind = "helper", command, ttl_ms?, header? }`: credential helper, same contract as `api_key_helper`, `ttl_ms` defaults to 7200000; plans with the same command and TTL share one helper run. |
+| `auth` (required) | `{ kind = "codex_oauth" }`: Phoenix's Codex login; at most one plan; built-in OpenAI Responses models only; no `endpoints`, `models_url`, `names` or `request_tags`. `{ kind = "env", var, header? }`: key read from that environment variable at startup; if it is unset the plan is unavailable and its status names the variable. `{ kind = "helper", command, ttl_ms?, header? }`: credential helper, same contract as `api_key_helper`, `ttl_ms` defaults to 7200000; plans with the same command and TTL share one helper run. Each run is stopped after 15 minutes. If the provider rejects the helper's token, Phoenix reruns the helper once and retries the request; if the new token is rejected too, the turn stops with an auth error. |
 | `header` (in `auth`) | `"api_key"` (default) sends `x-api-key` to Anthropic and `Authorization: Bearer` to OpenAI protocols; `"bearer"` sends `Authorization: Bearer` everywhere. |
 | `endpoints` | Exact URLs keyed by `anthropic`, `openai_responses`, `openai_chat_completions`, used as-is. Required (at least one) for `env` and `helper` plans; there are no implied provider URLs. A plan serves a model only if it has an endpoint for that model's protocol. An official provider URL behaves exactly like direct provider access. |
 | `models_url` | Optional model-listing URL (see Model listing). |
@@ -112,6 +112,58 @@ are rejected, and no field can hold a secret.
 | `names` | Request-name translation: `strip_prefix`, `add_prefix` (a string, or a table keyed by protocol) and `overrides` (model ID → exact request name). An override wins; otherwise the catalog name has the prefix stripped, then added unless already present. `codex_oauth` always sends the catalog name. |
 | `include`, `exclude` | Model-ID patterns, `*` matches any run of characters. Default `include` is every model whose protocol has an endpoint on the plan; `exclude` applies after. An exact entry naming an unknown model is an error. |
 | `max_output_caps` | Model ID → positive cap, at most the catalog maximum. The route's output limit is the smaller of the two. |
+| `connectivity_probe` | Optional check Phoenix runs after a network error or helper failure on this plan, to tell "the network is down" apart from other failures (see Connectivity probe). Allowed on every auth kind. |
+
+### Connectivity probe
+
+A plan reached through a VPN or other private network fails with a vague
+connection or sign-in error when that network is down. A `connectivity_probe`
+tells Phoenix how to check whether the plan is reachable:
+
+```toml
+[access.gateway.connectivity_probe]
+kind = "http"
+url = "https://gateway.internal.example.com/health"
+timeout_ms = 3000
+message = "VPN appears disconnected. Connect the VPN, then retry."
+
+# or:  kind = "tcp",     address = "gateway.internal.example.com:443"
+# or:  kind = "command", command = "vpn-cli status --connected"
+```
+
+The inline form works too:
+`connectivity_probe = { kind = "command", command = "vpn-cli status --connected" }`.
+
+| Field | Meaning |
+| --- | --- |
+| `kind` (required) | `"http"`: a plain `GET` to `url`; any HTTP response means reachable. `"tcp"`: connect to `address` (every resolved address is tried at once). `"command"`: run `command` with `sh -c`; exit 0 means reachable. |
+| `url` (`http`) | `http` or `https` URL with a host; `user:password@` is rejected. Redirects are not followed and the body is not read. |
+| `expect_status` (`http`, optional) | Non-empty list of status codes (100–599) that count as reachable, e.g. `[200, 204]`. |
+| `address` (`tcp`) | `host:port` or `[ipv6]:port`. |
+| `command` (`command`) | Shell command; stdin is closed and its output is discarded. |
+| `timeout_ms` (optional) | 100–10000, default 3000. A check that times out counts as unreachable; a timed-out command is killed. |
+| `message` (optional) | Up to 500 characters, shown when the plan is unreachable. Default: `Access plan '<name>' can't be reached. Check your network or VPN connection, then retry.` |
+
+The probe never sends the plan's credential, `headers` or `request_tags`, and
+logs and messages show only `scheme://host[:port]`, `host:port` or the word
+`command`. Phoenix runs it only after a request on the plan fails with a network
+error, after the plan's helper fails, or when you click "Check connection &
+retry"; never at startup or before a request. Checks of the same probe share
+one run, and checks triggered by failures reuse a result for 5 seconds.
+
+When the probe reports the plan unreachable, the turn stops with "Can't reach
+access plan" and your message instead of retrying. The banner checks again
+every 5 seconds for up to 10 minutes and continues the conversation once the
+plan is reachable (right away if the window has focus, otherwise when you
+return to it); you can also retry, dismiss or switch plans. A sign-in panel
+whose helper failed for the same reason shows the message and does not rerun
+the helper.
+
+Troubleshooting: if a plan keeps showing "Can't reach access plan" while the
+network is up, run the probe by hand (`curl -sS -o /dev/null <url>`, `nc -z host
+port`, or the command followed by `echo $?`). A probe that is wrong only adds a
+misleading message; removing it restores the plain network error and its
+automatic retries.
 
 ### Routing
 
@@ -209,7 +261,7 @@ or default model in the same file using an optional `[llm]` table:
 version = 1
 
 [llm]
-api_key_helper = "my-auth-helper token"
+api_key_helper = "my-auth-helper token"  # runs are stopped after 15 minutes
 api_key_helper_ttl_ms = 7200000
 auth_header = "bearer" # "bearer" or "api_key"
 default_model = "google/gemini-4-neon"

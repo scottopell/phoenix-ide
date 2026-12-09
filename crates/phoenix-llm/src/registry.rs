@@ -33,10 +33,8 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     /// Invalidate any cached value (e.g. after a 401).
     /// Returns `true` if there was a cached value to invalidate (i.e. a retry is worthwhile).
     async fn invalidate(&self) -> bool;
-    /// Invalidate the credential used by a request rejected by the provider.
-    async fn invalidate_rejected(&self, _rejected: &str) -> bool {
-        self.invalidate().await
-    }
+    /// React to the provider rejecting `rejected`, the credential a request carried.
+    async fn on_rejected(&self, rejected: &str) -> RejectionRecovery;
     /// Optional source-specific hint to surface on auth failures, used by
     /// `LlmAuth::resolve()` to enrich the generic "credential unavailable"
     /// message with actionable recovery guidance (e.g. "sign in with Codex from Phoenix").
@@ -45,6 +43,28 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     async fn last_error_hint(&self) -> Option<String> {
         None
     }
+}
+
+/// What a caller may do after the provider rejected a request's credential.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionRecovery {
+    /// Surface the error: nothing can refresh the credential automatically.
+    Terminal(RejectionTerminal),
+    /// The cached credential was cleared; resolving again yields a fresh one now.
+    RetryNow,
+    /// A refresh is running or a newer credential is cached; wait for the
+    /// source to settle, then retry.
+    AwaitSettlement,
+}
+
+/// Why a rejected credential cannot be recovered automatically.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RejectionTerminal {
+    /// The source has no automatic refresh for this rejection.
+    NotRefreshable,
+    /// The rejected credential was itself obtained by a refresh after an
+    /// earlier rejection; refreshing again could loop.
+    RefreshedCredentialRejected,
 }
 
 /// A static credential string that never changes.
@@ -71,6 +91,9 @@ impl CredentialSource for StaticCredential {
     }
     async fn invalidate(&self) -> bool {
         false // Static credentials can't be invalidated — retry won't help
+    }
+    async fn on_rejected(&self, _rejected: &str) -> RejectionRecovery {
+        RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
     }
 }
 
@@ -123,8 +146,8 @@ impl LlmAuth {
         Err(err)
     }
 
-    pub(crate) async fn invalidate_rejected(&self, rejected: &ResolvedAuth) -> bool {
-        self.source.invalidate_rejected(&rejected.credential).await
+    pub(crate) async fn on_rejected(&self, rejected: &ResolvedAuth) -> RejectionRecovery {
+        self.source.on_rejected(&rejected.credential).await
     }
 
     #[cfg(test)]
@@ -340,6 +363,9 @@ pub struct LlmConfig {
     pub access: Option<super::DeclaredAccess>,
     /// Declared provider plans' startup-resolved credentials.
     pub plan_credentials: BTreeMap<AccessPlanName, PlanCredential>,
+    /// Connectivity checkers of declared plans with a `connectivity_probe`;
+    /// plans with equal probes share one run.
+    pub plan_probes: BTreeMap<AccessPlanName, Arc<crate::ConnectivityChecker>>,
 }
 
 impl std::fmt::Debug for LlmConfig {
@@ -373,6 +399,7 @@ impl std::fmt::Debug for LlmConfig {
             .field("runtime_env", &self.runtime_env)
             .field("access", &self.access)
             .field("plan_credentials", &self.plan_credentials)
+            .field("plan_probes", &self.plan_probes)
             .finish()
     }
 }
@@ -399,6 +426,7 @@ impl Clone for LlmConfig {
             runtime_env: self.runtime_env.clone(),
             access: self.access.clone(),
             plan_credentials: self.plan_credentials.clone(),
+            plan_probes: self.plan_probes.clone(),
         }
     }
 }
@@ -425,6 +453,7 @@ impl Default for LlmConfig {
             runtime_env: Arc::new(PhoenixRuntimeEnvironment::detect()),
             access: None,
             plan_credentials: BTreeMap::new(),
+            plan_probes: BTreeMap::new(),
         }
     }
 }
@@ -608,6 +637,9 @@ impl LlmConfig {
             plan_credentials: access.as_ref().map_or_else(BTreeMap::new, |access| {
                 resolve_plan_credentials(access, |name| std::env::var(name).ok())
             }),
+            plan_probes: access
+                .as_ref()
+                .map_or_else(BTreeMap::new, crate::connectivity::build_plan_checkers),
             access,
         }
     }
@@ -1128,6 +1160,7 @@ impl ModelRegistry {
                         &bound,
                         plan_headers(plan),
                         Some(plan.name().clone()),
+                        config.plan_probes.get(plan.name()).map(Arc::clone),
                     ),
                 )
             })
@@ -1191,7 +1224,7 @@ impl ModelRegistry {
                 ModelBackend::OpenAIResponses => (None, base, None),
                 ModelBackend::OpenAIChatCompletions | ModelBackend::Mock => (None, None, base),
             };
-            let service = LlmServiceImpl::new(
+            let mut service = LlmServiceImpl::new(
                 spec.clone(),
                 LlmAuth::new(Arc::clone(&source), style),
                 anthropic,
@@ -1202,6 +1235,9 @@ impl ModelRegistry {
             )
             .with_request_name(plan.request_name(spec))
             .with_declared_access_plan(plan.name().clone());
+            if let Some(checker) = config.plan_probes.get(plan.name()) {
+                service = service.with_connectivity_checker(Arc::clone(checker));
+            }
             let service: Arc<dyn LlmService> = Arc::new(LoggingService::new(
                 Arc::new(service),
                 spec.backend.header_value(),
@@ -1277,6 +1313,15 @@ impl ModelRegistry {
             });
         }
         out
+    }
+
+    /// Connectivity checker of declared plan `plan`, if it has a probe.
+    #[must_use]
+    pub fn connectivity_checker_for_plan(
+        &self,
+        plan: &str,
+    ) -> Option<Arc<crate::ConnectivityChecker>> {
+        self.config.plan_probes.get(plan).map(Arc::clone)
     }
 
     /// Credential helper used by `plan`, if any.
@@ -1522,6 +1567,7 @@ impl ModelRegistry {
                 &Arc::new(bound_cred),
                 config.custom_headers.clone(),
                 None,
+                None,
             ));
         }
 
@@ -1533,6 +1579,7 @@ impl ModelRegistry {
         bound_cred: &Arc<AccountBoundCodexCredential>,
         headers: Vec<(String, String)>,
         declared_plan: Option<AccessPlanName>,
+        connectivity_checker: Option<Arc<crate::ConnectivityChecker>>,
     ) -> Arc<dyn LlmService> {
         let auth = LlmAuth::new(
             Arc::clone(bound_cred) as Arc<dyn CredentialSource>,
@@ -1546,6 +1593,9 @@ impl ModelRegistry {
         );
         if let Some(plan) = declared_plan {
             service = service.with_declared_access_plan(plan);
+        }
+        if let Some(checker) = connectivity_checker {
+            service = service.with_connectivity_checker(checker);
         }
         Arc::new(LoggingService::new(
             Arc::new(service),
@@ -2137,6 +2187,7 @@ impl ModelRegistry {
                     .find(|(key, _)| *key == name)
                     .map(|(_, value)| (*value).to_owned())
             }),
+            plan_probes: crate::connectivity::build_plan_checkers(&access),
             access: Some(access),
             ..LlmConfig::default()
         };
@@ -2468,12 +2519,14 @@ impl ModelRegistry {
                         &bound_cred,
                         self.config.custom_headers.clone(),
                         None,
+                        None,
                     ),
                     Some(plan) => Self::codex_service(
                         &spec,
                         &bound_cred,
                         plan_headers(plan),
                         Some(plan.name().clone()),
+                        self.config.plan_probes.get(plan.name()).map(Arc::clone),
                     ),
                 };
                 new_codex_services.insert(spec.id.clone(), service);

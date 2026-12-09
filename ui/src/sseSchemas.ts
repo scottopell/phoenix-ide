@@ -406,6 +406,7 @@ const ERROR_KIND_OPTIONS = [
   'output_tokens_exhausted',
   'turn_limit_exhausted',
   'content_filter',
+  'connectivity_unavailable',
 ] as const satisfies readonly WireErrorKind[];
 
 const ErrorPresentationSchema = v.looseObject({

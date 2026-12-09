@@ -402,9 +402,10 @@ WHEN continuation-summary generation exhausts its applicable automatic retry pol
 THE SYSTEM SHALL transition to `RecoverableContinuationFailure`
 AND preserve the continuation operation identity and inputs
 
-WHEN a recoverable LLM-backed operation fails with an auth error while credential recovery is in progress
+WHEN a recoverable LLM-backed operation fails with an auth error while credential recovery is pending (the credential helper is running, including a refresh it started for the rejected credential under REQ-CREDHELPER-007, or it already caches a credential newer than the rejected one)
 THE SYSTEM SHALL transition to awaiting recovery
 AND SHALL carry a typed resume target for the suspended operation
+AND SHALL resume at once when a newer credential is already cached
 
 WHEN credential recovery succeeds from awaiting recovery
 THE SYSTEM SHALL resume the operation identified by the typed resume target
@@ -419,6 +420,11 @@ THE SYSTEM SHALL transition to a user-retryable continuation failure state
 AND SHALL preserve the continuation operation identity for an explicit retry
 AND SHALL NOT fabricate continuation summaries or persist auth failure copy as continuation content
 
+WHEN credential recovery fails from awaiting recovery
+THE SYSTEM SHALL record the failure's cause
+AND SHALL use `connectivity_unavailable` as the terminal error kind when the cause is that the access plan's connectivity probe reports the plan unreachable (REQ-CREDHELPER-010), and otherwise the auth error kind recorded when recovery began
+AND SHALL apply that error kind for every resume target: conversation turn, continuation summary, and selected-model overload retry
+
 WHEN continuation-summary generation fails without a durable summary commit
 THE SYSTEM SHALL transition to a user-retryable continuation failure state
 AND SHALL preserve the continuation operation identity and retry context for an explicit retry
@@ -426,6 +432,11 @@ AND SHALL preserve the continuation operation identity and retry context for an 
 WHEN an in-flight conversation-turn LLM request fails with non-retryable error (4xx other than recoverable auth)
 THE SYSTEM SHALL transition to error state immediately
 AND display specific error message
+
+WHEN an in-flight conversation-turn or continuation-summary request fails with `connectivity_unavailable` (REQ-LLM-019)
+THE SYSTEM SHALL NOT retry it automatically
+AND SHALL transition to error state, or to `RecoverableContinuationFailure` for continuation-summary generation
+AND SHALL treat the error as user-resumable
 
 WHEN user sends a message while in an error state whose typed policy is user-resumable
 THE SYSTEM SHALL transition to awaiting LLM

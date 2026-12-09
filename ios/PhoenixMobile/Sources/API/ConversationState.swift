@@ -16,13 +16,14 @@ enum ConversationErrorKind: String, Equatable {
     case contextExhausted = "context_exhausted"
     case turnLimitExhausted = "turn_limit_exhausted"
     case contentFilter = "content_filter"
+    case connectivityUnavailable = "connectivity_unavailable"
     case unknown
 
     var isUserResumable: Bool {
         switch self {
         case .auth, .rateLimit, .usageLimitReached, .network,
              .promptRejected, .invalidRequest, .invalidResponse, .serverError,
-             .serverOverloaded, .timedOut:
+             .serverOverloaded, .timedOut, .connectivityUnavailable:
             return true
         case .cancelled, .subAgentError, .contextExhausted,
              .turnLimitExhausted, .contentFilter, .unknown:

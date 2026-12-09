@@ -14,7 +14,7 @@
 //! - Backend URL: `https://chatgpt.com/backend-api/codex/responses`
 //! - Per-request header: `chatgpt-account-id: <account_id>`
 
-use crate::registry::CredentialSource;
+use crate::registry::{CredentialSource, RejectionRecovery, RejectionTerminal};
 use base64::Engine;
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
 use serde::{Deserialize, Serialize};
@@ -405,19 +405,21 @@ impl CredentialSource for AccountBoundCodexCredential {
         false
     }
 
-    async fn invalidate_rejected(&self, rejected: &str) -> bool {
+    async fn on_rejected(&self, rejected: &str) -> RejectionRecovery {
+        const TERMINAL: RejectionRecovery =
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable);
         let mut state = self.source.inner.lock().await;
         if self.source.account_id().as_deref() != Some(self.account_id.as_str()) {
-            return false;
+            return TERMINAL;
         }
         let Some(cached) = state
             .cached
             .take_if(|cached| cached.access_token == rejected)
         else {
-            return false;
+            return TERMINAL;
         };
         state.force_refresh = Some(ForceRefresh::RejectedToken(cached.access_token));
-        true
+        RejectionRecovery::RetryNow
     }
 
     async fn last_error_hint(&self) -> Option<String> {
@@ -712,6 +714,14 @@ impl CredentialSource for CodexCredential {
         had_cache || !was_already_forced
     }
 
+    async fn on_rejected(&self, _rejected: &str) -> RejectionRecovery {
+        if self.invalidate().await {
+            RejectionRecovery::RetryNow
+        } else {
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+        }
+    }
+
     async fn last_error_hint(&self) -> Option<String> {
         self.last_error.lock().ok().and_then(|g| g.clone())
     }
@@ -889,7 +899,10 @@ mod tests {
             bound.source.get().await.as_deref(),
             Some(second_jwt.as_str())
         );
-        assert!(!bound.invalidate_rejected(&first_jwt).await);
+        assert_eq!(
+            bound.on_rejected(&first_jwt).await,
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+        );
         assert_eq!(bound.account_id(), "account-a");
     }
 
@@ -919,7 +932,10 @@ mod tests {
             AccountBoundCodexCredential::new(Arc::clone(&source), "account-a".into()).unwrap();
 
         assert_eq!(bound.get().await.as_deref(), Some(bearer.as_str()));
-        assert!(bound.invalidate_rejected(&bearer).await);
+        assert_eq!(
+            bound.on_rejected(&bearer).await,
+            RejectionRecovery::RetryNow
+        );
         assert!(bound.get().await.is_none());
         assert!(matches!(
             source.fetch(Some("account-a")).await,
@@ -929,10 +945,16 @@ mod tests {
         let renewed = fake_jwt(now_unix() + 7200);
         write_token(&renewed, "account-a");
         assert_eq!(bound.get().await.as_deref(), Some(renewed.as_str()));
-        assert!(!bound.invalidate_rejected(&bearer).await);
+        assert_eq!(
+            bound.on_rejected(&bearer).await,
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+        );
         assert_eq!(bound.get().await.as_deref(), Some(renewed.as_str()));
 
-        assert!(bound.invalidate_rejected(&renewed).await);
+        assert_eq!(
+            bound.on_rejected(&renewed).await,
+            RejectionRecovery::RetryNow
+        );
         let other = fake_jwt(now_unix() + 10_800);
         write_token(&other, "account-b");
         assert!(matches!(

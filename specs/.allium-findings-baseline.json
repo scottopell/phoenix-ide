@@ -112,7 +112,8 @@
       "trigger": "CredentialHelperFailed",
       "listening_rules": [
         "ContinuationRecoveryFailed",
-        "ConversationTurnRecoveryFailed"
+        "ConversationTurnRecoveryFailed",
+        "OverloadRecoveryFailed"
       ]
     },
     {

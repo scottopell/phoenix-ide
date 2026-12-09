@@ -13,7 +13,8 @@
 
 use super::effect::{compute_bash_display_data, CheckpointData, QuestionSettlement};
 use super::event::{
-    CancelCause, CoreEvent, ParentEvent, ParentOnlyEvent, SubAgentEvent, SubAgentOnlyEvent,
+    CancelCause, CoreEvent, CredentialFailureCause, ParentEvent, ParentOnlyEvent, SubAgentEvent,
+    SubAgentOnlyEvent,
 };
 use super::outcome::{EffectOutcome, InvalidOutcome, LlmOutcome, PersistOutcome, ToolExecOutcome};
 use super::state::{
@@ -273,7 +274,8 @@ fn error_kind_to_attempt_reason(kind: &ErrorKind) -> LlmAttemptReason {
         | ErrorKind::PlannedContextPressure
         | ErrorKind::OutputTokensExhausted
         | ErrorKind::TurnLimitExhausted
-        | ErrorKind::ContentFilter => {
+        | ErrorKind::ContentFilter
+        | ErrorKind::ConnectivityUnavailable => {
             tracing::error!(
                 ?kind,
                 "error_kind_to_attempt_reason reached with a non-retryable kind; \
@@ -2137,6 +2139,14 @@ fn overload_in_flight_state(retry: &ServerOverloadRetry) -> ConvState {
     }
 }
 
+/// Terminal error kind of a failed credential recovery.
+fn credential_failure_kind(stored: &ErrorKind, cause: CredentialFailureCause) -> ErrorKind {
+    match cause {
+        CredentialFailureCause::HelperFailed => stored.clone(),
+        CredentialFailureCause::ConnectivityUnavailable => ErrorKind::ConnectivityUnavailable,
+    }
+}
+
 #[allow(clippy::unnecessary_wraps)]
 fn overload_terminal(
     retry: &ServerOverloadRetry,
@@ -3086,9 +3096,14 @@ pub fn transition_parent(
                 resume: RecoveryResumeTarget::ServerOverloadRetry { retry },
                 ..
             },
-            ParentEvent::Parent(ParentOnlyEvent::CredentialHelperFailed { message }),
-        ) => overload_terminal(retry, message.clone(), error_kind.clone(), None)
-            .map(CoreTransitionResult::into_parent_result),
+            ParentEvent::Parent(ParentOnlyEvent::CredentialHelperFailed { message, cause }),
+        ) => overload_terminal(
+            retry,
+            message.clone(),
+            credential_failure_kind(error_kind, cause),
+            None,
+        )
+        .map(CoreTransitionResult::into_parent_result),
 
         (
             ParentState::AwaitingRecovery {
@@ -3096,12 +3111,12 @@ pub fn transition_parent(
                 resume: RecoveryResumeTarget::ContinuationSummary { request },
                 ..
             },
-            ParentEvent::Parent(ParentOnlyEvent::CredentialHelperFailed { message }),
+            ParentEvent::Parent(ParentOnlyEvent::CredentialHelperFailed { message, cause }),
         ) => Ok(ParentTransitionResult::new(ParentState::Core(
             CoreState::RecoverableContinuationFailure {
                 failure: RecoverableContinuationFailure {
                     request: request.clone(),
-                    error_kind: error_kind.clone(),
+                    error_kind: credential_failure_kind(error_kind, cause),
                     message: message.clone(),
                 },
             },
@@ -3111,11 +3126,11 @@ pub fn transition_parent(
 
         (
             ParentState::AwaitingRecovery { error_kind, .. },
-            ParentEvent::Parent(ParentOnlyEvent::CredentialHelperFailed { message }),
+            ParentEvent::Parent(ParentOnlyEvent::CredentialHelperFailed { message, cause }),
         ) => Ok(
             ParentTransitionResult::new(ParentState::Core(CoreState::Error {
                 message: message.clone(),
-                error_kind: error_kind.clone(),
+                error_kind: credential_failure_kind(error_kind, cause),
                 resets_at: None,
             }))
             .with_effect(Effect::PersistState)
@@ -4729,6 +4744,17 @@ pub fn llm_outcome_to_event(outcome: LlmOutcome, state: &ConvState) -> Event {
                 resets_at: None,
             }
         }
+        LlmOutcome::ConnectivityUnavailable { message } => {
+            let attempt = current_attempt(state);
+            Event::LlmError {
+                message,
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                attempt,
+                recovery_in_progress: false,
+                observed_at,
+                resets_at: None,
+            }
+        }
         LlmOutcome::Cancelled => {
             let attempt = current_attempt(state);
             Event::LlmError {
@@ -5025,6 +5051,9 @@ pub fn llm_error_to_db_error(
         }
         phoenix_core::domain::llm_error_kind::LlmErrorKind::OutputTokensExhausted => {
             ErrorKind::OutputTokensExhausted
+        }
+        phoenix_core::domain::llm_error_kind::LlmErrorKind::ConnectivityUnavailable => {
+            ErrorKind::ConnectivityUnavailable
         }
     }
 }
@@ -7315,6 +7344,99 @@ mod tests {
         )));
     }
 
+    fn credential_failure_recovery_state(resume: RecoveryResumeTarget) -> ConvState {
+        ConvState::AwaitingRecovery {
+            message: "Waiting for authentication".to_string(),
+            error_kind: ErrorKind::Auth,
+            recovery_kind: RecoveryKind::Credential,
+            resume,
+        }
+    }
+
+    fn credential_failure_resume_targets() -> Vec<RecoveryResumeTarget> {
+        let at = chrono::DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        vec![
+            RecoveryResumeTarget::ConversationTurn,
+            RecoveryResumeTarget::ContinuationSummary {
+                request: ContinuationSummaryRequest {
+                    operation_id: "continuation-auth-op".to_string(),
+                    rejected_tool_calls: vec![],
+                    attempt: 1,
+                },
+            },
+            RecoveryResumeTarget::ServerOverloadRetry {
+                retry: ServerOverloadRetry {
+                    target: ServerOverloadTarget::Ordinary,
+                    phase: ServerOverloadPhase::InFlight,
+                    attempt: 2,
+                    started_at: at,
+                    deadline_at: at + chrono::Duration::seconds(120),
+                    logical_request_id: "logical-request".to_string(),
+                    model_id: "test-model".to_string(),
+                },
+            },
+        ]
+    }
+
+    #[allow(clippy::wildcard_enum_match_arm)]
+    fn terminal_error_kind(state: &ConvState) -> (ErrorKind, String) {
+        match state {
+            ConvState::Error {
+                error_kind,
+                message,
+                ..
+            } => (error_kind.clone(), message.clone()),
+            ConvState::RecoverableContinuationFailure { failure } => {
+                (failure.error_kind.clone(), failure.message.clone())
+            }
+            other => panic!("expected a terminal failure state, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn credential_helper_failure_cause_selects_terminal_error_kind() {
+        let cases = [
+            (CredentialFailureCause::HelperFailed, ErrorKind::Auth),
+            (
+                CredentialFailureCause::ConnectivityUnavailable,
+                ErrorKind::ConnectivityUnavailable,
+            ),
+        ];
+        for resume in credential_failure_resume_targets() {
+            let expect_continuation_failure =
+                matches!(resume, RecoveryResumeTarget::ContinuationSummary { .. });
+            for (cause, expected_kind) in &cases {
+                let result = transition(
+                    &credential_failure_recovery_state(resume.clone()),
+                    &test_context(),
+                    Event::CredentialHelperFailed {
+                        message: "helper failed".to_string(),
+                        cause: *cause,
+                    },
+                )
+                .unwrap();
+                assert_eq!(
+                    matches!(
+                        result.new_state,
+                        ConvState::RecoverableContinuationFailure { .. }
+                    ),
+                    expect_continuation_failure,
+                    "resume {resume:?} cause {cause:?} gave {:?}",
+                    result.new_state
+                );
+                let (kind, message) = terminal_error_kind(&result.new_state);
+                assert_eq!(kind, *expected_kind, "resume {resume:?} cause {cause:?}");
+                assert_eq!(message, "helper failed");
+                assert!(result
+                    .effects
+                    .iter()
+                    .any(|effect| matches!(effect, Effect::PersistState)));
+            }
+        }
+    }
+
     #[test]
     fn credential_failure_from_continuation_recovery_does_not_persist_fallback_summary() {
         let state = ConvState::AwaitingRecovery {
@@ -7335,6 +7457,7 @@ mod tests {
             &test_context(),
             Event::CredentialHelperFailed {
                 message: "sign-in failed".to_string(),
+                cause: CredentialFailureCause::HelperFailed,
             },
         )
         .unwrap();
@@ -7393,6 +7516,70 @@ mod tests {
             effect,
             Effect::NotifyContextExhausted { .. } | Effect::ContinuationCommit { .. }
         )));
+    }
+
+    #[test]
+    fn connectivity_unavailable_turn_failure_goes_straight_to_error_without_retry() {
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &test_context(),
+            Event::LlmError {
+                message: "Access plan 'gateway' can't be reached.".to_string(),
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                attempt: 1,
+                recovery_in_progress: false,
+                observed_at: chrono::Utc::now(),
+                resets_at: None,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            result.new_state,
+            ConvState::Error {
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                ..
+            }
+        ));
+        assert!(!result
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ScheduleRetry { .. })));
+        assert!(ErrorKind::ConnectivityUnavailable.is_user_resumable());
+    }
+
+    #[test]
+    fn connectivity_unavailable_continuation_failure_is_recoverable_without_retry() {
+        let result = transition(
+            &ConvState::AwaitingContinuation {
+                request: ContinuationSummaryRequest {
+                    operation_id: "connectivity-continuation-op".to_string(),
+                    rejected_tool_calls: vec![],
+                    attempt: 1,
+                },
+            },
+            &test_context(),
+            Event::LlmError {
+                message: "Access plan 'gateway' can't be reached.".to_string(),
+                error_kind: ErrorKind::ConnectivityUnavailable,
+                attempt: 1,
+                recovery_in_progress: false,
+                observed_at: chrono::Utc::now(),
+                resets_at: None,
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(
+            result.new_state,
+            ConvState::RecoverableContinuationFailure { failure }
+                if failure.request.operation_id == "connectivity-continuation-op"
+                    && failure.error_kind == ErrorKind::ConnectivityUnavailable
+        ));
+        assert!(!result
+            .effects
+            .iter()
+            .any(|effect| matches!(effect, Effect::ScheduleRetry { .. })));
     }
 
     #[test]

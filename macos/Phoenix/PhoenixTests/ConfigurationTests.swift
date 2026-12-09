@@ -2620,6 +2620,10 @@ final class ServerManagerHelpersTests: XCTestCase {
         [access.gateway.names]
         add_prefix = { anthropic = "anthropic/" }
 
+        [access.gateway.connectivity_probe]
+        kind = "command"
+        command = "vpn-cli status --connected"
+
         [routing.families]
         Google = ["gateway"]
         """
@@ -2648,6 +2652,7 @@ final class ServerManagerHelpersTests: XCTestCase {
         XCTAssertTrue(merged.contains("[access.gateway]\nauth = { kind = \"helper\", command = \"my-auth-helper token\", header = \"bearer\" }"))
         XCTAssertTrue(merged.contains("[access.gateway.endpoints]\nopenai_chat_completions = \"https://gateway.example.test/v1/chat/completions\""))
         XCTAssertTrue(merged.contains("[access.gateway.names]\nadd_prefix = { anthropic = \"anthropic/\" }"))
+        XCTAssertTrue(merged.contains("[access.gateway.connectivity_probe]\nkind = \"command\"\ncommand = \"vpn-cli status --connected\""))
         XCTAssertTrue(merged.contains("[routing.families]\nGoogle = [\"gateway\"]"))
         XCTAssertFalse(merged.contains("ddtool auth token"))
         XCTAssertTrue(merged.contains("[llm]\napi_key_helper = \"new-helper\""))

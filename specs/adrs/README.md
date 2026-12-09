@@ -89,6 +89,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [364](364_child-access-follows-the-delegating-conversation.md) | Child access follows the delegating conversation | Accepted | REQ-SA-012, REQ-BED-030, REQ-PROJ-WS-001, REQ-GR-007 |
 | [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md) | Prune superseded built-in models and qualify GPT-6.2 Sol for parallel Work | Accepted | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
 | [366](366_federated-watch-wait-events-use-a-negotiated-event-profile.md) | Federated watch wait events use a per-subscription event profile | Accepted | REQ-FED-009, REQ-FED-029, REQ-FED-030 |
+| [367](367_helper-plans-refresh-rejected-credentials-once-and-probes-diagnose-unreachable-plans.md) | Helper plans refresh a rejected credential once; connectivity probes diagnose unreachable plans | Accepted | REQ-CREDHELPER-004/007/009/010, REQ-LLM-006/015/018/019, REQ-BED-006 |
 | [315](315_task-approval-does-not-require-git.md) | Task approval does not require Git | Accepted | REQ-PROJ-003/004/006/012/018/033/036, REQ-BED-027/028, REQ-TAT-003, REQ-SG-012 |
 | [314](314_task-approval-offers-continue-or-compact-and-continue.md) | Task approval offers Continue or Compact and continue | Accepted | REQ-PROJ-004/006, REQ-BED-020/021/028, REQ-TAT-003 |
 | [345](345_ios-creates-through-product-creation.md) | iOS creates conversations through product creation | Accepted | REQ-IOS-009 |
@@ -556,3 +557,5 @@ The instance-owned Coordinator home supplies one bounded live workflow playbook,
 Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and exact GPT-6.2 Sol is the only parallel Work parent after a live overlapping-Work probe: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md), implementing REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
 
 Federated watches forward question and task-approval wait entry only on subscriptions created with the `terminal_and_waits_v2` event profile, while terminal-fact v1 endpoints and shapes stay unchanged for mixed-version peers: [366](366_federated-watch-wait-events-use-a-negotiated-event-profile.md), implementing REQ-FED-009, REQ-FED-029, and REQ-FED-030.
+
+A helper plan refreshes a rejected credential once through awaiting-recovery, bounds every helper run by 15 minutes, and an optional per-plan connectivity probe, run only after a failure, reports an unreachable plan as user-resumable `connectivity_unavailable` that the error banner re-checks and resumes: [367](367_helper-plans-refresh-rejected-credentials-once-and-probes-diagnose-unreachable-plans.md), implementing REQ-CREDHELPER-004/007/009/010, REQ-LLM-006/015/018/019, and REQ-BED-006.

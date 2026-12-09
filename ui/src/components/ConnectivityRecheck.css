@@ -1,0 +1,40 @@
+.connectivity-recheck {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.connectivity-recheck__status {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.connectivity-recheck__muted {
+  color: var(--text-muted);
+}
+
+.connectivity-recheck__ok {
+  color: var(--accent-green);
+}
+
+.connectivity-recheck__fail {
+  color: var(--accent-red);
+}
+
+
+.connectivity-recheck__announce {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  border: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

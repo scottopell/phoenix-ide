@@ -17,11 +17,14 @@ export function getErrorPresentation(errorKind?: ErrorKind): ErrorPresentation |
       return { kind: errorKind, can_auto_retry: true, can_user_resume: true };
     // usage_limit_reached: a quota window resets on a clock boundary, so the
     // user can resume once it clears — user-resumable, never auto-retried.
+    // connectivity_unavailable: retrying can't succeed until the user restores
+    // network/VPN access, so it waits for the user rather than auto-retrying.
     case 'server_overloaded':
     case 'usage_limit_reached':
     case 'prompt_rejected':
     case 'invalid_request':
     case 'output_tokens_exhausted':
+    case 'connectivity_unavailable':
       return { kind: errorKind, can_auto_retry: false, can_user_resume: true };
     case 'cancelled':
     case 'sub_agent_error':

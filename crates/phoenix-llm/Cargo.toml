@@ -16,6 +16,7 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
+libc = { workspace = true }
 # Shared domain vocabulary: ContentBlock/Usage (llm_types), runtime env probe,
 # retry/quota policy, and the persisted error-kind schema.
 phoenix-core = { workspace = true }
@@ -60,6 +61,7 @@ tokio = { workspace = true, features = ["test-util"] }
 phoenix-core = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
+tracing-subscriber = { workspace = true }
 
 [lints]
 workspace = true

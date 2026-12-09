@@ -130,6 +130,11 @@ impl LlmError {
     pub fn output_tokens_exhausted(message: impl Into<String>) -> Self {
         Self::new(LlmErrorKind::OutputTokensExhausted, message)
     }
+
+    /// Network failure on a plan whose connectivity probe reports it unreachable.
+    pub fn connectivity_unavailable(message: impl Into<String>) -> Self {
+        Self::new(LlmErrorKind::ConnectivityUnavailable, message)
+    }
 }
 
 // LlmErrorKind / LlmAttemptReason are co-owned by the llm layer (producer),

@@ -785,3 +785,285 @@ fn include_of_only_retired_models_fails_closed() {
         assert!(!plan.statically_serves(&model), "{}", model.id);
     }
 }
+
+const PROBE_PLAN: &str = "[access.gateway]\nauth = { kind = \"env\", var = \"GW_KEY\" }\n\
+endpoints = { anthropic = \"https://gw.example.test/v1/messages\" }\n";
+
+fn probe_of(content: &str) -> ConnectivityProbe {
+    parse(content)
+        .unwrap_or_else(|error| panic!("rejected probe config: {error}\n{content}"))
+        .plan("gateway")
+        .and_then(DeclaredPlan::connectivity_probe)
+        .cloned()
+        .expect("probe stored on the plan")
+}
+
+fn probe_err(body: &str, expected: &str) {
+    let error = parse_probe_for_test(body).expect_err(&format!("accepted probe:\n{body}"));
+    assert!(
+        error.contains(expected),
+        "expected '{expected}' in error '{error}' for:\n{body}"
+    );
+}
+
+#[test]
+fn connectivity_probe_kinds_parse_in_table_and_inline_form() {
+    let table = probe_of(&format!(
+        "{PROBE_PLAN}[access.gateway.connectivity_probe]\nkind = \"http\"\n\
+         url = \"https://gw.example.test/health?token=abc\"\nexpect_status = [204, 200]\n\
+         timeout_ms = 2500\nmessage = \"  Connect the VPN.  \"\n"
+    ));
+    let ProbeTarget::Http { url, expect_status } = table.target() else {
+        panic!("expected http, got {table:?}");
+    };
+    assert_eq!(url.path(), "/health");
+    assert_eq!(
+        expect_status
+            .as_ref()
+            .map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![200, 204])
+    );
+    assert_eq!(table.timeout(), Duration::from_millis(2500));
+    assert_eq!(table.message(), Some("Connect the VPN."));
+    assert_eq!(table.target().display_target(), "https://gw.example.test");
+
+    let tcp = probe_of(&format!(
+        "{PROBE_PLAN}connectivity_probe = {{ kind = \"tcp\", address = \"gw.example.test:8443\" }}\n"
+    ));
+    assert_eq!(
+        tcp.target(),
+        &ProbeTarget::Tcp {
+            host: "gw.example.test".to_owned(),
+            port: 8443
+        }
+    );
+    assert_eq!(
+        tcp.timeout(),
+        Duration::from_millis(DEFAULT_PROBE_TIMEOUT_MS)
+    );
+    assert_eq!(tcp.message(), None);
+
+    let v6 = parse_probe_for_test("kind = \"tcp\"\naddress = \"[::1]:443\"\n").unwrap();
+    assert_eq!(
+        v6.target(),
+        &ProbeTarget::Tcp {
+            host: "::1".to_owned(),
+            port: 443
+        }
+    );
+    assert_eq!(v6.target().display_target(), "[::1]:443");
+
+    let command = probe_of(&format!(
+        "{PROBE_PLAN}connectivity_probe = {{ kind = \"command\", command = \"vpn-cli status --secret\" }}\n"
+    ));
+    assert_eq!(
+        command.target(),
+        &ProbeTarget::Command {
+            command: "vpn-cli status --secret".to_owned()
+        }
+    );
+    assert_eq!(command.target().display_target(), "command");
+
+    // Absent means no probe.
+    let plain = parse(PROBE_PLAN).unwrap();
+    assert!(plain
+        .plan("gateway")
+        .unwrap()
+        .connectivity_probe()
+        .is_none());
+}
+
+#[test]
+fn connectivity_probe_debug_omits_url_path_query_and_command_text() {
+    let http = parse_probe_for_test(
+        "kind = \"http\"\nurl = \"https://gw.example.test:8443/secret-path?token=abc\"\n",
+    )
+    .unwrap();
+    let rendered = format!("{http:?}");
+    assert!(
+        rendered.contains("https://gw.example.test:8443"),
+        "{rendered}"
+    );
+    assert!(
+        !rendered.contains("secret-path") && !rendered.contains("token"),
+        "{rendered}"
+    );
+
+    let command =
+        parse_probe_for_test("kind = \"command\"\ncommand = \"vpn-cli --token=abc\"\n").unwrap();
+    let rendered = format!("{command:?}");
+    assert!(
+        !rendered.contains("vpn-cli") && !rendered.contains("abc"),
+        "{rendered}"
+    );
+
+    let plan = parse(&format!(
+        "{PROBE_PLAN}connectivity_probe = {{ kind = \"command\", command = \"vpn-cli --token=abc\" }}\n"
+    ))
+    .unwrap();
+    let rendered = format!("{:?}", plan.plan("gateway").unwrap());
+    assert!(
+        rendered.contains("connectivity_probe") && !rendered.contains("vpn-cli"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn connectivity_probe_rejects_unknown_fields_and_kinds() {
+    probe_err(
+        "kind = \"http\"\nurl = \"https://h.test\"\nheaders = {}\n",
+        "unknown field `headers`",
+    );
+    probe_err(
+        "kind = \"tcp\"\naddress = \"h.test:443\"\nexpect_status = [200]\n",
+        "unknown field `expect_status`",
+    );
+    probe_err(
+        "kind = \"command\"\ncommand = \"true\"\nexpect_status = [200]\n",
+        "unknown field `expect_status`",
+    );
+    probe_err(
+        "kind = \"command\"\ncommand = \"true\"\nurl = \"https://h.test\"\n",
+        "unknown field `url`",
+    );
+    probe_err(
+        "kind = \"ping\"\naddress = \"h.test\"\n",
+        "unknown variant `ping`",
+    );
+    probe_err("kind = \"tcp\"\n", "missing field `address`");
+    assert_err(
+        &format!("{PROBE_PLAN}connectivity_probe = {{ kind = \"tcp\", address = \"h:1\", url = \"x\" }}\n"),
+        "unknown field `url`",
+    );
+}
+
+#[test]
+fn connectivity_probe_http_bounds() {
+    for (url, expected) in [
+        ("  ", "access.test.connectivity_probe.url must not be blank"),
+        (
+            "not a url",
+            "access.test.connectivity_probe.url is not a valid URL",
+        ),
+        (
+            "ftp://h.test/x",
+            "access.test.connectivity_probe.url must use http or https",
+        ),
+        (
+            "file:///etc/hosts",
+            "access.test.connectivity_probe.url must use http or https",
+        ),
+        ("https://user:pw@h.test/", "must not contain user:password@"),
+        ("https://user@h.test/", "must not contain user:password@"),
+        ("https://:pw@h.test/", "must not contain user:password@"),
+    ] {
+        probe_err(&format!("kind = \"http\"\nurl = \"{url}\"\n"), expected);
+    }
+    for (statuses, expected) in [
+        (
+            "[]",
+            "access.test.connectivity_probe.expect_status must not be empty",
+        ),
+        (
+            "[200, 200]",
+            "access.test.connectivity_probe.expect_status: duplicate status 200",
+        ),
+        (
+            "[99]",
+            "access.test.connectivity_probe.expect_status: 99 is not an HTTP status",
+        ),
+        (
+            "[600]",
+            "access.test.connectivity_probe.expect_status: 600 is not an HTTP status",
+        ),
+    ] {
+        probe_err(
+            &format!("kind = \"http\"\nurl = \"https://h.test\"\nexpect_status = {statuses}\n"),
+            expected,
+        );
+    }
+    parse_probe_for_test("kind = \"http\"\nurl = \"http://h.test\"\nexpect_status = [100, 599]\n")
+        .unwrap();
+}
+
+#[test]
+fn connectivity_probe_tcp_and_command_bounds() {
+    for (address, expected) in [
+        (
+            "",
+            "access.test.connectivity_probe.address must not be blank",
+        ),
+        ("h.test", "must be host:port or [ipv6]:port"),
+        (":443", "host must not be blank"),
+        ("h.test:0", "port must be a number from 1 to 65535"),
+        ("h.test:65536", "port must be a number from 1 to 65535"),
+        ("h.test:http", "port must be a number from 1 to 65535"),
+        ("::1:443", "write IPv6 addresses as [ipv6]:port"),
+        ("[::1]443", "must be host:port or [ipv6]:port"),
+        ("https://gw.test:443", "without a scheme, path or spaces"),
+        ("gw.test/x:443", "without a scheme, path or spaces"),
+        ("gw test:443", "without a scheme, path or spaces"),
+        ("[nope]:443", "'nope' is not an IPv6 address"),
+    ] {
+        probe_err(
+            &format!("kind = \"tcp\"\naddress = \"{address}\"\n"),
+            expected,
+        );
+    }
+    for good in ["h.test:1", "h.test:65535", "10.0.0.1:22"] {
+        parse_probe_for_test(&format!("kind = \"tcp\"\naddress = \"{good}\"\n")).unwrap();
+    }
+    probe_err(
+        "kind = \"command\"\ncommand = \" \"\n",
+        "access.test.connectivity_probe.command must not be blank",
+    );
+}
+
+#[test]
+fn connectivity_probe_timeout_and_message_bounds() {
+    let base = "kind = \"command\"\ncommand = \"true\"\n";
+    for bad in [0, 99, 10_001] {
+        probe_err(
+            &format!("{base}timeout_ms = {bad}\n"),
+            "access.test.connectivity_probe.timeout_ms must be between 100 and 10000",
+        );
+    }
+    for good in [100, 10_000] {
+        let probe = parse_probe_for_test(&format!("{base}timeout_ms = {good}\n")).unwrap();
+        assert_eq!(probe.timeout(), Duration::from_millis(good));
+    }
+    probe_err(
+        &format!("{base}message = \"  \"\n"),
+        "access.test.connectivity_probe.message must not be blank",
+    );
+    let long = "é".repeat(PROBE_MESSAGE_MAX_CHARS + 1);
+    probe_err(
+        &format!("{base}message = \"{long}\"\n"),
+        "access.test.connectivity_probe.message must be at most 500 characters",
+    );
+    let max = "é".repeat(PROBE_MESSAGE_MAX_CHARS);
+    let probe = parse_probe_for_test(&format!("{base}message = \"{max}\"\n")).unwrap();
+    assert_eq!(probe.message(), Some(max.as_str()));
+}
+
+#[test]
+fn connectivity_probe_is_allowed_on_every_auth_kind() {
+    let probe = "connectivity_probe = { kind = \"tcp\", address = \"h.test:443\" }\n";
+    let content = format!(
+        "[access.codex]\nauth = {{ kind = \"codex_oauth\" }}\n{probe}\n\
+         [access.helper]\nauth = {{ kind = \"helper\", command = \"tok\" }}\n\
+         endpoints = {{ anthropic = \"https://gw.example.test/v1/messages\" }}\n{probe}\n\
+         {PROBE_PLAN}{probe}"
+    );
+    let access = parse(&content).unwrap();
+    for plan in ["codex", "helper", "gateway"] {
+        assert!(
+            access.plan(plan).unwrap().connectivity_probe().is_some(),
+            "{plan} lost its probe"
+        );
+    }
+    assert_err(
+        &format!("{PROBE_PLAN}connectivity_probe = {{ kind = \"tcp\", address = \"h.test\" }}\n"),
+        "access.gateway.connectivity_probe.address must be host:port",
+    );
+}

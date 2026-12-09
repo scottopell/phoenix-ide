@@ -231,10 +231,13 @@ enum ConversationErrorKind {
     | context_exhausted
     | turn_limit_exhausted
     | content_filter
+    | connectivity_unavailable
 }
 enum ToolOutcome { success | error | cancelled }
 enum SubAgentOutcome { success | implicit_completion | budget_exhausted | failure | timed_out }
 enum RecoveryKind { credential }
+-- Why credential recovery failed (REQ-BED-006, REQ-CREDHELPER-010).
+enum CredentialFailureCause { helper_failed | connectivity_unavailable }
 enum RecoveryResumeTarget { conversation_turn | continuation_summary | server_overload_retry }
 enum TaskApprovalDecision {
     approved_continue_current
@@ -1699,15 +1702,29 @@ rule ParentLlmErrorNonRecoverable {
 }
 
 -- ===========================================================
--- PARENT 4. ACTIVE RECOVERY (REQ-BED-030)
+-- PARENT 4. ACTIVE RECOVERY (REQ-BED-006)
 -- ===========================================================
+--
+-- Entry requires CredentialRecoveryPending: the auth error arrived with
+-- recovery_in_progress, which the credential helper sets when it is
+-- running (including a refresh it started for the rejected credential,
+-- REQ-CREDHELPER-007) or already caches a credential newer than the
+-- rejected one. In the second case settlement is immediate and
+-- CredentialBecameAvailable follows at once.
+--
+-- CredentialHelperFailed carries a CredentialFailureCause. helper_failed
+-- keeps the error kind recorded on entry (auth); connectivity_unavailable,
+-- set when the plan's connectivity probe reports the plan unreachable
+-- (REQ-LLM-019), becomes the terminal error kind for every resume target.
+-- Helpers: credential_failure_kind(cause) -> ConversationErrorKind is auth
+-- for helper_failed and connectivity_unavailable for connectivity_unavailable.
 
 rule AuthErrorWithActiveRecovery {
     when: LlmErrors(conversation, message, error_class, attempt)
     requires: conversation.core_status = llm_requesting
     requires: error_class = non_retryable
     requires: error_kind = auth
-    requires: CredentialHelperIsRunning
+    requires: CredentialRecoveryPending
     ensures: conversation.parent_status = awaiting_recovery
     ensures: conversation.recovery_kind = credential
     ensures: conversation.recovery_resume_target = conversation_turn
@@ -1723,7 +1740,7 @@ rule ContinuationAuthErrorWithActiveRecovery {
     when: ContinuationRequestFailed(conversation, operation_id, error, error_class)
     requires: conversation.core_status = awaiting_continuation
     requires: error_kind = auth
-    requires: CredentialHelperIsRunning
+    requires: CredentialRecoveryPending
     ensures: conversation.parent_status = awaiting_recovery
     ensures: conversation.recovery_kind = credential
     ensures: conversation.recovery_resume_target = continuation_summary
@@ -1737,7 +1754,7 @@ rule OverloadRetryAuthErrorWithActiveRecovery {
     requires: conversation.overload_retry.phase = in_flight
     requires: conversation.overload_retry.attempt = attempt
     requires: error_kind = auth
-    requires: CredentialHelperIsRunning
+    requires: CredentialRecoveryPending
     ensures: conversation.parent_status = awaiting_recovery
     ensures: conversation.recovery_kind = credential
     ensures: conversation.recovery_resume_target = server_overload_retry
@@ -1816,17 +1833,17 @@ rule ContinuationRecoverySucceeded {
 }
 
 rule ConversationTurnRecoveryFailed {
-    when: CredentialHelperFailed(conversation, message)
+    when: CredentialHelperFailed(conversation, message, cause)
     requires: conversation.parent_status = awaiting_recovery
     requires: conversation.recovery_resume_target = conversation_turn
     ensures: conversation.core_status = error
     ensures: conversation.error_message = message
     ensures: conversation.error_class = non_retryable
-    ensures: conversation.error_kind = auth
+    ensures: conversation.error_kind = credential_failure_kind(cause)
 }
 
 rule ContinuationRecoveryFailed {
-    when: CredentialHelperFailed(conversation, message)
+    when: CredentialHelperFailed(conversation, message, cause)
     requires: conversation.parent_status = awaiting_recovery
     requires: conversation.recovery_resume_target = continuation_summary
     ensures: conversation.core_status = recoverable_continuation_failure
@@ -1834,6 +1851,25 @@ rule ContinuationRecoveryFailed {
     ensures: ContinuationRetryOffered(
         conversation,
         conversation.continuation_operation_id)
+    @guidance
+        -- The failure records credential_failure_kind(cause) as its error
+        -- kind, so a connectivity failure stays connectivity_unavailable.
+}
+
+rule OverloadRecoveryFailed {
+    when: CredentialHelperFailed(conversation, message, cause)
+    requires: conversation.parent_status = awaiting_recovery
+    requires: conversation.recovery_resume_target = server_overload_retry
+    ensures: OverloadRetryStopped(
+        conversation,
+        conversation.recovery_overload_retry,
+        message,
+        credential_failure_kind(cause))
+    ensures: not ProviderRequestDispatched(conversation)
+    @guidance
+        -- An ordinary overload target ends in error; a continuation target
+        -- ends in recoverable_continuation_failure, as for
+        -- OverloadRetryCannotContinue.
 }
 
 rule CancelDuringRecovery {
@@ -3991,7 +4027,7 @@ rule ModeChangeNotification {
 --   user_resumable(error_kind: ConversationErrorKind) -> Boolean
 --       True exactly for auth, rate_limit, usage_limit_reached, network,
 --       prompt_rejected, invalid_request, invalid_response, server_error,
---       server_overloaded, and timed_out. False exactly for cancelled,
+--       server_overloaded, timed_out, and connectivity_unavailable. False exactly for cancelled,
 --       sub_agent_error, context_exhausted, turn_limit_exhausted, and
 --       content_filter.
 --
