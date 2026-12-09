@@ -1,0 +1,5 @@
+iOS: an open conversation shows only its latest context. After a continuation (context boundary), `ConversationView` draws the latest transcript row; the earlier contexts of the same ProductConversation are reachable only in the History view of a closed conversation (`ProductHistoryView`, which draws `snapshot.segments`). The web shows each earlier context behind a "Context N · load" boundary in the open conversation (`conversationNavItems.ts`, `MessageList.tsx`).
+
+This is what remained of the ProductConversation migration (04004) when its composition pull request (#745) was closed unmerged on 2026-12-01. Evidence is from reading the code (no `segments` use in `ConversationView.swift` or `ConversationSession.swift`), not from a device run: first confirm on the simulator with a conversation that has been continued.
+
+Wanted: in an open conversation, earlier contexts can be loaded and read above the live one, as on the web, with the live session, outbox and follow behaviour unchanged. Server data: `GET /api/product-conversations/{id}` already returns `segments` with their handoffs.

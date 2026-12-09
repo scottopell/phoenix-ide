@@ -6,7 +6,7 @@ Represent ProductConversation lifecycle, live execution state, and available act
 
 ## Dependencies
 
-Blocked by ProductConversation migration (04004). The fixture harness is done. The list state indicator and state-row wording are task 42004.
+ProductConversation migration (04004) is done. The fixture harness is done. The list state indicator and state-row wording are task 42004.
 
 ## Scope
 
