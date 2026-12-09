@@ -8,18 +8,18 @@ final class SubAgentActivityTests: XCTestCase {
 
     private func activityJSON(
         _ agent: String, at stateUpdatedAt: String, retry: String = "null",
-        state: String = #"{"type":"llm_requesting","attempt":1}"#
+        state: String = "llm_requesting", tool: String = "null"
     ) -> String {
-        #"{"agent_id":"\#(agent)","child_id":"child-\#(agent)","state":\#(state),"state_updated_at":"\#(stateUpdatedAt)","retry":\#(retry)}"#
+        #"{"agent_id":"\#(agent)","child_id":"child-\#(agent)","state":"\#(state)","tool":\#(tool),"state_updated_at":"\#(stateUpdatedAt)","retry":\#(retry)}"#
     }
 
     private func activity(
         _ agent: String, at stateUpdatedAt: String, retry: String = "null",
-        state: String = #"{"type":"llm_requesting","attempt":1}"#
+        state: String = "llm_requesting", tool: String = "null"
     ) throws -> SubAgentActivity {
         try JSONDecoder().decode(
             SubAgentActivity.self,
-            from: Data(activityJSON(agent, at: stateUpdatedAt, retry: retry, state: state).utf8))
+            from: Data(activityJSON(agent, at: stateUpdatedAt, retry: retry, state: state, tool: tool).utf8))
     }
 
     private func date(_ value: String) throws -> Date {
@@ -68,7 +68,8 @@ final class SubAgentActivityTests: XCTestCase {
         XCTAssertEqual(seq, 123)
         XCTAssertEqual(activity.agentId, "a1")
         XCTAssertEqual(activity.childId, "child-a1")
-        XCTAssertEqual(activity.state, .llmRequesting(attempt: 1))
+        XCTAssertEqual(activity.state, "llm_requesting")
+        XCTAssertNil(activity.tool)
         XCTAssertEqual(activity.stateUpdatedAt, try date("2026-01-01T00:09:00.250Z"))
         XCTAssertEqual(
             activity.retry,
@@ -89,10 +90,17 @@ final class SubAgentActivityTests: XCTestCase {
         XCTAssertNil(activity.retry)
     }
 
+    func testEventDecodesTheRunningTool() throws {
+        let decoded = try activity(
+            "a1", at: "2026-01-01T00:09:00Z", state: "tool_executing", tool: #""bash""#)
+        XCTAssertEqual(decoded.state, "tool_executing")
+        XCTAssertEqual(decoded.tool, "bash")
+    }
+
     func testActivityWithoutIdentityIsRejected() {
         XCTAssertThrowsError(try JSONDecoder().decode(
             SubAgentActivity.self,
-            from: Data(#"{"agent_id":"a1","state":{"type":"idle"}}"#.utf8)))
+            from: Data(#"{"agent_id":"a1","state":"idle","tool":null}"#.utf8)))
         XCTAssertNil(PhoenixEvent.decode(frame: SSEFrame(
             event: "sub_agent_activity",
             data: #"{"type":"sub_agent_activity","sequence_id":3,"activity":{}}"#)))
@@ -192,16 +200,29 @@ final class SubAgentActivityTests: XCTestCase {
         XCTAssertEqual(
             SubAgentStatusText.line(try activity("a1", at: "2026-01-01T00:09:18Z"), now: now),
             "Thinking… · 42s")
-        let tool = #"{"type":"tool_executing","current_tool":{"name":"bash"},"remaining_tools":[],"completed_results":[]}"#
         XCTAssertEqual(
-            SubAgentStatusText.line(try activity("a1", at: "2026-01-01T00:09:48Z", state: tool), now: now),
+            SubAgentStatusText.line(
+                try activity("a1", at: "2026-01-01T00:09:48Z", state: "tool_executing", tool: #""bash""#),
+                now: now),
             "Running bash · 12s")
+        XCTAssertEqual(
+            SubAgentStatusText.line(
+                try activity("a1", at: "2026-01-01T00:09:48Z", state: "tool_executing"), now: now),
+            "Running tool · 12s")
+        XCTAssertEqual(
+            SubAgentStatusText.line(
+                try activity("a1", at: "2026-01-01T00:09:48Z", state: "awaiting_sub_agents"), now: now),
+            "Running sub-agents · 12s")
+        XCTAssertEqual(
+            SubAgentStatusText.line(
+                try activity("a1", at: "2026-01-01T00:09:48Z", state: "brand_new_kind"), now: now),
+            "Working… · 12s")
         XCTAssertEqual(
             SubAgentStatusText.line(try activity("a1", at: "not a time"), now: now),
             "Thinking…")
         XCTAssertEqual(
             SubAgentStatusText.line(
-                try activity("a1", at: "2026-01-01T00:09:00Z", state: #"{"type":"error","message":"x"}"#),
+                try activity("a1", at: "2026-01-01T00:09:00Z", state: "error"),
                 now: now),
             "Agent error · 1m")
     }

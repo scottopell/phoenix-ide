@@ -161,6 +161,7 @@ enum StateDetail: Equatable {
 /// words it:
 /// - backing off: `retry 2/3 server error in 3s`
 /// - retry in flight: `attempt 2/3 (server error) · 4m 10s`
+/// - running a tool: `Running bash · 12s`
 /// - otherwise: the child's state line and the time it has been in it, `Thinking… · 42s`
 enum SubAgentStatusText {
     static func line(_ activity: SubAgentActivity, now: Date) -> String {
@@ -173,7 +174,7 @@ enum SubAgentStatusText {
             let inFlight = Int(now.timeIntervalSince(retryAt))
             return "attempt \(attempt) (\(retry.reason.text)) · \(elapsed(seconds: inFlight))"
         }
-        let phase = phaseText(activity.state, now: now)
+        let phase = phaseText(state: activity.state, tool: activity.tool, now: now)
         guard let since = activity.stateUpdatedAt else { return phase }
         return "\(phase) · \(elapsed(seconds: max(0, Int(now.timeIntervalSince(since)))))"
     }
@@ -189,8 +190,19 @@ enum SubAgentStatusText {
         return "\(seconds / 3600)h \(minutes < 10 ? "0" : "")\(minutes)m"
     }
 
-    /// The line the state area would show for the child's own state.
-    static func phaseText(_ state: ConversationState, now: Date) -> String {
+    /// The line the state area would show for the child's state kind, or the
+    /// tool it is running.
+    static func phaseText(state kind: String?, tool: String?, now: Date) -> String {
+        if let tool {
+            return "Running \(tool.replacingOccurrences(of: "_", with: " "))"
+        }
+        // A bare kind has no counts for the state area's tool or sub-agent lines.
+        switch kind {
+        case "tool_executing": return "Running tool"
+        case "awaiting_sub_agents": return "Running sub-agents"
+        default: break
+        }
+        let state = ConversationState.parse(kind.map(JSONValue.string))
         switch StateDetail.resolve(
             state: state, presentationMode: "working", agentWorking: true, payload: nil) {
         case .working(let line, _):

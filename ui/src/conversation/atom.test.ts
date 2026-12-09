@@ -692,7 +692,8 @@ describe('conversationReducer', () => {
       return {
         agent_id: agentId,
         child_id: `child-${agentId}`,
-        state: { type: 'llm_requesting', attempt: retry ? 2 : 1 },
+        state: 'llm_requesting' as const,
+        tool: null,
         state_updated_at: stateUpdatedAt,
         retry,
       };
@@ -701,7 +702,8 @@ describe('conversationReducer', () => {
       return {
         agentId,
         childId: `child-${agentId}`,
-        phase: { type: 'llm_requesting', attempt: 1 },
+        state: 'llm_requesting',
+        tool: null,
         stateUpdatedAt,
         retry: null,
       };
@@ -713,7 +715,8 @@ describe('conversationReducer', () => {
       }))).toEqual({
         agentId: 'run-1',
         childId: 'child-run-1',
-        phase: { type: 'llm_requesting', attempt: 2 },
+        state: 'llm_requesting',
+        tool: null,
         stateUpdatedAt: T0,
         retry: { attempt: 2, maxAttempts: 3, reason: 'server_error', retryAt: T0 + 3_000 },
       });
@@ -739,7 +742,7 @@ describe('conversationReducer', () => {
         lastAppliedEventSeq: 9,
         subAgentActivity: { 'run-1': view('run-1', T0), 'run-2': other },
       };
-      const updated = { ...view('run-1', T0 + 5_000), phase: { type: 'awaiting_llm' } as const };
+      const updated = { ...view('run-1', T0 + 5_000), state: 'tool_executing' as const, tool: 'bash' };
       const next = dispatch(atom, { type: 'sse_sub_agent_activity', sequenceId: 10, activity: updated });
       expect(next.subAgentActivity['run-1']).toBe(updated);
       expect(next.subAgentActivity['run-2']).toBe(other);

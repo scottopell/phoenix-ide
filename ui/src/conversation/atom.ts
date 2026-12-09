@@ -5,6 +5,7 @@ import type { ConversationState, Message, Conversation, QueuedSteeringMessage } 
 import type { ErrorPresentation } from '../errorPresentation';
 import type { BashToolProgress } from '../generated/sse';
 import type { LlmAttemptReason, WorkScopeInventory } from '../generated/sse';
+import type { ConvStateKind } from '../generated/ConvStateKind';
 import {
   SseTokenDataSchema,
   SseStateChangeDataSchema,
@@ -47,7 +48,8 @@ export interface StreamingBuffer {
 export interface SubAgentActivityView {
   agentId: string;
   childId: string;
-  phase: ConversationState;
+  state: ConvStateKind;
+  tool: string | null;
   stateUpdatedAt: number;
   retry: {
     attempt: number;
@@ -61,7 +63,8 @@ export function subAgentActivityFromWire(wire: SubAgentActivityData): SubAgentAc
   return {
     agentId: wire.agent_id,
     childId: wire.child_id,
-    phase: parseConversationState(wire.state),
+    state: wire.state,
+    tool: wire.tool,
     stateUpdatedAt: Date.parse(wire.state_updated_at),
     retry: wire.retry
       ? {

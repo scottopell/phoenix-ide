@@ -164,7 +164,7 @@ describe('parseEvent', () => {
       const absent = parseEvent(SseInitDataSchema, makeEvent(validInit), 'init', dispatch);
       expect(absent.ok && absent.data.sub_agent_activity).toEqual([]);
       const activity = {
-        agent_id: 'run-1', child_id: 'child-1', state: { type: 'awaiting_llm' },
+        agent_id: 'run-1', child_id: 'child-1', state: 'tool_executing', tool: 'bash',
         state_updated_at: '2026-06-01T12:00:00Z',
         retry: { attempt: 2, max_attempts: 3, reason: 'server_error', retry_at: '2026-06-01T12:00:03Z' },
       };
@@ -180,7 +180,7 @@ describe('parseEvent', () => {
           makeEvent({
             sequence_id: 4,
             activity: {
-              agent_id: 'run-1', child_id: 'child-1', state: { type: 'awaiting_llm' },
+              agent_id: 'run-1', child_id: 'child-1', state: 'llm_requesting', tool: null,
               state_updated_at: '2026-06-01T12:00:00Z',
               retry: { attempt: 2, max_attempts: 3, reason: 'cosmic_rays', retry_at: '2026-06-01T12:00:03Z' },
             },
@@ -189,6 +189,27 @@ describe('parseEvent', () => {
           dispatch,
         );
         expect(res.ok).toBe(false);
+      });
+    });
+
+    it('rejects a sub_agent_activity whose state is not a state kind', () => {
+      inProdMode(() => {
+        for (const state of [{ type: 'llm_requesting' }, 'awaiting_llm']) {
+          const { dispatch } = mockDispatch();
+          const res = parseEvent(
+            SseSubAgentActivityDataSchema,
+            makeEvent({
+              sequence_id: 4,
+              activity: {
+                agent_id: 'run-1', child_id: 'child-1', state, tool: null,
+                state_updated_at: '2026-06-01T12:00:00Z', retry: null,
+              },
+            }),
+            'sub_agent_activity',
+            dispatch,
+          );
+          expect(res.ok).toBe(false);
+        }
       });
     });
 

@@ -67,6 +67,7 @@ import type {
   SseWireEvent,
 } from './generated/sse';
 import type { SubAgentActivity as WireSubAgentActivity } from './generated/SubAgentActivity';
+import type { ConvStateKind as WireConvStateKind } from './generated/ConvStateKind';
 
 type WireSubAgentActivityData = Omit<Extract<SseWireEvent, { type: 'sub_agent_activity' }>, 'type'>;
 
@@ -298,14 +299,43 @@ const LLM_ATTEMPT_REASON_OPTIONS = [
   'timed_out',
 ] as const satisfies readonly WireLlmAttemptReason[];
 
+// Exhaustive over the Rust-derived kind union: a new state kind fails to
+// compile here until it is listed.
+const CONV_STATE_KINDS: Record<WireConvStateKind, true> = {
+  idle: true,
+  llm_requesting: true,
+  server_overload_retrying: true,
+  tool_executing: true,
+  cancelling_tool: true,
+  awaiting_sub_agents: true,
+  cancelling_sub_agents: true,
+  error: true,
+  awaiting_continuation: true,
+  recoverable_continuation_failure: true,
+  awaiting_recovery: true,
+  awaiting_task_approval: true,
+  awaiting_user_response: true,
+  context_exhausted: true,
+  handed_off: true,
+  terminal: true,
+  completed: true,
+  failed: true,
+  provisioning: true,
+  creation_failed: true,
+  creation_cancelled: true,
+  seeded_llm_requesting: true,
+};
+
+const CONV_STATE_KIND_OPTIONS = Object.keys(CONV_STATE_KINDS) as WireConvStateKind[];
+
 /** One pending child's live activity, projected onto the parent's stream.
- *  `state` is the child's conversation state, passed raw to
- *  `parseConversationState` like `state_change.state`. Specs:
- *  `specs/llm-retry-visibility/` REQ-LRV-004. */
+ *  `state` is the child's state kind; `tool` names the tool it is running
+ *  while in `tool_executing`. Specs: `specs/llm-retry-visibility/` REQ-LRV-004. */
 export const SubAgentActivitySchema = v.looseObject({
   agent_id: v.string(),
   child_id: v.string(),
-  state: v.unknown(),
+  state: v.picklist(CONV_STATE_KIND_OPTIONS),
+  tool: v.nullable(v.string()),
   state_updated_at: v.string(),
   retry: v.nullable(v.looseObject({
     attempt: v.number(),

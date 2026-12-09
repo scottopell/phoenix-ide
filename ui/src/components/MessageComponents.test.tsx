@@ -3272,11 +3272,11 @@ describe('SubAgentStatus inline activity', () => {
       };
       const activity = {
         'run-retry': {
-          agentId: 'run-retry', childId: 'run-retry', phase: { type: 'llm_requesting', attempt: 2 } as const,
+          agentId: 'run-retry', childId: 'run-retry', state: 'llm_requesting' as const, tool: null,
           stateUpdatedAt: t0, retry: { attempt: 2, maxAttempts: 3, reason: 'server_error' as const, retryAt: t0 + 3_000 },
         },
         'run-done': {
-          agentId: 'run-done', childId: 'run-done', phase: { type: 'llm_requesting', attempt: 1 } as const,
+          agentId: 'run-done', childId: 'run-done', state: 'llm_requesting' as const, tool: null,
           stateUpdatedAt: t0, retry: null,
         },
       };

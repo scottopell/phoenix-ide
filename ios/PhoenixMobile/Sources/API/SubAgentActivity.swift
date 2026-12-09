@@ -49,7 +49,11 @@ struct SubAgentActivity: Decodable, Equatable, Sendable {
     /// The sub-agent run; the key this activity is stored under.
     var agentId: String
     var childId: String
-    var state: ConversationState
+    /// The child's state kind (`ConvStateKind`, e.g. `llm_requesting`); nil
+    /// when the server sent none this client can read.
+    var state: String?
+    /// The tool the child is running, while it runs tools.
+    var tool: String?
     /// nil when the server's timestamp could not be read.
     var stateUpdatedAt: Date?
     var retry: Retry?
@@ -72,15 +76,20 @@ struct SubAgentActivity: Decodable, Equatable, Sendable {
         return SubAgentActivity(
             agentId: agentId,
             childId: childId,
-            state: ConversationState.parse(json["state"]),
+            state: json["state"]?.stringValue,
+            tool: json["tool"]?.stringValue,
             stateUpdatedAt: json["state_updated_at"]?.stringValue.flatMap { ServerTimestamp.parse($0) },
             retry: retry)
     }
 
-    init(agentId: String, childId: String, state: ConversationState, stateUpdatedAt: Date?, retry: Retry?) {
+    init(
+        agentId: String, childId: String, state: String?, tool: String?, stateUpdatedAt: Date?,
+        retry: Retry?
+    ) {
         self.agentId = agentId
         self.childId = childId
         self.state = state
+        self.tool = tool
         self.stateUpdatedAt = stateUpdatedAt
         self.retry = retry
     }

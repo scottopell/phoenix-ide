@@ -8,7 +8,8 @@ function activity(overrides: Partial<SubAgentActivityView> = {}): SubAgentActivi
   return {
     agentId: 'run-1',
     childId: 'child-1',
-    phase: { type: 'llm_requesting', attempt: 1 },
+    state: 'llm_requesting',
+    tool: null,
     stateUpdatedAt: T0,
     retry: null,
     ...overrides,
@@ -41,15 +42,17 @@ describe('formatSubAgentLiveStatus', () => {
 
   it('shows the compact phase and time in phase without a retry', () => {
     expect(formatSubAgentLiveStatus(activity(), T0 + 42_000)).toBe('model wait · 42s');
-    const tool = activity({
-      phase: {
-        type: 'tool_executing',
-        current_tool: { id: 't1', name: 'bash', input: {} },
-        remaining_tools: [],
-        assistant_message: { message_id: 'm1' },
-      } as SubAgentActivityView['phase'],
-    });
-    expect(formatSubAgentLiveStatus(tool, T0 + 12_000)).toBe('tool pending · 12s');
+    expect(formatSubAgentLiveStatus(activity({ state: 'awaiting_sub_agents' }), T0 + 3_000)).toBe('sub-agents · 3s');
+  });
+
+  it('names the running tool while the child executes tools', () => {
+    const tool = activity({ state: 'tool_executing', tool: 'bash' });
+    expect(formatSubAgentLiveStatus(tool, T0 + 12_000)).toBe('running bash · 12s');
+  });
+
+  it('falls back to the compact kind label when no tool is named', () => {
+    const tool = activity({ state: 'tool_executing', tool: null });
+    expect(formatSubAgentLiveStatus(tool, T0 + 12_000)).toBe('tools pending · 12s');
   });
 
   it('clamps negative elapsed (client clock behind server) to 0s', () => {

@@ -1,9 +1,10 @@
 import { llmAttemptReasonText, type SubAgentActivityView } from '../conversation/atom';
-import { formatElapsed, getCompactStateDescription } from '../utils';
+import { compactStateLabel, formatElapsed } from '../utils';
 
 /** One-line live status for a pending sub-agent card:
  *  - backing off:      `retry 2/3 server error in 3s`
  *  - retry in flight:  `attempt 2/3 (server error) · 4m 10s`
+ *  - running a tool:   `running bash · 12s`
  *  - otherwise:        `model wait · 42s` (compact phase + time in phase)
  *  Specs: `specs/llm-retry-visibility/` REQ-LRV-004. */
 export function formatSubAgentLiveStatus(activity: SubAgentActivityView, nowMs: number): string {
@@ -16,7 +17,7 @@ export function formatSubAgentLiveStatus(activity: SubAgentActivityView, nowMs: 
     }
     return `attempt ${attempt} (${reason}) · ${formatElapsed(Math.floor((nowMs - retry.retryAt) / 1000))}`;
   }
-  const phase = getCompactStateDescription(activity.phase);
+  const phase = activity.tool ? `running ${activity.tool}` : compactStateLabel(activity.state);
   if (!Number.isFinite(activity.stateUpdatedAt)) return phase;
   return `${phase} · ${formatElapsed(Math.max(0, Math.floor((nowMs - activity.stateUpdatedAt) / 1000)))}`;
 }
