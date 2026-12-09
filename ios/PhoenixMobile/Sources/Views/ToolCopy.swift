@@ -167,7 +167,7 @@ struct ToolRawSheet: View {
     var body: some View {
         let shown = raw.shown
         NavigationStack {
-            ScrollView([.horizontal, .vertical]) {
+            ScrollView {
                 VStack(alignment: .leading, spacing: 8) {
                     Text(shown.text.isEmpty ? "(empty)" : shown.text)
                         .font(.caption.monospaced())
