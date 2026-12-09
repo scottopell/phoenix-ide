@@ -167,6 +167,7 @@ struct StateDetailView: View {
             busy: session.actionInFlight != nil,
             convState: session.convState,
             availableHeight: availableHeight,
+            subAgentActivity: session.subAgentActivity,
             resolveNavigation: { successorConversationId in
                 model.resolvedNavigationConversationId(
                     aggregateId: model.listStore.aggregateId(forTranscriptRowId: successorConversationId),
@@ -185,6 +186,7 @@ struct StateDetailBody: View {
     let busy: Bool
     let convState: JSONValue?
     var availableHeight: CGFloat = .infinity
+    var subAgentActivity: [String: SubAgentActivity] = [:]
     let resolveNavigation: (String) -> String
     let onAction: (ConversationAction) -> Void
     @State private var confirmEmptyQuestionDismissal = false
@@ -192,7 +194,8 @@ struct StateDetailBody: View {
     private var detail: StateDetail {
         .resolve(
             state: state, presentationMode: presentationMode,
-            agentWorking: agentWorking, payload: convState)
+            agentWorking: agentWorking, payload: convState,
+            subAgentActivity: subAgentActivity)
     }
 
     var body: some View {
@@ -233,6 +236,20 @@ struct StateDetailBody: View {
                 Text(line.text(now: context.date))
                     .font(.caption)
                     .foregroundStyle(.secondary)
+            }
+        case .subAgents(let summary, let children):
+            VStack(alignment: .leading, spacing: 2) {
+                Text(summary).font(.caption).foregroundStyle(.secondary)
+                TimelineView(.periodic(from: .now, by: 1)) { context in
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(children) { child in
+                            Text(child.text(now: context.date))
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
+                }
             }
         }
     }
