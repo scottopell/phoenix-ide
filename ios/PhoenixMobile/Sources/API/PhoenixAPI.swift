@@ -643,15 +643,12 @@ struct PhoenixAPI: Sendable {
         for request: URLRequest, within deadline: TimeInterval
     ) async throws -> (URLSession.AsyncBytes, URLResponse) {
         let streamSession = streamSession, delegate = trustDelegate
-        return try await withThrowingTaskGroup(of: (URLSession.AsyncBytes, URLResponse).self) { group in
-            defer { group.cancelAll() }
-            group.addTask { try await streamSession.bytes(for: request, delegate: delegate) }
-            group.addTask {
-                try await Task.sleep(for: .seconds(deadline))
-                streamSession.flush {}
-                throw URLError(.timedOut)
-            }
-            return try await group.next()!
+        return try await Deadline.race(
+            within: deadline,
+            onTimeout: { streamSession.flush {} },
+            discardingLate: { bytes, _ in bytes.task.cancel() }
+        ) {
+            try await streamSession.bytes(for: request, delegate: delegate)
         }
     }
 
