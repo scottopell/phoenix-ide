@@ -467,7 +467,7 @@ final class AppModelProductConversationTests: XCTestCase {
         XCTAssertTrue(historySaved)
 
         let model = AppModel()
-        model.serverURLString = "http://localhost"
+        model.serverURLString = "http://127.0.0.1:1"
         model.listStore.upsert(row)
         XCTAssertNotNil(model.session(for: row.id))
 
@@ -487,7 +487,7 @@ final class AppModelProductConversationTests: XCTestCase {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-aggregate-event-tests-\(UUID().uuidString)")
         let model = AppModel()
-        model.serverURLString = "http://localhost"
+        model.serverURLString = "http://127.0.0.1:1"
         let aggregateId = "pc-deleted"
         let root = conversation(id: "root", aggregateId: aggregateId)
         let leaf = conversation(id: "leaf", aggregateId: aggregateId)
