@@ -258,13 +258,10 @@ private final class StubServer: @unchecked Sendable {
     }
 
     var listRequests: Int { lock.withLock { storedRequests } }
-    /// A changing path prefix would alter routing, so each read differs only
-    /// in host spelling: setting it always rebuilds the client.
-    var url: String {
-        lock.withLock { urlReads += 1 }
-        return "http://\(urlReads.isMultiple(of: 2) ? "127.0.0.1" : "localhost"):\(listener.port!.rawValue)"
-    }
-    private var urlReads = 0
+    /// On 127.0.0.1, where the listener is: the name localhost is tried on [::1] first, and
+    /// anything listening there at this port would answer in its place. Setting a
+    /// model's server URL rebuilds its client whether or not the URL changed.
+    var url: String { "http://127.0.0.1:\(listener.port!.rawValue)" }
 
     private init(listener: NWListener) { self.listener = listener }
 
