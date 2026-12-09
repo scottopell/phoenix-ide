@@ -1471,7 +1471,8 @@ naming its origin ("System input"), a summary and its time
 AND use as the summary an Ember tracking observation's captured active count,
 review-flagged count and captured review topic, and for any other input its text
 on one line, cut with an ellipsis to the web's 80-character budget
-AND let the summary wrap to a second line beneath the origin line
+AND keep the origin, the summary and the time on one line, the summary cut at its
+end where the line is too narrow
 AND make the row a touch target at least 44 points tall
 
 WHEN the reader taps the row
@@ -1496,5 +1497,7 @@ subscription events and a sub-agent's opening task; only system-generated inputs
 collapse
 
 The time follows the web's message time: the time of day for today, otherwise the
-date. Which inputs collapse is decided only by the typed origin, never by the text;
+date. Unlike the web's narrow layout, which lets the summary wrap beneath the origin
+([ADR-303](../adrs/303_compact-system-input-summary-may-wrap.md)), the row stays one
+line: on a phone the point of the row is that it takes one line. Which inputs collapse is decided only by the typed origin, never by the text;
 the text decides only the summary.

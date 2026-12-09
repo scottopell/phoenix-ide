@@ -39,7 +39,7 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertEqual(seen.count, 3, "three system inputs, each one row: \(seen.keys)")
         for (label, height) in seen {
             XCTAssertGreaterThanOrEqual(height, 44, label)
-            XCTAssertLessThan(height, 90, "collapsed to a line or two: \(label)")
+            XCTAssertLessThan(height, 60, "collapsed to one line: \(label)")
             XCTAssertTrue(label.hasPrefix("System input, "), label)
         }
         XCTAssertTrue(seen.keys.contains { $0.contains("Ember tracking · 39 active · 2 review flagged · review: Nightly sync drops drafts") },
@@ -47,11 +47,11 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertFalse(seen.keys.contains { $0.contains("Saved Ember tracking") })
 
         // Opened in place, and closed again.
-        let subAgents = rows.matching(NSPredicate(format: "label CONTAINS %@", "Sub-agent results (2 completed)")).firstMatch
+        let subAgents = rows.matching(NSPredicate(format: "label CONTAINS %@", "Sub-agent results (3 completed)")).firstMatch
         XCTAssertTrue(subAgents.exists)
         subAgents.tap()
         XCTAssertEqual(subAgents.value as? String, "Expanded")
-        let body = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "without merging local edits")).firstMatch
+        let body = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "edited offline at 10:02")).firstMatch
         XCTAssertTrue(body.appears(within: 2), "its whole text")
         attachScreenshot(named: "fixture-machine-inputs-opened")
         subAgents.tap()

@@ -31,6 +31,7 @@ extension FixtureScenario {
     private static let machineInputSpawnInput: JSONValue = .object(["tasks": .array([
         .object(["task": .string("Read the sync code and list what it caches"), "mode": .string("explore")]),
         .object(["task": .string("Find where drafts are dropped"), "mode": .string("explore")]),
+        .object(["task": .string("Check the tests that cover drafts"), "mode": .string("explore")]),
     ])])
 
     static let machineInputEmberText: String = {
@@ -38,18 +39,44 @@ extension FixtureScenario {
         return EmberTracking.prefix + observation
     }()
 
+    /// As the server persists a spawn's results for the parent: long, as they are in practice.
     static let machineInputSubAgentText = """
-        Sub-agent results (2 completed):
+        Sub-agent results (3 completed):
 
         Task: "Read the sync code and list what it caches"
         Child: run-0
         Run: run-0
-        Completed: It caches conversation rows, drafts and the outbox; drafts are written on every keystroke and read back at launch.
+        Completed: The sync layer caches four things on disk:
+        - conversation rows, refreshed from GET /api/product-conversations on launch and on return;
+        - message pages per transcript row, newest page first, 51 messages a page;
+        - composer drafts per transcript row, written on every keystroke and read back at launch;
+        - the outbox, one record per queued send, removed when the server echoes it.
+        Drafts and the outbox are the only state the server cannot rebuild.
+        The nightly sync (NightlySync.run) refreshes rows and pages, then calls
+        DraftStore.replaceAll(with:) with the server's copy of every draft.
 
         Task: "Find where drafts are dropped"
         Child: run-1
         Run: run-1
-        Completed: The nightly sync replaces the draft table with the server's copy when the server's is newer, without merging local edits.
+        Completed: DraftStore.replaceAll(with:) deletes every local draft before writing the
+        server's copies. It compares only the server's updated_at with the last sync time,
+        not with the local draft's own edit time, so a draft edited offline after the last
+        sync is replaced whenever the server's copy is newer than that sync, which is always
+        true after another device saved anything. Reproduced in DraftStoreTests with a draft
+        edited offline at 10:02 and a server copy saved at 10:01: the local edit is lost.
+        Lines: DraftStore.swift 88-121, NightlySync.swift 40-57.
+
+        Task: "Check the tests that cover drafts"
+        Child: run-2
+        Run: run-2
+        Completed: DraftStoreTests covers save, load and delete, and replaceAll with an empty
+        local store. Nothing covers replaceAll when a local draft is newer than the server's,
+        and NightlySyncTests stubs DraftStore entirely. Suggested tests:
+        1. a local draft newer than the server's survives a sync;
+        2. a server draft newer than the local one replaces it;
+        3. a draft deleted locally and edited on the server comes back once;
+        4. two devices editing the same draft keep the later edit.
+        All four fail on main for the first and fourth case.
         """
 
     static var machineInputMessages: [Message] {
@@ -64,10 +91,10 @@ extension FixtureScenario {
         return [
             message(1, "user", text("Find out why the nightly sync drops drafts, and check what Ember is tracking."), origin: .userApi),
             message(2, "agent", .array([
-                .object(["type": .string("text"), "text": .string("I'll send two sub-agents to read the sync code.")]),
+                .object(["type": .string("text"), "text": .string("I'll send three sub-agents to read the sync code and its tests.")]),
                 .object(["type": .string("tool_use"), "id": .string("tool-mi-spawn"), "name": .string("spawn_agents"), "input": machineInputSpawnInput]),
             ])),
-            message(3, "tool", .object(["tool_use_id": .string("tool-mi-spawn"), "content": .string("Spawning 2 sub-agent(s): run-0, run-1")])),
+            message(3, "tool", .object(["tool_use_id": .string("tool-mi-spawn"), "content": .string("Spawning 3 sub-agent(s): run-0, run-1, run-2")])),
             message(4, "user", text(machineInputSubAgentText), origin: .systemGenerated),
             message(5, "user", text(machineInputEmberText, meta: true), origin: .systemGenerated),
             message(6, "agent", .array([.object(["type": .string("text"), "text": .string(

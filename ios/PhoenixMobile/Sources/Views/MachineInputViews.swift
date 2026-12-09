@@ -115,18 +115,22 @@ struct CollapsedInputRow<Body: View>: View {
                     Image(systemName: open ? "chevron.down" : "chevron.right")
                         .font(.caption2.weight(.semibold))
                         .frame(width: 12)
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(alignment: .firstTextBaseline) {
-                            Text(label).font(.caption.weight(.semibold))
-                            Spacer(minLength: 8)
-                            if let time { Text(time).font(.caption2) }
-                        }
-                        if let summary, !summary.isEmpty {
-                            Text(summary)
-                                .font(.caption)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.leading)
-                        }
+                    Text(label)
+                        .font(.caption.weight(.semibold))
+                        .lineLimit(1)
+                        .fixedSize()
+                    if let summary, !summary.isEmpty {
+                        Text(summary)
+                            .font(.caption)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
+                    Spacer(minLength: 8)
+                    if let time {
+                        Text(time)
+                            .font(.caption2)
+                            .lineLimit(1)
+                            .fixedSize()
                     }
                 }
                 .foregroundStyle(.secondary)
