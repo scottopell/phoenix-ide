@@ -29,8 +29,20 @@ pub struct LlmError {
 
 #[derive(Debug, Clone, Copy)]
 pub struct InputContextOverflow {
-    pub input_tokens: u32,
-    pub limit_tokens: u32,
+    input_tokens: u32,
+    limit_tokens: u32,
+}
+
+impl InputContextOverflow {
+    #[must_use]
+    pub fn input_tokens(self) -> u32 {
+        self.input_tokens
+    }
+
+    #[must_use]
+    pub fn limit_tokens(self) -> u32 {
+        self.limit_tokens
+    }
 }
 
 impl LlmError {

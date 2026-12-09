@@ -255,13 +255,13 @@ pub(super) fn shrink_after_input_overflow(
         estimate_messages_tokens(&request.messages).saturating_add(estimated_system);
     let output = request.reserved_output_tokens() as usize;
     let remaining = context_window
-        .min(overflow.limit_tokens as usize)
+        .min(overflow.limit_tokens() as usize)
         .saturating_sub(output);
     // Calibrate only from this rejected payload. Leave room for a differently
     // composed suffix to tokenize at a different density.
     let provider_target = remaining - remaining.div_ceil(10);
     let local_target =
-        initial_local.saturating_mul(provider_target) / overflow.input_tokens as usize;
+        initial_local.saturating_mul(provider_target) / overflow.input_tokens() as usize;
     let mut retry = request.clone();
     let instruction = retry.messages.pop()?;
     let handoff = if protected_handoff {

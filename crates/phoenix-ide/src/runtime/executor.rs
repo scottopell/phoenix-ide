@@ -13308,15 +13308,15 @@ where
                 &continuation_admission,
             )
             .await;
-            if let Some(overflow) = result
+            let measured_overflow = result
                 .as_ref()
                 .err()
-                .and_then(phoenix_llm::LlmError::input_context_overflow)
-            {
+                .and_then(phoenix_llm::LlmError::input_context_overflow);
+            if let Some(overflow) = measured_overflow {
                 tracing::warn!(
                     %conv_id, %operation_id,
-                    input_tokens = overflow.input_tokens,
-                    limit_tokens = overflow.limit_tokens,
+                    input_tokens = overflow.input_tokens(),
+                    limit_tokens = overflow.limit_tokens(),
                     "provider rejected compaction input size"
                 );
                 let retry_started = std::time::Instant::now();
@@ -13542,14 +13542,17 @@ where
                         &e,
                         finalized_metrics.as_ref(),
                         FailedLlmRequest::ContinuationSummary {
-                            earlier_stream_events: final_attempt_capture.earlier_stream_provider_events(),
+                            earlier_stream_events: final_attempt_capture
+                                .earlier_stream_provider_events(),
                         },
                         &conv_id,
                         &model_id,
                         access_plan.as_deref(),
                         retry_attempt,
                     );
-                    let event = if e.input_context_overflow().is_some() {
+                    let event = if measured_overflow.is_some()
+                        && e.kind == phoenix_llm::LlmErrorKind::ContextWindowExceeded
+                    {
                         Event::ContinuationFailed {
                             operation_id,
                             error: format!(
@@ -18177,6 +18180,71 @@ mod authoritative_user_message_effect_tests {
         }
     }
 
+    async fn submit_counted_compaction_overflow(
+        provider: &str,
+        model: &str,
+        detail: serde_json::Value,
+        follow_up: Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError>,
+    ) -> (Vec<LlmRequest>, Event) {
+        let (mut rt, storage, _rx) = runtime(
+            DirectTurnMaterializationEligibility::StaleAuthority,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        (rt.event_tx, rt.event_rx) = mpsc::channel(8);
+        rt.context.is_coordinator = true;
+        rt.context.context_window = 1_000_000;
+        rt.context.output_budget = 128_000;
+        let conv = rt.context.conversation_id.clone();
+        let seed = "The accepted and user-edited predecessor handoff.";
+        storage
+            .add_message("accepted", &conv, &MessageContent::user(seed), None, None)
+            .await
+            .unwrap();
+        storage.set_accepted_continuation_handoff_message_id(&conv, "accepted");
+        for i in 0..150 {
+            let text = format!("message {i}: {}", "prior structured activity ".repeat(700));
+            storage
+                .add_message(
+                    &format!("history-{i}"),
+                    &conv,
+                    &MessageContent::user(text),
+                    None,
+                    None,
+                )
+                .await
+                .unwrap();
+        }
+        let envelope = serde_json::json!({"errors": [{
+            "status": "400",
+            "title": "Bad Request",
+            "detail": format!("Provider '{provider}' returned 400 for model '{model}': {detail}")
+        }]});
+        let error = phoenix_llm::LlmError::from_http_status(400, &envelope.to_string());
+        assert_eq!(error.kind, phoenix_llm::LlmErrorKind::ContextWindowExceeded);
+        rt.llm_client.queue_error(error);
+        match follow_up {
+            Ok(response) => rt.llm_client.queue_response(response),
+            Err(error) => rt.llm_client.queue_error(error),
+        }
+        let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+            operation_id: "recover-overflow".into(),
+            rejected_tool_calls: vec![],
+            attempt: 1,
+        };
+        rt.state = ConvState::AwaitingContinuation {
+            request: request.clone(),
+        };
+        rt.execute_effect(Effect::RequestContinuation { request })
+            .await
+            .unwrap();
+        rt.llm_task_handle.take().unwrap().await.unwrap();
+
+        let requests = rt.llm_client.recorded_requests();
+        let event = rt.event_rx.try_recv().unwrap();
+        assert!(rt.event_rx.try_recv().is_err());
+        (requests, event)
+    }
+
     #[tokio::test]
     async fn continuation_gateway_overflow_submits_a_smaller_frozen_request() {
         let gemini = serde_json::json!([{"error": {
@@ -18191,64 +18259,16 @@ mod authoritative_user_message_effect_tests {
             ("gemini", "google/gemini-4-neon", gemini),
             ("bedrock-anthropic", "claude-opus-5-5", anthropic),
         ] {
-            let (mut rt, storage, _rx) = runtime(
-                DirectTurnMaterializationEligibility::StaleAuthority,
-                AuthoritativeUserMessageMaterialization::StaleAuthority,
-            );
-            (rt.event_tx, rt.event_rx) = mpsc::channel(8);
-            rt.context.is_coordinator = true;
-            rt.context.context_window = 1_000_000;
-            rt.context.output_budget = 128_000;
-            let conv = rt.context.conversation_id.clone();
-            let seed = "The accepted and user-edited predecessor handoff.";
-            storage
-                .add_message("accepted", &conv, &MessageContent::user(seed), None, None)
-                .await
-                .unwrap();
-            storage.set_accepted_continuation_handoff_message_id(&conv, "accepted");
-            for i in 0..150 {
-                let text = format!("message {i}: {}", "prior structured activity ".repeat(700));
-                storage
-                    .add_message(
-                        &format!("history-{i}"),
-                        &conv,
-                        &MessageContent::user(text),
-                        None,
-                        None,
-                    )
-                    .await
-                    .unwrap();
-            }
-            let envelope = serde_json::json!({"errors": [{
-                "status": "400",
-                "title": "Bad Request",
-                "detail": format!("Provider '{provider}' returned 400 for model '{model}': {detail}")
-            }]});
-            let error = phoenix_llm::LlmError::from_http_status(400, &envelope.to_string());
-            assert_eq!(error.kind, phoenix_llm::LlmErrorKind::ContextWindowExceeded);
-            rt.llm_client.queue_error(error);
-            rt.llm_client.queue_response(phoenix_llm::LlmResponse {
+            let response = phoenix_llm::LlmResponse {
                 provider_replay: None,
                 content: vec![ContentBlock::text("Recovered handoff.")],
                 end_turn: true,
                 usage: phoenix_llm::Usage::default(),
                 usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
                 stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
-            });
-            let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
-                operation_id: "recover-overflow".into(),
-                rejected_tool_calls: vec![],
-                attempt: 1,
             };
-            rt.state = ConvState::AwaitingContinuation {
-                request: request.clone(),
-            };
-            rt.execute_effect(Effect::RequestContinuation { request })
-                .await
-                .unwrap();
-            rt.llm_task_handle.take().unwrap().await.unwrap();
-
-            let requests = rt.llm_client.recorded_requests();
+            let (requests, event) =
+                submit_counted_compaction_overflow(provider, model, detail, Ok(response)).await;
             let [original, smaller] = requests.as_slice() else {
                 panic!("expected one provider rejection and one smaller request");
             };
@@ -18262,7 +18282,9 @@ mod authoritative_user_message_effect_tests {
                 assert_eq!(actual.source_message_id, expected.source_message_id);
                 assert_eq!(actual.content, expected.content);
             }
-            assert!(smaller.messages[0].content[0].render_text().contains(seed));
+            assert!(smaller.messages[0].content[0]
+                .render_text()
+                .contains("The accepted and user-edited predecessor handoff."));
             assert_eq!(smaller.system[0].text, original.system[0].text);
             assert_eq!(smaller.reserved_output_tokens(), 128_000);
 
@@ -18274,12 +18296,33 @@ mod authoritative_user_message_effect_tests {
                 smaller_identity.capacity_plan_id
             );
             assert!(matches!(
-                rt.event_rx.try_recv().unwrap(),
+                event,
                 Event::ContinuationResponse { operation_id, summary }
                     if operation_id == "recover-overflow" && summary == "Recovered handoff."
             ));
-            assert!(rt.event_rx.try_recv().is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn continuation_smaller_submission_reports_unmeasured_capacity_rejection() {
+        let (requests, event) = submit_counted_compaction_overflow(
+            "bedrock-anthropic",
+            "claude-opus-5-5",
+            serde_json::json!({"message": "prompt is too long: 1411896 tokens > 1000000 maximum"}),
+            Err(phoenix_llm::LlmError::context_window_exceeded(
+                "input exceeds the context window",
+            )),
+        )
+        .await;
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(
+            event,
+            Event::ContinuationFailed {
+                operation_id,
+                error_kind: crate::db::ErrorKind::ContextCapacityConflict,
+                ..
+            } if operation_id == "recover-overflow"
+        ));
     }
 
     #[tokio::test]
