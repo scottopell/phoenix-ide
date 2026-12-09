@@ -8,9 +8,9 @@ extension PhoenixMobileFixtureUITests {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.images, dark: dark)
-            XCTAssertTrue(element("fixture.ready.images").waitForExistence(timeout: 10))
-            XCTAssertTrue(element("tool.imageResult").waitForExistence(timeout: 10))
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            XCTAssertTrue(element("fixture.ready.images").appears(within: 10))
+            XCTAssertTrue(element("tool.imageResult").appears(within: 10))
+            pause(1)
             func scroll(_ swipes: Int, up: Bool, then capture: String) {
                 // At the left edge, beside the images: a drag on one moves its own strip.
                 let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.55))
@@ -21,7 +21,7 @@ extension PhoenixMobileFixtureUITests {
                     } else {
                         low.press(forDuration: 0.05, thenDragTo: high, withVelocity: .fast, thenHoldForDuration: 0)
                     }
-                    RunLoop.current.run(until: Date().addingTimeInterval(0.6))
+                    pause(0.6)
                 }
                 attachScreenshot(named: "fixture-images-\(name)-\(capture)")
             }
@@ -32,11 +32,11 @@ extension PhoenixMobileFixtureUITests {
             XCTAssertTrue(thumbnail.exists)
             thumbnail.tap()
             let done = element("tool.image.done")
-            XCTAssertTrue(done.waitForExistence(timeout: 5), "opened full screen")
-            RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+            XCTAssertTrue(done.appears(within: 5), "opened full screen")
+            pause(0.5)
             attachScreenshot(named: "fixture-images-\(name)-full")
             done.tap()
-            XCTAssertTrue(done.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(done.vanishes(within: 5))
         }
     }
 }

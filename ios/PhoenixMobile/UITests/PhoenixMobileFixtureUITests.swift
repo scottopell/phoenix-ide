@@ -10,13 +10,13 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testFixtureCatalogLaunchesOfflineAndNormalScenarios() throws {
         launchFixture(.catalog)
 
-        XCTAssertTrue(element("fixture.catalog").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.catalog").appears(within: 10))
         attachScreenshot(named: "fixture-catalog")
 
         let offline = element("fixture.catalog.offline")
         for _ in 0..<8 where !(offline.exists && offline.isHittable) { app.swipeUp() }
         offline.tap()
-        XCTAssertTrue(element("fixture.ready.offline").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.offline").appears(within: 10))
         XCTAssertTrue(element("fixture.offlineBanner").exists)
         XCTAssertTrue(element("fixture.stateDetail").exists)
         attachScreenshot(named: "fixture-offline")
@@ -26,7 +26,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
         app.terminate()
         launchFixture(.normal)
-        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.normal").appears(within: 10))
         XCTAssertTrue(scrollTranscript(to: element("message.user")))
         XCTAssertTrue(scrollTranscript(to: element("message.agent")))
         XCTAssertTrue(scrollTranscript(to: element("tool.think")))
@@ -41,7 +41,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testMalformedAndErrorFixturesShowFallbackSurfaces() throws {
         launchFixture(.malformed)
 
-        XCTAssertTrue(element("fixture.ready.malformed").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.malformed").appears(within: 10))
         XCTAssertTrue(scrollTranscript(to: element("tool.genericUse")))
         XCTAssertTrue(scrollTranscript(to: element("tool.genericResult")))
         XCTAssertTrue(app.staticTexts.containing(NSPredicate(format: "label CONTAINS %@", "future_block")).firstMatch.exists)
@@ -49,7 +49,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
         app.terminate()
         launchFixture(.error)
-        XCTAssertTrue(element("fixture.ready.error").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.error").appears(within: 10))
         XCTAssertTrue(element("fixture.storageWarning").exists)
         XCTAssertTrue(scrollTranscript(to: element("tool.bashResult")))
         XCTAssertTrue(element("fixture.stateDetail").exists)
@@ -60,7 +60,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for fixture in [FixtureID.loading, .empty, .cached, .readOnly] {
             app.terminate()
             launchFixture(fixture)
-            XCTAssertTrue(element("fixture.ready.\(fixture.rawValue)").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.\(fixture.rawValue)").appears(within: 10))
             XCTAssertTrue(scrollFixtureShell(to: element("fixture.stateDetail")))
             if fixture == .readOnly {
                 let approval = element("state.taskApprovalCard")
@@ -74,17 +74,17 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     func testStreamingTextIsShownAtOnce() {
         launchFixture(.normal)
-        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.normal").appears(within: 10))
         let text = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'Streaming tail with fixed timing'")).firstMatch
-        XCTAssertTrue(text.waitForExistence(timeout: 5))
+        XCTAssertTrue(text.appears(within: 5))
     }
 
     func testScrollingUpPastTheStreamingTextStaysThere() {
         launchFixture(.normal)
-        XCTAssertTrue(element("fixture.ready.normal").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.normal").appears(within: 10))
         XCTAssertTrue(scrollTranscript(to: element("message.user")))
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        pause(1)
         XCTAssertTrue(element("message.user").isHittable)
     }
 
@@ -93,13 +93,13 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.markdown, ["-fixture-markdown-rtl"], dark: dark)
-            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
-            XCTAssertTrue(element("fixture.markdown.rtl").waitForExistence(timeout: 10))
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
+            XCTAssertTrue(element("fixture.markdown.rtl").appears(within: 10))
+            pause(1)
             attachScreenshot(named: "fixture-markdown-rtl-\(name)")
             // The rest, on a small screen.
             app.scrollViews.firstMatch.swipeUp(velocity: .slow)
-            RunLoop.current.run(until: Date().addingTimeInterval(1))
+            pause(1)
             attachScreenshot(named: "fixture-markdown-rtl-\(name)-below")
             let brightness = try averageBrightness(XCUIScreen.main.screenshot().image)
             XCTAssertEqual(brightness < 0.5, dark, "\(name) brightness \(brightness)")
@@ -113,7 +113,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             app.terminate()
             launchFixture(.list, contentSize: size, dark: dark)
             let row = element("fixture.list.needs-you")
-            XCTAssertTrue(row.waitForExistence(timeout: 10))
+            XCTAssertTrue(row.appears(within: 10))
             XCTAssertEqual(row.label, "Needs you, Approve the migration plan")
             let unread = element("fixture.list.unread")
             for _ in 0..<6 where !unread.exists { app.swipeUp() }
@@ -149,7 +149,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testBoundedCardKeepsAnswersWhileAvailableHeightChanges() throws {
         launchFixture(.boundedCard)
         let option = app.buttons["First 1, The first choice"]
-        XCTAssertTrue(option.waitForExistence(timeout: 10))
+        XCTAssertTrue(option.appears(within: 10))
         option.tap()
         XCTAssertTrue(option.isSelected)
 
@@ -157,7 +157,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(reveal(secondOther, in: "state.questionCard"))
         secondOther.tap()
         let field = element("state.questionOther")
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(within: 5))
         field.tap()
         field.typeText("kept words")
 
@@ -224,7 +224,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(reveal(other, in: "state.questionCard"))
         other.tap()
         let field = element("state.questionOther")
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(within: 5))
         XCTAssertTrue(reveal(field, in: "state.questionCard"))
         field.tap()
         element("fixture.shrink").tap()
@@ -261,7 +261,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// Tells a tap that did not land from a card that is not shown.
     private func showCard(_ name: String) {
         let button = element("fixture.card.\(name)")
-        XCTAssertTrue(button.waitForExistence(timeout: 10))
+        XCTAssertTrue(button.appears(within: 10))
         button.tap()
         let label = element("fixture.cardHeights")
         XCTAssertTrue(
@@ -273,12 +273,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         showCard("question")
         let option = app.buttons["Only, The only choice"]
         XCTAssertTrue(
-            option.waitForExistence(timeout: 5),
+            option.appears(within: 5),
             "\(element("fixture.cardHeights").label)\n\(app.debugDescription)")
         option.tap()
         app.buttons["Other…"].tap()
         let field = element("state.questionOther")
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(within: 5))
         field.tap()
         field.typeText("kept words")
         hideKeyboard()
@@ -294,10 +294,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private func enterFeedback() {
         showCard("shortPlan")
-        XCTAssertTrue(app.buttons["Request changes"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Request changes"].appears(within: 5))
         app.buttons["Request changes"].tap()
         let field = element("state.taskFeedback")
-        XCTAssertTrue(field.waitForExistence(timeout: 5))
+        XCTAssertTrue(field.appears(within: 5))
         field.tap()
         field.typeText("kept feedback")
         hideKeyboard()
@@ -351,7 +351,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let end = Date().addingTimeInterval(5)
         repeat {
             if condition() { return true }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.2))
+            pause(0.2)
         } while Date() < end
         return condition()
     }
@@ -366,7 +366,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             app.terminate()
             app.launchArguments = ["-fixture", FixtureID.markdown.rawValue] + arguments
             app.launch()
-            XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
             XCTAssertTrue(element("markdown.code").exists || name == "XXXL")
             for page in 1...(name == "XXXL" ? 14 : 6) {
                 attachScreenshot(named: "fixture-markdown-\(name)-\(page)")
@@ -377,22 +377,22 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     func testALongPressSelectsWithinABlock() {
         launchFixture(.markdown)
-        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
         let paragraph = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'First paragraph'")).firstMatch
-        XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+        XCTAssertTrue(paragraph.appears(within: 5))
         paragraph.coordinate(withNormalizedOffset: CGVector(dx: 0.1, dy: 0.2)).press(forDuration: 1)
-        XCTAssertTrue(app.menuItems["Copy"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.menuItems["Copy"].appears(within: 5))
         attachScreenshot(named: "fixture-markdown-selection")
     }
 
     /// A marker is drawn beside the text that speaks it, and is no element itself.
     func testMarkersAreSpokenOnceWithTheirText() {
         launchFixture(.markdown)
-        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
         let spoken = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == 'Bullet'")).firstMatch
-        XCTAssertTrue(spoken.waitForExistence(timeout: 5))
+        XCTAssertTrue(spoken.appears(within: 5))
         let boxes = app.descendants(matching: .any)
             .matching(NSPredicate(format: "label == 'Completed'")).firstMatch
         for _ in 0..<4 where !boxes.exists { app.swipeUp() }
@@ -412,10 +412,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// text and a shown one. A stop is `label|value`, and a text has no value.
     func testVoiceOverStopsAtNoMarker() throws {
         launchFixture(.markdown, ["-fixture-spoken"])
-        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
         element("fixture.spoken.read").tap()
         let panel = element("fixture.spoken")
-        XCTAssertTrue(panel.waitForExistence(timeout: 5))
+        XCTAssertTrue(panel.appears(within: 5))
         let spoken = try XCTUnwrap(panel.value as? String).split(separator: "\n").map(String.init)
         let listed = { (text: String) in
             self.app.staticTexts.matching(NSPredicate(format: "label == %@", text)).count
@@ -452,7 +452,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     func testAWideTableScrollsToItsLastColumnWithoutMovingThePage() {
         launchFixture(.markdown)
-        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
         let last = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'Additional content'")).firstMatch
         for _ in 0..<8 where !(last.exists && last.frame.maxY < app.frame.maxY - 40) { app.swipeUp() }
@@ -473,7 +473,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     func testADisclosureOpensAndCloses() {
         launchFixture(.markdown)
-        XCTAssertTrue(element("fixture.ready.markdown").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
         let button = app.buttons.matching(identifier: "markdown.disclosure").element(boundBy: 0)
         for _ in 0..<16 where !(button.exists && button.isHittable) { app.swipeUp() }
         XCTAssertTrue(button.isHittable)
@@ -485,22 +485,22 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertFalse(body.exists)
         attachScreenshot(named: "fixture-markdown-disclosure-closed")
         button.tap()
-        XCTAssertTrue(body.waitForExistence(timeout: 5))
+        XCTAssertTrue(body.appears(within: 5))
         XCTAssertEqual(button.value as? String, "Expanded")
         attachScreenshot(named: "fixture-markdown-disclosure-open")
         button.tap()
-        XCTAssertTrue(body.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(body.vanishes(within: 5))
     }
 
     /// REQ-IOS-028 with real gestures: a reader who swipes up reads, and one who
     /// swipes back down to the tail, past it and bouncing back, follows again.
     func testASwipeBackToTheTailFollowsAgain() {
         launchFixture(.follow)
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let grow = element("fixture.follow.grow")
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.appears(within: 5))
         /// How far the reply's end is above the transcript's bottom edge, if drawn.
         func replyEndAbove() -> CGFloat? {
             reply.exists ? transcript.frame.maxY - reply.frame.maxY : nil
@@ -508,7 +508,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         func growAndWait(_ times: Int) {
             for _ in 0..<times {
                 grow.tap()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+                pause(0.4)
             }
         }
 
@@ -522,7 +522,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
         from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: 250)),
                    withVelocity: .slow, thenHoldForDuration: 0.3)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        pause(1.5)
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
         let read = messages.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "a message is on screen")
@@ -535,7 +535,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
         // Back down to the tail, fast enough to pass the end and bounce back.
         for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        pause(1.5)
         growAndWait(3)
         XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
@@ -544,15 +544,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// content is. Dragged up from the tail, the reader reads and is not followed.
     func testDraggingTheScrollIndicatorReads() {
         launchFixture(.follow)
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let grow = element("fixture.follow.grow")
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.appears(within: 5))
         func growAndWait(_ times: Int) {
             for _ in 0..<times {
                 grow.tap()
-                RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+                pause(0.4)
             }
         }
         growAndWait(3)
@@ -578,7 +578,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
                          withVelocity: .fast, thenHoldForDuration: 0)
             edge.press(forDuration: 0.5, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: -150)),
                        withVelocity: .slow, thenHoldForDuration: 0.2)
-            RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+            pause(1.5)
         } while !leftTheEnd() && tries < 3
         XCTAssertTrue(leftTheEnd(), "moved toward the start, in \(tries) tries")
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
@@ -592,7 +592,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not followed while reading")
         // A message that arrives is offered to a reader, and shown to a follower.
         element("fixture.follow.arrive").tap()
-        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
+        XCTAssertTrue(element("transcript.newMessages").appears(within: 10), "offered")
         XCTAssertEqual(again.frame.minY, place, accuracy: 2, "nothing moved")
     }
 
@@ -602,10 +602,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.follow, ["-fixture-follow-queue", "40", "-fixture-follow-queue-at-load"], dark: dark)
-            XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
             let last = app.descendants(matching: .any).matching(
                 NSPredicate(format: "label CONTAINS 'queued 39'")).firstMatch
-            XCTAssertTrue(last.waitForExistence(timeout: 10), "the last queued message is drawn")
+            XCTAssertTrue(last.appears(within: 10), "the last queued message is drawn")
             XCTAssertTrue(last.isHittable, "and on screen")
             attachScreenshot(named: "tall-queue-at-load-\(name)")
         }
@@ -615,15 +615,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// offered; the offer shows it, and coming back to the tail by hand clears it.
     func testAMessageThatArrivesWhileReadingIsOffered() {
         launchFixture(.follow)
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let arrive = element("fixture.follow.arrive")
         let offer = element("transcript.newMessages")
         let transcript = app.scrollViews.firstMatch
-        XCTAssertTrue(transcript.waitForExistence(timeout: 5))
+        XCTAssertTrue(transcript.appears(within: 5))
 
         var read = readUp(transcript)
         arrive.tap()
-        if !offer.waitForExistence(timeout: 10) {
+        if !offer.appears(within: 10) {
             // What is on screen instead: the control missing, or not in the tree.
             print("NOT OFFERED", read.element().frame, read.place, app.debugDescription)
         }
@@ -632,16 +632,16 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         offer.tap()
         let arrived = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
-        XCTAssertTrue(arrived.waitForExistence(timeout: 10))
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(arrived.appears(within: 10))
+        pause(1)
         XCTAssertTrue(arrived.isHittable, "shown")
         XCTAssertFalse(offer.exists, "the offer goes once taken")
 
         read = readUp(transcript)
         arrive.tap()
-        XCTAssertTrue(offer.waitForExistence(timeout: 10))
+        XCTAssertTrue(offer.appears(within: 10))
         for _ in 0..<3 { transcript.swipeUp(velocity: .fast) }
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        pause(1.5)
         XCTAssertFalse(offer.exists, "back at the tail by hand, the offer goes")
     }
 
@@ -649,12 +649,12 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// reply that arrives, and the reply finished in its place does not move.
     func testWhatArrivesByItselfIsFollowedOrOffered() {
         launchFixture(.follow, ["-fixture-follow-timer"])
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
         let offer = element("transcript.newMessages")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(4))
+        XCTAssertTrue(reply.appears(within: 5))
+        pause(4)
         XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed")
 
         // Less than the reply's height, so that its start stays on screen.
@@ -665,7 +665,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let top = text.frame.minY
         XCTAssertFalse(offer.exists, "nothing has arrived yet")
         element("fixture.follow.arrive").tap()
-        XCTAssertTrue(offer.waitForExistence(timeout: 10), "offered")
+        XCTAssertTrue(offer.appears(within: 10), "offered")
         let finished = app.descendants(matching: .any).matching(
             NSPredicate(format: "value BEGINSWITH 'Arrived 1,'")).firstMatch
         XCTAssertTrue(finished.exists, "the reply arrived as a message")
@@ -676,11 +676,11 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// the reply is followed again as it grows.
     func testAFingerHeldAtTheTailKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertTrue(reply.appears(within: 5))
+        pause(1.5)
         let atTail = transcript.frame.maxY - reply.frame.maxY
         XCTAssertLessThan(abs(atTail), 80, "followed")
         // A short push past the end, then held while the reply grows by several lines.
@@ -701,7 +701,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let deadline = Date().addingTimeInterval(seconds)
         repeat {
             if condition() { return true }
-            RunLoop.current.run(until: Date().addingTimeInterval(0.25))
+            pause(0.25)
         } while Date() < deadline
         return condition()
     }
@@ -709,15 +709,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// The keyboard coming up while the reply is followed keeps its end in view.
     func testTheKeyboardComingUpKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertTrue(reply.appears(within: 5))
+        pause(1.5)
         let atTail = transcript.frame.maxY - reply.frame.maxY
         XCTAssertLessThan(abs(atTail), 80, "followed")
         element("fixture.follow.field").tap()
-        XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+        XCTAssertTrue(app.keyboards.firstMatch.appears(within: 5))
         let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
         if !followed { attachScreenshot(named: "keyboard-not-followed") }
         XCTAssertTrue(followed, "followed above the keyboard: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
@@ -729,19 +729,19 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// TranscriptFollowTests checks the transcript dismisses it interactively.)
     func testTheKeyboardGoingAwayKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        XCTAssertTrue(reply.appears(within: 5))
+        pause(1.5)
         let atTail = transcript.frame.maxY - reply.frame.maxY
         let field = element("fixture.follow.field")
         field.tap()
         let keyboard = app.keyboards.firstMatch
-        XCTAssertTrue(keyboard.waitForExistence(timeout: 5))
+        XCTAssertTrue(keyboard.appears(within: 5))
         XCTAssertTrue(eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 })
         field.typeText("\n")
-        XCTAssertTrue(keyboard.waitForNonExistence(timeout: 5), "put away")
+        XCTAssertTrue(keyboard.vanishes(within: 5), "put away")
         let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
         if !followed { attachScreenshot(named: "not-followed-after-keyboard") }
         XCTAssertTrue(followed, "still followed: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
@@ -752,14 +752,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// itself drifts down as the reply grows above it: tasks/42014.)
     func testDraggingIntoATallQueueReadsIt() {
         launchFixture(.follow, ["-fixture-follow-queue"])
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let grow = element("fixture.follow.grow")
         let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
-        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
+        XCTAssertTrue(queued.firstMatch.appears(within: 10), "the queue is drawn")
         // Opened at the queue's end: back to the reply's end, which is then followed.
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.waitForExistence(timeout: 5))
+        XCTAssertTrue(reply.appears(within: 5))
         // The reply's frame is estimated until it is drawn: aim again until its end is
         // near the edge, where letting go follows it.
         for _ in 0..<4 {
@@ -769,59 +769,59 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
         for _ in 0..<3 {
             grow.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            pause(0.4)
         }
         XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "the reply's end is followed")
         dragBack(transcript, by: -250)
         XCTAssertTrue(queued.allElementsBoundByIndex.contains { $0.isHittable }, "the queue is on screen")
         for _ in 0..<2 {
             grow.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.4))
+            pause(0.4)
         }
         // Not pulled back: the reply's end stays well above the edge, the queue below it.
         XCTAssertGreaterThan(transcript.frame.maxY - reply.frame.maxY, 150, "not pulled back to the reply")
         // Reading, not following: what arrives is offered, not shown.
         element("fixture.follow.arrive").tap()
-        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+        XCTAssertTrue(element("transcript.newMessages").appears(within: 10), "reading: offered")
     }
 
     /// Opened at the end of a queue taller than half the view, the reply's end above the
     /// view: a short drag up inside the queue reads it, and is not taken to the reply.
     func testAShortDragInsideATallQueueStaysThere() {
         launchFixture(.follow, ["-fixture-follow-queue", "24"])
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let reply = element("message.streaming")
         let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
-        XCTAssertTrue(queued.firstMatch.waitForExistence(timeout: 10), "the queue is drawn")
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(queued.firstMatch.appears(within: 10), "the queue is drawn")
+        pause(1)
         XCTAssertFalse(reply.exists && reply.isHittable, "the reply's end is above the view")
         dragBack(transcript, by: 150)
         let read = queued.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "still in the queue")
         let name = read?.label ?? ""
         let place = read?.frame.minY ?? 0
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        pause(1)
         let again = queued.matching(NSPredicate(format: "label == %@", name)).firstMatch
         XCTAssertEqual(again.frame.minY, place, accuracy: 2, "left where it was let go")
         XCTAssertFalse(reply.exists && reply.isHittable, "not taken to the reply")
         element("fixture.follow.arrive").tap()
-        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "reading: offered")
+        XCTAssertTrue(element("transcript.newMessages").appears(within: 10), "reading: offered")
     }
 
     /// A message that does not end the reply lands above it. A reader inside the reply,
     /// its start above the view, should not be moved; today the reply moves.
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {
         launchFixture(.follow)
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let transcript = app.scrollViews.firstMatch
         let grow = element("fixture.follow.grow")
         // Taller than the view, so that the reader can be inside it.
         for _ in 0..<25 {
             grow.tap()
-            RunLoop.current.run(until: Date().addingTimeInterval(0.15))
+            pause(0.15)
         }
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        pause(1)
         dragBack(transcript, by: 150)
         let reply = app.descendants(matching: .any).matching(NSPredicate(
             format: "value BEGINSWITH 'The reply starts here.' OR label BEGINSWITH 'The reply starts here.'")).firstMatch
@@ -829,8 +829,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertLessThan(reply.frame.minY, transcript.frame.minY, "the reader is inside the reply: its start is above the view")
         let top = reply.frame.minY
         element("fixture.follow.steer").tap()
-        XCTAssertTrue(element("transcript.newMessages").waitForExistence(timeout: 10), "offered")
-        RunLoop.current.run(until: Date().addingTimeInterval(1))
+        XCTAssertTrue(element("transcript.newMessages").appears(within: 10), "offered")
+        pause(1)
         XCTAssertEqual(reply.frame.minY, top, accuracy: 2, "the reply did not move: \(reply.frame.minY - top)")
     }
 
@@ -838,20 +838,20 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// reply ends, in sequence order: above the reply's message.
     func testAMessageThatArrivesDuringAReplyIsBelowItUntilItEnds() {
         launchFixture(.follow)
-        XCTAssertTrue(element("fixture.ready.follow").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         element("fixture.follow.grow").tap()
         element("fixture.follow.steer").tap()
         let steer = app.descendants(matching: .any).matching(NSPredicate(
             format: "label CONTAINS 'Steered' OR value CONTAINS 'Steered'")).firstMatch
         let streaming = element("message.streaming")
-        XCTAssertTrue(steer.waitForExistence(timeout: 5))
+        XCTAssertTrue(steer.appears(within: 5))
         XCTAssertTrue(streaming.exists)
         XCTAssertGreaterThan(steer.frame.minY, streaming.frame.minY, "below the reply while it streams")
         element("fixture.follow.arrive").tap()
         let arrived = app.descendants(matching: .any).matching(NSPredicate(
             format: "label BEGINSWITH 'Arrived' OR value BEGINSWITH 'Arrived'")).firstMatch
-        XCTAssertTrue(arrived.waitForExistence(timeout: 5))
-        RunLoop.current.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertTrue(arrived.appears(within: 5))
+        pause(0.5)
         XCTAssertLessThan(steer.frame.minY, arrived.frame.minY, "above the reply once it ended, in sequence order")
     }
 
@@ -860,7 +860,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let from = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
         from.press(forDuration: 0.1, thenDragTo: from.withOffset(CGVector(dx: 0, dy: distance)),
                    withVelocity: .slow, thenHoldForDuration: 0.3)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        pause(1.5)
     }
 
     /// Drags the transcript back, slowly, and returns a message then on screen.
@@ -883,30 +883,30 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.notes, dark: dark)
-            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
             let paragraph = app.descendants(matching: .any).matching(
                 NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
-            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            XCTAssertTrue(paragraph.appears(within: 5))
             paragraph.coordinate(withNormalizedOffset: CGVector(dx: 0.15, dy: 0.25)).press(forDuration: 1)
             let addNote = app.menuItems["Add note"]
-            XCTAssertTrue(addNote.waitForExistence(timeout: 5))
+            XCTAssertTrue(addNote.appears(within: 5))
             attachScreenshot(named: "notes-\(name)-1-menu")
 
             addNote.tap()
             let dock = element("noteDock")
-            XCTAssertTrue(dock.waitForExistence(timeout: 5))
+            XCTAssertTrue(dock.appears(within: 5))
             XCTAssertFalse(element("noteDock.add").isEnabled, "nothing to add yet")
             attachScreenshot(named: "notes-\(name)-2-dock-empty")
 
             let field = element("noteDock.note")
             field.tap()
             field.typeText("Friday is a holiday here; Monday instead?")
-            XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+            XCTAssertTrue(app.keyboards.firstMatch.appears(within: 5))
             attachScreenshot(named: "notes-\(name)-3-dock-keyboard")
             XCTAssertTrue(element("noteDock.add").isEnabled)
 
             element("noteDock.add").tap()
-            XCTAssertTrue(dock.waitForNonExistence(timeout: 5))
+            XCTAssertTrue(dock.vanishes(within: 5))
         }
     }
 
@@ -916,10 +916,10 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.notes, ["-fixture-notes-marked"], dark: dark)
-            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
             let paragraph = app.descendants(matching: .any).matching(
                 NSPredicate(format: "value BEGINSWITH 'Ship the release'")).firstMatch
-            XCTAssertTrue(paragraph.waitForExistence(timeout: 5))
+            XCTAssertTrue(paragraph.appears(within: 5))
             attachScreenshot(named: "marks-\(name)")
         }
     }
@@ -931,14 +931,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             for quote in ["short", "long"] {
                 app.terminate()
                 launchFixture(.notes, ["-fixture-notes-dock", quote], dark: dark)
-                XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
-                XCTAssertTrue(element("noteDock").waitForExistence(timeout: 5))
+                XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
+                XCTAssertTrue(element("noteDock").appears(within: 5))
                 XCTAssertFalse(element("noteDock.add").isEnabled, "nothing to add yet")
                 attachScreenshot(named: "dock-\(name)-\(quote)-1-empty")
                 let field = element("noteDock.note")
                 field.tap()
                 field.typeText("Friday is a holiday here; could we ship on Monday instead?")
-                XCTAssertTrue(app.keyboards.firstMatch.waitForExistence(timeout: 5))
+                XCTAssertTrue(app.keyboards.firstMatch.appears(within: 5))
                 XCTAssertTrue(element("noteDock.add").isEnabled)
                 attachScreenshot(named: "dock-\(name)-\(quote)-2-keyboard")
             }
@@ -952,16 +952,16 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.notes, ["-fixture-notes-marked", "-fixture-notes-missing"], dark: dark)
-            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
             let chip = element("annotations.chip")
-            XCTAssertTrue(chip.waitForExistence(timeout: 5))
+            XCTAssertTrue(chip.appears(within: 5))
             XCTAssertTrue(chip.label.contains("4 notes"), chip.label)
             assertTapTarget(chip.frame.height)
             attachScreenshot(named: "sheet-\(name)-1-chip")
 
             chip.tap()
-            XCTAssertTrue(element("annotations.done").waitForExistence(timeout: 5))
-            XCTAssertTrue(element("annotations.open.1").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.done").appears(within: 5))
+            XCTAssertTrue(element("annotations.open.1").appears(within: 5))
             attachScreenshot(named: "sheet-\(name)-2-list")
 
             let remove = element("annotations.remove.2")
@@ -972,7 +972,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
                 .withOffset(CGVector(dx: remove.frame.midX, dy: remove.frame.midY))
             let below = element("annotations.open.3").frame
             point.tap()
-            XCTAssertTrue(element("annotations.placeholder.2").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.placeholder.2").appears(within: 5))
             XCTAssertEqual(element("annotations.open.3").frame.minY, below.minY, accuracy: 0.5, "the rows below stay in place")
             point.tap()
             XCTAssertTrue(element("annotations.open.1").exists && element("annotations.open.3").exists, "a repeated tap removes nothing")
@@ -980,21 +980,21 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
             element("annotations.open.1").tap()
             let note = element("annotation.note")
-            XCTAssertTrue(note.waitForExistence(timeout: 5))
+            XCTAssertTrue(note.appears(within: 5))
             note.tap()
             note.typeText(" Check the tag.")
             attachScreenshot(named: "sheet-\(name)-4-open")
             app.navigationBars.buttons.element(boundBy: 0).tap()
-            XCTAssertTrue(element("annotations.open.1").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.open.1").appears(within: 5))
             XCTAssertTrue(element("annotations.open.1").label.contains("Check the tag."))
 
             element("annotations.jump.4").tap()
-            XCTAssertTrue(app.staticTexts["This passage is no longer in the conversation."].waitForExistence(timeout: 5))
+            XCTAssertTrue(app.staticTexts["This passage is no longer in the conversation."].appears(within: 5))
             XCTAssertTrue(element("annotations.done").exists, "the sheet stays open")
             attachScreenshot(named: "sheet-\(name)-5-unavailable")
 
             element("annotations.jump.3").tap()
-            XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5), "the sheet closes")
+            XCTAssertTrue(element("annotations.done").vanishes(within: 5), "the sheet closes")
             XCTAssertTrue(chip.label.contains("3 notes"), chip.label)
             attachScreenshot(named: "sheet-\(name)-6-jumped")
         }
@@ -1006,14 +1006,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.notes, ["-fixture-notes-table"], dark: dark)
-            XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+            XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
             let chip = element("annotations.chip")
-            XCTAssertTrue(chip.waitForExistence(timeout: 5))
+            XCTAssertTrue(chip.appears(within: 5))
             chip.tap()
-            XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+            XCTAssertTrue(element("annotations.jump.1").appears(within: 5))
             element("annotations.jump.1").tap()
             XCTAssertTrue(app.staticTexts["This passage is in a part of the table that is not shown."]
-                .waitForExistence(timeout: 5))
+                .appears(within: 5))
             XCTAssertTrue(element("annotations.done").exists, "the sheet stays open")
             attachScreenshot(named: "jump-table-not-shown-\(name)")
         }
@@ -1022,14 +1022,14 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// A jump to a passage inside a collapsed disclosure opens it and shows the passage.
     func testAJumpIntoACollapsedDisclosureShowsThePassage() {
         launchFixture(.notes, ["-fixture-notes-disclosure"])
-        XCTAssertTrue(element("fixture.ready.notes").waitForExistence(timeout: 10))
+        XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
         let hidden = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Keep the old build'")).firstMatch
         XCTAssertFalse(hidden.exists, "collapsed")
         element("annotations.chip").tap()
-        XCTAssertTrue(element("annotations.jump.1").waitForExistence(timeout: 5))
+        XCTAssertTrue(element("annotations.jump.1").appears(within: 5))
         element("annotations.jump.1").tap()
-        XCTAssertTrue(element("annotations.done").waitForNonExistence(timeout: 5))
-        XCTAssertTrue(hidden.waitForExistence(timeout: 5))
+        XCTAssertTrue(element("annotations.done").vanishes(within: 5))
+        XCTAssertTrue(hidden.appears(within: 5))
         XCTAssertTrue(hidden.isHittable, "in view")
         attachScreenshot(named: "jump-into-disclosure")
     }
@@ -1061,7 +1061,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private func scrollFixtureShell(to target: XCUIElement) -> Bool {
         let shell = app.scrollViews.firstMatch
-        guard shell.waitForExistence(timeout: 5) else { return false }
+        guard shell.appears(within: 5) else { return false }
         for _ in 0..<8 {
             if target.exists && target.isHittable { return true }
             shell.swipeUp()
@@ -1071,7 +1071,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     private func scrollTranscript(to target: XCUIElement) -> Bool {
         let transcript = app.scrollViews.element(boundBy: 1)
-        guard transcript.waitForExistence(timeout: 5) else { return false }
+        guard transcript.appears(within: 5) else { return false }
         transcript.swipeDown()
         for _ in 0..<8 {
             if target.exists && target.isHittable { return true }
@@ -1087,6 +1087,13 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// At least the 44 pt a control needs to be tapped.
     func assertTapTarget(_ size: CGFloat, file: StaticString = #filePath, line: UInt = #line) {
         XCTAssertGreaterThanOrEqual(size, 44 - Self.frameTolerance, file: file, line: line)
+    }
+
+    /// Waits a fixed time, as a step of its own in the test's activities.
+    func pause(_ seconds: TimeInterval) {
+        XCTContext.runActivity(named: "Pause \(seconds) s") { _ in
+            RunLoop.current.run(until: Date().addingTimeInterval(seconds))
+        }
     }
 
     func element(_ identifier: String) -> XCUIElement {
@@ -1119,5 +1126,29 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readFile = "read-file"
         case images
         case subAgents = "subagents"
+    }
+}
+
+extension XCUIElement {
+    /// Whether the element exists within `timeout`, looked for at once and then every
+    /// 0.1 s. `waitForExistence(timeout:)` first looks about a second after it is called,
+    /// even for an element already there.
+    func appears(within timeout: TimeInterval) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while !exists {
+            guard Date() < end else { return false }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return true
+    }
+
+    /// Whether the element is gone within `timeout`, looked for as `appears(within:)` does.
+    func vanishes(within timeout: TimeInterval) -> Bool {
+        let end = Date().addingTimeInterval(timeout)
+        while exists {
+            guard Date() < end else { return false }
+            RunLoop.current.run(until: Date().addingTimeInterval(0.1))
+        }
+        return true
     }
 }
