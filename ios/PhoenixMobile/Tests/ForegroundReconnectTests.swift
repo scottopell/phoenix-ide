@@ -37,14 +37,14 @@ final class ForegroundReconnectTests: XCTestCase {
 
     @discardableResult
     private func eventually(
-        _ what: String, within seconds: Double = 60, file: StaticString = #filePath, line: UInt = #line,
+        _ what: @autoclosure () -> String, within seconds: Double = 60, file: StaticString = #filePath, line: UInt = #line,
         _ condition: () -> Bool
     ) async -> Double {
         let start = ContinuousClock.now
         while !condition(), ContinuousClock.now < start + .seconds(seconds) {
             try? await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(condition(), "never: \(what); \(server.timeline)", file: file, line: line)
+        XCTAssertTrue(condition(), "never: \(what()); \(server.timeline)", file: file, line: line)
         let taken = ContinuousClock.now - start
         return Double(taken.components.seconds) + Double(taken.components.attoseconds) / 1e18
     }
@@ -54,7 +54,7 @@ final class ForegroundReconnectTests: XCTestCase {
     private func open(_ row: String = "X") async throws -> ConversationSession {
         let session = try XCTUnwrap(model.session(for: row))
         session.start()
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
         return session
     }
 
@@ -67,7 +67,7 @@ final class ForegroundReconnectTests: XCTestCase {
         // The list stream is never answered.
         server.holdsList = true
         model.foregrounded()
-        await eventually("live again") { session.showsLatest }
+        await eventually("live again (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     /// A cancelled loop can still be waiting for its last bytes.
@@ -88,7 +88,7 @@ final class ForegroundReconnectTests: XCTestCase {
         server.forget()
         server.holdsList = true
         model.foregrounded()
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
         await settle(1)
         XCTAssertFalse(server.log.contains { $0.contains("/chat") }, "\(server.timeline)")
         server.holdsList = false
@@ -269,14 +269,14 @@ final class ForegroundReconnectTests: XCTestCase {
         await settle(0.2)
         model.connectivity.setInterfaceForTesting(nil)
         await eventually("new stream", within: beforeIdle) { self.server.count("/stream") == 1 }
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     func testAnotherInterfaceReconnectsAtOnce() async throws {
         let session = try await open()
         model.foregrounded()
         model.connectivity.setInterfaceForTesting("pdp_ip0")
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
         await settle()
         server.forget()
         model.connectivity.setInterfaceForTesting("pdp_ip0")
@@ -284,13 +284,13 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertEqual(server.count("/stream"), 0)
         model.connectivity.setInterfaceForTesting("en0")
         await eventually("new stream", within: beforeIdle) { self.server.count("/stream") == 1 }
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     func testThePathChangingInTheBackgroundConnectsNothing() async throws {
         let session = try await open()
         model.connectivity.setInterfaceForTesting("pdp_ip0")
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
         model.backgrounded()
         await settle()
         server.forget()
@@ -299,7 +299,7 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertEqual(server.log, [])
         XCTAssertEqual(session.connection, .idle)
         model.foregrounded()
-        await eventually("live again") { session.showsLatest }
+        await eventually("live again (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     /// At the edge of a network.
@@ -366,7 +366,7 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("attempt") { self.server.count("/stream") == 1 }
         XCTAssertEqual(session.connection, .connecting)
         session.reconnectNow()
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     /// A snapshot can take longer than the first attempt waits, on every return.
@@ -388,7 +388,7 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertEqual(session.grownDeadline, 2)
         session.reconnectNow()
         XCTAssertEqual(session.grownDeadline, 2)
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
         XCTAssertEqual(session.grownDeadline, 1)
     }
 
@@ -399,7 +399,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.backgrounded()
         server.stalls = 1
         model.foregrounded()
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     /// The first attempt is too short for it, the next is not.
@@ -409,7 +409,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.backgrounded()
         server.snapshotDelay = 1.5
         model.foregrounded()
-        await eventually("live") { session.showsLatest }
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
     }
 
     /// Left on one network, home on another: the attempt that is stuck on the first
@@ -425,7 +425,7 @@ final class ForegroundReconnectTests: XCTestCase {
         await eventually("stuck") { self.server.count("/stream") == 1 }
         model.backgrounded()
         model.foregrounded()
-        await eventually("live after a return") { session.showsLatest }
+        await eventually("live after a return (\(session.streamStateForTesting))") { session.showsLatest }
 
         model.backgrounded()
         server.stalls = 1
@@ -433,7 +433,7 @@ final class ForegroundReconnectTests: XCTestCase {
         model.foregrounded()
         await eventually("stuck") { self.server.count("/stream") == 1 }
         model.connectivity.setInterfaceForTesting("en0")
-        await eventually("live after a move", within: beforeIdle) { session.showsLatest }
+        await eventually("live after a move (\(session.streamStateForTesting))", within: beforeIdle) { session.showsLatest }
     }
 }
 

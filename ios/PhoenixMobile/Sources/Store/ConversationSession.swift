@@ -34,6 +34,14 @@ final class ConversationSession {
     private var hasStreamSnapshot = false
     /// The transcript is the server's, not a cache that newer messages are missing from.
     var showsLatest: Bool { connection == .live && hasStreamSnapshot }
+
+    #if DEBUG
+    /// The stream's state, for a test's failure message: whether it connected, whether
+    /// its snapshot came, and the last event it applied.
+    var streamStateForTesting: String {
+        "connection \(connection), snapshot \(hasStreamSnapshot ? "received" : "not received"), last sequence \(lastSequenceId)"
+    }
+    #endif
     /// In-flight LLM text accumulated from token events; cleared when the
     /// finalized message arrives or the turn ends.
     private(set) var streamingText = ""
