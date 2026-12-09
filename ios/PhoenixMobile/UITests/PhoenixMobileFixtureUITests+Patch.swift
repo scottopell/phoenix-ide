@@ -20,7 +20,7 @@ extension PhoenixMobileFixtureUITests {
             attachScreenshot(named: "fixture-patch-\(name)-top")
             let copy = app.buttons.matching(identifier: "tool.copy").firstMatch
             XCTAssertTrue(copy.exists, "the diff can be copied")
-            XCTAssertGreaterThanOrEqual(copy.frame.height, 44)
+            assertTapTarget(copy.frame.height)
             app.swipeUp(velocity: .slow)
             RunLoop.current.run(until: Date().addingTimeInterval(0.5))
             let expand = element("tool.patch.expand")
