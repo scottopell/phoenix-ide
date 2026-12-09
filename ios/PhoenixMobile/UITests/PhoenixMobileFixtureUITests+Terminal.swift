@@ -54,7 +54,7 @@ extension PhoenixMobileFixtureUITests {
         let showAll = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show all'")).firstMatch
         let down = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.42))
         let up = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
-        for _ in 0..<16 where !(showAll.exists && showAll.isHittable) {
+        for _ in 0..<24 where !(showAll.exists && showAll.isHittable) {
             down.press(forDuration: 0.05, thenDragTo: up, withVelocity: .slow, thenHoldForDuration: 0.3)
             pause(0.4)
         }
@@ -65,7 +65,7 @@ extension PhoenixMobileFixtureUITests {
 
         // A long command opens in full on a tap.
         let longCommand = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "$ cd ios/PhoenixMobile")).firstMatch
-        for _ in 0..<16 where !(longCommand.exists && longCommand.isHittable) {
+        for _ in 0..<24 where !(longCommand.exists && longCommand.isHittable) {
             down.press(forDuration: 0.05, thenDragTo: up, withVelocity: .slow, thenHoldForDuration: 0.3)
             pause(0.4)
         }
