@@ -561,14 +561,26 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         // A short push past the end shows the indicator, at the right edge near the
         // bottom; held there it takes hold, and dragged up it moves the content toward its
         // start, where a drag of the content up would move it toward its end.
+        //
+        // The indicator fades soon after the push, and the time between two gestures here
+        // is not bounded: on a slow machine the press can come after it, take the content
+        // instead, and leave it at its end. Nothing in that try is the reader's (it stays
+        // past the end), and nothing moves the transcript to its end again until the reply
+        // grows, so a try that leaves the content at its end missed the indicator, and is
+        // made again.
         let middle = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
-        middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -30)),
-                     withVelocity: .fast, thenHoldForDuration: 0)
         let edge = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.9))
-        edge.press(forDuration: 0.5, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: -150)),
-                   withVelocity: .slow, thenHoldForDuration: 0.2)
-        RunLoop.current.run(until: Date().addingTimeInterval(1.5))
-        XCTAssertFalse(reply.exists && reply.frame.maxY < transcript.frame.maxY + 200, "moved toward the start")
+        var tries = 0
+        func leftTheEnd() -> Bool { !(reply.exists && reply.frame.maxY < transcript.frame.maxY + 200) }
+        repeat {
+            tries += 1
+            middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -30)),
+                         withVelocity: .fast, thenHoldForDuration: 0)
+            edge.press(forDuration: 0.5, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: -150)),
+                       withVelocity: .slow, thenHoldForDuration: 0.2)
+            RunLoop.current.run(until: Date().addingTimeInterval(1.5))
+        } while !leftTheEnd() && tries < 3
+        XCTAssertTrue(leftTheEnd(), "moved toward the start, in \(tries) tries")
         let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
         let read = messages.allElementsBoundByIndex.first { $0.isHittable }
         XCTAssertNotNil(read, "a message is on screen")
