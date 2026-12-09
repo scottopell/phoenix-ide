@@ -39,6 +39,8 @@ extension PhoenixMobileFixtureUITests {
         longCall.tap()
         pause(0.5)
         XCTAssertGreaterThan(longCall.frame.height, closedCall + 10, "the long tmux call opened")
+        let input = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "send-keys")).allElementsBoundByIndex
+        XCTAssertTrue(input.contains { $0.label.contains("args: [send-keys") }, "the call's whole input is shown")
 
         // A long output opens in full.
         let showAll = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show all'")).firstMatch

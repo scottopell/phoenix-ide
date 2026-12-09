@@ -253,6 +253,20 @@ private struct TerminalHeader: View {
     }
 }
 
+/// All of a call's input, as the model sent it: what the card's summary leaves out
+/// (a run's readiness and whether its window stays open, a call's wait).
+private struct TerminalCallInput: View {
+    let block: JSONValue
+
+    var body: some View {
+        Text(block["input"]?.compactDescription ?? "")
+            .font(.caption2.monospaced())
+            .foregroundStyle(.secondary)
+            .textSelection(.enabled)
+            .accessibilityIdentifier("tool.terminal.input")
+    }
+}
+
 /// A `tmux` call: `tmux <args>`.
 struct TmuxUseCard: View {
     let block: JSONValue
@@ -260,14 +274,17 @@ struct TmuxUseCard: View {
 
     var body: some View {
         let args = block["input"]?["args"]?.arrayValue?.compactMap(\.stringValue) ?? []
-        Label("tmux \(args.joined(separator: " "))", systemImage: "rectangle.split.3x1")
-            .font(.callout.monospaced())
-            .lineLimit(expanded ? nil : 2)
-            .textSelection(.enabled)
-            .contentShape(Rectangle())
-            .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
-            .accessibilityHint(expanded ? "" : "Shows the whole call")
-            .accessibilityIdentifier("tool.tmux.use")
+        VStack(alignment: .leading, spacing: 2) {
+            Label("tmux \(args.joined(separator: " "))", systemImage: "rectangle.split.3x1")
+                .font(.callout.monospaced())
+                .lineLimit(expanded ? nil : 2)
+                .textSelection(.enabled)
+            if expanded { TerminalCallInput(block: block) }
+        }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
+        .accessibilityHint(expanded ? "" : "Shows the whole call")
+        .accessibilityIdentifier("tool.tmux.use")
     }
 }
 
@@ -288,6 +305,7 @@ struct TmuxRunUseCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+            if expanded { TerminalCallInput(block: block) }
         }
         .contentShape(Rectangle())
         .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
