@@ -41,6 +41,7 @@ impl SseStreamAudience {
                 | SseEvent::Token { .. }
                 | SseEvent::LlmFirstByte { .. }
                 | SseEvent::LlmAttempt { .. }
+                | SseEvent::SubAgentActivity { .. }
                 | SseEvent::AgentDone { .. }
                 | SseEvent::ConversationBecameTerminal { .. }
                 | SseEvent::ConversationUpdate { .. }
@@ -395,6 +396,7 @@ mod tests {
                 pending_truncated,
                 transcript_generation,
                 opening,
+                sub_agent_activity,
             } => {
                 let transcript_coverage = transcript.coverage();
                 let enriched_msgs: Vec<Value> = transcript
@@ -431,6 +433,10 @@ mod tests {
                     "pending_events": pending_json,
                     "pending_truncated": pending_truncated,
                     "opening": opening,
+                    "sub_agent_activity": sub_agent_activity
+                        .iter()
+                        .map(legacy_sub_agent_activity_to_json)
+                        .collect::<Vec<_>>(),
                 })
             }
             SseEvent::Message { message, opening } => {
@@ -613,7 +619,30 @@ mod tests {
                 "sequence_id": sequence_id,
                 "inventory": inventory,
             }),
+            SseEvent::SubAgentActivity {
+                sequence_id,
+                activity,
+            } => json!({
+                "type": "sub_agent_activity",
+                "sequence_id": sequence_id,
+                "activity": legacy_sub_agent_activity_to_json(activity),
+            }),
         }
+    }
+
+    fn legacy_sub_agent_activity_to_json(activity: &crate::runtime::LiveSubAgentActivity) -> Value {
+        json!({
+            "agent_id": activity.agent_id,
+            "child_id": activity.child_id,
+            "state": crate::runtime::public_conversation_state(&activity.state),
+            "state_updated_at": activity.state_updated_at,
+            "retry": activity.retry.map(|retry| json!({
+                "attempt": retry.attempt,
+                "max_attempts": retry.max_attempts,
+                "reason": retry.reason,
+                "retry_at": retry.retry_at,
+            })),
+        })
     }
 
     /// Typed path (production) rendered as a `serde_json::Value` so parity
@@ -808,6 +837,7 @@ mod tests {
             pending_anchor_sequence_id: 0,
             pending_events: vec![live_event.clone()],
             pending_truncated: false,
+            sub_agent_activity: Vec::new(),
         };
         let projected = project_sse_wire(&db, SseStreamAudience::Authenticated, init.clone()).await;
         let value = serde_json::to_value(projected).unwrap();
@@ -934,6 +964,7 @@ mod tests {
             pending_anchor_sequence_id: 0,
             pending_events: Vec::new(),
             pending_truncated: false,
+            sub_agent_activity: Vec::new(),
         };
         assert_parity(&event);
         let typed = typed_sse_event_to_value(&event);
@@ -998,6 +1029,7 @@ mod tests {
             pending_anchor_sequence_id: anchor,
             pending_events: pending,
             pending_truncated: false,
+            sub_agent_activity: Vec::new(),
         };
         assert_parity(&event);
 
@@ -1046,6 +1078,7 @@ mod tests {
             pending_anchor_sequence_id: 50,
             pending_events: Vec::new(),
             pending_truncated: true,
+            sub_agent_activity: Vec::new(),
         };
         assert_parity(&event);
         let typed = typed_sse_event_to_value(&event);
@@ -1302,6 +1335,85 @@ mod tests {
             resets_at: None,
         };
         assert_parity(&event);
+    }
+
+    fn fixture_sub_agent_activity(
+        retry: Option<crate::api::wire::SubAgentRetry>,
+    ) -> crate::runtime::LiveSubAgentActivity {
+        crate::runtime::LiveSubAgentActivity {
+            agent_id: "run-1".to_string(),
+            child_id: "child-1".to_string(),
+            state: ConvState::LlmRequesting { attempt: 2 },
+            state_updated_at: ts(),
+            retry,
+        }
+    }
+
+    #[test]
+    fn parity_sub_agent_activity_retrying() {
+        let event = SseEvent::SubAgentActivity {
+            sequence_id: 32,
+            activity: fixture_sub_agent_activity(Some(crate::api::wire::SubAgentRetry {
+                attempt: 2,
+                max_attempts: 3,
+                reason: phoenix_llm::LlmAttemptReason::ServerError,
+                retry_at: ts() + chrono::Duration::seconds(2),
+            })),
+        };
+        assert_parity(&event);
+        let wire = typed_sse_event_to_value(&event);
+        assert_eq!(wire["type"], "sub_agent_activity");
+        assert_eq!(wire["activity"]["agent_id"], "run-1");
+        assert_eq!(wire["activity"]["child_id"], "child-1");
+        assert_eq!(wire["activity"]["state"]["type"], "llm_requesting");
+        assert_eq!(wire["activity"]["state"]["attempt"], 2);
+        assert_eq!(wire["activity"]["retry"]["reason"], "server_error");
+        assert_eq!(wire["activity"]["retry"]["max_attempts"], 3);
+    }
+
+    #[test]
+    fn parity_sub_agent_activity_without_retry_serializes_null() {
+        let event = SseEvent::SubAgentActivity {
+            sequence_id: 33,
+            activity: fixture_sub_agent_activity(None),
+        };
+        assert_parity(&event);
+        let wire = typed_sse_event_to_value(&event);
+        assert_eq!(wire["activity"]["retry"], Value::Null);
+    }
+
+    #[test]
+    fn parity_init_with_sub_agent_activity() {
+        let event = SseEvent::Init {
+            opening: None,
+            sequence_id: 7,
+            conversation: Box::new(fixture_enriched_conversation()),
+            transcript_generation: 1,
+            transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
+            steering_messages: Vec::new(),
+            agent_working: true,
+            presentation_mode: "working".to_string(),
+            last_sequence_id: 7,
+            stream_incarnation: "test-stream".to_string(),
+            context_window_size: 0,
+            project_name: None,
+            pending_anchor_sequence_id: 0,
+            pending_events: Vec::new(),
+            pending_truncated: false,
+            sub_agent_activity: vec![fixture_sub_agent_activity(None)],
+        };
+        assert_parity(&event);
+        let wire = typed_sse_event_to_value(&event);
+        assert_eq!(wire["sub_agent_activity"][0]["agent_id"], "run-1");
+    }
+
+    #[test]
+    fn shared_transcript_receives_sub_agent_activity() {
+        let event = SseEvent::SubAgentActivity {
+            sequence_id: 34,
+            activity: fixture_sub_agent_activity(None),
+        };
+        assert!(SseStreamAudience::SharedTranscript.allows(&event));
     }
 
     #[test]
@@ -1561,6 +1673,7 @@ mod tests {
                 SseEvent::AgentDone { sequence_id: 24 },
             ],
             pending_truncated: false,
+            sub_agent_activity: Vec::new(),
         };
 
         let filtered = SseStreamAudience::SharedTranscript
@@ -1656,6 +1769,7 @@ mod tests {
             pending_anchor_sequence_id,
             pending_events,
             pending_truncated,
+            sub_agent_activity: Vec::new(),
         };
 
         // Parity holds end-to-end (legacy json! and typed path agree).
@@ -1757,6 +1871,7 @@ mod tests {
             pending_anchor_sequence_id: anchor,
             pending_events: events,
             pending_truncated: truncated,
+            sub_agent_activity: Vec::new(),
         };
         let typed = typed_sse_event_to_value(&init);
         assert_eq!(typed["pending_anchor_sequence_id"], 5);
@@ -1793,6 +1908,7 @@ mod tests {
             pending_anchor_sequence_id: 20,
             pending_events,
             pending_truncated: false,
+            sub_agent_activity: Vec::new(),
         }
     }
 

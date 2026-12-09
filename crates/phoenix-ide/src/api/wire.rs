@@ -299,6 +299,9 @@ pub enum SseWireEvent {
         pending_truncated: bool,
         transcript_coverage: crate::runtime::TranscriptCoverage,
         opening: Option<super::types::ContinuationOpeningView>,
+        /// Live activity of the sub-agents this conversation is waiting on, at
+        /// subscribe time. Later changes arrive as `SubAgentActivity` events.
+        sub_agent_activity: Vec<SubAgentActivity>,
     },
     /// A newly-persisted message joins the conversation. The envelope
     /// `sequence_id` equals `message.sequence_id` by construction.
@@ -453,6 +456,50 @@ pub enum SseWireEvent {
         sequence_id: i64,
         inventory: phoenix_core::domain::work_scope_inventory::WorkScopeInventory,
     },
+    /// A pending sub-agent of this conversation changed phase or scheduled a
+    /// retry. Carries that child's full current activity, not a delta.
+    SubAgentActivity {
+        sequence_id: i64,
+        activity: SubAgentActivity,
+    },
+}
+
+/// Live phase of one pending sub-agent, as shown on its parent's stream.
+#[derive(Debug, Clone, Serialize, TS)]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub struct SubAgentActivity {
+    /// Matches `PendingSubAgent.agent_id` in the parent's state.
+    pub agent_id: String,
+    pub child_id: String,
+    /// The child's state in the same shape as `StateChange.state`.
+    #[ts(type = "unknown")]
+    pub state: Value,
+    pub state_updated_at: DateTime<Utc>,
+    pub retry: Option<SubAgentRetry>,
+}
+
+impl From<crate::runtime::LiveSubAgentActivity> for SubAgentActivity {
+    fn from(activity: crate::runtime::LiveSubAgentActivity) -> Self {
+        Self {
+            agent_id: activity.agent_id,
+            child_id: activity.child_id,
+            state: crate::runtime::public_conversation_state(&activity.state),
+            state_updated_at: activity.state_updated_at,
+            retry: activity.retry,
+        }
+    }
+}
+
+/// The automatic retry a sub-agent last scheduled in its current request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub struct SubAgentRetry {
+    /// The attempt the retry is scheduled for.
+    pub attempt: u32,
+    pub max_attempts: u32,
+    pub reason: phoenix_llm::LlmAttemptReason,
+    /// When the retried attempt is dispatched.
+    pub retry_at: DateTime<Utc>,
 }
 
 impl SseWireEvent {
@@ -478,6 +525,7 @@ impl SseWireEvent {
             SseWireEvent::SteerMessageCancelled { .. } => "steer_message_cancelled",
             SseWireEvent::RateLimitSnapshot { .. } => "rate_limit_snapshot",
             SseWireEvent::WorkScopeUpdate { .. } => "work_scope_update",
+            SseWireEvent::SubAgentActivity { .. } => "sub_agent_activity",
         }
     }
 }
@@ -516,6 +564,7 @@ impl SseWireEvent {
                 pending_events,
                 pending_truncated,
                 opening,
+                sub_agent_activity,
             } => {
                 let (messages, transcript_coverage) = transcript.into_parts();
                 SseWireEvent::Init {
@@ -544,6 +593,10 @@ impl SseWireEvent {
                         .collect(),
                     pending_truncated,
                     opening,
+                    sub_agent_activity: sub_agent_activity
+                        .into_iter()
+                        .map(SubAgentActivity::from)
+                        .collect(),
                 }
             }
             SseEvent::Message { message, opening } => {
@@ -698,6 +751,13 @@ impl SseWireEvent {
             } => SseWireEvent::WorkScopeUpdate {
                 sequence_id,
                 inventory,
+            },
+            SseEvent::SubAgentActivity {
+                sequence_id,
+                activity,
+            } => SseWireEvent::SubAgentActivity {
+                sequence_id,
+                activity: SubAgentActivity::from(activity),
             },
         }
     }

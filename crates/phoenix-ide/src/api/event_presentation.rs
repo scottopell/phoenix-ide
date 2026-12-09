@@ -658,6 +658,7 @@ pub(crate) fn event_messages(event: &crate::runtime::SseEvent) -> Vec<&Message> 
         | SseEvent::Token { .. }
         | SseEvent::LlmFirstByte { .. }
         | SseEvent::LlmAttempt { .. }
+        | SseEvent::SubAgentActivity { .. }
         | SseEvent::AgentDone { .. }
         | SseEvent::ConversationBecameTerminal { .. }
         | SseEvent::ConversationUpdate { .. }

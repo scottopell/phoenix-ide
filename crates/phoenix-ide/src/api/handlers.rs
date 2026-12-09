@@ -5667,6 +5667,7 @@ async fn stream_conversation(
         pending_anchor_sequence_id,
         pending_events,
         pending_truncated,
+        sub_agent_activity: state.runtime.sub_agent_activity_snapshot(&id).await,
     };
 
     Ok(sse_stream(
@@ -9071,6 +9072,10 @@ async fn shared_sse_stream(
         pending_anchor_sequence_id,
         pending_events,
         pending_truncated,
+        sub_agent_activity: state
+            .runtime
+            .sub_agent_activity_snapshot(&conversation_id)
+            .await,
     };
 
     Ok(sse_stream(

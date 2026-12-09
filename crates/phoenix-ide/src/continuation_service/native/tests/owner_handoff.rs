@@ -121,6 +121,7 @@ async fn settled(events: &mut tokio::sync::broadcast::Receiver<crate::runtime::S
                 | crate::runtime::SseEvent::Token { .. }
                 | crate::runtime::SseEvent::LlmFirstByte { .. }
                 | crate::runtime::SseEvent::LlmAttempt { .. }
+                | crate::runtime::SseEvent::SubAgentActivity { .. }
                 | crate::runtime::SseEvent::AgentDone { .. }
                 | crate::runtime::SseEvent::ConversationBecameTerminal { .. }
                 | crate::runtime::SseEvent::ConversationUpdate { .. }

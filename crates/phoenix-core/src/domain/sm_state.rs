@@ -1668,6 +1668,40 @@ conv_state_kinds! {
 }
 
 impl ConvState {
+    /// Sub-agents this conversation is still waiting on.
+    #[must_use]
+    pub fn pending_sub_agents(&self) -> &[PendingSubAgent] {
+        match self {
+            Self::ToolExecuting {
+                pending_sub_agents, ..
+            }
+            | Self::CancellingTool {
+                pending_sub_agents, ..
+            } => pending_sub_agents,
+            Self::AwaitingSubAgents { pending, .. } | Self::CancellingSubAgents { pending, .. } => {
+                pending
+            }
+            Self::Idle
+            | Self::LlmRequesting { .. }
+            | Self::ServerOverloadRetrying { .. }
+            | Self::SeededLlmRequesting { .. }
+            | Self::Provisioning { .. }
+            | Self::CreationCancelled { .. }
+            | Self::Completed { .. }
+            | Self::Failed { .. }
+            | Self::CreationFailed { .. }
+            | Self::Error { .. }
+            | Self::AwaitingRecovery { .. }
+            | Self::AwaitingContinuation { .. }
+            | Self::RecoverableContinuationFailure { .. }
+            | Self::AwaitingTaskApproval { .. }
+            | Self::AwaitingUserResponse { .. }
+            | Self::ContextExhausted { .. }
+            | Self::HandedOff { .. }
+            | Self::Terminal => &[],
+        }
+    }
+
     #[must_use]
     pub const fn kind(&self) -> ConvStateKind {
         match self {

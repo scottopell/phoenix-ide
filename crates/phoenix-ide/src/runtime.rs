@@ -147,6 +147,15 @@ pub(crate) trait ConversationEventDispatcher: Send + Sync + 'static {
     async fn reconcile(&self, _conversation_id: &str) -> Result<(), String> {
         Ok(())
     }
+
+    /// Show a child's live activity on its parent's stream. Never changes the
+    /// parent's state.
+    async fn publish_sub_agent_activity(
+        &self,
+        _parent_conversation_id: &str,
+        _activity: LiveSubAgentActivity,
+    ) {
+    }
 }
 
 #[derive(Clone)]
@@ -195,6 +204,16 @@ impl ConversationEventDispatcher for AddressedConversationEventDispatcher {
             .establish_parent_reconcile_action(conversation_id)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn publish_sub_agent_activity(
+        &self,
+        parent_conversation_id: &str,
+        activity: LiveSubAgentActivity,
+    ) {
+        self.manager
+            .publish_sub_agent_activity(parent_conversation_id, activity)
+            .await;
     }
 }
 
@@ -939,6 +958,18 @@ pub struct ConversationHandle {
 pub(crate) struct LiveSubAgentRun {
     id: String,
     retired: tokio_util::sync::CancellationToken,
+    /// Latest activity of this run; `None` until its first state change.
+    activity: Arc<watch::Sender<Option<LiveSubAgentActivity>>>,
+}
+
+/// One sub-agent's current phase, published to its parent's stream.
+#[derive(Debug, Clone)]
+pub struct LiveSubAgentActivity {
+    pub agent_id: String,
+    pub child_id: String,
+    pub state: ConvState,
+    pub state_updated_at: DateTime<Utc>,
+    pub retry: Option<crate::api::wire::SubAgentRetry>,
 }
 
 /// Capacity of the per-conversation SSE broadcast channel.
@@ -2243,6 +2274,8 @@ pub enum SseEvent {
         /// repopulate the in-flight UI.
         pending_truncated: bool,
         opening: Option<crate::api::ContinuationOpeningView>,
+        /// Activity of the sub-agents this conversation is waiting on.
+        sub_agent_activity: Vec<LiveSubAgentActivity>,
     },
     /// A newly-persisted message joins the conversation. Uses `message.sequence_id`
     /// as its envelope `sequence_id` — no separate field needed because
@@ -2424,6 +2457,12 @@ pub enum SseEvent {
     WorkScopeUpdate {
         sequence_id: i64,
         inventory: phoenix_core::domain::work_scope_inventory::WorkScopeInventory,
+    },
+    /// A pending sub-agent of this conversation changed phase or scheduled a
+    /// retry. Published by the child; the parent's state is unchanged.
+    SubAgentActivity {
+        sequence_id: i64,
+        activity: LiveSubAgentActivity,
     },
 }
 
@@ -6625,6 +6664,7 @@ impl RuntimeManager {
             .map(|run_id| LiveSubAgentRun {
                 id: run_id.clone(),
                 retired: tokio_util::sync::CancellationToken::new(),
+                activity: Arc::new(watch::Sender::new(None)),
             });
         context.resource_scope = match conv.attached_work_scope_id.clone() {
             Some(scope) => crate::work_scope::ResourceScopeKey::Work(scope),
@@ -7083,10 +7123,12 @@ impl RuntimeManager {
                 .sub_agent_parent_conversation_id(&run.id)
                 .await
                 .map_err(|error| error.to_string())?;
-            runtime.with_parent_dispatch(
-                parent_conversation_id,
-                Arc::new(AddressedConversationEventDispatcher::new(Arc::clone(self))),
-            )
+            runtime
+                .with_parent_dispatch(
+                    parent_conversation_id,
+                    Arc::new(AddressedConversationEventDispatcher::new(Arc::clone(self))),
+                )
+                .with_sub_agent_activity(Arc::clone(&run.activity))
         } else {
             runtime
         };
@@ -8209,6 +8251,63 @@ impl RuntimeManager {
             .await
             .get(conversation_id)
             .cloned()
+    }
+
+    /// Broadcast a child's activity on its parent's existing stream. A parent
+    /// with no live or reserved broadcaster has no subscriber to inform.
+    pub(crate) async fn publish_sub_agent_activity(
+        &self,
+        parent_conversation_id: &str,
+        activity: LiveSubAgentActivity,
+    ) {
+        let Ok(mut admitted) = self.acquire_local_authority_pass() else {
+            return;
+        };
+        let Some(broadcaster) = self
+            .existing_conversation_broadcaster(parent_conversation_id)
+            .await
+        else {
+            return;
+        };
+        if broadcaster
+            .admitted_publication(&mut admitted)
+            .event(|sequence_id| SseEvent::SubAgentActivity {
+                sequence_id,
+                activity,
+            })
+            .is_err()
+        {
+            tracing::debug!(
+                parent_conversation_id,
+                "sub-agent activity publication skipped after authority closed"
+            );
+        }
+    }
+
+    /// Latest activity of each live sub-agent the conversation is waiting on,
+    /// in the order of its pending list.
+    pub(crate) async fn sub_agent_activity_snapshot(
+        &self,
+        conversation_id: &str,
+    ) -> Vec<LiveSubAgentActivity> {
+        let runtimes = self.runtimes.read().await;
+        let Some(parent) = runtimes.get(conversation_id) else {
+            return Vec::new();
+        };
+        let state = parent.state_rx.borrow().clone();
+        state
+            .pending_sub_agents()
+            .iter()
+            .filter_map(|pending| {
+                let child_id = pending.child_id.as_deref().unwrap_or(&pending.agent_id);
+                let child = runtimes.get(child_id)?;
+                let run = child.sub_agent_run.as_ref()?;
+                if run.id != pending.agent_id {
+                    return None;
+                }
+                run.activity.borrow().clone()
+            })
+            .collect()
     }
 
     pub(crate) async fn publish_continuation_link(&self, predecessor_id: &str, successor_id: &str) {
@@ -10878,6 +10977,139 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         (manager, parent, specs)
+    }
+
+    fn activity_test_handle(
+        state: ConvState,
+        broadcast_tx: SseBroadcaster,
+        sub_agent_run: Option<LiveSubAgentRun>,
+    ) -> ConversationHandle {
+        let (event_tx, _event_rx) = mpsc::channel(4);
+        let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(4);
+        let (_state_tx, state_rx) = watch::channel(state);
+        ConversationHandle {
+            event_tx: crate::runtime::ConversationEventSender::for_test_receiver(event_tx),
+            acknowledged_event_tx:
+                crate::runtime::cancellation_inbox::AcknowledgedEventSender::for_test_receiver(
+                    acknowledged_event_tx,
+                ),
+            handoff_review_tx: None,
+            turn_trigger: TurnTriggerSlot::default(),
+            broadcast_tx,
+            identity: Arc::new(()),
+            state_rx,
+            startup_llm_recovery_ack: Arc::new(AsyncMutex::new(None)),
+            sub_agent_run,
+        }
+    }
+
+    fn activity_test_run(id: &str, child_id: &str) -> LiveSubAgentRun {
+        LiveSubAgentRun {
+            id: id.to_string(),
+            retired: tokio_util::sync::CancellationToken::new(),
+            activity: Arc::new(watch::Sender::new(Some(LiveSubAgentActivity {
+                agent_id: id.to_string(),
+                child_id: child_id.to_string(),
+                state: ConvState::LlmRequesting { attempt: 2 },
+                state_updated_at: Utc::now(),
+                retry: None,
+            }))),
+        }
+    }
+
+    #[tokio::test]
+    async fn sub_agent_activity_snapshot_follows_the_parents_pending_list() {
+        let manager = test_manager().await;
+        let pending = |agent_id: &str, child_id: Option<&str>| {
+            phoenix_core::domain::sm_state::PendingSubAgent {
+                agent_id: agent_id.to_string(),
+                child_id: child_id.map(str::to_string),
+                task: "task".to_string(),
+                mode: SubAgentMode::Explore,
+            }
+        };
+        let parent_state = ConvState::AwaitingSubAgents {
+            pending: vec![
+                pending("run-b", Some("child-b")),
+                // A pending entry without `child_id` names its transcript by run id.
+                pending("run-a", None),
+                pending("run-missing", Some("child-missing")),
+            ],
+            completed_results: Vec::new(),
+            spawn_tool_id: None,
+        };
+        {
+            let mut runtimes = manager.runtimes.write().await;
+            runtimes.insert(
+                "parent".into(),
+                activity_test_handle(parent_state, SseBroadcaster::new(16, 0), None),
+            );
+            runtimes.insert(
+                "child-b".into(),
+                activity_test_handle(
+                    ConvState::Idle,
+                    SseBroadcaster::new(16, 0),
+                    Some(activity_test_run("run-b", "child-b")),
+                ),
+            );
+            runtimes.insert(
+                "run-a".into(),
+                activity_test_handle(
+                    ConvState::Idle,
+                    SseBroadcaster::new(16, 0),
+                    Some(activity_test_run("run-a", "run-a")),
+                ),
+            );
+            // A finished child's later run on the same transcript is not this
+            // parent's pending run.
+            runtimes.insert(
+                "child-stale".into(),
+                activity_test_handle(
+                    ConvState::Idle,
+                    SseBroadcaster::new(16, 0),
+                    Some(activity_test_run("run-other", "child-stale")),
+                ),
+            );
+        }
+        let snapshot = manager.sub_agent_activity_snapshot("parent").await;
+        let ids: Vec<_> = snapshot.iter().map(|a| a.agent_id.as_str()).collect();
+        assert_eq!(ids, ["run-b", "run-a"]);
+        assert!(manager
+            .sub_agent_activity_snapshot("absent")
+            .await
+            .is_empty());
+    }
+
+    #[tokio::test]
+    async fn sub_agent_activity_is_broadcast_on_the_parents_stream() {
+        let manager = test_manager().await;
+        let broadcaster = SseBroadcaster::new(16, 0);
+        let mut rx = broadcaster.subscribe();
+        manager.runtimes.write().await.insert(
+            "parent".into(),
+            activity_test_handle(ConvState::Idle, broadcaster, None),
+        );
+        let activity = activity_test_run("run-1", "child-1")
+            .activity
+            .borrow()
+            .clone()
+            .unwrap();
+        manager
+            .publish_sub_agent_activity("parent", activity.clone())
+            .await;
+        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("activity broadcast arrives")
+            .unwrap()
+        {
+            SseEvent::SubAgentActivity {
+                activity: published,
+                ..
+            } => assert_eq!(published.agent_id, "run-1"),
+            other => panic!("unexpected event: {other:?}"),
+        }
+        // No broadcaster, no subscriber: publication is a no-op.
+        manager.publish_sub_agent_activity("absent", activity).await;
     }
 
     async fn insert_cancellation_boundary_handle(

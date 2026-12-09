@@ -5,6 +5,7 @@ import type { ErrorPresentation } from "./ErrorPresentation";
 import type { LlmAttemptReason } from "./LlmAttemptReason";
 import type { QueuedSteeringMessage } from "./QueuedSteeringMessage";
 import type { QuotaDetails } from "./QuotaDetails";
+import type { SubAgentActivity } from "./SubAgentActivity";
 import type { TranscriptCoverage } from "./TranscriptCoverage";
 import type { WorkScopeInventory } from "./WorkScopeInventory";
 
@@ -70,7 +71,12 @@ pending_events: Array<unknown>,
  * should fall back to DB-only state and wait for the next live
  * event. Q3 resolution in `sse_wire.allium`.
  */
-pending_truncated: boolean, transcript_coverage: TranscriptCoverage, opening: ContinuationOpeningView | null, } | { "type": "message", sequence_id: number, 
+pending_truncated: boolean, transcript_coverage: TranscriptCoverage, opening: ContinuationOpeningView | null, 
+/**
+ * Live activity of the sub-agents this conversation is waiting on, at
+ * subscribe time. Later changes arrive as `SubAgentActivity` events.
+ */
+sub_agent_activity: Array<SubAgentActivity>, } | { "type": "message", sequence_id: number, 
 /**
  * See the note on `Init.messages` — the message payload is
  * validated against `MessageSchema` and transformed to the UI's
@@ -103,4 +109,4 @@ state_updated_at: string, error?: ErrorPresentation, } | { "type": "llm_first_by
  * `message` field. Kind-aware consumers can narrow against
  * `UserFacingError` (also exported by ts-rs for future use).
  */
-error: unknown, } | { "type": "conversation_hard_deleted", sequence_id: number, conversation_id: string, deleted_conversation_ids: Array<string>, } | { "type": "browser_session_state", sequence_id: number, active: boolean, } | { "type": "bash_tool_progress", sequence_id: number, tool_use_id: string, progress: BashToolProgress, } | { "type": "steer_message_queued", sequence_id: number, message: QueuedSteeringMessage, queue_position: number, } | { "type": "steer_message_cancelled", sequence_id: number, message_id: string, } | { "type": "rate_limit_snapshot", sequence_id: number, snapshot: QuotaDetails, } | { "type": "work_scope_update", sequence_id: number, inventory: WorkScopeInventory, };
+error: unknown, } | { "type": "conversation_hard_deleted", sequence_id: number, conversation_id: string, deleted_conversation_ids: Array<string>, } | { "type": "browser_session_state", sequence_id: number, active: boolean, } | { "type": "bash_tool_progress", sequence_id: number, tool_use_id: string, progress: BashToolProgress, } | { "type": "steer_message_queued", sequence_id: number, message: QueuedSteeringMessage, queue_position: number, } | { "type": "steer_message_cancelled", sequence_id: number, message_id: string, } | { "type": "rate_limit_snapshot", sequence_id: number, snapshot: QuotaDetails, } | { "type": "work_scope_update", sequence_id: number, inventory: WorkScopeInventory, } | { "type": "sub_agent_activity", sequence_id: number, activity: SubAgentActivity, };

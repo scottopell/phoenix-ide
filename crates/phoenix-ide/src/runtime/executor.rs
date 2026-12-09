@@ -2510,6 +2510,17 @@ fn streaming_attempt_timing(metrics: &phoenix_llm::LlmAttemptMetrics) -> Option<
     }
 }
 
+/// Whether a scheduled retry still describes the request `state` is making.
+/// Leaving the request (a response, a tool round, a terminal state) or
+/// starting a fresh attempt 1 ends it.
+fn retry_context_survives(state: &ConvState) -> bool {
+    match state {
+        ConvState::LlmRequesting { attempt } => *attempt > 1,
+        ConvState::ServerOverloadRetrying { .. } | ConvState::AwaitingContinuation { .. } => true,
+        _ => false,
+    }
+}
+
 /// Byte budget for the error text carried by a retryable-failure WARN line.
 const RETRYABLE_FAILURE_LOG_ERROR_BYTES: usize = 500;
 
@@ -2965,6 +2976,10 @@ where
     retry_outcome_rx: mpsc::Receiver<(u64, u32)>,
     /// Durable parent address and in-process dispatcher (sub-agent only).
     parent_dispatch: Option<(String, Arc<dyn crate::runtime::ConversationEventDispatcher>)>,
+    /// This run's published activity (sub-agent only).
+    sub_agent_activity: Option<Arc<watch::Sender<Option<crate::runtime::LiveSubAgentActivity>>>>,
+    /// Retry last scheduled within the current request (sub-agent only).
+    sub_agent_retry: Option<crate::api::wire::SubAgentRetry>,
     /// Channel to request sub-agent spawning (parent only)
     spawn_tx: Option<mpsc::Sender<SubAgentSpawnRequest>>,
     /// Channel to request sub-agent cancellation (parent only)
@@ -3215,6 +3230,8 @@ where
             retry_outcome_tx,
             retry_outcome_rx,
             parent_dispatch: None,
+            sub_agent_activity: None,
+            sub_agent_retry: None,
             spawn_tx: None,
             cancel_tx: None,
             sub_agent_result_buffer: Vec::new(),
@@ -3438,6 +3455,37 @@ where
     ) -> Self {
         self.parent_dispatch = Some((parent_conversation_id, dispatcher));
         self
+    }
+
+    pub fn with_sub_agent_activity(
+        mut self,
+        activity: Arc<watch::Sender<Option<crate::runtime::LiveSubAgentActivity>>>,
+    ) -> Self {
+        self.sub_agent_activity = Some(activity);
+        self
+    }
+
+    /// Record this child's current phase and show it on the parent's stream.
+    async fn publish_sub_agent_activity(&mut self) {
+        let Some(sender) = &self.sub_agent_activity else {
+            return;
+        };
+        self.sub_agent_retry = self
+            .sub_agent_retry
+            .filter(|_| retry_context_survives(&self.state));
+        let activity = crate::runtime::LiveSubAgentActivity {
+            agent_id: self.context.sub_agent_run_id().to_string(),
+            child_id: self.context.conversation_id.clone(),
+            state: self.state.clone(),
+            state_updated_at: self.state_updated_at,
+            retry: self.sub_agent_retry,
+        };
+        sender.send_replace(Some(activity.clone()));
+        if let Some((parent_conversation_id, dispatcher)) = &self.parent_dispatch {
+            dispatcher
+                .publish_sub_agent_activity(parent_conversation_id, activity)
+                .await;
+        }
     }
 
     pub fn with_agent_config(mut self, config: phoenix_agents::AgentConfig) -> Self {
@@ -9448,6 +9496,15 @@ where
                     _ => delay,
                 };
                 let backing_off_ms = u64::try_from(remaining_delay.as_millis()).unwrap_or(u64::MAX);
+                if self.sub_agent_activity.is_some() {
+                    self.sub_agent_retry = Some(crate::api::wire::SubAgentRetry {
+                        attempt,
+                        max_attempts,
+                        reason,
+                        retry_at: Utc::now()
+                            + chrono::Duration::from_std(remaining_delay).unwrap_or_default(),
+                    });
+                }
                 let _ = self
                     .broadcast_tx
                     .admitted_publication(admitted)
@@ -9837,6 +9894,7 @@ where
                         "broadcasted conversation state_change"
                     );
                 }
+                self.publish_sub_agent_activity().await;
                 Ok(None)
             }
             ControlEffect::NotifyAgentDone => {
@@ -20934,6 +20992,47 @@ mod authoritative_user_message_effect_tests {
         assert!(rt.llm_task_handle.is_some());
         rt.abort_external_effects().await;
         assert!(rt.llm_task_handle.is_none());
+    }
+
+    #[tokio::test]
+    async fn sub_agent_activity_carries_the_retry_until_the_request_ends() {
+        let (mut rt, _storage, _broadcast_rx) = runtime(
+            DirectTurnMaterializationEligibility::Fresh,
+            AuthoritativeUserMessageMaterialization::StaleAuthority,
+        );
+        let sender = Arc::new(watch::Sender::new(None));
+        let mut activity = sender.subscribe();
+        rt = rt.with_sub_agent_activity(Arc::clone(&sender));
+        let retry = crate::api::wire::SubAgentRetry {
+            attempt: 2,
+            max_attempts: 3,
+            reason: phoenix_llm::LlmAttemptReason::ServerError,
+            retry_at: Utc::now(),
+        };
+        rt.sub_agent_retry = Some(retry);
+        rt.state = ConvState::LlmRequesting { attempt: 2 };
+        rt.publish_sub_agent_activity().await;
+        let published = activity.borrow_and_update().clone().unwrap();
+        assert_eq!(published.child_id, rt.context.conversation_id);
+        assert_eq!(published.retry, Some(retry));
+
+        rt.state = ConvState::Idle;
+        rt.publish_sub_agent_activity().await;
+        let published = activity.borrow_and_update().clone().unwrap();
+        assert_eq!(published.state, ConvState::Idle);
+        assert_eq!(published.retry, None);
+        assert_eq!(rt.sub_agent_retry, None);
+    }
+
+    #[test]
+    fn retry_context_ends_with_the_request() {
+        assert!(retry_context_survives(&ConvState::LlmRequesting {
+            attempt: 2
+        }));
+        assert!(!retry_context_survives(&ConvState::LlmRequesting {
+            attempt: 1
+        }));
+        assert!(!retry_context_survives(&ConvState::Idle));
     }
 
     async fn process_failed_attempt(
