@@ -25,10 +25,12 @@ struct MessageView: View {
     private var typedBody: some View {
         switch message.message_type {
         case "user":
-            // Meta user-role records (approval seeds, branch markers) are
-            // Phoenix-authored — rendering them as the user's own bubble
-            // misattributes them.
-            if message.content["is_meta"]?.boolValue == true {
+            // Machine-made inputs collapse to one line (REQ-IOS-034); other meta
+            // user-role records (approval seeds, branch markers) are Phoenix-authored,
+            // and rendering them as the user's own bubble misattributes them.
+            if message.inputOrigin == .systemGenerated {
+                SystemInputRow(message: message)
+            } else if message.content["is_meta"]?.boolValue == true {
                 SystemNote(text: noteText, style: .secondary)
             } else {
                 UserMessageView(content: message.content, origin: message.inputOrigin)
@@ -43,8 +45,18 @@ struct MessageView: View {
             // Payload is {trigger, name, body} where body is the expanded
             // prompt — show the trigger, not the expansion.
             SkillRow(content: message.content, origin: message.inputOrigin)
-        case "system", "continuation":
-            SystemNote(text: noteText, style: .secondary)
+        case "continuation":
+            // The web draws nothing for a continuation without its summary.
+            if let summary = message.content["summary"]?.stringValue, !summary.isEmpty {
+                ContinuationBoundaryRow(messageID: message.message_id, summary: summary, createdAt: message.created_at)
+            }
+        case "system":
+            if message.display_data?["productHistoricalHandoff"] != nil,
+               let text = message.content["text"]?.stringValue, !text.isEmpty {
+                ContinuationBoundaryRow(messageID: message.message_id, summary: text, createdAt: message.created_at)
+            } else {
+                SystemNote(text: noteText, style: .secondary)
+            }
         default:
             SystemNote(text: noteText, style: .secondary)
         }

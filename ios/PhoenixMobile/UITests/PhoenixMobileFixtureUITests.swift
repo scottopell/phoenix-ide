@@ -1126,6 +1126,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readFile = "read-file"
         case images
         case subAgents = "subagents"
+        case machineInputs = "machine-inputs"
     }
 }
 
