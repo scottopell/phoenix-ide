@@ -68,6 +68,7 @@ final class TranscriptScrollTests: XCTestCase {
 
     @MainActor
     private func attached(
+        endShown: Bool = true,
         _ body: (UIScrollView, TranscriptScrollBridge, () -> [TranscriptScroll.Event], (CGFloat) -> Void) throws -> Void
     ) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
@@ -85,6 +86,7 @@ final class TranscriptScrollTests: XCTestCase {
         bridge.reader = { events.append($0) }
         bridge.targetBelow = { below }
         bridge.attach(view)
+        if endShown { bridge.showedEnd() }
         view.contentOffset.y = 1_000
         try body(view, bridge, { events }, { below = $0 })
     }
@@ -160,6 +162,37 @@ final class TranscriptScrollTests: XCTestCase {
             setBelow(40)
             view.contentOffset.y = 0
             XCTAssertEqual(events(), [.readerSettled(atTail: false)], "a short transcript is at its tail there")
+        }
+    }
+
+    /// An empty transcript is pinned to its bottom edge by its insets while its first
+    /// messages load; a change of the insets that lands it at its top is the layout's.
+    @MainActor
+    func testATopMoveWithAnInsetChangeIsTheLayouts() throws {
+        try attached { view, _, events, setBelow in
+            view.contentSize.height = 17
+            view.contentInset.top = 633
+            view.contentOffset.y = -633
+            idle()
+            setBelow(135)
+            view.contentInset.top = 768
+            view.contentOffset.y = -768
+            XCTAssertEqual(events(), [], "the insets moved it, not the reader")
+        }
+    }
+
+    /// Until the transcript has shown its first messages at its end, no move without a
+    /// gesture is the reader's; after, a move to the top is again.
+    @MainActor
+    func testBeforeTheEndIsShownNoMoveIsTheReaders() throws {
+        try attached(endShown: false) { view, bridge, events, _ in
+            view.contentOffset.y = 0
+            XCTAssertEqual(events(), [])
+            bridge.showedEnd()
+            view.contentOffset.y = 500
+            idle()
+            view.contentOffset.y = 0
+            XCTAssertEqual(events(), [.readerSettled(atTail: false)])
         }
     }
 
