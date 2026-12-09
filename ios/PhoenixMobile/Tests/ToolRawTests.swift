@@ -39,3 +39,52 @@ final class ToolRawTests: XCTestCase {
         guard case .readFile = result("read_file", "1\tline", display: display) else { return XCTFail("read_file") }
     }
 }
+
+/// Every card of its own is drawn through `ToolRawMenu`, carrying what the generic card shows.
+final class ToolRawRoutingTests: XCTestCase {
+    func testEveryRendererOfItsOwnCarriesTheRawCallOrResult() {
+        var reached = Set<ToolRenderer>()
+        for screen in FixtureScenario.all.compactMap(\.screen) {
+            for message in screen.messages {
+                if message.message_type == "agent" {
+                    for block in message.content.arrayValue ?? [] where block["type"]?.stringValue == "tool_use" {
+                        switch ToolUseBlockView.drawing(block) {
+                        case .own(_, let raw):
+                            XCTAssertEqual(raw.text, ToolRaw.call(block["input"]).text)
+                            reached.insert(ToolRenderer(toolName: block["name"]?.stringValue))
+                        case .generic:
+                            if case .generic = ToolCallCard(block) {} else { XCTFail("a call of its own drawn generic") }
+                        case .hidden:
+                            XCTFail("a call is never hidden")
+                        }
+                    }
+                } else if message.message_type == "tool" {
+                    let toolUse = message.content["tool_use_id"]?.stringValue.flatMap { screen.toolIndex[$0] }
+                    let card = ToolResultCard(content: message.content, toolUse: toolUse, displayData: message.display_data)
+                    switch ToolResultMessageView.drawing(content: message.content, toolUse: toolUse, displayData: message.display_data) {
+                    case .own(_, let raw):
+                        XCTAssertEqual(raw.text, ToolRaw.result(message.content).text)
+                        reached.insert(ToolRenderer(toolName: toolUse?.name))
+                    case .generic:
+                        if case .generic = card {} else { XCTFail("a result of its own drawn generic") }
+                    case .hidden:
+                        if case .hidden = card {} else { XCTFail("a shown result hidden") }
+                    }
+                }
+            }
+        }
+        XCTAssertEqual(Set(ToolRenderer.allCases).subtracting([.generic]).subtracting(reached), [],
+                       "each renderer of its own is reached by a fixture, through the raw menu")
+    }
+
+    /// Text in a card of its own is made selectable only through `toolTextSelectable`,
+    /// whose menu keeps Copy beside the card's Show raw.
+    func testCardsOfTheirOwnMakeTextSelectableOnlyThroughTheirMenu() throws {
+        let views = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .deletingLastPathComponent().appendingPathComponent("Sources/Views")
+        for file in ["ToolViews", "TerminalViews", "SubAgentViews", "ImageResultViews", "ReadFileViews", "PatchViews"] {
+            let source = try String(contentsOf: views.appendingPathComponent("\(file).swift"), encoding: .utf8)
+            XCTAssertFalse(source.contains(".textSelection("), "\(file) selects text without the card's menu")
+        }
+    }
+}

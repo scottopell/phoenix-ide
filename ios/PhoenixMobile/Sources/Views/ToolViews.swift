@@ -19,7 +19,7 @@ import SwiftUI
 // (tool_use_id -> ToolUseRef) because result messages carry only the id.
 
 /// The renderer a tool's calls and results are drawn with.
-enum ToolRenderer: Equatable {
+enum ToolRenderer: Equatable, CaseIterable {
     case bash
     case images
     case patch
@@ -63,12 +63,18 @@ enum ToolRenderer: Equatable {
 struct ToolUseBlockView: View {
     let block: JSONValue
 
-    var body: some View {
+    static func drawing(_ block: JSONValue) -> ToolDrawing<ToolCallCard> {
         switch ToolCallCard(block) {
-        case .generic:
-            GenericToolUseCard(block: block)
-        case let native:
-            ToolRawDisclosure(raw: .call(block["input"])) { NativeToolCall(card: native, block: block) }
+        case .generic: return .generic
+        case let card: return .own(card, raw: .call(block["input"]))
+        }
+    }
+
+    var body: some View {
+        switch Self.drawing(block) {
+        case .hidden: EmptyView()
+        case .generic: GenericToolUseCard(block: block)
+        case .own(let card, let raw): ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
         }
     }
 }
@@ -101,7 +107,7 @@ enum ToolCallCard {
     }
 }
 
-/// A call's own card. `ToolUseBlockView` puts each in a `ToolRawDisclosure`.
+/// A call's own card. `ToolUseBlockView` puts each in a `ToolRawMenu`.
 private struct NativeToolCall: View {
     let card: ToolCallCard
     let block: JSONValue
@@ -130,14 +136,19 @@ struct ToolResultMessageView: View {
     /// The result message's `display_data`: UI data some tools attach.
     var displayData: JSONValue?
 
-    var body: some View {
+    static func drawing(content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?) -> ToolDrawing<ToolResultCard> {
         switch ToolResultCard(content: content, toolUse: toolUse, displayData: displayData) {
-        case .hidden:
-            EmptyView()
-        case .generic:
-            GenericToolResultCard(content: content)
-        case let native:
-            ToolRawDisclosure(raw: .result(content)) { NativeToolResult(card: native) }
+        case .hidden: return .hidden
+        case .generic: return .generic
+        case let card: return .own(card, raw: .result(content))
+        }
+    }
+
+    var body: some View {
+        switch Self.drawing(content: content, toolUse: toolUse, displayData: displayData) {
+        case .hidden: EmptyView()
+        case .generic: GenericToolResultCard(content: content)
+        case .own(let card, let raw): ToolRawMenu(raw: raw) { NativeToolResult(card: card) }
         }
     }
 }
@@ -223,7 +234,7 @@ enum ToolResultCard {
     }
 }
 
-/// A result's own card. `ToolResultMessageView` puts each in a `ToolRawDisclosure`.
+/// A result's own card. `ToolResultMessageView` puts each in a `ToolRawMenu`.
 private struct NativeToolResult: View {
     let card: ToolResultCard
 
@@ -270,7 +281,7 @@ struct ThinkCard: View {
                     .font(.callout.italic())
                     .foregroundStyle(.secondary)
                     .lineLimit(expanded ? nil : 4)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(thoughts)
             }
         }
         .padding(.vertical, 2)
@@ -300,7 +311,7 @@ struct BashUseCard: View {
                 Text(command)
                     .font(.caption.monospaced())
                     .lineLimit(expanded ? nil : 2)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(command)
                 Spacer(minLength: 0)
                 if let label {
                     Text(label)
@@ -501,7 +512,7 @@ struct BashResultCard: View {
                     ScrollView([.horizontal, .vertical]) {
                         Text(result.outputText)
                             .font(.caption.monospaced())
-                            .textSelection(.enabled)
+                            .toolTextSelectable(result.outputText)
                     }
                     .frame(maxHeight: 300)
                 } else {

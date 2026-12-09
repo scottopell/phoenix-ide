@@ -16,13 +16,6 @@ extension PhoenixMobileFixtureUITests {
         var seenNoCode = noCode.exists
         attachScreenshotInEachAppearance(named: "fixture-terminal")
 
-        // What a tool returned can be read under its own card.
-        let raw = app.buttons.matching(identifier: "tool.raw.toggle").allElementsBoundByIndex.last { $0.isHittable }
-        let rawToggle = try XCTUnwrap(raw, "a card's Raw")
-        rawToggle.tap()
-        XCTAssertTrue(element("tool.raw.text").appears(within: 2), "the raw text is shown")
-        attachScreenshot(named: "fixture-terminal-raw")
-        rawToggle.tap()
         // From inside the transcript, which ends near the screen's middle on a tall phone.
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.45))

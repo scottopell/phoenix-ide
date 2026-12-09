@@ -208,7 +208,7 @@ struct TerminalOutputBlock: View {
                 Text(expanded ? text : lines.prefix(Self.collapsedLines).joined(separator: "\n"))
                     .font(.caption.monospaced())
                     .foregroundStyle(isError ? .red : .primary)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(expanded ? text : lines.prefix(Self.collapsedLines).joined(separator: "\n"))
                     .padding(6)
             }
             .frame(maxWidth: .infinity, alignment: .leading)
@@ -243,7 +243,7 @@ private struct TerminalHeader: View {
                 .font(.caption.monospaced())
                 .lineLimit(expanded ? nil : 2)
                 .truncationMode(.middle)
-                .textSelection(.enabled)
+                .toolTextSelectable(title)
             Spacer(minLength: 4)
             Text(outcome)
                 .font(.caption2.weight(.semibold))
@@ -265,7 +265,7 @@ private struct TerminalCallInput: View {
         Text(block["input"]?.compactDescription ?? "")
             .font(.caption2.monospaced())
             .foregroundStyle(.secondary)
-            .textSelection(.enabled)
+            .toolTextSelectable(block["input"]?.compactDescription ?? "")
             .accessibilityIdentifier("tool.terminal.input")
     }
 }
@@ -281,7 +281,7 @@ struct TmuxUseCard: View {
             Label("tmux \(args.joined(separator: " "))", systemImage: "rectangle.split.3x1")
                 .font(.callout.monospaced())
                 .lineLimit(expanded ? nil : 2)
-                .textSelection(.enabled)
+                .toolTextSelectable("tmux \(args.joined(separator: " "))")
             if expanded { TerminalCallInput(block: block) }
         }
         .contentShape(Rectangle())
@@ -302,7 +302,7 @@ struct TmuxRunUseCard: View {
             Text("$ \(input?["cmd"]?.stringValue ?? "")")
                 .font(.callout.monospaced())
                 .lineLimit(expanded ? nil : 3)
-                .textSelection(.enabled)
+                .toolTextSelectable("$ \(input?["cmd"]?.stringValue ?? "")")
             if let name = input?["name"]?.stringValue, !name.isEmpty {
                 Text("in tmux window \(name)")
                     .font(.caption2)
@@ -361,7 +361,7 @@ struct TmuxRunResultCard: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.head)
-                .textSelection(.enabled)
+                .toolTextSelectable("window \(result.window_name) (\(result.window_id)) · \(result.cwd)")
             let stdout = terminalOutput(result.captured_output.stdout)
             let stderr = terminalOutput(result.captured_output.stderr)
             let truncated = result.captured_output.truncated
@@ -393,7 +393,7 @@ struct TerminalErrorCard: View {
                 .foregroundStyle(.red)
             Text(error.message)
                 .font(.caption)
-                .textSelection(.enabled)
+                .toolTextSelectable(error.message)
         }
         .padding(8)
         .frame(maxWidth: .infinity, alignment: .leading)

@@ -29,9 +29,52 @@ struct ToolCopyButton: View {
 }
 
 extension View {
-    /// The text of a tool card's line can be selected, as the generic card's output can.
-    func toolTextSelectable() -> some View {
-        textSelection(.enabled)
+    /// Text inside a tool's own card: a long press on it offers Copy for this text,
+    /// as selection does elsewhere, beside the card's Show raw and Copy raw.
+    func toolTextSelectable(_ text: String) -> some View {
+        modifier(ToolSelectableText(text: text))
+    }
+}
+
+/// Text inside a card of its own. The card's long-press menu would take the press from
+/// the text's selection, so the text carries a menu of its own with both.
+private struct ToolSelectableText: ViewModifier {
+    let text: String
+    @Environment(\.toolRawMenu) private var raw
+
+    func body(content: Content) -> some View {
+        content
+            .textSelection(.enabled)
+            .contextMenu {
+                Button("Copy", systemImage: "doc.on.doc") { ToolCopyButton.copy(text) }
+                if let raw { ToolRawMenuItems(menu: raw) }
+            }
+    }
+}
+
+/// What a card of its own offers on a long press: its raw call or result.
+struct ToolRawMenuActions {
+    let raw: ToolRaw
+    let show: () -> Void
+}
+
+private struct ToolRawMenuKey: EnvironmentKey {
+    static let defaultValue: ToolRawMenuActions? = nil
+}
+
+extension EnvironmentValues {
+    var toolRawMenu: ToolRawMenuActions? {
+        get { self[ToolRawMenuKey.self] }
+        set { self[ToolRawMenuKey.self] = newValue }
+    }
+}
+
+private struct ToolRawMenuItems: View {
+    let menu: ToolRawMenuActions
+
+    var body: some View {
+        Button("Show raw", systemImage: "curlybraces") { menu.show() }
+        Button("Copy raw", systemImage: "doc.on.doc") { ToolCopyButton.copy(menu.raw.text) }
     }
 }
 
@@ -53,6 +96,13 @@ enum ToolRaw {
         }
     }
 
+    var title: String {
+        switch self {
+        case .call: return "Raw call"
+        case .result: return "Raw result"
+        }
+    }
+
     /// At most this much is laid out; the whole is copied.
     static let shownCharacters = 8_000
 
@@ -64,44 +114,66 @@ enum ToolRaw {
     }
 }
 
-/// A tool's own card, with what the tool sent or returned under a disclosure: a card
+/// How a tool call or result is drawn. A card of its own always carries what the
+/// tool sent or returned, which `ToolRawMenu` offers on a long press.
+enum ToolDrawing<Card> {
+    case hidden
+    case generic
+    case own(Card, raw: ToolRaw)
+}
+
+/// A tool's own card, with what the tool sent or returned a long press away: a card
 /// can draw less than the generic card would, never keep it from being read.
-struct ToolRawDisclosure<Card: View>: View {
+struct ToolRawMenu<Card: View>: View {
     let raw: ToolRaw
     @ViewBuilder let card: () -> Card
-    @State private var open = false
+    @State private var showing = false
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            card()
-            Button {
-                withAnimation(.easeInOut(duration: 0.15)) { open.toggle() }
-            } label: {
-                Label(open ? "Hide raw" : "Raw", systemImage: open ? "chevron.up" : "curlybraces")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .frame(minHeight: 44)
+        let menu = ToolRawMenuActions(raw: raw, show: { showing = true })
+        card()
+            .environment(\.toolRawMenu, menu)
+            .contextMenu { ToolRawMenuItems(menu: menu) }
+            .accessibilityAction(named: "Show raw") { showing = true }
+            .accessibilityAction(named: "Copy raw") {
+                ToolCopyButton.copy(raw.text)
+                AccessibilityNotification.Announcement("Copied").post()
             }
-            .buttonStyle(.borderless)
-            .accessibilityLabel(open ? "Hide what the tool sent" : "Show what the tool sent")
-            .accessibilityIdentifier("tool.raw.toggle")
-            if open {
-                let shown = raw.shown
-                HStack(alignment: .top, spacing: 4) {
-                    ScrollView([.horizontal, .vertical]) {
-                        Text(shown.text.isEmpty ? "(empty)" : shown.text)
-                            .font(.caption.monospaced())
-                            .textSelection(.enabled)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            .sheet(isPresented: $showing) { ToolRawSheet(raw: raw) }
+    }
+}
+
+/// What a tool sent or returned, as the generic card shows it, selectable and copyable.
+struct ToolRawSheet: View {
+    let raw: ToolRaw
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        let shown = raw.shown
+        NavigationStack {
+            ScrollView([.horizontal, .vertical]) {
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(shown.text.isEmpty ? "(empty)" : shown.text)
+                        .font(.caption.monospaced())
+                        .textSelection(.enabled)
+                        .accessibilityIdentifier("tool.raw.text")
+                    if let total = shown.total {
+                        Text("Showing the first \(ToolRaw.shownCharacters.formatted()) of \(total.formatted()) characters.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
                     }
-                    .frame(maxHeight: 300)
-                    ToolCopyButton(label: "Copy what the tool sent", text: raw.text)
                 }
-                .accessibilityIdentifier("tool.raw.text")
-                if let total = shown.total {
-                    Text("Showing the first \(ToolRaw.shownCharacters.formatted()) of \(total.formatted()) characters.")
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
+                .padding()
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .navigationTitle(raw.title)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .topBarLeading) {
+                    ToolCopyButton(label: "Copy raw", text: raw.text)
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Done") { dismiss() }.accessibilityIdentifier("tool.raw.done")
                 }
             }
         }
