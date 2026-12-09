@@ -38,7 +38,7 @@ extension PhoenixMobileFixtureUITests {
         }
         XCTAssertEqual(seen.count, 3, "three system inputs, each one row: \(seen.keys)")
         for (label, height) in seen {
-            XCTAssertGreaterThanOrEqual(height, 44, label)
+            assertTapTarget(height)
             XCTAssertLessThan(height, 60, "collapsed to one line: \(label)")
             XCTAssertTrue(label.hasPrefix("System input, "), label)
         }
