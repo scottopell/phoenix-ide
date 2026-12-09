@@ -1,7 +1,7 @@
 use super::{
-    build_continuation_prompt, estimate_message_tokens, flatten_tool_blocks,
-    plan_continuation_history, plan_continuation_suffix, render_messages,
-    render_rejected_tool_call, ContinuationBudgetResult, LlmMessage,
+    build_continuation_prompt, estimate_message_tokens, estimate_messages_tokens,
+    estimate_text_tokens, flatten_tool_blocks, plan_continuation_history, plan_continuation_suffix,
+    render_messages, render_rejected_tool_call, ContinuationBudgetResult, LlmMessage, LlmRequest,
     CONTINUATION_MIN_HEADROOM_TOKENS, CONTINUATION_SYSTEM_PROMPT,
 };
 use crate::db::{Message, MessageContent};
@@ -238,6 +238,82 @@ pub(super) fn plan_with_handoff(
     budget.input_budget = context_window.saturating_sub(fixed_tokens);
     budget.estimated_history_tokens += handoff_tokens;
     Ok(budget)
+}
+
+pub(super) fn shrink_after_input_overflow(
+    request: &LlmRequest,
+    overflow: phoenix_llm::InputContextOverflow,
+    context_window: usize,
+    protected_handoff: bool,
+) -> Option<(LlmRequest, usize, usize)> {
+    let estimated_system: usize = request
+        .system
+        .iter()
+        .map(|block| estimate_text_tokens(&block.text))
+        .sum();
+    let initial_local =
+        estimate_messages_tokens(&request.messages).saturating_add(estimated_system);
+    let output = request.reserved_output_tokens() as usize;
+    let remaining = context_window
+        .min(overflow.limit_tokens as usize)
+        .saturating_sub(output);
+    // Calibrate only from this rejected payload. Leave room for a differently
+    // composed suffix to tokenize at a different density.
+    let provider_target = remaining - remaining.div_ceil(10);
+    let local_target =
+        initial_local.saturating_mul(provider_target) / overflow.input_tokens as usize;
+    let mut retry = request.clone();
+    let instruction = retry.messages.pop()?;
+    let handoff = if protected_handoff {
+        retry.messages.drain(..1).next()
+    } else {
+        None
+    };
+    let fixed_input = estimated_system.saturating_add(estimate_message_tokens(&instruction));
+    if local_target <= fixed_input.saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS) {
+        return None;
+    }
+    let budget = plan_with_handoff(
+        std::mem::take(&mut retry.messages),
+        handoff,
+        local_target,
+        fixed_input,
+        None,
+    )
+    .ok()?;
+    retry.messages = budget.messages;
+    retry.messages.push(instruction);
+    if retry.messages.len() == request.messages.len() {
+        return None;
+    }
+    let retry_local = budget.estimated_history_tokens.saturating_add(fixed_input);
+    Some((retry, initial_local, retry_local))
+}
+
+pub(super) async fn dispatch(
+    client: &dyn super::LlmClient,
+    request: &LlmRequest,
+    overload_deadline: Option<chrono::DateTime<chrono::Utc>>,
+    _admitted: &crate::runtime::AdmittedOperation,
+) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+    let provider = client.complete(request);
+    let Some(deadline) = overload_deadline else {
+        return provider.await;
+    };
+    let started_at = std::time::Instant::now();
+    let remaining = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
+    if let Ok(result) = tokio::time::timeout(remaining, provider).await {
+        return result;
+    }
+    let _ = request
+        .telemetry
+        .as_ref()
+        .expect("compaction identity")
+        .attempt_capture
+        .finalize_timed_out(started_at.elapsed());
+    Err(phoenix_llm::LlmError::server_overloaded(
+        "Server overload retry deadline elapsed",
+    ))
 }
 
 #[cfg(test)]
