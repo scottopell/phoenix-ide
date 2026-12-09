@@ -438,6 +438,9 @@ struct ConversationTranscriptView: View {
             }
             .onAppear {
                 seen.proxy = proxy
+                // Drawn at its end from the first layout: once that is done, a move to the
+                // top is the reader's.
+                if !messages.isEmpty { DispatchQueue.main.async { [seen] in seen.bridge.showedEnd() } }
                 let newBelow = $newBelow
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
@@ -470,6 +473,8 @@ struct ConversationTranscriptView: View {
             .onChange(of: messages.count) { old, new in
                 guard new > old else { return }
                 arrived(animated: true)
+                // The first page, shown at its end once it is laid out.
+                if old == 0 { DispatchQueue.main.async { [seen] in seen.bridge.showedEnd() } }
             }
             // The reader asked for a passage: they read there, and are not followed away.
             .onChange(of: jump?.token) {
