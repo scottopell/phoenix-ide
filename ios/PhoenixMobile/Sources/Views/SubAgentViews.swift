@@ -210,7 +210,7 @@ struct SubAgentResultRow: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .lineLimit(expanded ? nil : 3)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(result.outcome.detail)
             }
             if expanded, let child = result.child_id {
                 SubAgentChildID(id: child)
@@ -251,7 +251,7 @@ struct SubmitUseCard: View {
             Text(text)
                 .font(.callout)
                 .lineLimit(expanded ? nil : 6)
-                .textSelection(.enabled)
+                .toolTextSelectable(text)
         }
         .contentShape(Rectangle())
         .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
@@ -337,7 +337,7 @@ struct SubAgentChildID: View {
         Text("Sub-agent \(id)")
             .font(.caption.monospaced())
             .foregroundStyle(.secondary)
-            .textSelection(.enabled)
+            .toolTextSelectable("Sub-agent \(id)")
             .accessibilityIdentifier("tool.subagents.child")
     }
 }

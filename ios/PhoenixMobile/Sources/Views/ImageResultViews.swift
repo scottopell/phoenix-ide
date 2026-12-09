@@ -66,7 +66,7 @@ struct ImageResultCard: View {
                     .font(.caption2.monospaced())
                     .foregroundStyle(.secondary)
                     .lineLimit(3)
-                    .textSelection(.enabled)
+                    .toolTextSelectable(detail)
                     .accessibilityIdentifier("tool.image.detail")
             }
             ScrollView(.horizontal, showsIndicators: false) {
