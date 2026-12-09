@@ -17,23 +17,34 @@ extension PhoenixMobileFixtureUITests {
             attachScreenshot(named: "fixture-machine-inputs-\(name)-up")
         }
 
+        // From the end up: each system input is checked where it is drawn.
+        app.terminate()
+        launchFixture(.machineInputs)
+        XCTAssertTrue(element("fixture.ready.machine-inputs").appears(within: 10))
+        pause(1)
+        XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "message.input").count, 2, "the event and the reminder keep their bubbles")
         let rows = app.buttons.matching(identifier: "message.systemInput")
+        var seen: [String: CGFloat] = [:]
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
-        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.6))
-        for _ in 0..<6 where rows.count < 3 {
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
+        let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.4))
+        for step in 0..<10 {
+            for row in rows.allElementsBoundByIndex where row.isHittable {
+                seen[row.label] = row.frame.height
+                XCTAssertEqual(row.value as? String, "Collapsed", row.label)
+            }
+            if seen.count >= 3 || step == 9 { break }
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
             pause(0.4)
         }
-        XCTAssertEqual(rows.count, 3, "three system inputs, each one row")
-        for row in rows.allElementsBoundByIndex {
-            XCTAssertGreaterThanOrEqual(row.frame.height, 44, row.label)
-            XCTAssertLessThan(row.frame.height, 90, "collapsed to a line or two: \(row.label)")
-            XCTAssertEqual(row.value as? String, "Collapsed")
-            XCTAssertTrue(row.label.hasPrefix("System input, "), row.label)
+        XCTAssertEqual(seen.count, 3, "three system inputs, each one row: \(seen.keys)")
+        for (label, height) in seen {
+            XCTAssertGreaterThanOrEqual(height, 44, label)
+            XCTAssertLessThan(height, 90, "collapsed to a line or two: \(label)")
+            XCTAssertTrue(label.hasPrefix("System input, "), label)
         }
-        let ember = rows.matching(NSPredicate(format: "label CONTAINS %@", "Ember tracking · 39 active · 2 review flagged")).firstMatch
-        XCTAssertTrue(ember.exists, "the observation's counts, not its text")
-        XCTAssertEqual(app.descendants(matching: .any).matching(identifier: "message.input").count, 2, "the event and the reminder keep their bubbles")
+        XCTAssertTrue(seen.keys.contains { $0.contains("Ember tracking · 39 active · 2 review flagged · review: Nightly sync drops drafts") },
+                      "the observation's counts, not its text")
+        XCTAssertFalse(seen.keys.contains { $0.contains("Saved Ember tracking") })
 
         // Opened in place, and closed again.
         let subAgents = rows.matching(NSPredicate(format: "label CONTAINS %@", "Sub-agent results (2 completed)")).firstMatch
