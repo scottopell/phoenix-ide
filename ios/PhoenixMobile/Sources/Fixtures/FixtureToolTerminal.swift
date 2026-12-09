@@ -47,6 +47,7 @@ extension FixtureScenario {
         let listed = tmux("ok", 0, 6, sessions)
         let failed = tmux("ok", 1, 5, "", "unknown command: no-such-command\n")
         let timedOut = tmux("timed_out", nil, 30000, "", "")
+        let signalled = tmux("ok", nil, 12, "", "")
         let unavailable = #"{"error":"tmux_server_unavailable","message":"no tmux server is running for this conversation"}"#
         let ready = run("ready", "dev", "@3", "./dev.py up", nil, serverLog)
         let started = run("started", "lister", "@2", "ls", nil, blank)
@@ -58,6 +59,11 @@ extension FixtureScenario {
              failed, object(failed), false),
             ("tool-tmux-timeout", "tmux", .object(["args": .array([.string("wait-for"), .string("build")]), "wait_seconds": .number(30)]),
              timedOut, object(timedOut), false),
+            ("tool-tmux-send", "tmux", .object(["args": .array([
+                .string("send-keys"), .string("-t"), .string("dev"),
+                .string("cd ios/PhoenixMobile && xcodebuild test -scheme PhoenixMobile -destination 'platform=iOS Simulator,name=iPhone 17 Pro' -only-testing:PhoenixMobileTests/TerminalViewTests"),
+                .string("Enter"),
+            ])]), signalled, object(signalled), false),
             ("tool-tmux-error", "tmux", .object(["args": .array([.string("list-windows")])]),
              unavailable, object(unavailable), true),
             ("tool-run-ready", "tmux_run", .object(["cmd": .string("./dev.py up"), "name": .string("dev"), "readiness": .object(["mode": .string("text"), "text": .string("listening")])]),

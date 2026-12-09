@@ -49,6 +49,27 @@ struct TmuxRunResult: Decodable, Equatable {
     }
 }
 
+extension TmuxResult {
+    /// How the call ended. `ok` means the wait ended: a process ended by a signal has
+    /// no exit code, which is not a success.
+    var outcomeLabel: String {
+        switch status {
+        case "ok": exit_code.map { "exited \($0)" } ?? "ended without an exit code"
+        case "timed_out": "timed out"
+        case "cancelled": "cancelled"
+        default: status
+        }
+    }
+
+    fileprivate var outcomeColor: Color {
+        switch status {
+        case "ok": exit_code.map { $0 == 0 ? .green : .red } ?? .orange
+        case "timed_out": .orange
+        default: .secondary
+        }
+    }
+}
+
 extension TmuxRunResult {
     /// How far the run got, and its exit code whenever it has one: a run can be ready,
     /// or not ready in time, and have exited too.
@@ -59,7 +80,7 @@ extension TmuxRunResult {
         // is not known here.
         case "started": stage = "started"
         case "ready": stage = "ready"
-        case "exited": return "exited \(exit_code ?? 0)"
+        case "exited": return exit_code.map { "exited \($0)" } ?? "ended without an exit code"
         case "readiness_timed_out": stage = "not ready in time"
         case "start_failed": stage = "failed to start"
         default: stage = status
@@ -75,7 +96,8 @@ extension TmuxRunResult {
     fileprivate var outcomeColor: Color {
         switch status {
         case "started": .blue
-        case "ready", "exited": .green
+        case "ready": .green
+        case "exited": exit_code == nil ? .orange : .green
         case "readiness_timed_out": .orange
         default: .secondary
         }
@@ -170,8 +192,14 @@ struct TerminalOutputBlock: View {
 
     static let collapsedLines = 8
 
+    /// The lines of `text`, split at every kind of line end: in Swift "\r\n" is one
+    /// character, so splitting at "\n" alone leaves CRLF output one line.
+    static func lines(_ text: String) -> [Substring] {
+        text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+    }
+
     var body: some View {
-        let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+        let lines = Self.lines(text)
         VStack(alignment: .leading, spacing: 4) {
             ScrollView(.horizontal, showsIndicators: false) {
                 Text(expanded ? text : lines.prefix(Self.collapsedLines).joined(separator: "\n"))
@@ -228,12 +256,17 @@ private struct TerminalHeader: View {
 /// A `tmux` call: `tmux <args>`.
 struct TmuxUseCard: View {
     let block: JSONValue
+    @State private var expanded = false
 
     var body: some View {
         let args = block["input"]?["args"]?.arrayValue?.compactMap(\.stringValue) ?? []
         Label("tmux \(args.joined(separator: " "))", systemImage: "rectangle.split.3x1")
             .font(.callout.monospaced())
-            .lineLimit(2)
+            .lineLimit(expanded ? nil : 2)
+            .textSelection(.enabled)
+            .contentShape(Rectangle())
+            .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
+            .accessibilityHint(expanded ? "" : "Shows the whole call")
             .accessibilityIdentifier("tool.tmux.use")
     }
 }
@@ -241,20 +274,25 @@ struct TmuxUseCard: View {
 /// A `tmux_run` call: the command, and the window it runs in when named.
 struct TmuxRunUseCard: View {
     let block: JSONValue
+    @State private var expanded = false
 
     var body: some View {
         let input = block["input"]
         VStack(alignment: .leading, spacing: 2) {
             Text("$ \(input?["cmd"]?.stringValue ?? "")")
                 .font(.callout.monospaced())
-                .lineLimit(3)
+                .lineLimit(expanded ? nil : 3)
+                .textSelection(.enabled)
             if let name = input?["name"]?.stringValue, !name.isEmpty {
                 Text("in tmux window \(name)")
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
         }
+        .contentShape(Rectangle())
+        .onTapGesture { withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() } }
         .accessibilityElement(children: .combine)
+        .accessibilityHint(expanded ? "" : "Shows the whole command")
         .accessibilityIdentifier("tool.tmuxRun.use")
     }
 }
@@ -263,16 +301,7 @@ struct TmuxRunUseCard: View {
 struct TmuxResultCard: View {
     let result: TmuxResult
 
-    private var outcome: (String, Color) {
-        switch result.status {
-        case "ok":
-            let code = result.exit_code ?? 0
-            return (code == 0 ? "exited 0" : "exited \(code)", code == 0 ? .green : .red)
-        case "timed_out": return ("timed out", .orange)
-        case "cancelled": return ("cancelled", .secondary)
-        default: return (result.status, .secondary)
-        }
-    }
+    private var outcome: (String, Color) { (result.outcomeLabel, result.outcomeColor) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {

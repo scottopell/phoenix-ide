@@ -11,7 +11,9 @@ extension PhoenixMobileFixtureUITests {
         launchFixtureFollowingTheDevice(.terminal)
         XCTAssertTrue(element("fixture.ready.terminal").appears(within: 10))
         pause(1)
+        let noCode = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "ended without an exit code")).firstMatch
         var seen = Set(expected.filter { element($0).exists })
+        var seenNoCode = noCode.exists
         attachScreenshotInEachAppearance(named: "fixture-terminal")
         // From inside the transcript, which ends near the screen's middle on a tall phone.
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
@@ -20,9 +22,23 @@ extension PhoenixMobileFixtureUITests {
             start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
             pause(0.6)
             seen.formUnion(expected.filter { element($0).exists })
+            seenNoCode = seenNoCode || noCode.exists
             attachScreenshotInEachAppearance(named: "fixture-terminal-up\(step)")
         }
         XCTAssertEqual(Set(expected).subtracting(seen), [], "each kind of card is shown")
+        XCTAssertTrue(seenNoCode, "a result without an exit code says so, not exited 0")
+
+        // A long call opens in full on a tap.
+        let longCall = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH %@", "tmux send-keys")).firstMatch
+        for _ in 0..<6 where !(longCall.exists && longCall.isHittable) {
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.3)
+            pause(0.4)
+        }
+        XCTAssertTrue(longCall.isHittable, "the long tmux call")
+        let closedCall = longCall.frame.height
+        longCall.tap()
+        pause(0.5)
+        XCTAssertGreaterThan(longCall.frame.height, closedCall + 10, "the long tmux call opened")
 
         // A long output opens in full.
         let showAll = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Show all'")).firstMatch

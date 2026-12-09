@@ -88,6 +88,23 @@ final class TerminalViewTests: XCTestCase {
         XCTAssertEqual(run("started", nil).outcomeLabel, "started")
     }
 
+    /// ok means the wait ended: no exit code is not exit code 0.
+    func testAMissingExitCodeIsNotASuccess() {
+        let tmux = TmuxResult(status: "ok", exit_code: nil, duration_ms: 5, stdout: "", stderr: "", truncated: false)
+        XCTAssertEqual(tmux.outcomeLabel, "ended without an exit code")
+        XCTAssertEqual(TmuxResult(status: "ok", exit_code: 0, duration_ms: 5, stdout: "", stderr: "", truncated: false).outcomeLabel, "exited 0")
+        let run = TmuxRunResult(status: "exited", window_name: "w", window_id: "@1", cwd: "/repo", command: "x", exit_code: nil,
+                                captured_output: .init(stdout: "", stderr: "", truncated: false))
+        XCTAssertEqual(run.outcomeLabel, "ended without an exit code")
+    }
+
+    /// CRLF output is as many lines as LF output: Swift keeps "\r\n" as one character.
+    func testCRLFOutputIsCountedInLines() {
+        let crlf = (1...30).map { "line \($0)" }.joined(separator: "\r\n")
+        XCTAssertEqual(TerminalOutputBlock.lines(crlf).count, 30)
+        XCTAssertEqual(TerminalOutputBlock.lines("a\n\nb").count, 3, "blank lines are kept")
+    }
+
     func testADurationIsShort() {
         XCTAssertEqual(terminalDuration(420), "420 ms")
         XCTAssertEqual(terminalDuration(4_200), "4.2 s")
