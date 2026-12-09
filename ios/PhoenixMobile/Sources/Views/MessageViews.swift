@@ -25,7 +25,7 @@ struct MessageView: View {
     private var typedBody: some View {
         switch message.message_type {
         case "user":
-            // Machine-made inputs collapse to one line (REQ-IOS-034); other meta
+            // Machine-made inputs collapse to one line (REQ-IOS-029); other meta
             // user-role records (approval seeds, branch markers) are Phoenix-authored,
             // and rendering them as the user's own bubble misattributes them.
             if message.inputOrigin == .systemGenerated {

@@ -1,7 +1,7 @@
 import XCTest
 
 extension PhoenixMobileFixtureUITests {
-    /// REQ-IOS-034: each system-generated input and the continuation boundary is one line,
+    /// REQ-IOS-029: each system-generated input and the continuation boundary is one line,
     /// opened in place; an event and a reminder keep their own form. Captured in each appearance.
     func testMachineInputsAreOneLineUntilOpened() throws {
         for (name, dark) in [("light", false), ("dark", true)] {

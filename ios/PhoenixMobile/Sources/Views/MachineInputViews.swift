@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// How a machine-made input reads while collapsed (REQ-IOS-034, the web's REQ-CONV-023a):
+/// How a machine-made input reads while collapsed (REQ-IOS-029, the web's REQ-CONV-023a):
 /// the same label and summary rules as the web, so the two clients read alike.
 enum MachineInput {
     /// The web's `truncateLabel` budget for a system input's summary.

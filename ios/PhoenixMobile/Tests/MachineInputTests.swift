@@ -2,7 +2,7 @@ import XCTest
 
 @testable import PhoenixMobile
 
-/// REQ-IOS-034: a machine-made input reads as one line, by the web's label and summary rules.
+/// REQ-IOS-029: a machine-made input reads as one line, by the web's label and summary rules.
 final class MachineInputTests: XCTestCase {
     func testASummaryIsTheTextOnOneLineCutLikeTheWeb() {
         XCTAssertEqual(MachineInput.oneLine("Sub-agent results\n\n  (2 completed)", max: 80), "Sub-agent results (2 completed)")
