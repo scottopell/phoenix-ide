@@ -2510,6 +2510,166 @@ fn streaming_attempt_timing(metrics: &phoenix_llm::LlmAttemptMetrics) -> Option<
     }
 }
 
+/// Byte budget for the error text carried by a retryable-failure WARN line.
+const RETRYABLE_FAILURE_LOG_ERROR_BYTES: usize = 500;
+
+/// Fields of the WARN line for one failed auto-retryable LLM attempt.
+#[derive(Debug, PartialEq)]
+struct RetryableFailureLog {
+    error_kind: crate::db::ErrorKind,
+    elapsed_ms: Option<u64>,
+    provider_event_count: Option<u32>,
+    silent_stall: bool,
+    error: String,
+}
+
+impl RetryableFailureLog {
+    /// `None` for kinds that are never automatically retried.
+    fn new(
+        kind: phoenix_llm::LlmErrorKind,
+        message: &str,
+        metrics: Option<&phoenix_llm::LlmAttemptMetrics>,
+    ) -> Option<Self> {
+        if !kind.is_auto_retryable() {
+            return None;
+        }
+        let error_kind = llm_error_to_db_error(kind);
+        let silent_stall = metrics
+            .and_then(streaming_attempt_timing)
+            .is_some_and(|attempt| error_kind.is_silent_stall_failure(&attempt));
+        Some(Self {
+            error_kind,
+            elapsed_ms: metrics.map(|metrics| metrics.total_duration_ms),
+            provider_event_count: metrics.map(|metrics| metrics.stream.provider_event_count),
+            silent_stall,
+            error: phoenix_core::text_bounds::truncate_with_marker(
+                message,
+                RETRYABLE_FAILURE_LOG_ERROR_BYTES,
+                "…",
+            ),
+        })
+    }
+
+    fn emit(&self, conversation_id: &str, model: &str, access_plan: Option<&str>, attempt: u32) {
+        tracing::warn!(
+            conversation_id,
+            model,
+            access_plan,
+            attempt,
+            error_kind = ?self.error_kind,
+            elapsed_ms = self.elapsed_ms,
+            provider_event_count = self.provider_event_count,
+            silent_stall = self.silent_stall,
+            error = %self.error,
+            "Retryable LLM attempt failed"
+        );
+    }
+}
+
+fn warn_retryable_llm_failure(
+    error: &phoenix_llm::LlmError,
+    metrics: Option<&phoenix_llm::LlmAttemptMetrics>,
+    conversation_id: &str,
+    model: &str,
+    access_plan: Option<&str>,
+    attempt: u32,
+) {
+    if let Some(log) = RetryableFailureLog::new(error.kind, &error.message, metrics) {
+        log.emit(conversation_id, model, access_plan, attempt);
+    }
+}
+
+#[cfg(test)]
+mod retryable_failure_log_tests {
+    use super::*;
+
+    fn metrics(
+        transport: phoenix_llm::LlmTransport,
+        total_duration_ms: u64,
+        provider_event_count: u32,
+    ) -> phoenix_llm::LlmAttemptMetrics {
+        let mut stream = phoenix_core::domain::llm_types::ProviderStreamTelemetry::non_streaming();
+        stream.provider_event_count = provider_event_count;
+        phoenix_llm::LlmAttemptMetrics {
+            capacity_plan_id: None,
+            conversation_id: "conv".into(),
+            root_conversation_id: "conv".into(),
+            request_id: "req".into(),
+            retry_attempt: 1,
+            provider: "openai".into(),
+            model: "model".into(),
+            transport,
+            total_duration_ms,
+            stream,
+            outcome: phoenix_llm::LlmAttemptOutcome::ServerError,
+        }
+    }
+
+    #[test]
+    fn silent_streaming_server_error_is_flagged() {
+        let metrics = metrics(phoenix_llm::LlmTransport::HttpSse, 301_200, 0);
+        let log = RetryableFailureLog::new(
+            phoenix_llm::LlmErrorKind::ServerError,
+            "Server disconnected without sending a response",
+            Some(&metrics),
+        )
+        .unwrap();
+        assert_eq!(
+            log,
+            RetryableFailureLog {
+                error_kind: crate::db::ErrorKind::ServerError,
+                elapsed_ms: Some(301_200),
+                provider_event_count: Some(0),
+                silent_stall: true,
+                error: "Server disconnected without sending a response".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn fast_or_eventful_or_non_streaming_failures_are_not_silent_stalls() {
+        for metrics in [
+            metrics(phoenix_llm::LlmTransport::HttpSse, 100, 0),
+            metrics(phoenix_llm::LlmTransport::Websocket, 301_000, 3),
+            metrics(phoenix_llm::LlmTransport::HttpJson, 301_000, 0),
+        ] {
+            let log = RetryableFailureLog::new(
+                phoenix_llm::LlmErrorKind::Network,
+                "reset",
+                Some(&metrics),
+            )
+            .unwrap();
+            assert!(!log.silent_stall);
+        }
+        let log = RetryableFailureLog::new(phoenix_llm::LlmErrorKind::TimedOut, "deadline", None)
+            .unwrap();
+        assert_eq!(
+            (log.elapsed_ms, log.provider_event_count, log.silent_stall),
+            (None, None, false)
+        );
+    }
+
+    #[test]
+    fn non_retryable_kinds_are_not_logged() {
+        for kind in [
+            phoenix_llm::LlmErrorKind::Auth,
+            phoenix_llm::LlmErrorKind::InvalidRequest,
+            phoenix_llm::LlmErrorKind::ConnectivityUnavailable,
+            phoenix_llm::LlmErrorKind::UsageLimitReached,
+        ] {
+            assert_eq!(RetryableFailureLog::new(kind, "nope", None), None);
+        }
+    }
+
+    #[test]
+    fn long_errors_are_truncated_on_a_char_boundary() {
+        let message = "é".repeat(400);
+        let log = RetryableFailureLog::new(phoenix_llm::LlmErrorKind::ServerError, &message, None)
+            .unwrap();
+        assert_eq!(log.error, format!("{}…", "é".repeat(250)));
+    }
+}
+
 #[cfg(test)]
 mod llm_retry_episode_tests {
     use super::*;
@@ -10866,7 +11026,17 @@ where
                         request_id: request_id.clone(),
                     }
                 }
-                Err(e) => llm_error_to_outcome(e, &request_id, &model_id),
+                Err(e) => {
+                    warn_retryable_llm_failure(
+                        &e,
+                        attempt_capture.finalized().as_ref(),
+                        &conv_id,
+                        &model_id,
+                        access_plan.as_deref(),
+                        retry_attempt,
+                    );
+                    llm_error_to_outcome(e, &request_id, &model_id)
+                }
             };
 
             let finalized_metrics = attempt_capture.finalized();
@@ -13123,6 +13293,14 @@ where
                 }
                 Err(e) => {
                     tracing::error!(error = %e, "Continuation LLM request failed");
+                    warn_retryable_llm_failure(
+                        &e,
+                        finalized_metrics.as_ref(),
+                        &conv_id,
+                        &model_id,
+                        access_plan.as_deref(),
+                        retry_attempt,
+                    );
                     let event = continuation_error_to_event(
                         e,
                         operation_id,
