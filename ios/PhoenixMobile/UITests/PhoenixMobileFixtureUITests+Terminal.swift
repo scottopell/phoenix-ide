@@ -8,7 +8,7 @@ extension PhoenixMobileFixtureUITests {
             "tool.tmux.use", "tool.tmuxRun.use", "tool.tmux.result", "tool.tmuxRun.result",
             "tool.terminal.error", "tool.terminal.commands", "tool.terminal.startedAt", "tool.genericResult",
         ]
-        launchFixtureFollowingTheDevice(.terminal)
+        launchFixtureWithAppearanceControl(.terminal)
         XCTAssertTrue(element("fixture.ready.terminal").appears(within: 10))
         pause(1)
         let noCode = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "ended without an exit code")).firstMatch

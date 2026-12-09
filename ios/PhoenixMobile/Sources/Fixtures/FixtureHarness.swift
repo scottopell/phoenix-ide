@@ -8,15 +8,9 @@ enum FixtureAppLaunch {
         arguments.contains("-fixture-dark")
     }
 
-    /// The fixture follows the device's appearance, which a test can change while the
-    /// app runs, instead of the one its launch names.
-    static let systemAppearanceFlag = "-fixture-system-appearance"
-
-    /// The appearance the fixture is drawn in: nil follows the device's.
-    static func colorScheme(in arguments: [String]) -> ColorScheme? {
-        if arguments.contains(systemAppearanceFlag) { return nil }
-        return isDark(in: arguments) ? .dark : .light
-    }
+    /// The fixture shows a control that switches it between light and dark while it
+    /// runs, so a test captures both without launching again.
+    static let appearanceControlFlag = "-fixture-appearance-control"
 
     static func isRequested(in arguments: [String]) -> Bool {
         arguments.contains(flag)
@@ -195,13 +189,26 @@ struct InvalidFixtureView: View {
 
 struct FixtureRootView: View {
     let selection: FixtureScenario.ID
+    @State private var dark = FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments)
+    private let hasAppearanceControl = ProcessInfo.processInfo.arguments.contains(FixtureAppLaunch.appearanceControlFlag)
 
     var body: some View {
         NavigationStack {
             FixtureScenarioView(scenario: FixtureScenario.scenario(for: selection))
         }
-        .preferredColorScheme(FixtureAppLaunch.colorScheme(in: ProcessInfo.processInfo.arguments))
+        .preferredColorScheme(dark ? .dark : .light)
         .accessibilityIdentifier("fixture.root.\(selection.rawValue)")
+        // After the root's identifier, which would otherwise be the control's too.
+        .overlay(alignment: .topTrailing) {
+            if hasAppearanceControl {
+                Button { dark.toggle() } label: {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(dark ? "Dark" : "Light")
+                .accessibilityIdentifier("fixture.appearance")
+            }
+        }
     }
 }
 

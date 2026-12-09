@@ -1096,37 +1096,26 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
-    /// Launches `fixture` once, following the device's appearance, which
-    /// `attachScreenshotInEachAppearance(named:)` changes while it runs. The device is
-    /// put back in light when the test ends.
-    func launchFixtureFollowingTheDevice(_ fixture: FixtureID) {
-        XCUIDevice.shared.appearance = .light
-        addTeardownBlock { XCUIDevice.shared.appearance = .light }
+    /// Launches `fixture` once, in light, with its control for switching to dark, which
+    /// `attachScreenshotInEachAppearance(named:)` uses. The device's own appearance is
+    /// not used: a simulator on CI lets changes to it pass.
+    func launchFixtureWithAppearanceControl(_ fixture: FixtureID) {
         app.terminate()
-        launchFixture(fixture, ["-fixture-system-appearance"])
+        launchFixture(fixture, ["-fixture-appearance-control"])
     }
 
     /// The screen as it is, in light and then in dark, without launching again. Each
-    /// screenshot is taken once the screen is drawn in its appearance, which takes the
-    /// device about two seconds, and longer on a loaded machine.
+    /// screenshot is taken once the screen is drawn in its appearance: two shots a
+    /// quarter second apart agree.
     func attachScreenshotInEachAppearance(named name: String, file: StaticString = #filePath, line: UInt = #line) {
-        for (appearance, suffix) in [(XCUIDevice.Appearance.light, "light"), (.dark, "dark")] {
-            XCUIDevice.shared.appearance = appearance
-            let dark = appearance == .dark
-            // Drawn in it, and no longer crossfading: two shots a quarter second apart
-            // agree.
+        let control = element("fixture.appearance")
+        for (dark, suffix) in [(false, "light"), (true, "dark")] {
+            if control.label != (dark ? "Dark" : "Light") { control.tap() }
             var shot = XCUIScreen.main.screenshot()
             var brightness = (try? averageBrightness(shot.image)) ?? -1
-            let end = Date().addingTimeInterval(8)
-            var askedAgain = false
+            let end = Date().addingTimeInterval(5)
             while Date() < end {
                 pause(0.25)
-                // The device now and then lets a change pass: asked again once.
-                if !askedAgain, end.timeIntervalSinceNow < 5, (brightness < 0.5) != dark {
-                    XCUIDevice.shared.appearance = appearance == .dark ? .light : .dark
-                    XCUIDevice.shared.appearance = appearance
-                    askedAgain = true
-                }
                 let next = XCUIScreen.main.screenshot()
                 let nextBrightness = (try? averageBrightness(next.image)) ?? -1
                 let settled = abs(nextBrightness - brightness) < 0.01 && (nextBrightness < 0.5) == dark
@@ -1140,7 +1129,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
-        XCUIDevice.shared.appearance = .light
+        if control.label != "Light" { control.tap() }
     }
 
     func element(_ identifier: String) -> XCUIElement {
