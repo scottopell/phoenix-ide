@@ -11,11 +11,13 @@ extension PhoenixMobileFixtureUITests {
             let results = app.descendants(matching: .any).matching(identifier: "tool.patch.result")
             XCTAssertTrue(results.firstMatch.appears(within: 10))
             XCTAssertEqual(results.count, 3, "a card for each diff")
-            XCTAssertTrue(element("tool.genericResult").exists, "the failed patch, as it is")
+            var sawFailure = element("tool.genericResult").exists
             attachScreenshot(named: "fixture-patch-\(name)")
             // The first of them, the small diff, above.
             app.swipeDown(velocity: .slow)
             pause(0.5)
+            sawFailure = sawFailure || element("tool.genericResult").exists
+            XCTAssertTrue(sawFailure, "the failed patch, as it is")
             XCTAssertTrue(element("tool.patch.warning").exists, "the receipt's warning is shown")
             attachScreenshot(named: "fixture-patch-\(name)-top")
             let copy = app.buttons.matching(identifier: "tool.copy").firstMatch

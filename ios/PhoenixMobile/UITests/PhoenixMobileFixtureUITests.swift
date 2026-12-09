@@ -134,7 +134,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
-    private func averageBrightness(_ image: UIImage) throws -> Double {
+    func averageBrightness(_ image: UIImage) throws -> Double {
         let source = try XCTUnwrap(image.cgImage)
         var pixel = [UInt8](repeating: 0, count: 4)
         let context = try XCTUnwrap(CGContext(
@@ -1096,6 +1096,42 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// Launches `fixture` once, in light, with its control for switching to dark, which
+    /// `attachScreenshotInEachAppearance(named:)` uses. The device's own appearance is
+    /// not used: a simulator on CI lets changes to it pass.
+    func launchFixtureWithAppearanceControl(_ fixture: FixtureID) {
+        app.terminate()
+        launchFixture(fixture, ["-fixture-appearance-control"])
+    }
+
+    /// The screen as it is, in light and then in dark, without launching again. Each
+    /// screenshot is taken once the screen is drawn in its appearance: two shots a
+    /// quarter second apart agree.
+    func attachScreenshotInEachAppearance(named name: String, file: StaticString = #filePath, line: UInt = #line) {
+        let control = element("fixture.appearance")
+        for (dark, suffix) in [(false, "light"), (true, "dark")] {
+            if control.label != (dark ? "Dark" : "Light") { control.tap() }
+            var shot = XCUIScreen.main.screenshot()
+            var brightness = (try? averageBrightness(shot.image)) ?? -1
+            let end = Date().addingTimeInterval(5)
+            while Date() < end {
+                pause(0.25)
+                let next = XCUIScreen.main.screenshot()
+                let nextBrightness = (try? averageBrightness(next.image)) ?? -1
+                let settled = abs(nextBrightness - brightness) < 0.01 && (nextBrightness < 0.5) == dark
+                shot = next
+                brightness = nextBrightness
+                if settled { break }
+            }
+            XCTAssertEqual(brightness < 0.5, dark, "\(name) in \(suffix): brightness \(brightness)", file: file, line: line)
+            let attachment = XCTAttachment(screenshot: shot)
+            attachment.name = "\(name)-\(suffix)"
+            attachment.lifetime = .keepAlways
+            add(attachment)
+        }
+        if control.label != "Light" { control.tap() }
+    }
+
     func element(_ identifier: String) -> XCUIElement {
         app.descendants(matching: .any).matching(identifier: identifier).firstMatch
     }
@@ -1126,6 +1162,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readFile = "read-file"
         case images
         case subAgents = "subagents"
+        case terminal
     }
 }
 

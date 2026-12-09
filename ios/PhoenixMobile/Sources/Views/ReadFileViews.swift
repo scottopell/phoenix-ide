@@ -106,7 +106,7 @@ struct ReadFileResultCard: View {
                                     .foregroundStyle(.tertiary)
                                     .frame(width: CGFloat(digits) * 8, alignment: .trailing)
                                 Text(line.text.isEmpty ? " " : line.text)
-                                    .toolTextSelectable()
+                                    .toolTextSelectable(line.text)
                             }
                             .font(.caption.monospaced())
                             .padding(.horizontal, 6)

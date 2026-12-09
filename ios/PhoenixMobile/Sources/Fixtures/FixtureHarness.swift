@@ -8,6 +8,10 @@ enum FixtureAppLaunch {
         arguments.contains("-fixture-dark")
     }
 
+    /// The fixture shows a control that switches it between light and dark while it
+    /// runs, so a test captures both without launching again.
+    static let appearanceControlFlag = "-fixture-appearance-control"
+
     static func isRequested(in arguments: [String]) -> Bool {
         arguments.contains(flag)
     }
@@ -92,6 +96,7 @@ struct FixtureScenario: Identifiable {
         case readFile = "read-file"
         case images
         case subAgents = "subagents"
+        case terminal
     }
 
     enum Payload {
@@ -136,6 +141,7 @@ struct FixtureScenario: Identifiable {
         .readFileScenario,
         .imagesScenario,
         .subAgentsScenario,
+        .terminalScenario,
         .offlineScenario,
         .cachedScenario,
         .readOnlyScenario,
@@ -183,14 +189,50 @@ struct InvalidFixtureView: View {
 
 struct FixtureRootView: View {
     let selection: FixtureScenario.ID
+    @State private var dark = FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments)
+    private let hasAppearanceControl = ProcessInfo.processInfo.arguments.contains(FixtureAppLaunch.appearanceControlFlag)
 
     var body: some View {
         NavigationStack {
             FixtureScenarioView(scenario: FixtureScenario.scenario(for: selection))
         }
-        .preferredColorScheme(
-            FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments) ? .dark : .light)
+        .preferredColorScheme(dark ? .dark : .light)
         .accessibilityIdentifier("fixture.root.\(selection.rawValue)")
+        // After the root's identifier, which would otherwise be the control's too.
+        .overlay(alignment: .topTrailing) {
+            if hasAppearanceControl {
+                Button { dark.toggle() } label: {
+                    Image(systemName: "circle.lefthalf.filled")
+                        .frame(width: 44, height: 44)
+                }
+                .accessibilityLabel(dark ? "Dark" : "Light")
+                .accessibilityIdentifier("fixture.appearance")
+            }
+        }
+        .overlay(alignment: .bottomLeading) { FixtureClipboardReadout() }
+    }
+}
+
+/// What the fixture last copied, read by UI tests: the fixture copies to a pasteboard
+/// of its own, which a test runner reading the system's would wait on a paste prompt for.
+private struct FixtureClipboardReadout: View {
+    @State private var copied = ""
+
+    var body: some View {
+        Color.clear
+            .frame(width: 1, height: 1)
+            .accessibilityElement()
+            .accessibilityLabel("Copied")
+            .accessibilityValue(copied)
+            .accessibilityIdentifier("fixture.clipboard")
+            .task {
+                let own = UIPasteboard.withUniqueName()
+                Clipboard.pasteboard = own
+                while !Task.isCancelled {
+                    copied = own.string ?? ""
+                    try? await Task.sleep(for: .milliseconds(200))
+                }
+            }
     }
 }
 

@@ -186,7 +186,7 @@ struct PatchResultCard: View {
                 VStack(alignment: .leading, spacing: 0) {
                     ForEach(shown) { line in
                         Text(line.text.isEmpty ? " " : line.text)
-                            .toolTextSelectable()
+                            .toolTextSelectable(line.text)
                             .font(.caption.monospaced())
                             .foregroundStyle(foreground(line.kind))
                             .padding(.horizontal, 6)
