@@ -65,6 +65,7 @@ final class ToolRawAccessibilityTests: XCTestCase {
         ])
         let found = try actions(ToolUseBlockView(block: block))
         XCTAssertTrue(found.contains { $0.contains("Show raw") && $0.contains("Copy raw") }, "\(found)")
+        XCTAssertTrue(found.allSatisfy { Set($0).count == $0.count }, "no action twice on one element: \(found)")
     }
 
     func testAResultOfItsOwnOffersItsRawToVoiceOver() throws {
@@ -78,6 +79,7 @@ final class ToolRawAccessibilityTests: XCTestCase {
         let toolUse = message.content["tool_use_id"]?.stringValue.flatMap { screen.toolIndex[$0] }
         let found = try actions(ToolResultMessageView(content: message.content, toolUse: toolUse, displayData: message.display_data))
         XCTAssertTrue(found.contains { $0.contains("Show raw") && $0.contains("Copy raw") }, "\(found)")
+        XCTAssertTrue(found.allSatisfy { Set($0).count == $0.count }, "no action twice on one element: \(found)")
     }
 
     func testTheGenericCardOffersNoRaw() throws {

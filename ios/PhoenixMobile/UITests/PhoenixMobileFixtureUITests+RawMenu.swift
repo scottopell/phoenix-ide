@@ -34,7 +34,7 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertTrue(copy.appears(within: 3), "the text's menu offers Copy")
         copy.tap()
         XCTAssertTrue(copy.vanishes(within: 3))
-        let composer = element("conversation.composer")
+        let composer = element("fixture.composer")
         composer.tap()
         composer.doubleTap()
         let paste = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@ AND (elementType == %d OR elementType == %d)",

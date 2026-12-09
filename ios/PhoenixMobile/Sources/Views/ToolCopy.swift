@@ -49,6 +49,7 @@ private struct ToolSelectableText: ViewModifier {
                 Button("Copy", systemImage: "doc.on.doc") { ToolCopyButton.copy(text) }
                 if let raw { ToolRawMenuItems(menu: raw) }
             }
+            .modifier(ToolRawAccessibilityActions(menu: raw))
     }
 }
 
@@ -66,6 +67,25 @@ extension EnvironmentValues {
     var toolRawMenu: ToolRawMenuActions? {
         get { self[ToolRawMenuKey.self] }
         set { self[ToolRawMenuKey.self] = newValue }
+    }
+}
+
+/// The raw call or result as VoiceOver actions: on the card, which reaches a card drawn
+/// as one element, and on each text in it, which reaches a card of several.
+private struct ToolRawAccessibilityActions: ViewModifier {
+    let menu: ToolRawMenuActions?
+
+    func body(content: Content) -> some View {
+        if let menu {
+            content
+                .accessibilityAction(named: "Show raw") { menu.show() }
+                .accessibilityAction(named: "Copy raw") {
+                    ToolCopyButton.copy(menu.raw.text)
+                    AccessibilityNotification.Announcement("Copied").post()
+                }
+        } else {
+            content
+        }
     }
 }
 
@@ -134,11 +154,7 @@ struct ToolRawMenu<Card: View>: View {
         card()
             .environment(\.toolRawMenu, menu)
             .contextMenu { ToolRawMenuItems(menu: menu) }
-            .accessibilityAction(named: "Show raw") { showing = true }
-            .accessibilityAction(named: "Copy raw") {
-                ToolCopyButton.copy(raw.text)
-                AccessibilityNotification.Announcement("Copied").post()
-            }
+            .modifier(ToolRawAccessibilityActions(menu: menu))
             .sheet(isPresented: $showing) { ToolRawSheet(raw: raw) }
     }
 }
