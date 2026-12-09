@@ -96,6 +96,9 @@ pub enum LlmOutcome {
     /// request would exhaust again — but persists a user-resumable error so a
     /// revised message or settings can free output room (REQ-LLM-006c).
     OutputTokensExhausted { message: String },
+    /// Network failure on a plan whose connectivity probe reports it
+    /// unreachable. Not auto-retried; persists a user-resumable error.
+    ConnectivityUnavailable { message: String },
     /// Request was cancelled (abort signal received).
     #[allow(dead_code)]
     Cancelled,

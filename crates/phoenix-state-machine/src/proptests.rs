@@ -110,6 +110,8 @@ pub(crate) fn arb_error_kind() -> impl Strategy<Value = ErrorKind> {
         Just(ErrorKind::TimedOut),
         Just(ErrorKind::Cancelled),
         Just(ErrorKind::SubAgentError),
+        Just(ErrorKind::OutputTokensExhausted),
+        Just(ErrorKind::ConnectivityUnavailable),
     ]
 }
 

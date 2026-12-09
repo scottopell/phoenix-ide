@@ -412,3 +412,38 @@ fn validate_user_config_file_checks_worker_connections_against_declared_plans() 
         assert!(error.contains(expected), "{error}");
     }
 }
+
+#[test]
+fn validate_user_config_file_checks_connectivity_probe() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("config.toml");
+    let with_probe =
+        |probe: &str| format!("{ACCESS_CONFIG}\n[access.gateway.connectivity_probe]\n{probe}\n");
+    std::fs::write(
+        &path,
+        with_probe("kind = 'http'\nurl = 'https://gateway.example.test/health'\nmessage = 'Connect the VPN.'"),
+    )
+    .unwrap();
+    phoenix_llm::validate_user_config_file(&path, None).unwrap();
+
+    for (probe, expected) in [
+        (
+            "kind = 'http'\nurl = 'https://user:pw@gateway.example.test/health'",
+            "access.gateway.connectivity_probe.url must not contain user:password@",
+        ),
+        (
+            "kind = 'tcp'\naddress = 'gateway.example.test:443'\ntimeout_ms = 50",
+            "access.gateway.connectivity_probe.timeout_ms must be between 100 and 10000",
+        ),
+        (
+            "kind = 'command'\ncommand = 'true'\nexpect_status = [200]",
+            "expect_status",
+        ),
+    ] {
+        std::fs::write(&path, with_probe(probe)).unwrap();
+        let error = phoenix_llm::validate_user_config_file(&path, None).unwrap_err();
+        assert!(error.contains(expected), "{error}");
+        assert!(error.contains(path.to_str().unwrap()), "{error}");
+        assert!(!error.contains("user:pw"), "{error}");
+    }
+}

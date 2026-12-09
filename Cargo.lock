@@ -3001,6 +3001,7 @@ dependencies = [
  "chrono",
  "futures",
  "httpdate",
+ "libc",
  "phoenix-agents",
  "phoenix-core",
  "proptest",
@@ -3016,6 +3017,7 @@ dependencies = [
  "tokio-tungstenite",
  "toml",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

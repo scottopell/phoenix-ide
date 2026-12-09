@@ -33,20 +33,21 @@ use super::sse::{sse_stream, SseInitTrace};
 use super::types::{
     AcceptedMessageDisposition, AcceptedMessageReconciliation, AccessPlanStatusApi,
     AttachmentUploadResponse, CancelResponse, ChatRequest, ChatResponse, CodeSearchEntry,
-    CodeSearchQuery, CodeSearchResponse, ConflictErrorResponse, ContinueConversationRequest,
-    ContinueConversationResponse, ConversationListResponse, ConversationMessageRangeResponse,
-    ConversationMessageSliceResponse, ConversationMessagesAroundResponse, ConversationResponse,
-    ConversationRouteResponse, ConversationSearchQuery, ConversationSearchResponse,
-    ConversationWithMessagesResponse, CreateConversationRequest, CreateProductConversationRequest,
-    CredentialStatusApi, DirectoryEntry, ErrorResponse, ExpansionErrorResponse, FileEntry,
-    FileSearchEntry, FileSearchQuery, FileSearchResponse, FileViewerKind, ListDirectoryResponse,
-    ListFilesResponse, ModelsResponse, NotificationSettingsRequest,
-    ProductConversationCreateAcceptedResponse, ProductConversationRouteResponse,
-    ProjectFileSearchQuery, ProjectSkillsQuery, ProjectTasksQuery, ReadFileResponse,
-    RecentManagementRootSuggestion, RecentManagementRootSuggestionsResponse,
-    ReconcileAcceptedMessagesRequest, ReconcileAcceptedMessagesResponse, SkillEntry,
-    SkillsResponse, SuccessResponse, SystemPromptResponse, TaskCountQuery, TaskCountResponse,
-    TaskEntry, TasksResponse, UpgradeModelRequest, ValidateCwdResponse,
+    CodeSearchQuery, CodeSearchResponse, ConflictErrorResponse, ConnectivityCheckResponse,
+    ContinueConversationRequest, ContinueConversationResponse, ConversationListResponse,
+    ConversationMessageRangeResponse, ConversationMessageSliceResponse,
+    ConversationMessagesAroundResponse, ConversationResponse, ConversationRouteResponse,
+    ConversationSearchQuery, ConversationSearchResponse, ConversationWithMessagesResponse,
+    CreateConversationRequest, CreateProductConversationRequest, CredentialStatusApi,
+    DirectoryEntry, ErrorResponse, ExpansionErrorResponse, FileEntry, FileSearchEntry,
+    FileSearchQuery, FileSearchResponse, FileViewerKind, ListDirectoryResponse, ListFilesResponse,
+    ModelsResponse, NotificationSettingsRequest, ProductConversationCreateAcceptedResponse,
+    ProductConversationRouteResponse, ProjectFileSearchQuery, ProjectSkillsQuery,
+    ProjectTasksQuery, ReadFileResponse, RecentManagementRootSuggestion,
+    RecentManagementRootSuggestionsResponse, ReconcileAcceptedMessagesRequest,
+    ReconcileAcceptedMessagesResponse, SkillEntry, SkillsResponse, SuccessResponse,
+    SystemPromptResponse, TaskCountQuery, TaskCountResponse, TaskEntry, TasksResponse,
+    UpgradeModelRequest, ValidateCwdResponse,
 };
 use super::AppState;
 use crate::api::terminal_ws::{terminal_ws_global_handler, terminal_ws_handler};
@@ -460,6 +461,10 @@ pub(crate) fn create_router_with_inventory(
         .route("/api/projects", get(list_projects))
         // Model info (REQ-API-009)
         .route("/api/models", get(list_models))
+        .route(
+            "/api/access-plans/{plan}/connectivity-check",
+            post(check_plan_connectivity),
+        )
         // Interactive credential helper (REQ-CREDHELPER-003)
         .route("/api/credential-helper/run", get(run_credential_helper))
         .route(
@@ -8379,6 +8384,37 @@ struct CredentialHelperQuery {
     plan: Option<String>,
 }
 
+/// Run `plan`'s connectivity probe now, joining a check already in flight.
+async fn check_plan_connectivity(
+    State(state): State<AppState>,
+    Path(plan): Path<String>,
+) -> Response {
+    if !state
+        .llm_registry
+        .plan_statuses()
+        .iter()
+        .any(|status| status.name.as_str() == plan)
+    {
+        return (
+            StatusCode::NOT_FOUND,
+            format!("unknown access plan '{plan}'"),
+        )
+            .into_response();
+    }
+    let response = match state.llm_registry.connectivity_checker_for_plan(&plan) {
+        None => ConnectivityCheckResponse::NotConfigured,
+        Some(checker) => match checker.check(phoenix_llm::CheckFreshness::Fresh).await {
+            phoenix_llm::ProbeOutcome::Reachable => ConnectivityCheckResponse::Reachable,
+            phoenix_llm::ProbeOutcome::Unreachable(failure) => {
+                ConnectivityCheckResponse::Unreachable {
+                    message: checker.user_message(&failure),
+                }
+            }
+        },
+    };
+    Json(response).into_response()
+}
+
 /// The helper a credential endpoint acts on: the named plan's, or the only one.
 #[allow(clippy::result_large_err)]
 fn select_credential_helper(
@@ -8411,6 +8447,50 @@ fn select_credential_helper(
 // Credential Helper
 // ============================================================
 
+/// SSE payload of one helper event. A failed run whose plan probe is
+/// unreachable carries `connectivity_message`.
+async fn credential_helper_event_json(
+    event: &phoenix_llm::credential_helper::HelperEvent,
+    checker: Option<&phoenix_llm::ConnectivityChecker>,
+) -> serde_json::Value {
+    use phoenix_llm::credential_helper::HelperEvent;
+    match event {
+        HelperEvent::Line(text) => serde_json::json!({ "type": "line", "text": text }),
+        HelperEvent::Complete => serde_json::json!({ "type": "complete" }),
+        HelperEvent::Error { exit_code, stderr } => {
+            let mut data =
+                serde_json::json!({ "type": "error", "exit_code": exit_code, "stderr": stderr });
+            if let Some(checker) = checker {
+                if let phoenix_llm::ProbeOutcome::Unreachable(failure) = checker
+                    .check(phoenix_llm::CheckFreshness::ReuseRecent)
+                    .await
+                {
+                    data["connectivity_message"] =
+                        serde_json::Value::String(checker.user_message(&failure));
+                }
+            }
+            data
+        }
+    }
+}
+
+/// Probe checker for a helper run: the named plan's, or, for a plan-less run
+/// of the only helper, the first plan using that helper that declares a probe.
+fn helper_run_checker(
+    registry: &phoenix_llm::ModelRegistry,
+    plan: Option<&str>,
+    helper: &std::sync::Arc<phoenix_llm::CredentialHelper>,
+) -> Option<std::sync::Arc<phoenix_llm::ConnectivityChecker>> {
+    if let Some(plan) = plan {
+        return registry.connectivity_checker_for_plan(plan);
+    }
+    registry
+        .credential_helpers()
+        .into_iter()
+        .filter(|(_, candidate)| std::sync::Arc::ptr_eq(candidate, helper))
+        .find_map(|(name, _)| registry.connectivity_checker_for_plan(name.as_str()))
+}
+
 async fn run_credential_helper(
     State(state): State<AppState>,
     Query(query): Query<CredentialHelperQuery>,
@@ -8424,19 +8504,13 @@ async fn run_credential_helper(
         Err(response) => return response,
     };
 
-    let event_stream = hs.run_and_stream().await.map(|ev| {
-        let data = match &ev {
-            phoenix_llm::credential_helper::HelperEvent::Line(text) => {
-                serde_json::json!({ "type": "line", "text": text })
-            }
-            phoenix_llm::credential_helper::HelperEvent::Complete => {
-                serde_json::json!({ "type": "complete" })
-            }
-            phoenix_llm::credential_helper::HelperEvent::Error { exit_code, stderr } => {
-                serde_json::json!({ "type": "error", "exit_code": exit_code, "stderr": stderr })
-            }
-        };
-        Ok::<Event, Infallible>(Event::default().event("message").data(data.to_string()))
+    let checker = helper_run_checker(&state.llm_registry, query.plan.as_deref(), &hs);
+    let event_stream = hs.run_and_stream().await.then(move |ev| {
+        let checker = checker.clone();
+        async move {
+            let data = credential_helper_event_json(&ev, checker.as_deref()).await;
+            Ok::<Event, Infallible>(Event::default().event("message").data(data.to_string()))
+        }
     });
 
     // Typed `ping` event with non-empty data so the client EventSource
@@ -16277,6 +16351,115 @@ default = ["one", "two", "plain"]
         assert_eq!(body["access_plans"][0]["auth_kind"], "helper");
         assert_eq!(body["access_plans"][0]["credential_status"], "required");
         assert_eq!(body["access_plans"][2]["credential_status"], "valid");
+    }
+
+    const PROBE_ACCESS: &str = r#"
+[access.down]
+auth = { kind = "helper", command = "exit 1", ttl_ms = 3600000, header = "bearer" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+connectivity_probe = { kind = "command", command = "exit 3", message = "Connect to the VPN" }
+
+[access.up]
+auth = { kind = "helper", command = "exit 1", ttl_ms = 3600000, header = "bearer" }
+endpoints = { openai_responses = "https://127.0.0.1:9/v1/responses" }
+connectivity_probe = { kind = "command", command = "true" }
+
+[access.plain]
+auth = { kind = "env", var = "PLAIN_KEY" }
+endpoints = { anthropic = "https://127.0.0.1:9/v1/messages" }
+
+[routing]
+default = ["down", "up", "plain"]
+"#;
+
+    async fn probe_state() -> AppState {
+        make_test_state_with_registry(Arc::new(ModelRegistry::for_test_declared(
+            PROBE_ACCESS,
+            &[("PLAIN_KEY", "p")],
+        )))
+        .await
+    }
+
+    async fn helper_run_error_event(state: &AppState, plan: Option<&str>) -> serde_json::Value {
+        let response = run_credential_helper(
+            State(state.clone()),
+            Query(CredentialHelperQuery {
+                plan: plan.map(str::to_string),
+            }),
+        )
+        .await
+        .into_response();
+        let body = tokio::time::timeout(
+            Duration::from_secs(20),
+            axum::body::to_bytes(response.into_body(), usize::MAX),
+        )
+        .await
+        .expect("helper stream ends")
+        .unwrap();
+        let text = String::from_utf8_lossy(&body).into_owned();
+        text.lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str::<serde_json::Value>(data).ok())
+            .find(|event| event["type"] == "error")
+            .unwrap_or_else(|| panic!("no error event in {text}"))
+    }
+
+    #[tokio::test]
+    async fn credential_helper_error_names_unreachable_plan_probe() {
+        let state = probe_state().await;
+        let down = helper_run_error_event(&state, Some("down")).await;
+        let message = down["connectivity_message"]
+            .as_str()
+            .expect("unreachable probe adds connectivity_message");
+        assert!(message.starts_with("Connect to the VPN"), "{message}");
+
+        let up = helper_run_error_event(&state, Some("up")).await;
+        assert!(up.get("connectivity_message").is_none(), "{up}");
+
+        // "down" and "up" share one helper, so a plan-less run selects it and
+        // reports the first of its plans that declares a probe.
+        let plan_less = helper_run_error_event(&state, None).await;
+        assert!(
+            plan_less["connectivity_message"]
+                .as_str()
+                .is_some_and(|message| message.starts_with("Connect to the VPN")),
+            "{plan_less}"
+        );
+    }
+
+    async fn connectivity_check(state: &AppState, plan: &str) -> (StatusCode, serde_json::Value) {
+        let response = check_plan_connectivity(State(state.clone()), Path(plan.to_string())).await;
+        let status = response.status();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (
+            status,
+            serde_json::from_slice(&body).unwrap_or(serde_json::Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn plan_connectivity_check_reports_each_outcome() {
+        let state = probe_state().await;
+
+        let (status, body) = connectivity_check(&state, "up").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "status": "reachable" }));
+
+        let (status, body) = connectivity_check(&state, "down").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body["status"], "unreachable");
+        assert!(body["message"]
+            .as_str()
+            .is_some_and(|message| message.starts_with("Connect to the VPN")));
+
+        let (status, body) = connectivity_check(&state, "plain").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, serde_json::json!({ "status": "not_configured" }));
+
+        let (status, _) = connectivity_check(&state, "missing").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

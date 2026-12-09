@@ -43,6 +43,7 @@ pub use anthropic::render_anthropic_request_for_test;
 pub mod codex_credential;
 pub mod codex_login;
 pub mod codex_reset_credits;
+pub mod connectivity;
 pub mod credential_helper;
 mod discovery;
 mod error;
@@ -51,6 +52,7 @@ mod mock;
 mod model_config;
 mod models;
 mod openai;
+mod process_group;
 #[cfg(test)]
 mod proptests;
 pub mod rate_limit;
@@ -59,9 +61,13 @@ mod retry_guidance;
 mod service;
 pub(crate) mod sse;
 
-pub use access::{AccessPlanName, DeclaredAccess};
+pub use access::{AccessPlanName, ConnectivityProbe, DeclaredAccess, ProbeTarget};
 pub use codex_credential::{
     CodexCredential, CODEX_BACKEND_URL, CODEX_BRIDGE_CONTEXT_WINDOW, CODEX_USAGE_URL,
+};
+pub use connectivity::{
+    CheckFreshness, ConnectivityChecker, ProbeFailure, ProbeFailureReason, ProbeOutcome,
+    TransportFailure,
 };
 pub use credential_helper::{CredentialHelper, CredentialStatus};
 pub use discovery::discover_codex_models;
@@ -85,8 +91,8 @@ pub use rate_limit::{CreditsSnapshot, QuotaDetails, RateLimitWindow};
 pub use registry::{
     legacy_model_replacement, resolve_plan_credentials, validate_user_config_file,
     AccessPlanAuthKind, AccessPlanStatus, AuthStyle, CredentialSource, ExecutionRoute,
-    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential, ResolvedAuth,
-    RouteId,
+    ListingState, ListingStatus, LlmAuth, LlmConfig, ModelRegistry, PlanCredential,
+    RejectionRecovery, RejectionTerminal, ResolvedAuth, RouteId,
 };
 pub use service::{LlmAttemptDeadline, LlmServiceImpl};
 // `types` (ContentBlock, Usage, ImageSource, …) live in phoenix-core. Alias
@@ -446,7 +452,11 @@ impl LoggingService {
                 LlmErrorKind::ServerError => LlmAttemptOutcome::ServerError,
                 LlmErrorKind::InvalidResponse => LlmAttemptOutcome::InvalidResponse,
                 LlmErrorKind::ServerOverloaded => LlmAttemptOutcome::ServerOverloaded,
-                LlmErrorKind::Network => LlmAttemptOutcome::NetworkError,
+                // Connectivity-unavailable is a classified network failure:
+                // no new persisted outcome value, no outcome-schema migration owed.
+                LlmErrorKind::Network | LlmErrorKind::ConnectivityUnavailable => {
+                    LlmAttemptOutcome::NetworkError
+                }
                 LlmErrorKind::TimedOut => LlmAttemptOutcome::TimedOut,
                 // Output-token exhaustion reuses the existing token-budget
                 // outcome (REQ-LLM-006c): no new persisted outcome value, no

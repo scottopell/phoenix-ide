@@ -59,6 +59,10 @@ pub enum LlmErrorKind {
     /// revised message or settings can free output room. Distinct from
     /// `ContextWindowExceeded` and `InvalidResponse`.
     OutputTokensExhausted,
+    /// A network failure on a plan whose connectivity probe reports the plan
+    /// unreachable (e.g. VPN down). NOT auto-retried — retrying cannot succeed
+    /// until the user fixes connectivity — but user-resumable once they do.
+    ConnectivityUnavailable,
 }
 
 /// The retryable-error classification that ships on the wire as part of
@@ -121,7 +125,8 @@ impl LlmAttemptReason {
             | LlmErrorKind::PromptRejected
             | LlmErrorKind::ContentFilter
             | LlmErrorKind::ContextWindowExceeded
-            | LlmErrorKind::OutputTokensExhausted => None,
+            | LlmErrorKind::OutputTokensExhausted
+            | LlmErrorKind::ConnectivityUnavailable => None,
         }
     }
 }
@@ -146,7 +151,8 @@ impl LlmErrorKind {
             | Self::PromptRejected
             | Self::ContentFilter
             | Self::ContextWindowExceeded
-            | Self::OutputTokensExhausted => AutoRetryPolicy::NoAutoRetry,
+            | Self::OutputTokensExhausted
+            | Self::ConnectivityUnavailable => AutoRetryPolicy::NoAutoRetry,
         }
     }
 
@@ -175,6 +181,7 @@ impl LlmErrorKind {
             // the user recovers by freeing output room with a revised message
             // or settings within the same conversation.
             | Self::OutputTokensExhausted
+            | Self::ConnectivityUnavailable
             | Self::PromptRejected => UserResumePolicy::Resumable,
             Self::ContentFilter | Self::ContextWindowExceeded => UserResumePolicy::NotResumable,
         }
@@ -199,9 +206,9 @@ mod tests {
     #[test]
     fn all_llm_error_kinds_have_explicit_auto_retry_and_user_resume_policy() {
         use LlmErrorKind::{
-            Auth, ContentFilter, ContextWindowExceeded, InvalidRequest, InvalidResponse, Network,
-            OutputTokensExhausted, PromptRejected, RateLimit, ServerError, ServerOverloaded,
-            UsageLimitReached,
+            Auth, ConnectivityUnavailable, ContentFilter, ContextWindowExceeded, InvalidRequest,
+            InvalidResponse, Network, OutputTokensExhausted, PromptRejected, RateLimit,
+            ServerError, ServerOverloaded, UsageLimitReached,
         };
 
         let cases = [
@@ -242,6 +249,11 @@ mod tests {
             ),
             (
                 OutputTokensExhausted,
+                AutoRetryPolicy::NoAutoRetry,
+                UserResumePolicy::Resumable,
+            ),
+            (
+                ConnectivityUnavailable,
                 AutoRetryPolicy::NoAutoRetry,
                 UserResumePolicy::Resumable,
             ),
