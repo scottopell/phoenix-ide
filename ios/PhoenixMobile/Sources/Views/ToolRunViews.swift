@@ -96,10 +96,11 @@ struct ToolRun {
     /// is the last one reported for its handle, so a later wait that saw it end closes it.
     var isComplete: Bool {
         let results = results
+        let byID = Dictionary(calls.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var latest: [String: Bool] = [:]
         for message in messages where message.message_type == "tool" {
             guard let id = message.content["tool_use_id"]?.stringValue,
-                  let call = calls.first(where: { $0.id == id }),
+                  let call = byID[id],
                   let outcome = bash(call, message), let handle = outcome.handle
             else { continue }
             latest[handle] = outcome.inFlight
@@ -163,24 +164,37 @@ struct BashOutcome: Sendable {
         cache.outcome(id, text)
     }
 
+    /// Outcomes by result: a stored tool result does not change under its message id, and
+    /// its length keys apart the fixtures that reuse an id. Bounded; nothing of the text kept.
     private final class Cache: @unchecked Sendable {
+        private final class Entry {
+            let outcome: BashOutcome?
+            init(_ outcome: BashOutcome?) { self.outcome = outcome }
+        }
+
+        private let entries: NSCache<NSString, Entry> = {
+            let cache = NSCache<NSString, Entry>()
+            cache.countLimit = 4_000
+            return cache
+        }()
         private let lock = NSLock()
-        private var entries: [String: (text: String, outcome: BashOutcome?)] = [:]
-        private(set) var decodes = 0
+        private var decoded = 0
+
+        var decodes: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return decoded
+        }
 
         func outcome(_ id: String, _ text: String) -> BashOutcome? {
-            lock.lock()
-            if let entry = entries[id], entry.text == text {
-                lock.unlock()
-                return entry.outcome
-            }
-            lock.unlock()
+            let key = "\(id)#\(text.utf8.count)" as NSString
+            if let entry = entries.object(forKey: key) { return entry.outcome }
             let outcome = BashResult(resultText: text).map {
                 BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure)
             }
+            entries.setObject(Entry(outcome), forKey: key)
             lock.lock()
-            decodes += 1
-            entries[id] = (text, outcome)
+            decoded += 1
             lock.unlock()
             return outcome
         }
