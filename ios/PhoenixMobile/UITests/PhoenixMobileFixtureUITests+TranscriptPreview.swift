@@ -1,12 +1,12 @@
 import XCTest
 
 extension PhoenixMobileFixtureUITests {
-    private func launchWithSeededConversation() {
+    private func launchWithSeededConversation(dark: Bool) {
         app.terminate()
         app.launchArguments = [
             "-ui-testing-reset", "-seed-heavy-cache", "-seed-heavy-count", "51",
             "-phoenix.serverURL", "https://127.0.0.1:1", "-phoenix.trustSelfSigned", "YES",
-        ]
+        ] + (dark ? ["-fixture-dark"] : [])
         app.launch()
     }
 
@@ -14,7 +14,10 @@ extension PhoenixMobileFixtureUITests {
     private func newTranscriptSwitch() -> XCUIElement {
         app.buttons["conversationList.settings"].tap()
         let toggle = app.switches["settings.newTranscript"]
-        for _ in 0..<6 where !(toggle.exists && toggle.isHittable) { app.swipeUp() }
+        let footer = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Try the transcript'")).firstMatch
+        for _ in 0..<6 where !(toggle.isHittable && footer.exists && footer.frame.maxY < app.frame.maxY - 20) {
+            app.swipeUp()
+        }
         XCTAssertTrue(toggle.isHittable, "the switch is in Settings")
         return toggle
     }
@@ -27,10 +30,8 @@ extension PhoenixMobileFixtureUITests {
     /// ADR-370's preview: Settings chooses the transcript for conversations opened after the
     /// change, off by default. The screenshots of the section are for review.
     func testTheNewTranscriptIsChosenInSettings() throws {
-        defer { XCUIDevice.shared.appearance = .light }
-        for (name, appearance) in [("light", XCUIDevice.Appearance.light), ("dark", .dark)] {
-            XCUIDevice.shared.appearance = appearance
-            launchWithSeededConversation()
+        for (name, dark) in [("light", false), ("dark", true)] {
+            launchWithSeededConversation(dark: dark)
             let row = app.buttons["conversationList.row.seeded-heavy"]
             XCTAssertTrue(row.appears(within: 20), "the cached conversation is listed")
             let toggle = newTranscriptSwitch()

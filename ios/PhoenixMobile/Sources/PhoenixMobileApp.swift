@@ -59,6 +59,8 @@ struct PhoenixMobileApp: App {
             RootView()
                 .environment(model)
                 .environment(\.sourceServerURL, model.serverURLString)
+                // UI tests capture the app's own screens in dark too.
+                .preferredColorScheme(FixtureAppLaunch.isDark(in: ProcessInfo.processInfo.arguments) ? .dark : nil)
                 .overlay(alignment: .bottomLeading) {
                     if ProcessInfo.processInfo.arguments.contains(TranscriptCellCount.flag) { TranscriptCellCount() }
                     if ProcessInfo.processInfo.arguments.contains(MainThreadWatchdogRecord.flag) { MainThreadWatchdogRecord() }
