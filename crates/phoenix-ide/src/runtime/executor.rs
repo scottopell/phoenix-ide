@@ -3199,6 +3199,9 @@ where
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     /// How long a sub-agent stays in `AwaitingRecovery` before it times out.
     sub_agent_credential_recovery_bound: Duration,
+    /// Set while a sub-agent's pending request is re-issued after credential
+    /// recovery: that request already spent its turn when it first dispatched.
+    resumes_credential_recovery: bool,
     /// Probe of the pinned access plan, consulted when the helper fails.
     connectivity_checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
     agent_config: phoenix_agents::AgentConfig,
@@ -3405,6 +3408,7 @@ where
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
             sub_agent_credential_recovery_bound: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND,
+            resumes_credential_recovery: false,
             connectivity_checker: None,
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
@@ -5661,6 +5665,9 @@ where
             self.proposed_approval_state = Some(result.new_state.clone());
         } else {
             let state_changed = result.new_state != old_state;
+            self.resumes_credential_recovery = self.context.is_sub_agent
+                && matches!(old_state, ConvState::AwaitingRecovery { .. })
+                && matches!(result.new_state, ConvState::LlmRequesting { .. });
             if self.pending_provider_replay_update.is_none()
                 && provider_replay_should_clear(&old_state, &result.new_state)
             {
@@ -10547,6 +10554,11 @@ where
             }
             _ => 1,
         };
+        // A request re-issued after credential recovery continues the request
+        // that already spent its turn; like a provider retry, it is not a new one.
+        let resumed_after_recovery = std::mem::take(&mut self.resumes_credential_recovery);
+        let starts_new_turn = retry_attempt == 1 && !resumed_after_recovery;
+        let continues_request = retry_attempt > 1 || resumed_after_recovery;
         if retry_attempt == 1 {
             self.llm_retry_episode = None;
         }
@@ -10587,12 +10599,12 @@ where
         // finite turn budget. Grace turn mechanism gives the model one extra LLM
         // turn to call submit_result or submit_error before hard-stopping.
         if self.context.max_turns > 0 {
-            if retry_attempt == 1 {
+            if starts_new_turn {
                 self.llm_turn_count += 1;
             }
             if self.llm_turn_count > u64::from(self.context.max_turns) {
                 if self.grace_turn_granted {
-                    if retry_attempt == 1 {
+                    if starts_new_turn {
                         // A new LLM cycle after the grace response is the hard stop.
                         // Provider retries of the grace request retain its terminal
                         // surface and do not consume another application turn.
@@ -10676,7 +10688,7 @@ where
             }
         }
 
-        if self.grace_turn_granted && retry_attempt > 1 {
+        if self.grace_turn_granted && continues_request {
             tool_surface = LlmToolSurface::SubAgentTerminal;
         }
 
@@ -35383,6 +35395,80 @@ mod retry_timer_epoch_tests {
             "no tool replayed"
         );
         server.abort();
+    }
+
+    /// Resume a budgeted sub-agent after a recovering auth error and return it
+    /// once its pending request has been re-dispatched.
+    async fn resume_budgeted_sub_agent(
+        max_turns: u32,
+        turns_spent: u64,
+        grace: bool,
+    ) -> (TestRuntime, Arc<phoenix_llm::CredentialHelper>) {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        let mut rt = runtime_requesting_with_role(true);
+        rt.tool_executor = Arc::new(Arc::new(
+            MockToolExecutor::new()
+                .with_tool("search", crate::tools::ToolOutput::success("found"))
+                .with_tool("submit_result", crate::tools::ToolOutput::success("ok"))
+                .with_tool("submit_error", crate::tools::ToolOutput::success("ok"))
+                .with_tool("submit_partial", crate::tools::ToolOutput::success("ok")),
+        ));
+        let mut rt = rt.with_credential_helper(Some(Arc::clone(&helper)));
+        rt.context.max_turns = max_turns;
+        rt.llm_turn_count = turns_spent;
+        rt.grace_turn_granted = grace;
+        rt.context.sub_agent_grace = grace;
+        rt.process_outcome(recovering_auth_outcome()).await.unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        (rt, helper)
+    }
+
+    #[tokio::test]
+    async fn resuming_after_recovery_does_not_spend_another_turn() {
+        let (mut rt, _helper) = resume_budgeted_sub_agent(5, 2, false).await;
+        assert!(matches!(rt.state, ConvState::LlmRequesting { attempt: 1 }));
+        assert_eq!(rt.llm_turn_count, 2, "the pending request already counted");
+        assert!(!rt.grace_turn_granted);
+        if let Some(task) = rt.llm_task_handle.take() {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn resuming_the_grace_request_after_recovery_keeps_the_terminal_surface() {
+        let (mut rt, _helper) = resume_budgeted_sub_agent(2, 3, true).await;
+        assert!(
+            matches!(rt.state, ConvState::LlmRequesting { .. }),
+            "the grace request is re-issued, not hard-stopped: {:?}",
+            rt.state
+        );
+        assert_eq!(rt.llm_turn_count, 3);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while rt.llm_client.recorded_requests().is_empty() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "resumed request not recorded"
+            );
+            tokio::task::yield_now().await;
+        }
+        let request = rt.llm_client.recorded_requests().remove(0);
+        let names: Vec<&str> = request
+            .tool_availability
+            .callable_names()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            names == vec!["submit_error", "submit_partial", "submit_result"],
+            "grace request must keep the terminal tool surface: {names:?}"
+        );
+        if let Some(task) = rt.llm_task_handle.take() {
+            task.abort();
+        }
     }
 
     #[tokio::test]

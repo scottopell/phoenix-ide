@@ -3774,6 +3774,11 @@ rule SubAgentCredentialRecoverySucceeded {
     ensures: conversation.retry_attempt = 1
     ensures: LlmRequestDispatched(conversation)
     ensures: not ToolDispatched(conversation)
+
+    @guidance
+        -- The re-issued request is the one that already spent its turn: it
+        -- consumes no turn budget, and a pending grace request stays the
+        -- grace request on the terminal-tools-only surface.
 }
 
 rule SubAgentCredentialRecoveryFailed {

@@ -644,6 +644,9 @@ mod tests {
                 "reason": retry.reason,
                 "retry_at": retry.retry_at,
             })),
+            "reconnect": activity.reconnect.map(|reconnect| json!({
+                "deadline_at": reconnect.deadline_at,
+            })),
         })
     }
 

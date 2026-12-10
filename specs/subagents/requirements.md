@@ -555,8 +555,10 @@ AND SHALL show the wait as activity (REQ-SA-013)
 WHEN the credential source settles with a usable credential during that wait
 THE SYSTEM SHALL re-issue only the child's pending request against its
 selected model and access plan
-AND SHALL NOT re-run a tool, rewrite the child's history, or start another
-child
+AND SHALL NOT re-run a tool, rewrite the child's history, spend another turn
+from its turn budget, or start another child
+AND SHALL keep the terminal-tools-only surface when the pending request is the
+turn-limit grace request (REQ-SA-010)
 
 WHEN the credential source settles without a credential during that wait
 THE SYSTEM SHALL fail the child with an authentication error, or with
