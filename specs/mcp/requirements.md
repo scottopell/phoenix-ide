@@ -74,6 +74,9 @@ An unusable native entry SHALL reject the MCP configuration load.
 WHEN validating the user config file without starting Phoenix
 THE SYSTEM SHALL apply the same native MCP validation as startup and reload.
 
+Coordinator extension servers use the same entry validation but come only from
+operator-owned roots; see [`../coordinator-extensions/requirements.md`](../coordinator-extensions/requirements.md).
+
 **Rationale:** The config schema already distinguishes transports via `type`
 and `command`/`url`. Discovery is the single place transport selection happens,
 so the rest of the system is transport-agnostic above the JSON-RPC layer.

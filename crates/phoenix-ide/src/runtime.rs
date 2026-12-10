@@ -729,6 +729,9 @@ pub struct RuntimeManager {
     /// Set once at startup when an owner password is configured; outbound
     /// federation refuses while it is empty.
     federation: std::sync::OnceLock<crate::api::federation::FederationEnabled>,
+    /// Operator-activated Coordinator extensions; set once at startup, absent otherwise.
+    coordinator_extensions:
+        std::sync::OnceLock<Arc<crate::coordinator_extensions::ExtensionRuntime>>,
     llm_registry: Arc<ModelRegistry>,
     message_retriever: Arc<dyn crate::db::MessageRetriever>,
     platform: PlatformCapability,
@@ -2617,6 +2620,23 @@ impl RuntimeManager {
         self.federation.get().copied()
     }
 
+    /// Install the process's operator extension state. Effective once.
+    pub fn set_coordinator_extensions(
+        &self,
+        extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
+    ) {
+        let _ = self.coordinator_extensions.set(extensions);
+    }
+
+    /// The extension binding for a Coordinator product identity, if the
+    /// operator activated anything for it.
+    pub(crate) fn coordinator_extensions_for(
+        &self,
+        identity: &phoenix_core::domain::product_conversation::ProductConversationId,
+    ) -> Option<crate::coordinator_extensions::CoordinatorExtensions> {
+        self.coordinator_extensions.get()?.bind(identity)
+    }
+
     pub(crate) fn live_materialized_handle_count(&self) -> Option<u64> {
         self.runtimes
             .try_read()
@@ -2707,6 +2727,7 @@ impl RuntimeManager {
         Self {
             db,
             federation: std::sync::OnceLock::new(),
+            coordinator_extensions: std::sync::OnceLock::new(),
             llm_registry,
             message_retriever,
             platform,
@@ -5761,6 +5782,31 @@ impl RuntimeManager {
         }
     }
 
+    /// The Coordinator's tool executor: the native registry, its authenticated
+    /// skill catalog, and any extensions the operator activated for this
+    /// Coordinator's stable product identity.
+    pub(crate) async fn coordinator_tool_executor(
+        self: &Arc<Self>,
+        conv: &crate::db::Conversation,
+        agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
+    ) -> Result<ToolRegistryExecutor, String> {
+        let coordinator_catalog = crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
+            crate::skills::builtin::default_extract_dir().as_deref(),
+        );
+        let coordinator_extensions = self.coordinator_extensions_for(&conv.product_conversation_id);
+        let registry = self
+            .coordinator_tool_registry(&conv.id, coordinator_catalog.clone())
+            .await?
+            .with_external_skills(
+                coordinator_extensions
+                    .as_ref()
+                    .and_then(|ext| ext.policy().skills().cloned()),
+            );
+        Ok(ToolRegistryExecutor::builtin_only(registry, agent_catalog)
+            .with_coordinator_skill_catalog(coordinator_catalog)
+            .with_coordinator_extensions(coordinator_extensions))
+    }
+
     pub(crate) async fn coordinator_tool_registry(
         self: &Arc<Self>,
         conversation_id: &str,
@@ -6800,16 +6846,8 @@ impl RuntimeManager {
             }
         } else {
             if is_coordinator {
-                let coordinator_catalog =
-                    crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
-                        crate::skills::builtin::default_extract_dir().as_deref(),
-                    );
-                ToolRegistryExecutor::builtin_only(
-                    self.coordinator_tool_registry(conversation_id, coordinator_catalog.clone())
-                        .await?,
-                    agent_catalog.clone(),
-                )
-                .with_coordinator_skill_catalog(coordinator_catalog)
+                self.coordinator_tool_executor(&conv, agent_catalog.clone())
+                    .await?
             } else {
                 let global_read = crate::api::global_read::GlobalReadService::new(
                     self.db.clone(),

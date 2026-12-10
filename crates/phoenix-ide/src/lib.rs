@@ -17,6 +17,7 @@ mod conversation_action_tools;
 mod conversation_actions;
 mod conversation_cwd;
 mod coordinator_delivery;
+pub mod coordinator_extensions;
 mod coordinator_home;
 mod coordinator_question_delivery;
 mod coordinator_scanner;
@@ -955,6 +956,15 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         &mut startup,
     )
     .await?;
+
+    startup.enter("coordinator_extensions");
+    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::new(
+        coordinator_extensions::ExtensionSnapshot::load_production(),
+    );
+    state
+        .runtime
+        .set_coordinator_extensions(Arc::clone(&coordinator_extensions));
+    tokio::spawn(async move { coordinator_extensions.connect().await });
 
     startup.enter("start_background_services");
     if let Some(recorder) = resource_recorder {
