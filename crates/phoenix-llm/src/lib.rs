@@ -71,7 +71,7 @@ pub use connectivity::{
 };
 pub use credential_helper::{CredentialHelper, CredentialStatus};
 pub use discovery::discover_codex_models;
-pub use error::{LlmAttemptReason, LlmError, LlmErrorKind};
+pub use error::{InputContextOverflow, LlmAttemptReason, LlmError, LlmErrorKind};
 pub use retry_guidance::RetryAfter;
 // AutoRetryPolicy / UserResumePolicy live in phoenix-core
 // (phoenix_core::domain::retry_policy) and are not re-exported here: nothing
