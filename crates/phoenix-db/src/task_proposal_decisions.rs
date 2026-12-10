@@ -238,7 +238,9 @@ mod tests {
         let db = database().await;
         let first = claim("call-1", 1, "proposal-1");
         db.claim_task_proposal_decision(None, &first).await.unwrap();
-        db.release_task_proposal_decision(&first.source).await.unwrap();
+        db.release_task_proposal_decision(&first.source)
+            .await
+            .unwrap();
         assert_eq!(
             db.claim_task_proposal_decision(None, &claim("call-2", 1, "proposal-1"))
                 .await
@@ -252,7 +254,10 @@ mod tests {
         let db = database().await;
         let mut orphan = claim("call-1", 1, "proposal-1");
         orphan.target_transcript_id = "missing".into();
-        assert!(db.claim_task_proposal_decision(None, &orphan).await.is_err());
+        assert!(db
+            .claim_task_proposal_decision(None, &orphan)
+            .await
+            .is_err());
     }
 
     #[tokio::test]

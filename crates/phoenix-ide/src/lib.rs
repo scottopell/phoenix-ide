@@ -21,6 +21,8 @@ mod coordinator_home;
 mod coordinator_question_delivery;
 mod coordinator_scanner;
 mod coordinator_tools;
+#[cfg(test)]
+mod coordinator_wait_coverage;
 mod coordinator_watch_delivery;
 mod discovery;
 pub mod drive_turn;

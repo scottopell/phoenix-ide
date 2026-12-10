@@ -132,6 +132,14 @@ If a peer response fails to decode or validate, the watching instance shall reje
 
 Supporting a watching instance that is downgraded while it holds `terminal_and_waits_v2` subscriptions is outside this contract; the conflict rejection above only prevents such a downgrade from receiving an incomplete event sequence.
 
+**REQ-FED-031 — Remote task-proposal review and question answering**
+
+A Coordinator may select a saved peer for `inspect_task_proposal`, `decide_task_proposal` and `answer_conversation_question`. The caller shall send each to that peer only, over a closed bounded request that carries the caller and destination instance identities and, for a decision or answer, the authenticated Coordinator's transcript and tool call. The destination shall apply the same service a local Coordinator uses (`specs/task-approval-tools/requirements.md`), verify the caller's active enrollment in the transaction that claims the decision, and attribute the effect to the caller instance, never to the user.
+
+The caller shall verify that the response echoes the destination and caller identities and the request's target. A peer that does not serve the route answers 404 or 405; the caller shall report that as an explicit missing capability and shall not run the action locally or on another peer. Every other failure, including an unauthenticated, revoked or ambiguous peer, is a failure.
+
+The destination shall let a remote Coordinator answer a question only for the current transcript of an ordinary conversation, only for the current question request, and only when the question was reported to that caller's active `terminal_and_waits_v2` subscription. A replay of the same call shall return the original result without redoing it. Wait events remain identifier-only (REQ-FED-029); the plan is read through inspection, never copied into an event.
+
 ### Complexity boundaries
 
 **REQ-FED-017 — Domain retry ownership**

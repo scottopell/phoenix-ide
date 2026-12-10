@@ -1,87 +1,78 @@
-# Native Task Approval Tools — Requirements
+# Coordinator Task Proposal Review — Requirements
 
-## Purpose and terms
+## User need
 
-Native Coordinator tools inspect and approve blocking task proposals without weakening [bedrock](../bedrock/requirements.md) lifecycle/authority boundaries (REQ-PROJ-003, REQ-BED-028/046), [compatibility](../compatibility/requirements.md) (REQ-COMP-001/002), or [durable outcomes](../durable-workflows/requirements.md) (REQ-DWF-043).
+A Coordinator supervising conversations must be able to read a plan a conversation proposed and is blocked on, and to approve it, reject it, or send it back with feedback, on this instance or on a saved peer. It must do so without impersonating the user, without acting on a plan other than the one it read, and without bypassing the gates the user's own decision passes through.
 
-A **source call** is a tool-use occurrence proven by validating the full transcript/message/tool-use identity and canonical content against the server-owned persisted `ToolExecuting` replay input/state using typed Rust; its assistant message may not yet have a finalized messages row while the tool is running. A minimum immutable source-call occurrence row identifies that proven call and is referenced by the receipt. A **proposal occurrence** identifies one canonical persisted `propose_task` call, with full message/owner relationships enforced relationally. A **reviewed snapshot** is the single typed aggregate in `AwaitingTaskApproval`: the exact captured task-file Markdown, which is both the reviewed body and approved plan, repository-relative path, task kind, digest of those exact body bytes and canonical occurrence reference. There is no separate plan-text value. An **explicit target** resolves to both stable owner and concrete `CURRENT` transcript; approval freezes both, never a successor. **Committed** denotes a durable approval fact, not dispatch or provisioning.
+Terms. A **proposal occurrence** is the assistant message and tool use of one `propose_task` call; re-proposing identical Markdown is a new occurrence. A **guard** is a proposal occurrence plus the SHA-256 of the exact reviewed body. A **decision** is approve, reject or request changes.
 
-## REQ-TAT-001 — Current Coordinator and proven source
+Related contracts: [bedrock](../bedrock/requirements.md) REQ-BED-028 (approval) and REQ-BED-046 (authority publication); [federation](../federation/requirements.md) REQ-FED-031; [blocking waits](../blocking-waits/requirements.md).
 
-WHEN native inspection or approval is invoked
-THE SYSTEM SHALL admit only the current Coordinator source, proving its occurrence against server-owned canonical content
-AND SHALL reject stale, historical, foreign, missing or mismatched source provenance before consequential work or receipt lookup.
+## REQ-TAT-001 — Read-only inspection with a guard
 
-THE SYSTEM SHALL require a typed explicit target, return both owner and concrete `CURRENT` transcript identities on inspection, and freeze both for approval without successor retargeting
-AND SHALL NOT derive authority from supplied paths, display text, mode or a free-floating `CURRENT` selector.
+WHEN a Coordinator inspects a ProductConversation
+THE SYSTEM SHALL return the exact reviewed body, path, title and priority of the pending proposal, the current transcript, and the guard
+AND SHALL report a conversation that is not awaiting a plan as not pending
+AND SHALL NOT approve, reject, resume, write, or change any lifecycle state.
 
-## REQ-TAT-002 — Read-only canonical inspection
+WHEN the pending proposal predates occurrence capture and has no guard
+THE SYSTEM SHALL return it as inspectable and report native decisions unavailable with the reason
+AND SHALL NOT infer a guard from a matching message, an equal plan, or the file on disk.
 
-WHEN a pending proposal is inspected
-THE SYSTEM SHALL return its canonical occurrence and the exact reviewed body, path, kind and digest from the single reviewed snapshot; the reviewed body is the captured task-file Markdown and approved plan, and its digest covers the exact body bytes
-AND SHALL distinguish absence from an inspectable but approval-ineligible proposal, including ineligibility reasons and approval consequences, including when canonical proposal occurrence is missing and native approval is unavailable.
+WHEN the reviewed body exceeds the inspection bound
+THE SYSTEM SHALL refuse the inspection rather than truncate it.
 
-A stopped target's pending proposal SHALL remain inspectable; Stop is not a refusal of read-only inspection. Inspection SHALL NOT approve, write, resume, or change task/Goal lifecycle or grant mutation authority.
+## REQ-TAT-002 — Decisions bind the inspected occurrence
 
-## REQ-TAT-003 — Explicit approval and admission
+THE SYSTEM SHALL accept a decision only with the stable ProductConversation, the current transcript, and the guard the caller inspected
+AND SHALL apply it only if that exact occurrence and digest are the conversation's pending proposal when the decision meets the conversation's own state, evaluated under the conversation's mutation admission and again by the state machine
+AND SHALL report a replaced proposal, a changed digest or a new transcript as stale, naming the current guard or transcript where one exists
+AND SHALL report a conversation that is not awaiting a plan as not pending
+AND SHALL change nothing in any of these cases.
 
-WHEN new native approval effects are requested
-THE SYSTEM SHALL require explicit consequential approval, explicit `ContinueHere` placement, and the exact inspected target, occurrence and snapshot identity
-AND SHALL return a typed unsupported refusal for any other placement, without substitution.
+A same-body re-proposal is a different occurrence and is stale for a guard from the earlier one.
 
-THE SYSTEM SHALL preserve existing mutation, owner, WorkScope, task lifecycle, Close and history admission
-AND SHALL re-read only the reviewed path for the reviewed kind and compare body and digest before effects
-AND SHALL reject changed reviewed body, path, kind or occurrence, including identical-path/body re-proposal, requiring inspection and approval of the replacement.
+## REQ-TAT-003 — Closed decisions through existing gates
 
-THE SYSTEM SHALL order new native approval admission against the explicit target conversation's Stop/pause latch at the owning pre-effect admission boundary; if Stop/pause is admitted first, approval SHALL return a typed refusal with no new approval effects
-AND SHALL NOT clear, initialize, release or bypass that latch, force admission, or start/stop a Goal.
+THE SYSTEM SHALL offer exactly approve, reject and request changes; request changes requires nonblank bounded feedback and the other two accept none
+AND SHALL provide no generic transition, no forced state change, and no decision that skips a gate
+AND SHALL keep every gate the user's decision passes through: task lifecycle admission, sub-agent exclusion, and for approval an active WorkScope and the reread of the reviewed task file against the reviewed body
+AND SHALL continue an approved plan in the current conversation, leaving compact-and-continue to the user.
 
-A later Stop SHALL remain governed by existing dispatch and cancellation ownership; this requirement makes no global cancellation or rollback promise. The ordering boundary SHALL be proven before the native mutator is enabled. Suspension of a saved Goal alone SHALL NOT block approval. This native Stop policy SHALL NOT change HTTP approval behavior.
+Stop is not bypassed: a user Stop returns a pending plan to idle, so a later decision on it is stale.
 
-## REQ-TAT-004 — Single typed pending snapshot
+WHEN approval cannot complete and the proposal remains pending
+THE SYSTEM SHALL report the decision as refused and leave the proposal decidable.
 
-WHEN a blocking canonical proposal checkpoint is persisted
-THE SYSTEM SHALL atomically capture canonical occurrence/full-message ownership and the whole state containing the single typed reviewed snapshot in `AwaitingTaskApproval`
-AND SHALL validate the typed occurrence against the exact assistant message and `propose_task` tool-use in the canonical tool round, using the existing canonical receipt keyed by conversation and assistant message for atomic replay/ownership. Target approval relationships retain their full-message foreign keys. The source-call occurrence is distinct: it SHALL identify the source proven from persisted `ToolExecuting` replay input/state and need not reference a finalized assistant messages row before tool completion.
+## REQ-TAT-004 — Decisions are attributed to the Coordinator
 
-The snapshot SHALL remain an earned whole-read aggregate: exact reviewed body/path/kind/digest plus canonical occurrence reference, where the captured task-file Markdown is both reviewed body and approved plan and the digest covers exact body bytes; it SHALL NOT be a second normalized snapshot row or independently editable projection. The existing HTTP/wire projection SHALL remain unchanged; core enrichment SHALL be limited to the typed identity needed for this contract. Approval's existing approved-task normalization SHALL consume pending authority, not create a parallel pending snapshot authority.
+THE SYSTEM SHALL record every Coordinator decision with an origin that names the deciding Coordinator conversation and tool call, locally or from a remote instance
+AND SHALL word the notice the agent sees so that it states a Coordinator, not the user, decided
+AND SHALL derive the recorded message's identity from the deciding tool call.
 
-## REQ-TAT-005 — Scoped immutable native receipt
+THE SYSTEM SHALL NOT record a Coordinator decision with the user's origin.
 
-WHEN approval commits
-THE SYSTEM SHALL persist an immutable native source-call receipt in the existing approval transaction with approved objective, WorkScope authority, post-approval state, approved-plan context and any owed continuation obligation
-AND SHALL scope deduplication to the proven source call through its minimum immutable source-call occurrence row, with full owner/target-proposal-message/occurrence foreign-key relationships; the source-call occurrence itself SHALL NOT require a finalized assistant messages-row foreign key while the tool is running
-AND SHALL reference the canonical proposal occurrence rather than copy the reviewed snapshot into the receipt.
+## REQ-TAT-005 — Idempotent, conflict-detecting retries
 
-WHEN a source call is retried
-THE SYSTEM SHALL apply current-source policy before receipt lookup, then consult the receipt before requiring pending state or new-effect Stop admission
-AND SHALL return historical `Committed` for an exact payload replay without redispatching approval or continuation, even if the target has since stopped
-AND SHALL reject changed payload under that scoped source-call identity as conflict.
+THE SYSTEM SHALL claim each decision durably against its deciding tool call and the proposal occurrence before dispatch
+AND SHALL return the original result for an exact retry of the same call without redoing it
+AND SHALL report a different request under the same call as a conflict
+AND SHALL report a second call on an occurrence an earlier call already decided as a conflict, unless the occurrence is still pending, in which case the earlier claim never took effect and is released.
 
-A receipt SHALL identify the historical fact and owner, not assert that the owner remains pending, current, writable or freshly provisioned. Stop blocks new effects, not exact replay after current-source admission.
+WHEN a decision is refused or fails before taking effect
+THE SYSTEM SHALL release its claim so the occurrence stays decidable.
 
-## REQ-TAT-006 — Honest outcomes and owning fail-stop
+## REQ-TAT-006 — Authority and federation
 
-THE SYSTEM SHALL distinguish committed approval/continuation requested from dispatch, model response and fresh provisioning, using REQ-DWF-043's closed command-scoped outcomes.
+WHEN the caller is a remote Coordinator
+THE SYSTEM SHALL verify the caller's active enrollment in the same transaction as the claim
+AND SHALL attribute the decision to the authenticated caller instance
+AND SHALL apply the same destination-owned service a local Coordinator uses.
 
-WHEN failure is fatal or unclassified
-THE SYSTEM SHALL preserve actionable evidence and fail-stop at the owning execution boundary, not report `NotApplied`, ordinary success or presumed safe automatic retry.
+THE SYSTEM SHALL expose inspection and decision to the current Coordinator only, on this instance by default or one saved peer by explicit selector, with no local fallback for a remote selector.
 
-WHEN authority projection fails after commit
-THE SYSTEM SHALL retain the durable committed fact and follow the owning fail-stop contract, not report `NotApplied` or pretend projection succeeded. Receipt replay SHALL create no second continuation obligation; fulfilment remains owned by REQ-BED-046.
+## REQ-TAT-007 — Visibility of the wait
 
-## REQ-TAT-007 — Evidence-bounded state compatibility
-
-WHEN pending state lacks a canonical proposal occurrence captured atomically with its reviewed snapshot
-THE SYSTEM SHALL preserve history, keep the proposal inspectable, report native approval unavailable and return an actionable request to re-propose for native approval
-AND SHALL NOT infer, reconstruct, enrich or backfill occurrence identity from a latest matching message, equal plan, mutable disk or other heuristic evidence, synthesize provenance, or invent receipts.
-
-This contract SHALL NOT add generic exactly-once external execution, downgrade, automatic Git rollback or a recovery framework beyond the owning contracts.
-
-## REQ-TAT-008 — Preserve authority publication
-
-WHEN approval establishes Work authority
-THE SYSTEM SHALL use REQ-BED-046's single authority publication boundary before accepting post-approval work
-AND SHALL NOT equate a committed receipt or requested continuation with a successfully projected runtime.
-
-Native approval SHALL NOT introduce implicit Goal start/stop or pause clearing. Existing lifecycle admission and durable continuation ownership SHALL remain authoritative; the native Stop rule SHALL NOT change HTTP approval policy.
+WHEN a watched conversation enters a plan review
+THE SYSTEM SHALL tell the Coordinator how to read and decide it, without copying the agent's plan into the notification
+AND SHALL say plainly when the proposal cannot be decided natively and why.

@@ -176,7 +176,10 @@ async fn federated_plan_feedback_workflow_current_stale_and_replay() {
     assert_eq!(inspection["body"], BODY);
     assert_eq!(inspection["transcript_id"], "plan-target");
     let first_guard = guard_json(&inspection);
-    assert_eq!(first_guard["occurrence"]["assistant_message_id"], "assistant-1");
+    assert_eq!(
+        first_guard["occurrence"]["assistant_message_id"],
+        "assistant-1"
+    );
 
     let output = decide(
         &a,
@@ -217,7 +220,12 @@ async fn federated_plan_feedback_workflow_current_stale_and_replay() {
         Some(&b_id),
     )
     .await;
-    assert_eq!(parsed(&output)["outcome"], "replayed", "{}", output.output());
+    assert_eq!(
+        parsed(&output)["outcome"],
+        "replayed",
+        "{}",
+        output.output()
+    );
     assert_eq!(
         b.state.db.get_messages("plan-target").await.unwrap().len(),
         before
@@ -250,13 +258,23 @@ async fn federated_plan_feedback_workflow_current_stale_and_replay() {
         Some(&b_id),
     )
     .await;
-    assert_eq!(parsed(&output)["outcome"], "conflict", "{}", output.output());
+    assert_eq!(
+        parsed(&output)["outcome"],
+        "conflict",
+        "{}",
+        output.output()
+    );
 
     // The agent proposes again: same body, new occurrence. The old guard is stale.
     let other = conversation(&b, "plan-again").await;
     set_pending(&b, "plan-again", first.clone()).await;
-    let inspected = guard_json(&parsed(&inspect(&a, &coordinator, &other, Some(&b_id)).await));
-    assert_eq!(inspected["occurrence"]["assistant_message_id"], "assistant-1");
+    let inspected = guard_json(&parsed(
+        &inspect(&a, &coordinator, &other, Some(&b_id)).await,
+    ));
+    assert_eq!(
+        inspected["occurrence"]["assistant_message_id"],
+        "assistant-1"
+    );
     let second = reviewed("assistant-2", "tool-2");
     assert_eq!(first.body_sha256, second.body_sha256);
     set_pending(&b, "plan-again", second).await;
@@ -282,7 +300,9 @@ async fn federated_plan_feedback_workflow_current_stale_and_replay() {
     assert!(is_pending(&b, "plan-again").await);
 
     // The current occurrence is decidable.
-    let current = guard_json(&parsed(&inspect(&a, &coordinator, &other, Some(&b_id)).await));
+    let current = guard_json(&parsed(
+        &inspect(&a, &coordinator, &other, Some(&b_id)).await,
+    ));
     let output = decide(
         &a,
         &coordinator,
@@ -297,7 +317,12 @@ async fn federated_plan_feedback_workflow_current_stale_and_replay() {
     .await;
     assert_eq!(parsed(&output)["outcome"], "applied", "{}", output.output());
     assert!(matches!(
-        b.state.db.get_conversation("plan-again").await.unwrap().state,
+        b.state
+            .db
+            .get_conversation("plan-again")
+            .await
+            .unwrap()
+            .state,
         ConvState::Idle
     ));
     let output = inspect(&a, &coordinator, &other, Some(&b_id)).await;
@@ -335,7 +360,10 @@ async fn remote_selector_never_runs_the_local_action() {
         )
         .await;
         assert!(!output.is_success(), "{selector}: {}", output.output());
-        assert!(is_pending(&a, "shared").await, "{selector} fell back locally");
+        assert!(
+            is_pending(&a, "shared").await,
+            "{selector} fell back locally"
+        );
     }
     let self_id = a.state.db.instance_id().await.unwrap().to_string();
     let output = decide(
@@ -368,7 +396,11 @@ async fn a_peer_without_the_capability_is_reported_and_nothing_runs_locally() {
 
     let output = inspect(&a, &coordinator, &product, Some(&older_id)).await;
     assert!(!output.is_success());
-    assert!(output.output().contains("peer_lacks_capability"), "{}", output.output());
+    assert!(
+        output.output().contains("peer_lacks_capability"),
+        "{}",
+        output.output()
+    );
     let guard = json!({
         "occurrence": {"assistant_message_id": "assistant-1", "tool_use_id": "tool-1"},
         "body_sha256": reviewed("assistant-1", "tool-1").body_sha256,

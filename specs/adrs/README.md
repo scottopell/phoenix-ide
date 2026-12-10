@@ -29,6 +29,8 @@ Strict local-only selection of Kache v1.2.2 on macOS arm64 and Linux x86_64 is g
 
 [ADR-293](293_native-close-requires-positive-external-writer-evidence.md) narrows only the external process-inspection blocker for admitted native physical Close; ADR-241's exact-run evidence and ADR-286's remaining safeguards still apply.
 
+A Coordinator reads and decides a conversation's pending plan, and answers a watched question on a saved peer, through guarded typed actions bound to the exact occurrence, attributed to the Coordinator, with durable retry claims: [371](371_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md), implementing REQ-TAT-001–007, REQ-BW-001–005 and REQ-FED-031.
+
 ## Numbering and validation
 
 ADRs use unique three-digit numeric IDs in `NNN_<slug>.md` filenames. The
@@ -51,6 +53,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [371](371_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md) | Coordinators review task proposals through guarded inspect and decide actions | Accepted; supersedes 287 | REQ-TAT-001–007, REQ-BW-001–005, REQ-FED-031 |
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
@@ -114,7 +117,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [291](291_clearable-previews-in-state-changing-results.md) | Clearable previews inside state-changing tool results | Accepted | REQ-STR-002, REQ-STR-004, REQ-STR-013, REQ-PATCH-007 |
 | [292](292_caller-relative-cleared-result-locator.md) | Cleared-result markers name their source relative to the caller | Accepted | REQ-STR-004, REQ-STR-012 |
 | [288](288_unified-close-idempotence-and-bounded-completion-retry.md) | Unified Close is idempotent with one bounded completion-only retry | Proposed; branch-local proposal; automatic completion policy superseded by ADR-286 | REQ-WL-002f; REQ-BED-029; `close_conversation`, retained Close operation and run identity |
-| [287](287_native-task-approval-source-snapshot-and-receipt.md) | Bind native task approval to canonical source, snapshot and receipt | Proposed | REQ-TAT-001–008; REQ-PROJ-003; REQ-BED-028/046; REQ-COMP-001/002; REQ-DWF-043 |
+| [287](287_native-task-approval-source-snapshot-and-receipt.md) | Bind native task approval to canonical source, snapshot and receipt | Superseded by 371 | REQ-TAT-001–008; REQ-PROJ-003; REQ-BED-028/046; REQ-COMP-001/002; REQ-DWF-043 |
 | [286](286_close-uses-exact-blockers-and-explicit-retry-only.md) | Close uses exact blockers and explicit retry only | Accepted; supersedes branch-local ADR-288's automatic completion policy and ADR-088's in-Close discard/disposable alternative | REQ-WL-002/002a/002b/002c/002d/002e/002f/004; REQ-BED-029 |
 | [285](285_share-coordinator-evidence-origin-labels.md) | Share Coordinator evidence origin labels | Accepted; canonical ADR-285 from #1182 | REQ-SCAN-004, REQ-TRACK-005 |
 | [289](289_extend-kache-v1-2-2-local-only-qualification-to-linux-x86-64.md) | Extend Kache v1.2.2 strict local-only qualification to Linux x86_64 | Accepted; originally published as duplicate ADR-285 in #1183, renumbered solely to resolve collision | development methodology; REQ-COMP-001, REQ-COMP-008 |
@@ -429,6 +432,7 @@ Consult the relevant ADRs before starting work of each kind.
 | Specifying the Coordinator surface, current-activity orientation, or database read boundary | 066 for on-demand activity, 027 for tool eligibility, then 022 and 021 for Coordinator-specific evidence and UI history |
 | Specifying standing Coordinator Authority, conversational approval or read/set tools | 221, with 066 for stable prompt context and 070 for input provenance |
 | Specifying task-approval side effects, placement choices, task-file status, or Git use during approval | 313, 314 and 315, then 287 |
+| Changing how a Coordinator reads, decides or answers a conversation's blocking plan review or question, locally or on a saved peer | 371, then 366 and 287 |
 | Specifying projects task-file shapes, proposal classification, or managed approval behavior across taskmd and plain markdown briefs | 023 |
 | Specifying continuation summary retry, restart recovery, or exactly-once commit | 025 |
 | Specifying provider prompt persistence authority, bounded transcript projection, or continuation prompt freezing | 045, then 025 and 031 |

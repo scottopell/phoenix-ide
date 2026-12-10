@@ -351,9 +351,11 @@ impl TaskProposalService {
                 }
             }
             TaskDecisionClaimOutcome::Conflict(receipt) => {
-                return Ok(DecisionOutcome::Conflict(ConflictReason::SourceCallReused {
-                    prior_decision: receipt.decision,
-                }));
+                return Ok(DecisionOutcome::Conflict(
+                    ConflictReason::SourceCallReused {
+                        prior_decision: receipt.decision,
+                    },
+                ));
             }
             TaskDecisionClaimOutcome::OccurrenceDecided(receipt) => {
                 if !pending_matches {
@@ -699,7 +701,13 @@ mod tests {
         let reviewed = reviewed("assistant-1", "tool-1", BODY);
         let product = awaiting(&state, "changes", Some(reviewed.clone())).await;
         let service = TaskProposalService::new(state.runtime.clone());
-        let first = request(&product, "changes", &reviewed, changes("Add tests"), "call-1");
+        let first = request(
+            &product,
+            "changes",
+            &reviewed,
+            changes("Add tests"),
+            "call-1",
+        );
         let message_id = first.decision_message_id();
         let origin = first.origin.clone();
         let outcome = service.decide(first, None).await.unwrap();
@@ -716,7 +724,9 @@ mod tests {
             .find(|message| message.message_id == message_id)
             .expect("feedback persisted under the call-derived id");
         assert_eq!(feedback.origin, origin);
-        assert!(matches!(&feedback.content, MessageContent::User(user) if user.text == "Add tests"));
+        assert!(
+            matches!(&feedback.content, MessageContent::User(user) if user.text == "Add tests")
+        );
         assert!(!matches!(
             state.db.get_conversation("changes").await.unwrap().state,
             ConvState::AwaitingTaskApproval { .. }
@@ -725,7 +735,13 @@ mod tests {
         let before = state.db.get_messages("changes").await.unwrap().len();
         let replay = service
             .decide(
-                request(&product, "changes", &reviewed, changes("Add tests"), "call-1"),
+                request(
+                    &product,
+                    "changes",
+                    &reviewed,
+                    changes("Add tests"),
+                    "call-1",
+                ),
                 None,
             )
             .await
@@ -737,11 +753,20 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(state.db.get_messages("changes").await.unwrap().len(), before);
+        assert_eq!(
+            state.db.get_messages("changes").await.unwrap().len(),
+            before
+        );
 
         let conflict = service
             .decide(
-                request(&product, "changes", &reviewed, changes("Different"), "call-1"),
+                request(
+                    &product,
+                    "changes",
+                    &reviewed,
+                    changes("Different"),
+                    "call-1",
+                ),
                 None,
             )
             .await
@@ -754,7 +779,13 @@ mod tests {
         ));
         let other_call = service
             .decide(
-                request(&product, "changes", &reviewed, DelegatedChoice::Reject, "call-2"),
+                request(
+                    &product,
+                    "changes",
+                    &reviewed,
+                    DelegatedChoice::Reject,
+                    "call-2",
+                ),
                 None,
             )
             .await
@@ -774,7 +805,13 @@ mod tests {
         let reviewed = reviewed("assistant-1", "tool-1", BODY);
         let product = awaiting(&state, "reject", Some(reviewed.clone())).await;
         let service = TaskProposalService::new(state.runtime.clone());
-        let decision = request(&product, "reject", &reviewed, DelegatedChoice::Reject, "call");
+        let decision = request(
+            &product,
+            "reject",
+            &reviewed,
+            DelegatedChoice::Reject,
+            "call",
+        );
         let message_id = decision.decision_message_id();
         assert!(matches!(
             service.decide(decision, None).await.unwrap(),
@@ -786,10 +823,18 @@ mod tests {
         let after = state.db.get_conversation("reject").await.unwrap();
         assert!(matches!(after.state, ConvState::Idle));
         let messages = state.db.get_messages("reject").await.unwrap();
-        assert!(messages.iter().any(|message| message.message_id == message_id));
+        assert!(messages
+            .iter()
+            .any(|message| message.message_id == message_id));
         let again = service
             .decide(
-                request(&product, "reject", &reviewed, DelegatedChoice::Reject, "call-2"),
+                request(
+                    &product,
+                    "reject",
+                    &reviewed,
+                    DelegatedChoice::Reject,
+                    "call-2",
+                ),
                 None,
             )
             .await
@@ -839,7 +884,13 @@ mod tests {
         // A stale attempt leaves no claim: the current occurrence is decidable.
         let outcome = service
             .decide(
-                request(&product, "stale", &replacement, DelegatedChoice::Reject, "call"),
+                request(
+                    &product,
+                    "stale",
+                    &replacement,
+                    DelegatedChoice::Reject,
+                    "call",
+                ),
                 None,
             )
             .await
@@ -852,9 +903,15 @@ mod tests {
         let state = state().await;
         let current = reviewed("assistant-1", "tool-1", BODY);
         let product = awaiting(&state, "digest", Some(current.clone())).await;
-        let mut guard_request =
-            request(&product, "digest", &current, DelegatedChoice::Reject, "call");
-        guard_request.guard.body_sha256 = reviewed("assistant-1", "tool-1", "# Other\n").body_sha256;
+        let mut guard_request = request(
+            &product,
+            "digest",
+            &current,
+            DelegatedChoice::Reject,
+            "call",
+        );
+        guard_request.guard.body_sha256 =
+            reviewed("assistant-1", "tool-1", "# Other\n").body_sha256;
         let outcome = TaskProposalService::new(state.runtime.clone())
             .decide(guard_request, None)
             .await
@@ -872,7 +929,13 @@ mod tests {
         let product = awaiting(&state, "current", Some(current.clone())).await;
         let outcome = TaskProposalService::new(state.runtime.clone())
             .decide(
-                request(&product, "predecessor", &current, DelegatedChoice::Reject, "call"),
+                request(
+                    &product,
+                    "predecessor",
+                    &current,
+                    DelegatedChoice::Reject,
+                    "call",
+                ),
                 None,
             )
             .await
@@ -894,12 +957,21 @@ mod tests {
         // The reviewed task file does not exist under the conversation cwd.
         let outcome = service
             .decide(
-                request(&product, "approve", &current, DelegatedChoice::Approve, "call"),
+                request(
+                    &product,
+                    "approve",
+                    &current,
+                    DelegatedChoice::Approve,
+                    "call",
+                ),
                 None,
             )
             .await
             .unwrap();
-        assert!(matches!(outcome, DecisionOutcome::Refused { .. }), "{outcome:?}");
+        assert!(
+            matches!(outcome, DecisionOutcome::Refused { .. }),
+            "{outcome:?}"
+        );
         assert!(matches!(
             state.db.get_conversation("approve").await.unwrap().state,
             ConvState::AwaitingTaskApproval { .. }
@@ -907,7 +979,13 @@ mod tests {
         // The failed attempt released its claim, so another call may decide.
         let outcome = service
             .decide(
-                request(&product, "approve", &current, DelegatedChoice::Reject, "call-2"),
+                request(
+                    &product,
+                    "approve",
+                    &current,
+                    DelegatedChoice::Reject,
+                    "call-2",
+                ),
                 None,
             )
             .await

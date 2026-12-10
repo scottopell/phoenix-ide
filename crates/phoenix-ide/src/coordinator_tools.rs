@@ -471,16 +471,20 @@ pub(crate) fn tools(
         db: watch_db,
         peer_db: db.clone(),
     }));
-    tools.push(instance::RouteTool::boxed(task_proposal::InspectTaskProposal {
-        federation,
-        service: close_retry.clone(),
-        peer_db: db.clone(),
-    }));
-    tools.push(instance::RouteTool::boxed(task_proposal::DecideTaskProposal {
-        federation,
-        service: close_retry.clone(),
-        peer_db: db.clone(),
-    }));
+    tools.push(instance::RouteTool::boxed(
+        task_proposal::InspectTaskProposal {
+            federation,
+            service: close_retry.clone(),
+            peer_db: db.clone(),
+        },
+    ));
+    tools.push(instance::RouteTool::boxed(
+        task_proposal::DecideTaskProposal {
+            federation,
+            service: close_retry.clone(),
+            peer_db: db.clone(),
+        },
+    ));
     tools.push(Arc::new(close_conversation::CloseConversation(Arc::clone(
         &close_retry,
     ))));

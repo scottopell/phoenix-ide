@@ -94,10 +94,25 @@ async fn remote_coordinator_answers_a_reported_question_once_and_only_the_curren
     let first_id = first.request_id().unwrap().to_string();
     waiting(&b, "ask-target", first).await;
 
-    let output = answer(&a, &coordinator, "call-1", &b_id, "ask-target", &first_id, "SQLite").await;
+    let output = answer(
+        &a,
+        &coordinator,
+        "call-1",
+        &b_id,
+        "ask-target",
+        &first_id,
+        "SQLite",
+    )
+    .await;
     assert!(output.is_success(), "{}", output.output());
     assert_eq!(parsed(&output)["outcome"], "answered");
-    let state = b.state.db.get_conversation("ask-target").await.unwrap().state;
+    let state = b
+        .state
+        .db
+        .get_conversation("ask-target")
+        .await
+        .unwrap()
+        .state;
     assert!(!still_waiting(&state));
     let messages = b.state.db.get_messages("ask-target").await.unwrap();
     let answered = messages
@@ -111,8 +126,22 @@ async fn remote_coordinator_answers_a_reported_question_once_and_only_the_curren
 
     // The exact call again replays; nothing is redone.
     let before = b.state.db.get_messages("ask-target").await.unwrap().len();
-    let output = answer(&a, &coordinator, "call-1", &b_id, "ask-target", &first_id, "SQLite").await;
-    assert_eq!(parsed(&output)["outcome"], "replayed", "{}", output.output());
+    let output = answer(
+        &a,
+        &coordinator,
+        "call-1",
+        &b_id,
+        "ask-target",
+        &first_id,
+        "SQLite",
+    )
+    .await;
+    assert_eq!(
+        parsed(&output)["outcome"],
+        "replayed",
+        "{}",
+        output.output()
+    );
     assert_eq!(
         b.state.db.get_messages("ask-target").await.unwrap().len(),
         before
@@ -166,14 +195,37 @@ async fn a_stale_request_a_mismatched_answer_and_an_unreported_question_change_n
     let unreported = QuestionRequestAuthority::new();
     let unreported_id = unreported.request_id().unwrap().to_string();
     waiting(&b, "unwatched", unreported).await;
-    let output = answer(&a, &coordinator, "call-3", &b_id, "unwatched", &unreported_id, "x").await;
+    let output = answer(
+        &a,
+        &coordinator,
+        "call-3",
+        &b_id,
+        "unwatched",
+        &unreported_id,
+        "x",
+    )
+    .await;
     assert_eq!(parsed(&output)["outcome"], "not_handed_over");
     assert!(still_waiting(
-        &b.state.db.get_conversation("unwatched").await.unwrap().state
+        &b.state
+            .db
+            .get_conversation("unwatched")
+            .await
+            .unwrap()
+            .state
     ));
 
     // Answering a request identity the destination never issued is not handed over either.
-    let output = answer(&a, &coordinator, "call-4", &b_id, "watched", "invented", "x").await;
+    let output = answer(
+        &a,
+        &coordinator,
+        "call-4",
+        &b_id,
+        "watched",
+        "invented",
+        "x",
+    )
+    .await;
     assert_eq!(parsed(&output)["outcome"], "not_handed_over");
 }
 
@@ -195,12 +247,25 @@ async fn revoked_older_and_unknown_peers_never_answer_or_fall_back() {
     waiting(&a, "revoked-ask", QuestionRequestAuthority::new()).await;
 
     for selector in ["missing-peer", "local-is-not-a-peer"] {
-        let output =
-            answer(&a, &coordinator, "call", selector, "revoked-ask", &request_id, "x").await;
+        let output = answer(
+            &a,
+            &coordinator,
+            "call",
+            selector,
+            "revoked-ask",
+            &request_id,
+            "x",
+        )
+        .await;
         assert!(!output.is_success(), "{selector}: {}", output.output());
     }
     assert!(still_waiting(
-        &a.state.db.get_conversation("revoked-ask").await.unwrap().state
+        &a.state
+            .db
+            .get_conversation("revoked-ask")
+            .await
+            .unwrap()
+            .state
     ));
 
     b.state
@@ -208,20 +273,52 @@ async fn revoked_older_and_unknown_peers_never_answer_or_fall_back() {
         .revoke_federation_enrollment(a.state.db.instance_id().await.unwrap())
         .await
         .unwrap();
-    let output = answer(&a, &coordinator, "call", &b_id, "revoked-ask", &request_id, "x").await;
+    let output = answer(
+        &a,
+        &coordinator,
+        "call",
+        &b_id,
+        "revoked-ask",
+        &request_id,
+        "x",
+    )
+    .await;
     assert!(!output.is_success(), "{}", output.output());
     assert!(still_waiting(
-        &b.state.db.get_conversation("revoked-ask").await.unwrap().state
+        &b.state
+            .db
+            .get_conversation("revoked-ask")
+            .await
+            .unwrap()
+            .state
     ));
 
     let older = TestInstance::start_with_router(true, |_state| axum::Router::new()).await;
     a.connect_to(&older).await;
     let older_id = older.state.db.instance_id().await.unwrap().to_string();
-    let output = answer(&a, &coordinator, "call", &older_id, "revoked-ask", &request_id, "x").await;
+    let output = answer(
+        &a,
+        &coordinator,
+        "call",
+        &older_id,
+        "revoked-ask",
+        &request_id,
+        "x",
+    )
+    .await;
     assert!(!output.is_success());
-    assert!(output.output().contains("peer_lacks_capability"), "{}", output.output());
+    assert!(
+        output.output().contains("peer_lacks_capability"),
+        "{}",
+        output.output()
+    );
     assert!(still_waiting(
-        &a.state.db.get_conversation("revoked-ask").await.unwrap().state
+        &a.state
+            .db
+            .get_conversation("revoked-ask")
+            .await
+            .unwrap()
+            .state
     ));
     older.stop().await;
     b.stop().await;

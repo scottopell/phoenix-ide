@@ -27,13 +27,13 @@ use super::state::{
 use super::{ConvContext, ConvState, Effect, Event};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
 use phoenix_core::domain::db_schema::{AskReference, ErrorKind, ToolResult, UsageData};
-use phoenix_core::domain::task_approval::DelegatedChoice;
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
     AutoRetryPolicy, LlmFailureObservation, GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
 };
 use phoenix_core::domain::sub_agent_result::{continued_child_result, continued_child_run_id};
+use phoenix_core::domain::task_approval::DelegatedChoice;
 use phoenix_core::domain::tool_round::{
     result_for_invocation, validate_response_tool_calls, ToolRoundAssembly, ToolRoundError,
 };
@@ -2975,19 +2975,21 @@ pub fn transition_parent(
                 });
             }
             Ok(match &decision.choice {
-                DelegatedChoice::Approve => ParentTransitionResult::new(ParentState::Core(
-                    CoreState::LlmRequesting { attempt: 1 },
-                ))
-                .with_effect(Effect::ApproveTask {
-                    task_file: task_file.clone(),
-                    title: title.clone(),
-                    priority: *priority,
-                    plan: plan.clone(),
-                    reviewed_proposal: reviewed_proposal.clone(),
-                    approved_by: Some(decision.source.clone()),
-                })
-                .with_effect(Effect::notify_state_change())
-                .with_effect(Effect::RequestLlm),
+                DelegatedChoice::Approve => {
+                    ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting {
+                        attempt: 1,
+                    }))
+                    .with_effect(Effect::ApproveTask {
+                        task_file: task_file.clone(),
+                        title: title.clone(),
+                        priority: *priority,
+                        plan: plan.clone(),
+                        reviewed_proposal: reviewed_proposal.clone(),
+                        approved_by: Some(decision.source.clone()),
+                    })
+                    .with_effect(Effect::notify_state_change())
+                    .with_effect(Effect::RequestLlm)
+                }
                 DelegatedChoice::Reject => task_rejected_result(Some(&decision.source)),
                 DelegatedChoice::RequestChanges { feedback } => {
                     task_feedback_result(feedback, Some(&decision.source))
@@ -6948,21 +6950,25 @@ mod tests {
             },
         )
         .expect("matching guard transitions");
-        assert!(matches!(result.new_state, ConvState::LlmRequesting { attempt: 1 }));
+        assert!(matches!(
+            result.new_state,
+            ConvState::LlmRequesting { attempt: 1 }
+        ));
         let input = result
             .effects
             .iter()
             .find_map(|effect| match effect {
                 Effect::PersistUserInputMessage {
-                    origin,
-                    message_id,
-                    ..
+                    origin, message_id, ..
                 } => Some((origin, message_id)),
                 _ => None,
             })
             .expect("feedback is persisted as an input message");
         assert_eq!(input.0, source.origin());
-        assert_ne!(*input.0, phoenix_core::domain::db_schema::InputOrigin::UserApi);
+        assert_ne!(
+            *input.0,
+            phoenix_core::domain::db_schema::InputOrigin::UserApi
+        );
         assert_eq!(input.1, "decision-1");
         assert!(result.effects.iter().any(|effect| matches!(
             effect,
@@ -6985,7 +6991,10 @@ mod tests {
         )));
         let approved = delegated(&state, &guard, &source, DelegatedChoice::Approve)
             .expect("matching guard approves");
-        assert!(matches!(approved.new_state, ConvState::LlmRequesting { attempt: 1 }));
+        assert!(matches!(
+            approved.new_state,
+            ConvState::LlmRequesting { attempt: 1 }
+        ));
         assert!(matches!(
             approved.effects.first(),
             Some(Effect::ApproveTask { approved_by: Some(by), .. }) if by == &source

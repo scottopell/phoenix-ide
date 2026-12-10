@@ -289,11 +289,15 @@ impl DecideTaskProposal {
         }
         let instance_id = match db.instance_id().await {
             Ok(id) => id.to_string(),
-            Err(error) => return ToolOutput::error(format!("instance identity unavailable: {error}")),
+            Err(error) => {
+                return ToolOutput::error(format!("instance identity unavailable: {error}"))
+            }
         };
         let source = match self.service.source_conversation(&ctx.conversation_id).await {
             Ok(source) => source,
-            Err(error) => return ToolOutput::error(format!("sender membership unavailable: {error}")),
+            Err(error) => {
+                return ToolOutput::error(format!("sender membership unavailable: {error}"))
+            }
         };
         let key = TaskDecisionSourceKey {
             instance_id,
