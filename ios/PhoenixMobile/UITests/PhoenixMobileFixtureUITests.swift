@@ -757,9 +757,11 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let grow = element("fixture.follow.grow")
         let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
         XCTAssertTrue(queued.firstMatch.appears(within: 10), "the queue is drawn")
-        // Opened at the queue's end: back to the reply's end, which is then followed.
+        // Opened at the queue's end: back to the reply's end, which is then followed. Only
+        // rows in or near the view are elements, so drag back until the reply is one.
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.appears(within: 5))
+        for _ in 0..<6 where !reply.exists { dragBack(transcript, by: 250) }
+        XCTAssertTrue(reply.exists, "the reply is drawn")
         // The reply's frame is estimated until it is drawn: aim again until its end is
         // near the edge, where letting go follows it.
         for _ in 0..<4 {

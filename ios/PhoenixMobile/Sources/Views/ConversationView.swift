@@ -372,7 +372,8 @@ struct ConversationTranscriptView: View {
         if usesCollection {
             CollectionTranscript(
                 messages: messages, toolIndex: toolIndex, streamingText: streamingText,
-                streamingRequestId: streamingRequestId)
+                streamingRequestId: streamingRequestId, outboxSession: outboxSession,
+                streamStartSequence: streamStartSequence, jump: jump)
         } else {
             lazyStackBody
         }
@@ -476,7 +477,8 @@ struct ConversationTranscriptView: View {
                     // A gesture that never left the tail: what grew meanwhile is shown at
                     // once, though the reply may not grow again for a while. Where nothing
                     // grew, the reader's place within the tail is kept.
-                    if case .readerLetGo = event, wasFollowing, seen.bridge.laidOutDuringGesture {
+                    if case .readerLetGo = event,
+                       TranscriptScroll.showsAfterLetGo(wasFollowing: wasFollowing, laidOutDuringGesture: seen.bridge.laidOutDuringGesture) {
                         seen.keepTail()
                     }
                 }
@@ -489,9 +491,8 @@ struct ConversationTranscriptView: View {
             // Only a queue that grows sets it: a view that becomes smaller, by rotation or
             // the keyboard, may become larger again.
             .onChange(of: queueHeight) { old, new in
-                if !streamingText.isEmpty, new > old,
-                   !TranscriptScroll.queueFits(queue: new, viewport: seen.viewport)
-                {
+                if TranscriptScroll.latchesReplyEnd(
+                    belowGrewFrom: old, to: new, viewport: seen.viewport, streaming: !streamingText.isEmpty) {
                     followsReplyEnd = true
                 }
             }

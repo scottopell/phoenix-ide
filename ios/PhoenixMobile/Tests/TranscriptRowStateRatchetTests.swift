@@ -14,6 +14,7 @@ final class TranscriptRowStateRatchetTests: XCTestCase {
         "NoteDock.swift", "QuestionCard.swift", "RootView.swift", "SettingsView.swift",
         "SetupView.swift", "StateDetail.swift", "StateViews.swift", "ThirdPartyNoticesView.swift",
         "Transcript/TranscriptRowState.swift", "Transcript/TranscriptScroll.swift",
+        "Transcript/CollectionTranscript.swift",
     ]
 
     static let allowed = 0

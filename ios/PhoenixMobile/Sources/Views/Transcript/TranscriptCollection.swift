@@ -18,28 +18,8 @@ enum TranscriptRow: Hashable, Sendable {
     /// A `TranscriptUnit`, by its id: a message, or a run of tool activity.
     case unit(String)
     case streaming
-}
-
-/// The transcript as a UIKit collection view (ADR-370).
-struct CollectionTranscript: UIViewControllerRepresentable {
-    let messages: [Message]
-    let toolIndex: [String: ToolUseRef]
-    let streamingText: String
-    var streamingRequestId: String?
-    @Environment(AppModel.self) private var model: AppModel?
-    @AppStorage(CompactToolActivity.key) private var compactToolActivity = CompactToolActivity.defaultOn
-
-    func makeUIViewController(context: Context) -> TranscriptCollectionController {
-        TranscriptCollectionController()
-    }
-
-    func updateUIViewController(_ controller: TranscriptCollectionController, context: Context) {
-        controller.update(
-            messages: messages, toolIndex: toolIndex, streamingText: streamingText,
-            streamingRequestId: streamingRequestId,
-            environment: TranscriptRowEnvironment(values: context.environment, model: model),
-            compact: compactToolActivity)
-    }
+    /// What is queued to send, below everything else.
+    case queue
 }
 
 /// Owns the collection view, its rows, their measured heights and its offset.
@@ -59,8 +39,24 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The rows' heights as drawn at `measuredWidth`; a row without one is estimated.
     private var heights: [TranscriptRow: CGFloat] = [:]
     private var measuredWidth: CGFloat = 0
-    /// The end is kept in view from opening until the reader first moves the transcript.
-    private(set) var keepsEnd = true
+
+    /// Every follow decision (REQ-IOS-028): the controller measures, sends what happened,
+    /// and applies the command it gets back.
+    private(set) var placement = TranscriptPlacement()
+    var scroll: TranscriptScroll { placement.scroll }
+    var opening: Bool { placement.opening }
+    /// The offset at the last move of a reader's gesture.
+    private var gestureOffset: CGFloat = 0
+    private var messageCount = 0
+    private var queuedIds: [String] = []
+    private var outboxSession: ConversationSession?
+    private var jumpToken: UUID?
+    var follow = TranscriptFollowState() {
+        didSet { follow.showNew = { [weak self] in self?.showNewMessages() } }
+    }
+
+    /// The end is kept in view, whatever rows above it change.
+    var keepsEnd: Bool { placement.keepsEnd }
 
     #if DEBUG
     /// Cells configured since the transcript was made: what an accessibility query built.
@@ -107,13 +103,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     override func viewDidLoad() {
         super.viewDidLoad()
         layout.height = { [weak self] row in self?.heights[row] }
-        layout.measured = { [weak self] row, height in self?.heights[row] = height }
+        layout.measured = { [weak self] row, height in self?.took(row, height) }
         layout.keepsEnd = { [weak self] in self?.keepsEnd ?? false }
         let collectionView = TranscriptCollectionView(frame: view.bounds, collectionViewLayout: layout)
-        collectionView.didLayout = { [weak self] in
-            guard let self, self.keepsEnd else { return }
-            self.showEnd()
-        }
+        collectionView.didLayout = { [weak self] in self?.laidOut() }
         collectionView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         collectionView.backgroundColor = .clear
         collectionView.keyboardDismissMode = .interactive
@@ -129,6 +122,17 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { view, path, row in
             view.dequeueConfiguredReusableCell(using: registration, for: path, item: row)
         }
+        follow.showNew = { [weak self] in self?.showNewMessages() }
+        streaming.grewByText = { [weak self] in
+            guard let self else { return }
+            self.send(.replyGrewByText)
+            self.collectionView.setNeedsLayout()
+        }
+        // Rows are as tall as their text: at another text size, each is sized again, and
+        // what is followed is kept in view.
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
+            self.textSizeChanged()
+        }
         #if DEBUG
         Self.current = self
         #endif
@@ -136,25 +140,51 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 
     func update(
         messages list: [Message], toolIndex: [String: ToolUseRef], streamingText: String,
-        streamingRequestId: String?, environment: TranscriptRowEnvironment, compact: Bool = false
+        streamingRequestId: String?, environment: TranscriptRowEnvironment, compact: Bool = false,
+        outboxSession: ConversationSession? = nil, queuedIds: [String] = [],
+        streamStartSequence: Int64? = nil, jump: MarkdownJump? = nil
     ) {
         loadViewIfNeeded()
         context.take(environment, toolIndex: toolIndex)
-        let built = TranscriptUnit.build(list, compact: compact)
+        // While a reply streams, a message that arrived after it started is drawn below
+        // it, so that nothing is inserted above a reader inside it (REQ-IOS-028).
+        let split = ConversationTranscriptView.rows(list, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
+        let built = TranscriptUnit.build(split.above, compact: compact)
+        let below = split.below.map { TranscriptUnit.message($0) }
         var changed: [TranscriptRow] = []
         var next: [String: TranscriptUnit] = [:]
-        for unit in built {
+        for unit in built + below {
             next[unit.id] = unit
             if let old = units[unit.id], old.messages != unit.messages {
                 changed.append(.unit(unit.id))
             }
         }
+        let change = TranscriptPlacement.change(
+            messagesBefore: messageCount, after: list.count, replyBefore: streaming.text, replyAfter: streamingText,
+            requestBefore: streaming.requestId, requestAfter: streamingRequestId)
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
         if streamingText.isEmpty { heights[.streaming] = nil }
         units = next
+        self.outboxSession = outboxSession
+        let queued = outboxSession != nil && !queuedIds.isEmpty
+        if !queued { heights[.queue] = nil }
         rows = built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
+            + below.map { .unit($0.id) } + (queued ? [.queue] : [])
+        // What is queued when the transcript opens was not just sent; a new last entry
+        // afterwards was, since entries are made on this device only.
+        let opened = dataSource.snapshot().numberOfItems > 0
+        let sent = opened && (queuedIds.last.map { !self.queuedIds.contains($0) } ?? false)
+        // What is queued changed: the queue's row is sized again.
+        if queuedIds != self.queuedIds { heights[.queue] = nil }
+        self.queuedIds = queuedIds
+        if opened, change.changed {
+            send(.changed(arrived: change.arrived, replyBoundary: change.replyBoundary,
+                          followMoves: ConversationTranscriptView.Seen.followMoves))
+        }
+        if sent { send(.explicitEnd) }
+        messageCount = list.count
         // What a row draws changed: its height is measured again when it is drawn.
         for row in changed { heights[row] = nil }
 
@@ -165,7 +195,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         snapshot.reconfigureItems(changed.filter { current.contains($0) })
         layout.rows = rows
         matchWidth()
-        if keepsEnd, collectionView.bounds.height > 0 {
+        if placement.keepsEnd, collectionView.bounds.height > 0 {
             // Applying lays the rows out at once: at the end, and with the end's heights known.
             sizeTheEnd()
             layout.invalidateLayout()
@@ -180,6 +210,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         MainThreadWatchdog.mark("transcript settle")
         #endif
         settle()
+        if let jump, jump.token != jumpToken {
+            jumpToken = jump.token
+            show(jump, compact: compact)
+        }
     }
 
     override func viewDidLayoutSubviews() {
@@ -189,6 +223,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         #endif
         matchWidth()
         settle()
+    }
+
+    private func textSizeChanged() {
+        heights = [:]
+        send(.textSizeChanged)
+        layout.invalidateLayout()
+        collectionView.setNeedsLayout()
     }
 
     /// Heights hold for one width: at another, every row is sized again.
@@ -231,6 +272,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             let streaming = streaming
             return AnyView(MeasuredRow(report: report) {
                 ContextualRow(context: context) { _ in StreamingReplyRow(reply: streaming) }
+            })
+        case .queue:
+            guard let session = outboxSession else { return nil }
+            return AnyView(MeasuredRow(report: report) {
+                ContextualRow(context: context) { _ in
+                    VStack(alignment: .leading, spacing: TranscriptLayout.spacing) { OutboxSection(session: session) }
+                }
             })
         }
     }
@@ -280,12 +328,96 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         layout.resize(row, to: height)
     }
 
-    /// After a change of rows or size: the end stays in view while it is kept.
+    /// A row's height, from its cell's first size or a later change.
+    private func took(_ row: TranscriptRow, _ height: CGFloat) {
+        let known = heights[row]
+        heights[row] = height
+        if row == .streaming, let known, height > known + 0.5 { send(.replyHeightGrew) }
+    }
+
+    /// After a change of rows or size: the rows at the end are sized while the end is kept
+    /// or something arrived, and the layout pass places what is followed.
     private func settle() {
-        guard keepsEnd, !rows.isEmpty, collectionView.bounds.height > 0 else { return }
-        sizeTheEnd()
+        guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
+        if placement.sizesTail { sizeTheEnd() }
         collectionView.layoutIfNeeded()
-        showEnd()
+        laidOut()
+    }
+
+    /// The height of what is drawn below the reply: messages that arrived during it, and
+    /// what is queued. Rows not drawn yet are sized for it, as they decide what is followed.
+    private var belowReply: CGFloat {
+        guard let at = rows.firstIndex(of: .streaming) else { return 0 }
+        let width = collectionView.bounds.width - TranscriptLayout.insets.left - TranscriptLayout.insets.right
+        var total: CGFloat = 0
+        for row in rows[(at + 1)...] {
+            if heights[row] == nil, width > 0, let view = rowView(row) {
+                sizer.rootView = view
+                heights[row] = sizer.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
+                sizer.rootView = AnyView(EmptyView())
+                layout.invalidateLayout()
+            }
+            total += (heights[row] ?? TranscriptLayout.estimate) + TranscriptLayout.spacing
+        }
+        return total
+    }
+
+    /// What the placement decides from, as measured now.
+    private var geometry: TranscriptPlacement.Geometry {
+        let view = collectionView!
+        let edge = view.contentOffset.y + view.bounds.height - view.adjustedContentInset.bottom
+        let content = layout.collectionViewContentSize.height
+        return TranscriptPlacement.Geometry(
+            content: content, bounds: view.bounds.size,
+            insetTop: view.adjustedContentInset.top, insetBottom: view.adjustedContentInset.bottom,
+            endBelow: content - edge,
+            replyEndBelow: rows.contains(.streaming)
+                ? layout.frame(of: .streaming).maxY + TranscriptLayout.insets.bottom - edge : nil,
+            belowReply: belowReply,
+            viewport: view.bounds.height - view.adjustedContentInset.top - view.adjustedContentInset.bottom,
+            followMoves: ConversationTranscriptView.Seen.followMoves)
+    }
+
+    /// Sends what happened, and applies what is decided.
+    private func send(_ event: TranscriptPlacement.Event) {
+        apply(placement.handle(event))
+        if follow.offersNew != placement.offersNew {
+            follow.offersNew = placement.offersNew
+            // Room below the last row for the control, so that it covers nothing.
+            collectionView.contentInset.bottom = placement.offersNew ? CollectionTranscript.offerHeight : 0
+        }
+    }
+
+    private func apply(_ command: TranscriptPlacement.Command) {
+        switch command {
+        case .keep:
+            break
+        case .placeEnd:
+            showEnd()
+        case .placeReplyEnd:
+            placeReplyEnd()
+        case .sizeTailThenPlaceEnd:
+            sizeTheEnd()
+            collectionView.setNeedsLayout()
+        }
+    }
+
+    /// After each layout pass.
+    private func laidOut() {
+        guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
+        send(.layoutPassed(geometry))
+    }
+
+    private func placeReplyEnd() {
+        #if DEBUG
+        ConversationTranscriptView.replyEndFollowsForTesting += 1
+        #endif
+        let view = collectionView!
+        let top = -view.adjustedContentInset.top
+        let end = max(top, layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
+        let replyEnd = layout.frame(of: .streaming).maxY + TranscriptLayout.insets.bottom
+        let target = min(end, max(top, replyEnd + view.adjustedContentInset.bottom - view.bounds.height))
+        if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
     }
 
     private func showEnd() {
@@ -295,14 +427,50 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
     }
 
+    /// "New messages": the end, followed from here.
+    private func showNewMessages() {
+        send(.explicitEnd)
+        collectionView.layoutIfNeeded()
+        laidOut()
+    }
+
+    /// A passage the reader asked for, in the middle of the view: they read there.
+    private func show(_ jump: MarkdownJump, compact: Bool) {
+        send(.jumped)
+        let unit = units.values.first { $0.contains(jump.messageID) }
+        if case .toolRun(let run) = unit { MachineInputExpansion.shared.open(run.id) }
+        guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
+        collectionView.layoutIfNeeded()
+        collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+    }
+
     // MARK: - The reader
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        keepsEnd = false
+        gestureOffset = scrollView.contentOffset.y
+        send(.readerBegan(geometry))
+    }
+
+    /// During a gesture, or the flick it started.
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard placement.moving else { return }
+        let offset = scrollView.contentOffset.y
+        let top = -scrollView.adjustedContentInset.top
+        let bottom = max(top, scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - scrollView.bounds.height)
+        send(.readerMoved(from: gestureOffset, to: offset, beyondContent: offset < top - 0.5 || offset > bottom + 0.5, geometry))
+        gestureOffset = offset
+    }
+
+    func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
+        if !decelerate { send(.readerStopped(geometry)) }
+    }
+
+    func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        send(.readerStopped(geometry))
     }
 
     func scrollViewDidScrollToTop(_ scrollView: UIScrollView) {
-        keepsEnd = false
+        send(.scrolledToTop(geometry))
     }
 }
 
@@ -381,13 +549,18 @@ final class StreamingReply {
     var requestId: String?
     /// Its parse, kept with it.
     @ObservationIgnored let stream = MarkdownStream()
+    /// The bubble grew by a parse of its text, by the bubble's own rule (not a disclosure
+    /// the reader opened in it).
+    @ObservationIgnored var grewByText: () -> Void = {}
 }
 
 private struct StreamingReplyRow: View {
     let reply: StreamingReply
 
     var body: some View {
-        StreamingBubble(text: reply.text, requestID: reply.requestId, stream: reply.stream)
+        StreamingBubble(
+            text: reply.text, requestID: reply.requestId, stream: reply.stream,
+            target: { _ in .end }, follow: { [reply] _ in reply.grewByText() })
     }
 }
 

@@ -62,6 +62,47 @@ struct TranscriptScroll: Equatable {
         viewport <= 0 || queue <= viewport / 2
     }
 
+    /// Whether what is below the reply, grown from `old` to `new`, makes the reply's end
+    /// what is followed for the rest of the reply: only when it grew past half the view. A
+    /// view that became smaller sets nothing, since it may become larger again.
+    static func latchesReplyEnd(belowGrewFrom old: CGFloat, to new: CGFloat, viewport: CGFloat, streaming: Bool) -> Bool {
+        streaming && new > old && !queueFits(queue: new, viewport: viewport)
+    }
+
+    /// Whether growth moves the view to what is followed: once its end has left the view
+    /// downwards. A reply grows into the space below it first.
+    static func followsGrowth(targetBelow: CGFloat) -> Bool {
+        targetBelow > 0
+    }
+
+    /// Whether letting go at the tail shows what is followed: only for a reader who was
+    /// still following as they let go, and only if something was laid out during it.
+    /// Otherwise the place where the finger let go is kept.
+    static func showsAfterLetGo(wasFollowing: Bool, laidOutDuringGesture: Bool) -> Bool {
+        wasFollowing && laidOutDuringGesture
+    }
+
+    /// What a move during the reader's gesture says: it reads when it leaves the tail. A
+    /// move past either end (a bounce) or one the layout made is not the reader's.
+    static func readerMove(
+        from old: CGFloat, to new: CGFloat, targetBelow: CGFloat, beyondContent: Bool, laidOut: Bool = false
+    ) -> Event? {
+        guard !beyondContent, !laidOut, leavesTail(from: old, to: new, targetBelow: targetBelow) else { return nil }
+        return .readerLeftTail
+    }
+
+    /// What reaching the top without a gesture (a tap on the status bar) says: the reader
+    /// reads, unless the end of what is followed is still at the tail.
+    static func topReached(targetBelow: CGFloat) -> Event? {
+        atTail(below: targetBelow) ? nil : .readerSettled(atTail: false)
+    }
+
+    /// Whether something arrived: a message, or a reply that started or ended. A follower
+    /// is shown it, a reader is offered it.
+    static func arrived(messagesBefore: Int, after: Int, replyBefore: Bool, replyAfter: Bool) -> Bool {
+        after > messagesBefore || replyBefore != replyAfter
+    }
+
     /// Whether an end this far below the view's bottom edge (negative: above it) is
     /// at the tail.
     static func atTail(below: CGFloat) -> Bool {
@@ -210,14 +251,14 @@ final class TranscriptScrollBridge: NSObject {
         if gesture(view) {
             if !readerMoving { layoutChangesBeforeGesture = layoutChangesAtCommit }
             readerMoving = true
-            guard !beyondContent(view) else { return }
-            if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
-                reader(.readerLeftTail)
+            if let event = TranscriptScroll.readerMove(
+                from: old, to: new, targetBelow: targetBelow(), beyondContent: beyondContent(view), laidOut: resized) {
+                reader(event)
             }
         } else if endShown, !resized, new < old, abs(new + view.adjustedContentInset.top) < 0.5,
-                  !TranscriptScroll.atTail(below: targetBelow())
+                  let event = TranscriptScroll.topReached(targetBelow: targetBelow())
         {
-            reader(.readerSettled(atTail: false))
+            reader(event)
         }
     }
 
