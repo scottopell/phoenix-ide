@@ -361,6 +361,16 @@ struct ConversationTranscriptView: View {
     private static let offerHeight: CGFloat = 52
 
     var body: some View {
+        if TranscriptContainer.usesCollection {
+            CollectionTranscript(
+                messages: messages, toolIndex: toolIndex, streamingText: streamingText,
+                streamingRequestId: streamingRequestId)
+        } else {
+            lazyStackBody
+        }
+    }
+
+    private var lazyStackBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.spacing) {

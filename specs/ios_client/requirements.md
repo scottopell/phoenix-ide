@@ -1508,3 +1508,17 @@ date. Unlike the web's narrow layout, which lets the summary wrap beneath the or
 ([ADR-303](../adrs/303_compact-system-input-summary-may-wrap.md)), the row stays one
 line: on a phone the point of the row is that it takes one line. Which inputs collapse is decided only by the typed origin, never by the text;
 the text decides only the summary.
+
+### REQ-IOS-031: The Transcript Stays Responsive to Assistive Technology
+
+WHEN an assistive client, such as VoiceOver, Voice Control or a UI test, asks for the
+transcript's elements
+THE SYSTEM SHALL build elements for the rows in or near the view only, as many for a
+conversation of hundreds of messages as for one of a page
+AND keep the main thread responding while it answers
+
+WHEN a conversation opens from what the device keeps
+THE SYSTEM SHALL show its end without a pause of the main thread longer than 100 ms
+once the rows' text has been drawn once in the app
+
+Each row's text SHALL reach assistive clients as text, as it is drawn.

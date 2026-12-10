@@ -12,9 +12,11 @@ struct PhoenixMobileApp: App {
 
     init() {
         #if DEBUG
+        MainThreadWatchdog.startIfRequested()
         if ProcessInfo.processInfo.arguments.contains("-ui-testing-reset") {
             AppModel.resetPersistentStateForUITesting()
         }
+        FixtureSeededCache.seedIfRequested()
         guard !fixtureRequested else { return }
         #endif
         let model = AppModel()
@@ -57,6 +59,9 @@ struct PhoenixMobileApp: App {
             RootView()
                 .environment(model)
                 .environment(\.sourceServerURL, model.serverURLString)
+                .overlay(alignment: .bottomLeading) {
+                    if ProcessInfo.processInfo.arguments.contains(TranscriptCellCount.flag) { TranscriptCellCount() }
+                }
         }
         #else
         if let model {
