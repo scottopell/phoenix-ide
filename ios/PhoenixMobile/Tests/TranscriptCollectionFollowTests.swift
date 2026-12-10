@@ -200,8 +200,10 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "followed")
         let content = transcript.view.contentSize.height
         transcript.controller.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
-        XCTAssertTrue(turnMainRunLoop { transcript.view.contentSize.height > content + 100 && transcript.atEnd },
-                      "sized again and still at the end: \(transcript.view.contentSize.height) against \(content)")
+        XCTAssertTrue(turnMainRunLoop { transcript.view.contentSize.height > content + 100 }, "sized again")
+        // In the passes that size it, not later when something else happens to follow.
+        XCTAssertTrue(turnMainRunLoop(atMost: 5) { transcript.atEnd },
+                      "still at the end: offset \(transcript.view.contentOffset.y), end \(transcript.endOffset)")
     }
 
     /// A parse of the reply that lands after the view was placed for another reason (here
@@ -217,6 +219,10 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         window?.frame.size.height -= 40
         window?.layoutIfNeeded()
         transcript.view.layoutIfNeeded()
-        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "the parse that landed later is followed")
+        let placed = transcript.view.contentSize.height
+        XCTAssertTrue(turnMainRunLoop { transcript.view.contentSize.height > placed + 50 }, "the waiting parse is drawn")
+        // Followed as it is drawn, not later when something else happens to follow.
+        XCTAssertTrue(turnMainRunLoop(atMost: 5) { transcript.atEnd },
+                      "the parse that landed later is followed: offset \(transcript.view.contentOffset.y), end \(transcript.endOffset)")
     }
 }
