@@ -32,20 +32,20 @@ extension PhoenixMobileFixtureUITests {
         }
     }
 
-    /// After Back, the list is shown again with its row. Says which way it was not: the app
-    /// ended (the watchdog's 3 s, or a crash: the crash report says which), or the app runs
-    /// and the row is missing.
+    /// After Back, the list is shown again with its row. Says which way it was not: the
+    /// watchdog ended the app (with what the main thread was doing), the app ended without a
+    /// watchdog record (a crash), or the app runs and the row is missing.
     private func assertBackInTheList(_ row: XCUIElement, pass: Int) {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
             guard app.state == .runningForeground else {
-                return XCTFail("pass \(pass): the app ended after Back (state \(app.state.rawValue)); its crash report says whether the main-thread watchdog ended it")
+                return XCTFail("pass \(pass): the app ended after Back: \(whyTheAppEnded())")
             }
             if row.exists { return }
             pause(0.5)
         }
         guard app.state == .runningForeground else {
-            return XCTFail("pass \(pass): the app ended after Back (state \(app.state.rawValue)); its crash report says whether the main-thread watchdog ended it")
+            return XCTFail("pass \(pass): the app ended after Back: \(whyTheAppEnded())")
         }
         XCTFail("pass \(pass): the app runs, and the list row is missing 5 s after Back")
     }
@@ -82,5 +82,15 @@ extension PhoenixMobileFixtureUITests {
         }
         XCTAssertLessThanOrEqual(abs((configured[484] ?? 0) - (configured[51] ?? 0)), 1,
                                  "not by the conversation's length: \(configured)")
+    }
+
+    /// Relaunches the app to read the record its watchdog leaves before it ends the app.
+    private func whyTheAppEnded() -> String {
+        app.launchArguments = ["-main-thread-watchdog-record"]
+        app.launch()
+        let record = element("debug.watchdogRecord")
+        guard record.appears(within: 20) else { return "the app's watchdog record could not be read" }
+        let value = record.value as? String ?? "none"
+        return value == "none" ? "no watchdog record: a crash" : "watchdog: \(value)"
     }
 }

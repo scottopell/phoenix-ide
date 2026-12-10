@@ -79,6 +79,23 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     }
     #endif
 
+    #if DEBUG
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        MainThreadWatchdog.mark("transcript appear")
+    }
+
+    override func viewWillDisappear(_ animated: Bool) {
+        super.viewWillDisappear(animated)
+        MainThreadWatchdog.mark("pop")
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        MainThreadWatchdog.mark("transcript gone")
+    }
+    #endif
+
     override func viewDidLoad() {
         super.viewDidLoad()
         layout.height = { [weak self] row in self?.heights[row] }
@@ -146,12 +163,21 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             layout.prepare()
             showEnd()
         }
+        #if DEBUG
+        MainThreadWatchdog.mark("snapshot apply")
+        #endif
         dataSource.apply(snapshot, animatingDifferences: false)
+        #if DEBUG
+        MainThreadWatchdog.mark("transcript settle")
+        #endif
         settle()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
+        #if DEBUG
+        MainThreadWatchdog.mark("transcript layout")
+        #endif
         matchWidth()
         settle()
     }
