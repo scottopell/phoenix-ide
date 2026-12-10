@@ -65,7 +65,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// Since the last placement: the reply's text grew it, or something arrived.
     private var replyGrew = false
     private var arrivedPending = false
-    /// The reply's text length when it was last sized.
+    /// The reply's text length when the view was last placed, or the reader let go: the
+    /// reply grew by its own text when it is longer than that.
     private var replyLength = 0
     private var messageCount = 0
     private var queuedIds: [String] = []
@@ -352,16 +353,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     }
 
     /// A row's height, from its cell's first size or a later change. The reply grew by its
-    /// own text when its text is longer than when it was last sized, not by something the
-    /// reader opened in it.
+    /// own text, not by something the reader opened in it, when its text is longer than
+    /// when the view was last placed.
     private func took(_ row: TranscriptRow, _ height: CGFloat) {
         let known = heights[row]
         heights[row] = height
-        guard row == .streaming else { return }
-        let length = streaming.text.utf16.count
-        let longer = length > replyLength
-        replyLength = length
-        if let known, height > known + 0.5, longer { replyGrew = true }
+        if row == .streaming, let known, height > known + 0.5, streaming.text.utf16.count > replyLength {
+            replyGrew = true
+        }
     }
 
     /// After a change of rows or size: the end while opening or asked for; else, while
@@ -463,7 +462,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let end = max(top, layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
         let target = min(end, max(top, targetEnd(withQueue: false) + view.adjustedContentInset.bottom - view.bounds.height))
         if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
-        placedBounds = view.bounds.size
+        placed()
+    }
+
+    /// What the view was placed for: the reply's length and the view's size.
+    private func placed() {
+        placedBounds = collectionView.bounds.size
+        replyLength = streaming.text.utf16.count
     }
 
     private func showEnd() {
@@ -471,7 +476,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let end = layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height
         let target = max(-view.adjustedContentInset.top, end)
         if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
-        placedBounds = view.bounds.size
+        placed()
     }
 
     /// "New messages" offered or taken away, with room below the last row for it, so that
@@ -553,7 +558,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let wasFollowing = scroll.mode == .following
         let withQueue = withQueue
         scroll.apply(.readerLetGo(atTail: TranscriptScroll.atTail(below: targetBelow(withQueue: withQueue))))
-        placedBounds = collectionView.bounds.size
+        placed()
         guard scroll.mode == .following else { return }
         offer(false)
         let laidOut = layout.collectionViewContentSize.height != gestureContent || collectionView.bounds.size != gestureBounds
