@@ -95,7 +95,12 @@ struct ToolRun {
     /// Each call's result by the call's place in `calls`. A result answers the latest call
     /// before it with its id that has none yet: a provider may use an id again.
     private var results: [Int: Message] {
-        var results: [Int: Message] = [:]
+        Dictionary(uniqueKeysWithValues: answers.map { ($0.call, $0.result) })
+    }
+
+    /// Each answered call's place in `calls` and its result, in the order the results came.
+    private var answers: [(call: Int, result: Message)] {
+        var answers: [(call: Int, result: Message)] = []
         var open: [Int] = []
         var next = 0
         for message in messages {
@@ -103,22 +108,23 @@ struct ToolRun {
                 guard let id = message.content["tool_use_id"]?.stringValue,
                       let at = open.lastIndex(where: { calls[$0].id == id })
                 else { continue }
-                results[open.remove(at: at)] = message
+                answers.append((open.remove(at: at), message))
             } else if let blocks = message.content.arrayValue {
                 let count = blocks.filter { $0["type"]?.stringValue == "tool_use" && $0["name"]?.stringValue != "think" }.count
                 open += (next..<min(next + count, calls.count))
                 next += count
             }
         }
-        return results
+        return answers
     }
 
     /// Every call has its result, and no bash command is still running: a command's state
     /// is the last one reported for its handle, so a later wait that saw it end closes it.
     var isComplete: Bool {
-        let results = results
+        let answers = answers
+        let results = Dictionary(uniqueKeysWithValues: answers.map { ($0.call, $0.result) })
         var latest: [String: Bool] = [:]
-        for (i, result) in results.sorted(by: { $0.value.sequence_id < $1.value.sequence_id }) {
+        for (i, result) in answers {
             if let outcome = bash(calls[i], result), let handle = outcome.handle { latest[handle] = outcome.inFlight }
         }
         return calls.indices.allSatisfy { i in
