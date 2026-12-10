@@ -449,7 +449,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     // MARK: - The reader
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        ScrollMeter.shared.began(.collection, conversation: conversation)
+        ScrollMeter.shared.began(.collection)
         gestureOffset = scrollView.contentOffset.y
         send(.readerBegan(geometry))
     }

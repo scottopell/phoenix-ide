@@ -22,11 +22,15 @@ final class ScrollMeter {
         var hitchTime: Double = 0
         var worstGap: Double = 0
         var rows = 0
+        /// The shortest frame the display link was given: the rate it sampled at.
+        var frameInterval: Double = 0
     }
 
     static let shared = ScrollMeter()
 
     private(set) var results: [Container: Result] = [:]
+    /// The conversation on screen, set by its view: a scroll is counted for it.
+    @ObservationIgnored var conversation: String?
 
     @ObservationIgnored private var measuring: Container?
     @ObservationIgnored private var link: CADisplayLink?
@@ -41,8 +45,8 @@ final class ScrollMeter {
         durations = .allocate(capacity: capacity)
     }
 
-    /// A reader began to scroll a transcript in `conversation`.
-    func began(_ container: Container, conversation: String?) {
+    /// A reader began to scroll a transcript in the conversation on screen.
+    func began(_ container: Container) {
         guard measuring == nil else { return }
         if results[container]?.conversation != conversation {
             results[container] = Result(conversation: conversation)
@@ -51,6 +55,10 @@ final class ScrollMeter {
         count = 0
         rows = 0
         let link = CADisplayLink(target: Tick(self), selector: #selector(Tick.tick))
+        // Every frame the display can draw, 120 Hz on ProMotion (with
+        // CADisableMinimumFrameDurationOnPhone in Info.plist).
+        let most = Float(UIScreen.main.maximumFramesPerSecond)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: most, maximum: most, preferred: most)
         link.add(to: .main, forMode: .common)
         self.link = link
     }
@@ -69,7 +77,14 @@ final class ScrollMeter {
         result.hitchTime += summary.hitchTime
         result.worstGap = max(result.worstGap, summary.worstGap)
         result.rows += rows
+        let shortest = durations.prefix(count).filter { $0 > 0 }.min().map { $0 * 1000 } ?? 0
+        if shortest > 0 { result.frameInterval = result.frameInterval > 0 ? min(result.frameInterval, shortest) : shortest }
         results[container] = result
+    }
+
+    /// The transcript went away: a scroll still measured ends with it.
+    func transcriptGone() {
+        if let measuring { ended(measuring) }
     }
 
     /// A row was drawn while a reader scrolls.
@@ -78,6 +93,7 @@ final class ScrollMeter {
     }
 
     func reset() {
+        transcriptGone()
         results = [:]
     }
 
@@ -114,10 +130,10 @@ final class ScrollMeter {
         let lines = Container.allCases.map { container in
             guard let result = results[container], result.frames > 0 else { return "\(container.rawValue): not scrolled" }
             return String(
-                format: "%@: %d frames, %d hitches, %.0f ms hitch time, worst gap %.0f ms, %d rows drawn",
-                container.rawValue, result.frames, result.hitches, result.hitchTime, result.worstGap, result.rows)
+                format: "%@: %d frames, %d hitches, %.0f ms hitch time, worst gap %.0f ms, %d rows drawn, sampled every %.1f ms",
+                container.rawValue, result.frames, result.hitches, result.hitchTime, result.worstGap, result.rows, result.frameInterval)
         }
-        return (["Scroll meter, \(device), \(UIScreen.main.maximumFramesPerSecond) Hz"] + lines).joined(separator: "\n")
+        return (["Scroll meter, \(device), display up to \(UIScreen.main.maximumFramesPerSecond) Hz"] + lines).joined(separator: "\n")
     }
 
     /// The display link holds its target strongly: this holds the meter weakly.

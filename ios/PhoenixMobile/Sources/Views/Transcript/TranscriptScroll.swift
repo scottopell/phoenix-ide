@@ -273,6 +273,7 @@ final class TranscriptScrollBridge: NSObject {
         guard readerMoving else { return }
         guard let view = scrollView else {
             readerMoving = false
+            scrolling(false)
             return
         }
         guard !gesture(view) else { return }
