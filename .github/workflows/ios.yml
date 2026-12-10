@@ -47,7 +47,8 @@ jobs:
     name: build + unit/fixture tests (simulator)
     # The toolchain TestFlight builds ship from (ios-testflight.yml).
     runs-on: macos-26
-    timeout-minutes: 50
+    # Pull requests skip the capture tests; main runs every test and needs the room.
+    timeout-minutes: ${{ github.event_name == 'pull_request' && 50 || 75 }}
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     defaults:
