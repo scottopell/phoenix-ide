@@ -33,8 +33,9 @@ extension PhoenixMobileFixtureUITests {
     }
 
     /// After Back, the list is shown again with its row. Says which way it was not: the
-    /// watchdog ended the app (with what the main thread was doing), the app ended without a
-    /// watchdog record (a crash), or the app runs and the row is missing.
+    /// watchdog ended the app (with what the main thread was doing, and whether it was
+    /// running or waiting), the app ended without a watchdog record, or the app runs and the
+    /// row is missing.
     private func assertBackInTheList(_ row: XCUIElement, pass: Int) {
         let deadline = Date().addingTimeInterval(5)
         while Date() < deadline {
@@ -91,6 +92,6 @@ extension PhoenixMobileFixtureUITests {
         let record = element("debug.watchdogRecord")
         guard record.appears(within: 20) else { return "the app's watchdog record could not be read" }
         let value = record.value as? String ?? "none"
-        return value == "none" ? "no watchdog record: a crash" : "watchdog: \(value)"
+        return value == "none" ? "no watchdog record: the app ended before its main thread was held 3 s (a crash)" : "watchdog record: \(value)"
     }
 }
