@@ -15,8 +15,11 @@ extension PhoenixMobileFixtureUITests {
         app.buttons["conversationList.settings"].tap()
         let toggle = app.switches["settings.newTranscript"]
         let footer = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Try the transcript'")).firstMatch
-        for _ in 0..<6 where !(toggle.isHittable && footer.exists && footer.frame.maxY < app.frame.maxY - 20) {
-            app.swipeUp()
+        for _ in 0..<6 where !(toggle.exists && toggle.isHittable) { app.swipeUp() }
+        // Then a little further, so that the section's footer is on screen too.
+        let from = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+        for _ in 0..<4 where toggle.isHittable && !(footer.exists && footer.frame.maxY < app.frame.maxY - 20) {
+            from.press(forDuration: 0.05, thenDragTo: from.withOffset(CGVector(dx: 0, dy: -120)), withVelocity: .slow, thenHoldForDuration: 0.2)
         }
         XCTAssertTrue(toggle.isHittable, "the switch is in Settings")
         return toggle
