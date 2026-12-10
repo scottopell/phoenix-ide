@@ -6876,6 +6876,163 @@ mod tests {
         ));
     }
 
+    fn delegated_fixture() -> (
+        ConvState,
+        phoenix_core::domain::task_approval::ProposalGuard,
+        phoenix_core::domain::task_approval::TaskDecisionSource,
+    ) {
+        use phoenix_core::domain::task_approval::{
+            ProposalGuard, ProposalOccurrence, ReviewedProposal, TaskDecisionSource,
+        };
+        let task_source = phoenix_core::task_source::TaskSource::detect("plan.md").unwrap();
+        let reviewed = ReviewedProposal::capture(
+            ProposalOccurrence::capture("assistant-1", "tool-1").unwrap(),
+            &task_source,
+            "Check the result",
+        );
+        let guard = ProposalGuard {
+            occurrence: reviewed.occurrence.clone(),
+            body_sha256: reviewed.body_sha256.clone(),
+        };
+        let state = ConvState::AwaitingTaskApproval {
+            task_file: "plan.md".to_string(),
+            title: "Review".to_string(),
+            priority: phoenix_core::task_source::Priority::P1,
+            plan: "Check the result".to_string(),
+            reviewed_proposal: Some(reviewed),
+        };
+        let source = TaskDecisionSource::new(
+            "decision-1".to_string(),
+            phoenix_core::domain::db_schema::InputOrigin::InternalConversation {
+                product_conversation_id:
+                    phoenix_core::domain::product_conversation::ProductConversationId::new(),
+                transcript_id: "coordinator".to_string(),
+                source_call: None,
+            },
+        )
+        .unwrap();
+        (state, guard, source)
+    }
+
+    fn delegated(
+        state: &ConvState,
+        guard: &phoenix_core::domain::task_approval::ProposalGuard,
+        source: &phoenix_core::domain::task_approval::TaskDecisionSource,
+        choice: phoenix_core::domain::task_approval::DelegatedChoice,
+    ) -> Result<TransitionResult, TransitionError> {
+        transition(
+            state,
+            &test_context(),
+            Event::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Delegated(
+                    phoenix_core::domain::task_approval::DelegatedTaskDecision {
+                        guard: guard.clone(),
+                        source: source.clone(),
+                        choice,
+                    },
+                ),
+            },
+        )
+    }
+
+    #[test]
+    fn delegated_request_changes_is_attributed_to_the_coordinator_not_the_user() {
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let (state, guard, source) = delegated_fixture();
+        let result = delegated(
+            &state,
+            &guard,
+            &source,
+            DelegatedChoice::RequestChanges {
+                feedback: "Add tests".to_string(),
+            },
+        )
+        .expect("matching guard transitions");
+        assert!(matches!(result.new_state, ConvState::LlmRequesting { attempt: 1 }));
+        let input = result
+            .effects
+            .iter()
+            .find_map(|effect| match effect {
+                Effect::PersistUserInputMessage {
+                    origin,
+                    message_id,
+                    ..
+                } => Some((origin, message_id)),
+                _ => None,
+            })
+            .expect("feedback is persisted as an input message");
+        assert_eq!(input.0, source.origin());
+        assert_ne!(*input.0, phoenix_core::domain::db_schema::InputOrigin::UserApi);
+        assert_eq!(input.1, "decision-1");
+        assert!(result.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PersistMessage { content, .. }
+                if format!("{content:?}").contains("not the user")
+        )));
+    }
+
+    #[test]
+    fn delegated_reject_and_approve_carry_the_decision_identity() {
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let (state, guard, source) = delegated_fixture();
+        let rejected = delegated(&state, &guard, &source, DelegatedChoice::Reject)
+            .expect("matching guard rejects");
+        assert!(matches!(rejected.new_state, ConvState::Idle));
+        assert!(rejected.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PersistMessage { message_id, content, .. }
+                if message_id == "decision-1" && format!("{content:?}").contains("by a Coordinator")
+        )));
+        let approved = delegated(&state, &guard, &source, DelegatedChoice::Approve)
+            .expect("matching guard approves");
+        assert!(matches!(approved.new_state, ConvState::LlmRequesting { attempt: 1 }));
+        assert!(matches!(
+            approved.effects.first(),
+            Some(Effect::ApproveTask { approved_by: Some(by), .. }) if by == &source
+        ));
+    }
+
+    #[test]
+    fn delegated_decision_with_the_wrong_occurrence_or_digest_changes_nothing() {
+        use phoenix_core::domain::task_approval::{DelegatedChoice, ProposalOccurrence};
+        let (state, guard, source) = delegated_fixture();
+        let mut other_occurrence = guard.clone();
+        other_occurrence.occurrence = ProposalOccurrence::capture("assistant-2", "tool-1").unwrap();
+        let mut other_digest = guard.clone();
+        other_digest.body_sha256 = "0".repeat(64);
+        for wrong in [other_occurrence, other_digest] {
+            for choice in [
+                DelegatedChoice::Approve,
+                DelegatedChoice::Reject,
+                DelegatedChoice::RequestChanges {
+                    feedback: "x".to_string(),
+                },
+            ] {
+                assert!(matches!(
+                    delegated(&state, &wrong, &source, choice),
+                    Err(TransitionError::InvalidTransition { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_decision_is_refused_for_legacy_pending_and_other_states() {
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let (_, guard, source) = delegated_fixture();
+        let legacy = ConvState::AwaitingTaskApproval {
+            task_file: "plan.md".to_string(),
+            title: "Review".to_string(),
+            priority: phoenix_core::task_source::Priority::P1,
+            plan: "Check the result".to_string(),
+            reviewed_proposal: None,
+        };
+        assert!(delegated(&legacy, &guard, &source, DelegatedChoice::Reject).is_err());
+        // A human decision against a stale state is absorbed; a delegated one
+        // is an error, because the caller must learn it did not apply.
+        assert!(delegated(&ConvState::Idle, &guard, &source, DelegatedChoice::Reject).is_err());
+    }
+
     #[test]
     fn same_conversation_approval_has_one_atomic_state_owner() {
         let state = ConvState::AwaitingTaskApproval {

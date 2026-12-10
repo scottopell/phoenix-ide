@@ -22304,6 +22304,66 @@ mod approved_explore_follow_up_tests {
         assert_eq!(objective.task_file, task_file);
     }
 
+    #[tokio::test]
+    async fn coordinator_approval_message_names_the_coordinator_and_its_decision_id() {
+        let (_tmp, repo_root) = init_repo();
+        let worktree = PathBuf::from(add_worktree(
+            &repo_root,
+            "coordinator-approved",
+            "coordinator-approved-branch",
+        ));
+        std::fs::create_dir(worktree.join("tasks")).unwrap();
+        let task_file = "tasks/72006-p1-ready--coordinator-approved.md";
+        let plan = "# Coordinator approved\n\nContinue in this worktree.\n";
+        std::fs::write(worktree.join(task_file), plan).unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let broadcast_tx = SseBroadcaster::new(16, 0);
+        let worktree_path = worktree.display().to_string();
+        let mut runtime =
+            approved_explore_runtime(worktree, task_file, plan, storage.clone(), broadcast_tx);
+        runtime.context.mode_context = Some(ModeContext::DetachedApprovedTask {
+            base_branch: "main".to_string(),
+            worktree_path,
+            task_id: "72006".to_string(),
+            task_title: "Coordinator approved".to_string(),
+        });
+        let authority_fence = crate::runtime::FatalLocalAuthorityFence::new();
+        let mut admitted = authority_fence.try_acquire().expect("open authority fence");
+        let origin = phoenix_core::domain::db_schema::InputOrigin::InternalConversation {
+            product_conversation_id:
+                phoenix_core::domain::product_conversation::ProductConversationId::new(),
+            transcript_id: "coordinator".to_string(),
+            source_call: None,
+        };
+        let source = phoenix_core::domain::task_approval::TaskDecisionSource::new(
+            "task-decision:abc".to_string(),
+            origin.clone(),
+        )
+        .unwrap();
+
+        runtime
+            .execute_approve_task(
+                TaskApprovalInput {
+                    approved_by: Some(source),
+                    task_file: task_file.to_string(),
+                    title: "Coordinator approved".to_string(),
+                    priority: crate::task_source::Priority::P1,
+                    plan: plan.to_string(),
+                    reviewed_proposal: None,
+                },
+                ConvState::LlmRequesting { attempt: 1 },
+                &mut admitted,
+            )
+            .await
+            .expect("coordinator approval");
+
+        let messages = storage.recorded_messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].origin, origin);
+        assert_eq!(messages[0].message_id, "task-decision:abc");
+        assert!(format!("{:?}", messages[0].content).contains("by a Coordinator, not the user"));
+    }
+
     #[test]
     fn reread_rejects_symlink_replacement() {
         use std::os::unix::fs::symlink;

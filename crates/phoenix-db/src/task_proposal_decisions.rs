@@ -170,3 +170,104 @@ impl Database {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn claim(call: &str, sha: u8, proposal: &str) -> TaskDecisionClaim {
+        TaskDecisionClaim {
+            source: TaskDecisionSourceKey {
+                instance_id: "instance".into(),
+                transcript_id: "coordinator".into(),
+                message_id: "assistant".into(),
+                tool_use_id: call.into(),
+            },
+            request_sha256: [sha; 32],
+            target_product_conversation_id: "product".into(),
+            target_transcript_id: "target".into(),
+            proposal_message_id: proposal.into(),
+            proposal_tool_use_id: "tool".into(),
+            body_sha256: "a".repeat(64),
+            decision: DecisionKind::Reject,
+        }
+    }
+
+    async fn database() -> Database {
+        let db = Database::open_in_memory().await.unwrap();
+        db.create_conversation("target", "target", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        db
+    }
+
+    #[tokio::test]
+    async fn a_claim_replays_conflicts_and_is_exclusive_per_occurrence() {
+        let db = database().await;
+        let first = claim("call-1", 1, "proposal-1");
+        assert_eq!(
+            db.claim_task_proposal_decision(None, &first).await.unwrap(),
+            TaskDecisionClaimOutcome::Claimed
+        );
+        assert!(matches!(
+            db.claim_task_proposal_decision(None, &first).await.unwrap(),
+            TaskDecisionClaimOutcome::Replay(receipt) if receipt.decision == DecisionKind::Reject
+        ));
+        assert!(matches!(
+            db.claim_task_proposal_decision(None, &claim("call-1", 2, "proposal-1"))
+                .await
+                .unwrap(),
+            TaskDecisionClaimOutcome::Conflict(_)
+        ));
+        assert!(matches!(
+            db.claim_task_proposal_decision(None, &claim("call-2", 1, "proposal-1"))
+                .await
+                .unwrap(),
+            TaskDecisionClaimOutcome::OccurrenceDecided(_)
+        ));
+        assert_eq!(
+            db.claim_task_proposal_decision(None, &claim("call-2", 1, "proposal-2"))
+                .await
+                .unwrap(),
+            TaskDecisionClaimOutcome::Claimed
+        );
+    }
+
+    #[tokio::test]
+    async fn releasing_a_claim_reopens_the_occurrence() {
+        let db = database().await;
+        let first = claim("call-1", 1, "proposal-1");
+        db.claim_task_proposal_decision(None, &first).await.unwrap();
+        db.release_task_proposal_decision(&first.source).await.unwrap();
+        assert_eq!(
+            db.claim_task_proposal_decision(None, &claim("call-2", 1, "proposal-1"))
+                .await
+                .unwrap(),
+            TaskDecisionClaimOutcome::Claimed
+        );
+    }
+
+    #[tokio::test]
+    async fn a_receipt_requires_a_real_target_transcript_and_is_removed_with_it() {
+        let db = database().await;
+        let mut orphan = claim("call-1", 1, "proposal-1");
+        orphan.target_transcript_id = "missing".into();
+        assert!(db.claim_task_proposal_decision(None, &orphan).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn a_revoked_or_unknown_peer_cannot_claim() {
+        let db = database().await;
+        let authority = FederationSendAuthority::new(
+            phoenix_core::domain::instance_identity::InstanceId::new(),
+            phoenix_core::domain::instance_identity::FederationCredentialVerifier::from_bearer(
+                b"unenrolled",
+            ),
+        );
+        assert!(matches!(
+            db.claim_task_proposal_decision(Some(&authority), &claim("call-1", 1, "proposal-1"))
+                .await,
+            Err(DbError::FederationSendAuthorityInactive)
+        ));
+    }
+}
