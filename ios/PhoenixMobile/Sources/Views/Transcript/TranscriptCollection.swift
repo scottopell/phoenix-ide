@@ -58,8 +58,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var followsReplyEnd = false
     /// What is below the reply, as last measured.
     private var lastBelowReply: CGFloat = 0
-    /// The view's size when what is followed was last placed.
+    /// The view's size when what is followed was last placed, and whether that placement
+    /// put the end of what is followed at the bottom edge. A transcript opened at its end
+    /// above a tall queue has the reply's end above the view: a size change does not move
+    /// it there.
     private var placedBounds: CGSize = .zero
+    private var placedAtTarget = false
     /// The reader asked for the end ("New messages", a message sent from here): shown
     /// whatever the follow, also under VoiceOver.
     private var explicitEnd = false
@@ -459,8 +463,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         guard replyGrew || arrivedPending || resized else { return }
         replyGrew = false
         arrivedPending = false
-        if resized || TranscriptScroll.followsGrowth(targetBelow: targetBelow(withQueue: withQueue)) {
+        if (resized && placedAtTarget) || TranscriptScroll.followsGrowth(targetBelow: targetBelow(withQueue: withQueue)) {
             placeTarget(withQueue: withQueue)
+        } else if resized {
+            placedBounds = size
         }
     }
 
@@ -478,6 +484,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let target = min(end, max(top, targetEnd(withQueue: false) + view.adjustedContentInset.bottom - view.bounds.height))
         if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
         placed()
+        placedAtTarget = true
     }
 
     /// What the view was placed for: the reply's parse as drawn, and the view's size.
@@ -493,6 +500,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let target = max(-view.adjustedContentInset.top, end)
         if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
         placed()
+        placedAtTarget = withQueue
     }
 
     /// "New messages" offered or taken away, with room below the last row for it, so that
@@ -573,8 +581,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         movedByReader = false
         let wasFollowing = scroll.mode == .following
         let withQueue = withQueue
-        scroll.apply(.readerLetGo(atTail: TranscriptScroll.atTail(below: targetBelow(withQueue: withQueue))))
+        let atTail = TranscriptScroll.atTail(below: targetBelow(withQueue: withQueue))
+        scroll.apply(.readerLetGo(atTail: atTail))
         placed()
+        placedAtTarget = atTail
         guard scroll.mode == .following else { return }
         offer(false)
         let laidOut = layout.collectionViewContentSize.height != gestureContent || collectionView.bounds.size != gestureBounds
