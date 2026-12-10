@@ -411,6 +411,9 @@ THE SYSTEM SHALL transition to awaiting recovery
 AND SHALL carry a typed resume target for the suspended operation
 AND SHALL resume at once when a newer credential is already cached
 
+WHEN a sub-agent's request fails with such an auth error
+THE SYSTEM SHALL apply REQ-SA-014 instead of failing the child
+
 WHEN credential recovery succeeds from awaiting recovery
 THE SYSTEM SHALL resume the operation identified by the typed resume target
 AND SHALL NOT infer the operation from display text, UI state, or the error message

@@ -461,7 +461,7 @@ event carrying the child's full current activity, not a delta:
 `child_id`, `state` (the child's state kind, the `state_change` event's
 `state.type` string), `tool` (the name of the tool the child is running
 while its state is `tool_executing`, otherwise null), `state_updated_at`,
-and `retry`
+`retry`, and `reconnect`
 AND SHALL NOT carry the child's full state, tool inputs or tool outputs
 AND SHALL set `retry` to `{attempt, max_attempts, reason, retry_at}` from the
 child's latest scheduled automatic retry, where `attempt` is the attempt the
@@ -469,6 +469,9 @@ retry is scheduled for and `retry_at` is when that attempt is dispatched
 AND SHALL clear `retry` once the child is no longer in that retried request
 (it receives a response, runs tools, reaches a terminal state, or starts a
 fresh first attempt)
+AND SHALL set `reconnect` to `{deadline_at}` while the child waits for its
+credential source to recover (REQ-SA-014), where `deadline_at` is when the
+child stops waiting, and otherwise to null
 AND SHALL NOT add to or persist anything in the parent's state
 
 WHEN a client subscribes to a parent's stream
@@ -494,6 +497,8 @@ AND SHALL clear all held activity on `agent_done`
 WHEN the web client renders a pending sub-agent card whose run has activity
 THE SYSTEM SHALL show one status line that updates every second:
 
+- while reconnecting: `reconnecting · gives up in 9m 12s`, then
+  `reconnecting · giving up` from `deadline_at`
 - before `retry_at`: `retry 2/3 server error in 3s`
 - from `retry_at`: `attempt 2/3 (server error) · 4m 10s`
 - without a retry, while a tool runs: `running <tool>` and time since
@@ -534,4 +539,62 @@ state would put bulk tool inputs and outputs into the parent's stream and
 replay ring. Pending children are not part of a shared transcript. See
 ADR-368.
 
-**Dependencies:** REQ-SA-004, REQ-LRV-004, REQ-LRV-009
+**Dependencies:** REQ-SA-004, REQ-SA-014, REQ-LRV-004, REQ-LRV-009
+
+---
+
+### REQ-SA-014: Credential Recovery Keeps the Child Alive
+
+WHEN a sub-agent's request fails with an authentication error AND the
+credential source reports that recovery is in progress (REQ-BED-006)
+THE SYSTEM SHALL keep the same child conversation and run alive, waiting for
+the credential source to settle
+AND SHALL NOT report the child to the parent while it waits
+AND SHALL show the wait as activity (REQ-SA-013)
+
+WHEN the credential source settles with a usable credential during that wait
+THE SYSTEM SHALL re-issue only the child's pending request against its
+selected model and access plan
+AND SHALL NOT re-run a tool, rewrite the child's history, or start another
+child
+
+WHEN the credential source settles without a credential during that wait
+THE SYSTEM SHALL fail the child with an authentication error, or with
+`connectivity_unavailable` when the access plan's connectivity probe reports
+the plan unreachable (REQ-CREDHELPER-010)
+AND SHALL report the failure to the parent as a failure
+AND SHALL NOT ask the user to sign in
+
+WHEN the credential source explicitly reports that a human must sign in
+(REQ-CREDHELPER-011)
+THE SYSTEM SHALL fail the child at once with an authentication error naming
+the sign-in requirement
+AND SHALL NOT wait
+
+WHEN the wait lasts 10 minutes
+THE SYSTEM SHALL fail the child with a timed-out error whose message names that
+bound
+AND SHALL report it to the parent as a failure, distinct from the sub-agent
+deadline of REQ-SA-006
+AND SHALL leave the credential source's own run untouched
+
+WHEN the parent cancels the child, or the sub-agent deadline of REQ-SA-006
+fires, during the wait
+THE SYSTEM SHALL end the child as cancelled or timed out under those
+requirements
+AND SHALL ignore a later settlement of the credential source
+
+WHEN an authentication error arrives with no recovery in progress and no
+explicit sign-in requirement
+THE SYSTEM SHALL fail the child at once, as for any other non-retryable error
+
+**Rationale:** A credential refresh is a short, expected interruption. Failing
+the child makes the parent respawn it and lose its context, and replaying its
+tools repeats side effects. Resuming only the pending request keeps its work.
+The bound keeps a stuck sign-in from holding the parent. Distinct outcomes tell
+the parent whether waiting longer, signing in, or stopping is the right move; a
+helper failure is not a sign-in request because the helper has no contract for
+saying so. See ADR-374.
+
+**Dependencies:** REQ-SA-005, REQ-SA-006, REQ-SA-013, REQ-BED-006,
+REQ-CREDHELPER-010, REQ-CREDHELPER-011
