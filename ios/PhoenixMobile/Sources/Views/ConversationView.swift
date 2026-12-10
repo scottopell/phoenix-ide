@@ -468,6 +468,14 @@ struct ConversationTranscriptView: View {
                 // top is the reader's.
                 if !messages.isEmpty { DispatchQueue.main.async { [seen] in seen.bridge.showedEnd() } }
                 let newBelow = $newBelow
+                let conversation = messages.first?.conversation_id
+                seen.bridge.scrolling = { moving in
+                    if moving {
+                        ScrollMeter.shared.began(.stack, conversation: conversation)
+                    } else {
+                        ScrollMeter.shared.ended(.stack)
+                    }
+                }
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
                     let wasFollowing = seen.scroll.mode == .following

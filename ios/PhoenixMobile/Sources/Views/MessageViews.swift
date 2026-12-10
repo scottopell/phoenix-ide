@@ -17,6 +17,7 @@ struct MessageView: View {
     #endif
 
     var body: some View {
+        let _ = ScrollMeter.shared.rowDrawn()
         #if DEBUG
         let _ = Self.drawnForTesting.insert(message.message_id)
         #endif

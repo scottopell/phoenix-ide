@@ -1,0 +1,156 @@
+import QuartzCore
+import SwiftUI
+import UIKit
+
+/// The new transcript's preview meter (ADR-370's slice (c) gate on a device): while a
+/// reader scrolls a transcript, the frames the display drew and the hitches between them,
+/// for each container, in the last conversation scrolled on it. A display link runs only
+/// during a reader's scroll; each frame appends to a buffer allocated beforehand, and the
+/// frames are summed when the scroll stops.
+@MainActor @Observable
+final class ScrollMeter {
+    enum Container: String, CaseIterable {
+        case collection = "New transcript"
+        case stack = "Today's transcript"
+    }
+
+    struct Result: Equatable {
+        var conversation: String?
+        var frames = 0
+        var hitches = 0
+        /// The time the display waited past each hitch's expected frame, summed.
+        var hitchTime: Double = 0
+        var worstGap: Double = 0
+        var rows = 0
+    }
+
+    static let shared = ScrollMeter()
+
+    private(set) var results: [Container: Result] = [:]
+
+    @ObservationIgnored private var measuring: Container?
+    @ObservationIgnored private var link: CADisplayLink?
+    @ObservationIgnored private let capacity = 8_192
+    @ObservationIgnored private let timestamps: UnsafeMutableBufferPointer<CFTimeInterval>
+    @ObservationIgnored private let durations: UnsafeMutableBufferPointer<CFTimeInterval>
+    @ObservationIgnored private var count = 0
+    @ObservationIgnored private var rows = 0
+
+    private init() {
+        timestamps = .allocate(capacity: capacity)
+        durations = .allocate(capacity: capacity)
+    }
+
+    /// A reader began to scroll a transcript in `conversation`.
+    func began(_ container: Container, conversation: String?) {
+        guard measuring == nil else { return }
+        if results[container]?.conversation != conversation {
+            results[container] = Result(conversation: conversation)
+        }
+        measuring = container
+        count = 0
+        rows = 0
+        let link = CADisplayLink(target: Tick(self), selector: #selector(Tick.tick))
+        link.add(to: .main, forMode: .common)
+        self.link = link
+    }
+
+    /// The reader's scroll stopped: its frames are summed.
+    func ended(_ container: Container) {
+        guard measuring == container else { return }
+        link?.invalidate()
+        link = nil
+        measuring = nil
+        let summary = Self.summary(
+            timestamps: Array(timestamps.prefix(count)), durations: Array(durations.prefix(count)))
+        var result = results[container] ?? Result()
+        result.frames += summary.frames
+        result.hitches += summary.hitches
+        result.hitchTime += summary.hitchTime
+        result.worstGap = max(result.worstGap, summary.worstGap)
+        result.rows += rows
+        results[container] = result
+    }
+
+    /// A row was drawn while a reader scrolls.
+    func rowDrawn() {
+        if measuring != nil { rows += 1 }
+    }
+
+    func reset() {
+        results = [:]
+    }
+
+    fileprivate func frame(_ link: CADisplayLink) {
+        guard count < capacity else { return }
+        timestamps[count] = link.timestamp
+        durations[count] = link.targetTimestamp - link.timestamp
+        count += 1
+    }
+
+    /// Frames drawn, the gaps between them over one and a half of the display's frame (a
+    /// hitch), the time past the expected frame at each hitch, and the longest gap.
+    nonisolated static func summary(
+        timestamps: [CFTimeInterval], durations: [CFTimeInterval]
+    ) -> (frames: Int, hitches: Int, hitchTime: Double, worstGap: Double) {
+        var hitches = 0
+        var hitchTime: Double = 0
+        var worst: Double = 0
+        for i in timestamps.indices.dropFirst() {
+            let gap = timestamps[i] - timestamps[i - 1]
+            let frame = durations[i - 1]
+            worst = max(worst, gap)
+            if frame > 0, gap > frame * 1.5 {
+                hitches += 1
+                hitchTime += gap - frame
+            }
+        }
+        return (timestamps.count, hitches, hitchTime * 1000, worst * 1000)
+    }
+
+    /// The two containers' results, as text to paste.
+    var report: String {
+        let device = UIDevice.current.model + " " + UIDevice.current.systemVersion
+        let lines = Container.allCases.map { container in
+            guard let result = results[container], result.frames > 0 else { return "\(container.rawValue): not scrolled" }
+            return String(
+                format: "%@: %d frames, %d hitches, %.0f ms hitch time, worst gap %.0f ms, %d rows drawn",
+                container.rawValue, result.frames, result.hitches, result.hitchTime, result.worstGap, result.rows)
+        }
+        return (["Scroll meter, \(device), \(UIScreen.main.maximumFramesPerSecond) Hz"] + lines).joined(separator: "\n")
+    }
+
+    /// The display link holds its target strongly: this holds the meter weakly.
+    private final class Tick: NSObject {
+        weak var meter: ScrollMeter?
+        init(_ meter: ScrollMeter) { self.meter = meter }
+        @MainActor @objc func tick(_ link: CADisplayLink) { meter?.frame(link) }
+    }
+}
+
+/// The meter's lines in Settings > Preview, with Copy and Reset.
+struct ScrollMeterSection: View {
+    private let meter = ScrollMeter.shared
+
+    var body: some View {
+        ForEach(ScrollMeter.Container.allCases, id: \.self) { container in
+            LabeledContent(container.rawValue) {
+                if let result = meter.results[container], result.frames > 0 {
+                    Text(String(format: "%d hitches, %.0f ms, worst %.0f ms", result.hitches, result.hitchTime, result.worstGap))
+                        .font(.caption.monospacedDigit())
+                } else {
+                    Text("Not scrolled").font(.caption).foregroundStyle(.secondary)
+                }
+            }
+            .accessibilityIdentifier("settings.scrollMeter.\(container == .collection ? "collection" : "stack")")
+        }
+        HStack {
+            Button("Copy") { Clipboard.pasteboard.string = meter.report }
+                .accessibilityIdentifier("settings.scrollMeter.copy")
+            Spacer()
+            Button("Reset", role: .destructive) { meter.reset() }
+                .accessibilityIdentifier("settings.scrollMeter.reset")
+        }
+        .buttonStyle(.borderless)
+    }
+}

@@ -76,6 +76,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The text size changed: rows are sized again, and what is followed placed again.
     private var restyled = false
     private var messageCount = 0
+    private var conversation: String?
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
     private var jumpToken: UUID?
@@ -228,6 +229,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             }
         }
         messageCount = list.count
+        conversation = list.first?.conversation_id
         // What a row draws changed: its height is measured again when it is drawn.
         for row in changed { heights[row] = nil }
 
@@ -542,6 +544,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     // MARK: - The reader
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        ScrollMeter.shared.began(.collection, conversation: conversation)
         opening = false
         movedByReader = true
         gestureOffset = scrollView.contentOffset.y
@@ -579,6 +582,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func readerLetGo() {
         guard movedByReader else { return }
         movedByReader = false
+        ScrollMeter.shared.ended(.collection)
         let wasFollowing = scroll.mode == .following
         let withQueue = withQueue
         let atTail = TranscriptScroll.atTail(below: targetBelow(withQueue: withQueue))

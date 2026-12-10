@@ -71,10 +71,11 @@ struct SettingsView: View {
                         get: { transcriptContainer == TranscriptContainer.collection },
                         set: { transcriptContainer = $0 ? TranscriptContainer.collection : TranscriptContainer.stack }))
                         .accessibilityIdentifier("settings.newTranscript")
+                    ScrollMeterSection()
                 } header: {
                     Text("Preview")
                 } footer: {
-                    Text("Try the transcript that will replace today's. It applies to conversations you open after changing it.")
+                    Text("Try the transcript that will replace today's. It applies to conversations you open after changing it. The meter counts the frames each transcript drops while you scroll it, for the last conversation scrolled.")
                 }
 
                 Section {
