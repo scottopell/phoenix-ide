@@ -254,6 +254,7 @@ struct ConversationTranscriptView: View {
     var jump: MarkdownJump?
 
     @Environment(\.dynamicTypeSize) private var textSize
+    @AppStorage(CompactToolActivity.key) private var compactToolActivity = CompactToolActivity.defaultOn
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var queueHeight: CGFloat = 0
     /// Something arrived below while the reader reads (REQ-IOS-028).
@@ -375,9 +376,15 @@ struct ConversationTranscriptView: View {
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.spacing) {
                     let rows = Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
-                    ForEach(rows.above) { message in
-                        MessageView(message: message, toolIndex: toolIndex)
-                            .id(message.message_id)
+                    ForEach(TranscriptUnit.build(rows.above, compact: compactToolActivity)) { unit in
+                        switch unit {
+                        case .message(let message):
+                            MessageView(message: message, toolIndex: toolIndex)
+                                .id(unit.id)
+                        case .toolRun(let run):
+                            ToolRunRow(run: run, toolIndex: toolIndex)
+                                .id(unit.id)
+                        }
                     }
                     if !streamingText.isEmpty {
                         StreamingBubble(
@@ -491,7 +498,11 @@ struct ConversationTranscriptView: View {
                 guard let jump else { return }
                 seen.scroll.apply(.readerSettled(atTail: false))
                 newBelow = false
-                proxy.scrollTo(jump.messageID, anchor: .center)
+                // A passage inside a collapsed run of tool activity: the run is opened.
+                let units = TranscriptUnit.build(messages, compact: compactToolActivity)
+                let unit = units.first { $0.contains(jump.messageID) }
+                if case .toolRun(let run) = unit { MachineInputExpansion.shared.open(run.id) }
+                proxy.scrollTo(unit?.id ?? jump.messageID, anchor: .center)
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in

@@ -1509,6 +1509,40 @@ date. Unlike the web's narrow layout, which lets the summary wrap beneath the or
 line: on a phone the point of the row is that it takes one line. Which inputs collapse is decided only by the typed origin, never by the text;
 the text decides only the summary.
 
+---
+
+### REQ-IOS-030: Compact Tool Activity
+
+Long conversations are mostly tool calls; the reader's prompts and the agent's prose
+are what they skim for. The web's compact density collapses an agent turn's tool calls
+([REQ-CONV-022](../conversation-ui/requirements.md)); on a phone the same need is met by
+collapsing each run of tool activity.
+
+THE SYSTEM SHALL offer one setting, "Compact tool activity", that applies to every
+conversation and is kept across launches
+
+WHILE compact tool activity is on
+THE SYSTEM SHALL render each run of consecutive agent messages that consist only of tool
+calls (other than `think`), together with those calls' results, as one row once the run
+has at least two calls and every call has its result
+AND name in the row the number of calls, each tool with its count in order of first use,
+and the number of results that failed
+AND make the row a touch target at least 44 points tall on one line
+
+WHEN the reader taps a run's row
+THE SYSTEM SHALL show every call and result of the run in place, as without the setting,
+and keep them shown while the conversation is shown
+
+WHILE a run has a call without its result
+THE SYSTEM SHALL render the run's calls and results one by one, so that work under way
+stays in view
+
+WHEN the reader is taken to a passage inside a collapsed run
+THE SYSTEM SHALL open the run
+
+THE SYSTEM SHALL NOT collapse agent prose, user messages, or machine-made inputs as part
+of a run, and SHALL NOT discard any call or result
+
 ### REQ-IOS-031: The Transcript Stays Responsive to Assistive Technology
 
 WHEN an assistive client, such as VoiceOver, Voice Control or a UI test, asks for the

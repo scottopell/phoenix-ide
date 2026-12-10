@@ -1,0 +1,241 @@
+import SwiftUI
+
+/// Whether runs of tool activity are drawn as one summary row (REQ-IOS-030). One switch for
+/// the whole app, in Settings.
+enum CompactToolActivity {
+    static let key = "transcript.compactToolActivity"
+    /// The default until the reader chooses: off while the transcript is the lazy stack, on
+    /// which closing an opened run can block the main thread under an assistive client
+    /// (task 42040).
+    static let defaultOn = false
+}
+
+/// What the transcript draws as one row: a message, or a run of tool calls and their results.
+enum TranscriptUnit: Identifiable {
+    case message(Message)
+    case toolRun(ToolRun)
+
+    /// The first message's: what a jump to any of its messages scrolls to.
+    var id: String {
+        switch self {
+        case .message(let message): message.message_id
+        case .toolRun(let run): run.id
+        }
+    }
+
+    func contains(_ messageID: String) -> Bool {
+        switch self {
+        case .message(let message): message.message_id == messageID
+        case .toolRun(let run): run.messages.contains { $0.message_id == messageID }
+        }
+    }
+
+    /// Messages in order, a run of tool activity as one unit. A run is consecutive agent
+    /// messages that are only tool calls, `think` aside, with their results; it is one unit
+    /// once it has at least two calls and every call has its result. A run still waiting
+    /// for a result is drawn message by message, so what is under way stays in view.
+    static func build(_ messages: [Message], compact: Bool) -> [TranscriptUnit] {
+        guard compact else { return messages.map { .message($0) } }
+        var units: [TranscriptUnit] = []
+        var pending: [Message] = []
+        var calls: [(id: String, name: String)] = []
+        /// Calls of the run still without their result, by id: a result joins the run only
+        /// while one of its calls with that id is unanswered.
+        var unanswered: [String: Int] = [:]
+        func flush() {
+            let run = ToolRun(messages: pending, calls: calls)
+            if calls.count >= 2, run.isComplete {
+                units.append(.toolRun(run))
+            } else {
+                units += pending.map { .message($0) }
+            }
+            pending = []
+            calls = []
+            unanswered = [:]
+        }
+        for message in messages {
+            if let uses = toolOnlyCalls(message) {
+                pending.append(message)
+                calls += uses
+                for use in uses { unanswered[use.id, default: 0] += 1 }
+            } else if message.message_type == "tool", let id = message.content["tool_use_id"]?.stringValue,
+                      (unanswered[id] ?? 0) > 0 {
+                unanswered[id]! -= 1
+                pending.append(message)
+            } else {
+                flush()
+                units.append(.message(message))
+            }
+        }
+        flush()
+        return units
+    }
+
+    /// The calls of an agent message that is nothing but tool calls, `think` excepted.
+    private static func toolOnlyCalls(_ message: Message) -> [(id: String, name: String)]? {
+        guard message.message_type == "agent", let blocks = message.content.arrayValue, !blocks.isEmpty else { return nil }
+        var calls: [(id: String, name: String)] = []
+        for block in blocks {
+            guard block["type"]?.stringValue == "tool_use", let name = block["name"]?.stringValue, name != "think",
+                  let id = block["id"]?.stringValue
+            else { return nil }
+            calls.append((id, name))
+        }
+        return calls
+    }
+}
+
+/// Consecutive tool calls and their results.
+struct ToolRun {
+    let messages: [Message]
+    let calls: [(id: String, name: String)]
+
+    var id: String { messages.first?.message_id ?? "" }
+
+    /// Each call's result by the call's place in `calls`. A result answers the latest call
+    /// before it with its id that has none yet: a provider may use an id again.
+    private var results: [Int: Message] {
+        Dictionary(uniqueKeysWithValues: answers.map { ($0.call, $0.result) })
+    }
+
+    /// Each answered call's place in `calls` and its result, in the order the results came.
+    private var answers: [(call: Int, result: Message)] {
+        var answers: [(call: Int, result: Message)] = []
+        var open: [Int] = []
+        var next = 0
+        for message in messages {
+            if message.message_type == "tool" {
+                guard let id = message.content["tool_use_id"]?.stringValue,
+                      let at = open.lastIndex(where: { calls[$0].id == id })
+                else { continue }
+                answers.append((open.remove(at: at), message))
+            } else if let blocks = message.content.arrayValue {
+                let count = blocks.filter { $0["type"]?.stringValue == "tool_use" && $0["name"]?.stringValue != "think" }.count
+                open += (next..<min(next + count, calls.count))
+                next += count
+            }
+        }
+        return answers
+    }
+
+    /// Every call has its result, and no bash command is still running: a command's state
+    /// is the last one reported for its handle, so a later wait that saw it end closes it.
+    var isComplete: Bool {
+        let answers = answers
+        let results = Dictionary(uniqueKeysWithValues: answers.map { ($0.call, $0.result) })
+        var latest: [String: Bool] = [:]
+        for (i, result) in answers {
+            if let outcome = bash(calls[i], result), let handle = outcome.handle { latest[handle] = outcome.inFlight }
+        }
+        return calls.indices.allSatisfy { i in
+            guard let result = results[i] else { return false }
+            guard let outcome = bash(calls[i], result) else { return true }
+            return !(outcome.handle.flatMap { latest[$0] } ?? outcome.inFlight)
+        }
+    }
+
+    /// Results marked as errors, and bash commands that exited non-zero or were killed,
+    /// which the server returns without the error mark (`BashResult.isFailure`).
+    var failed: Int {
+        results.filter { i, result in
+            let marked = result.content["is_error"]?.boolValue
+                ?? (result.content["error"] != nil && result.content["error"] != .null)
+            return marked || (bash(calls[i], result)?.failure ?? false)
+        }.count
+    }
+
+    private func bash(_ call: (id: String, name: String), _ result: Message) -> BashOutcome? {
+        guard call.name == "bash", let text = result.content["content"]?.stringValue else { return nil }
+        return BashOutcome.of(result.message_id, text)
+    }
+    /// "6 tool calls".
+    var label: String { calls.count == 1 ? "1 tool call" : "\(calls.count) tool calls" }
+
+    /// "bash 4, read_file 2 · 1 failed": each tool by first use, and the failures.
+    var summary: String {
+        var order: [String] = []
+        var counts: [String: Int] = [:]
+        for call in calls {
+            if counts[call.name] == nil { order.append(call.name) }
+            counts[call.name, default: 0] += 1
+        }
+        var line = order.map { "\($0) \(counts[$0]!)" }.joined(separator: ", ")
+        if failed > 0 { line += " · \(failed) failed" }
+        return line
+    }
+}
+
+/// What a run needs from a bash result, read once per result: the transcript groups its
+/// runs again on each redraw, and decoding every command's output each time stalls it.
+struct BashOutcome: Sendable {
+    let handle: String?
+    let inFlight: Bool
+    let failure: Bool
+
+    private static let cache = Cache()
+
+    #if DEBUG
+    /// Results decoded since launch.
+    static var decodes: Int { cache.decodes }
+    #endif
+
+    /// The outcome of result `id` whose text is `text`; nil for plain-text output.
+    static func of(_ id: String, _ text: String) -> BashOutcome? {
+        cache.outcome(id, text)
+    }
+
+    /// Outcomes by result: a stored tool result does not change under its message id, and
+    /// its length keys apart the fixtures that reuse an id. Bounded; nothing of the text kept.
+    private final class Cache: @unchecked Sendable {
+        private final class Entry {
+            let outcome: BashOutcome?
+            init(_ outcome: BashOutcome?) { self.outcome = outcome }
+        }
+
+        private let entries: NSCache<NSString, Entry> = {
+            let cache = NSCache<NSString, Entry>()
+            cache.countLimit = 4_000
+            return cache
+        }()
+        private let lock = NSLock()
+        private var decoded = 0
+
+        var decodes: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return decoded
+        }
+
+        func outcome(_ id: String, _ text: String) -> BashOutcome? {
+            let key = "\(id)#\(text.utf8.count)" as NSString
+            if let entry = entries.object(forKey: key) { return entry.outcome }
+            let outcome = BashResult(resultText: text).map {
+                BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure)
+            }
+            entries.setObject(Entry(outcome), forKey: key)
+            lock.lock()
+            decoded += 1
+            lock.unlock()
+            return outcome
+        }
+    }
+}
+
+/// A run of tool activity as one row, opened in place to its calls and results.
+struct ToolRunRow: View {
+    let run: ToolRun
+    let toolIndex: [String: ToolUseRef]
+
+    var body: some View {
+        CollapsedInputRow(
+            messageID: run.id, label: run.label, summary: run.summary,
+            time: MachineInput.time(run.messages.last?.created_at), identifier: "transcript.toolRun"
+        ) {
+            VStack(alignment: .leading, spacing: 10) {
+                ForEach(run.messages) { message in
+                    MessageView(message: message, toolIndex: toolIndex)
+                }
+            }
+        }
+    }
+}
