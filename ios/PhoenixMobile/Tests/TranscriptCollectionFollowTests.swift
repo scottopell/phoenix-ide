@@ -201,7 +201,16 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         let content = transcript.view.contentSize.height
         transcript.controller.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
         XCTAssertTrue(turnMainRunLoop { transcript.view.contentSize.height > content + 100 }, "sized again")
-        // In the passes that size it, not later when something else happens to follow.
+        // Until the rows are sized: the content's height unchanged for ten turns.
+        var last = transcript.view.contentSize.height
+        var still = 0
+        turnMainRunLoop {
+            let now = transcript.view.contentSize.height
+            still = abs(now - last) < 0.5 ? still + 1 : 0
+            last = now
+            return still >= 10
+        }
+        // As they are sized, not later when something else happens to follow.
         XCTAssertTrue(turnMainRunLoop(atMost: 5) { transcript.atEnd },
                       "still at the end: offset \(transcript.view.contentOffset.y), end \(transcript.endOffset)")
     }
