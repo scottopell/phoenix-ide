@@ -63,3 +63,22 @@ Report the commit or row kind before fixing.
 
 Probe code (never pushed): branch `probe/ios-freeze` (file fixture, heartbeat,
 launch-argument open, accessibility switch).
+
+## Cause and fix attempts (2026-12-09, real app, controls first and last, in-app watchdog)
+
+- **Cause, by elimination:** SwiftUI's `LazyVStack` under `defaultScrollAnchor(.bottom)` fails to settle its placement while an accessibility client asks for layout, and only for some row-height configurations.
+  - Rows present at the first commit (a reopen from the cache): 4/4 blocked; with no anchor, 0/4.
+  - Our accessibility markup is not involved: rows reduced to one plain element still blocked 8/8.
+  - Grouping agent turns, halving the messages and doubling them each cleared it, only by moving the heights. It is not a size threshold.
+  - Left running, it never recovered (152 s, the same placement loop in the samples).
+- **Holding rows back until the first commit:** cleared the reopen (0/8), but looped the same way in the offline fixture, where rows then arrive after the first commit. Rejected.
+- **Option A, branch `claude/ios-transcript-open-anchor` (local, unpushed):**
+  - The anchor keeps only `.alignment` (iOS 18+), and the bridge sets the first offset once on the `UIScrollView`.
+  - With `.sizeChanges` and `.alignment` kept, it cleared the real reopen (0/10) and the seeded-cache regression test, but failed 3 follow tests.
+  - Two causes, found and fixed without special cases:
+    1. The plain anchor never applied `.sizeChanges`; adding it moved the reader on view and queue changes. Kept only `.alignment`.
+    2. A SwiftUI `proxy.scrollTo` at open stays as a target, and `HostingScrollView.updateAnimationTarget` goes back to it after the reader moves. The first offset is now set on the scroll view directly.
+  - The third, `testWithATallQueueTheReplysEndIsFollowedAndNotPassed`, would need a new rule for letting go near the reply's end; stopped there.
+  - Not run with only `.alignment`: the regression test, the real-app batch and the full suites.
+- **Option B:** a UIKit collection-view transcript, `ios-transcript-container/plan.md` in the coordinator notes. Awaiting Scott's decision.
+- **Regression test** (seeded cache, no server, watchdog) is on the A branch. It fails 3/3 on main's transcript code at the main-thread assertion.
