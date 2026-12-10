@@ -1034,10 +1034,16 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         attachScreenshot(named: "jump-into-disclosure")
     }
 
+    static let compactToolActivityKey = "transcript.compactToolActivity"
+
     func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
         app.launchArguments = ["-fixture", fixture.rawValue] + arguments
+        // Each tool card's own test sees it drawn on its own; compact runs have their own test.
+        if !arguments.contains("-" + Self.compactToolActivityKey) {
+            app.launchArguments += ["-" + Self.compactToolActivityKey, "NO"]
+        }
         if dark { app.launchArguments.append("-fixture-dark") }
         if let wrapper { app.launchArguments += ["-fixture-wrapper", wrapper] }
         if let contentSize {
@@ -1164,6 +1170,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case subAgents = "subagents"
         case terminal
         case machineInputs = "machine-inputs"
+        case toolRuns = "tool-runs"
     }
 }
 
