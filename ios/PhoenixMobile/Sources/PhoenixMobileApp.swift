@@ -61,6 +61,7 @@ struct PhoenixMobileApp: App {
                 .environment(\.sourceServerURL, model.serverURLString)
                 .overlay(alignment: .bottomLeading) {
                     if ProcessInfo.processInfo.arguments.contains(TranscriptCellCount.flag) { TranscriptCellCount() }
+                    if ProcessInfo.processInfo.arguments.contains(MainThreadWatchdogRecord.flag) { MainThreadWatchdogRecord() }
                 }
         }
         #else
