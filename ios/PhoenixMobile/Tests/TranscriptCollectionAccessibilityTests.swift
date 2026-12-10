@@ -95,6 +95,7 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
     }
 
     private func check(_ collection: UICollectionView, _ name: String) {
+        turnMainRunLoop { elements(collection).contains { ($0.accessibilityValue ?? $0.accessibilityLabel ?? "").hasPrefix("Message 29") } }
         let found = elements(collection)
         print("\(name) detail: " + describe(found))
         let texts = found.filter { ($0.accessibilityValue ?? $0.accessibilityLabel ?? "").hasPrefix("Message 29") }
@@ -111,7 +112,6 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         let controller = TranscriptCollectionController()
         try host(controller)
         controller.update(messages: (0..<30).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
-        RunLoop.main.run(until: Date().addingTimeInterval(1))
         check(controller.collectionView, "controller")
     }
 
@@ -137,12 +137,15 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         try host(controller)
         let environment = TranscriptRowEnvironment(values: EnvironmentValues(), model: nil)
         controller.update(messages: messages, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        turnMainRunLoop { !elements(controller.collectionView).isEmpty }
         controller.update(
             messages: messages, toolIndex: FixtureScenario.terminalToolIndex, streamingText: "",
             streamingRequestId: nil, environment: environment)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
-        let spoken = elements(controller.collectionView).map { ($0.accessibilityLabel ?? "") + " " + ($0.accessibilityValue ?? "") }
+        func speaks() -> [String] {
+            elements(controller.collectionView).map { ($0.accessibilityLabel ?? "") + " " + ($0.accessibilityValue ?? "") }
+        }
+        turnMainRunLoop { speaks().contains { $0.hasPrefix("$ ") } && !speaks().contains { $0.hasPrefix("tool result, {") } }
+        let spoken = speaks()
         print("spoken rows: \(spoken)")
         XCTAssertTrue(spoken.contains { $0.hasPrefix("$ ") }, "terminal cards are drawn: \(spoken)")
         XCTAssertFalse(spoken.contains { $0.hasPrefix("tool result, {") }, "no terminal result is left as raw JSON: \(spoken)")
@@ -166,10 +169,13 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
             view.contentOffset.y += 400
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         }
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        func spokenRows() -> [Int] {
+            elements(view).compactMap { $0.accessibilityValue }.filter { $0.hasPrefix("Message ") }
+                .compactMap { Int($0.dropFirst("Message ".count).prefix { $0.isNumber }) }
+        }
+        turnMainRunLoop { Set(spokenRows()) == Set(view.indexPathsForVisibleItems.map(\.item)) && !spokenRows().isEmpty }
         let shown = Set(view.indexPathsForVisibleItems.map(\.item))
-        let spoken = elements(view).compactMap { $0.accessibilityValue }.filter { $0.hasPrefix("Message ") }
-        let rows = spoken.compactMap { Int($0.dropFirst("Message ".count).prefix { $0.isNumber }) }
+        let rows = spokenRows()
         print("shown \(shown.sorted()), spoken \(rows)")
         XCTAssertFalse(rows.isEmpty, "rows in view are spoken")
         XCTAssertEqual(Set(rows), shown, "each row in view is spoken, and no other")
