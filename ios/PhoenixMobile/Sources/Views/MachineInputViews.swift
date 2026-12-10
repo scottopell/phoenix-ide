@@ -90,6 +90,8 @@ final class MachineInputExpansion {
     func toggle(_ messageID: String) {
         if open.contains(messageID) { open.remove(messageID) } else { open.insert(messageID) }
     }
+
+    func open(_ messageID: String) { open.insert(messageID) }
 }
 
 /// One muted line for a machine-made input, opened in place to all of it.

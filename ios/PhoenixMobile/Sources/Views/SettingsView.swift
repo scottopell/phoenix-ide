@@ -10,6 +10,7 @@ struct SettingsView: View {
     /// Bumped after forgetting the pin so the static CertPinStore values
     /// re-render.
     @State private var pinRefresh = 0
+    @AppStorage(CompactToolActivity.key) private var compactToolActivity = CompactToolActivity.defaultOn
 
     var body: some View {
         @Bindable var model = model
@@ -54,6 +55,15 @@ struct SettingsView: View {
                         + "a changed certificate is rejected until you explicitly re-trust it.")
                 }
                 .id(pinRefresh)
+
+                Section {
+                    Toggle("Compact tool activity", isOn: $compactToolActivity)
+                        .accessibilityIdentifier("settings.compactToolActivity")
+                } header: {
+                    Text("Conversation")
+                } footer: {
+                    Text("Runs of tool calls are one row that opens to each call and result. Closing an opened run can freeze the app with VoiceOver or Voice Control until the new transcript lands.")
+                }
 
                 Section {
                     Toggle(
