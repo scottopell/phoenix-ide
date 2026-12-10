@@ -80,7 +80,7 @@ struct ReadFileResultCard: View {
     let display: ReadFileDisplay
     let text: ReadFileText
     @RowOpen("readFile") private var expanded: Bool
-    @State private var width: CGFloat = 0
+    @RowLocal private var width: CGFloat = 0
 
     static let collapsedLines = 20
 
@@ -116,7 +116,7 @@ struct ReadFileResultCard: View {
                     .fixedSize(horizontal: true, vertical: false)
                     .padding(.vertical, 4)
                 }
-                .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+                .rowWidth($width)
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .accessibilityElement(children: .ignore)

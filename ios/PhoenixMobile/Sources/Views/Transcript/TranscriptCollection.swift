@@ -293,6 +293,8 @@ final class TranscriptRowContext {
     private(set) var sourceServerURL = ""
     private(set) var acceptsNotes = false
     private(set) var model: AppModel?
+    /// What the reader opened in the rows, kept while the transcript is shown.
+    @ObservationIgnored let rowState = TranscriptRowState()
     @ObservationIgnored private var addNote: ((MarkdownSelection) -> Void)?
 
     func take(_ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef]) {
@@ -325,6 +327,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownJump, context.jump)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(context.model)
+            .environment(context.rowState)
     }
 }
 
@@ -333,13 +336,15 @@ private struct ContextualRow<Content: View>: View {
 final class StreamingReply {
     var text = ""
     var requestId: String?
+    /// Its parse, kept with it.
+    @ObservationIgnored let stream = MarkdownStream()
 }
 
 private struct StreamingReplyRow: View {
     let reply: StreamingReply
 
     var body: some View {
-        StreamingBubble(text: reply.text, requestID: reply.requestId)
+        StreamingBubble(text: reply.text, requestID: reply.requestId, stream: reply.stream)
     }
 }
 

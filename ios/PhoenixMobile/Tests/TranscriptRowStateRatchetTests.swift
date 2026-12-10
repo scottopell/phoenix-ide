@@ -1,35 +1,39 @@
 import XCTest
 
-/// Transcript row views keep no view state of their own: what a reader opens is kept by
-/// the transcript (`TranscriptRowState`), so a row drawn again in another cell shows it
-/// (ADR-370). Rows are moved there family by family; this count only goes down, and a
-/// cell may share its hosting controller between rows only when it reaches zero.
+/// Transcript row views keep no view state of their own (ADR-370). What a reader opens is
+/// kept by the transcript (`RowOpen`, `TranscriptRowState`), so a row drawn again in another
+/// cell shows it; state that holds only while a view draws one row is `RowLocal`, which a
+/// view drawn again for another row does not carry. A cell may share its hosting controller
+/// between rows only while this count is zero.
 final class TranscriptRowStateRatchetTests: XCTestCase {
-    /// The files of the views a transcript row is drawn with.
-    static let rowViewFiles = [
-        "MessageViews.swift", "ToolViews.swift", "TerminalViews.swift", "SubAgentViews.swift",
-        "PatchViews.swift", "ReadFileViews.swift", "ImageResultViews.swift", "AttachmentViews.swift",
-        "ToolCopy.swift", "MachineInputViews.swift", "Markdown/MarkdownTableView.swift",
-        "Markdown/MarkdownStream.swift", "Markdown/MarkdownBounds.swift", "Markdown/MarkdownView.swift",
+    /// The files under `Sources/Views` that draw screens, sheets or the transcript's frame,
+    /// not rows. Every other view file is taken to draw rows, so a new one is counted.
+    static let screenFiles: Set<String> = [
+        "AnnotationSheet.swift", "ComposerView.swift", "ConversationListState.swift",
+        "ConversationListView.swift", "ConversationView.swift", "NewConversationView.swift",
+        "NoteDock.swift", "QuestionCard.swift", "RootView.swift", "SettingsView.swift",
+        "SetupView.swift", "StateDetail.swift", "StateViews.swift", "ThirdPartyNoticesView.swift",
+        "Transcript/TranscriptRowState.swift", "Transcript/TranscriptScroll.swift",
     ]
 
-    /// The count today. Lower it when a family moves to `TranscriptRowState`.
-    static let allowed = 11
+    static let allowed = 0
 
-    func testRowViewsKeepNoMoreViewStateThanBefore() throws {
+    func testRowViewsKeepNoViewState() throws {
         let views = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
             .deletingLastPathComponent().appendingPathComponent("Sources/Views")
-        var count = 0
+        let files = try XCTUnwrap(FileManager.default.enumerator(atPath: views.path))
+            .compactMap { $0 as? String }
+            .filter { $0.hasSuffix(".swift") && !Self.screenFiles.contains($0) }
+        XCTAssertTrue(files.contains("MessageViews.swift") && files.contains("Markdown/MarkdownView.swift"),
+                      "the row view files are found: \(files)")
         var found: [String] = []
-        for file in Self.rowViewFiles {
+        for file in files.sorted() {
             let text = try String(contentsOf: views.appendingPathComponent(file), encoding: .utf8)
             for (i, line) in text.components(separatedBy: "\n").enumerated()
             where line.trimmingCharacters(in: .whitespaces).hasPrefix("@State ") {
-                count += 1
                 found.append("\(file):\(i + 1)")
             }
         }
-        XCTAssertLessThanOrEqual(count, Self.allowed, "view state in transcript rows: \(found)")
-        if count < Self.allowed { print("transcript row @State is down to \(count): lower `allowed`") }
+        XCTAssertEqual(found.count, Self.allowed, "view state in transcript rows: \(found)")
     }
 }

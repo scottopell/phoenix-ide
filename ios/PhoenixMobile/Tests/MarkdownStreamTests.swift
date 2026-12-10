@@ -178,10 +178,11 @@ final class MarkdownStreamTests: XCTestCase {
 
     // MARK: - The bubble
 
-    @Observable
+    @MainActor @Observable
     final class Arriving {
         var text: String
         var isShown = true
+        @ObservationIgnored let stream = MarkdownStream()
         init(_ text: String) { self.text = text }
     }
 
@@ -190,7 +191,7 @@ final class MarkdownStreamTests: XCTestCase {
         let request: String?
         var body: some View {
             VStack(alignment: .leading, spacing: 0) {
-                if arriving.isShown { StreamingBubble(text: arriving.text, requestID: request) }
+                if arriving.isShown { StreamingBubble(text: arriving.text, requestID: request, stream: arriving.stream) }
             }
         }
     }

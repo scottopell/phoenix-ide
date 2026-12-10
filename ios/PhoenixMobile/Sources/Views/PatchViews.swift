@@ -157,7 +157,7 @@ struct PatchResultCard: View {
     var notes = PatchNotes("")
     @RowOpen("patch") private var expanded: Bool
     /// The card's width: the lines fill it, and scroll when longer.
-    @State private var width: CGFloat = 0
+    @RowLocal private var width: CGFloat = 0
 
     private var diff: PatchDiff { PatchDiff(display.diff) }
     /// Shown before the card is expanded.
@@ -196,7 +196,7 @@ struct PatchResultCard: View {
                 }
                 .fixedSize(horizontal: true, vertical: false)
             }
-            .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
+            .rowWidth($width)
             .background(Color(.secondarySystemBackground))
             .clipShape(RoundedRectangle(cornerRadius: 6))
             .accessibilityElement(children: .ignore)

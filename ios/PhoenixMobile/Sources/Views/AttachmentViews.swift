@@ -10,8 +10,15 @@ import SwiftUI
 /// One base64 image; renders a labeled placeholder when undecodable.
 struct Base64ImageView: View {
     let base64: String
-    @State private var decodedImage: UIImage?
-    @State private var decodingFinished = false
+    @RowLocal private var decodedImage: UIImage? = nil
+    @RowLocal private var decodingFinished = false
+    @Environment(\.transcriptRowScope) private var scope
+
+    /// Decoded again for each row the view draws: its state is the row's own.
+    private struct Decoding: Hashable {
+        let scope: TranscriptRowScope
+        let base64: String
+    }
 
     private struct DecodeResult: @unchecked Sendable {
         let image: UIImage?
@@ -35,7 +42,7 @@ struct Base64ImageView: View {
             }
         }
         .accessibilityIdentifier("attachment.base64")
-        .task(id: base64) {
+        .task(id: Decoding(scope: scope, base64: base64)) {
             decodedImage = nil
             decodingFinished = false
             let worker = Task.detached(priority: .utility) {
