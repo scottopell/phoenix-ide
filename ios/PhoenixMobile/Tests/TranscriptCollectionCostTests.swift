@@ -200,121 +200,8 @@ final class TranscriptCollectionCostTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, end, accuracy: 1, "the end is in view as the reply grows")
     }
 
-    func testAStreamedTokenAt484MessagesOnTheLazyStack() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let model = Model()
-        let controller = UIHostingController(rootView: Stack(model: model, messages: all))
-        try host(controller)
-        let costs = stream(update: { model.text = $0 }, layout: { controller.view.layoutIfNeeded() })
-        print("streamed token cost at \(all.count), lazy stack: \(costs)")
-    }
-
-    /// A fast scroll through all 484 messages, 60 points a frame for 300 frames: each frame's
-    /// layout and the cells it makes, and the frames over a 60 Hz frame's 16.7 ms.
-    private func scroll(_ view: UIScrollView, layout: () -> Void) -> (p95: Double, worst: Double, hitches: Int) {
-        var costs: [Double] = []
-        for _ in 0..<300 {
-            let start = CACurrentMediaTime()
-            view.contentOffset.y = max(-view.adjustedContentInset.top, view.contentOffset.y - 60)
-            layout()
-            RunLoop.main.run(until: Date())
-            costs.append((CACurrentMediaTime() - start) * 1000)
-        }
-        let sorted = costs.sorted()
-        return (sorted[sorted.count * 95 / 100], sorted.last ?? 0, costs.filter { $0 > 16.7 }.count)
-    }
-
-    func testAFastScrollThroughALongConversationOnTheCollection() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let controller = TranscriptCollectionController()
-        try host(controller)
-        controller.update(messages: all, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
-        controller.scrollViewWillBeginDragging(controller.collectionView)
-        let result = scroll(controller.collectionView) { controller.view.layoutIfNeeded() }
-        print(String(format: "fast scroll, collection: p95 %.1f ms, worst %.1f ms, %d of 300 frames over 16.7 ms", result.p95, result.worst, result.hitches))
-    }
-
-    func testAFastScrollThroughALongConversationOnTheLazyStack() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let model = Model()
-        model.text = ""
-        let controller = UIHostingController(rootView: Stack(model: model, messages: all))
-        try host(controller)
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { views($0) } }
-        let scrollView = try XCTUnwrap(views(controller.view).compactMap { $0 as? UIScrollView }
-            .filter { !($0 is UITextView) }.first { scrollView in
-                sequence(first: scrollView.superview, next: { $0?.superview }).allSatisfy { !($0 is UIScrollView) }
-            })
-        let result = scroll(scrollView) { controller.view.layoutIfNeeded() }
-        print(String(format: "fast scroll, lazy stack: p95 %.1f ms, worst %.1f ms, %d of 300 frames over 16.7 ms", result.p95, result.worst, result.hitches))
-    }
-
-    /// The same scroll at a 60 Hz display's pace: each frame moves the view, lays it out,
-    /// then leaves the run loop free until the frame's deadline, which is when cells are
-    /// prefetched. A frame is dropped when its move and what ran meanwhile pass 16.7 ms.
-    private func pacedScroll(_ view: UIScrollView, step: CGFloat, layout: () -> Void) -> (moves: Double, dropped: Int) {
-        let frame = 1.0 / 60
-        var moves: [Double] = []
-        var dropped = 0
-        for _ in 0..<300 {
-            let start = CACurrentMediaTime()
-            view.contentOffset.y = max(-view.adjustedContentInset.top, view.contentOffset.y - step)
-            layout()
-            moves.append((CACurrentMediaTime() - start) * 1000)
-            while CACurrentMediaTime() < start + frame {
-                RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: start + frame - CACurrentMediaTime()))
-            }
-            if CACurrentMediaTime() - start > frame + 0.001 { dropped += 1 }
-        }
-        let sorted = moves.sorted()
-        return (sorted[sorted.count * 95 / 100], dropped)
-    }
-
-    private func pacedScrolls(_ name: String, _ make: () throws -> (UIScrollView, () -> Void)) rethrows {
-        for step: CGFloat in [30, 60, 120] {
-            let (view, layout) = try make()
-            let result = pacedScroll(view, step: step, layout: layout)
-            print(String(format: "paced scroll %@ at %.0f pt a frame: move p95 %.1f ms, %d of 300 frames dropped", name, step, result.moves, result.dropped))
-        }
-    }
-
-    func testAPacedScrollOnTheCollection() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        try pacedScrolls("collection") {
-            let controller = TranscriptCollectionController()
-            try host(controller)
-            controller.update(messages: all, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
-            RunLoop.main.run(until: Date().addingTimeInterval(0.8))
-            controller.scrollViewWillBeginDragging(controller.collectionView)
-            return (controller.collectionView, { controller.view.layoutIfNeeded() })
-        }
-    }
-
-    func testAPacedScrollOnTheLazyStack() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        try pacedScrolls("lazy stack") {
-            let model = Model()
-            model.text = ""
-            let controller = UIHostingController(rootView: Stack(model: model, messages: all))
-            try host(controller)
-            func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { views($0) } }
-            let scrollView = try XCTUnwrap(views(controller.view).compactMap { $0 as? UIScrollView }
-                .filter { !($0 is UITextView) }.first { scrollView in
-                sequence(first: scrollView.superview, next: { $0?.superview }).allSatisfy { !($0 is UIScrollView) }
-            })
-            return (scrollView, { controller.view.layoutIfNeeded() })
-        }
-    }
-
-    /// Moves a scroll view by `step` points on each display frame, as a flick does, and
-    /// counts the frames the display had to skip: gaps between ticks over one and a half
-    /// frames. Each container draws in its own way, in real frames.
+    /// Moves the transcript by `step` points on each display frame, as a flick does, and
+    /// keeps the frame times.
     private final class Flick: NSObject {
         let view: UIScrollView
         let step: CGFloat
@@ -332,47 +219,36 @@ final class TranscriptCollectionCostTests: XCTestCase {
         }
     }
 
-    /// Flicks toward the start until the message 100 above the end has been drawn: both
-    /// containers cross the same rows, however their offsets count the distance.
-    private func flick(_ view: UIScrollView, _ all: [Message], step: CGFloat = 60) -> (dropped: Int, worst: Double, frames: Int, rows: Int) {
-        MessageView.drawnForTesting = []
-        let flick = Flick(view, step: step, target: all[all.count - 101].message_id)
-        let link = CADisplayLink(target: flick, selector: #selector(Flick.tick))
-        link.add(to: .main, forMode: .common)
-        let deadline = Date().addingTimeInterval(20)
-        while !flick.done, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
-        let gaps = zip(flick.ticks.dropFirst(), flick.ticks).map { $0 - $1 }
-        let frame = gaps.sorted().first ?? (1.0 / 60)
-        return (gaps.filter { $0 > frame * 1.5 }.count, (gaps.max() ?? 0) * 1000, gaps.count, MessageView.drawnForTesting.count)
-    }
-
-    func testAFlickOnTheCollection() throws {
+    /// A flick toward the start of the 484-message heavy fixture until the message 100 above
+    /// the end is drawn. A cell given a new row keeps its hosting controller: the controllers
+    /// made are bounded by the cells, not by the rows crossed (ADR-370's slice (c) gate). The
+    /// frames dropped per new row are printed as a measurement; on a shared runner a time is
+    /// the runner's speed.
+    func testAFlickReusesHostingControllers() throws {
         let all = FixtureScenario.heavyMessages()
         warmUp(all)
         let controller = TranscriptCollectionController()
         try host(controller)
         controller.update(messages: all, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
-        controller.scrollViewWillBeginDragging(controller.collectionView)
-        let start = controller.collectionView.contentOffset.y
-        let result = flick(controller.collectionView, all)
-        print(String(format: "flick, collection: %d of %d frames dropped, worst gap %.1f ms, %d rows drawn", result.dropped, result.frames, result.worst, result.rows) + " (moved \(Int(start - controller.collectionView.contentOffset.y)) pt)")
-    }
-
-    func testAFlickOnTheLazyStack() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let model = Model()
-        model.text = ""
-        let controller = UIHostingController(rootView: Stack(model: model, messages: all))
-        try host(controller)
-        func views(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { views($0) } }
-        let scrollView = try XCTUnwrap(views(controller.view).compactMap { $0 as? UIScrollView }
-            .filter { !($0 is UITextView) }.first { scrollView in
-                sequence(first: scrollView.superview, next: { $0?.superview }).allSatisfy { !($0 is UIScrollView) }
-            })
-        let start = scrollView.contentOffset.y
-        let result = flick(scrollView, all)
-        print(String(format: "flick, lazy stack: %d of %d frames dropped, worst gap %.1f ms, %d rows drawn", result.dropped, result.frames, result.worst, result.rows) + " (moved \(Int(start - scrollView.contentOffset.y)) pt)")
+        let view = controller.collectionView!
+        controller.scrollViewWillBeginDragging(view)
+        let madeBefore = controller.hostingsMade
+        MessageView.drawnForTesting = []
+        let flick = Flick(view, step: 60, target: all[all.count - 101].message_id)
+        let link = CADisplayLink(target: flick, selector: #selector(Flick.tick))
+        link.add(to: .main, forMode: .common)
+        let deadline = Date().addingTimeInterval(20)
+        while !flick.done, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        let gaps = zip(flick.ticks.dropFirst(), flick.ticks).map { $0 - $1 }
+        let frame = gaps.min() ?? (1.0 / 60)
+        let dropped = gaps.filter { $0 > frame * 1.5 }.count
+        let rows = MessageView.drawnForTesting.count
+        let made = controller.hostingsMade - madeBefore
+        print(String(format: "flick, collection: %d rows drawn, %d hosting controllers made, %d of %d frames dropped (%.2f a row), worst gap %.1f ms",
+                     rows, made, dropped, gaps.count, Double(dropped) / Double(max(rows, 1)), (gaps.max() ?? 0) * 1000))
+        XCTAssertTrue(MessageView.drawnForTesting.contains(all[all.count - 101].message_id), "the flick reached its row")
+        XCTAssertGreaterThan(rows, 50, "the flick crossed many rows")
+        XCTAssertLessThanOrEqual(made, view.visibleCells.count + 6, "hosting controllers made: bounded by the cells, not the \(rows) rows")
     }
 }
