@@ -153,7 +153,7 @@ struct StreamingBubble: View {
         /// Not for a disclosure the user opens, nor for a bubble that comes into view.
         func leaves(in next: Drawn) -> Bool {
             let grew = next.parses != parses && next.height > height
-            return (grew || next.viewport < viewport) && next.below > 0
+            return (grew || next.viewport < viewport) && TranscriptScroll.followsGrowth(targetBelow: next.below)
         }
     }
 

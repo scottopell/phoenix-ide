@@ -42,20 +42,30 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// Whether the reader follows the tail or reads (REQ-IOS-028), changed only by what the
     /// reader does, told by the scroll view's delegate.
     private(set) var scroll = TranscriptScroll()
-    /// From opening until the reader first moves the transcript, its end is kept in view,
-    /// whatever its rows' late sizes.
+    /// From opening until something arrives or the reader moves the transcript, its end is
+    /// kept in view, whatever its rows' late sizes.
     private(set) var opening = true
     /// A finger is on the transcript, or a flick it started still moves it.
     private var movedByReader = false
     private var gestureOffset: CGFloat = 0
-    /// Set for the rest of a reply once what is below it is too tall to be kept in view
+    /// The content's height and the view's size when the gesture began: whether anything
+    /// was laid out during it.
+    private var gestureContent: CGFloat = 0
+    private var gestureBounds: CGSize = .zero
+    /// Set for the rest of a reply once what is below it grew too tall to be kept in view
     /// with it: the reply's end is followed instead of the transcript's end.
     private var followsReplyEnd = false
-    /// What was in view when the target was last placed: it is placed again when the
-    /// content grows or the view changes size, not otherwise.
-    private var placedContent: CGFloat = 0
+    /// What is below the reply, as last measured.
+    private var lastBelowReply: CGFloat = 0
+    /// The view's size when what is followed was last placed.
     private var placedBounds: CGSize = .zero
-    private var placesEnd = false
+    /// The reader asked for the end ("New messages", a message sent from here): shown
+    /// whatever the follow, also under VoiceOver.
+    private var explicitEnd = false
+    /// Since the last placement: the reply's text grew it, or something arrived.
+    private var replyGrew = false
+    private var arrivedPending = false
+    private var replyParses = 0
     private var messageCount = 0
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
@@ -64,8 +74,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         didSet { follow.showNew = { [weak self] in self?.showNewMessages() } }
     }
 
-    /// The end is kept in view: while opening, and while it is followed and placed.
-    var keepsEnd: Bool { opening || follows }
+    /// The end is kept in view, whatever rows above it change: while opening, and when the
+    /// reader asked for it.
+    var keepsEnd: Bool { opening || explicitEnd }
 
     /// What arrives moves the view: following, no finger on it, and VoiceOver not running.
     private var follows: Bool {
@@ -163,7 +174,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
                 changed.append(.unit(unit.id))
             }
         }
-        let replyEnded = !streaming.text.isEmpty && streamingText.isEmpty
+        let replyBefore = !streaming.text.isEmpty
+        let replyEnded = replyBefore && streamingText.isEmpty
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
@@ -174,16 +186,25 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         if !queued { heights[.queue] = nil }
         rows = built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
             + below.map { .unit($0.id) } + (queued ? [.queue] : [])
-        if replyEnded { followsReplyEnd = false }
+        if replyEnded {
+            followsReplyEnd = false
+            lastBelowReply = 0
+        }
         // Entries are made on this device only, so a new last one was just sent: the reader
         // follows it.
         let sent = queuedIds.last.map { !self.queuedIds.contains($0) } ?? false
         self.queuedIds = queuedIds
         if sent { showEndFromHere() }
-        // A message arrived: a follower is shown it as the content grows, a reader told.
-        if messageCount > 0, list.count > messageCount,
-           scroll.mode == .reading || !ConversationTranscriptView.Seen.followMoves {
-            offer(true)
+        // Something arrived: a follower is shown it, a reader is offered it.
+        if dataSource.snapshot().numberOfItems > 0,
+           TranscriptScroll.arrived(messagesBefore: messageCount, after: list.count,
+                                    replyBefore: replyBefore, replyAfter: !streamingText.isEmpty) {
+            opening = false
+            if scroll.mode == .reading || !ConversationTranscriptView.Seen.followMoves {
+                offer(true)
+            } else {
+                arrivedPending = true
+            }
         }
         messageCount = list.count
         // What a row draws changed: its height is measured again when it is drawn.
@@ -196,7 +217,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         snapshot.reconfigureItems(changed.filter { current.contains($0) })
         layout.rows = rows
         matchWidth()
-        if opening || (follows && placesEnd), collectionView.bounds.height > 0 {
+        if opening || explicitEnd, collectionView.bounds.height > 0 {
             // Applying lays the rows out at once: at the end, and with the end's heights known.
             sizeTheEnd()
             layout.invalidateLayout()
@@ -316,82 +337,113 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func measured(_ row: TranscriptRow, _ height: CGFloat) {
         guard collectionView.bounds.width == measuredWidth, height > 0 else { return }
         guard let known = heights[row], abs(known - height) >= 0.5 else { return }
+        // The reply grew by its own text, not by something the reader opened in it.
+        if row == .streaming, height > known, streaming.stream.parseCount != replyParses {
+            replyParses = streaming.stream.parseCount
+            replyGrew = true
+        }
         #if DEBUG
         heightsChanged += 1
         #endif
         layout.resize(row, to: height)
     }
 
-    /// After a change of rows or size: while opening, the end stays in view; while
-    /// followed, what is followed is placed if the content grew or the view changed.
+    /// After a change of rows or size: the end while opening or asked for; else, while
+    /// followed, what is followed when the reply grew, something arrived or the view
+    /// changed size.
     private func settle() {
-        guard keepsEnd, !rows.isEmpty, collectionView.bounds.height > 0 else { return }
-        if opening || placesEnd { sizeTheEnd() }
+        guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
+        if opening || explicitEnd || arrivedPending { sizeTheEnd() }
         collectionView.layoutIfNeeded()
         placeAfterLayout()
     }
 
     /// The height of what is drawn below the reply: messages that arrived during it, and
-    /// what is queued.
+    /// what is queued. Rows not drawn yet are sized for it, as they decide what is followed.
     private var belowReply: CGFloat {
-        guard let at = rows.firstIndex(of: .streaming) else {
-            return rows.last == .queue ? (heights[.queue] ?? TranscriptLayout.estimate) : 0
+        guard let at = rows.firstIndex(of: .streaming) else { return 0 }
+        let width = collectionView.bounds.width - TranscriptLayout.insets.left - TranscriptLayout.insets.right
+        var total: CGFloat = 0
+        for row in rows[(at + 1)...] {
+            if heights[row] == nil, width > 0, let view = rowView(row) {
+                sizer.rootView = view
+                heights[row] = sizer.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
+                sizer.rootView = AnyView(EmptyView())
+                layout.invalidateLayout()
+            }
+            total += (heights[row] ?? TranscriptLayout.estimate) + TranscriptLayout.spacing
         }
-        return rows[(at + 1)...].reduce(0) { $0 + (heights[$1] ?? TranscriptLayout.estimate) + TranscriptLayout.spacing }
+        return total
     }
 
     private var viewport: CGFloat {
         collectionView.bounds.height - collectionView.adjustedContentInset.top - collectionView.adjustedContentInset.bottom
     }
 
-    /// What is below the reply is kept in view with it while it takes at most half the view.
+    /// What is below the reply is kept in view with it while it takes at most half the
+    /// view, unless it grew past that during this reply.
     private var withQueue: Bool {
-        if rows.contains(.streaming), !TranscriptScroll.queueFits(queue: belowReply, viewport: viewport) {
+        guard rows.contains(.streaming) else { return true }
+        let below = belowReply
+        if TranscriptScroll.latchesReplyEnd(belowGrewFrom: lastBelowReply, to: below, viewport: viewport, streaming: true) {
             followsReplyEnd = true
         }
-        return !followsReplyEnd || !rows.contains(.streaming)
+        lastBelowReply = below
+        return !followsReplyEnd && TranscriptScroll.queueFits(queue: below, viewport: viewport)
     }
 
     /// Where the end of what is followed is in the content: the reply's, when what is below
     /// it is too tall, else the transcript's.
-    private var targetEnd: CGFloat {
-        if !withQueue, rows.contains(.streaming) {
+    private func targetEnd(withQueue: Bool) -> CGFloat {
+        if !withQueue {
             return layout.frame(of: .streaming).maxY + TranscriptLayout.insets.bottom
         }
         return layout.collectionViewContentSize.height
     }
 
     /// How far the end of what is followed is below the view's bottom edge.
-    private var targetBelow: CGFloat {
-        targetEnd - (collectionView.contentOffset.y + collectionView.bounds.height - collectionView.adjustedContentInset.bottom)
+    private func targetBelow(withQueue: Bool) -> CGFloat {
+        targetEnd(withQueue: withQueue)
+            - (collectionView.contentOffset.y + collectionView.bounds.height - collectionView.adjustedContentInset.bottom)
     }
 
-    /// After each layout pass: while opening, the end; while followed, what is followed,
-    /// when the content grew or the view changed size since it was last placed.
+    private var targetBelow: CGFloat { targetBelow(withQueue: withQueue) }
+
+    /// After each layout pass: the end while opening or asked for; else, while followed,
+    /// what is followed, when the reply grew, something arrived or the view changed size.
     private func placeAfterLayout() {
         guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
+        if explicitEnd {
+            explicitEnd = false
+            showEnd()
+            return
+        }
         if opening {
             showEnd()
             return
         }
+        let withQueue = withQueue
         guard follows else { return }
-        let content = layout.collectionViewContentSize.height
-        guard placesEnd || content > placedContent + 0.5 || collectionView.bounds.size != placedBounds else { return }
-        placeTarget()
+        let size = collectionView.bounds.size
+        let resized = size != placedBounds
+        guard replyGrew || arrivedPending || resized else { return }
+        replyGrew = false
+        arrivedPending = false
+        if resized || TranscriptScroll.followsGrowth(targetBelow: targetBelow(withQueue: withQueue)) {
+            placeTarget(withQueue: withQueue)
+        }
     }
 
-    private func placeTarget() {
+    private func placeTarget(withQueue: Bool) {
         let view = collectionView!
-        placesEnd = false
         if withQueue {
             showEnd()
-        } else {
-            let top = -view.adjustedContentInset.top
-            let end = max(top, layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
-            let target = min(end, max(top, targetEnd + view.adjustedContentInset.bottom - view.bounds.height))
-            if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
+            return
         }
-        placedContent = layout.collectionViewContentSize.height
+        let top = -view.adjustedContentInset.top
+        let end = max(top, layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
+        let target = min(end, max(top, targetEnd(withQueue: false) + view.adjustedContentInset.bottom - view.bounds.height))
+        if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
         placedBounds = view.bounds.size
     }
 
@@ -400,7 +452,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let end = layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height
         let target = max(-view.adjustedContentInset.top, end)
         if abs(view.contentOffset.y - target) > 0.5 { view.contentOffset.y = target }
-        placedContent = layout.collectionViewContentSize.height
         placedBounds = view.bounds.size
     }
 
@@ -412,11 +463,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         collectionView.contentInset.bottom = shown ? CollectionTranscript.offerHeight : 0
     }
 
-    /// The transcript's end, by this transcript: the reader follows it from here.
+    /// The transcript's end, asked for by the reader: shown, and followed from here.
     private func showEndFromHere() {
         scroll.apply(.shownEnd)
+        opening = false
         offer(false)
-        placesEnd = true
+        explicitEnd = true
         collectionView.setNeedsLayout()
     }
 
@@ -445,6 +497,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         opening = false
         movedByReader = true
         gestureOffset = scrollView.contentOffset.y
+        gestureContent = layout.collectionViewContentSize.height
+        gestureBounds = scrollView.bounds.size
     }
 
     /// During a gesture, or the flick it started: a move that leaves the tail reads.
@@ -471,15 +525,23 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         scroll.apply(.readerSettled(atTail: false))
     }
 
-    /// The reader let go and the transcript stopped: at the tail they follow, and what grew
-    /// meanwhile is shown. A gesture that never left the tail keeps following.
+    /// The reader let go and the transcript stopped: at the tail they follow. What grew
+    /// during a gesture that never left the tail is shown; otherwise the place where the
+    /// finger let go is kept.
     private func readerLetGo() {
         guard movedByReader else { return }
         movedByReader = false
-        scroll.apply(.readerLetGo(atTail: TranscriptScroll.atTail(below: targetBelow)))
+        let wasFollowing = scroll.mode == .following
+        let withQueue = withQueue
+        scroll.apply(.readerLetGo(atTail: TranscriptScroll.atTail(below: targetBelow(withQueue: withQueue))))
+        placedBounds = collectionView.bounds.size
         guard scroll.mode == .following else { return }
         offer(false)
-        if ConversationTranscriptView.Seen.followMoves { placeTarget() }
+        let laidOut = layout.collectionViewContentSize.height != gestureContent || collectionView.bounds.size != gestureBounds
+        if TranscriptScroll.showsAfterLetGo(wasFollowing: wasFollowing, laidOutDuringGesture: laidOut),
+           ConversationTranscriptView.Seen.followMoves {
+            placeTarget(withQueue: withQueue)
+        }
     }
 }
 

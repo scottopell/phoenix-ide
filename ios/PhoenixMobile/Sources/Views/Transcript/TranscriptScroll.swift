@@ -62,6 +62,32 @@ struct TranscriptScroll: Equatable {
         viewport <= 0 || queue <= viewport / 2
     }
 
+    /// Whether what is below the reply, grown from `old` to `new`, makes the reply's end
+    /// what is followed for the rest of the reply: only when it grew past half the view. A
+    /// view that became smaller sets nothing, since it may become larger again.
+    static func latchesReplyEnd(belowGrewFrom old: CGFloat, to new: CGFloat, viewport: CGFloat, streaming: Bool) -> Bool {
+        streaming && new > old && !queueFits(queue: new, viewport: viewport)
+    }
+
+    /// Whether growth moves the view to what is followed: once its end has left the view
+    /// downwards. A reply grows into the space below it first.
+    static func followsGrowth(targetBelow: CGFloat) -> Bool {
+        targetBelow > 0
+    }
+
+    /// Whether letting go at the tail shows what is followed: only for a reader who was
+    /// still following as they let go, and only if something was laid out during it.
+    /// Otherwise the place where the finger let go is kept.
+    static func showsAfterLetGo(wasFollowing: Bool, laidOutDuringGesture: Bool) -> Bool {
+        wasFollowing && laidOutDuringGesture
+    }
+
+    /// Whether something arrived: a message, or a reply that started or ended. A follower
+    /// is shown it, a reader is offered it.
+    static func arrived(messagesBefore: Int, after: Int, replyBefore: Bool, replyAfter: Bool) -> Bool {
+        after > messagesBefore || replyBefore != replyAfter
+    }
+
     /// Whether an end this far below the view's bottom edge (negative: above it) is
     /// at the tail.
     static func atTail(below: CGFloat) -> Bool {
