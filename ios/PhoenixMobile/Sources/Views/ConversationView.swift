@@ -270,6 +270,8 @@ struct ConversationTranscriptView: View {
     @State private var seen = Seen()
     /// What the reader opened in the rows, kept while the transcript is shown.
     @State private var rowState = TranscriptRowState()
+    /// The streaming reply's parse.
+    @State private var replyStream = MarkdownStream()
 
     @MainActor
     final class Seen {
@@ -390,7 +392,7 @@ struct ConversationTranscriptView: View {
                     }
                     if !streamingText.isEmpty {
                         StreamingBubble(
-                            text: streamingText, requestID: streamingRequestId,
+                            text: streamingText, requestID: streamingRequestId, stream: replyStream,
                             queued: queuedIds.isEmpty && rows.below.isEmpty ? 0 : queueHeight + Self.spacing,
                             followsReplyEnd: followsReplyEnd,
                             target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
@@ -425,7 +427,7 @@ struct ConversationTranscriptView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
-                .environment(\.transcriptRowState, rowState)
+                .environment(rowState)
                 .background(TranscriptScrollFinder(bridge: seen.bridge))
             }
             // On the scroll view only: on the reader, it would name the control over it too.

@@ -37,7 +37,7 @@ final class ToolRawAccessibilityTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
-        window.rootViewController = UIHostingController(rootView: root.frame(width: 360))
+        window.rootViewController = UIHostingController(rootView: root.frame(width: 360).environment(TranscriptRowState()))
         window.isHidden = false
         self.window = window
         func elements(_ object: NSObject) -> [NSObject] {

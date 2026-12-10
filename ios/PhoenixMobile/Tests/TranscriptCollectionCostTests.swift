@@ -123,7 +123,7 @@ final class TranscriptCollectionCostTests: XCTestCase {
     private func warmUp(_ messages: [Message]) {
         let host = UIHostingController(rootView: VStack {
             ForEach(messages.suffix(6), id: \.message_id) { MessageView(message: $0, toolIndex: [:]) }
-        }.frame(width: 366))
+        }.frame(width: 366).environment(TranscriptRowState()))
         host.view.frame = CGRect(x: 0, y: 0, width: 390, height: 4000)
         host.view.layoutIfNeeded()
         _ = host.sizeThatFits(in: CGSize(width: 366, height: CGFloat.greatestFiniteMagnitude))

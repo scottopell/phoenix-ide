@@ -569,7 +569,7 @@ private struct ProductHistoryView: View {
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in
                                 MessageView(message: message)
-                                    .environment(\.transcriptRowState, rowState)
+                                    .environment(rowState)
                             }
                             if let handoff = segment.handoff {
                                 ProductHistoryHandoffView(handoff: handoff)

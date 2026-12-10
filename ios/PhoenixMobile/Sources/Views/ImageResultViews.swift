@@ -46,7 +46,7 @@ struct ImageResultCard: View {
     let caption: String
     /// The result's text, such as where a screenshot was saved: kept, and copyable.
     var detail = ""
-    @State private var shown: ShownImage?
+    @RowLocal private var shown: ShownImage? = nil
 
     static let thumbnailHeight: CGFloat = 160
 

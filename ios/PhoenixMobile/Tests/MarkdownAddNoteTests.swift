@@ -47,6 +47,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         let view = root
             .environment(\.markdownAddNote, addNote)
             .environment(\.markdownAnnotationMarks, marks)
+            .environment(TranscriptRowState())
             .frame(width: 360)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -122,7 +123,7 @@ final class MarkdownAddNoteTests: XCTestCase {
 
     /// Text that still streams is not yet a message.
     func testStreamingTextOffersNoNote() throws {
-        let views = try drawn(StreamingBubble(text: "Hello **world**, still coming.", requestID: "r-1")) { _ in }
+        let views = try drawn(StreamingBubble(text: "Hello **world**, still coming.", requestID: "r-1", stream: MarkdownStream())) { _ in }
         let view = try XCTUnwrap(views.first)
         XCTAssertTrue(view.accessibilityCustomActions?.isEmpty ?? true)
         XCTAssertNil(view.delegate?.textView?(view, editMenuForTextIn: NSRange(location: 0, length: 5), suggestedActions: []))

@@ -163,7 +163,7 @@ extension MarkdownTable {
 /// Selection stays within a cell, so the whole table has its own copy control.
 private struct CopyTableButton: View {
     let table: MarkdownTable
-    @State private var copied = false
+    @RowLocal private var copied = false
 
     var body: some View {
         Button {
