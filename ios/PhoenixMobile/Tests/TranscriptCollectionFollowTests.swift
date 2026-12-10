@@ -24,11 +24,12 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         var view: UICollectionView { controller.collectionView }
         var messages: [Message]
         var reply = ""
+        var request = "r"
         var start: Int64?
 
         func update() {
             controller.update(
-                messages: messages, toolIndex: [:], streamingText: reply, streamingRequestId: reply.isEmpty ? nil : "r",
+                messages: messages, toolIndex: [:], streamingText: reply, streamingRequestId: reply.isEmpty ? nil : request,
                 environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), streamStartSequence: start)
         }
 
@@ -233,5 +234,86 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         // Followed as it is drawn, not later when something else happens to follow.
         XCTAssertTrue(turnMainRunLoop(atMost: 5) { transcript.atEnd },
                       "the parse that landed later is followed: offset \(transcript.view.contentOffset.y), end \(transcript.endOffset)")
+    }
+
+    /// Turns until the content's height has held for ten turns: the rows are sized.
+    private func untilSized(_ transcript: Transcript) {
+        var last = transcript.view.contentSize.height
+        var still = 0
+        turnMainRunLoop {
+            let now = transcript.view.contentSize.height
+            still = abs(now - last) < 0.5 ? still + 1 : 0
+            last = now
+            return still >= 10
+        }
+    }
+
+    /// "New messages" shows the end of a long message that arrived off screen, once its
+    /// row is sized, not where its estimate ended.
+    func testNewMessagesShowsTheEndOfALongMessage() throws {
+        var transcript = try transcript()
+        drag(transcript, by: 1_500)
+        transcript.messages.append(Self.message(100, String(repeating: "A long message that wraps onto many lines. ", count: 60)))
+        transcript.reply = ""
+        transcript.update()
+        XCTAssertTrue(transcript.controller.follow.offersNew)
+        transcript.controller.follow.showNew()
+        untilSized(transcript)
+        XCTAssertTrue(turnMainRunLoop(atMost: 5) { transcript.atEnd },
+                      "the end: offset \(transcript.view.contentOffset.y), end \(transcript.endOffset)")
+    }
+
+    /// Pulled past the bottom and let go: a bounce, not the reader leaving the tail.
+    func testPullingPastTheBottomKeepsFollowing() throws {
+        let transcript = try transcript()
+        drag(transcript, by: -150)
+        XCTAssertEqual(transcript.controller.scroll.mode, .following)
+    }
+
+    /// A parse that left the reply's height as it was, then a disclosure the reader opens:
+    /// the opening moves nothing.
+    func testADisclosureOpenedAfterAParseMovesNothing() throws {
+        let body = String(repeating: "A long body that is hidden at first. ", count: 30)
+        let source = "Start.\n\n<details><summary>S</summary>\n\n\(body)\n\n</details>"
+        var transcript = try transcript(reply: source)
+        grow(&transcript)
+        untilSized(transcript)
+        // The same height: a few letters on the last line.
+        transcript.reply += " ok"
+        transcript.update()
+        untilSized(transcript)
+        drag(transcript, by: 60)
+        let place = transcript.view.contentOffset.y
+        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(transcript.reply))
+        guard let summary = content.rows.first(where: { if case .summary = $0.kind { true } else { false } }) else {
+            return XCTFail("a summary")
+        }
+        let key = MarkdownExpansion.key(summary, messageID: MarkdownExpansion.streamingID(transcript.request))
+        MarkdownExpansion.shared.set(key, open: true)
+        defer { MarkdownExpansion.shared.set(key, open: false) }
+        untilSized(transcript)
+        XCTAssertEqual(transcript.view.contentOffset.y, place, accuracy: 2, "the opening moved nothing")
+    }
+
+    /// Another reply ends what the one before latched: a short message below the new
+    /// reply is kept in view with it.
+    func testAnotherReplyStartsOverWithWhatIsBelowIt() throws {
+        var transcript = try transcript()
+        transcript.start = Int64(transcript.messages.count)
+        transcript.messages += (200..<215).map { Self.message($0) }
+        transcript.update()
+        drag(transcript, by: 0)
+        grow(&transcript, lines: 6)
+        XCTAssertTrue(turnMainRunLoop { !transcript.atEnd }, "the first reply's end is followed, above what is below it")
+        // The next reply, straight after: what arrived is above it now, and one short
+        // message arrives below it.
+        transcript.request = "r2"
+        transcript.reply = "The next reply."
+        transcript.start = Int64(transcript.messages.count + 1)
+        transcript.messages.append(Self.message(300, "short"))
+        transcript.update()
+        for _ in 0..<3 { grow(&transcript, lines: 2) }
+        untilSized(transcript)
+        XCTAssertTrue(turnMainRunLoop(atMost: 5) { transcript.atEnd }, "the short message below is in view")
     }
 }
