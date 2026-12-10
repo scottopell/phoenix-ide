@@ -6,6 +6,7 @@ import UIKit
 enum TranscriptContainer {
     static let key = "transcript.container"
     static let collection = "collection"
+    static let stack = "stack"
 
     static var usesCollection: Bool {
         UserDefaults.standard.string(forKey: key) == collection
