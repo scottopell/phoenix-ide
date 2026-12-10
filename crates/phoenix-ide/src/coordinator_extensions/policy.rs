@@ -87,8 +87,22 @@ impl ExtensionSnapshot {
     }
 
     /// Read both scopes. A scope that fails any trust check is dropped whole.
+    /// Every diagnostic is logged at warn level.
     #[must_use]
     pub fn load(roots: &ExtensionRoots, trust: &PathTrust) -> Self {
+        Self::load_logging(roots, trust, |line| {
+            tracing::warn!("Coordinator extensions: {line}");
+        })
+    }
+
+    /// [`Self::load`] with the diagnostic sink supplied, so the exact text
+    /// that would be logged can be observed deterministically.
+    #[must_use]
+    pub fn load_logging(
+        roots: &ExtensionRoots,
+        trust: &PathTrust,
+        mut log: impl FnMut(&str),
+    ) -> Self {
         let mut snapshot = Self::default();
         let mut loaded = Vec::new();
         for (scope, root) in [
@@ -106,7 +120,7 @@ impl ExtensionSnapshot {
         }
         snapshot.merge(&loaded);
         for line in &snapshot.diagnostics {
-            tracing::warn!("Coordinator extensions: {line}");
+            log(line);
         }
         snapshot
     }

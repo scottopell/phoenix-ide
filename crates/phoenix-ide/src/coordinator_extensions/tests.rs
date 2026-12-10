@@ -1030,26 +1030,6 @@ fn new_manager(
     )
 }
 
-#[derive(Clone, Default)]
-struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
-
-impl std::io::Write for LogCapture {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buf);
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
-    type Writer = Self;
-    fn make_writer(&'a self) -> Self::Writer {
-        self.clone()
-    }
-}
-
 const SECRET: &str = "sk-live-TOPSECRET-0123456789";
 
 #[test]
@@ -1077,20 +1057,17 @@ fn parse_errors_never_echo_file_content_into_diagnostics_or_logs() {
     for content in cases {
         let f = Fixture::new();
         f.policy_file(&f.user, &content);
-        let logs = LogCapture::default();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(logs.clone())
-            .with_max_level(tracing::Level::TRACE)
-            .with_ansi(false)
-            .finish();
-        let snapshot = tracing::subscriber::with_default(subscriber, || f.snapshot());
+        let mut logged = Vec::new();
+        let snapshot = ExtensionSnapshot::load_logging(&f.roots(), &f.trust(), |line| {
+            logged.push(line.to_string());
+        });
         let rendered = format!("{:?}", snapshot.diagnostics());
         assert!(rendered.contains("user scope ignored"), "{rendered}");
         assert!(
             rendered.contains("coordinator-extensions.toml: invalid TOML"),
             "{rendered}"
         );
-        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let captured = logged.join("\n");
         assert!(
             captured.contains("user scope ignored"),
             "warning is logged: {captured}"
