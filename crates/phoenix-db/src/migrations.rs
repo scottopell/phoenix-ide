@@ -1075,6 +1075,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "mcp_oauth_loopback_registrations",
         sql: include_str!("migrations/mcp_oauth_loopback_registrations.sql"),
     },
+    Migration {
+        version: 205,
+        name: "task_proposal_decisions",
+        sql: include_str!("migrations/task_proposal_decisions.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17289,6 +17294,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (205, "task_proposal_decisions"),
         (204, "mcp_oauth_loopback_registrations"),
         (203, "federated_watch_wait_events"),
         (202, "subagent_successor_parent_access"),

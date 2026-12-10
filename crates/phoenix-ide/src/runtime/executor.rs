@@ -186,6 +186,7 @@ enum AuthoritativeEffect {
         priority: crate::task_source::Priority,
         plan: String,
         reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
+        approved_by: Option<phoenix_core::domain::task_approval::TaskDecisionSource>,
     },
     ResolveTask {
         system_message: String,
@@ -390,12 +391,14 @@ impl ClassifiedEffect {
                 priority,
                 plan,
                 reviewed_proposal,
+                approved_by,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::ApproveTask {
                 task_file,
                 title,
                 priority,
                 plan,
                 reviewed_proposal,
+                approved_by,
             })),
             Effect::ResolveTask {
                 system_message,
@@ -9830,6 +9833,7 @@ where
                 priority,
                 plan,
                 reviewed_proposal,
+                approved_by,
             } => {
                 let approved_state = self
                     .proposed_approval_state
@@ -9842,6 +9846,7 @@ where
                         priority,
                         plan,
                         reviewed_proposal,
+                        approved_by,
                     },
                     approved_state,
                     admitted,
@@ -13728,9 +13733,10 @@ where
             title,
             priority,
             plan,
+            approved_by,
             ..
         } = approval;
-        let message = self.approved_plan_message(&title, priority, &plan);
+        let message = self.approved_plan_message(&title, priority, &plan, approved_by.as_ref());
         let state_updated_at = phoenix_time::utc_now();
         let establishment = match self
             .storage
@@ -13791,16 +13797,28 @@ where
         title: &str,
         priority: crate::task_source::Priority,
         plan: &str,
+        approved_by: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
     ) -> crate::db::Message {
+        let approver = if approved_by.is_some() {
+            " by a Coordinator, not the user,"
+        } else {
+            ""
+        };
         let approval_msg = format!(
-            "Task approved in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
+            "Task approved{approver} in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
             self.context.filesystem_root().display(),
         );
-        let msg_id = uuid::Uuid::new_v4().to_string();
+        let msg_id = approved_by.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |source| source.message_id().to_owned(),
+        );
         let content = MessageContent::User(crate::db::UserContent::meta(&approval_msg));
         let seq = self.broadcast_tx.next_seq();
         crate::db::Message {
-            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            origin: approved_by.map_or(
+                phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                |source| source.origin().clone(),
+            ),
             message_id: msg_id,
             conversation_id: self.context.conversation_id.clone(),
             sequence_id: seq,
@@ -13934,6 +13952,7 @@ where
             priority,
             plan,
             reviewed_proposal,
+            approved_by: _,
         } = approval;
         self.install_live_state(
             ConvState::AwaitingTaskApproval {
@@ -13971,6 +13990,7 @@ struct TaskApprovalInput {
     priority: crate::task_source::Priority,
     plan: String,
     reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
+    approved_by: Option<phoenix_core::domain::task_approval::TaskDecisionSource>,
 }
 
 #[derive(Debug)]
@@ -22262,6 +22282,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Detached checkpoint".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22333,6 +22354,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22441,6 +22463,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22493,6 +22516,7 @@ mod approved_explore_follow_up_tests {
         let error = runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22547,6 +22571,7 @@ mod approved_explore_follow_up_tests {
         let error = runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22577,6 +22602,7 @@ mod approved_explore_follow_up_tests {
         recovered
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22626,6 +22652,7 @@ mod approved_explore_follow_up_tests {
         let error = runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22682,6 +22709,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,

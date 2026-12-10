@@ -223,6 +223,10 @@ impl SendChatApplicationService {
         &self.db
     }
 
+    pub(crate) fn runtime(&self) -> &Arc<RuntimeManager> {
+        &self.runtime
+    }
+
     /// Re-runnable Close (ADR-300) requested by the transcript running a tool call.
     pub(crate) async fn close_product_conversation(
         &self,

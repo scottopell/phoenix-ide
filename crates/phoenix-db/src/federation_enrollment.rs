@@ -782,3 +782,14 @@ mod tests {
         .is_err());
     }
 }
+
+impl crate::Database {
+    /// Read-only proof that the caller's enrollment is still active.
+    pub async fn require_active_federation_send_authority(
+        &self,
+        authority: &FederationSendAuthority,
+    ) -> DbResult<()> {
+        let mut tx = self.pool().begin().await?;
+        require_federation_send_authority_tx(&mut tx, authority).await
+    }
+}

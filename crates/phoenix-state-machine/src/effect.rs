@@ -250,6 +250,8 @@ pub enum Effect {
         priority: phoenix_core::task_source::Priority,
         plan: String,
         reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
+        /// `Some` when a Coordinator, not the user, decided.
+        approved_by: Option<phoenix_core::domain::task_approval::TaskDecisionSource>,
     },
     /// Task completed or abandoned: finalize conversation state, mode, and cwd.
     /// Executor calls `finalize_conversation`, injects system message, broadcasts SSE.

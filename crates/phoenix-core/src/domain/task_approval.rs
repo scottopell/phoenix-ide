@@ -64,6 +64,115 @@ impl ReviewedProposal {
     }
 }
 
+/// The occurrence and exact body a Coordinator inspected before deciding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProposalGuard {
+    pub occurrence: ProposalOccurrence,
+    pub body_sha256: String,
+}
+
+impl ProposalGuard {
+    /// Pending state without a captured proposal never matches: a legacy row
+    /// stays inspect-only and is never decided by inference.
+    #[must_use]
+    pub fn matches(&self, pending: Option<&ReviewedProposal>) -> bool {
+        pending.is_some_and(|pending| {
+            pending.occurrence == self.occurrence && pending.body_sha256 == self.body_sha256
+        })
+    }
+}
+
+/// Server-assigned identity and attribution of a decision made by a
+/// Coordinator, never by the user.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskDecisionSource {
+    message_id: String,
+    origin: crate::domain::db_schema::InputOrigin,
+}
+
+impl TaskDecisionSource {
+    /// Only a conversation-originated input can carry a delegated decision.
+    #[must_use]
+    pub fn new(message_id: String, origin: crate::domain::db_schema::InputOrigin) -> Option<Self> {
+        use crate::domain::db_schema::InputOrigin;
+        let delegated = matches!(
+            origin,
+            InputOrigin::InternalConversation { .. } | InputOrigin::RemoteCoordinator { .. }
+        );
+        (delegated && !message_id.trim().is_empty()).then_some(Self { message_id, origin })
+    }
+
+    #[must_use]
+    pub fn message_id(&self) -> &str {
+        &self.message_id
+    }
+
+    #[must_use]
+    pub fn origin(&self) -> &crate::domain::db_schema::InputOrigin {
+        &self.origin
+    }
+}
+
+/// The closed set of decisions a Coordinator may make on a pending proposal.
+/// Placement is always the current conversation; compaction handoff stays a
+/// human choice.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum DelegatedChoice {
+    Approve,
+    Reject,
+    RequestChanges { feedback: String },
+}
+
+impl DelegatedChoice {
+    #[must_use]
+    pub fn kind(&self) -> DecisionKind {
+        match self {
+            Self::Approve => DecisionKind::Approve,
+            Self::Reject => DecisionKind::Reject,
+            Self::RequestChanges { .. } => DecisionKind::RequestChanges,
+        }
+    }
+}
+
+/// The decision without its payload, as persisted in the receipt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionKind {
+    Approve,
+    Reject,
+    RequestChanges,
+}
+
+impl DecisionKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::RequestChanges => "request_changes",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(label: &str) -> Option<Self> {
+        match label {
+            "approve" => Some(Self::Approve),
+            "reject" => Some(Self::Reject),
+            "request_changes" => Some(Self::RequestChanges),
+            _ => None,
+        }
+    }
+}
+
+/// A Coordinator decision bound to the exact proposal it inspected.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DelegatedTaskDecision {
+    pub guard: ProposalGuard,
+    pub source: TaskDecisionSource,
+    pub choice: DelegatedChoice,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

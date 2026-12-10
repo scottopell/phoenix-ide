@@ -847,6 +847,18 @@ pub(crate) fn create_router_with_inventory(
             "/api/federation/peer/resolve-reference",
             post(super::federation::resolve_reference)
                 .layer(DefaultBodyLimit::max(MAX_REMOTE_QUERY_REQUEST_BODY_BYTES)),
+        )
+        .route(
+            super::federation::task_proposals::INSPECT_ROUTE,
+            post(super::federation::task_proposals::inspect).layer(DefaultBodyLimit::max(
+                super::federation::task_proposals::INSPECT_REQUEST_BYTES,
+            )),
+        )
+        .route(
+            super::federation::task_proposals::DECIDE_ROUTE,
+            post(super::federation::task_proposals::decide).layer(DefaultBodyLimit::max(
+                super::federation::task_proposals::DECIDE_REQUEST_BYTES,
+            )),
         );
     let (peer_router, peer_layer) = peer_router.into_parts();
     let peer_router = peer_router.layer(middleware::from_fn_with_state(

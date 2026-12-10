@@ -27,6 +27,7 @@ use super::state::{
 use super::{ConvContext, ConvState, Effect, Event};
 use phoenix_core::domain::conversation_goal::ToolRoundResult;
 use phoenix_core::domain::db_schema::{AskReference, ErrorKind, ToolResult, UsageData};
+use phoenix_core::domain::task_approval::DelegatedChoice;
 use phoenix_core::domain::llm_error_kind::LlmAttemptReason;
 use phoenix_core::domain::mode_context::ModeContext;
 use phoenix_core::domain::retry_policy::{
@@ -2780,6 +2781,69 @@ fn creation_provisioned_transition(
     Ok(result)
 }
 
+fn task_rejected_result(
+    source: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
+) -> ParentTransitionResult {
+    let (text, message_id) = source.map_or_else(
+        || ("Task rejected.", uuid::Uuid::new_v4().to_string()),
+        |source| {
+            (
+                "Task rejected by a Coordinator.",
+                source.message_id().to_owned(),
+            )
+        },
+    );
+    ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
+        .with_effect(Effect::PersistMessage {
+            content: phoenix_core::domain::db_schema::MessageContent::system(text),
+            display_data: None,
+            usage_data: None,
+            message_id,
+            idempotent: false,
+        })
+        .with_effect(Effect::PersistState)
+        .with_effect(Effect::notify_state_change())
+        .with_effect(Effect::notify_agent_done())
+}
+
+fn task_feedback_result(
+    annotations: &str,
+    source: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
+) -> ParentTransitionResult {
+    let (notice, origin, feedback_id) = match source {
+        None => (
+            "Plan not approved. The user provided feedback below. \
+             You must call propose_task again with a revised plan \
+             that addresses their feedback.",
+            phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            uuid::Uuid::new_v4().to_string(),
+        ),
+        Some(source) => (
+            "Plan not approved. A Coordinator, not the user, provided feedback below. \
+             You must call propose_task again with a revised plan \
+             that addresses their feedback.",
+            source.origin().clone(),
+            source.message_id().to_owned(),
+        ),
+    };
+    ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting { attempt: 1 }))
+        .with_effect(Effect::PersistMessage {
+            content: phoenix_core::domain::db_schema::MessageContent::system(notice),
+            display_data: None,
+            usage_data: None,
+            message_id: uuid::Uuid::new_v4().to_string(),
+            idempotent: false,
+        })
+        .with_effect(Effect::PersistUserInputMessage {
+            origin,
+            content: phoenix_core::domain::db_schema::MessageContent::user(annotations),
+            message_id: feedback_id,
+        })
+        .with_effect(Effect::PersistState)
+        .with_effect(Effect::notify_state_change())
+        .with_effect(Effect::RequestLlm)
+}
+
 /// Parent transition function. Handles parent-only states and events, delegates
 /// core state + core event combinations to `transition_core`.
 ///
@@ -2835,6 +2899,7 @@ pub fn transition_parent(
                     priority: *priority,
                     plan: plan.clone(),
                     reviewed_proposal: reviewed_proposal.clone(),
+                    approved_by: None,
                 })
                 .with_effect(Effect::notify_state_change())
                 .with_effect(Effect::RequestLlm),
@@ -2869,6 +2934,7 @@ pub fn transition_parent(
                     priority: *priority,
                     plan: plan.clone(),
                     reviewed_proposal: reviewed_proposal.clone(),
+                    approved_by: None,
                 })
                 .with_effect(Effect::notify_state_change())
                 .with_effect(Effect::RequestContinuation { request }),
@@ -2880,28 +2946,7 @@ pub fn transition_parent(
             ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
                 outcome: TaskApprovalOutcome::FeedbackProvided { annotations },
             }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting { attempt: 1 }))
-                .with_effect(Effect::PersistMessage {
-                    content: phoenix_core::domain::db_schema::MessageContent::system(
-                        "Plan not approved. The user provided feedback below. \
-                         You must call propose_task again with a revised plan \
-                         that addresses their feedback.",
-                    ),
-                    display_data: None,
-                    usage_data: None,
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    idempotent: false,
-                })
-                .with_effect(Effect::PersistUserInputMessage {
-                    origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
-                    content: phoenix_core::domain::db_schema::MessageContent::user(annotations),
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                })
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::notify_state_change())
-                .with_effect(Effect::RequestLlm),
-        ),
+        ) => Ok(task_feedback_result(&annotations, None)),
 
         (
             ParentState::AwaitingTaskApproval { .. },
@@ -2909,21 +2954,46 @@ pub fn transition_parent(
                 outcome: TaskApprovalOutcome::Rejected,
             })
             | ParentEvent::Core(CoreEvent::UserCancel { .. }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
-                .with_effect(Effect::PersistMessage {
-                    content: phoenix_core::domain::db_schema::MessageContent::system(
-                        "Task rejected.",
-                    ),
-                    display_data: None,
-                    usage_data: None,
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    idempotent: false,
+        ) => Ok(task_rejected_result(None)),
+
+        (
+            ParentState::AwaitingTaskApproval {
+                task_file,
+                title,
+                priority,
+                plan,
+                reviewed_proposal,
+            },
+            ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Delegated(decision),
+            }),
+        ) => {
+            if !decision.guard.matches(reviewed_proposal.as_ref()) {
+                return Err(TransitionError::InvalidTransition {
+                    state: "AwaitingTaskApproval",
+                    event: "stale task proposal occurrence",
+                });
+            }
+            Ok(match &decision.choice {
+                DelegatedChoice::Approve => ParentTransitionResult::new(ParentState::Core(
+                    CoreState::LlmRequesting { attempt: 1 },
+                ))
+                .with_effect(Effect::ApproveTask {
+                    task_file: task_file.clone(),
+                    title: title.clone(),
+                    priority: *priority,
+                    plan: plan.clone(),
+                    reviewed_proposal: reviewed_proposal.clone(),
+                    approved_by: Some(decision.source.clone()),
                 })
-                .with_effect(Effect::PersistState)
                 .with_effect(Effect::notify_state_change())
-                .with_effect(Effect::notify_agent_done()),
-        ),
+                .with_effect(Effect::RequestLlm),
+                DelegatedChoice::Reject => task_rejected_result(Some(&decision.source)),
+                DelegatedChoice::RequestChanges { feedback } => {
+                    task_feedback_result(feedback, Some(&decision.source))
+                }
+            })
+        }
 
         (
             ParentState::AwaitingUserResponse { .. },
@@ -3971,6 +4041,17 @@ pub fn transition_parent(
                 | CoreEvent::ContinuationFailed { .. },
             ),
         ) => Ok(ParentTransitionResult::new(state.clone())),
+
+        // A delegated decision names an occurrence; it is never silently absorbed.
+        (
+            state,
+            ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Delegated(_),
+            }),
+        ) => Err(TransitionError::InvalidTransition {
+            state: state.variant_name(),
+            event: "task proposal is no longer pending",
+        }),
 
         // Stale TaskApprovalDecided
         (state, ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided { .. })) => {

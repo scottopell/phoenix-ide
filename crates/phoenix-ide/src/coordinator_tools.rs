@@ -8,6 +8,7 @@ mod authority;
 pub(crate) mod close_conversation;
 mod goals;
 pub(crate) mod instance;
+mod task_proposal;
 mod tracking;
 mod user_questions;
 
@@ -468,6 +469,16 @@ pub(crate) fn tools(
     tools.push(Arc::new(ListWatchedConversations {
         federation,
         db: watch_db,
+        peer_db: db.clone(),
+    }));
+    tools.push(instance::RouteTool::boxed(task_proposal::InspectTaskProposal {
+        federation,
+        service: close_retry.clone(),
+        peer_db: db.clone(),
+    }));
+    tools.push(instance::RouteTool::boxed(task_proposal::DecideTaskProposal {
+        federation,
+        service: close_retry.clone(),
         peer_db: db.clone(),
     }));
     tools.push(Arc::new(close_conversation::CloseConversation(Arc::clone(

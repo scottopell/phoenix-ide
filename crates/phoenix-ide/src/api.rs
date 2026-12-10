@@ -22,7 +22,7 @@ pub(crate) use goal_commands::GoalCommandService;
 pub(crate) use product_conversations::list_hub;
 pub(crate) mod handlers;
 mod installation_ownership;
-mod lifecycle_handlers;
+pub(crate) mod lifecycle_handlers;
 mod local_reveal;
 pub(crate) mod pr_monitoring;
 mod process_sample;

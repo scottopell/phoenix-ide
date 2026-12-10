@@ -62,6 +62,11 @@ mod product_creation;
 mod provider_replay;
 mod question_resolutions;
 pub use question_resolutions::{QuestionSettlementInput, QuestionSettlementOutcome};
+
+mod task_proposal_decisions;
+pub use task_proposal_decisions::{
+    TaskDecisionClaim, TaskDecisionClaimOutcome, TaskDecisionReceipt, TaskDecisionSourceKey,
+};
 mod responses_replay;
 mod tool_availability;
 mod tool_discovery;
