@@ -285,10 +285,15 @@ struct AgentBubble: ViewModifier {
 /// expandable to the full input.
 struct GenericToolUseCard: View {
     let block: JSONValue
+    /// A tool the app does not know: badged, so it is not taken for one drawn on purpose.
+    var unknown: ToolIdentity?
     @State private var expanded = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let unknown {
+                UnknownToolBadge(identity: unknown)
+            }
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
             } label: {
@@ -346,10 +351,19 @@ struct GenericToolUseCard: View {
 /// line + collapsible output, error-tinted on failure.
 struct GenericToolResultCard: View {
     let content: JSONValue
+    /// The result of a tool the app does not know: badged as its call is.
+    var unknown: ToolIdentity?
     @State private var expanded = false
+
+    /// At most this much of a result is laid out: the whole is copied.
+    /// As much as the raw view lays out (`ToolRaw.shownCharacters`).
+    static let shownCharacters = ToolRaw.shownCharacters
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
+            if let unknown {
+                UnknownToolBadge(identity: unknown)
+            }
             Button {
                 withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
             } label: {
@@ -377,12 +391,22 @@ struct GenericToolResultCard: View {
                 ImageStrip(images: images)
             }
             if expanded {
+                let shown = Self.shown(output)
                 ScrollView([.horizontal, .vertical]) {
-                    Text(output.isEmpty ? "(no output)" : output)
+                    Text(output.isEmpty ? "(no output)" : shown.text)
                         .font(.caption.monospaced())
                         .textSelection(.enabled)
                 }
                 .frame(maxHeight: 300)
+                if let total = shown.total {
+                    HStack(spacing: 4) {
+                        Text("Showing the first \(Self.shownCharacters.formatted()) of \(total.formatted()) characters.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        Spacer(minLength: 0)
+                        ToolCopyButton(label: "Copy the whole result", text: output)
+                    }
+                }
             }
         }
         .padding(8)
@@ -404,6 +428,12 @@ struct GenericToolResultCard: View {
 
     private var firstLine: String {
         output.split(separator: "\n", maxSplits: 1).first.map(String.init) ?? ""
+    }
+
+    /// The part of `output` to lay out, and its whole length when that is not all of it.
+    static func shown(_ output: String) -> (text: String, total: Int?) {
+        guard output.count > shownCharacters else { return (output, nil) }
+        return (String(output.prefix(shownCharacters)), output.count)
     }
 }
 

@@ -1164,6 +1164,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case subAgents = "subagents"
         case terminal
         case machineInputs = "machine-inputs"
+        case unknownTool = "unknown-tool"
     }
 }
 

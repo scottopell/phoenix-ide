@@ -98,6 +98,7 @@ struct FixtureScenario: Identifiable {
         case subAgents = "subagents"
         case terminal
         case machineInputs = "machine-inputs"
+        case unknownTool = "unknown-tool"
     }
 
     enum Payload {
@@ -144,6 +145,7 @@ struct FixtureScenario: Identifiable {
         .subAgentsScenario,
         .terminalScenario,
         .machineInputsScenario,
+        .unknownToolScenario,
         .offlineScenario,
         .cachedScenario,
         .readOnlyScenario,
