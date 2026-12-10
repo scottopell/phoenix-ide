@@ -73,8 +73,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The reply's parse drawn when the view was last placed, or the reader let go: the
     /// reply grew by its own text when a later parse is drawn.
     private var replyParses = 0
-    /// The text size changed: rows are sized again, and what is followed placed again.
+    /// The text size changed: rows are sized again over the next passes, and what is
+    /// followed is placed after each until the content's height settles.
     private var restyled = false
+    private var restyledContent: CGFloat = -1
     private var messageCount = 0
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
@@ -273,6 +275,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func textSizeChanged() {
         heights = [:]
         restyled = true
+        restyledContent = -1
         layout.invalidateLayout()
         collectionView.setNeedsLayout()
     }
@@ -461,6 +464,11 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let withQueue = withQueue
         guard follows else { return }
         let size = collectionView.bounds.size
+        if restyled {
+            let content = layout.collectionViewContentSize.height
+            if abs(content - restyledContent) < 0.5 { restyled = false }
+            restyledContent = content
+        }
         let resized = size != placedBounds || restyled
         guard replyGrew || arrivedPending || resized else { return }
         replyGrew = false
@@ -493,7 +501,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func placed() {
         placedBounds = collectionView.bounds.size
         replyParses = streaming.stream.parseCount
-        restyled = false
     }
 
     private func showEnd() {
