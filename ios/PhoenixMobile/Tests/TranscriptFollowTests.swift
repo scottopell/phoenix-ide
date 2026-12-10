@@ -70,7 +70,12 @@ class TranscriptFollowTests: XCTestCase {
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
         // On screen only: a container may size rows in views it keeps hidden.
         func shown(_ view: UIView) -> Bool {
-            sequence(first: view, next: \.superview).allSatisfy { !$0.isHidden && $0.alpha > 0 }
+            var next: UIView? = view
+            while let each = next {
+                if each.isHidden || each.alpha == 0 { return false }
+                next = each.superview
+            }
+            return true
         }
         let text = all(view).compactMap { $0 as? UITextView }.first {
             $0.window != nil && shown($0) && ($0.text.hasPrefix("Start.") || $0.text.hasPrefix("The first words"))
