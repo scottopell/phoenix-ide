@@ -539,6 +539,8 @@ private struct ProductHistoryView: View {
     @State private var cached: CachedProductHistory?
     @State private var error: ProductHistoryLoadError?
     @State private var onlineRefreshSucceeded = false
+    /// What the reader opened in the history's rows.
+    @State private var rowState = TranscriptRowState()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -567,6 +569,7 @@ private struct ProductHistoryView: View {
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in
                                 MessageView(message: message)
+                                    .environment(\.transcriptRowState, rowState)
                             }
                             if let handoff = segment.handoff {
                                 ProductHistoryHandoffView(handoff: handoff)

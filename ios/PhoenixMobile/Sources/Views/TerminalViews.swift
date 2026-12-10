@@ -191,7 +191,7 @@ struct TerminalOutputBlock: View {
     let text: String
     var isError = false
     var truncated = false
-    @State private var expanded = false
+    @RowOpen("output") private var expanded: Bool
 
     static let collapsedLines = 8
 
@@ -235,7 +235,7 @@ private struct TerminalHeader: View {
     let title: String
     let outcome: String
     let outcomeColor: Color
-    @State private var expanded = false
+    @RowOpen("header") private var expanded: Bool
 
     var body: some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -273,7 +273,7 @@ private struct TerminalCallInput: View {
 /// A `tmux` call: `tmux <args>`.
 struct TmuxUseCard: View {
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("tmuxUse") private var expanded: Bool
 
     var body: some View {
         let args = block["input"]?["args"]?.arrayValue?.compactMap(\.stringValue) ?? []
@@ -294,7 +294,7 @@ struct TmuxUseCard: View {
 /// A `tmux_run` call: the command, and the window it runs in when named.
 struct TmuxRunUseCard: View {
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("tmuxRunUse") private var expanded: Bool
 
     var body: some View {
         let input = block["input"]
@@ -334,7 +334,7 @@ struct TmuxResultCard: View {
                 TerminalOutputBlock(text: stdout, truncated: result.truncated && stderr.isEmpty)
             }
             if !stderr.isEmpty {
-                TerminalOutputBlock(text: stderr, isError: true, truncated: result.truncated)
+                TerminalOutputBlock(text: stderr, isError: true, truncated: result.truncated).rowScope("stderr")
             }
             if stdout.isEmpty && stderr.isEmpty {
                 Text("No output")
@@ -369,7 +369,7 @@ struct TmuxRunResultCard: View {
                 TerminalOutputBlock(text: stdout, truncated: truncated && stderr.isEmpty)
             }
             if !stderr.isEmpty {
-                TerminalOutputBlock(text: stderr, isError: true, truncated: truncated)
+                TerminalOutputBlock(text: stderr, isError: true, truncated: truncated).rowScope("stderr")
             }
             if stdout.isEmpty && stderr.isEmpty {
                 Text("No output yet")
@@ -410,7 +410,7 @@ struct TerminalCommandsCard: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(Array(records.enumerated()), id: \.offset) { _, record in
+            ForEach(Array(records.enumerated()), id: \.offset) { offset, record in
                 VStack(alignment: .leading, spacing: 4) {
                     let code = record.exit_code
                     TerminalHeader(
@@ -426,6 +426,7 @@ struct TerminalCommandsCard: View {
                         TerminalOutputBlock(text: output)
                     }
                 }
+                .rowScope("command\(offset)")
             }
         }
         .accessibilityElement(children: .contain)

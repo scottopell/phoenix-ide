@@ -268,6 +268,8 @@ struct ConversationTranscriptView: View {
     /// from the scroll view's geometry, as the keyboard shrinks it, left the next growth
     /// unfollowed on iOS 26.2 built with the iOS 18.5 SDK.
     @State private var seen = Seen()
+    /// What the reader opened in the rows, kept while the transcript is shown.
+    @State private var rowState = TranscriptRowState()
 
     @MainActor
     final class Seen {
@@ -413,6 +415,7 @@ struct ConversationTranscriptView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                .environment(\.transcriptRowState, rowState)
                 .background(TranscriptScrollFinder(bridge: seen.bridge))
             }
             // On the scroll view only: on the reader, it would name the control over it too.

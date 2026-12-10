@@ -17,7 +17,7 @@ struct MessageView: View {
         if message.display_data?["hidden"]?.boolValue == true {
             EmptyView()
         } else {
-            typedBody
+            typedBody.rowScope(message.message_id)
         }
     }
 
@@ -285,7 +285,7 @@ struct AgentBubble: ViewModifier {
 /// expandable to the full input.
 struct GenericToolUseCard: View {
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("genericUse") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -346,7 +346,7 @@ struct GenericToolUseCard: View {
 /// line + collapsible output, error-tinted on failure.
 struct GenericToolResultCard: View {
     let content: JSONValue
-    @State private var expanded = false
+    @RowOpen("genericResult") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -371,6 +371,7 @@ struct GenericToolResultCard: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             // Typed image payloads (screenshots, read_image) render even
             // while collapsed — the image usually IS the result.
             if let images = content["images"]?.arrayValue, !images.isEmpty {
