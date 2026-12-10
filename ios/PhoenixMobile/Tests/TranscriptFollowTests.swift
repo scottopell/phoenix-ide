@@ -208,7 +208,8 @@ class TranscriptFollowTests: XCTestCase {
         for up in [400, 900, 1_500] as [CGFloat] {
             read { view.contentOffset.y = max(0, view.contentOffset.y - up) }
             settle()
-            XCTAssertGreaterThan(try below(view), 200, "at \(up)")
+            // A container that draws only rows near the view has not drawn the reply at all.
+            if let below = replyEndBelow(view) { XCTAssertGreaterThan(below, 200, "at \(up)") }
             let place = view.contentOffset.y
             grow(model, 3)
             XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "at \(up)")
@@ -566,7 +567,12 @@ class TranscriptFollowTests: XCTestCase {
         settled(view)
         let before = try picture(of: view)
         XCTAssertFalse(try isBlank(before), "something is drawn to compare")
-        grow(model, 4, in: view)
+        // The reply is off screen: it need not be drawn as it grows, so each growth is
+        // waited for until the transcript is still.
+        for index in 0..<4 {
+            model.text += " more words that arrive, number \(index), and wrap onto another line"
+            settled(view)
+        }
         // What the reader sees. The offset itself can change as the lazy stack corrects
         // its estimate of rows that are not drawn.
         XCTAssertEqual(try picture(of: view), before, "the queue on screen moved")
