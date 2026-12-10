@@ -27,7 +27,7 @@ pub(super) fn refuse_during_exit(input: CancellationInput) {
 
 pub(super) struct CancellationCutoff {
     origin: Arc<AssistantMessage>,
-    at: tokio::time::Instant,
+    at: phoenix_time::timer::Instant,
     phase: CutoffPhase,
 }
 
@@ -52,7 +52,7 @@ impl CancellationCustody {
         }
     }
 
-    pub(super) fn pending_cutoff(&self) -> Option<tokio::time::Instant> {
+    pub(super) fn pending_cutoff(&self) -> Option<phoenix_time::timer::Instant> {
         let cutoff = match self {
             Self::Pending(observed) => observed.cutoff.as_ref(),
             Self::Applying(cutoff) => cutoff.as_ref(),
@@ -120,7 +120,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         });
         let cutoff = retained.or_else(|| {
             let origin = self.foreground_dispatch.open_batch_origin()?;
-            let at = tokio::time::Instant::now() + CANCELLATION_DEADLINE;
+            let at = phoenix_time::timer::Instant::now() + CANCELLATION_DEADLINE;
             self.cancel_ordinary_batch();
             Some(CancellationCutoff {
                 origin,
@@ -171,7 +171,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                     }
                 }
                 () = async {
-                    tokio::time::sleep_until(resource_deadline.expect("owned resource deadline")).await;
+                    phoenix_time::timer::sleep_until(resource_deadline.expect("owned resource deadline")).await;
                 }, if resource_deadline.is_some() => {
                     if cancellation_cutoff.is_some() {
                         self.service_cancellation_resource_cutoff();
@@ -184,7 +184,10 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         }
     }
 
-    fn retain_original_cancellation_cutoff(&mut self, cutoff: Option<tokio::time::Instant>) {
+    fn retain_original_cancellation_cutoff(
+        &mut self,
+        cutoff: Option<phoenix_time::timer::Instant>,
+    ) {
         if matches!(self.state, ConvState::CancellingTool { .. }) {
             if let Some(cutoff) = cutoff {
                 self.deadline = Some(self.deadline.map_or(cutoff, |current| current.min(cutoff)));
@@ -202,7 +205,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         if self
             .cancellation_custody
             .pending_cutoff()
-            .is_some_and(|cutoff| cutoff <= tokio::time::Instant::now())
+            .is_some_and(|cutoff| cutoff <= phoenix_time::timer::Instant::now())
         {
             self.service_cancellation_resource_cutoff();
         }
@@ -224,7 +227,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         };
         let original_cutoff = cutoff.as_ref().map(|cutoff| cutoff.at);
         self.retain_original_cancellation_cutoff(original_cutoff);
-        if original_cutoff.is_some_and(|cutoff| cutoff <= tokio::time::Instant::now())
+        if original_cutoff.is_some_and(|cutoff| cutoff <= phoenix_time::timer::Instant::now())
             && matches!(self.state, ConvState::CancellingTool { .. })
             && !self
                 .fatal_local_authority_fence

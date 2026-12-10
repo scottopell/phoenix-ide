@@ -174,7 +174,7 @@ impl Session {
         let _ = (&mut self.task).await;
     }
     async fn input(&mut self, prompt: &str) -> TurnTrace {
-        tokio::time::timeout(Duration::from_secs(120), self.input_inner(prompt))
+        phoenix_time::timer::timeout(Duration::from_secs(120), self.input_inner(prompt))
             .await
             .expect("whole admitted turn exceeded120seconds")
     }
@@ -221,7 +221,7 @@ impl Session {
             .await
     }
     async fn reply(&mut self, answer: &str) -> TurnTrace {
-        tokio::time::timeout(Duration::from_secs(120), self.reply_inner(answer))
+        phoenix_time::timer::timeout(Duration::from_secs(120), self.reply_inner(answer))
             .await
             .expect("whole question-response turn exceeded120seconds")
     }
@@ -260,7 +260,7 @@ impl Session {
         .await
         .unwrap();
         let mut observer = self.handle.state_rx.clone();
-        let id = tokio::time::timeout(Duration::from_secs(120),async {
+        let id = phoenix_time::timer::timeout(Duration::from_secs(120),async {
             loop {
                 if let Some(message) = self.db.get_messages(&self.source).await.unwrap().into_iter().find(|message| message.sequence_id>before && message.origin==phoenix_core::domain::db_schema::InputOrigin::UserApi && matches!(&message.content,MessageContent::User(content) if content.text.contains(answer))) {break message.message_id;}
                 observer.changed().await.unwrap();
@@ -328,7 +328,7 @@ impl Session {
         turn_id: Option<u64>,
         question_id: Option<QuestionRequestId>,
     ) -> TurnTrace {
-        tokio::time::timeout(Duration::from_secs(120), async {
+        phoenix_time::timer::timeout(Duration::from_secs(120), async {
             loop {
                 let state = self.handle.state_rx.borrow().clone();
                 assert!(
@@ -503,7 +503,9 @@ impl LlmClient for ForegroundClient {
     }
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
         let index = self.request(request)?;
-        match tokio::time::timeout(Duration::from_secs(60), self.inner.complete(request)).await {
+        match phoenix_time::timer::timeout(Duration::from_secs(60), self.inner.complete(request))
+            .await
+        {
             Ok(Ok(response)) => {
                 self.response(index, &response)?;
                 Ok(response)
@@ -518,7 +520,7 @@ impl LlmClient for ForegroundClient {
         chunks: &mpsc::Sender<TokenChunk>,
     ) -> Result<LlmResponse, LlmError> {
         let index = self.request(request)?;
-        match tokio::time::timeout(
+        match phoenix_time::timer::timeout(
             Duration::from_secs(60),
             self.inner.complete_streaming(request, chunks),
         )
@@ -785,7 +787,7 @@ async fn prepare_case(
             .unwrap(),
             0
         );
-        let aged = Utc::now() - chrono::Duration::days(3);
+        let aged = phoenix_time::utc_now() - chrono::Duration::days(3);
         sqlx::query("UPDATE coordinator_tracking_items SET created_at_us=?1,updated_at_us=?1,reviewed_at_us=?1 WHERE id=?2")
             .bind(aged.timestamp_micros()).bind(&target).execute(db.pool()).await.unwrap();
         sqlx::query(
@@ -1156,7 +1158,7 @@ async fn run_case(
                     && call["input"]["request"]["id"] == target),
             "actual pause CAS update required"
         );
-        let now = Utc::now().timestamp_micros();
+        let now = phoenix_time::utc_now().timestamp_micros();
         let items = all_items(&db, source).await;
         assert_eq!(items.len(), 2);
         for item in &items {

@@ -41,11 +41,11 @@ use chromiumoxide::cdp::js_protocol::profiler::{
 };
 use futures::StreamExt;
 use phoenix_browser::BrowserSession;
+use phoenix_time::{Duration, Instant};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
 
 /// Output larger than this is escaped to a /tmp file; the summary line
@@ -1363,7 +1363,7 @@ async fn action_run_scenario_admitted(
                 return ToolOutput::error(error);
             }
             if let Some(device) = input.device {
-                match tokio::time::timeout(Duration::from_secs(15), guard.configure_device(device)).await {
+                match phoenix_time::timer::timeout(Duration::from_secs(15), guard.configure_device(device)).await {
                     Ok(Ok(())) => {}
                     Ok(Err(error)) => return ToolOutput::error(format!("Device configuration failed: {error}")),
                     Err(_) => return ToolOutput::error("Device configuration timed out; effective configuration is unknown"),
@@ -1382,7 +1382,7 @@ async fn action_run_scenario_admitted(
         }
         };
 
-        let cleanup = tokio::time::timeout(Duration::from_secs(5), async {
+        let cleanup = phoenix_time::timer::timeout(Duration::from_secs(5), async {
             let (touch, throttle) = guard.restore_scenario_state(prior_throttle).await;
             match (touch, throttle) {
                 (Ok(()), Ok(())) => Ok(()),
@@ -1480,7 +1480,7 @@ async fn run_step(session: &mut BrowserSession, step: &Step) -> Result<(), RunEr
             .await
             .map_err(RunError::Infra),
         Step::Pause { milliseconds } => {
-            tokio::time::sleep(Duration::from_millis(*milliseconds)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(*milliseconds)).await;
             Ok(())
         }
         Step::Navigate { url } => session
@@ -1588,11 +1588,11 @@ async fn run_key_step(
 async fn bounded_eval<F>(
     timeout: Duration,
     future: F,
-) -> Result<F::Output, tokio::time::error::Elapsed>
+) -> Result<F::Output, phoenix_time::timer::error::Elapsed>
 where
     F: std::future::Future,
 {
-    tokio::time::timeout(timeout, future).await
+    phoenix_time::timer::timeout(timeout, future).await
 }
 
 /// Poll a boolean JS predicate until truthy or the timeout elapses.
@@ -1636,7 +1636,7 @@ async fn poll(
                  {slowest_round_trip:?})"
             ));
         }
-        tokio::time::sleep(interval.min(timeout.saturating_sub(start.elapsed()))).await;
+        phoenix_time::timer::sleep(interval.min(timeout.saturating_sub(start.elapsed()))).await;
     }
 }
 
@@ -2146,7 +2146,7 @@ async fn action_trace_stop(session: &Arc<RwLock<BrowserSession>>) -> ToolOutput 
 
     // Events arrive asynchronously via Tracing.dataCollected after end;
     // wait (bounded) for Tracing.tracingComplete before draining.
-    let timed_out = tokio::time::timeout(TRACE_COMPLETE_TIMEOUT, notified)
+    let timed_out = phoenix_time::timer::timeout(TRACE_COMPLETE_TIMEOUT, notified)
         .await
         .is_err();
     if timed_out {
@@ -2303,11 +2303,13 @@ async fn capture_heap_snapshot(
         // (takeHeapSnapshot returns after the last chunk). Collapsing both
         // into one short timeout races the not-yet-streaming snapshot and
         // yields an empty buffer under load.
-        match tokio::time::timeout(Duration::from_secs(30), chunks.next()).await {
+        match phoenix_time::timer::timeout(Duration::from_secs(30), chunks.next()).await {
             Ok(Some(ev)) => buf.push_str(&ev.chunk),
             _ => return buf,
         }
-        while let Ok(Some(ev)) = tokio::time::timeout(Duration::from_secs(2), chunks.next()).await {
+        while let Ok(Some(ev)) =
+            phoenix_time::timer::timeout(Duration::from_secs(2), chunks.next()).await
+        {
             buf.push_str(&ev.chunk);
         }
         buf
@@ -2699,7 +2701,7 @@ mod tests {
         );
         let mut observer = Box::pin(session.write());
         assert!(futures::poll!(&mut observer).is_pending());
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             let observe = async {
                 let guard = observer.await;
                 assert_eq!(
@@ -2734,7 +2736,7 @@ mod tests {
         }
         let input = mutation_scenario();
         let plan = validate_run_scenario(&input).unwrap();
-        let output = tokio::time::timeout(
+        let output = phoenix_time::timer::timeout(
             Duration::from_secs(5),
             action_run_scenario(
                 &session,
@@ -2786,7 +2788,7 @@ mod tests {
             "steps": [{"kind": "eval", "expression": "throw new Error('injected-scenario-failure')"}]
         })).unwrap();
         let plan = validate_run_scenario(&input).unwrap();
-        let output = tokio::time::timeout(
+        let output = phoenix_time::timer::timeout(
             Duration::from_secs(10),
             action_run_scenario(
                 &session,
@@ -2862,7 +2864,7 @@ mod tests {
                 futures::poll!(&mut next_input).is_pending(),
                 "run_step must queue for the native-input lease before any CDP work"
             );
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 tokio::select! {
                     biased;
                     _ = &mut next_input => panic!("step released native input before completing"),

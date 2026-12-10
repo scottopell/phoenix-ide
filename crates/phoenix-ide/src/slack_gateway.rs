@@ -140,7 +140,9 @@ pub(crate) async fn status(
                 .and_then(chrono::DateTime::from_timestamp_micros)
                 .is_some_and(|scan| {
                     scan.with_timezone(&timezone).date_naive()
-                        < chrono::Utc::now().with_timezone(&timezone).date_naive()
+                        < phoenix_time::utc_now()
+                            .with_timezone(&timezone)
+                            .date_naive()
                             - chrono::Days::new(3)
                 })
         });
@@ -197,7 +199,7 @@ pub(super) enum Pass {
 }
 
 pub(crate) struct BudgetWindow {
-    started: tokio::time::Instant,
+    started: phoenix_time::timer::Instant,
     calls: std::sync::Arc<std::sync::atomic::AtomicU32>,
 }
 pub(crate) fn access_gate() -> std::sync::Arc<tokio::sync::Mutex<BudgetWindow>> {
@@ -206,7 +208,7 @@ pub(crate) fn access_gate() -> std::sync::Arc<tokio::sync::Mutex<BudgetWindow>> 
 
 async fn retry_deadline(db: &crate::db::Database, c: &Config) -> Result<Option<i64>, String> {
     sqlx::query_scalar("SELECT MAX(retry_at_us) FROM slack_gateway_accounts WHERE workspace=?1 AND owner=?2 AND retry_at_us>?3")
-        .bind(&c.workspace).bind(&c.owner).bind(chrono::Utc::now().timestamp_micros())
+        .bind(&c.workspace).bind(&c.owner).bind(phoenix_time::utc_now().timestamp_micros())
         .fetch_one(db.pool())
         .await
         .map_err(|e| e.to_string())
@@ -220,26 +222,26 @@ async fn record_backoff(
 ) -> Result<(), String> {
     let seconds = slack.retry_after.load(std::sync::atomic::Ordering::Relaxed);
     let retry = (seconds > 0).then(|| {
-        chrono::Utc::now().timestamp_micros().saturating_add(
+        phoenix_time::utc_now().timestamp_micros().saturating_add(
             i64::try_from(seconds)
                 .unwrap_or(i64::MAX)
                 .saturating_mul(1_000_000),
         )
     });
     sqlx::query("UPDATE slack_gateway_accounts SET retry_at_us=CASE WHEN ?3 IS NOT NULL THEN ?3 WHEN ?5 AND retry_at_us<=?4 THEN NULL ELSE retry_at_us END,status=CASE WHEN ?3 IS NOT NULL THEN 'backing_off' ELSE status END,last_error=CASE WHEN ?3 IS NOT NULL THEN COALESCE(last_error,'Slack requested a retry delay') ELSE last_error END WHERE workspace=?1 AND owner=?2")
-        .bind(&c.workspace).bind(&c.owner).bind(retry).bind(chrono::Utc::now().timestamp_micros()).bind(succeeded).execute(db.pool()).await.map_err(|e| e.to_string())?;
+        .bind(&c.workspace).bind(&c.owner).bind(retry).bind(phoenix_time::utc_now().timestamp_micros()).bind(succeeded).execute(db.pool()).await.map_err(|e| e.to_string())?;
     Ok(())
 }
 impl BudgetWindow {
     fn new() -> Self {
         Self {
-            started: tokio::time::Instant::now(),
+            started: phoenix_time::timer::Instant::now(),
             calls: std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0)),
         }
     }
     fn current(&mut self) -> std::sync::Arc<std::sync::atomic::AtomicU32> {
         if self.started.elapsed() >= std::time::Duration::from_secs(60) {
-            self.started = tokio::time::Instant::now();
+            self.started = phoenix_time::timer::Instant::now();
             self.calls = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
         }
         self.calls.clone()
@@ -248,10 +250,10 @@ impl BudgetWindow {
 pub(crate) fn start(state: crate::api::AppState) {
     tokio::spawn(phoenix_db::operation("slack_gateway", async move {
         let mut recovered = false;
-        let mut timer = tokio::time::interval(std::time::Duration::from_secs(60));
-        timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut recovery = tokio::time::interval(std::time::Duration::from_secs(2));
-        recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut timer = phoenix_time::timer::interval(std::time::Duration::from_secs(60));
+        timer.set_missed_tick_behavior(phoenix_time::timer::MissedTickBehavior::Skip);
+        let mut recovery = phoenix_time::timer::interval(std::time::Duration::from_secs(2));
+        recovery.set_missed_tick_behavior(phoenix_time::timer::MissedTickBehavior::Skip);
         let wakeup = state.db.slack_gateway_wakeup();
         let mut next_first = QueryKind::Reaction;
         loop {
@@ -305,7 +307,7 @@ pub(crate) fn start(state: crate::api::AppState) {
             }
             let slack = slack::Slack::with_budget(state.mcp_manager.clone(), &c, budget.current());
             let calls_before = slack.calls.load(std::sync::atomic::Ordering::Relaxed);
-            let started = std::time::Instant::now();
+            let started = phoenix_time::Instant::now();
             if let Err(error) = driver::tick(&state, &c, &slack, pass).await {
                 tracing::warn!(%error,"Slack gateway pass failed");
                 let _ = state

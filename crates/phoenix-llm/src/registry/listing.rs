@@ -4,9 +4,9 @@ use super::{derive_models_url, plan_headers, AuthStyle, ModelRegistry, PlanCrede
 use crate::access::{AccessPlanName, PlanRoute, Protocol};
 use crate::models::RequestModelName;
 use crate::{LlmConfig, ModelBackend};
+use phoenix_time::{Duration, Instant};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
-use std::time::{Duration, Instant};
 
 const LISTING_TIMEOUT: Duration = Duration::from_secs(10);
 const LISTING_STALE_AFTER: Duration = Duration::from_secs(15 * 60);
@@ -437,7 +437,7 @@ impl ModelRegistry {
                     IDLE_POLL
                 };
                 drop(registry);
-                tokio::time::sleep(delay).await;
+                phoenix_time::timer::sleep(delay).await;
             }
         })
     }

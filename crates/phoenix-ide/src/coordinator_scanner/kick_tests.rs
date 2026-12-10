@@ -27,7 +27,7 @@ fn message(sequence_id: i64) -> Message {
         origin: InputOrigin::UserApi,
         display_data: None,
         usage_data: None,
-        created_at: chrono::Utc::now(),
+        created_at: phoenix_time::utc_now(),
     }
 }
 

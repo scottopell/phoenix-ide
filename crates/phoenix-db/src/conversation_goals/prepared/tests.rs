@@ -423,7 +423,7 @@ async fn remote_preparation_replay_is_idempotent_and_changed_payload_conflicts()
     .fetch_one(db.pool())
     .await
     .unwrap();
-    let now = chrono::Utc::now().timestamp_micros();
+    let now = phoenix_time::utc_now().timestamp_micros();
     assert!((now + 899_000_000..=now + 901_000_000).contains(&expires_at_us));
     let replay = db
         .prepare_remote_coordinator_goal_action(
@@ -938,7 +938,7 @@ async fn remote_claimed_action_survives_enrollment_change(replace: bool) {
             .await
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), claimed.notified())
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), claimed.notified())
         .await
         .expect("remote Goal claim did not commit within 30 seconds");
     let new_authority = if replace {
@@ -1138,7 +1138,7 @@ async fn remote_target_becoming_history_after_claim_retains_replayable_transitio
             .await
     });
 
-    tokio::time::timeout(std::time::Duration::from_secs(30), claimed.notified())
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), claimed.notified())
         .await
         .expect("remote Goal claim did not commit within 30 seconds");
     sqlx::query(

@@ -1,7 +1,7 @@
 use super::{
     mpsc, Arc, BrowserSessionManager, ContentBlock, ConvContext, ConvState, ConversationRuntime,
     Event, MessageContent, ModelRegistry, OrdinaryRequestPurpose, Path, SseBroadcaster,
-    ToolRoundResult, Utc,
+    ToolRoundResult,
 };
 use crate::runtime::testing::{MockLlmClient, MockToolExecutor};
 use crate::runtime::traits::{ActiveDirectTurn, DatabaseStorage};
@@ -47,7 +47,12 @@ async fn admit(db: &crate::db::Database, transcript: &str, key: &str) -> ActiveD
                 payload.to_exact_bytes().unwrap(),
             ),
             disposition: AcceptedDisposition::Runtime,
-            accepted_at: Timestamp(chrono::Utc::now().timestamp_micros().try_into().unwrap()),
+            accepted_at: Timestamp(
+                phoenix_time::utc_now()
+                    .timestamp_micros()
+                    .try_into()
+                    .unwrap(),
+            ),
         })
         .await
         .established()
@@ -124,7 +129,7 @@ async fn terminal_self_tool(
         pending_sub_agents: vec![],
         assistant_message: assistant,
     };
-    let initial_timestamp = Utc::now();
+    let initial_timestamp = phoenix_time::utc_now();
     db.update_conversation_state_at(transcript, &initial, initial_timestamp)
         .await
         .unwrap();
@@ -249,7 +254,7 @@ async fn terminal_self_tool(
             [ToolRoundResult::PendingSelfGoal { .. }]
         ));
         runtime.state = next.new_state;
-        runtime.state_updated_at = Utc::now();
+        runtime.state_updated_at = phoenix_time::utc_now();
         // The following tool is staged without dispatching its executor.
         db.update_conversation_state_at(transcript, &runtime.state, runtime.state_updated_at)
             .await
@@ -274,7 +279,7 @@ async fn terminal_self_tool(
     runtime.process_event(completion).await.unwrap();
     if !cancelled {
         assert!(matches!(runtime.state, ConvState::LlmRequesting { .. }));
-        let (generation, outcome) = tokio::time::timeout(
+        let (generation, outcome) = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(30),
             runtime.llm_outcome_rx.recv(),
         )
@@ -540,7 +545,7 @@ async fn database_runtime_mixed_self_goal_round_refuses_both_intents_in_either_o
                 pending_sub_agents: vec![],
                 assistant_message: assistant,
             };
-            let initial_timestamp = Utc::now();
+            let initial_timestamp = phoenix_time::utc_now();
             db.update_conversation_state_at(&transcript, &initial, initial_timestamp)
                 .await
                 .unwrap();
@@ -620,7 +625,7 @@ async fn database_runtime_mixed_self_goal_round_refuses_both_intents_in_either_o
                 .unwrap();
 
             assert!(matches!(runtime.state, ConvState::LlmRequesting { .. }));
-            let (generation, outcome) = tokio::time::timeout(
+            let (generation, outcome) = phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(30),
                 runtime.llm_outcome_rx.recv(),
             )

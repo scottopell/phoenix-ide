@@ -18,7 +18,7 @@ pub mod probe;
 pub mod registry;
 pub mod run;
 
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use phoenix_time::{Duration, SystemTime, UNIX_EPOCH};
 
 const EXIT_MARKER_SENTINEL: &str = "__PHOENIX_EXIT__";
 
@@ -70,8 +70,8 @@ pub use run::TmuxRunTool;
 // those land they're allow(dead_code) at the definition site rather
 // than re-exported here.
 
+use phoenix_time::Instant;
 use std::process::Stdio;
-use std::time::Instant;
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -296,7 +296,7 @@ async fn run_with_timeout(
     ctx: ToolContext,
 ) -> ToolOutput {
     let cancel = ctx.cancel.clone();
-    let timeout = tokio::time::sleep(Duration::from_secs(wait_seconds));
+    let timeout = phoenix_time::timer::sleep(Duration::from_secs(wait_seconds));
     tokio::pin!(timeout);
 
     // Spawn drain tasks BEFORE racing on wait. Once stdout/stderr are
@@ -317,10 +317,10 @@ async fn run_with_timeout(
         RunOutcome::Cancelled => {
             // Kill so the readers EOF promptly; ignore output.
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(1), child.wait()).await;
+            let _ = phoenix_time::timer::timeout(Duration::from_secs(1), child.wait()).await;
             // Drain readers (bounded — pipes already closed).
-            let _ = tokio::time::timeout(Duration::from_secs(1), stdout_task).await;
-            let _ = tokio::time::timeout(Duration::from_secs(1), stderr_task).await;
+            let _ = phoenix_time::timer::timeout(Duration::from_secs(1), stdout_task).await;
+            let _ = phoenix_time::timer::timeout(Duration::from_secs(1), stderr_task).await;
             structured_response(
                 "cancelled",
                 None,
@@ -334,7 +334,7 @@ async fn run_with_timeout(
             // Kill the child, then capture whatever the readers got
             // before the kill closed the pipes.
             let _ = child.start_kill();
-            let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            let _ = phoenix_time::timer::timeout(Duration::from_secs(2), child.wait()).await;
             let stdout = collect_drain(stdout_task).await;
             let stderr = collect_drain(stderr_task).await;
             let (so, se, truncated) = truncate_pair(&stdout, &stderr);
@@ -392,7 +392,7 @@ where
 /// Under normal operation the join resolves immediately because the
 /// pipe has already EOF'd by the time we reach this call.
 async fn collect_drain(task: tokio::task::JoinHandle<Vec<u8>>) -> Vec<u8> {
-    match tokio::time::timeout(Duration::from_secs(2), task).await {
+    match phoenix_time::timer::timeout(Duration::from_secs(2), task).await {
         Ok(Ok(buf)) => buf,
         Ok(Err(error)) if error.is_panic() => {
             tracing::warn!(%error, "tmux output drain task panicked; dropping output");

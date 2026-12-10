@@ -246,8 +246,10 @@ impl CountingBudget {
             return accounting;
         }
         self.attempted = true;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        match tokio::time::timeout_at(deadline, client.count_input(&accounting.request)).await {
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(2);
+        match phoenix_time::timer::timeout_at(deadline, client.count_input(&accounting.request))
+            .await
+        {
             Ok(Ok(Some(count))) => {
                 tracing::debug!(local_prediction, provider_tokens = count.tokens(), evidence = ?count, "capacity input counted");
                 accounting.provider = Some(count);
@@ -545,7 +547,7 @@ mod tests {
             100,
             InputReductionAction::None,
             RequestPlanOutcome::Ready,
-            std::time::Instant::now(),
+            phoenix_time::Instant::now(),
         );
         let mut switched_tracker = PrefixTracker::after_model_switch(true);
         switched_tracker.observe(&request, "new route", &mut plan, false, false, false);
@@ -679,7 +681,7 @@ impl InputAccounting {
         initial_local: usize,
         reduction_action: InputReductionAction,
         outcome: RequestPlanOutcome,
-        started: std::time::Instant,
+        started: phoenix_time::Instant,
     ) -> RequestCapacityPlan {
         let (route_class, connection_id) = client.diagnostic_route();
         RequestCapacityPlan {
@@ -840,7 +842,7 @@ impl InputAccounting {
         client: &dyn LlmClient,
         context_window: usize,
         fits: bool,
-        started: std::time::Instant,
+        started: phoenix_time::Instant,
     ) -> RequestCapacityPlan {
         self.plan(
             &phoenix_llm::LlmRequestTelemetry {

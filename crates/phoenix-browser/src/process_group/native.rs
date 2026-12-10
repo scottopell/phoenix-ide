@@ -1,6 +1,6 @@
 use phoenix_core::process_identity::{process_identity_matches, ProcessIdentity};
+use phoenix_time::{Duration, Instant};
 use std::io;
-use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootObservation {
@@ -537,7 +537,7 @@ mod tests {
             .unwrap();
         let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), output.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
@@ -818,7 +818,7 @@ mod tests {
             .unwrap();
         let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), output.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
@@ -868,7 +868,7 @@ mod tests {
             .unwrap();
         let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), output.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
@@ -904,7 +904,7 @@ mod tests {
             .unwrap();
         let mut output = tokio::io::BufReader::new(child.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), output.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), output.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
@@ -945,7 +945,7 @@ mod tests {
             .unwrap();
         let mut stdout = tokio::io::BufReader::new(root.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
@@ -958,7 +958,7 @@ mod tests {
             .write_all(b"release\n")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while group.observe_root(&mut root).unwrap() != RootObservation::Exited {
                 tokio::task::yield_now().await;
             }
@@ -1115,7 +1115,7 @@ exit 0
             .unwrap();
         let mut stdout = tokio::io::BufReader::new(root.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();
@@ -1128,7 +1128,7 @@ exit 0
             .write_all(b"release\n")
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 match group.observe_root(&mut root) {
                     Ok(RootObservation::Exited) => break,
@@ -1185,7 +1185,7 @@ exit 0
             let deadline = Instant::now() + Duration::from_secs(2);
             while matches!(self.0.try_wait(), Ok(None)) && Instant::now() < deadline {
                 // test-timing-allow: bounded reap of this fixture's killed direct child.
-                std::thread::sleep(Duration::from_millis(10));
+                phoenix_time::sleep_blocking(Duration::from_millis(10));
             }
         }
     }
@@ -1210,14 +1210,14 @@ exit 0
             let deadline = Instant::now() + Duration::from_secs(3);
             while matches!(self.root.try_wait(), Ok(None)) && Instant::now() < deadline {
                 // test-timing-allow: await the owned fixture's EOF cleanup before kill fallback.
-                std::thread::sleep(Duration::from_millis(10));
+                phoenix_time::sleep_blocking(Duration::from_millis(10));
             }
             if matches!(self.root.try_wait(), Ok(None)) {
                 let _ = self.root.start_kill();
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while matches!(self.root.try_wait(), Ok(None)) && Instant::now() < deadline {
                     // test-timing-allow: bounded reap of the fixture's killed direct root child.
-                    std::thread::sleep(Duration::from_millis(10));
+                    phoenix_time::sleep_blocking(Duration::from_millis(10));
                 }
             }
             if let Some(writer) = self.writer {
@@ -1237,7 +1237,7 @@ exit 0
                 }
                 _ => {
                     // test-timing-allow: observe termination of the exact escaped fixture, not reap a non-child.
-                    std::thread::sleep(Duration::from_millis(10));
+                    phoenix_time::sleep_blocking(Duration::from_millis(10));
                 }
             }
         }
@@ -1365,7 +1365,7 @@ exit 0
     async fn escaped_launch(profile: &std::path::Path) -> EscapedLaunchCleanup {
         let mut cleanup = escaped_spawn(profile, false);
         let mut stdout = tokio::io::BufReader::new(cleanup.root.stdout.take().unwrap());
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 let mut line = String::new();
                 assert_ne!(stdout.read_line(&mut line).await.unwrap(), 0);
@@ -1393,7 +1393,7 @@ exit 0
         let profile = tempfile::tempdir().unwrap();
         let cleanup = escaped_spawn(profile.path(), true);
         let root_identity = current_process_identity(cleanup.root.id().unwrap()).unwrap();
-        let writer_identity = tokio::time::timeout(Duration::from_secs(5), async {
+        let writer_identity = phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 if let Ok(contents) = std::fs::read_to_string(profile.path().join("pending-writer"))
                 {
@@ -1436,7 +1436,7 @@ exit 0
             panic!("injected failure before root release");
         }));
         assert!(result.is_err());
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while process_identity_matches(root_identity)
                 || process_identity_matches(writer_identity)
             {
@@ -1480,7 +1480,7 @@ exit 0
             unsafe { libc::kill(i32::try_from(writer_pid).unwrap(), libc::SIGKILL) },
             0
         );
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while group_has_live_members(writer_pid).unwrap() {
                 tokio::task::yield_now().await;
             }
@@ -1503,7 +1503,7 @@ exit 0
             .unwrap();
         let mut stdout = tokio::io::BufReader::new(root.stdout.take().unwrap());
         let mut ready = String::new();
-        tokio::time::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
+        phoenix_time::timer::timeout(Duration::from_secs(5), stdout.read_line(&mut ready))
             .await
             .unwrap()
             .unwrap();

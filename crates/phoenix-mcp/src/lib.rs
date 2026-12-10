@@ -1785,7 +1785,7 @@ async fn bind_loopback_listeners(
             return Ok(bound);
         }
         if attempt < 4 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(100)).await;
         }
     }
     Err(last_err
@@ -1804,9 +1804,9 @@ async fn run_loopback_redirect(
     state_nonce: String,
 ) {
     let mut completion_deadline = None;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(25 * 60);
+    let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(25 * 60);
     loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = deadline.saturating_duration_since(phoenix_time::timer::Instant::now());
         if remaining.is_zero() {
             break;
         }
@@ -1814,17 +1814,18 @@ async fn run_loopback_redirect(
             .iter()
             .map(|l| Box::pin(l.accept()))
             .collect::<Vec<_>>();
-        match tokio::time::timeout(remaining, futures::future::select_all(accepts)).await {
+        match phoenix_time::timer::timeout(remaining, futures::future::select_all(accepts)).await {
             Ok((Ok((stream, _)), _, _)) => {
-                if tokio::time::timeout(
+                if phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(5),
                     bounce_loopback_callback(stream, &target_base, &state_nonce),
                 )
                 .await
                     == Ok(true)
                 {
-                    completion_deadline =
-                        Some(tokio::time::Instant::now() + std::time::Duration::from_secs(30));
+                    completion_deadline = Some(
+                        phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(30),
+                    );
                 }
             }
             Ok((Err(e), _, _)) => {
@@ -1841,17 +1842,17 @@ async fn run_loopback_redirect(
     }
     drop(listeners);
     if let Some(deadline) = completion_deadline {
-        tokio::time::sleep_until(deadline).await;
+        phoenix_time::timer::sleep_until(deadline).await;
     }
 }
 
-async fn wait_for_loopback_retry(deadline: tokio::time::Instant) -> bool {
-    let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+async fn wait_for_loopback_retry(deadline: phoenix_time::timer::Instant) -> bool {
+    let remaining = deadline.saturating_duration_since(phoenix_time::timer::Instant::now());
     if remaining.is_zero() {
         return false;
     }
-    tokio::time::sleep(remaining.min(std::time::Duration::from_millis(500))).await;
-    tokio::time::Instant::now() < deadline
+    phoenix_time::timer::sleep(remaining.min(std::time::Duration::from_millis(500))).await;
+    phoenix_time::timer::Instant::now() < deadline
 }
 
 /// Read one callback request off `stream` and reply `302` to Phoenix's real
@@ -1865,7 +1866,8 @@ async fn bounce_loopback_callback(
 
     let mut buf = vec![0u8; 8192];
     let Ok(Ok(n)) =
-        tokio::time::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf)).await
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), stream.read(&mut buf))
+            .await
     else {
         return false;
     };
@@ -3176,8 +3178,8 @@ impl McpClientManager {
     async fn wait_scheduled_retry(handle: &SupervisorHandle, epoch: u64, delay: Duration) -> bool {
         let mut snapshots = handle.subscribe();
         let timer = async {
-            match tokio::time::Instant::now().checked_add(delay) {
-                Some(deadline) => tokio::time::sleep_until(deadline).await,
+            match phoenix_time::timer::Instant::now().checked_add(delay) {
+                Some(deadline) => phoenix_time::timer::sleep_until(deadline).await,
                 // A valid but unrepresentable Retry-After must not panic or retry early.
                 None => futures::future::pending::<()>().await,
             }
@@ -3347,7 +3349,7 @@ impl McpClientManager {
                 manager.servers.read().await.values().cloned().collect();
             let settles =
                 futures::future::join_all(handles.iter().map(SupervisorHandle::wait_for_settled));
-            let _ = tokio::time::timeout(CONNECT_TIMEOUT, settles).await;
+            let _ = phoenix_time::timer::timeout(CONNECT_TIMEOUT, settles).await;
         })
     }
 
@@ -3786,7 +3788,7 @@ impl McpClientManager {
         tokio::select! {
             biased;
             result = &mut call => result,
-            () = tokio::time::sleep(budget) => {
+            () = phoenix_time::timer::sleep(budget) => {
                 call_cancel.cancel();
                 self.spawn_background(async move { let _ = call.await; });
                 Err(McpToolCallError::Failed(format!("MCP server '{server_name}': tool call deadline exceeded")))
@@ -4526,7 +4528,7 @@ impl McpClientManager {
             drop(mutations);
             if is_restart {
                 let mut task = task;
-                if tokio::time::timeout(RELOAD_RESTART_TIMEOUT, &mut task)
+                if phoenix_time::timer::timeout(RELOAD_RESTART_TIMEOUT, &mut task)
                     .await
                     .is_err()
                 {
@@ -5931,7 +5933,7 @@ mod tests {
             }
             if exchange.delay > Duration::ZERO {
                 // test-timing-allow: scripted transport latency is the behavior exercised by timeout tests
-                tokio::time::sleep(exchange.delay).await;
+                phoenix_time::timer::sleep(exchange.delay).await;
             }
             for message in exchange.server_messages {
                 sink.on_message(message);
@@ -6184,7 +6186,7 @@ mod tests {
                     .await,
                 Err(McpOneShotError::Uncertain(_))
             ));
-            tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
                 .await
                 .expect("connection recovery must settle without tool replay");
             assert!(handle.snapshot().epoch > epoch);
@@ -6232,7 +6234,7 @@ mod tests {
                     .await,
                 Err(McpOneShotError::Uncertain(_))
             ));
-            tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
                 .await
                 .expect("late cancellation recovery must settle without another call");
             assert_eq!(requests.lock().unwrap().len(), 1);
@@ -6352,18 +6354,18 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn oauth_accept_retry_preserves_its_original_window_and_yields() {
-        let started = tokio::time::Instant::now();
+        let started = phoenix_time::timer::Instant::now();
         let deadline = started + Duration::from_secs(2);
         for _ in 0..3 {
-            let before = tokio::time::Instant::now();
+            let before = phoenix_time::timer::Instant::now();
             assert!(wait_for_loopback_retry(deadline).await);
             assert!(
-                tokio::time::Instant::now() > before,
+                phoenix_time::timer::Instant::now() > before,
                 "readiness failures must not spin"
             );
         }
         assert!(!wait_for_loopback_retry(deadline).await);
-        assert_eq!(tokio::time::Instant::now(), deadline);
+        assert_eq!(phoenix_time::timer::Instant::now(), deadline);
         assert!(!wait_for_loopback_retry(deadline).await);
     }
 
@@ -6373,7 +6375,7 @@ mod tests {
         for state in ["fixture", "wrong", "fixture&state=fixture"] {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let address = listener.local_addr().unwrap();
-            tokio::time::pause();
+            phoenix_time::timer::pause();
             let task = tokio::spawn(run_loopback_redirect(
                 "fixture".into(),
                 vec![listener],
@@ -6381,22 +6383,22 @@ mod tests {
                 "fixture".into(),
             ));
             tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_secs(25 * 60 - 1)).await;
-            tokio::time::resume();
+            phoenix_time::timer::advance(Duration::from_secs(25 * 60 - 1)).await;
+            phoenix_time::timer::resume();
             let mut stream = tokio::net::TcpStream::connect(address).await.unwrap();
             stream.write_all(format!("GET /callback?code=fixture&state={state} HTTP/1.1\r\nHost: localhost\r\n\r\n").as_bytes()).await.unwrap();
             let mut response = String::new();
             stream.read_to_string(&mut response).await.unwrap();
             assert!(response.starts_with("HTTP/1.1 302 Found"));
-            tokio::time::pause();
-            tokio::time::advance(Duration::from_secs(2)).await;
+            phoenix_time::timer::pause();
+            phoenix_time::timer::advance(Duration::from_secs(2)).await;
             tokio::task::yield_now().await;
             assert_eq!(task.is_finished(), state != "fixture");
-            tokio::time::advance(Duration::from_secs(30)).await;
+            phoenix_time::timer::advance(Duration::from_secs(30)).await;
             tokio::task::yield_now().await;
             assert!(task.is_finished());
             task.await.unwrap();
-            tokio::time::resume();
+            phoenix_time::timer::resume();
         }
     }
 
@@ -6405,7 +6407,7 @@ mod tests {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
-        tokio::time::pause();
+        phoenix_time::timer::pause();
         let task = tokio::spawn(run_loopback_redirect(
             "fixture".into(),
             vec![listener],
@@ -6413,12 +6415,12 @@ mod tests {
             "fixture".into(),
         ));
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(301)).await;
+        phoenix_time::timer::advance(Duration::from_secs(301)).await;
         assert!(
             !task.is_finished(),
             "a published sign-in must retain its callback listener"
         );
-        tokio::time::resume();
+        phoenix_time::timer::resume();
         for query in [
             "code=fixture%2Bcode&state=fixture",
             "code=retry&state=fixture",
@@ -6437,8 +6439,8 @@ mod tests {
                 "Location: https://localhost:8021/api/mcp/oauth/callback?{query}\r\n"
             )));
         }
-        tokio::time::pause();
-        tokio::time::advance(Duration::from_secs(25 * 60)).await;
+        phoenix_time::timer::pause();
+        phoenix_time::timer::advance(Duration::from_secs(25 * 60)).await;
         tokio::task::yield_now().await;
         assert!(
             task.is_finished(),
@@ -6628,9 +6630,10 @@ mod tests {
         });
         started.await.expect("tool call started");
 
-        let map_guard = tokio::time::timeout(Duration::from_secs(1), manager.servers.write())
-            .await
-            .expect("global server map remains writable during tools/call");
+        let map_guard =
+            phoenix_time::timer::timeout(Duration::from_secs(1), manager.servers.write())
+                .await
+                .expect("global server map remains writable during tools/call");
         drop(map_guard);
         call.await.expect("call task").expect("tool call");
     }
@@ -6688,9 +6691,10 @@ mod tests {
         let reload = tokio::spawn(async move { reloader.reload_from_configs(Vec::new()).await });
         tokio::task::yield_now().await;
 
-        let map_guard = tokio::time::timeout(Duration::from_secs(1), manager.servers.write())
-            .await
-            .expect("reload waits for removed server without global map lock");
+        let map_guard =
+            phoenix_time::timer::timeout(Duration::from_secs(1), manager.servers.write())
+                .await
+                .expect("reload waits for removed server without global map lock");
         drop(map_guard);
         let call_result = call.await.expect("call task");
         assert!(
@@ -7013,7 +7017,7 @@ mod tests {
             );
             let swapper = Arc::clone(&manager);
             let swap = tokio::spawn(async move {
-                let method = tokio::time::timeout(Duration::from_secs(5), serving_started)
+                let method = phoenix_time::timer::timeout(Duration::from_secs(5), serving_started)
                     .await
                     .expect("serving request started in time")
                     .expect("serving transport retained its witness");
@@ -7065,7 +7069,7 @@ mod tests {
             fake_server_with_config(Vec::new(), stdio_test_config("replacement"));
         let swapper = Arc::clone(&manager);
         let swap = tokio::spawn(async move {
-            let method = tokio::time::timeout(Duration::from_secs(5), serving_started)
+            let method = phoenix_time::timer::timeout(Duration::from_secs(5), serving_started)
                 .await
                 .expect("serving request started in time")
                 .expect("serving transport retained its witness");
@@ -7317,13 +7321,13 @@ for line in sys.stdin:
         cancel.cancel();
 
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), first)
+            phoenix_time::timer::timeout(Duration::from_secs(5), first)
                 .await
                 .expect("cancelled call settles")
                 .expect("first task"),
             Err(McpToolCallError::Cancelled)
         );
-        let output = tokio::time::timeout(Duration::from_secs(5), second)
+        let output = phoenix_time::timer::timeout(Duration::from_secs(5), second)
             .await
             .expect("queued call settles after respawn")
             .expect("second task")
@@ -7378,7 +7382,7 @@ for line in sys.stdin:
         }
 
         cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(5), call)
+        let error = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .expect("cancelled retry settles promptly")
             .expect("call task")
@@ -7423,7 +7427,7 @@ for line in sys.stdin:
         }
 
         cancel.cancel();
-        let error = tokio::time::timeout(Duration::from_secs(5), call)
+        let error = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .expect("cancelled call settles promptly")
             .expect("call task")
@@ -7436,7 +7440,7 @@ for line in sys.stdin:
             .get("fixture")
             .expect("fixture supervisor")
             .subscribe();
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while !snapshots.borrow().is_ready() {
                 snapshots.changed().await.expect("supervisor remains alive");
             }
@@ -7630,7 +7634,7 @@ for line in sys.stdin:
             .await;
 
         assert_eq!(result.added, vec!["fixture"]);
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             manager.await_background_tasks(),
         )

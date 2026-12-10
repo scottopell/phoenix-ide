@@ -185,7 +185,7 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
         if let Some(manager) = &self.input_discovery {
             crate::coordinator_delivery::deliver_pass(manager).await;
             if let Ok(now) = phoenix_core::domain::reminder::ReminderTimestampUs::parse(
-                chrono::Utc::now().timestamp_micros(),
+                phoenix_time::utc_now().timestamp_micros(),
             ) {
                 crate::reminder_delivery::deliver_pass(manager, now).await;
             }
@@ -245,7 +245,7 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
         loop {
             let sleep_duration = if let Some(manager) = &self.input_discovery {
                 let now = phoenix_core::domain::reminder::ReminderTimestampUs::parse(
-                    chrono::Utc::now().timestamp_micros(),
+                    phoenix_time::utc_now().timestamp_micros(),
                 )
                 .map_err(|e| StartupReconciliationError::Unclassifiable(e.to_string()))?;
                 crate::reminder_delivery::next_wait(manager, now, wait).await
@@ -690,7 +690,7 @@ struct SystemClock;
 impl DirectTurnClock for SystemClock {
     fn now(&self) -> Timestamp {
         Timestamp(
-            std::time::SystemTime::now()
+            phoenix_time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
                 .as_secs(),
@@ -698,7 +698,7 @@ impl DirectTurnClock for SystemClock {
     }
 
     fn sleep(&self, duration: Duration) -> Pin<Box<dyn Future<Output = ()> + Send>> {
-        Box::pin(tokio::time::sleep(duration))
+        Box::pin(phoenix_time::timer::sleep(duration))
     }
 }
 
@@ -1208,7 +1208,7 @@ mod tests {
                 terminal: phoenix_workflow::TurnTerminal::Completed,
                 projection: phoenix_db::workflow::PersistedConversationProjection {
                     state: phoenix_core::domain::sm_state::ConvState::Idle,
-                    state_updated_at: chrono::Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 },
                 response_message_id: None,
             },
@@ -1452,7 +1452,7 @@ mod tests {
                 terminal: phoenix_workflow::TurnTerminal::Completed,
                 projection: phoenix_db::workflow::PersistedConversationProjection {
                     state: phoenix_core::domain::sm_state::ConvState::Idle,
-                    state_updated_at: chrono::Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 },
                 response_message_id: None,
             },
@@ -2313,7 +2313,7 @@ mod tests {
              FROM conversations WHERE id = ?1",
         )
         .bind(parent_id)
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(db.pool())
         .await
         .unwrap();
@@ -2353,7 +2353,7 @@ mod tests {
                 terminal: phoenix_workflow::TurnTerminal::Completed,
                 projection: phoenix_db::workflow::PersistedConversationProjection {
                     state: ConvState::Idle,
-                    state_updated_at: chrono::Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 },
                 response_message_id: None,
             },
@@ -2478,7 +2478,7 @@ mod tests {
                 terminal: phoenix_workflow::TurnTerminal::Completed,
                 projection: phoenix_db::workflow::PersistedConversationProjection {
                     state: phoenix_core::domain::sm_state::ConvState::Idle,
-                    state_updated_at: chrono::Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 },
                 response_message_id: None,
             },
@@ -2555,7 +2555,7 @@ mod tests {
                 terminal: phoenix_workflow::TurnTerminal::Completed,
                 projection: phoenix_db::workflow::PersistedConversationProjection {
                     state: phoenix_core::domain::sm_state::ConvState::Idle,
-                    state_updated_at: chrono::Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 },
                 response_message_id: None,
             },

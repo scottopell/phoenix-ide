@@ -2844,9 +2844,9 @@ mod tests {
         }
 
         use crate::db::MessageRetriever;
+        use phoenix_time::{Duration, Instant};
         use sha2::{Digest, Sha256};
         use std::io::Read;
-        use std::time::{Duration, Instant};
 
         fn digest_file(path: &str) -> String {
             let mut file = std::fs::File::open(path).expect("open benchmark fixture");
@@ -3020,7 +3020,7 @@ mod tests {
                     .await
                     .expect("broad policy")
                     .with_limit(1000);
-                let eligible = tokio::time::timeout(
+                let eligible = phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(300),
                     policy_retriever.retrieve(request),
                 )
@@ -3067,7 +3067,7 @@ mod tests {
                 None
             } else {
                 Some(
-                    tokio::time::timeout(
+                    phoenix_time::timer::timeout(
                         std::time::Duration::from_secs(300),
                         policy_service.search_hits(query),
                     )
@@ -3079,7 +3079,7 @@ mod tests {
             let setup_count = if let Some(hits) = &tool_oracle {
                 hits.len()
             } else {
-                tokio::time::timeout(
+                phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(300),
                     policy_retriever.retrieve(policy_request.clone()),
                 )
@@ -3169,7 +3169,7 @@ mod tests {
                                 }
                             }
                         };
-                        let (timed_out, invocation_result) = match tokio::time::timeout(
+                        let (timed_out, invocation_result) = match phoenix_time::timer::timeout(
                             Duration::from_secs(300),
                             invocation,
                         )
@@ -3303,7 +3303,7 @@ mod tests {
             },
             message_type: phoenix_core::domain::db_schema::MessageType::User,
             origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
             snippet: "snippet".to_string(),
             score: 0.0,
             transcript_generation: 0,

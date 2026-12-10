@@ -203,7 +203,7 @@ fn validate_parameters(command: &str, input: &Value) -> Result<(), String> {
     if let Some(value) = input.get("timeout") {
         let value = value.as_str().ok_or("timeout must be a duration string")?;
         let valid = phoenix_tools::browser::parse_duration(value)
-            .and_then(|duration| std::time::Instant::now().checked_add(duration))
+            .and_then(|duration| phoenix_time::Instant::now().checked_add(duration))
             .is_some();
         if !valid {
             return Err("timeout must be a representable duration, e.g. 15s, 500ms, or 1m".into());
@@ -409,7 +409,7 @@ fn help_requested(args: &[String]) -> bool {
 
 async fn startup_lock(
     paths: &SessionPaths,
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
 ) -> Result<std::fs::File, String> {
     let lock = daemon::lock_file(&paths.startup_lock())?;
     loop {
@@ -418,10 +418,10 @@ async fn startup_lock(
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(format!("startup lock: {error}")),
         }
-        if tokio::time::Instant::now() >= deadline {
+        if phoenix_time::timer::Instant::now() >= deadline {
             return Err("timed out waiting for session startup".into());
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(25)).await;
     }
 }
 
@@ -481,7 +481,7 @@ async fn wait_for_daemon(
     budget: Duration,
 ) -> Result<UnixStream, String> {
     let mut daemon = UnreadyDaemon(Some(child));
-    let ready = tokio::time::timeout(budget, async {
+    let ready = phoenix_time::timer::timeout(budget, async {
         loop {
             if let Some(stream) = connect(paths).await? {
                 return Ok(stream);
@@ -498,7 +498,7 @@ async fn wait_for_daemon(
                     paths.log().display()
                 ));
             }
-            tokio::time::sleep(Duration::from_millis(25)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(25)).await;
         }
     })
     .await
@@ -523,7 +523,7 @@ async fn connect_or_start(options: &Options) -> Result<UnixStream, ConnectionErr
         return Err(ConnectionError::StateLost);
     }
     daemon::private_directory(&options.paths.directory)?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(120);
+    let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(120);
     let _startup = startup_lock(&options.paths, deadline).await?;
     let owner = daemon::lock_file(&options.paths.owner_lock())?;
     loop {
@@ -535,10 +535,10 @@ async fn connect_or_start(options: &Options) -> Result<UnixStream, ConnectionErr
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {}
             Err(error) => return Err(format!("owner lock: {error}").into()),
         }
-        if tokio::time::Instant::now() >= deadline {
+        if phoenix_time::timer::Instant::now() >= deadline {
             return Err(ConnectionError::Startup("session owner is shutting down or unavailable; inspect status before starting again".into()));
         }
-        tokio::time::sleep(Duration::from_millis(25)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(25)).await;
     }
     drop(owner);
     let idle = parse_idle(&options.idle).map_err(ConnectionError::InvalidInput)?;

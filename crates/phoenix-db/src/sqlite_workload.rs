@@ -1,6 +1,6 @@
+use phoenix_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const BUCKET_SECONDS: u64 = 60;
 pub(crate) const BUCKET_COUNT: usize = 1_441;

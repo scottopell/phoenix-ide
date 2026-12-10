@@ -17,6 +17,7 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
+phoenix-time = { workspace = true }
 # Shared domain vocabulary (WorkScope keys the session registry).
 phoenix-core = { workspace = true }
 
@@ -37,6 +38,7 @@ tracing = { workspace = true }
 uuid = { workspace = true, features = ["v4"] }
 
 [dev-dependencies]
+phoenix-time = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 # `rt-multi-thread` supports #[tokio::test] and Runtime::new() in this crate's tests.
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "test-util"] }

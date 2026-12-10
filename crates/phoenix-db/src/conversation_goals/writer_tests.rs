@@ -37,7 +37,7 @@ pub(super) async fn ordinary(db: &Database, name: &str) -> (String, ProductConve
 }
 
 pub(super) fn at() -> GoalTimestampUs {
-    GoalTimestampUs::parse(chrono::Utc::now().timestamp_micros() + 1_000_000).unwrap()
+    GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros() + 1_000_000).unwrap()
 }
 
 #[tokio::test]

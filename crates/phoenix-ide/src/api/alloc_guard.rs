@@ -116,7 +116,7 @@ mod tests {
     use crate::api::wire::{EnrichedMessage, SseWireEvent};
     use crate::db::{Message, MessageContent, MessageType, UsageData};
     use crate::runtime::SseEvent;
-    use chrono::Utc;
+
     use phoenix_llm::ContentBlock;
     use serde_json::json;
 
@@ -162,7 +162,7 @@ mod tests {
                 cache_creation_tokens: 0,
                 cache_read_tokens: 4096,
             }),
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 

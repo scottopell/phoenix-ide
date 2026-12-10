@@ -1426,9 +1426,9 @@ impl ToolCall {
 /// the eager SSE broadcast (`Effect::BroadcastAssistantMessage`) and the
 /// eventual DB persist at `persist_checkpoint`. Keeping them in lockstep
 /// prevents a user-visible timestamp jump: without this, the eager copy
-/// carries one `Utc::now()` and the persisted DB row carries a later one,
+/// carries one `phoenix_time::utc_now()` and the persisted DB row carries a later one,
 /// so reconnecting clients would see the message timestamp shift when init
-/// merges the DB row in. `#[serde(default = "chrono::Utc::now")]` lets old
+/// merges the DB row in. `#[serde(default = "phoenix_time::utc_now")]` lets old
 /// `ConvState` JSON rows without the field deserialise cleanly.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AssistantMessage {
@@ -1436,7 +1436,7 @@ pub struct AssistantMessage {
     pub content: Vec<ContentBlock>,
     pub usage: Option<UsageData>,
     pub display_data: Option<Value>,
-    #[serde(default = "chrono::Utc::now")]
+    #[serde(default = "phoenix_time::utc_now")]
     pub created_at: chrono::DateTime<chrono::Utc>,
 }
 
@@ -1447,7 +1447,7 @@ impl Default for AssistantMessage {
             content: Vec::new(),
             usage: None,
             display_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 }
@@ -1472,7 +1472,7 @@ impl AssistantMessage {
             content,
             usage,
             display_data,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 

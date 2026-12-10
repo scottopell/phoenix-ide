@@ -467,7 +467,7 @@ mod tests {
             "[https://a",
         ] {
             let text = unit.repeat(200_000 / unit.len());
-            let started = std::time::Instant::now();
+            let started = phoenix_time::Instant::now();
             let _ = find(&text, &mut 0);
             assert!(started.elapsed().as_secs() < 5, "{unit}");
         }

@@ -4,8 +4,8 @@
 //! idle → running → valid/failed, with SSE fan-out to multiple concurrent subscribers.
 
 use crate::registry::{CredentialSource, RejectionRecovery, RejectionTerminal};
+use phoenix_time::{Duration, Instant};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::{mpsc, Mutex as TokioMutex};
 
 /// Longest a single helper run may take before it is killed and settles Failed.
@@ -337,7 +337,7 @@ impl CredentialHelper {
             };
 
             let Ok((pending, stderr_str, exit_code)) =
-                tokio::time::timeout(this.run_deadline, run).await
+                phoenix_time::timer::timeout(this.run_deadline, run).await
             else {
                 // The stderr reader can outlive the child when a grandchild
                 // inherited the pipe, so it is aborted rather than awaited.
@@ -515,7 +515,7 @@ mod tests {
     use super::*;
     use crate::CredentialSource;
     use futures::StreamExt;
-    use tokio::time::timeout;
+    use phoenix_time::timer::timeout;
 
     const TICK: Duration = Duration::from_secs(5);
     const LONG_TTL: Duration = Duration::from_hours(1);

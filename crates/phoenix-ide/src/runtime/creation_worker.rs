@@ -206,7 +206,7 @@ async fn process_claimed_product_creation(
                 &claimed.claim,
                 &repo_root,
                 planned_path.to_string_lossy().as_ref(),
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .map_err(|error| error.to_string())?;
@@ -252,7 +252,7 @@ async fn process_claimed_product_creation(
                 &claimed.claim,
                 &planned_path.to_string_lossy(),
                 &ownership_token,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .map_err(|error| error.to_string())?
@@ -317,7 +317,7 @@ async fn process_claimed_product_creation(
                     &claimed.claim,
                     &planned_path.to_string_lossy(),
                     &ownership_token,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -382,7 +382,7 @@ async fn process_claimed_product_creation(
     let product_id = job.product_conversation_id.clone();
     let conversation_id = uuid::Uuid::new_v4().to_string();
     let scope_id = phoenix_core::work_scope::WorkScopeId::new();
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let conversation = crate::db::Conversation {
         id: conversation_id.clone(),
         product_conversation_id: product_id.clone(),
@@ -640,7 +640,7 @@ async fn deliver_product_creation_objective_inner(
         crate::db::ProductCreationProvisioningStage::BootstrapInitialTurn,
     )
     .await?;
-    let enqueue_result = tokio::time::timeout(
+    let enqueue_result = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(15),
         enqueue_product_creation_objective(
             manager,
@@ -718,7 +718,7 @@ async fn cleanup_and_retry_unpublished_product_creation(
         .renew_product_creation_claim(
             request_id,
             claim,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
         )
         .await
@@ -748,7 +748,7 @@ async fn cleanup_and_retry_unpublished_product_creation(
                 request_id,
                 claim,
                 resource_identity,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .map_err(|error| error.to_string())?
@@ -758,7 +758,12 @@ async fn cleanup_and_retry_unpublished_product_creation(
     }
     manager
         .db()
-        .schedule_product_creation_retry(request_id, claim, provisioning_error, chrono::Utc::now())
+        .schedule_product_creation_retry(
+            request_id,
+            claim,
+            provisioning_error,
+            phoenix_time::utc_now(),
+        )
         .await
         .map_err(|error| error.to_string())?;
     manager.kick_creation_worker();
@@ -793,10 +798,10 @@ async fn cleanup_unpublished_product_staging(
                 worker_id: job.claim_worker_id.clone().unwrap_or_default(),
                 token: job.claim_token.clone().unwrap_or_default(),
                 generation: job.claim_generation,
-                lease_until: job.claim_lease_until.unwrap_or_else(chrono::Utc::now),
+                lease_until: job.claim_lease_until.unwrap_or_else(phoenix_time::utc_now),
             },
             &cleanup_error,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap_or(false)
@@ -915,7 +920,7 @@ async fn reconcile_product_creation_cleanup(
                 .mark_product_creation_resource_cleanup_conflict(
                     cleanup,
                     &reservation.id,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .map_err(|error| error.to_string())?
@@ -927,7 +932,7 @@ async fn reconcile_product_creation_cleanup(
                 .mark_claimed_product_creation_cleanup_ambiguous(
                     cleanup,
                     cleanup_error,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .map_err(|error| error.to_string())?;
@@ -935,7 +940,7 @@ async fn reconcile_product_creation_cleanup(
         }
         let released = manager
             .db()
-            .release_product_creation_resource(cleanup, &reservation.id, chrono::Utc::now())
+            .release_product_creation_resource(cleanup, &reservation.id, phoenix_time::utc_now())
             .await
             .map_err(|error| error.to_string())?;
         if !released {
@@ -944,7 +949,7 @@ async fn reconcile_product_creation_cleanup(
     }
     if !manager
         .db()
-        .finish_product_creation_cleanup(cleanup, chrono::Utc::now())
+        .finish_product_creation_cleanup(cleanup, phoenix_time::utc_now())
         .await
         .map_err(|error| error.to_string())?
     {
@@ -985,7 +990,7 @@ fn product_creation_now(manager: &RuntimeManager) -> chrono::DateTime<chrono::Ut
         return now;
     }
     let _ = manager;
-    chrono::Utc::now()
+    phoenix_time::utc_now()
 }
 
 async fn run_product_creation_until_closed(
@@ -1019,7 +1024,7 @@ async fn run_product_creation_until_closed(
     if let Some(policy) = &policy {
         policy.observe_renewal(renewed_at);
     }
-    let heartbeat = tokio::sync::Mutex::new(tokio::time::interval(heartbeat_interval));
+    let heartbeat = tokio::sync::Mutex::new(phoenix_time::timer::interval(heartbeat_interval));
     every_heartbeat(&heartbeat).await;
     let driven = drive_while_renewing(
         processing,
@@ -1047,7 +1052,7 @@ async fn run_product_creation_until_closed(
             None::<chrono::DateTime<chrono::Utc>>
         },
         |renewed_at: Option<chrono::DateTime<chrono::Utc>>| {
-            let renewed_at = renewed_at.unwrap_or_else(chrono::Utc::now);
+            let renewed_at = renewed_at.unwrap_or_else(phoenix_time::utc_now);
             #[cfg(test)]
             let policy = policy.clone();
             async move {
@@ -1083,7 +1088,7 @@ async fn run_product_creation_until_closed(
     }
 }
 
-async fn every_heartbeat(heartbeat: &tokio::sync::Mutex<tokio::time::Interval>) {
+async fn every_heartbeat(heartbeat: &tokio::sync::Mutex<phoenix_time::timer::Interval>) {
     heartbeat.lock().await.tick().await;
 }
 
@@ -1376,7 +1381,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
         .claim_next_product_creation_delivery(
             &worker_id.0,
             &uuid::Uuid::new_v4().to_string(),
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
         )
         .await
@@ -1395,7 +1400,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             .claim_next_product_creation(
                 &worker_id.0,
                 &uuid::Uuid::new_v4().to_string(),
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -1425,7 +1430,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             .claim_next_product_creation_cleanup(
                 &worker_id.0,
                 &uuid::Uuid::new_v4().to_string(),
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -1442,7 +1447,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
                 .db()
                 .schedule_product_creation_cleanup_retry(
                     &cleanup,
-                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    phoenix_time::utc_now() + chrono::Duration::seconds(30),
                 )
                 .await
                 .map_err(|db_error| db_error.to_string())?;
@@ -1457,7 +1462,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             .claim_next_conversation_creation_cleanup(
                 &worker_id.0,
                 &uuid::Uuid::new_v4().to_string(),
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -1474,7 +1479,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
                 .db()
                 .schedule_conversation_creation_cleanup_retry(
                     &cleanup,
-                    chrono::Utc::now() + chrono::Duration::seconds(30),
+                    phoenix_time::utc_now() + chrono::Duration::seconds(30),
                 )
                 .await
                 .map_err(|db_error| db_error.to_string())?;
@@ -1492,7 +1497,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
                     .claim_next_conversation_creation_job(
                         &worker_id,
                         &token,
-                        chrono::Utc::now(),
+                        phoenix_time::utc_now(),
                         chrono::Duration::seconds(30),
                     )
                     .await
@@ -1574,7 +1579,7 @@ async fn reconcile_creation_cleanup(
         })?;
         let outcome = manager
             .db()
-            .release_creation_resource(cleanup, &reservation.id, chrono::Utc::now())
+            .release_creation_resource(cleanup, &reservation.id, phoenix_time::utc_now())
             .await
             .map_err(|error| error.to_string())?;
         if matches!(outcome, crate::db::CreationCasOutcome::ClaimLost) {
@@ -1586,7 +1591,7 @@ async fn reconcile_creation_cleanup(
     })?;
     manager
         .db()
-        .finish_conversation_creation_cleanup(cleanup, chrono::Utc::now())
+        .finish_conversation_creation_cleanup(cleanup, phoenix_time::utc_now())
         .await
         .map_err(|error| error.to_string())?;
     Ok(())
@@ -1605,7 +1610,7 @@ async fn renew_creation_claim_with_admission(
         .renew_conversation_creation_claim(
             job_id,
             claim,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
         )
         .await
@@ -1632,8 +1637,9 @@ where
     Closure: FnOnce() -> ClosureFuture,
     ClosureFuture: std::future::Future<Output = ()>,
 {
-    let heartbeat =
-        tokio::sync::Mutex::new(tokio::time::interval(std::time::Duration::from_secs(10)));
+    let heartbeat = tokio::sync::Mutex::new(phoenix_time::timer::interval(
+        std::time::Duration::from_secs(10),
+    ));
     every_heartbeat(&heartbeat).await;
     let driven = drive_while_renewing(
         processing(),
@@ -1707,7 +1713,7 @@ async fn process_job(
             })?;
             let outcome = manager
                 .db()
-                .complete_conversation_creation_job(&job.id, &claim, chrono::Utc::now())
+                .complete_conversation_creation_job(&job.id, &claim, phoenix_time::utc_now())
                 .await
                 .map_err(|e| e.to_string())?;
             if matches!(outcome, crate::db::CreationCasOutcome::ClaimLost) {
@@ -1741,7 +1747,7 @@ async fn process_job(
                     i64::try_from(delay_ms)
                         .map_err(|_| "creation retry delay exceeds chrono range".to_string())?,
                 );
-                let now = chrono::Utc::now();
+                let now = phoenix_time::utc_now();
                 let _admitted = manager.acquire_local_authority_pass().map_err(|()| {
                     "creation retry rejected after fatal local authority closure".to_string()
                 })?;
@@ -1776,7 +1782,7 @@ async fn process_job(
                     &claim,
                     &message,
                     &kind,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .map_err(|e| e.to_string())?;
@@ -1790,7 +1796,7 @@ async fn process_job(
                 .state_change(
                     failed.clone(),
                     failed.presentation_mode().to_string(),
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 );
             manager
                 .evict_runtime(&conv_id, EvictionReason::CreationProvisioned)
@@ -2130,7 +2136,7 @@ async fn provision_conversation(
                 &job.id,
                 &claim,
                 &job.conversation_id,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .map_err(|e| (e.to_string(), ErrorKind::ServerError))?;
@@ -2153,7 +2159,7 @@ async fn provision_conversation(
                 .state_change(
                     idle.clone(),
                     idle.presentation_mode().to_string(),
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 );
         }
         manager
@@ -2231,7 +2237,7 @@ impl RepositoryMutationLock {
         repo_root: &Path,
         timeout: Duration,
     ) -> Result<Self, (String, ErrorKind)> {
-        let deadline = std::time::Instant::now() + timeout;
+        let deadline = phoenix_time::Instant::now() + timeout;
         let (file, lock_path) = Self::open_file(repo_root, timeout)?;
         Self::acquire_open_file_until(file, &lock_path, deadline)
     }
@@ -2239,16 +2245,16 @@ impl RepositoryMutationLock {
     fn acquire_open_file_until(
         file: std::fs::File,
         lock_path: &Path,
-        deadline: std::time::Instant,
+        deadline: phoenix_time::Instant,
     ) -> Result<Self, (String, ErrorKind)> {
         loop {
-            if std::time::Instant::now() >= deadline {
+            if phoenix_time::Instant::now() >= deadline {
                 return Err(Self::timed_out());
             }
             match file.try_lock_exclusive() {
                 Ok(()) => {
                     let guard = Self { file };
-                    if std::time::Instant::now() >= deadline {
+                    if phoenix_time::Instant::now() >= deadline {
                         return Err(Self::timed_out());
                     }
                     return Ok(guard);
@@ -2261,11 +2267,11 @@ impl RepositoryMutationLock {
                     ));
                 }
             }
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let remaining = deadline.saturating_duration_since(phoenix_time::Instant::now());
             if remaining.is_zero() {
                 return Err(Self::timed_out());
             }
-            std::thread::sleep(remaining.min(Duration::from_millis(25)));
+            phoenix_time::sleep_blocking(remaining.min(Duration::from_millis(25)));
         }
     }
 
@@ -2378,7 +2384,13 @@ async fn checkpoint_creation_stage(
         })?;
         let outcome = manager
             .db()
-            .advance_conversation_creation_stage(&job.id, claim, current, next, chrono::Utc::now())
+            .advance_conversation_creation_stage(
+                &job.id,
+                claim,
+                current,
+                next,
+                phoenix_time::utc_now(),
+            )
             .await
             .map_err(|error| (error.to_string(), ErrorKind::ServerError))?;
         if matches!(outcome, crate::db::CreationCasOutcome::ClaimLost) {
@@ -2484,7 +2496,7 @@ mod temporary_creation_branch_tests {
             generation: 1,
             worker_id: "worker".to_string(),
             token: "token".to_string(),
-            lease_until: chrono::Utc::now(),
+            lease_until: phoenix_time::utc_now(),
             reservations: vec![],
         }
     }
@@ -2521,9 +2533,9 @@ mod product_creation_delivery_replay_tests {
             parent_conversation_id: None,
             user_initiated: true,
             state: ConvState::Idle,
-            state_updated_at: chrono::Utc::now(),
-            created_at: chrono::Utc::now(),
-            updated_at: chrono::Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
+            created_at: phoenix_time::utc_now(),
+            updated_at: phoenix_time::utc_now(),
             archived: true,
             model: None,
             effort: None,
@@ -2559,7 +2571,7 @@ mod product_creation_delivery_replay_tests {
         let stopped = Arc::downgrade(&manager);
         manager.signal_fatal_local_authority("test_creation_scheduler_shutdown");
         drop(manager);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while stopped.strong_count() != 0 {
                 tokio::task::yield_now().await;
             }
@@ -2626,7 +2638,7 @@ mod product_creation_delivery_replay_tests {
                 "later-stage",
                 "worker",
                 "token",
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -2648,7 +2660,7 @@ mod product_creation_delivery_replay_tests {
                 "later-stage",
                 &claimed.claim,
                 "retry",
-                chrono::Utc::now()
+                phoenix_time::utc_now()
             )
             .await
             .unwrap());
@@ -2717,7 +2729,7 @@ mod product_creation_delivery_replay_tests {
             request_id,
             "worker",
             "token",
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
         )
         .await
@@ -2742,7 +2754,7 @@ mod product_creation_delivery_replay_tests {
                 "skipped-fence",
                 &old.claim,
                 "retry",
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap());
@@ -2781,7 +2793,7 @@ mod product_creation_delivery_replay_tests {
         );
 
         assert!(db
-            .cancel_product_creation("skipped-fence", chrono::Utc::now())
+            .cancel_product_creation("skipped-fence", phoenix_time::utc_now())
             .await
             .unwrap());
         let cancelled = db
@@ -2944,7 +2956,7 @@ mod product_creation_delivery_replay_tests {
             let claimed = claimed.clone();
             async move { Box::pin(process_product_creation_until_closed(&manager, claimed)).await }
         });
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 let job = db
                     .get_product_creation_job("cancel-lock")
@@ -2965,7 +2977,7 @@ mod product_creation_delivery_replay_tests {
         .unwrap();
         assert!(!worker.is_finished());
         assert!(db
-            .cancel_product_creation("cancel-lock", chrono::Utc::now())
+            .cancel_product_creation("cancel-lock", phoenix_time::utc_now())
             .await
             .unwrap());
         let cancelled = db
@@ -2975,7 +2987,7 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert!(cancelled.claim_generation > claimed.claim.generation);
         drop(lock);
-        assert!(tokio::time::timeout(Duration::from_secs(5), worker)
+        assert!(phoenix_time::timer::timeout(Duration::from_secs(5), worker)
             .await
             .unwrap()
             .unwrap()
@@ -3054,7 +3066,7 @@ mod product_creation_delivery_replay_tests {
                 "direct-stages",
                 "worker",
                 "token",
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -3097,7 +3109,7 @@ mod product_creation_delivery_replay_tests {
         manager.start_creation_worker().await.unwrap();
         let (idle_tx, idle_rx) = tokio::sync::oneshot::channel();
         *manager.creation_worker_idle_signal.lock().unwrap() = Some(idle_tx);
-        tokio::time::timeout(Duration::from_secs(5), idle_rx)
+        phoenix_time::timer::timeout(Duration::from_secs(5), idle_rx)
             .await
             .expect("worker must finish draining and poll its no-deadline wait")
             .unwrap();
@@ -3119,7 +3131,7 @@ mod product_creation_delivery_replay_tests {
         )
         .await
         .unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let observed = phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 let job = db
                     .get_product_creation_job("no-request-wake")
@@ -3169,7 +3181,7 @@ mod product_creation_delivery_replay_tests {
                 "expired-product-claim",
                 "lost-worker",
                 "lost-token",
-                chrono::Utc::now() - chrono::Duration::seconds(60),
+                phoenix_time::utc_now() - chrono::Duration::seconds(60),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -3177,7 +3189,7 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         let manager = test_runtime_manager(db.clone());
         manager.start_creation_worker().await.unwrap();
-        let observed = tokio::time::timeout(Duration::from_secs(5), async {
+        let observed = phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 let job = db
                     .get_product_creation_job("expired-product-claim")
@@ -3226,7 +3238,7 @@ mod product_creation_delivery_replay_tests {
                 request_id,
                 "provisioner",
                 "provision-token",
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -3289,7 +3301,7 @@ mod product_creation_delivery_replay_tests {
         let directory = tempfile::tempdir().unwrap();
         let delivery =
             seed_live_delivery(&db, directory.path(), "renew-delivery", "renew-root").await;
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         assert!(db
             .renew_product_creation_claim(
                 "renew-delivery",
@@ -3421,10 +3433,11 @@ mod product_creation_delivery_replay_tests {
         }
 
         async fn observe_renewal(&mut self) {
-            let renewed_at = tokio::time::timeout(Duration::from_secs(5), self.renewals.recv())
-                .await
-                .expect("claim guard did not acknowledge the controlled heartbeat")
-                .expect("claim guard renewal channel closed");
+            let renewed_at =
+                phoenix_time::timer::timeout(Duration::from_secs(5), self.renewals.recv())
+                    .await
+                    .expect("claim guard did not acknowledge the controlled heartbeat")
+                    .expect("claim guard renewal channel closed");
             assert_eq!(renewed_at, self.now);
         }
 
@@ -3475,7 +3488,7 @@ mod product_creation_delivery_replay_tests {
             let manager = Arc::clone(&manager);
             async move { deliver_product_creation_objective(&manager, &delivery).await }
         });
-        tokio::time::timeout(Duration::from_secs(5), enqueue.wait())
+        phoenix_time::timer::timeout(Duration::from_secs(5), enqueue.wait())
             .await
             .expect("delivery must reach the real enqueue barrier");
         clock.observe_renewal().await;
@@ -3528,7 +3541,7 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         }
         enqueue.wait().await;
-        let result = tokio::time::timeout(Duration::from_secs(5), worker)
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), worker)
             .await
             .unwrap()
             .unwrap();
@@ -3588,7 +3601,7 @@ mod product_creation_delivery_replay_tests {
         clock.observe_renewal().await;
         let before = product_creation_job(&db, "expired-heartbeat").await;
         clock.heartbeat_after(chrono::Duration::seconds(30));
-        let error = tokio::time::timeout(Duration::from_secs(5), worker)
+        let error = phoenix_time::timer::timeout(Duration::from_secs(5), worker)
             .await
             .unwrap()
             .unwrap()
@@ -3638,7 +3651,7 @@ mod product_creation_delivery_replay_tests {
                 .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(1), started_rx)
+        phoenix_time::timer::timeout(Duration::from_secs(1), started_rx)
             .await
             .unwrap()
             .unwrap();
@@ -3647,7 +3660,7 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap());
         clock.heartbeat_after(chrono::Duration::seconds(10));
-        let error = tokio::time::timeout(Duration::from_secs(1), worker)
+        let error = phoenix_time::timer::timeout(Duration::from_secs(1), worker)
             .await
             .unwrap()
             .unwrap()
@@ -3700,7 +3713,7 @@ mod product_creation_delivery_replay_tests {
                 .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(1), started_rx)
+        phoenix_time::timer::timeout(Duration::from_secs(1), started_rx)
             .await
             .unwrap()
             .unwrap();
@@ -3718,7 +3731,7 @@ mod product_creation_delivery_replay_tests {
         let replacement = product_creation_job(&db, "replace-delivery").await;
         assert!(replacement.claim_generation > old_claim.generation);
         clock.heartbeat_after(chrono::Duration::seconds(10));
-        let error = tokio::time::timeout(Duration::from_secs(1), worker)
+        let error = phoenix_time::timer::timeout(Duration::from_secs(1), worker)
             .await
             .unwrap()
             .unwrap()
@@ -3779,7 +3792,7 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         manager.signal_fatal_local_authority("test_product_delivery_closure");
-        let error = tokio::time::timeout(Duration::from_secs(5), worker)
+        let error = phoenix_time::timer::timeout(Duration::from_secs(5), worker)
             .await
             .unwrap()
             .unwrap()
@@ -4254,7 +4267,7 @@ mod product_creation_delivery_replay_tests {
                 "req-stale-delivery",
                 "provisioner",
                 "provision-token",
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -4818,7 +4831,7 @@ mod runtime_bootstrap_settlement_tests {
         assert_eq!(fence.owner_count(), 1);
 
         release_tx.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), fence.wait_for_owners())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), fence.wait_for_owners())
             .await
             .expect("blocking worktree owner drains after operation completes");
         assert_eq!(fence.owner_count(), 0);
@@ -4848,7 +4861,7 @@ mod runtime_bootstrap_settlement_tests {
         ));
         process_started_rx.await.unwrap();
 
-        tokio::time::advance(std::time::Duration::from_secs(10)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(10)).await;
         tokio::task::yield_now().await;
         assert_eq!(renewals.load(std::sync::atomic::Ordering::Acquire), 1);
 
@@ -4857,7 +4870,7 @@ mod runtime_bootstrap_settlement_tests {
             worker.await.unwrap().unwrap(),
             CreationDrainControl::StopDrain
         ));
-        tokio::time::advance(std::time::Duration::from_secs(30)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(30)).await;
         assert_eq!(renewals.load(std::sync::atomic::Ordering::Acquire), 1);
     }
 
@@ -4879,7 +4892,7 @@ mod runtime_bootstrap_settlement_tests {
         let (renewed_tx, renewed_rx) = tokio::sync::oneshot::channel();
         let (job_pool, renewal_pool) = (db.pool().clone(), db.pool().clone());
         let mut signals = Some((renewing_tx, renewed_tx));
-        tokio::time::pause();
+        phoenix_time::timer::pause();
         let worker = process_claimed_job_until_closed(
             || async move {
                 let connection = job_pool.acquire().await.unwrap();
@@ -4893,7 +4906,7 @@ mod runtime_bootstrap_settlement_tests {
                 let pool = renewal_pool.clone();
                 async move {
                     if let Some((renewing, renewed)) = signals {
-                        tokio::time::resume();
+                        phoenix_time::timer::resume();
                         renewing.send(()).unwrap();
                         drop(pool.acquire().await.map_err(|error| error.to_string())?);
                         renewed.send(()).unwrap();
@@ -4903,10 +4916,11 @@ mod runtime_bootstrap_settlement_tests {
             },
             std::future::pending::<()>,
         );
-        let control = tokio::time::timeout(std::time::Duration::from_secs(25), Box::pin(worker))
-            .await
-            .expect("a renewal waiting for a connection stopped the job that held it")
-            .unwrap();
+        let control =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(25), Box::pin(worker))
+                .await
+                .expect("a renewal waiting for a connection stopped the job that held it")
+                .unwrap();
         assert!(matches!(control, CreationDrainControl::Continue));
         drop(held);
     }
@@ -4936,7 +4950,7 @@ mod runtime_bootstrap_settlement_tests {
         let driven = drive_while_renewing(
             async {
                 let _owner = job_owner;
-                tokio::time::timeout(std::time::Duration::from_secs(30), to_job.notified())
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(30), to_job.notified())
                     .await
                     .expect("the job's signal is bounded by the driver's caller");
                 "done"
@@ -4949,9 +4963,12 @@ mod runtime_bootstrap_settlement_tests {
                     DuringRenewal::JobFinishes => to_job.notify_one(),
                     DuringRenewal::OwnerCloses => to_owner.notify_one(),
                 }
-                tokio::time::timeout(std::time::Duration::from_secs(30), release.notified())
-                    .await
-                    .expect("the caller releases the renewal");
+                phoenix_time::timer::timeout(
+                    std::time::Duration::from_secs(30),
+                    release.notified(),
+                )
+                .await
+                .expect("the caller releases the renewal");
                 completed.set(true);
                 outcome
             },
@@ -4966,7 +4983,7 @@ mod runtime_bootstrap_settlement_tests {
         assert!(!early, "returned while its renewal was still in flight");
         let job_gone = owners.load(std::sync::atomic::Ordering::Acquire) == 0;
         release.notify_one();
-        let driven = tokio::time::timeout(std::time::Duration::from_secs(10), driven)
+        let driven = phoenix_time::timer::timeout(std::time::Duration::from_secs(10), driven)
             .await
             .expect("the renewal's end releases the driver");
         (driven, completed.get(), job_gone)
@@ -5214,7 +5231,7 @@ mod repository_lock_tests {
             .unwrap();
         assert!(status.success());
         let first = RepositoryMutationLock::acquire(repo.path()).unwrap();
-        let started = std::time::Instant::now();
+        let started = phoenix_time::Instant::now();
         let result = RepositoryMutationLock::acquire_with_timeout(
             repo.path(),
             std::time::Duration::from_millis(100),

@@ -108,8 +108,8 @@ async fn inspect_reads(
         .timezone
         .parse()
         .map_err(|_| AppError::BadRequest("Unknown timezone".into()))?;
-    let after =
-        (chrono::Utc::now().with_timezone(&tz).date_naive() - chrono::Days::new(4)).to_string();
+    let after = (phoenix_time::utc_now().with_timezone(&tz).date_naive() - chrono::Days::new(4))
+        .to_string();
     let mut checks = Vec::new();
     let mut reaction_read_verified = false;
     let mut queries = Vec::new();

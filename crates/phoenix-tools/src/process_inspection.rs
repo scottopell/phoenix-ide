@@ -163,7 +163,7 @@ mod tests {
     use crate::bash::handle::{FinalCause, Handle, HandleId, KillSignal};
     use crate::bash::ring::RING_BUFFER_BYTES;
     use phoenix_core::work_scope::ResourceAuthority;
-    use std::time::{Duration, SystemTime};
+    use phoenix_time::{Duration, SystemTime};
 
     fn scope() -> ResourceScopeKey {
         ResourceScopeKey::Work(
@@ -183,9 +183,9 @@ mod tests {
             parent_conversation_id: None,
             user_initiated: true,
             state: phoenix_core::domain::db_schema::ConvState::Idle,
-            state_updated_at: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
+            created_at: phoenix_time::utc_now(),
+            updated_at: phoenix_time::utc_now(),
             archived: false,
             model: None,
             effort: None,
@@ -407,7 +407,7 @@ mod tests {
                     signal_number: Some(9),
                 },
                 Duration::from_millis(13),
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 crate::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;

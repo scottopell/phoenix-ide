@@ -70,10 +70,11 @@ async fn next_capture(
     ordinal: usize,
     conversation_id: &str,
 ) -> String {
-    let observed = tokio::time::timeout(std::time::Duration::from_secs(30), captures.recv())
-        .await
-        .expect("runtime must reach the gated provider")
-        .expect("provider must retain the capture sender");
+    let observed =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), captures.recv())
+            .await
+            .expect("runtime must reach the gated provider")
+            .expect("provider must retain the capture sender");
     assert_eq!(observed.ordinal, ordinal);
     assert_eq!(
         observed.request.telemetry.as_ref().unwrap().conversation_id,
@@ -96,7 +97,7 @@ async fn native_send(tool: &dyn Tool, source: &str, target: &str, id: Uuid, text
 }
 
 async fn settled(events: &mut tokio::sync::broadcast::Receiver<crate::runtime::SseEvent>) {
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         loop {
             match events
                 .recv()

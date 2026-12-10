@@ -451,7 +451,7 @@ impl Database {
         state_updated_at: chrono::DateTime<chrono::Utc>,
     ) -> DbResult<phoenix_core::domain::db_schema::Message> {
         let mut tx = self.pool().begin().await?;
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         let content_json = content.to_stored_json();
         let display_json = display_data
             .map(serde_json::to_string)
@@ -831,7 +831,7 @@ mod tests {
         db.update_state_and_provider_replay(
             "conv-atomic-open",
             &state,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::provider_replay::AnthropicReplayUpdate::Append(response),
         )
         .await
@@ -880,7 +880,7 @@ mod tests {
             None,
             &origin,
             &phoenix_core::domain::sm_state::ConvState::Idle,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap();
@@ -929,7 +929,7 @@ mod tests {
                     None,
                     &origin,
                     &phoenix_core::domain::sm_state::ConvState::Idle,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap();
@@ -975,7 +975,7 @@ mod tests {
                 None,
                 &InputOrigin::UserApi,
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -1005,7 +1005,7 @@ mod tests {
                 None,
                 &InputOrigin::UserApi,
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .is_err());
@@ -1045,7 +1045,7 @@ mod tests {
                 None,
                 None,
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();

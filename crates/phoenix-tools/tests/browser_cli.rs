@@ -4,6 +4,7 @@ use base64::Engine;
 use phoenix_core::process_identity::{
     current_process_identity, process_identity_matches, ProcessIdentity,
 };
+use phoenix_time::{Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
@@ -18,7 +19,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Barrier, Mutex};
-use std::time::{Duration, Instant};
 
 struct BrowserCli {
     directory: tempfile::TempDir,
@@ -739,7 +739,7 @@ fn wait_for_observation<T>(reason: &str, mut observe: impl FnMut() -> Option<T>)
             "observation never arrived: {reason}"
         );
         // test-timing-allow: poll an explicit external OS/file condition under a liveness deadline; elapsed time never establishes readiness.
-        std::thread::sleep(Duration::from_millis(20));
+        phoenix_time::sleep_blocking(Duration::from_millis(20));
     }
 }
 
@@ -824,7 +824,7 @@ impl Drop for PendingLaunchCleanup<'_> {
             let deadline = Instant::now() + Duration::from_secs(20);
             while matches!(opening.try_wait(), Ok(None)) && Instant::now() < deadline {
                 // test-timing-allow: settle the accepted startup call before closing its daemon.
-                std::thread::sleep(Duration::from_millis(20));
+                phoenix_time::sleep_blocking(Duration::from_millis(20));
             }
         }
         let _ = self.cli.command().arg("close").output();
@@ -2108,7 +2108,7 @@ impl Drop for InitialLaunchDaemon<'_> {
             let deadline = Instant::now() + Duration::from_secs(20);
             while matches!(opening.try_wait(), Ok(None)) && Instant::now() < deadline {
                 // test-timing-allow: await the accepted launch result before repairing its injected obstruction.
-                std::thread::sleep(Duration::from_millis(20));
+                phoenix_time::sleep_blocking(Duration::from_millis(20));
             }
             let _ = opening.kill();
             let _ = opening.wait();
@@ -3160,7 +3160,7 @@ fn reclaim_a_dead_owners_launch() {
             reclamation_state(&cli, &abandoned_profile)
         );
         // test-timing-allow: poll an external deletion under a liveness deadline.
-        std::thread::sleep(Duration::from_millis(20));
+        phoenix_time::sleep_blocking(Duration::from_millis(20));
     }
     wait_for_observation("only live launches stay recorded", || {
         (launch_records(&cli).len() == 2).then_some(())

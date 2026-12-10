@@ -29,7 +29,7 @@ class RustTestTimingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "fixture.rs"
             path.write_text(source)
-            return self.checker.findings([str(path)])
+            return self.checker.findings([str(path)], source_root=path.parent)
 
     def test_flags_real_sleep_and_unbounded_waits_in_annotated_test(self):
         diagnostics = self.check(
@@ -44,6 +44,21 @@ class RustTestTimingTests(unittest.TestCase):
             """
         )
         self.assertEqual(3, len(diagnostics))
+
+    def test_wrapper_migration_preserves_sleep_detection_and_timeout_bounds(self):
+        raw = """
+            #[tokio::test]
+            async fn timing() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                tokio::time::timeout(Duration::from_secs(1), rx.recv()).await;
+            }
+        """
+        wrapped = raw.replace("tokio::time::", "phoenix_time::timer::")
+        baseline = self.check(raw)
+        current = self.check(wrapped)
+        self.assertEqual(1, len(baseline))
+        self.assertEqual(1, len(current))
+        self.assertEqual([], self.checker._introduced(current, baseline))
 
     def test_flags_helper_in_cfg_test_module_after_unicode(self):
         diagnostics = self.check(
@@ -267,7 +282,7 @@ class RustTestTimingTests(unittest.TestCase):
             """
         )
         self.assertEqual(1, len(diagnostics))
-        self.assertIn("tokio::time::timeout", diagnostics[0].diagnostic)
+        self.assertIn("phoenix_time::timer::timeout", diagnostics[0].diagnostic)
 
 
 if __name__ == "__main__":

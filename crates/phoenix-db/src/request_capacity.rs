@@ -42,7 +42,7 @@ impl Database {
             .bind(label(&plan.kind)).bind(&plan.model).bind(label(&plan.route_class)).bind(&plan.connection_id)
             .bind(plan.context_window_tokens).bind(plan.output_reservation_tokens).bind(plan.local_prediction_tokens).bind(plan.provider_input_tokens)
             .bind(label(&plan.counting_method)).bind(plan.count_fallback.map(|v| label(&v))).bind(label(&plan.reduction_action))
-            .bind(plan.reduced_local_tokens).bind(label(&plan.outcome)).bind(plan.planning_duration_ms).bind(label(&plan.prefix_comparison)).bind(plan.superseded_count.as_ref().map(|v| v.local_prediction_tokens)).bind(plan.superseded_count.as_ref().and_then(|v| v.provider_input_tokens)).bind(plan.superseded_count.as_ref().map(|v| label(&v.counting_method))).bind(plan.superseded_count.as_ref().and_then(|v| v.count_fallback.map(|f| label(&f)))).bind(chrono::Utc::now().to_rfc3339())
+            .bind(plan.reduced_local_tokens).bind(label(&plan.outcome)).bind(plan.planning_duration_ms).bind(label(&plan.prefix_comparison)).bind(plan.superseded_count.as_ref().map(|v| v.local_prediction_tokens)).bind(plan.superseded_count.as_ref().and_then(|v| v.provider_input_tokens)).bind(plan.superseded_count.as_ref().map(|v| label(&v.counting_method))).bind(plan.superseded_count.as_ref().and_then(|v| v.count_fallback.map(|f| label(&f)))).bind(phoenix_time::utc_now().to_rfc3339())
             .execute(&mut *tx).await?;
         if result.rows_affected() != 0 {
             for (ordinal, cause) in plan.prefix_change_causes.iter().enumerate() {

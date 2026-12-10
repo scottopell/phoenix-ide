@@ -156,7 +156,7 @@ async fn report_fixture_in(db: &Database, name: &str) -> (ProductConversationId,
         display_data: None,
         usage_data: None,
         origin: InputOrigin::SystemGenerated,
-        created_at: Utc::now(),
+        created_at: phoenix_time::utc_now(),
     };
     let report = GoalPendingReport::new(
         binding.try_into().unwrap(),
@@ -175,7 +175,7 @@ async fn report_fixture_in(db: &Database, name: &str) -> (ProductConversationId,
             duration_ms: 17,
         }],
         state: ConvState::LlmRequesting { attempt: 1 },
-        timestamp: Utc::now() + Duration::seconds(10),
+        timestamp: phoenix_time::utc_now() + Duration::seconds(10),
     };
     (owner, round)
 }

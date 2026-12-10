@@ -366,7 +366,7 @@ fn arb_llm_error_event() -> impl Strategy<Value = Event> {
             error_kind,
             attempt,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation: None,
         }
@@ -848,7 +848,7 @@ proptest! {
             error_kind,
             attempt,
             recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
         resets_at: None,
         observation: None,
         };
@@ -875,7 +875,7 @@ proptest! {
         state in prop_oneof![
             arb_state(),
             (1u32..=phoenix_core::domain::retry_policy::OVERLOAD_MAX_ATTEMPTS).prop_map(|attempt| {
-                let at = chrono::Utc::now();
+                let at = phoenix_time::utc_now();
                 ConvState::ServerOverloadRetrying {
                     retry: ServerOverloadRetry {
                         target: ServerOverloadTarget::Ordinary,
@@ -908,7 +908,7 @@ proptest! {
             error_kind,
             attempt,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation: Some(phoenix_core::domain::retry_policy::LlmFailureObservation {
                 attempt: phoenix_core::domain::retry_policy::LlmAttemptTiming {
@@ -945,7 +945,7 @@ proptest! {
             error_kind: error_kind.clone(),
             attempt,
             recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
         resets_at: None,
         observation: None,
         };
@@ -973,7 +973,7 @@ proptest! {
             error_kind: ErrorKind::Network, // Retryable but exhausted
             attempt: 3,
             recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
         resets_at: None,
         observation: None,
         };
@@ -1336,7 +1336,7 @@ fn test_retry_cycle() {
             error_kind: ErrorKind::Network,
             attempt: 1,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation: None,
         },
@@ -2224,7 +2224,7 @@ fn arb_llm_outcome() -> impl Strategy<Value = LlmOutcome> {
             },
             8 => LlmOutcome::ServerOverloaded {
                 message: msg,
-                detected_at: chrono::Utc::now(),
+                detected_at: phoenix_time::utc_now(),
                 guidance: None,
 
                 logical_request_id: "logical-request".to_string(),

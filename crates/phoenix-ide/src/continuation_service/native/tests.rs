@@ -461,7 +461,7 @@ async fn failed_automatic_retry_rearms_terminal_unmaterialized_turn_without_repl
     assert_eq!(persisted_intent.successor_conversation_id, successor_id);
     assert!(f.db.get_messages(&successor_id).await.unwrap().is_empty());
 
-    let response = tokio::time::timeout(
+    let response = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         f.service().retry_pending_opening(&f.predecessor),
     )
@@ -525,7 +525,7 @@ async fn failed_automatic_retry_rearms_terminal_unmaterialized_turn_without_repl
 async fn saved_opening_retry_requires_capacity_and_retains_generated_intent_and_successor() {
     let f = Fixture::new().await;
     let original = f.reserve().await;
-    let error = tokio::time::timeout(
+    let error = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         f.service().retry_pending_opening(&f.predecessor),
     )
@@ -626,7 +626,7 @@ async fn generated_saved_opening_with_user_agent_retries_under_generated_authori
     assert_eq!(response.conversation_id, successor_id);
     assert_eq!(response.status, ContinueConversationStatus::AlreadyExists);
     assert!(response.error.is_none());
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         provider.entered.notified(),
     )
@@ -1274,7 +1274,7 @@ async fn pending_replay_requires_current_successor_capacity_and_retains_winning_
         .conversation_broadcaster(&f.predecessor)
         .await
         .subscribe();
-    let error = tokio::time::timeout(
+    let error = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         f.service()
             .continue_from_coordinator(f.request("losing-retry-key")),
@@ -1449,25 +1449,26 @@ async fn fresh_concurrent_requests_dispatch_one_opening_through_exact_turn_settl
     let start = Barrier::new(2);
     let left_service = f.service();
     let right_service = f.service();
-    let (left, right, ()) = tokio::time::timeout(std::time::Duration::from_secs(30), async {
-        tokio::join!(
-            async {
-                start.wait().await;
-                left_service.continue_from_coordinator(left_request).await
-            },
-            async {
-                start.wait().await;
-                right_service.continue_from_coordinator(right_request).await
-            },
-            async {
-                left_wait.await.expect("left request reached source gate");
-                right_wait.await.expect("right request reached source gate");
-                drop(source_gate);
-            },
-        )
-    })
-    .await
-    .expect("both concurrent requests finish after source admission");
+    let (left, right, ()) =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            tokio::join!(
+                async {
+                    start.wait().await;
+                    left_service.continue_from_coordinator(left_request).await
+                },
+                async {
+                    start.wait().await;
+                    right_service.continue_from_coordinator(right_request).await
+                },
+                async {
+                    left_wait.await.expect("left request reached source gate");
+                    right_wait.await.expect("right request reached source gate");
+                    drop(source_gate);
+                },
+            )
+        })
+        .await
+        .expect("both concurrent requests finish after source admission");
     let left = left.established().unwrap();
     let right = right.established().unwrap();
     let (created, replayed, winning_key) = match (&left.status, &right.status) {
@@ -1507,7 +1508,7 @@ async fn fresh_concurrent_requests_dispatch_one_opening_through_exact_turn_settl
     );
 
     let provider_conversation =
-        tokio::time::timeout(std::time::Duration::from_secs(30), entered.recv())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), entered.recv())
             .await
             .expect("fresh opening reaches provider")
             .expect("provider entry channel stays open");
@@ -1634,7 +1635,7 @@ async fn fresh_concurrent_requests_dispatch_one_opening_through_exact_turn_settl
         Err(mpsc::error::TryRecvError::Empty)
     ));
     provider.release.add_permits(1);
-    let settled_at = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    let settled_at = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         loop {
             match events
                 .recv()
@@ -1737,7 +1738,7 @@ async fn pending_replay_uses_winning_generated_opening_and_dispatches_it_once() 
     let mutation = predecessor_mutation.lock().await;
     assert!(successor_mutation.try_lock().is_err());
     drop(mutation);
-    let result = tokio::time::timeout(
+    let result = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         f.service()
             .continue_from_coordinator(f.request("losing-retry-key")),
@@ -1752,7 +1753,7 @@ async fn pending_replay_uses_winning_generated_opening_and_dispatches_it_once() 
         ContinueConversationStatus::AlreadyExists
     ));
     assert!(result.error.is_none());
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         provider.entered.notified(),
     )

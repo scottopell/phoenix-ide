@@ -1,5 +1,4 @@
 use super::*;
-use chrono::Utc;
 use phoenix_core::domain::{
     db_schema::{FinalizedToolResult, InputOrigin, MessageType, ToolResult},
     llm_types::MessageRole,
@@ -87,7 +86,7 @@ fn named_round(
         display_data: None,
         usage_data: None,
         origin: InputOrigin::SystemGenerated,
-        created_at: Utc::now(),
+        created_at: phoenix_time::utc_now(),
     };
     let result = if error {
         ToolResult::error(call.into(), output)
@@ -556,7 +555,7 @@ async fn native_client_protocol_survives_private_replay_retirement() {
         db.update_state_and_replay(
             CONVERSATION,
             &ConvState::Idle,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &ProviderReplayUpdate::Clear,
         )
         .await

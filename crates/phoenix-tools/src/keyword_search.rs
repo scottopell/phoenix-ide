@@ -720,7 +720,7 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
         let result = tool
             .ripgrep_capped(dir.path(), &terms, &cancel, MAX_COMBINED_RESULTS)
             .await;
@@ -737,9 +737,9 @@ mod tests {
 
         // `Child::kill().await` reaps before the call returns; confirm no `rg`
         // child for our term lingers (brief grace for OS-level reaping).
-        let reaped_deadline = std::time::Instant::now() + Duration::from_secs(2);
-        while rg_child_alive(&needle) && std::time::Instant::now() < reaped_deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let reaped_deadline = phoenix_time::Instant::now() + Duration::from_secs(2);
+        while rg_child_alive(&needle) && phoenix_time::Instant::now() < reaped_deadline {
+            phoenix_time::timer::sleep(Duration::from_millis(20)).await;
         }
         assert!(
             !rg_child_alive(&needle),
@@ -763,7 +763,7 @@ mod tests {
             .unwrap();
         }
         let tool = KeywordSearchTool;
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
         let count = tool
             .count_matches(dir.path(), "controller", &CancellationToken::new())
             .await

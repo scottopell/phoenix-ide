@@ -119,7 +119,7 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
         next_started(&mut starts).await;
     }
     release_fast.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(60), write_entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), write_entered)
         .await
         .unwrap()
         .unwrap();
@@ -133,8 +133,8 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
         .collect();
     assert_eq!(tokens.len(), 7);
     let cancellation = enqueue_cancel(&manager, &handle, route).await;
-    tokio::time::pause();
-    let interrupted_before_write_receipt = tokio::time::timeout(
+    phoenix_time::timer::pause();
+    let interrupted_before_write_receipt = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         futures::future::join_all(tokens.iter().map(CancellationToken::cancelled)),
     )
@@ -145,23 +145,23 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
         .is_some_and(tokio::task::JoinHandle::is_finished);
     let launched_while_held = starts.try_recv().is_ok();
     let requests_while_held = llm.recorded_requests().len();
-    tokio::time::advance(CANCELLATION_DEADLINE + Duration::from_millis(1)).await;
-    let retired_before_write_receipt = tokio::time::timeout(
+    phoenix_time::timer::advance(CANCELLATION_DEADLINE + Duration::from_millis(1)).await;
+    let retired_before_write_receipt = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         wait_for_finished(&tools, "stubborn-command", 7),
     )
     .await
     .is_ok();
     release_write.send(()).unwrap();
-    let settled_without_renewed_grace = tokio::time::timeout(
+    let settled_without_renewed_grace = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .is_ok();
     if !settled_without_renewed_grace {
-        tokio::time::advance(CANCELLATION_DEADLINE).await;
-        tokio::time::timeout(
+        phoenix_time::timer::advance(CANCELLATION_DEADLINE).await;
+        phoenix_time::timer::timeout(
             Duration::from_secs(60),
             states.wait_for(|state| matches!(state, ConvState::Idle)),
         )
@@ -169,9 +169,9 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
         .unwrap()
         .unwrap();
     }
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     if let Some(cancellation) = cancellation {
-        tokio::time::timeout(Duration::from_secs(60), cancellation)
+        phoenix_time::timer::timeout(Duration::from_secs(60), cancellation)
             .await
             .unwrap()
             .unwrap()
@@ -201,12 +201,18 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
 
 #[tokio::test]
 async fn acknowledged_cancel_interrupts_running_siblings_during_held_commit() {
-    cancellation_interrupts_held_sibling_commit(Route::Acknowledged).await;
+    Box::pin(cancellation_interrupts_held_sibling_commit(
+        Route::Acknowledged,
+    ))
+    .await;
 }
 
 #[tokio::test]
 async fn addressed_cancel_interrupts_running_siblings_during_held_commit() {
-    cancellation_interrupts_held_sibling_commit(Route::Addressed).await;
+    Box::pin(cancellation_interrupts_held_sibling_commit(
+        Route::Addressed,
+    ))
+    .await;
 }
 
 async fn queue_instruction(manager: &Arc<RuntimeManager>, storage: &InMemoryStorage) {
@@ -258,7 +264,7 @@ async fn final_checkpoint_cancellation(queued_steer: bool) {
         queue_instruction(&manager, &storage).await;
     }
     fast_release.add_permits(2);
-    tokio::time::timeout(Duration::from_secs(60), write_entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), write_entered)
         .await
         .unwrap()
         .unwrap();
@@ -275,14 +281,14 @@ async fn final_checkpoint_cancellation(queued_steer: bool) {
         .is_none());
     release_write.send(()).unwrap();
     let before_cancellation_commit = if let Some((entered, release)) = cancellation_commit {
-        let entered = tokio::time::timeout(Duration::from_secs(60), entered).await;
+        let entered = phoenix_time::timer::timeout(Duration::from_secs(60), entered).await;
         let plans = storage.capacity_plans.lock().unwrap().len();
         let _ = release.send(());
         Some((matches!(entered, Ok(Ok(()))), plans))
     } else {
         None
     };
-    let idle = tokio::time::timeout(
+    let idle = phoenix_time::timer::timeout(
         Duration::from_secs(60),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
@@ -385,13 +391,13 @@ async fn expired_wait_retires_only_its_task_while_a_sibling_commit_is_held() {
         next_started(&mut starts).await;
     }
     release_fast.add_permits(1);
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::pause();
-    tokio::time::advance(BASH_WAIT_EXECUTION_GRACE + Duration::from_millis(1)).await;
-    let wait_retired = tokio::time::timeout(
+    phoenix_time::timer::pause();
+    phoenix_time::timer::advance(BASH_WAIT_EXECUTION_GRACE + Duration::from_millis(1)).await;
+    let wait_retired = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         wait_for_finished(&tools, "held-wait", 1),
     )
@@ -408,14 +414,14 @@ async fn expired_wait_retires_only_its_task_while_a_sibling_commit_is_held() {
     deliver_cancel(manager.clone(), Route::Addressed)
         .await
         .unwrap();
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .unwrap()
     .unwrap();
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     handle.event_tx.send(Event::Shutdown).await.unwrap();
     actor.await.unwrap();
     manager.runtimes.write().await.remove("ordinary-batch");
@@ -452,24 +458,24 @@ async fn rejected_cancel_retains_original_resource_cutoff_without_retry() {
         .iter()
         .map(|(_, token)| token.clone())
         .collect();
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     let rejected = enqueue_cancel(&manager, &handle, Route::Acknowledged)
         .await
         .unwrap();
-    let signalled = tokio::time::timeout(
+    let signalled = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         futures::future::join_all(tokens.iter().map(CancellationToken::cancelled)),
     )
     .await
     .is_ok();
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
     release.send(()).unwrap();
     let diagnostic = rejected.await.unwrap().unwrap_err();
-    tokio::time::advance(CANCELLATION_DEADLINE + Duration::from_millis(1)).await;
-    let retired_without_retry = tokio::time::timeout(
+    phoenix_time::timer::advance(CANCELLATION_DEADLINE + Duration::from_millis(1)).await;
+    let retired_without_retry = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         wait_for_finished(&tools, "stubborn-command", 8),
     )
@@ -484,15 +490,15 @@ async fn rejected_cancel_retains_original_resource_cutoff_without_retry() {
     let retry = enqueue_cancel(&manager, &handle, Route::Acknowledged)
         .await
         .unwrap();
-    let retry_kept_cutoff = tokio::time::timeout(
+    let retry_kept_cutoff = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .is_ok();
     if !retry_kept_cutoff {
-        tokio::time::advance(CANCELLATION_DEADLINE).await;
-        tokio::time::timeout(
+        phoenix_time::timer::advance(CANCELLATION_DEADLINE).await;
+        phoenix_time::timer::timeout(
             Duration::from_secs(60),
             states.wait_for(|state| matches!(state, ConvState::Idle)),
         )
@@ -500,7 +506,7 @@ async fn rejected_cancel_retains_original_resource_cutoff_without_retry() {
         .unwrap()
         .unwrap();
     }
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     retry.await.unwrap().unwrap();
     handle.event_tx.send(Event::Shutdown).await.unwrap();
     assert_eq!(

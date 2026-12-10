@@ -228,7 +228,7 @@ impl ReminderService for HostReminderService {
             .upgrade()
             .ok_or("runtime is no longer available")?;
         let db = runtime.db();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let now_us =
             ReminderTimestampUs::parse(now.timestamp_micros()).map_err(|e| e.to_string())?;
         let result = match operation {
@@ -524,7 +524,7 @@ mod mutation_tests {
                 }
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(10), entered)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), entered)
             .await
             .unwrap()
             .unwrap();
@@ -602,7 +602,7 @@ mod mutation_tests {
                 &source_call,
                 ReminderText::parse("check").unwrap(),
                 phoenix_tools::reminders::ReminderWhen::After { seconds: 0 },
-                Utc::now()
+                phoenix_time::utc_now()
             )
             .await
             .is_err());
@@ -614,7 +614,7 @@ mod mutation_tests {
                 &source_call,
                 ReminderText::parse("check").unwrap(),
                 phoenix_tools::reminders::ReminderWhen::After { seconds: 10 },
-                Utc::now()
+                phoenix_time::utc_now()
             )
             .await
             .is_err());

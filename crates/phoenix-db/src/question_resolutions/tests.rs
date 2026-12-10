@@ -93,7 +93,7 @@ fn settlement(
             origin,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         },
         ask: AskReference {
             message_id: ask.map(Into::into),
@@ -103,7 +103,7 @@ fn settlement(
         outcome,
         replay_update: matches!(reply, Reply::Dismissal).then_some(ProviderReplayUpdate::Clear),
         state,
-        state_updated_at: Utc::now(),
+        state_updated_at: phoenix_time::utc_now(),
         terminal: None,
     }
 }

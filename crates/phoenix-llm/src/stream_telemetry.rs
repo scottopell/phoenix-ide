@@ -1,5 +1,5 @@
 use crate::{LlmAttemptCapture, LlmResponse, ProviderStreamTelemetry, StreamTelemetryOutputKind};
-use std::time::Instant;
+use phoenix_time::Instant;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum GenerationKind {

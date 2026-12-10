@@ -66,8 +66,9 @@ use axum::{
     Json, Router,
 };
 use chrono::Datelike;
-use chrono::{Local, Timelike};
+use chrono::Timelike;
 use futures::future::BoxFuture;
+use phoenix_time::{Duration, SystemTime};
 use rand::seq::IndexedRandom;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -76,7 +77,6 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path as FsPath, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime};
 use tokio::io::AsyncWriteExt;
 use tower_http::trace::TraceLayer;
 use tracing::Instrument;
@@ -2014,7 +2014,7 @@ pub(super) fn start_attachment_cleanup_task(
             if runtime.fatal_local_authority_is_latched() {
                 return;
             }
-            tokio::time::sleep(Duration::from_secs(24 * 60 * 60)).await;
+            phoenix_time::timer::sleep(Duration::from_secs(24 * 60 * 60)).await;
         }
     });
 }
@@ -2423,7 +2423,7 @@ async fn cancel_product_conversation_creation(
         .map_err(|()| AppError::Internal("local authority is closed".to_string()))?;
     if !state
         .db
-        .cancel_product_creation(&request_id, chrono::Utc::now())
+        .cancel_product_creation(&request_id, phoenix_time::utc_now())
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?
     {
@@ -2599,7 +2599,7 @@ async fn delete_product_conversation_creation(
         .map_err(|()| AppError::Internal("local authority is closed".to_string()))?;
     if !state
         .db
-        .request_product_creation_deletion(&request_id, chrono::Utc::now())
+        .request_product_creation_deletion(&request_id, phoenix_time::utc_now())
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?
     {
@@ -2675,7 +2675,7 @@ mod product_creation_acceptance_tests {
         let request_id = uuid::Uuid::new_v4().to_string();
         let body = request_body(&request_id, repo.path().to_str().unwrap());
         let app = create_router(state.clone());
-        let first = tokio::time::timeout(
+        let first = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(2),
             post_creation(&app, &body),
         )
@@ -2892,7 +2892,7 @@ mod product_creation_acceptance_tests {
         assert!(pending.get("canonical_route").is_none());
         state
             .db
-            .cancel_product_creation(&request_id, chrono::Utc::now())
+            .cancel_product_creation(&request_id, phoenix_time::utc_now())
             .await
             .unwrap();
         let cancelling = json_body(get(uri).await.unwrap()).await;
@@ -2983,7 +2983,7 @@ mod product_creation_acceptance_tests {
                     request_id,
                     "public-history-fixture",
                     "public-history-claim",
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                     chrono::Duration::minutes(5),
                 )
                 .await
@@ -5477,7 +5477,7 @@ async fn stream_conversation(
     // Reserve and subscribe the conversation's stable broadcaster before any
     // snapshot read or runtime materialization. The eventual runtime inherits
     // this broadcaster, so events cannot fall into a subscribe/start gap.
-    let broadcaster_started = std::time::Instant::now();
+    let broadcaster_started = phoenix_time::Instant::now();
     let broadcast_tx = state.runtime.conversation_broadcaster(&id).await;
     init_trace.record_ms(
         "stream.broadcaster_reservation_ms",
@@ -5511,7 +5511,7 @@ async fn stream_conversation(
         cursor_replay_served,
     ) = snapshot_pending_for_stream(&broadcast_tx, &query);
 
-    let transcript_started = std::time::Instant::now();
+    let transcript_started = phoenix_time::Instant::now();
     let db = state.runtime.db();
     let stable = stable_transcript_read(db, &id, |db, id, attempt| {
         let query = query.clone();
@@ -5584,7 +5584,7 @@ async fn stream_conversation(
             .map_or(0, crate::db::UsageData::context_window_used)
     };
 
-    let metadata_started = std::time::Instant::now();
+    let metadata_started = phoenix_time::Instant::now();
     // Derive project_name from the project's canonical_path (repo root dirname).
     let project_name = if let Some(ref project_id) = conversation.project_id {
         state.db.get_project(project_id).await.ok().and_then(|p| {
@@ -5597,7 +5597,7 @@ async fn stream_conversation(
     };
 
     let mut init_conversation = enrich_conversation_with_seed(&state, &conversation, false).await?;
-    let pr_cache_started = std::time::Instant::now();
+    let pr_cache_started = phoenix_time::Instant::now();
     init_conversation.cached_pr = cached_pr_summary_for_conversation(&state, &conversation).await?;
     init_trace.record_ms("stream.pr_cache_lookup_ms", pr_cache_started.elapsed());
     // The persisted PR association remains the offline/failure seed while the
@@ -5928,7 +5928,7 @@ async fn cancel_conversation_inner(
         state
             .runtime
             .db()
-            .cancel_conversation_creation(&id, chrono::Utc::now())
+            .cancel_conversation_creation(&id, phoenix_time::utc_now())
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?;
         let cancelled = state
@@ -7106,7 +7106,7 @@ async fn discard_unfinished_creation_inner(
     if let Err(error) = state
         .runtime
         .db()
-        .request_conversation_creation_deletion(&id, chrono::Utc::now())
+        .request_conversation_creation_deletion(&id, phoenix_time::utc_now())
         .await
     {
         if !matches!(error, DbError::Sqlx(sqlx::Error::RowNotFound)) {
@@ -8766,7 +8766,7 @@ pub(crate) fn slugify_label(label: &str) -> String {
 }
 
 pub(crate) fn generate_slug() -> String {
-    let now = Local::now();
+    let now = phoenix_time::local_now();
 
     // Day of week
     let day = match now.weekday() {
@@ -9765,7 +9765,7 @@ mod conversation_cwd_validation_tests {
         .expect("store an old-mode job");
 
         // The worker that materialized the worktree stopped; its lease expired.
-        let then = chrono::Utc::now() - chrono::Duration::minutes(5);
+        let then = phoenix_time::utc_now() - chrono::Duration::minutes(5);
         let crate::db::CreationClaimOutcome::Claimed(job) = state
             .db
             .claim_next_conversation_creation_job(
@@ -9949,7 +9949,7 @@ mod conversation_cwd_validation_tests {
             .claim_next_conversation_creation_job(
                 &phoenix_core::domain::creation_protocol::CreationWorkerId("test-worker".into()),
                 &phoenix_core::domain::creation_protocol::CreationClaimToken("test-token".into()),
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(1),
             )
             .await
@@ -9964,7 +9964,11 @@ mod conversation_cwd_validation_tests {
         };
         state
             .db
-            .complete_conversation_creation_job("job-completed-shell", &claim, chrono::Utc::now())
+            .complete_conversation_creation_job(
+                "job-completed-shell",
+                &claim,
+                phoenix_time::utc_now(),
+            )
             .await
             .expect("complete job");
         let mut req = create_request("/tmp".to_string());
@@ -11098,7 +11102,7 @@ pub(crate) mod hard_delete_cascade_tests {
     fn stable_render_unit_start_matches_ui_conceptual_sequences() {
         use phoenix_core::domain::llm_types::ContentBlock;
 
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         let messages = vec![
             crate::db::Message {
                 origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
@@ -12252,7 +12256,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 sequence_id: 1,
                 message_type: crate::db::MessageType::User,
                 content: crate::db::MessageContent::user("hi"),
-                created_at: chrono::Utc::now(),
+                created_at: phoenix_time::utc_now(),
                 display_data: None,
                 usage_data: None,
             }],
@@ -12272,7 +12276,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 sequence_id: 2,
                 message_type: crate::db::MessageType::User,
                 content: crate::db::MessageContent::user("hi"),
-                created_at: chrono::Utc::now(),
+                created_at: phoenix_time::utc_now(),
                 display_data: None,
                 usage_data: None,
             }],
@@ -12289,7 +12293,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 sequence_id: 99,
                 message_type: crate::db::MessageType::User,
                 content: crate::db::MessageContent::user("hi"),
-                created_at: chrono::Utc::now(),
+                created_at: phoenix_time::utc_now(),
                 display_data: None,
                 usage_data: None,
             }],
@@ -13513,7 +13517,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .transition_to_terminal(
                 FinalCause::Exited { exit_code: Some(0) },
                 std::time::Duration::from_millis(21),
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 phoenix_tools::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;
@@ -13602,7 +13606,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .transition_to_terminal(
                 FinalCause::Exited { exit_code: Some(0) },
                 std::time::Duration::from_millis(1),
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 phoenix_tools::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;
@@ -13684,7 +13688,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
         let mut saw_update = false;
         while let Ok(event) =
-            tokio::time::timeout(std::time::Duration::from_millis(200), rx.recv()).await
+            phoenix_time::timer::timeout(std::time::Duration::from_millis(200), rx.recv()).await
         {
             match event {
                 Ok(SseEvent::WorkScopeUpdate { inventory, .. }) => {
@@ -14046,7 +14050,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
         assert!(response.ok);
         assert!(!response.no_op);
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let queue_empty = state
                     .db
@@ -14120,7 +14124,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
         assert!(response.ok);
         assert!(response.no_op, "the direct turn was already terminal");
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 let queue_empty = !state
                     .db
@@ -14687,7 +14691,7 @@ pub(crate) mod hard_delete_cascade_tests {
         for pair in ids.windows(2) {
             let predecessor_id = pair[0];
             let id = pair[1];
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = phoenix_time::utc_now().to_rfc3339();
             let scope_id = format!("scope-{id}");
             let mut tx = state
                 .db
@@ -15748,7 +15752,7 @@ mod regenerate_conversation_name_tests {
         let generating_state = state.clone();
         let generation =
             tokio::spawn(async move { regenerate(&generating_state, "original-name").await });
-        tokio::time::timeout(std::time::Duration::from_secs(2), started.acquire())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(2), started.acquire())
             .await
             .unwrap()
             .unwrap()
@@ -16020,7 +16024,7 @@ mod upgrade_model_state_guard_tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let settled = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let settled = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             let mut requesting = false;
             loop {
                 match events.recv().await.unwrap() {
@@ -16394,7 +16398,7 @@ default = ["down", "up", "plain"]
         )
         .await
         .into_response();
-        let body = tokio::time::timeout(
+        let body = phoenix_time::timer::timeout(
             Duration::from_secs(20),
             axum::body::to_bytes(response.into_body(), usize::MAX),
         )
@@ -18280,10 +18284,11 @@ mod chat_authority_tests {
             result.0.steering,
             "must be routed as steering, not UserMessage"
         );
-        let queued_event = tokio::time::timeout(std::time::Duration::from_secs(1), sse_rx.recv())
-            .await
-            .expect("queued event timeout")
-            .expect("queued event");
+        let queued_event =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(1), sse_rx.recv())
+                .await
+                .expect("queued event timeout")
+                .expect("queued event");
         let SseEvent::SteerMessageQueued { message, .. } = queued_event else {
             panic!("expected steer_message_queued event");
         };
@@ -18368,7 +18373,7 @@ mod chat_authority_tests {
             .await
             .expect("idempotent retry");
         if let Ok(Ok(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(25), first.recv()).await
+            phoenix_time::timer::timeout(std::time::Duration::from_millis(25), first.recv()).await
         {
             panic!("idempotent retry published an unexpected event: {event:?}");
         }
@@ -18413,7 +18418,7 @@ mod chat_authority_tests {
                 message,
                 queue_position,
                 ..
-            } = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            } = phoenix_time::timer::timeout(std::time::Duration::from_secs(1), events.recv())
                 .await
                 .expect("queued event timeout")
                 .expect("queued event")
@@ -18477,13 +18482,13 @@ mod chat_authority_tests {
         .expect("idempotent retry");
 
         assert!(matches!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), executor_events.recv())
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(1), executor_events.recv())
                 .await
                 .expect("executor notification timeout"),
             Some(Event::CancelSteerMessage { message_id }) if message_id == "already-removed"
         ));
         if let Ok(Ok(event)) =
-            tokio::time::timeout(std::time::Duration::from_millis(25), sse.recv()).await
+            phoenix_time::timer::timeout(std::time::Duration::from_millis(25), sse.recv()).await
         {
             panic!("absent durable row published an unexpected SSE event: {event:?}");
         }
@@ -20155,17 +20160,18 @@ mod handoff_capacity_api_tests {
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{body}");
-            let completed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-                loop {
-                    if matches!(
-                        events.recv().await.unwrap(),
-                        crate::runtime::SseEvent::ConversationBecameTerminal { .. }
-                    ) {
-                        break;
+            let completed =
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
+                    loop {
+                        if matches!(
+                            events.recv().await.unwrap(),
+                            crate::runtime::SseEvent::ConversationBecameTerminal { .. }
+                        ) {
+                            break;
+                        }
                     }
-                }
-            })
-            .await;
+                })
+                .await;
             assert!(
                 completed.is_ok(),
                 "regenerated summary did not complete; coordinator={coordinator}, persisted={:?}",
@@ -20355,7 +20361,7 @@ mod handoff_capacity_api_tests {
         )
         .await
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
             loop {
                 if let crate::runtime::SseEvent::Message { message, .. } = opening_events.recv().await.unwrap() {
                     if matches!(message.content, crate::db::MessageContent::Continuation(content) if content.summary == "short generated context") { break; }
@@ -20955,7 +20961,7 @@ mod retired_disk_cleanup_tests {
         use phoenix_core::domain::product_conversation::ProductConversationId;
         use phoenix_core::domain::sm_state::ConvState;
         use phoenix_core::work_scope::{RuntimeRole, WorkScopeId};
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         Conversation {
             id: "detached".to_string(),
             product_conversation_id: ProductConversationId::parse("detached").unwrap(),

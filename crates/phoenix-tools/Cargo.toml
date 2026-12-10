@@ -12,6 +12,7 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
+phoenix-time = { workspace = true }
 phoenix-svg = { workspace = true }
 # Shared domain vocabulary (llm_types, bash_types, tool_wire), the narrow
 # LlmSelector/CompletionService capability traits, WorkScope, and TaskSource.
@@ -100,6 +101,7 @@ tracing = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["env-filter"] }
 
 [dev-dependencies]
+phoenix-time = { workspace = true, features = ["test-support"] }
 # Browser managers in tests use private state, never the real Phoenix home.
 phoenix-browser = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }

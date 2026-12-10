@@ -1,7 +1,7 @@
 use super::*;
 
 fn at() -> GoalTimestampUs {
-    GoalTimestampUs::parse(chrono::Utc::now().timestamp_micros() + 1_000_000).unwrap()
+    GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros() + 1_000_000).unwrap()
 }
 
 fn stop_request(owner: ProductConversationId) -> ControlRequest {
@@ -312,7 +312,7 @@ async fn cancelled_control_commit_boundary_closes_owner_without_publishing_revoc
             )
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(30), committed)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), committed)
         .await
         .expect("commit barrier liveness")
         .expect("commit reached");

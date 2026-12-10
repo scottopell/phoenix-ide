@@ -166,14 +166,14 @@ async fn prepare_sse_delivery(
 /// init item. Unlike the HTTP stream span, this ends when init is serialized
 /// and yielded, not when the long-lived `EventSource` disconnects.
 pub(crate) struct SseInitTrace {
-    started: std::time::Instant,
+    started: phoenix_time::Instant,
     span: tracing::Span,
 }
 
 impl SseInitTrace {
     pub(crate) fn new() -> Self {
         Self {
-            started: std::time::Instant::now(),
+            started: phoenix_time::Instant::now(),
             span: tracing::info_span!(
                 target: "phoenix_ide::otel",
                 "conversation.stream.init",
@@ -244,7 +244,7 @@ pub fn sse_stream(
 ) -> impl IntoResponse {
     let init_db = db.clone();
     let init = futures::stream::once(async move {
-        let serialization_started = std::time::Instant::now();
+        let serialization_started = phoenix_time::Instant::now();
         let event = prepare_sse_delivery(&init_db, init_event, audience)
             .await?
             .expect("init is visible to every SSE audience");
@@ -1869,7 +1869,7 @@ mod tests {
         // ring clears.
         let msg = {
             use crate::db::{Message, MessageContent, MessageType};
-            use chrono::Utc;
+
             Message {
                 origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
                 message_id: "m1".to_string(),
@@ -1879,7 +1879,7 @@ mod tests {
                 content: MessageContent::agent(vec![phoenix_llm::ContentBlock::text("hi")]),
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             }
         };
         let _ = broadcaster.send_persisted_message(msg);
@@ -2182,7 +2182,7 @@ mod tests {
                 ("owed ordinary edit", 22),
                 ("owed-token", 23),
             ] {
-                let chunk = tokio::time::timeout(Duration::from_secs(1), body.next())
+                let chunk = phoenix_time::timer::timeout(Duration::from_secs(1), body.next())
                     .await
                     .expect("stream makes progress")
                     .expect("stream must not close")
@@ -2238,7 +2238,7 @@ mod tests {
                     sse_stream(db.clone(), successor.id.clone(), init, rx, None, audience)
                         .into_response();
                 let mut body = response.into_body().into_data_stream();
-                let chunk = tokio::time::timeout(Duration::from_secs(1), body.next())
+                let chunk = phoenix_time::timer::timeout(Duration::from_secs(1), body.next())
                     .await
                     .unwrap()
                     .expect("reconnect must deliver current init")
@@ -2272,7 +2272,7 @@ mod tests {
                         request_id: "update-test".into(),
                     })
                     .unwrap();
-                let chunk = tokio::time::timeout(Duration::from_secs(1), body.next())
+                let chunk = phoenix_time::timer::timeout(Duration::from_secs(1), body.next())
                     .await
                     .unwrap()
                     .expect("reconnected stream remains open")
@@ -2309,7 +2309,7 @@ mod tests {
                     audience,
                 )
                 .into_response();
-                let bytes = tokio::time::timeout(
+                let bytes = phoenix_time::timer::timeout(
                     Duration::from_secs(1),
                     axum::body::to_bytes(response.into_body(), usize::MAX),
                 )

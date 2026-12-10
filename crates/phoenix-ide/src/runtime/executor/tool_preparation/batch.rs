@@ -90,7 +90,7 @@ struct RunningCall {
     task: JoinHandle<()>,
     receiver: oneshot::Receiver<ToolExecOutcome>,
     publication: Option<Arc<()>>,
-    cutoff: Option<tokio::time::Instant>,
+    cutoff: Option<phoenix_time::timer::Instant>,
     cancel_on_drop: bool,
 }
 
@@ -185,7 +185,7 @@ impl ForegroundDispatch {
         if !batch.lifecycle.is_open() {
             return;
         }
-        let now = tokio::time::Instant::now();
+        let now = phoenix_time::timer::Instant::now();
         for call in &mut batch.calls {
             let expired = matches!(&call.phase, CallPhase::Running(execution)
                 if execution.cutoff.is_some_and(|cutoff| wait_execution_cutoff(cutoff) <= now));
@@ -261,7 +261,7 @@ impl ForegroundDispatch {
         }
     }
 
-    pub(in super::super) fn batch_deadline(&self) -> Option<tokio::time::Instant> {
+    pub(in super::super) fn batch_deadline(&self) -> Option<phoenix_time::timer::Instant> {
         let Self::OrdinaryBatch(batch) = self else {
             return None;
         };
@@ -286,9 +286,9 @@ impl ForegroundDispatch {
             .calls
             .iter()
             .filter_map(|call| match &call.phase {
-                CallPhase::Settling(Some(execution)) => execution
-                    .cutoff
-                    .map(|cutoff| cutoff.saturating_duration_since(tokio::time::Instant::now())),
+                CallPhase::Settling(Some(execution)) => execution.cutoff.map(|cutoff| {
+                    cutoff.saturating_duration_since(phoenix_time::timer::Instant::now())
+                }),
                 _ => None,
             })
             .min()
@@ -422,13 +422,15 @@ impl OrdinaryBatch {
             receiver,
             publication: Some(publication),
             cutoff: invocation_wait_bound(&selection.tool)
-                .map(|bound| tokio::time::Instant::now() + bound),
+                .map(|bound| phoenix_time::timer::Instant::now() + bound),
             cancel_on_drop: true,
         });
     }
 }
 
-fn wait_execution_cutoff(settlement_cutoff: tokio::time::Instant) -> tokio::time::Instant {
+fn wait_execution_cutoff(
+    settlement_cutoff: phoenix_time::timer::Instant,
+) -> phoenix_time::timer::Instant {
     let settlement_only_grace = super::super::BASH_WAIT_SETTLEMENT_GRACE
         .checked_sub(super::super::BASH_WAIT_EXECUTION_GRACE)
         .expect("execution grace precedes settlement grace");

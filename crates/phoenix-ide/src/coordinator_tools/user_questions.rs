@@ -59,7 +59,7 @@ impl Tool for PostUserQuestion {
                 &request_id,
                 &ctx.conversation_id,
                 &parsed.questions,
-                chrono::Utc::now().timestamp_micros(),
+                phoenix_time::utc_now().timestamp_micros(),
             )
             .await
         {
@@ -117,7 +117,7 @@ impl Tool for WithdrawUserQuestion {
             .settle_coordinator_question(
                 &parsed.request_id,
                 CoordinatorQuestionClose::Withdrawn,
-                chrono::Utc::now().timestamp_micros(),
+                phoenix_time::utc_now().timestamp_micros(),
             )
             .await
         {

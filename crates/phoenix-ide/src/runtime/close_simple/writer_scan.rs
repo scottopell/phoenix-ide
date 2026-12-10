@@ -95,8 +95,10 @@ fn path_is_within(candidate: &Path, directory: &Path) -> bool {
     candidate == directory || candidate.starts_with(directory)
 }
 
-fn check_directory_deletion_deadline(deadline: Option<std::time::Instant>) -> Result<(), String> {
-    if deadline.is_some_and(|deadline| std::time::Instant::now() >= deadline) {
+fn check_directory_deletion_deadline(
+    deadline: Option<phoenix_time::Instant>,
+) -> Result<(), String> {
+    if deadline.is_some_and(|deadline| phoenix_time::Instant::now() >= deadline) {
         return Err("descriptor-bound directory deletion exceeded its deadline".to_string());
     }
     Ok(())
@@ -143,7 +145,7 @@ impl From<CloseWriterGap> for WriterScanError {
     }
 }
 
-fn writer_scan_check(deadline: std::time::Instant) -> Result<(), WriterScanError> {
+fn writer_scan_check(deadline: phoenix_time::Instant) -> Result<(), WriterScanError> {
     check_directory_deletion_deadline(Some(deadline)).map_err(WriterScanError::Stopped)
 }
 
@@ -152,7 +154,7 @@ fn writer_scan_check(deadline: std::time::Instant) -> Result<(), WriterScanError
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn scan_writer_entries<T, M>(
     entries: impl IntoIterator<Item = T>,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     mut inspect: impl FnMut(T) -> Result<Option<M>, WriterScanError>,
 ) -> Result<Option<M>, WriterScanError> {
     let mut entries = entries.into_iter();
@@ -198,7 +200,7 @@ fn writer_gap(
 
 pub(crate) fn quarantine_has_external_writer_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     scan_writer_detectors(
         deadline,
@@ -209,7 +211,7 @@ pub(crate) fn quarantine_has_external_writer_until(
 }
 
 fn scan_writer_detectors(
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     mut descriptor: impl FnMut() -> Result<ExternalWriterEvidence, String>,
     mut cwd: impl FnMut() -> Result<ExternalWriterEvidence, String>,
     mut mapping: impl FnMut() -> Result<ExternalWriterEvidence, String>,
@@ -234,7 +236,7 @@ fn quarantine_has_writable_mappings_in_until(
     path: &Path,
     proc_root: &Path,
     effective_uid: libc::uid_t,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     linux_writer_scan_until(
         path,
@@ -293,7 +295,7 @@ fn quarantine_has_writable_mappings_in_until(
 #[cfg(target_os = "macos")]
 fn quarantine_has_writable_mappings_mac_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     use std::ffi::CStr;
     use std::mem::{size_of, MaybeUninit};
@@ -409,7 +411,7 @@ fn quarantine_has_process_cwd_in_until(
     path: &Path,
     proc_root: &Path,
     effective_uid: libc::uid_t,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     linux_writer_scan_until(
         path,
@@ -437,7 +439,7 @@ fn quarantine_has_process_cwd_in_until(
 #[cfg(target_os = "macos")]
 fn macos_uid_pids_until(
     effective_uid: libc::uid_t,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<Vec<i32>, WriterScanError> {
     macos_uid_pids_with_until(
         effective_uid,
@@ -452,7 +454,7 @@ fn macos_uid_pids_until(
 fn macos_uid_pids_with_until(
     effective_uid: libc::uid_t,
     mut list: impl FnMut(u32, u32, *mut libc::c_void, i32) -> i32,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<Vec<i32>, WriterScanError> {
     use std::mem::size_of;
 
@@ -498,7 +500,7 @@ fn macos_uid_pids_with_until(
 #[cfg(target_os = "macos")]
 fn quarantine_has_process_cwd_mac_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     use std::ffi::CStr;
     use std::mem::{size_of, MaybeUninit};
@@ -617,7 +619,7 @@ fn linux_writer_io_diagnostic(operation: &str, path: &Path, error: &std::io::Err
 fn linux_zombie_has_no_sibling_threads_until(
     process: &Path,
     status: &str,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<(), WriterScanError> {
     writer_scan_check(deadline)?;
     let validate = |sample: &str| -> Result<(), WriterScanError> {
@@ -702,7 +704,7 @@ fn linux_process_owner_until(
     process: &std::fs::DirEntry,
     effective_uid: libc::uid_t,
     inventory: &str,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<LinuxProcessOwner, WriterScanError> {
     writer_scan_check(deadline)?;
     let status_result = std::fs::read_to_string(process.path().join("status"));
@@ -766,7 +768,7 @@ fn linux_process_owner_until(
 fn linux_writer_process_until(
     process: &Path,
     boot_id: &str,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<CloseWriterProcess, WriterScanError> {
     writer_scan_check(deadline)?;
     let pid = process
@@ -829,7 +831,7 @@ fn linux_writer_scan_until(
     proc_root: &Path,
     effective_uid: libc::uid_t,
     detector: CloseWriterDetector,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     mut inspect: impl FnMut(
         &Path,
         &Path,
@@ -941,7 +943,7 @@ fn linux_writer_candidate_until(
     effective_uid: libc::uid_t,
     detector: CloseWriterDetector,
     pid: u32,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<bool, WriterScanError> {
     let owner = linux_process_owner_until(process, effective_uid, detector.as_str(), deadline);
     writer_scan_check(deadline)?;
@@ -967,7 +969,7 @@ fn linux_writer_identity_before_until(
     boot_id: &str,
     detector: CloseWriterDetector,
     pid: u32,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<CloseWriterProcess, WriterScanError> {
     let before_result = linux_writer_process_until(process, boot_id, deadline);
     writer_scan_check(deadline)?;
@@ -983,7 +985,10 @@ fn linux_writer_identity_before_until(
 }
 
 #[cfg(target_os = "linux")]
-fn linux_writer_target_until(path: &Path, deadline: std::time::Instant) -> Result<PathBuf, String> {
+fn linux_writer_target_until(
+    path: &Path,
+    deadline: phoenix_time::Instant,
+) -> Result<PathBuf, String> {
     check_directory_deletion_deadline(Some(deadline))?;
     let canonical_result = path.canonicalize();
     check_directory_deletion_deadline(Some(deadline))?;
@@ -995,7 +1000,7 @@ fn linux_writer_target_until(path: &Path, deadline: std::time::Instant) -> Resul
 #[cfg(target_os = "linux")]
 fn linux_writer_inventory_until(
     proc_root: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<(String, std::fs::ReadDir), WriterScanError> {
     writer_scan_check(deadline)?;
     let boot_result = std::fs::read_to_string(proc_root.join("sys/kernel/random/boot_id"));
@@ -1034,7 +1039,7 @@ fn linux_writer_process_still_matches_until(
     boot_id: &str,
     effective_uid: libc::uid_t,
     detector: CloseWriterDetector,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     before: &CloseWriterProcess,
 ) -> Result<bool, String> {
     let after = linux_writer_process_until(&process.path(), boot_id, deadline);
@@ -1108,7 +1113,7 @@ fn linux_fd_access(info: &str) -> Result<CloseDescriptorAccess, CloseWriterGap> 
 fn quarantine_has_open_descriptors_with_info_reader_until_scoped(
     path: &Path,
     proc_root: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     mut read_info: impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<ExternalWriterEvidence, String> {
     // SAFETY: geteuid has no preconditions.
@@ -1195,7 +1200,7 @@ fn revalidate_linux_descriptor_until(
     metadata: &std::fs::Metadata,
     access: CloseDescriptorAccess,
     info_path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     read_info: &mut impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<(), WriterScanError> {
     use std::os::unix::fs::MetadataExt as _;
@@ -1280,7 +1285,7 @@ fn macos_selected_process_uid(
 fn mac_writer_process_until(
     pid: libc::pid_t,
     effective_uid: libc::uid_t,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<CloseWriterProcess, WriterScanError> {
     use std::mem::{size_of, MaybeUninit};
     use std::os::unix::ffi::OsStrExt as _;
@@ -1357,7 +1362,7 @@ fn stable_writer_observation(
 fn mac_writer_scan_until(
     path: &Path,
     detector: CloseWriterDetector,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     mut inspect: impl FnMut(
         libc::pid_t,
         &Path,
@@ -1485,7 +1490,7 @@ fn mac_vnode_fd_info(
 #[cfg(target_os = "macos")]
 fn mac_vnode_descriptors_until(
     pid: libc::pid_t,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<Vec<libc::proc_fdinfo>, WriterScanError> {
     use std::mem::size_of;
 
@@ -1545,7 +1550,7 @@ fn mac_vnode_descriptors_until(
 fn mac_inspect_open_descriptors_until(
     pid: libc::pid_t,
     canonical: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<Option<(PathBuf, CloseWriterAuthority)>, WriterScanError> {
     use std::ffi::CStr;
     use std::os::unix::ffi::OsStrExt as _;
@@ -1606,7 +1611,7 @@ fn mac_inspect_open_descriptors_until(
 #[cfg(target_os = "macos")]
 fn quarantine_has_open_descriptors_mac_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     quarantine_has_open_descriptors_mac_until_scoped(path, deadline)
 }
@@ -1614,7 +1619,7 @@ fn quarantine_has_open_descriptors_mac_until(
 #[cfg(target_os = "macos")]
 fn quarantine_has_open_descriptors_mac_until_scoped(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     mac_writer_scan_until(
         path,
@@ -1632,7 +1637,7 @@ fn quarantine_has_open_descriptors(_path: &Path) -> Result<ExternalWriterEvidenc
 #[cfg(target_os = "linux")]
 fn quarantine_has_open_descriptors_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     check_directory_deletion_deadline(Some(deadline))?;
     let result = quarantine_has_open_descriptors_with_info_reader_until_scoped(
@@ -1648,7 +1653,7 @@ fn quarantine_has_open_descriptors_until(
 #[cfg(target_os = "macos")]
 fn quarantine_has_open_descriptors_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     check_directory_deletion_deadline(Some(deadline))?;
     quarantine_has_open_descriptors_mac_until(path, deadline)
@@ -1657,7 +1662,7 @@ fn quarantine_has_open_descriptors_until(
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn quarantine_has_open_descriptors_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     check_directory_deletion_deadline(Some(deadline))?;
     let result = quarantine_has_open_descriptors(path);
@@ -1667,7 +1672,7 @@ fn quarantine_has_open_descriptors_until(
 
 fn quarantine_has_process_cwd_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     check_directory_deletion_deadline(Some(deadline))?;
     #[cfg(target_os = "linux")]
@@ -1685,7 +1690,7 @@ fn quarantine_has_process_cwd_until(
 
 fn quarantine_has_writable_mappings_until(
     path: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<ExternalWriterEvidence, String> {
     check_directory_deletion_deadline(Some(deadline))?;
     #[cfg(target_os = "linux")]
@@ -1716,7 +1721,7 @@ fn linux_writer_scan(
         proc_root,
         effective_uid,
         detector,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        phoenix_time::Instant::now() + std::time::Duration::from_secs(30),
         |process, canonical| inspect(process, canonical).map_err(WriterScanError::from),
     )
 }
@@ -1740,7 +1745,7 @@ fn quarantine_has_open_descriptors_with_info_reader(
     quarantine_has_open_descriptors_with_info_reader_until(
         path,
         proc_root,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        phoenix_time::Instant::now() + std::time::Duration::from_secs(30),
         read_info,
     )
 }
@@ -1749,7 +1754,7 @@ fn quarantine_has_open_descriptors_with_info_reader(
 fn quarantine_has_open_descriptors_with_info_reader_until(
     path: &Path,
     proc_root: &Path,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
     read_info: impl FnMut(&Path) -> std::io::Result<String>,
 ) -> Result<ExternalWriterEvidence, String> {
     quarantine_has_open_descriptors_with_info_reader_until_scoped(
@@ -1767,7 +1772,7 @@ fn quarantine_has_process_cwd_in(
         path,
         proc_root,
         effective_uid,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        phoenix_time::Instant::now() + std::time::Duration::from_secs(30),
     )
 }
 
@@ -1781,7 +1786,7 @@ fn quarantine_has_writable_mappings_in(
         path,
         proc_root,
         effective_uid,
-        std::time::Instant::now() + std::time::Duration::from_secs(30),
+        phoenix_time::Instant::now() + std::time::Duration::from_secs(30),
     )
 }
 
@@ -1793,8 +1798,8 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn macos_disposable_writer_scan_finds_same_user_process_cwd() {
+        use phoenix_time::{Duration, Instant};
         use std::process::Command;
-        use std::time::{Duration, Instant};
 
         let target = tempfile::tempdir().unwrap();
         let mut writer = Command::new("/bin/sleep")
@@ -1849,7 +1854,7 @@ mod tests {
                 listed.set(true);
                 0
             },
-            std::time::Instant::now()
+            phoenix_time::Instant::now()
                 .checked_sub(std::time::Duration::from_secs(1))
                 .unwrap(),
         );
@@ -1943,7 +1948,7 @@ mod tests {
             let result = super::linux_writer_process_until(
                 &temp.path().join(name),
                 "test-boot",
-                std::time::Instant::now(),
+                phoenix_time::Instant::now(),
             );
             assert!(matches!(result, Err(super::WriterScanError::Stopped(_))));
         }
@@ -1965,7 +1970,7 @@ mod tests {
                 std::fs::write(path.join("status"), status).unwrap();
             }
             let result =
-                super::linux_process_owner_until(&process, 1, "test", std::time::Instant::now());
+                super::linux_process_owner_until(&process, 1, "test", phoenix_time::Instant::now());
             assert!(matches!(result, Err(super::WriterScanError::Stopped(_))));
         }
     }
@@ -1981,7 +1986,7 @@ mod tests {
             let result = super::linux_zombie_has_no_sibling_threads_until(
                 &temp.path().join("17"),
                 status,
-                std::time::Instant::now(),
+                phoenix_time::Instant::now(),
             );
             assert!(matches!(result, Err(super::WriterScanError::Stopped(_))));
         }
@@ -2027,7 +2032,7 @@ mod tests {
             &proc_root,
             1,
             super::CloseWriterDetector::Mapping,
-            std::time::Instant::now() + std::time::Duration::from_secs(30),
+            phoenix_time::Instant::now() + std::time::Duration::from_secs(30),
             |_, _| {
                 inspected.set(true);
                 Err(super::WriterScanError::Stopped("fixture stop".to_owned()))
@@ -2097,7 +2102,7 @@ mod tests {
                 &proc_root,
                 1,
                 detector,
-                std::time::Instant::now() + std::time::Duration::from_secs(30),
+                phoenix_time::Instant::now() + std::time::Duration::from_secs(30),
                 |_, _| {
                     inspected.set(true);
                     Ok(None)

@@ -72,10 +72,10 @@ impl SelfRound {
                 content: MessageContent::agent(vec![]),
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             results: vec![],
-            timestamp: Utc::now(),
+            timestamp: phoenix_time::utc_now(),
         };
         round.next(db, name, operations).await;
         round
@@ -83,7 +83,7 @@ impl SelfRound {
 
     async fn next(&mut self, db: &Database, name: &str, operations: Vec<SelfGoalOperation>) {
         self.assistant.message_id = format!("assistant-{name}");
-        self.assistant.created_at = Utc::now();
+        self.assistant.created_at = phoenix_time::utc_now();
         self.assistant.sequence_id = db.next_sequence_id(&self.transcript).await.unwrap();
         self.timestamp = self.assistant.created_at;
         self.results.clear();

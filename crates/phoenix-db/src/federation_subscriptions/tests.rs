@@ -1,4 +1,5 @@
 use super::*;
+use phoenix_time::utc_now;
 
 mod waits;
 use crate::workflow::AcceptAuthoritativeTurn;
@@ -810,7 +811,7 @@ async fn source_close_ends_subscription_and_suppresses_unadmitted_payloads() {
 #[tokio::test]
 async fn classification_fanout_consumes_cancellation_once_and_drops_nonterminal_categories() {
     let f = Fixture::new().await;
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     f.db.watch_product_conversation(&f.source.product_conversation_id)
         .await
         .unwrap();
@@ -831,7 +832,7 @@ async fn classification_fanout_consumes_cancellation_once_and_drops_nonterminal_
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let remote = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+    let remote = facts(f.replay(0, utc_now().timestamp_micros()).await);
     assert_eq!(remote[0].outcome, TerminalFactOutcome::Cancelled);
     assert_eq!(
         f.db.pending_coordinator_watch_events(16).await.unwrap()[0].outcome,
@@ -884,7 +885,7 @@ async fn classification_fanout_consumes_cancellation_once_and_drops_nonterminal_
     .await
     .unwrap();
     tx.commit().await.unwrap();
-    let all = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+    let all = facts(f.replay(0, utc_now().timestamp_micros()).await);
     assert_eq!(all.len(), 3);
     assert_eq!(
         all.iter()
@@ -1885,7 +1886,7 @@ fn terminal_input(
         projection: Some(
             crate::workflow::direct_turn::PersistedConversationProjection {
                 state,
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: utc_now(),
             },
         ),
         provider_replay_settlement:
@@ -2101,7 +2102,7 @@ async fn close_to_history(f: &Fixture) {
 async fn real_direct_terminal_projection_and_fanout_commit_or_rollback_together() {
     use phoenix_core::domain::sm_state::ConvState;
     let f = Fixture::new().await;
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
 
     let turn = source_turn(&f.db, &f.source.id, "production-terminal").await;
     f.db.update_conversation_state(&f.source.id, &ConvState::LlmRequesting { attempt: 1 })
@@ -2141,7 +2142,7 @@ async fn real_direct_terminal_projection_and_fanout_commit_or_rollback_together(
         .terminalize_authoritative_turn(&input)
         .await
         .unwrap();
-    let events = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+    let events = facts(f.replay(0, utc_now().timestamp_micros()).await);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].outcome, TerminalFactOutcome::Completed);
 }
@@ -2199,7 +2200,7 @@ async fn pre_enrollment_production_terminal_is_not_a_future_fact() {
     )
     .await
     .unwrap();
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     let future = source_turn(&f.db, &f.source.id, "actually-future").await;
     f.db.workflow_repository()
         .terminalize_authoritative_turn(&terminal_input(
@@ -2210,7 +2211,7 @@ async fn pre_enrollment_production_terminal_is_not_a_future_fact() {
         .await
         .unwrap();
     assert_eq!(
-        facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).len(),
+        facts(f.replay(0, utc_now().timestamp_micros()).await).len(),
         1
     );
 }
@@ -2219,7 +2220,7 @@ async fn pre_enrollment_production_terminal_is_not_a_future_fact() {
 #[allow(clippy::too_many_lines)]
 async fn real_history_close_preserves_accepted_and_suppresses_every_unadmitted_fact() {
     let f = Fixture::new().await;
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     for n in 0..3 {
         f.emit(
             &format!("close-{n}"),
@@ -3370,7 +3371,7 @@ async fn creation_claim_fixture(
     use phoenix_core::domain::creation_protocol::{
         CreationClaim, CreationClaimToken, CreationWorkerId,
     };
-    let now = chrono::Utc::now();
+    let now = utc_now();
     let lease = now + chrono::Duration::minutes(10);
     sqlx::query("INSERT INTO conversation_creation_jobs(id,conversation_id,status,stage,attempt,generation,claim_worker_id,claim_token,lease_until,intent_json,accepted_at,created_at,updated_at) VALUES (?1,?1,'claimed','bootstrap_initial_turn',1,1,'subscription-worker','subscription-claim',?2,?3,?4,?4,?4)")
         .bind(&f.source.id).bind(lease.to_rfc3339()).bind(crate::cleared_creation_intent_json()).bind(now.to_rfc3339()).execute(f.db.pool()).await.unwrap();
@@ -3400,7 +3401,7 @@ async fn production_creation_completion_failure_and_cancellation_fanout_are_atom
         TerminalFactOutcome::Cancelled,
     ] {
         let f = Fixture::new().await;
-        assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+        assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
         let claim = creation_claim_fixture(&f).await;
         sqlx::raw_sql("CREATE TRIGGER fail_creation_fanout BEFORE INSERT ON federation_terminal_payloads BEGIN SELECT RAISE(ABORT,'injected creation fanout failure'); END;").execute(f.db.pool()).await.unwrap();
         let first = match outcome {
@@ -3410,7 +3411,7 @@ async fn production_creation_completion_failure_and_cancellation_fanout_are_atom
                     &claim,
                     &f.source.id,
                     &ConvState::Idle,
-                    chrono::Utc::now(),
+                    utc_now(),
                 )
                 .await
                 .map(|_| ())
@@ -3421,13 +3422,13 @@ async fn production_creation_completion_failure_and_cancellation_fanout_are_atom
                     &claim,
                     "provision failed",
                     &ErrorKind::ServerError,
-                    chrono::Utc::now(),
+                    utc_now(),
                 )
                 .await
                 .map(|_| ())
             }
             TerminalFactOutcome::Cancelled => {
-                f.db.cancel_conversation_creation(&f.source.id, chrono::Utc::now())
+                f.db.cancel_conversation_creation(&f.source.id, utc_now())
                     .await
             }
         };
@@ -3461,7 +3462,7 @@ async fn production_creation_completion_failure_and_cancellation_fanout_are_atom
                     &claim,
                     &f.source.id,
                     &ConvState::Idle,
-                    chrono::Utc::now(),
+                    utc_now(),
                 )
                 .await
                 .unwrap();
@@ -3472,18 +3473,18 @@ async fn production_creation_completion_failure_and_cancellation_fanout_are_atom
                     &claim,
                     "provision failed",
                     &ErrorKind::ServerError,
-                    chrono::Utc::now(),
+                    utc_now(),
                 )
                 .await
                 .unwrap();
             }
             TerminalFactOutcome::Cancelled => {
-                f.db.cancel_conversation_creation(&f.source.id, chrono::Utc::now())
+                f.db.cancel_conversation_creation(&f.source.id, utc_now())
                     .await
                     .unwrap();
             }
         }
-        let events = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+        let events = facts(f.replay(0, utc_now().timestamp_micros()).await);
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].outcome, outcome);
     }
@@ -3493,7 +3494,7 @@ async fn production_creation_completion_failure_and_cancellation_fanout_are_atom
 async fn recovered_steering_installs_terminal_projection_before_atomic_fanout() {
     use phoenix_core::domain::{db_schema::MessageContent, sm_state::ConvState};
     let f = Fixture::new().await;
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     f.db.add_message(
         "recovery-steering",
         &f.source.id,
@@ -3543,7 +3544,7 @@ async fn recovered_steering_installs_terminal_projection_before_atomic_fanout() 
         )
         .await
         .unwrap());
-    let events = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+    let events = facts(f.replay(0, utc_now().timestamp_micros()).await);
     assert_eq!(events.len(), 1);
     assert_eq!(events[0].outcome, TerminalFactOutcome::Completed);
     assert_eq!(
@@ -3623,8 +3624,7 @@ async fn settlement_crossing_retention_limit_snapshots_after_occurrence_cleanup(
         )
         .await
         .unwrap());
-    let SubscriptionReplay::Gap { gap } = f.replay(0, chrono::Utc::now().timestamp_micros()).await
-    else {
+    let SubscriptionReplay::Gap { gap } = f.replay(0, utc_now().timestamp_micros()).await else {
         panic!("the settlement event must cross the retention limit")
     };
     assert_eq!(gap.reason, GapReason::EventCount);
@@ -3652,7 +3652,7 @@ async fn settlement_crossing_retention_limit_snapshots_after_occurrence_cleanup(
 async fn recovered_steering_loses_to_newer_active_turn_without_fanout() {
     use phoenix_core::domain::{db_schema::MessageContent, sm_state::ConvState};
     let f = Fixture::new().await;
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     for (message_id, text) in [
         ("stale-recovery-steering", "stale steering"),
         ("newer-active-owner", "new owner"),
@@ -3713,7 +3713,7 @@ async fn recovered_steering_loses_to_newer_active_turn_without_fanout() {
         .unwrap(),
         0
     );
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
 }
 
 #[tokio::test]
@@ -3736,7 +3736,7 @@ async fn real_summary_failure_survives_when_successful_handoff_suppresses_candid
     )
     .await
     .unwrap();
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     f.db.update_conversation_state(
         &f.source.id,
         &ConvState::RecoverableContinuationFailure {
@@ -3749,7 +3749,7 @@ async fn real_summary_failure_survives_when_successful_handoff_suppresses_candid
     )
     .await
     .unwrap();
-    let failure = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+    let failure = facts(f.replay(0, utc_now().timestamp_micros()).await);
     assert_eq!(failure.len(), 1);
     continuation_candidate(&f).await;
     let (outcome, intent) =
@@ -3790,7 +3790,7 @@ async fn real_summary_failure_survives_when_successful_handoff_suppresses_candid
             .unwrap(),
         1
     );
-    let remaining = facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await);
+    let remaining = facts(f.replay(0, utc_now().timestamp_micros()).await);
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].event_id, failure[0].event_id);
     assert_eq!(sqlx::query_scalar::<_,i64>("SELECT COUNT(*) FROM federation_terminal_occurrences WHERE occurrence_kind = 'continuation_summary'").fetch_one(f.db.pool()).await.unwrap(),1);
@@ -3808,16 +3808,10 @@ async fn real_creation_wait_token_and_cancelled_cleanup_paths_never_add_terminal
         plan: "pending approval".into(),
         reviewed_proposal: None,
     };
-    f.db.settle_conversation_creation_runtime(
-        &f.source.id,
-        &claim,
-        &f.source.id,
-        &wait,
-        chrono::Utc::now(),
-    )
-    .await
-    .unwrap();
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    f.db.settle_conversation_creation_runtime(&f.source.id, &claim, &f.source.id, &wait, utc_now())
+        .await
+        .unwrap();
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     f.db.add_message(
         "nonterminal-output",
         &f.source.id,
@@ -3829,30 +3823,20 @@ async fn real_creation_wait_token_and_cancelled_cleanup_paths_never_add_terminal
     )
     .await
     .unwrap();
-    assert!(facts(f.replay(0, chrono::Utc::now().timestamp_micros()).await).is_empty());
+    assert!(facts(f.replay(0, utc_now().timestamp_micros()).await).is_empty());
     let cancelled = Fixture::new().await;
-    assert!(facts(
-        cancelled
-            .replay(0, chrono::Utc::now().timestamp_micros())
-            .await
-    )
-    .is_empty());
+    assert!(facts(cancelled.replay(0, utc_now().timestamp_micros()).await).is_empty());
     creation_claim_fixture(&cancelled).await;
     cancelled
         .db
-        .cancel_conversation_creation(&cancelled.source.id, chrono::Utc::now())
+        .cancel_conversation_creation(&cancelled.source.id, utc_now())
         .await
         .unwrap();
     assert_eq!(
-        facts(
-            cancelled
-                .replay(0, chrono::Utc::now().timestamp_micros())
-                .await
-        )
-        .len(),
+        facts(cancelled.replay(0, utc_now().timestamp_micros()).await).len(),
         1
     );
-    let now = chrono::Utc::now() + chrono::Duration::seconds(1);
+    let now = utc_now() + chrono::Duration::seconds(1);
     let cleanup = cancelled
         .db
         .claim_next_conversation_creation_cleanup(

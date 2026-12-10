@@ -166,7 +166,7 @@ mod tests {
     use super::*;
     use crate::bash::handle::{Handle, HandleId, KillSignal};
     use crate::bash::ring::RING_BUFFER_BYTES;
-    use std::time::SystemTime;
+    use phoenix_time::SystemTime;
 
     fn scope() -> ResourceScopeKey {
         ResourceScopeKey::Work(phoenix_core::work_scope::WorkScopeId::parse("conv-inv").unwrap())
@@ -340,7 +340,7 @@ mod tests {
             .transition_to_terminal(
                 crate::bash::handle::FinalCause::Exited { exit_code: Some(0) },
                 std::time::Duration::from_millis(7),
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 crate::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;
@@ -383,7 +383,7 @@ mod tests {
                     signal_number: Some(9),
                 },
                 std::time::Duration::from_millis(3),
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 crate::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;

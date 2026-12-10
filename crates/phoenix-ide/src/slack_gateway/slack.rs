@@ -394,7 +394,7 @@ impl Slack {
             .ok_or("Invalid source date")?
             .with_timezone(&tz)
             .date_naive();
-        let today = chrono::Utc::now().with_timezone(&tz).date_naive();
+        let today = phoenix_time::utc_now().with_timezone(&tz).date_naive();
         if !saved && (date > today || date < today - chrono::Days::new(3)) {
             return Ok(None);
         }
@@ -908,7 +908,7 @@ fn parse_search_hits(results: &str, c: &Config) -> Result<Vec<Hit>, String> {
             ts: ts.into(),
             root,
             url: url.into(),
-            observed_at_unix_micros: chrono::Utc::now().timestamp_micros(),
+            observed_at_unix_micros: phoenix_time::utc_now().timestamp_micros(),
             text_layout,
         }]);
     }
@@ -1103,7 +1103,7 @@ mod tests {
             inbox_channel: Some("CINBOX".into()),
             ..config()
         };
-        let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+        let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
         let hit = Hit {
             channel: "CINBOX".into(),
             ts: ts.clone(),
@@ -1358,7 +1358,7 @@ mod tests {
         let c = config();
         for (footer, reaction_query) in [(false, false), (false, true), (true, false)] {
             let mut slack = Slack::new(state.mcp_manager.clone(), &c);
-            let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+            let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
             let stamp = ts.clone();
             slack.fixture = Some(Arc::new(move |tool, _| match tool {
                 "slack_read_thread" => Ok(
@@ -1412,7 +1412,7 @@ mod tests {
         let c = config();
         for (prefix, reaction) in [(true, true), (true, false), (false, true)] {
             let mut slack = Slack::new(state.mcp_manager.clone(), &c);
-            let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+            let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
             let stamp = ts.clone();
             slack.fixture = Some(Arc::new(move |tool, _| match tool {
                 "slack_get_reactions" => Ok(
@@ -1523,8 +1523,8 @@ mod tests {
     async fn reply_source_requires_independent_membership_in_the_claimed_root() {
         let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
         let c = config();
-        let ts = format!("{}.000001", chrono::Utc::now().timestamp());
-        let root = format!("{}.000000", chrono::Utc::now().timestamp() - 60);
+        let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
+        let root = format!("{}.000000", phoenix_time::utc_now().timestamp() - 60);
         for (mode, matches) in [QueryKind::Prefix, QueryKind::Saved]
             .into_iter()
             .flat_map(|kind| [true, false].map(move |matches| (kind, matches)))
@@ -1649,7 +1649,7 @@ mod tests {
                 .into_iter()
                 .flat_map(|proof| (1..=3).map(move |call| (proof, call)))
             {
-                let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+                let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
                 let hit = Hit {
                     channel: "C123".into(),
                     ts: ts.clone(),
@@ -1742,7 +1742,7 @@ mod tests {
             })
         {
             let c = config();
-            let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+            let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
             let mut slack = Slack::new(state.mcp_manager.clone(), &c);
             let exact_ts = ts.clone();
             let rendered = if reaction {
@@ -1843,7 +1843,7 @@ mod tests {
         ] {
             let mut c = config();
             c.trigger_emoji = "phoenix-please-look".into();
-            let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+            let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
             let mut slack = Slack::new(state.mcp_manager.clone(), &c);
             let exact_ts = ts.clone();
             slack.fixture = Some(Arc::new(move |tool, _| match tool {

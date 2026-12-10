@@ -19,7 +19,6 @@ use crate::db::{
     ChainQaRow, Conversation, Database, DbError, Message, MessageContent, MessageRetriever,
     NewChainQa, RetrievalRequest, RetrievalScope, RetrievedChunk,
 };
-use chrono::Utc;
 use phoenix_llm::{
     ContentBlock, LlmError, LlmMessage, LlmRequest, LlmService, MessageRole, ModelRegistry,
     PromptCacheKey, SystemContent, TokenChunk, ToolDefinition,
@@ -268,7 +267,7 @@ impl ChainQa {
         let skeleton = self.build_chain_skeleton(&members).await?;
 
         let qa_id = uuid::Uuid::new_v4().to_string();
-        let created_at = Utc::now();
+        let created_at = phoenix_time::utc_now();
         self.db
             .insert_chain_qa(NewChainQa {
                 id: qa_id.clone(),
@@ -629,7 +628,7 @@ impl ChainQa {
                     return false;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(INDEX_POLL_MS)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(INDEX_POLL_MS)).await;
         }
         tracing::warn!(root = %root_id, "chain index not fresh after wait; answering on a partial index");
         false
@@ -753,7 +752,7 @@ impl ChainQa {
                         &answer,
                         snapshot.member_count,
                         snapshot.total_messages,
-                        Utc::now(),
+                        phoenix_time::utc_now(),
                     )
                     .await
                 {

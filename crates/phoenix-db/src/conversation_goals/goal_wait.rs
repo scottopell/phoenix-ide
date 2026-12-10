@@ -165,7 +165,7 @@ impl Database {
         request: &CoordinatorGoalWaitRequest,
     ) -> Result<CoordinatorGoalWaitResult> {
         let mut notifications = self.goal_version_committed.subscribe();
-        let deadline = tokio::time::Instant::now()
+        let deadline = phoenix_time::timer::Instant::now()
             .checked_add(request.timeout())
             .ok_or(GoalDbError::Invalid("Coordinator Goal wait timeout"))?;
 
@@ -176,7 +176,7 @@ impl Database {
             }
 
             loop {
-                match tokio::time::timeout_at(deadline, notifications.recv()).await {
+                match phoenix_time::timer::timeout_at(deadline, notifications.recv()).await {
                     Ok(Ok(notification)) => {
                         if notification.owner() == owner
                             && notification.version() >= request.minimum_version()

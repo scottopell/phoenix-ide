@@ -146,7 +146,7 @@ async fn assert_native_fatal_sink_is_disposed_without_result(name: &str, input: 
         .await
         .unwrap()
         .is_none());
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
         executor.pending.notified().await;
         let Ok(SseEvent::MessageUpdated {
             opening: None,

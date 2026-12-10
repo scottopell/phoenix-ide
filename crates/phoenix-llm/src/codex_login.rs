@@ -39,11 +39,11 @@
 //!   step. Tokens written here are interchangeable with Codex CLI's.
 
 use base64::Engine;
+use phoenix_time::{Duration, Instant};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 pub const ISSUER_BASE: &str = "https://auth.openai.com";
 pub const CALLBACK_PORT: u16 = 1455;
@@ -461,7 +461,7 @@ pub async fn poll_device_code(device: &DeviceCode) -> Result<TokenResponse, Logi
             if sleep_for.is_zero() {
                 return Err(LoginError::DeviceCodeTimeout);
             }
-            tokio::time::sleep(sleep_for).await;
+            phoenix_time::timer::sleep(sleep_for).await;
             continue;
         }
         return Err(LoginError::OAuth(format!("device poll HTTP {status}")));
@@ -549,7 +549,7 @@ struct OnDiskAuthFile<'a> {
 /// Returns [`LoginError::Write`] when serialization fails, the parent
 /// directory cannot be created, or the temp-file write/sync/rename fails.
 pub fn write_auth_file(auth_path: &Path, result: &LoginResult) -> Result<(), LoginError> {
-    let now = chrono::Utc::now()
+    let now = phoenix_time::utc_now()
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string();
     let on_disk = OnDiskAuthFile {

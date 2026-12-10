@@ -762,7 +762,7 @@ async fn revalidate_open_snapshot(
             .await
             .map_err(|error| error.to_string())
     };
-    let error = match tokio::time::timeout(Duration::from_secs(5), validation).await {
+    let error = match phoenix_time::timer::timeout(Duration::from_secs(5), validation).await {
         Ok(Ok(())) => return,
         Ok(Err(error)) => error,
         Err(_) => "Snapshot validation timed out after 5 seconds".into(),
@@ -778,7 +778,7 @@ async fn revalidate_open_snapshot(
 async fn navigation_observation<E: std::fmt::Display>(
     observation: impl std::future::Future<Output = Result<Option<String>, E>>,
 ) -> Result<String, String> {
-    tokio::time::timeout(Duration::from_secs(5), observation)
+    phoenix_time::timer::timeout(Duration::from_secs(5), observation)
         .await
         .map_err(|_| "Navigation observation timed out after 5 seconds".to_string())?
         .map_err(|error| format!("Navigation observation failed: {error}"))?
@@ -874,7 +874,7 @@ async fn send_response(stream: &mut UnixStream, response: &Response) {
             }
         }
     };
-    match tokio::time::timeout(Duration::from_secs(10), encoded.write_to(stream)).await {
+    match phoenix_time::timer::timeout(Duration::from_secs(10), encoded.write_to(stream)).await {
         Ok(Ok(())) => {}
         Ok(Err(error)) => eprintln!("browser CLI response write failed: {error}"),
         Err(error) => eprintln!("browser CLI response write timed out: {error}"),
@@ -1018,7 +1018,9 @@ async fn worker(
 }
 
 async fn read_job(mut stream: UnixStream, state: &State) -> Option<Job> {
-    match tokio::time::timeout(Duration::from_secs(10), protocol::read_message(&mut stream)).await {
+    match phoenix_time::timer::timeout(Duration::from_secs(10), protocol::read_message(&mut stream))
+        .await
+    {
         Ok(Ok(request)) => match state.reserve_scenario(&request).await {
             Ok(scenario) => Some(Job {
                 request,
@@ -1093,13 +1095,13 @@ async fn serve(
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let task = tokio::spawn(worker(state.clone(), jobs_rx, shutdown_rx, completed_tx));
     let mut pending = 0_u32;
-    let mut deadline = tokio::time::Instant::now() + state.idle;
+    let mut deadline = phoenix_time::timer::Instant::now() + state.idle;
     let mut clients = JoinSet::new();
     tokio::pin!(signal);
     let result = loop {
         tokio::select! {
             () = &mut signal => break Ok(StopReason::Signal),
-            () = tokio::time::sleep_until(deadline), if pending == 0 => break Ok(StopReason::Automatic),
+            () = phoenix_time::timer::sleep_until(deadline), if pending == 0 => break Ok(StopReason::Automatic),
             completion = completed_rx.recv(), if pending > 0 => {
                 match completion {
                     Some(WorkerEvent::Completed) => {},
@@ -1107,7 +1109,7 @@ async fn serve(
                     None => break Err("browser worker stopped unexpectedly".into()),
                 }
                 pending -= 1;
-                deadline = tokio::time::Instant::now() + state.idle;
+                deadline = phoenix_time::timer::Instant::now() + state.idle;
             }
             accepted = listener.accept() => {
                 let (stream, _) = match accepted { Ok(accepted) => accepted, Err(error) => break Err(format!("accept: {error}")) };
@@ -1469,7 +1471,7 @@ mod tests {
                     accepted += 1;
                     assert!(accepted <= 32, "too many fixture connections");
                     readers.spawn(async move {
-                        let path = tokio::time::timeout(
+                        let path = phoenix_time::timer::timeout(
                             Duration::from_secs(30), shutdown_fixture_path(&mut stream),
                         ).await.expect("fixture headers timed out").unwrap();
                         (path, stream)
@@ -1584,7 +1586,7 @@ mod tests {
             .await
             .unwrap();
         let mut favicon_response = Vec::new();
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(15),
             favicon.read_to_end(&mut favicon_response),
         )
@@ -1606,16 +1608,18 @@ mod tests {
         })
         .await
         .unwrap();
-        let held = tokio::time::timeout(Duration::from_secs(15), reached_gate)
+        let held = phoenix_time::timer::timeout(Duration::from_secs(15), reached_gate)
             .await
             .expect("scenario never reached active-contact fetch")
             .unwrap();
         stop.send(true).unwrap();
-        let response: Response =
-            tokio::time::timeout(Duration::from_secs(10), protocol::read_message(&mut client))
-                .await
-                .expect("scenario shutdown failed to settle")
-                .unwrap();
+        let response: Response = phoenix_time::timer::timeout(
+            Duration::from_secs(10),
+            protocol::read_message(&mut client),
+        )
+        .await
+        .expect("scenario shutdown failed to settle")
+        .unwrap();
         assert!(
             matches!(response.outcome, Outcome::Error { error } if error.code == ErrorCode::OperationCancelled)
         );
@@ -1633,7 +1637,7 @@ mod tests {
         drop(held);
         drop(preconnect);
         finish_fixture.send(()).unwrap();
-        let paths = tokio::time::timeout(Duration::from_secs(15), fixture_task)
+        let paths = phoenix_time::timer::timeout(Duration::from_secs(15), fixture_task)
             .await
             .expect("fixture failed to drain connections")
             .unwrap();
@@ -1818,7 +1822,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let job = tokio::time::timeout(Duration::from_secs(30), clients.join_next())
+        let job = phoenix_time::timer::timeout(Duration::from_secs(30), clients.join_next())
             .await
             .expect("complete client must be independent of partial client")
             .unwrap()
@@ -2075,7 +2079,7 @@ mod tests {
     }
 
     async fn request(socket: &Path, command: &str) -> Response {
-        tokio::time::timeout(Duration::from_secs(30), async {
+        phoenix_time::timer::timeout(Duration::from_secs(30), async {
             let mut stream = UnixStream::connect(socket).await.unwrap();
             protocol::write_message(
                 &mut stream,
@@ -2160,7 +2164,7 @@ mod tests {
             .await
             .unwrap();
             let (server, _) = listener.accept().await.unwrap();
-            let job = tokio::time::timeout(Duration::from_secs(5), read_job(server, state))
+            let job = phoenix_time::timer::timeout(Duration::from_secs(5), read_job(server, state))
                 .await
                 .expect("scenario admission waited for serial dispatch");
             (client, job)

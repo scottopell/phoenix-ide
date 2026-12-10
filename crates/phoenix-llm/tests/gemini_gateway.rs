@@ -33,7 +33,7 @@ where
         match call().await {
             Err(error) if error.recovery_in_progress => {
                 // test-timing-allow: the live credential helper exposes no completion signal; poll it
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                phoenix_time::timer::sleep(std::time::Duration::from_millis(500)).await;
             }
             other => return other,
         }
@@ -69,7 +69,7 @@ async fn gemini_gateway_signed_tool_rounds() {
             };
             let (tx, mut rx) = tokio::sync::mpsc::channel(128);
             let drain = tokio::spawn(async move {
-                while tokio::time::timeout(std::time::Duration::from_secs(660), rx.recv())
+                while phoenix_time::timer::timeout(std::time::Duration::from_secs(660), rx.recv())
                     .await
                     .expect("live gateway stream closes within its request deadline")
                     .is_some()
@@ -258,7 +258,7 @@ async fn complete_image_probe(
     if streaming {
         let (tx, mut rx) = tokio::sync::mpsc::channel(128);
         let drain = tokio::spawn(async move {
-            while tokio::time::timeout(std::time::Duration::from_secs(660), rx.recv())
+            while phoenix_time::timer::timeout(std::time::Duration::from_secs(660), rx.recv())
                 .await
                 .expect("live gateway image stream closes within its request deadline")
                 .is_some()
@@ -313,7 +313,7 @@ async fn gemini_gateway_streams_thought_summaries_as_progress() {
             let drain = tokio::spawn(async move {
                 let mut text = String::new();
                 while let Some(chunk) =
-                    tokio::time::timeout(std::time::Duration::from_secs(660), rx.recv())
+                    phoenix_time::timer::timeout(std::time::Duration::from_secs(660), rx.recv())
                         .await
                         .expect("live gateway stream closes within its request deadline")
                 {

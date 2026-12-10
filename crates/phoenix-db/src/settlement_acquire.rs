@@ -135,11 +135,11 @@ async fn settlement_connection(
                 );
                 observer.settlement_retry_began();
                 let retrying = Retrying(observer);
-                let started = tokio::time::Instant::now();
+                let started = phoenix_time::timer::Instant::now();
                 outcome = tokio::select! {
                     biased;
                     () = wait.ended.cancelled() => Err(sqlx::Error::PoolTimedOut),
-                    acquired = tokio::time::timeout(budget, pool.acquire()) => {
+                    acquired = phoenix_time::timer::timeout(budget, pool.acquire()) => {
                         acquired.unwrap_or(Err(sqlx::Error::PoolTimedOut))
                     }
                 };

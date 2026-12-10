@@ -18,12 +18,12 @@
 //! the cap.
 
 use phoenix_core::work_scope::EffectiveResourceAccess;
+use phoenix_time::SystemTime;
 use std::collections::HashMap;
 use std::sync::{
     atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     Arc,
 };
-use std::time::SystemTime;
 
 use phoenix_core::work_scope::ResourceScopeKey;
 use thiserror::Error;
@@ -198,7 +198,7 @@ impl BashRetirementPermit {
     pub async fn prepare_target(
         &self,
         selected: &BashRetirementTarget,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
     ) -> Result<PreparedBashRetirement, BashRetirementPreparationError> {
         let matching_targets = self
             .exact_process_groups
@@ -223,15 +223,15 @@ impl BashRetirementPermit {
             return Err(BashRetirementPreparationError::TargetMismatch);
         }
         let handle = matching_handles[0];
-        if tokio::time::Instant::now() >= deadline {
+        if phoenix_time::timer::Instant::now() >= deadline {
             return Err(BashRetirementPreparationError::DeadlineExpired);
         }
-        let actual = tokio::time::timeout_at(deadline, async {
+        let actual = phoenix_time::timer::timeout_at(deadline, async {
             (handle.live_pgid().await, handle.live_pid().await)
         })
         .await
         .map_err(|_| BashRetirementPreparationError::DeadlineExpired)?;
-        if tokio::time::Instant::now() >= deadline {
+        if phoenix_time::timer::Instant::now() >= deadline {
             return Err(BashRetirementPreparationError::DeadlineExpired);
         }
         if actual != (Some(selected.pgid), selected.pid) {
@@ -269,7 +269,7 @@ pub struct PreparedBashRetirement {
     handle: Arc<Handle>,
     generation: BashTeardownGeneration,
     target: BashRetirementTarget,
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -319,7 +319,7 @@ impl PreparedBashRetirement {
             ..CascadeBashReport::default()
         };
         record_retirement_target_in_report(&mut report, &self.target);
-        let result = tokio::time::timeout_at(self.deadline, async {
+        let result = phoenix_time::timer::timeout_at(self.deadline, async {
             let table = self.entry.write().await;
             if !table.teardown_started || table.teardown_generation != self.generation.0 {
                 return Err(RetirementTargetFailure::StaleGeneration);
@@ -327,7 +327,7 @@ impl PreparedBashRetirement {
             if table.admission.unverified_launch.load(Ordering::Acquire) {
                 report.scope_uncertainty = Some(BashScopeUncertainty::UnregisteredLaunch);
             }
-            if tokio::time::Instant::now() >= self.deadline {
+            if phoenix_time::timer::Instant::now() >= self.deadline {
                 return Err(RetirementTargetFailure::DeadlineExpired);
             }
             if let Err(error) = signal(Arc::clone(&self.handle)).await {
@@ -337,7 +337,7 @@ impl PreparedBashRetirement {
                 return Err(RetirementTargetFailure::Failed);
             }
             let observed = verify(self.target.clone()).await;
-            if tokio::time::Instant::now() >= self.deadline {
+            if phoenix_time::timer::Instant::now() >= self.deadline {
                 return Err(RetirementTargetFailure::DeadlineExpired);
             }
             match observed {
@@ -1146,14 +1146,14 @@ impl BashHandleRegistry {
             report.scope_uncertainty = Some(BashScopeUncertainty::UnregisteredLaunch);
             tracing::warn!(%controller, "Bash controller retirement includes an unverified launch");
         }
-        let deadline = tokio::time::Instant::now()
+        let deadline = phoenix_time::timer::Instant::now()
             + std::time::Duration::from_secs(super::reaper::SHUTDOWN_KILL_GRACE_SECONDS);
         let cleanup = async {
             let handles = {
                 let index = self.handles_by_id.read().await;
                 let mut handles = Vec::new();
                 for registered in index.values() {
-                    if tokio::time::Instant::now() >= deadline {
+                    if phoenix_time::timer::Instant::now() >= deadline {
                         return false;
                     }
                     if registered.handle.controller_scope == controller {
@@ -1164,7 +1164,7 @@ impl BashHandleRegistry {
             };
             let mut live = Vec::new();
             for handle in handles {
-                if tokio::time::Instant::now() >= deadline {
+                if phoenix_time::timer::Instant::now() >= deadline {
                     return false;
                 }
                 let targets = snapshot_retirement_targets(std::slice::from_ref(&handle)).await;
@@ -1175,7 +1175,7 @@ impl BashHandleRegistry {
             }
             let mut signaled = Vec::new();
             for (handle, pgid) in live {
-                if tokio::time::Instant::now() >= deadline {
+                if phoenix_time::timer::Instant::now() >= deadline {
                     return false;
                 }
                 #[cfg(unix)]
@@ -1202,7 +1202,7 @@ impl BashHandleRegistry {
                 }
             }
             for (handle, pgid) in signaled {
-                if tokio::time::Instant::now() >= deadline {
+                if phoenix_time::timer::Instant::now() >= deadline {
                     return false;
                 }
                 let mut exit = handle.exit_observer();
@@ -1216,7 +1216,10 @@ impl BashHandleRegistry {
             }
             true
         };
-        if !matches!(tokio::time::timeout_at(deadline, cleanup).await, Ok(true)) {
+        if !matches!(
+            phoenix_time::timer::timeout_at(deadline, cleanup).await,
+            Ok(true)
+        ) {
             report
                 .scope_uncertainty
                 .get_or_insert(BashScopeUncertainty::ControllerCleanupDeadline);
@@ -2144,7 +2147,7 @@ mod tests {
         let mut observation = entry.read().await.controller_retirement.clone().unwrap();
         reservation.mark_unregistered();
         drop(reservation);
-        let completed = tokio::time::timeout(
+        let completed = phoenix_time::timer::timeout(
             Duration::from_secs(5),
             observation.wait_for(Option::is_some),
         )
@@ -2171,7 +2174,7 @@ mod tests {
         poll_pending(first.as_mut()).await;
         poll_pending(second.as_mut()).await;
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_secs(
+        phoenix_time::timer::advance(Duration::from_secs(
             super::super::reaper::SHUTDOWN_KILL_GRACE_SECONDS,
         ))
         .await;
@@ -2275,7 +2278,7 @@ mod tests {
             let prepared = permit
                 .prepare_target(
                     &target,
-                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    phoenix_time::timer::Instant::now() + Duration::from_secs(1),
                 )
                 .await
                 .unwrap();
@@ -2283,7 +2286,7 @@ mod tests {
             let prepared = permit
                 .prepare_target(
                     &target,
-                    tokio::time::Instant::now() + Duration::from_secs(1),
+                    phoenix_time::timer::Instant::now() + Duration::from_secs(1),
                 )
                 .await
                 .unwrap();
@@ -2336,7 +2339,7 @@ mod tests {
         let prepared = permit
             .prepare_target(
                 &selected,
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(1),
             )
             .await
             .unwrap();
@@ -2392,7 +2395,7 @@ mod tests {
         let stale = stale_permit
             .prepare_target(
                 &stale_target,
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(1),
             )
             .await
             .unwrap();
@@ -2434,11 +2437,11 @@ mod tests {
         let expired = permit
             .prepare_target(
                 &target,
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(1),
             )
             .await
             .unwrap();
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         let signaled = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let signal_count = Arc::clone(&signaled);
         let outcome = expired
@@ -2480,11 +2483,11 @@ mod tests {
         mismatch.pgid += 1;
         assert!(matches!(
             permit
-                .prepare_target(&mismatch, tokio::time::Instant::now())
+                .prepare_target(&mismatch, phoenix_time::timer::Instant::now())
                 .await,
             Err(BashRetirementPreparationError::TargetMismatch)
         ));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(10);
         for field in ["pgid", "pid", "launch", "handle"] {
             let mut forged = original.clone();
             match field {
@@ -2506,14 +2509,14 @@ mod tests {
         permit.exact_process_groups[0] = original.clone();
         assert!(matches!(
             permit
-                .prepare_target(&original, tokio::time::Instant::now())
+                .prepare_target(&original, phoenix_time::timer::Instant::now())
                 .await,
             Err(BashRetirementPreparationError::DeadlineExpired)
         ));
         permit.exact_process_groups.push(original.clone());
         assert!(matches!(
             permit
-                .prepare_target(&original, tokio::time::Instant::now())
+                .prepare_target(&original, phoenix_time::timer::Instant::now())
                 .await,
             Err(BashRetirementPreparationError::TargetMismatch)
         ));
@@ -2549,18 +2552,18 @@ mod tests {
             },
         ));
         poll_pending(cleanup.as_mut()).await;
-        tokio::time::advance(Duration::from_millis(400)).await;
+        phoenix_time::timer::advance(Duration::from_millis(400)).await;
         drop(lock);
         poll_pending(cleanup.as_mut()).await;
         assert_eq!(signal_rx.try_recv(), Ok(()));
-        tokio::time::advance(Duration::from_millis(400)).await;
+        phoenix_time::timer::advance(Duration::from_millis(400)).await;
         release_tx.send(()).unwrap();
         poll_pending(cleanup.as_mut()).await;
         assert_eq!(observe_rx.try_recv(), Ok(()));
         assert!(!dropped.load(Ordering::Acquire));
-        tokio::time::advance(Duration::from_millis(200)).await;
+        phoenix_time::timer::advance(Duration::from_millis(200)).await;
         let outcome = cleanup.await;
-        assert_eq!(tokio::time::Instant::now(), original_deadline);
+        assert_eq!(phoenix_time::timer::Instant::now(), original_deadline);
         assert!(dropped.load(Ordering::Acquire));
         assert!(outcome.report().has_failures());
         assert!(permit.entry.try_write().is_ok());
@@ -2571,8 +2574,8 @@ mod tests {
         let (registry, permit, prepared, handle) =
             prepared_fixture("native-preparation-expired").await;
         let original_deadline = prepared.deadline;
-        tokio::time::advance(Duration::from_secs(1)).await;
-        assert_eq!(tokio::time::Instant::now(), original_deadline);
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
+        assert_eq!(phoenix_time::timer::Instant::now(), original_deadline);
         assert!(matches!(
             prepared.prepare_native().await,
             Err(NativeBashRetirementError::DeadlineExpired)
@@ -2590,13 +2593,13 @@ mod tests {
         let lock = permit.entry.write().await;
         let mut preparation = Box::pin(prepared.prepare_native());
         poll_pending(preparation.as_mut()).await;
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         // The same original wait expires even while its registry writer stays held.
         assert!(matches!(
             preparation.await,
             Err(NativeBashRetirementError::DeadlineExpired)
         ));
-        assert_eq!(tokio::time::Instant::now(), original_deadline);
+        assert_eq!(phoenix_time::timer::Instant::now(), original_deadline);
         drop(lock);
         assert!(permit.entry.try_write().is_ok());
         assert!(handle.kill_attempt().await.is_none());
@@ -2670,7 +2673,7 @@ mod tests {
         let prepared = permit
             .prepare_target(
                 &permit.exact_process_groups[0],
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(1),
             )
             .await
             .unwrap();
@@ -2686,7 +2689,7 @@ mod tests {
             |_| async { panic!("expired lock waiter must not observe success") },
         ));
         poll_pending(cleanup.as_mut()).await;
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         let outcome = cleanup.await;
         assert!(outcome.report().has_failures());
         assert_eq!(outcome.report().live_handle_pgids, vec![12345]);
@@ -2749,7 +2752,7 @@ mod tests {
         ));
         poll_pending(cleanup.as_mut()).await;
         assert!(!dropped.load(Ordering::Acquire));
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         let outcome = cleanup.await;
         assert!(dropped.load(Ordering::Acquire));
         assert!(outcome.report().has_failures());
@@ -2958,7 +2961,7 @@ mod tests {
             .transition_to_terminal(
                 FinalCause::Exited { exit_code: Some(0) },
                 std::time::Duration::ZERO,
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 20,
             )
             .await;
@@ -3133,7 +3136,7 @@ mod tests {
         let retirement = registry.begin_retirement(&owner);
         tokio::pin!(retirement);
         assert!(
-            tokio::time::timeout(Duration::from_millis(20), &mut retirement)
+            phoenix_time::timer::timeout(Duration::from_millis(20), &mut retirement)
                 .await
                 .is_err()
         );
@@ -3144,7 +3147,7 @@ mod tests {
             Err(BashHandleError::SpawnFenced)
         ));
         drop(reservation);
-        let permit = tokio::time::timeout(Duration::from_secs(2), &mut retirement)
+        let permit = phoenix_time::timer::timeout(Duration::from_secs(2), &mut retirement)
             .await
             .expect("original retirement must settle");
         assert!(matches!(
@@ -3164,27 +3167,31 @@ mod tests {
             let browser = registry.try_begin_teardown(&owner);
             tokio::pin!(browser);
             assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut browser)
+                phoenix_time::timer::timeout(Duration::from_millis(20), &mut browser)
                     .await
                     .is_err()
             );
             let newer = registry.begin_retirement(&owner);
             tokio::pin!(newer);
-            assert!(tokio::time::timeout(Duration::from_millis(20), &mut newer)
-                .await
-                .is_err());
+            assert!(
+                phoenix_time::timer::timeout(Duration::from_millis(20), &mut newer)
+                    .await
+                    .is_err()
+            );
 
             drop(reservation);
-            let permit = tokio::time::timeout(Duration::from_secs(2), &mut newer)
+            let permit = phoenix_time::timer::timeout(Duration::from_secs(2), &mut newer)
                 .await
                 .expect("newer retirement must settle");
             if reopen_newer {
                 registry.cancel_retirement(permit).await;
             }
-            assert!(tokio::time::timeout(Duration::from_secs(2), &mut browser)
-                .await
-                .expect("superseded browser waiter must settle")
-                .is_none());
+            assert!(
+                phoenix_time::timer::timeout(Duration::from_secs(2), &mut browser)
+                    .await
+                    .expect("superseded browser waiter must settle")
+                    .is_none()
+            );
             if reopen_newer {
                 assert!(registry.reserve_spawn(&owner).await.is_ok());
             } else {
@@ -3250,7 +3257,7 @@ mod tests {
             let browser = registry.try_begin_teardown(&owner);
             tokio::pin!(browser);
             assert!(
-                tokio::time::timeout(Duration::from_millis(20), &mut browser)
+                phoenix_time::timer::timeout(Duration::from_millis(20), &mut browser)
                     .await
                     .is_err()
             );
@@ -3480,7 +3487,7 @@ mod tests {
             .transition_to_terminal(
                 FinalCause::Exited { exit_code: Some(0) },
                 std::time::Duration::from_millis(1),
-                std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+                phoenix_time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
                 crate::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;
@@ -3565,7 +3572,7 @@ mod tests {
         h.transition_to_terminal(
             FinalCause::Exited { exit_code: Some(0) },
             std::time::Duration::from_millis(1),
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            phoenix_time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
             crate::bash::handle::TOMBSTONE_TAIL_LINES,
         )
         .await;
@@ -3684,7 +3691,7 @@ mod tests {
             .transition_to_terminal(
                 FinalCause::Exited { exit_code: Some(0) },
                 std::time::Duration::from_millis(1),
-                std::time::SystemTime::now(),
+                phoenix_time::SystemTime::now(),
                 crate::bash::handle::TOMBSTONE_TAIL_LINES,
             )
             .await;
@@ -3724,7 +3731,7 @@ mod tests {
         h.transition_to_terminal(
             FinalCause::Exited { exit_code: Some(0) },
             std::time::Duration::from_millis(1),
-            std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
+            phoenix_time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1),
             crate::bash::handle::TOMBSTONE_TAIL_LINES,
         )
         .await;
@@ -3818,13 +3825,14 @@ mod tests {
 
         let retirement = registry.begin_retirement(&owner);
         tokio::pin!(retirement);
-        assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(10), &mut retirement)
-                .await
-                .is_err()
-        );
+        assert!(phoenix_time::timer::timeout(
+            std::time::Duration::from_millis(10),
+            &mut retirement
+        )
+        .await
+        .is_err());
         drop(reservation);
-        let permit = tokio::time::timeout(std::time::Duration::from_secs(1), retirement)
+        let permit = phoenix_time::timer::timeout(std::time::Duration::from_secs(1), retirement)
             .await
             .expect("settled reservation must release owner teardown");
         let outcome = registry.complete_retirement(&permit).await;

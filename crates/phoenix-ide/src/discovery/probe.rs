@@ -1,7 +1,6 @@
 use super::linkset::parse_catalog;
 use super::{DiscoveredService, DiscoveryConfidence, DiscoverySource, ServiceStatus};
 use crate::discovery::config::DiscoveryConfig;
-use chrono::Utc;
 use futures::StreamExt;
 use reqwest::{header, redirect::Policy, Client, Url};
 use std::net::IpAddr;
@@ -54,7 +53,7 @@ pub async fn probe(
 
     let body = read_limited(response, config.body_limit_bytes).await?;
     let parsed = parse_catalog(&body, &catalog_url)?;
-    let now = Utc::now();
+    let now = phoenix_time::utc_now();
     let base_url = base_url(target)?;
     let id = service_id(target, &parsed.identity);
 

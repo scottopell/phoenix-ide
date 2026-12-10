@@ -1,6 +1,6 @@
+use phoenix_time::{Duration, Instant};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use crate::cdp::Socket;
 use async_tungstenite::tungstenite::Message;
@@ -679,7 +679,7 @@ pub(super) async fn listen(
     session: &BrowserSession,
 ) -> Result<tokio::task::JoinHandle<()>, BrowserError> {
     let (drains, mut drain_requests) = mpsc::channel(1);
-    let mut listener = tokio::time::timeout(Duration::from_secs(5), async {
+    let mut listener = phoenix_time::timer::timeout(Duration::from_secs(5), async {
         let (socket, root_session) = crate::cdp::connect_target(
             session.snapshot_websocket_address(),
             session.page.target_id(),
@@ -749,7 +749,7 @@ impl BrowserSession {
         {
             return Err(capture_error(failure));
         }
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             let context = self
                 .page
                 .secondary_execution_context()
@@ -785,7 +785,7 @@ impl BrowserSession {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
             .ok_or_else(|| capture_error("console listener unavailable"))?;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             let (acknowledged, receiver) = oneshot::channel();
             drains.send(acknowledged).await.map_err(capture_error)?;
             receiver.await.map_err(capture_error)
@@ -1422,7 +1422,7 @@ mod tests {
                 .evaluate("document.querySelector('iframe').remove();true")
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 loop {
                     let changed = session.console_event.notified();
                     tokio::pin!(changed);

@@ -12,12 +12,12 @@ fn marker(started_at: &str, boot: Option<&str>) -> Marker {
 
 /// A child that another test just forked shares the marker's lock until it executes.
 fn reopen(data_dir: &Path) -> std::io::Result<File> {
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(10);
     loop {
         match open(data_dir) {
             Err(error)
                 if error.kind() == std::io::ErrorKind::WouldBlock
-                    && std::time::Instant::now() < deadline =>
+                    && phoenix_time::Instant::now() < deadline =>
             {
                 std::thread::yield_now();
             }
@@ -204,7 +204,7 @@ fn ending_child() {
     if end.starts_with("unwritten") {
         limit_file_size(0);
     }
-    begin(Path::new(&data), None, Utc::now());
+    begin(Path::new(&data), None, phoenix_time::utc_now());
     match end.as_str() {
         "fatal" => std::process::exit(70),
         "panic" => panic!("the server's own thread"),

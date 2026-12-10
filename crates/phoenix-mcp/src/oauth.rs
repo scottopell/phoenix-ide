@@ -26,7 +26,7 @@ const OAUTH_HTTP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3
 const NO_EXPIRY_LIFETIME_SECS: i64 = 10 * 365 * 24 * 60 * 60;
 
 fn now_unix() -> i64 {
-    chrono::Utc::now().timestamp()
+    phoenix_time::utc_now().timestamp()
 }
 
 // ---------------------------------------------------------------------------

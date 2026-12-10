@@ -4616,7 +4616,7 @@ pub fn llm_outcome_to_event(
     state: &ConvState,
     observation: Option<LlmFailureObservation>,
 ) -> Event {
-    let observed_at = chrono::Utc::now();
+    let observed_at = phoenix_time::utc_now();
     match outcome {
         LlmOutcome::Response {
             content,
@@ -5606,7 +5606,7 @@ mod tests {
 
     #[test]
     fn overload_admission_distinguishes_ordinary_and_continuation_targets() {
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         let retry = |target| ConvState::ServerOverloadRetrying {
             retry: ServerOverloadRetry {
                 target,
@@ -6572,7 +6572,7 @@ mod tests {
                     error_kind: ErrorKind::InvalidRequest,
                     attempt: 5,
                     recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -7286,7 +7286,7 @@ mod tests {
                 error_kind: ErrorKind::UsageLimitReached,
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: Some(resets),
                 observation: None,
             },
@@ -7316,7 +7316,7 @@ mod tests {
                 error_kind: ErrorKind::Auth,
                 attempt: 1,
                 recovery_in_progress: true,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -7335,7 +7335,7 @@ mod tests {
             &result.new_state,
             &test_context(),
             Event::CredentialBecameAvailable {
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
             },
         )
         .unwrap();
@@ -7367,7 +7367,7 @@ mod tests {
                 error_kind: ErrorKind::Auth,
                 attempt: 1,
                 recovery_in_progress: true,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -7450,7 +7450,7 @@ mod tests {
             &state,
             &test_context(),
             Event::CredentialBecameAvailable {
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
             },
         )
         .unwrap();
@@ -7627,7 +7627,7 @@ mod tests {
                 error_kind: ErrorKind::InvalidRequest,
                 attempt: MAX_RETRY_ATTEMPTS,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -7656,7 +7656,7 @@ mod tests {
                 error_kind: ErrorKind::ConnectivityUnavailable,
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -7693,7 +7693,7 @@ mod tests {
                 error_kind: ErrorKind::ConnectivityUnavailable,
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -7748,7 +7748,7 @@ mod tests {
             error_kind,
             attempt,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation,
         }
@@ -7987,7 +7987,7 @@ mod tests {
                 operation_id: "continuation-op".to_string(),
                 message: "upstream 500".to_string(),
                 error_kind: ErrorKind::ServerError,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
             },
         )
@@ -8159,7 +8159,7 @@ mod tests {
                     error_kind: ErrorKind::Network,
                     attempt,
                     recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -8188,7 +8188,7 @@ mod tests {
                 error_kind: ErrorKind::ServerOverloaded,
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -8317,7 +8317,7 @@ mod tests {
                     error_kind,
                     attempt: 1,
                     recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -8353,7 +8353,7 @@ mod tests {
                 error_kind: ErrorKind::InvalidRequest,
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -8451,7 +8451,7 @@ mod tests {
                     error_kind: ErrorKind::ContextExhausted,
                     attempt,
                     recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -9707,7 +9707,7 @@ mod tests {
                 error_kind: ErrorKind::Network, // retryable
                 attempt: 3,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -9777,7 +9777,7 @@ mod tests {
                 error_kind: ErrorKind::Auth, // non-retryable
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -9940,7 +9940,7 @@ mod tests {
                 error_kind: ErrorKind::TimedOut,
                 attempt: 1,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -9976,7 +9976,7 @@ mod tests {
                     error_kind: kind,
                     attempt: 1,
                     recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -10014,7 +10014,7 @@ mod tests {
                 error_kind: ErrorKind::TimedOut,
                 attempt: MAX_RETRY_ATTEMPTS,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },
@@ -10050,7 +10050,7 @@ mod tests {
                 error_kind: ErrorKind::Network,
                 attempt: 3,
                 recovery_in_progress: false,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             },

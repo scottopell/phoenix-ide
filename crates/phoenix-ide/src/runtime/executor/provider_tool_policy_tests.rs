@@ -142,7 +142,7 @@ async fn dispatch<L: LlmClient + 'static, T: ToolExecutor + 'static>(
         .execute_effect(Effect::RequestLlm)
         .await
         .expect("request preparation succeeds");
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(10),
         runtime.llm_task_handle.take().expect("provider task"),
     )
@@ -161,7 +161,7 @@ fn saved_message(id: &str, sequence: i64, content: MessageContent) -> Message {
         content,
         display_data: None,
         usage_data: None,
-        created_at: Utc::now(),
+        created_at: phoenix_time::utc_now(),
     }
 }
 
@@ -245,7 +245,7 @@ async fn dispatch_cannot_expand_or_reinterpret_the_persisted_request_policy() {
         if callable {
             assert!(event.is_none());
             let (_, outcome) =
-                tokio::time::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
+                phoenix_time::timer::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
                     .await
                     .unwrap()
                     .unwrap();
@@ -348,7 +348,7 @@ async fn sqlite_runtime_anthropic_withdrawal_preserves_failed_exchange_after_reo
         &owner.message_id,
         CONVERSATION,
         3,
-        Utc::now(),
+        phoenix_time::utc_now(),
         &ToolResult::error("toolu_slack".into(), "Session expired".into()),
     );
     let replay = AnthropicResponseSet::with_public_content(
@@ -370,7 +370,7 @@ async fn sqlite_runtime_anthropic_withdrawal_preserves_failed_exchange_after_reo
         &owner,
         &[result],
         &ConvState::LlmRequesting { attempt: 2 },
-        Utc::now(),
+        phoenix_time::utc_now(),
         &ProviderReplayUpdate::Anthropic(replay),
     )
     .await
@@ -577,10 +577,11 @@ async fn sqlite_runtime_chat_images_and_signature_survive_reopen() {
         .await
         .unwrap()
         .is_none());
-    let (_, outcome) = tokio::time::timeout(Duration::from_secs(10), first.tool_outcome_rx.recv())
-        .await
-        .unwrap()
-        .unwrap();
+    let (_, outcome) =
+        phoenix_time::timer::timeout(Duration::from_secs(10), first.tool_outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
     assert_eq!(tools.tools.recorded_executions().len(), 1);
     Box::pin(first.process_outcome(EffectOutcome::Tool(outcome)))
         .await

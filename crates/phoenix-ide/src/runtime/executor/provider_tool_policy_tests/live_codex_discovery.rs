@@ -127,7 +127,7 @@ impl ToolExecutor for SyntheticNumbers {
 type LiveRuntime = TestRuntime<LiveCodexClient, SyntheticNumbers>;
 
 async fn wait_provider(runtime: &mut LiveRuntime) {
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(180),
         runtime.llm_task_handle.take().expect("live provider task"),
     )
@@ -150,7 +150,7 @@ async fn accept_tool(runtime: &mut LiveRuntime) {
         .unwrap()
         .is_none());
     let (_, outcome) =
-        tokio::time::timeout(Duration::from_secs(30), runtime.tool_outcome_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(30), runtime.tool_outcome_rx.recv())
             .await
             .unwrap()
             .unwrap();

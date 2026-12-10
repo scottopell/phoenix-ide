@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-workflow"]
+members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-time", "crates/phoenix-workflow"]
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -10,6 +10,7 @@ redundant_allocation = "deny"
 rc_buffer = "deny"
 unnecessary_to_owned = "deny"
 dbg_macro = "deny"
+disallowed_methods = "deny"
 mod_module_files = "deny"
 string_slice = "deny"
 wildcard_enum_match_arm = "deny"
@@ -74,6 +75,7 @@ phoenix-state-machine = { path = "crates/phoenix-state-machine" }
 phoenix-svg = { path = "crates/phoenix-svg" }
 phoenix-terminal = { path = "crates/phoenix-terminal" }
 phoenix-tls = { path = "crates/phoenix-tls" }
+phoenix-time = { path = "crates/phoenix-time" }
 phoenix-tools = { path = "crates/phoenix-tools" }
 phoenix-workflow = { path = "crates/phoenix-workflow" }
 phoenix_ide = { path = "crates/phoenix-ide" }

@@ -160,7 +160,7 @@ async fn registered_native_scenario_admits_under_unrelated_lock_and_rejects_comp
     assert!(not_executed.into_value::<bool>().unwrap());
     drop(competing);
     drop(guard);
-    let output = tokio::time::timeout(Duration::from_secs(10), first)
+    let output = phoenix_time::timer::timeout(Duration::from_secs(10), first)
         .await
         .unwrap();
     assert!(output.is_success(), "{}", output.output());
@@ -318,7 +318,7 @@ impl TestServer {
     async fn shutdown(self) {
         let _ = self.shutdown.send(());
         // Timeout guards against Chrome keeping connections open past server teardown
-        let _ = tokio::time::timeout(Duration::from_secs(5), self.handle).await;
+        let _ = phoenix_time::timer::timeout(Duration::from_secs(5), self.handle).await;
     }
 }
 
@@ -826,7 +826,7 @@ async fn test_browser_console_logs_local() {
             .get_existing(&ctx.work_scope)
             .await
             .expect("session should exist after navigate");
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(5),
             session.read().await.wait_for_console_log_count(3),
         )
@@ -1791,9 +1791,9 @@ async fn test_screencast_attach_emits_frames_and_url() {
     // Wait for at least one frame to arrive. With a freshly painted page
     // and everyNthFrame=1 this should land within a few hundred ms.
     let mut got_frame = false;
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while std::time::Instant::now() < deadline && !got_frame {
-        match tokio::time::timeout(Duration::from_millis(500), rx_a.recv()).await {
+    let deadline = phoenix_time::Instant::now() + Duration::from_secs(5);
+    while phoenix_time::Instant::now() < deadline && !got_frame {
+        match phoenix_time::timer::timeout(Duration::from_millis(500), rx_a.recv()).await {
             Ok(Ok(ScreencastEvent::Frame { jpeg })) => {
                 assert!(!jpeg.is_empty(), "frame should have non-empty JPEG bytes");
                 // JPEG SOI marker FFD8 — sanity check on the decode path.
@@ -1842,7 +1842,7 @@ async fn test_screencast_attach_emits_frames_and_url() {
         !std::ptr::eq(broker_a_ptr, Arc::as_ptr(&broker_c)),
         "new broker after all viewers dropped"
     );
-    let replacement_frame = tokio::time::timeout(Duration::from_secs(5), async {
+    let replacement_frame = phoenix_time::timer::timeout(Duration::from_secs(5), async {
         loop {
             match rx_c.recv().await {
                 Ok(ScreencastEvent::Frame { jpeg }) => break jpeg,
@@ -3521,7 +3521,8 @@ async fn touch_abort_fixture() -> (
         while let Ok((mut socket, _)) = listener.accept().await {
             let mut request = [0u8; 2048];
             let Ok(Ok(count)) =
-                tokio::time::timeout(Duration::from_secs(5), socket.read(&mut request)).await
+                phoenix_time::timer::timeout(Duration::from_secs(5), socket.read(&mut request))
+                    .await
             else {
                 continue;
             };
@@ -3582,7 +3583,7 @@ async fn registry_resolved_browser_scenario_caller_abort_releases_trusted_touch(
         let caller_ctx = ctx.clone();
         let caller_profile = profile.clone();
         let caller = tokio::spawn(async move { caller_profile.run(plan, caller_ctx).await });
-        tokio::time::timeout(Duration::from_secs(5), held_rx)
+        phoenix_time::timer::timeout(Duration::from_secs(5), held_rx)
             .await
             .expect("fixture /held request timed out")
             .expect("fixture notification sender dropped");
@@ -3613,7 +3614,7 @@ async fn registry_resolved_browser_scenario_caller_abort_releases_trusted_touch(
             {"kind":"touch_start","x":100,"y":100},
             {"kind":"touch_end"}
         ]));
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
         loop {
             let output = profile.run(recovery.clone(), ctx.clone()).await;
             if output.is_success() {
@@ -3627,21 +3628,22 @@ async fn registry_resolved_browser_scenario_caller_abort_releases_trusted_touch(
                 output.output()
             );
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "owner did not finish after caller abort"
             );
             tokio::task::yield_now().await;
         }
     });
     let mut result = result;
-    let outcome = tokio::time::timeout(Duration::from_secs(20), &mut result).await;
+    let outcome = phoenix_time::timer::timeout(Duration::from_secs(20), &mut result).await;
     if outcome.is_err() {
         result.abort();
         let _ = result.await;
     }
-    let shutdown = tokio::time::timeout(Duration::from_secs(5), manager.shutdown_all()).await;
+    let shutdown =
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.shutdown_all()).await;
     server.abort();
-    let _ = tokio::time::timeout(Duration::from_secs(5), server).await;
+    let _ = phoenix_time::timer::timeout(Duration::from_secs(5), server).await;
     assert!(
         shutdown.expect("browser shutdown timed out").is_ok(),
         "browser manager shutdown failed"

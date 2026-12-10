@@ -8,13 +8,13 @@
 //! Phase names and counts are the only payload; callers must not put content, paths or
 //! conversation identifiers in either.
 
+use phoenix_time::{Duration, Instant};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::future::Future;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
 
 /// Event target of every startup line, under the server's own log target so the default
 /// filter admits it.

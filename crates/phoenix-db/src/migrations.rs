@@ -21871,7 +21871,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             sqlx::raw_sql(MIGRATION_064).execute(&pool),
         )

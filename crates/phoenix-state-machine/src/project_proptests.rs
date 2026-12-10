@@ -636,7 +636,7 @@ mod random_walk {
                 phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight => {
                     Event::ServerOverloaded {
                         message: "still overloaded".to_string(),
-                        detected_at: chrono::Utc::now(),
+                        detected_at: phoenix_time::utc_now(),
                         guidance: None,
 
                         logical_request_id: "logical-request".to_string(),
@@ -680,7 +680,7 @@ mod random_walk {
                             error_kind,
                             attempt: *attempt,
                             recovery_in_progress: recovery,
-                            observed_at: chrono::Utc::now(),
+                            observed_at: phoenix_time::utc_now(),
                             resets_at: None,
                             observation: None,
                         }
@@ -813,7 +813,7 @@ mod random_walk {
 
             ConvState::AwaitingRecovery { .. } => match rng.random_range(0..3) {
                 0 => Event::CredentialBecameAvailable {
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                 },
                 1 => Event::CredentialHelperFailed {
                     message: random_string(rng, 15),
@@ -846,7 +846,7 @@ mod random_walk {
                         error_kind,
                         attempt: request.attempt,
                         recovery_in_progress: false,
-                        observed_at: chrono::Utc::now(),
+                        observed_at: phoenix_time::utc_now(),
                         resets_at: None,
                         observation: None,
                     }

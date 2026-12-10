@@ -37,6 +37,8 @@ language: Rust
 severity: warning
 rule:
   any:
+    - pattern: phoenix_time::timer::sleep($DURATION)
+    - pattern: phoenix_time::sleep_blocking($DURATION)
     - pattern: tokio::time::sleep($DURATION)
     - pattern: std::thread::sleep($DURATION)
     - pattern: thread::sleep($DURATION)
@@ -67,6 +69,7 @@ language: Rust
 severity: warning
 rule:
   any:
+    - pattern: phoenix_time::timer::timeout($DURATION, $FUTURE)
     - pattern: tokio::time::timeout($DURATION, $FUTURE)
     - pattern: timeout($DURATION, $FUTURE)
 """
@@ -75,10 +78,10 @@ TEST_ATTR = re.compile(r"#\s*\[\s*(?:tokio::)?test(?:\s*\([^]]*\))?\s*\]")
 CFG_ATTR = re.compile(r"#\s*\[\s*cfg\s*\(([^]]*)\)\s*\]")
 EXEMPTION = "test-timing-allow:"
 SLEEP_IMPORT = re.compile(
-    r"use\s+(?:tokio::time|std::thread)::(?:sleep|\{[^}]*\bsleep\b[^}]*\})\s*;"
+    r"use\s+(?:(?:phoenix_time::timer|tokio::time|std::thread)::(?:sleep|\{[^}]*\bsleep\b[^}]*\})|phoenix_time::sleep_blocking\s+as\s+sleep)\s*;"
 )
 TIMEOUT_IMPORT = re.compile(
-    r"use\s+tokio::time::(?:timeout|\{[^}]*\btimeout\b[^}]*\})\s*;"
+    r"use\s+(?:phoenix_time::timer|tokio::time)::(?:timeout|\{[^}]*\btimeout\b[^}]*\})\s*;"
 )
 
 
@@ -305,14 +308,20 @@ def findings(
                 continue
             location = smell["range"]["start"]
             text = " ".join(smell["text"].split())
+            normalized = (
+                text.replace("phoenix_time::timer::", "tokio::time::")
+                .replace("phoenix_time::sleep_blocking", "thread::sleep")
+                .replace("std::thread::sleep", "thread::sleep")
+                .replace("phoenix_time::Instant::", "std::time::Instant::")
+            )
             diagnostics.append(Finding(
-                key=(relative, _scope_key(smell, items), f"{kind}:{text}"),
+                key=(relative, _scope_key(smell, items), f"{kind}:{normalized}"),
                 diagnostic=(
                     f"{relative}:{location['line'] + 1}:{location['column'] + 1}: "
                     f"test timing smell `{text}`; wait for observable evidence"
                     + (
                         f" or add `// {EXEMPTION} <why elapsed time is the behavior>` immediately above"
-                        if not is_event_wait else " and bound event waits with tokio::time::timeout"
+                        if not is_event_wait else " and bound event waits with phoenix_time::timer::timeout"
                     )
                 ),
             ))

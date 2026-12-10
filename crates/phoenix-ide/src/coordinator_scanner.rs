@@ -1,9 +1,7 @@
-use std::{
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc,
-    },
-    time::{Duration, Instant},
+use phoenix_time::{Duration, Instant};
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
 };
 
 use futures::FutureExt;
@@ -82,12 +80,12 @@ async fn run(runtime: Arc<RuntimeManager>, notify: Arc<Notify>) {
         tokio::select! {
             biased;
             _ = closed.changed() => return,
-            () = tokio::time::sleep(wait) => {},
+            () = phoenix_time::timer::sleep(wait) => {},
             () = notify.notified() => {
                 tokio::select! {
                     biased;
                     _ = closed.changed() => return,
-                    () = tokio::time::sleep(KICK_COALESCE) => {},
+                    () = phoenix_time::timer::sleep(KICK_COALESCE) => {},
                 }
             },
         }
@@ -177,7 +175,7 @@ async fn run_pass_with_selected(
     runtime: &Arc<RuntimeManager>,
     selected: Option<(ScanProfile, Arc<dyn LlmService>)>,
 ) -> Duration {
-    let now_us = chrono::Utc::now().timestamp_micros();
+    let now_us = phoenix_time::utc_now().timestamp_micros();
     let Some(write) = WritePass::begin(runtime, "coordinator_scanner_prepare") else {
         return REVISIT_INTERVAL;
     };
@@ -218,7 +216,7 @@ async fn run_pass_with_selected(
             .reserve_coordinator_scan(
                 batch,
                 request.content_bytes(),
-                chrono::Utc::now().timestamp_micros(),
+                phoenix_time::utc_now().timestamp_micros(),
             )
             .await,
     ) else {
@@ -232,7 +230,7 @@ async fn run_pass_with_selected(
                 ?next_at_us,
                 "Coordinator scanner reservation paused"
             );
-            return next_wait(chrono::Utc::now().timestamp_micros(), next_at_us);
+            return next_wait(phoenix_time::utc_now().timestamp_micros(), next_at_us);
         }
         ScanReservation::Conflict => return PASS_PACE,
     };
@@ -248,7 +246,7 @@ async fn infer(
     let began = Instant::now();
     let completion =
         std::panic::AssertUnwindSafe(service.complete(request.request())).catch_unwind();
-    let result = tokio::time::timeout(model::TIMEOUT, completion).await;
+    let result = phoenix_time::timer::timeout(model::TIMEOUT, completion).await;
     let elapsed_ms = u64::try_from(began.elapsed().as_millis()).unwrap_or(u64::MAX);
     match result {
         Ok(Ok(Ok(response))) => {
@@ -297,7 +295,7 @@ async fn finish_attempt(
     result: Result<ScanResult, ScanFailure>,
     metrics: ScanMetrics,
 ) {
-    let now_us = chrono::Utc::now().timestamp_micros();
+    let now_us = phoenix_time::utc_now().timestamp_micros();
     match result {
         Ok(result) => {
             let Some(write) = WritePass::begin(runtime, "coordinator_scanner_apply") else {
