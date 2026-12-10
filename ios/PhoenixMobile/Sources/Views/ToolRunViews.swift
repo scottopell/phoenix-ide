@@ -92,16 +92,30 @@ struct ToolRun {
         return results
     }
 
+    /// Every call has its result, and no bash command is still running.
     var isComplete: Bool {
         let results = results
-        return calls.allSatisfy { results[$0.id] != nil }
+        return calls.allSatisfy { call in
+            guard let result = results[call.id] else { return false }
+            return !(bash(call, result)?.isInFlight ?? false)
+        }
     }
 
+    /// Results marked as errors, and bash commands that exited non-zero or were killed,
+    /// which the server returns without the error mark (`BashResult.isFailure`).
     var failed: Int {
-        results.values.filter { message in
-            message.content["is_error"]?.boolValue
-                ?? (message.content["error"] != nil && message.content["error"] != .null)
+        let results = results
+        return calls.filter { call in
+            guard let result = results[call.id] else { return false }
+            let marked = result.content["is_error"]?.boolValue
+                ?? (result.content["error"] != nil && result.content["error"] != .null)
+            return marked || (bash(call, result)?.isFailure ?? false)
         }.count
+    }
+
+    private func bash(_ call: (id: String, name: String), _ result: Message) -> BashResult? {
+        guard call.name == "bash", let text = result.content["content"]?.stringValue else { return nil }
+        return BashResult(resultText: text)
     }
 
     /// "6 tool calls".

@@ -27,6 +27,26 @@ final class ToolRunTests: XCTestCase {
         XCTAssertTrue(units[2].contains("m-run-9"), "a result inside it")
     }
 
+    /// A bash command that exited non-zero comes back without the error mark, as the server
+    /// sends it; one still running keeps its run drawn call by call.
+    func testABashExitAndARunningCommandAreReadFromTheResult() throws {
+        func bashPair(_ id: String, _ text: String) throws -> [Message] {
+            try [
+                JSONDecoder().decode(Message.self, from: Data(#"{"message_id":"a\#(id)","sequence_id":1,"message_type":"agent","content":[{"type":"tool_use","id":"\#(id)","name":"bash","input":{"cmd":"x"}}]}"#.utf8)),
+                Message(message_id: "t\(id)", conversation_id: nil, sequence_id: 2, message_type: "tool",
+                        content: .object(["tool_use_id": .string(id), "content": .string(text), "is_error": .bool(false)]),
+                        display_data: nil, created_at: nil),
+            ]
+        }
+        let failedThenOK = try bashPair("b1", #"{"status":"exited","exit_code":2,"lines":[]}"#)
+            + bashPair("b2", #"{"status":"exited","exit_code":0,"lines":[]}"#)
+        guard case .toolRun(let run) = TranscriptUnit.build(failedThenOK, compact: true).first else { return XCTFail("a run") }
+        XCTAssertEqual(run.summary, "bash 2 · 1 failed")
+        let stillRunning = try bashPair("b1", #"{"status":"exited","exit_code":0,"lines":[]}"#)
+            + bashPair("b2", #"{"status":"still_running","handle":"h","lines":[]}"#)
+        XCTAssertEqual(kinds(TranscriptUnit.build(stillRunning, compact: true)), ["agent", "tool", "agent", "tool"], "under way")
+    }
+
     func testOneCallAloneIsNotARun() {
         let messages = Array(FixtureScenario.toolRunMessages.prefix(4))
         XCTAssertEqual(kinds(TranscriptUnit.build(messages, compact: true)), ["user", "agent", "agent", "tool"])
