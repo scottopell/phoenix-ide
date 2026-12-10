@@ -53,7 +53,7 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         var atEnd: Bool { abs(view.contentOffset.y - endOffset) <= 1 }
     }
 
-    private func transcript(_ count: Int = 40) throws -> Transcript {
+    private func transcript(_ count: Int = 40, reply: String = "The reply starts here.") throws -> Transcript {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
@@ -62,7 +62,7 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         window.isHidden = false
         self.window = window
         var transcript = Transcript(controller: controller, messages: (0..<count).map { Self.message($0) })
-        transcript.reply = "The reply starts here."
+        transcript.reply = reply
         transcript.update()
         turnMainRunLoop { transcript.view.visibleCells.count > 1 && transcript.atEnd }
         return transcript
@@ -155,5 +155,41 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         XCTAssertTrue(turnMainRunLoop { (replyEndBelow().map { abs($0) <= 20 }) ?? false },
                       "the reply's end at the bottom edge: \(String(describing: replyEndBelow()))")
         XCTAssertFalse(transcript.atEnd, "not the transcript's end")
+    }
+
+    /// "New messages" is the reader's own request: it shows the end also under VoiceOver,
+    /// which only stops what arrives from moving the view.
+    func testNewMessagesShowsTheEndUnderVoiceOver() throws {
+        ConversationTranscriptView.Seen.voiceOverRunningForTesting = true
+        defer { ConversationTranscriptView.Seen.voiceOverRunningForTesting = nil }
+        var transcript = try transcript()
+        drag(transcript, by: 300)
+        transcript.messages.append(Self.message(100))
+        transcript.update()
+        XCTAssertTrue(transcript.controller.follow.offersNew, "offered")
+        transcript.controller.follow.showNew()
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "shown")
+    }
+
+    /// A reply that starts while the reader reads is offered, as a message is.
+    func testAReplyThatStartsWhileReadingIsOffered() throws {
+        var transcript = try transcript(reply: "")
+        drag(transcript, by: 300)
+        XCTAssertFalse(transcript.controller.follow.offersNew)
+        transcript.reply = "The first words of a reply."
+        transcript.update()
+        XCTAssertTrue(transcript.controller.follow.offersNew, "offered")
+    }
+
+    /// Let go near the tail with nothing laid out meanwhile: the reader's place is kept,
+    /// not snapped back to the end.
+    func testLettingGoNearTheTailKeepsThePlace() throws {
+        let transcript = try transcript()
+        drag(transcript, by: 50)
+        XCTAssertEqual(transcript.controller.scroll.mode, .following, "near the tail")
+        let place = transcript.view.contentOffset.y
+        turnMainRunLoop(atMost: 30) { false }
+        XCTAssertEqual(transcript.view.contentOffset.y, place, accuracy: 1, "kept where it was let go")
+        XCTAssertFalse(transcript.atEnd)
     }
 }
