@@ -39,7 +39,7 @@ async fn set_pending(instance: &TestInstance, transcript: &str, reviewed: Review
         .unwrap();
 }
 
-async fn conversation(instance: &TestInstance, id: &str) -> ProductConversationId {
+pub(super) async fn conversation(instance: &TestInstance, id: &str) -> ProductConversationId {
     instance
         .state
         .db
@@ -49,7 +49,7 @@ async fn conversation(instance: &TestInstance, id: &str) -> ProductConversationI
         .product_conversation_id
 }
 
-fn tool(instance: &TestInstance, name: &str) -> Arc<dyn Tool> {
+pub(super) fn tool(instance: &TestInstance, name: &str) -> Arc<dyn Tool> {
     let db = instance.state.db.clone();
     let service =
         crate::api::global_read::GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
@@ -75,7 +75,7 @@ fn tool(instance: &TestInstance, name: &str) -> Arc<dyn Tool> {
     .unwrap_or_else(|| panic!("Coordinator registry must expose {name}"))
 }
 
-async fn coordinator_transcript(instance: &TestInstance) -> String {
+pub(super) async fn coordinator_transcript(instance: &TestInstance) -> String {
     instance
         .state
         .db
@@ -85,13 +85,13 @@ async fn coordinator_transcript(instance: &TestInstance) -> String {
         .id
 }
 
-fn context(transcript: &str, call: &str) -> ToolContext {
+pub(super) fn context(transcript: &str, call: &str) -> ToolContext {
     super::query::test_context_for(transcript)
         .with_svg_assistant_message_id("coordinator-assistant")
         .with_tool_use_id(call)
 }
 
-fn parsed(output: &phoenix_tools::ToolOutput) -> Value {
+pub(super) fn parsed(output: &phoenix_tools::ToolOutput) -> Value {
     serde_json::from_str(output.output())
         .unwrap_or_else(|_| panic!("tool output is JSON: {}", output.output()))
 }

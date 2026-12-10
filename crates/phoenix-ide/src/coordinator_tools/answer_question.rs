@@ -18,7 +18,11 @@ use crate::state_machine::state::{QuestionAnnotation, QuestionRequestId};
 use crate::state_machine::ConvState;
 use crate::tools::{Tool, ToolContext, ToolOutput};
 
-pub(super) struct AnswerConversationQuestion(pub(super) Arc<SendChatApplicationService>);
+pub(super) struct AnswerConversationQuestion {
+    pub(super) federation: Option<crate::api::federation::FederationEnabled>,
+    pub(super) service: Arc<SendChatApplicationService>,
+    pub(super) peer_db: crate::db::Database,
+}
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -32,7 +36,7 @@ struct AnswerInput {
 
 /// Why an answer was not delivered, phrased for the Coordinator.
 #[derive(Debug, PartialEq, Eq)]
-pub(super) enum Refusal {
+pub(crate) enum Refusal {
     SelfTarget,
     NotMonitored,
     NotHandedOver,
@@ -59,7 +63,7 @@ impl Refusal {
 }
 
 /// Check an answer against the conversation's current wait.
-pub(super) fn check_answer(
+pub(crate) fn check_answer(
     state: &ConvState,
     request_id: &str,
     answers: &HashMap<String, String>,
@@ -94,9 +98,25 @@ pub(super) fn check_answer(
 }
 
 #[async_trait]
-impl Tool for AnswerConversationQuestion {
+impl super::instance::RoutedTool for AnswerConversationQuestion {
     fn foreground_execution(&self) -> crate::tools::ForegroundExecution {
         crate::tools::ForegroundExecution::Serial
+    }
+
+    fn clearable(&self) -> bool {
+        false
+    }
+
+    fn resolution_db(&self) -> &crate::db::Database {
+        &self.peer_db
+    }
+
+    fn federation(&self) -> Option<crate::api::federation::FederationEnabled> {
+        self.federation
+    }
+
+    fn self_peer_policy(&self) -> super::instance::SelfPeerPolicy {
+        super::instance::SelfPeerPolicy::Reject
     }
 
     fn name(&self) -> &'static str {
@@ -104,10 +124,10 @@ impl Tool for AnswerConversationQuestion {
     }
 
     fn description(&self) -> String {
-        "Answer the questions a monitored conversation is waiting on, as the user would from the question card. Use the transcript ID and request ID from the watch event. Key each answer by the full question text; give an option label or free text, joining several labels with \", \" where multiple answers are allowed. Answer only what the assignment or your standing Authority settles; otherwise ask the user with post_user_question and pass the user's words on verbatim, with a note that they come from the user. The conversation resumes as soon as the answer is accepted.".into()
+        "Answer the questions a monitored conversation is waiting on, as the user would from the question card, on this instance or one saved peer (optional instance; a peer answers only a question it reported to you through your own watch). Use the transcript ID and request ID from the watch event. Key each answer by the full question text; give an option label or free text, joining several labels with \", \" where multiple answers are allowed. Answer only what the assignment or your standing Authority settles; otherwise ask the user with post_user_question and pass the user's words on verbatim, with a note that they come from the user. The conversation resumes as soon as the answer is accepted.".into()
     }
 
-    fn input_schema(&self) -> Value {
+    fn schema_without_instance(&self) -> Value {
         json!({
             "type": "object",
             "properties": {
@@ -129,15 +149,59 @@ impl Tool for AnswerConversationQuestion {
         })
     }
 
-    async fn run(&self, input: Value, ctx: ToolContext) -> ToolOutput {
+    async fn run_routed(
+        &self,
+        input: Value,
+        route: super::instance::Route<crate::api::federation::ResolvedPeer>,
+        ctx: ToolContext,
+    ) -> ToolOutput {
         let parsed = match serde_json::from_value::<AnswerInput>(input) {
             Ok(value) => value,
             Err(error) => return ToolOutput::error(format!("invalid input: {error}")),
         };
+        match route {
+            super::instance::Route::Local => self.answer_local(parsed, ctx).await,
+            super::instance::Route::Remote(peer) => {
+                match crate::api::federation::question_answers::remote_answer(
+                    &self.peer_db,
+                    &peer,
+                    crate::api::federation::question_answers::RemoteAnswer {
+                        transcript_id: parsed.transcript_id,
+                        request_id: parsed.request_id,
+                        answers: parsed.answers.into_iter().collect(),
+                        notes: parsed.notes.into_iter().collect(),
+                    },
+                    &ctx,
+                )
+                .await
+                {
+                    Ok(outcome) => match serde_json::to_string(&outcome) {
+                        Ok(text) => ToolOutput::success(text),
+                        Err(error) => ToolOutput::error(format!("result encoding failed: {error}")),
+                    },
+                    Err(crate::api::federation::FederationClientError::NativeEndpointUnsupported) => {
+                        ToolOutput::error(
+                            json!({
+                                "status": "peer_lacks_capability",
+                                "capability": "coordinator_question_answer",
+                                "message": "That peer's Phoenix predates answering questions from a Coordinator. Nothing was changed and nothing ran locally. Its user can answer in that instance's UI.",
+                            })
+                            .to_string(),
+                        )
+                    }
+                    Err(error) => ToolOutput::error(error.to_string()),
+                }
+            }
+        }
+    }
+}
+
+impl AnswerConversationQuestion {
+    async fn answer_local(&self, parsed: AnswerInput, ctx: ToolContext) -> ToolOutput {
         if parsed.transcript_id == ctx.conversation_id {
             return ToolOutput::error(Refusal::SelfTarget.message());
         }
-        let db = self.0.db();
+        let db = self.service.db();
         let target = match db.get_conversation(&parsed.transcript_id).await {
             Ok(conversation) => conversation,
             Err(error) => return ToolOutput::error(format!("conversation unavailable: {error}")),
@@ -166,7 +230,7 @@ impl Tool for AnswerConversationQuestion {
         if !handed_over {
             return ToolOutput::error(Refusal::NotHandedOver.message());
         }
-        let source = match self.0.source_conversation(&ctx.conversation_id).await {
+        let source = match self.service.source_conversation(&ctx.conversation_id).await {
             Ok(source) => source,
             Err(error) => {
                 return ToolOutput::error(format!("sender membership unavailable: {error}"))
@@ -195,7 +259,7 @@ impl Tool for AnswerConversationQuestion {
                 .collect()
         });
         match self
-            .0
+            .service
             .respond_to_question(
                 &parsed.transcript_id,
                 Some(request_id),

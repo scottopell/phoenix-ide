@@ -855,6 +855,12 @@ pub(crate) fn create_router_with_inventory(
             )),
         )
         .route(
+            super::federation::question_answers::ANSWER_ROUTE,
+            post(super::federation::question_answers::answer).layer(DefaultBodyLimit::max(
+                super::federation::question_answers::ANSWER_REQUEST_BYTES,
+            )),
+        )
+        .route(
             super::federation::task_proposals::DECIDE_ROUTE,
             post(super::federation::task_proposals::decide).layer(DefaultBodyLimit::max(
                 super::federation::task_proposals::DECIDE_REQUEST_BYTES,

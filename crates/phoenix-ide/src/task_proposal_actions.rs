@@ -498,7 +498,7 @@ fn replayed(receipt: &TaskDecisionReceipt, occurrence: ProposalOccurrence) -> De
     }
 }
 
-fn app_error_text(error: crate::api::handlers::AppError) -> String {
+pub(crate) fn app_error_text(error: crate::api::handlers::AppError) -> String {
     use crate::api::handlers::AppError;
     match error {
         AppError::BadRequest(message)

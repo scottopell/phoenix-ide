@@ -3,7 +3,7 @@ use crate::api::global_read::{
     PreviousTranscriptsRequest,
 };
 
-mod answer_question;
+pub(crate) mod answer_question;
 mod authority;
 pub(crate) mod close_conversation;
 mod goals;
@@ -484,9 +484,13 @@ pub(crate) fn tools(
     tools.push(Arc::new(close_conversation::CloseConversation(Arc::clone(
         &close_retry,
     ))));
-    tools.push(Arc::new(answer_question::AnswerConversationQuestion(
-        close_retry,
-    )));
+    tools.push(instance::RouteTool::boxed(
+        answer_question::AnswerConversationQuestion {
+            federation,
+            service: close_retry,
+            peer_db: db.clone(),
+        },
+    ));
     // REQ-AUQ-010: the Coordinator asks without blocking its own coordination.
     tools.push(Arc::new(user_questions::PostUserQuestion(db.clone())));
     tools.push(Arc::new(user_questions::WithdrawUserQuestion(db.clone())));

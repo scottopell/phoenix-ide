@@ -213,6 +213,23 @@ pub(crate) fn ask_tool_use_id(content: &MessageContent) -> Option<&str> {
 }
 
 impl Database {
+    /// Whether this transcript already holds the message a question answer was
+    /// recorded under. Unlike the resolution table, this also covers waits that
+    /// predate ask identities.
+    pub async fn transcript_has_message(
+        &self,
+        conversation_id: &str,
+        message_id: &str,
+    ) -> DbResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM messages WHERE conversation_id = ?1 AND message_id = ?2)",
+        )
+        .bind(conversation_id)
+        .bind(message_id)
+        .fetch_one(self.pool())
+        .await?)
+    }
+
     /// Commit a question's settling message, resolution and settled state, or
     /// establish that nothing was committed.
     pub async fn settle_question(
