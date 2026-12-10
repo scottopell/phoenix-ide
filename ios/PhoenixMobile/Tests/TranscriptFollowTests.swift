@@ -68,7 +68,7 @@ class TranscriptFollowTests: XCTestCase {
     /// height is an estimate in a lazy stack, and says nothing.
     private func below(_ view: UIScrollView) -> CGFloat {
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
-        // On screen only: a container may size rows in views it keeps hidden.
+        // On screen: a container may keep a row it reuses, hidden.
         func shown(_ view: UIView) -> Bool {
             var next: UIView? = view
             while let each = next {
@@ -77,9 +77,12 @@ class TranscriptFollowTests: XCTestCase {
             }
             return true
         }
-        let text = all(view).compactMap { $0 as? UITextView }.first {
-            $0.window != nil && shown($0) && ($0.text.hasPrefix("Start.") || $0.text.hasPrefix("The first words"))
+        let replies = all(view).compactMap { $0 as? UITextView }.filter {
+            $0.window != nil && ($0.text.hasPrefix("Start.") || $0.text.hasPrefix("The first words"))
         }
+        // One on screen first; a lazy stack may hold the reply's text in a view it hides
+        // while it is laid out.
+        let text = replies.first(where: shown) ?? replies.first
         guard let text else { return .infinity }
         return text.convert(text.bounds, to: view).maxY - view.bounds.maxY
     }
