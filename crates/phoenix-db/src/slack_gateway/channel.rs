@@ -22,7 +22,7 @@ impl Database {
         after: &str,
     ) -> DbResult<bool> {
         self.slack_baseline_complete(workspace, owner).await?;
-        sqlx::query("INSERT INTO slack_gateway_channel_inboxes(workspace,owner,channel,scan_in_progress,after_date) VALUES (?1,?2,?3,1,?4) ON CONFLICT(workspace,owner,channel) DO UPDATE SET after_date=CASE WHEN scan_in_progress=0 THEN excluded.after_date ELSE after_date END,scan_in_progress=1")
+        sqlx::query("INSERT INTO slack_gateway_channel_inboxes(workspace,owner,channel,scan_in_progress,after_date) VALUES (?1,?2,?3,1,?4) ON CONFLICT(workspace,owner,channel) DO UPDATE SET after_date=CASE WHEN cursor IS NULL THEN excluded.after_date ELSE after_date END,scan_in_progress=1")
             .bind(workspace).bind(owner).bind(channel).bind(after).execute(self.pool()).await?;
         Ok(self
             .slack_channel_inbox(workspace, owner, channel)

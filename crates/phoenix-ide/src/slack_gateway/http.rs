@@ -129,7 +129,7 @@ async fn inspect_reads(
         let page = slack
             .search(c, kind, None, &after)
             .await
-            .map_err(AppError::BadRequest)?;
+            .map_err(|error| AppError::BadRequest(error.to_string()))?;
         let mut verified = 0;
         for hit in &page.hits {
             if let Some(source) = slack
@@ -148,7 +148,7 @@ async fn inspect_reads(
                 }
             }
         }
-        checks.push(serde_json::json!({"query":match kind { super::QueryKind::Prefix => "owner emoji-prefixed messages", super::QueryKind::Reaction => "configured emoji reactions", super::QueryKind::Saved => "Saved messages", super::QueryKind::Inbox => "submission channel messages" },"first_page_hits":page.hits.len(),"verified_sources":verified,"more_pages":page.cursor.is_some()}));
+        checks.push(serde_json::json!({"query":match kind { super::QueryKind::Prefix => "owner emoji-prefixed messages", super::QueryKind::Reaction => "configured emoji reactions", super::QueryKind::Saved => "Saved messages", super::QueryKind::Inbox => "submission channel messages" },"first_page_hits":page.hits.len(),"verified_sources":verified,"more_pages":page.next_cursor().is_some()}));
     }
     Ok(Json(
         serde_json::json!({"owner_verified":true,"checks":checks,"reaction_read_verified":reaction_read_verified,"calls":slack.calls.load(std::sync::atomic::Ordering::Relaxed),"budget_limited":budget_limited,"gateway_activated":false}),
