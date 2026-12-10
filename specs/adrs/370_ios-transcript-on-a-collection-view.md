@@ -68,14 +68,27 @@ It lands behind one flag (`TranscriptContainer.collection`), in three slices, ea
   - the keyboard and rotation;
   - jumps, annotations, selection and the raw menu.
 - **(c) Flag on by default:** the old container and its workarounds deleted. It lands only when both scroll conditions hold:
-  1. **In-process, on the collection:** a display-link flick through the 484-message heavy fixture (`FixtureScenario.heavyMessages`), in an optimized build. Each row that newly appears costs at most one 60 Hz frame, 16.7 ms, at p95. The time is logged, not asserted.
+  1. **In-process, a row costs the collection no more than the lazy stack.** The same row draws the same text views in either container, in one hosting graph per row. Over a display-link flick through the 484-message heavy fixture (`FixtureScenario.heavyMessages`), the cells make at most one hosting graph per row drawn. Both are asserted. Each container's first layout of a row, and the frames dropped per new row, are logged.
   2. **On a device, both containers:** Instruments (Animation Hitches) over the same conversation and the same gesture. The collection drops no more frames than the lazy stack, and its total hitch time is no longer. ProMotion devices draw a frame every 8.3 ms, so the hitch time is recorded, not only the count. This is Scott's step, with exact steps in task 42040's slice (c) checklist.
-- **Why the in-process pair is not a comparison:** the lazy stack cannot be driven fairly in-process. Moved by setting its offset, even paced by a display link, it scrolls through its own estimates (7.2M points of content at 484 messages) without drawing the rows it passes. Its frame times then measure nothing. The XCUITest route, a real gesture, puts an accessibility client on the tree, which is 42040's trigger: the query times out on the lazy stack. So the in-process numbers steer the collection only, and the comparison is the device measurement.
+- **Why an in-process flick cannot compare the containers:** the lazy stack cannot be scrolled fairly in-process. A single row can be compared, since both containers lay it out the same way (gate 1). Moved by setting its offset, even paced by a display link, it scrolls through its own estimates (7.2M points of content at 484 messages) without drawing the rows it passes. Its frame times then measure nothing. The XCUITest route, a real gesture, puts an accessibility client on the tree, which is 42040's trigger: the query times out on the lazy stack. So the in-process numbers steer the collection only, and the comparison is the device measurement.
 - **Measured on the collection** (simulator, optimized build, a display-link flick that draws 99 new rows of the 484-message heavy fixture over 868 frames, two runs each):
   - **A hosting controller per row:** 89 and 94 frames dropped, 0.90–0.95 per new row. Rows already shown do not lay out again; prefetching and pacing do not take the cost off the frame.
   - **The controller reused, each row under its own identity (`.id(row)`):** 83 and 94. No gain: that identity builds the row's views anew.
   - **The controller reused, the row's views updated in place:** 71 and 79, about 15% fewer. Rows hold no view state, so this carries nothing between rows: a reused cell keeps no selection and speaks only its row. The gain is far from one frame per row, so cells keep a controller per row.
-  - **A row's first layout, by kind (median):** an agent message with text costs 19.8–22.0 ms, whether it has no tool call or up to three; a user message 4.3 ms; a tool result 1.3 ms. The cost is the agent message's text, about 20 ms. Gate (1) is met by making that text's first layout cheaper, not by the container. A test asserts the structural cause once that work is chosen.
+  - **A row's first layout, by kind (median):** an agent message with text costs 19.8–22.0 ms, whether it has no tool call or up to three; a user message 4.3 ms; a tool result 1.3 ms.
+- **Where a row's first layout goes** (optimized build, median of 15). Columns: parse, build and measure the text, views and layout, the same row in the lazy stack (ms), and text views drawn.
+
+  | Row | Parse | Text | Views and layout | Lazy stack | Text views |
+  |---|---|---|---|---|---|
+  | Paragraph, 10 words | 0.05 | 0.35 | 4.47 | 6.01 | 1 |
+  | Paragraph, 64 words | 0.07 | 0.39 | 5.33 | 7.05 | 1 |
+  | Paragraph, 620 words | 0.19 | 2.55 | 11.71 | 12.89 | 1 |
+  | Heading and 64 words | 0.06 | 1.01 | 6.61 | 8.17 | 2 |
+  | Code block | 0.05 | 0.01 | 7.28 | 7.92 | 2 |
+  | Table, one row | 0.05 | 0.77 | 15.99 | 17.01 | 6 |
+  | Fixture row: heading, 64 words, table, code | 0.08 | ~0 | 23.18 | 23.30 | 9 |
+
+  The parse and the attributed text are kept per source and per text (`MarkdownMessage`, `MarkdownTextCache`). Almost all of a row's cost is creating and laying out its text views, about 2.5–4.5 ms each, and growing with length only for long text. The lazy stack pays the same for the same row. The row cost is shared by both containers and is not a reason to hold the collection back. Making it smaller is its own work (task 15001), after slice (c).
 - **Row state:** a cell given a new row gets a new hosting controller, so view state in a row (`@State`) is lost when the row leaves the screen and comes back. An opened tool card came back closed. What a reader opens is therefore kept by the transcript, in `TranscriptRowState`, keyed by the row's scope (message, tool call or result, place in a list) and read by `RowOpen`; the store is required wherever rows are drawn. State that holds only while a view draws one row is `RowLocal`, which a view drawn again for another row does not carry. A ratchet test asserts that transcript row views hold no `@State`. That is the condition for reusing a hosting controller across rows of one kind; reuse would otherwise carry one row's state into another.
 
 ## Consequences

@@ -248,5 +248,53 @@ final class TranscriptCollectionCostTests: XCTestCase {
                      rows, made, dropped, gaps.count, Double(dropped) / Double(max(rows, 1)), (gaps.max() ?? 0) * 1000))
         XCTAssertTrue(MessageView.drawnForTesting.contains(all[all.count - 101].message_id), "the flick reached its row")
         XCTAssertGreaterThan(rows, 50, "the flick crossed many rows")
+        XCTAssertLessThanOrEqual(made, rows, "one hosting graph per row drawn, never more")
+    }
+
+    /// ADR-370's slice (c) gate (1): a row costs the collection no more than the lazy stack.
+    /// The structural part is asserted: the same row draws the same text views in either
+    /// container, in one hosting graph. Each container's first layout of it is printed.
+    func testARowDrawsTheSameTextViewsOnBothContainers() throws {
+        let all = FixtureScenario.heavyMessages()
+        warmUp(all)
+        let row = try XCTUnwrap(all.first {
+            $0.message_type == "agent" && ($0.content.arrayValue?.first?["text"]?.stringValue?.contains("| sample-3 |") ?? false)
+        }, "an agent row with a table, a paragraph and code")
+        func textViews(_ view: UIView) -> Int {
+            (view is UITextView && !view.isHidden ? 1 : 0) + view.subviews.reduce(0) { $0 + textViews($1) }
+        }
+
+        let collection = TranscriptCollectionController()
+        try host(collection)
+        let madeBefore = collection.hostingsMade
+        var start = CACurrentMediaTime()
+        collection.update(messages: [row], toolIndex: [:], streamingText: "", streamingRequestId: nil,
+                          environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
+        collection.view.layoutIfNeeded()
+        let collectionMs = (CACurrentMediaTime() - start) * 1000
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        let inCollection = textViews(collection.collectionView)
+        let graphs = collection.hostingsMade - madeBefore
+
+        let model = Model()
+        model.text = ""
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        window.isHidden = false
+        self.window = window
+        start = CACurrentMediaTime()
+        let stack = UIHostingController(rootView: Stack(model: model, messages: [row]))
+        window.rootViewController = stack
+        stack.view.layoutIfNeeded()
+        let stackMs = (CACurrentMediaTime() - start) * 1000
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        let inStack = textViews(stack.view)
+
+        print(String(format: "one row's first layout: collection %.1f ms, lazy stack %.1f ms; text views %d and %d",
+                     collectionMs, stackMs, inCollection, inStack))
+        XCTAssertGreaterThan(inStack, 0, "the row draws its text")
+        XCTAssertEqual(inCollection, inStack, "the same text views in either container")
+        XCTAssertEqual(graphs, 1, "one hosting graph for the row")
     }
 }
