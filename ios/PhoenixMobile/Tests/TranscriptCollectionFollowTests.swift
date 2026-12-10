@@ -66,6 +66,16 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         transcript.reply = reply
         transcript.update()
         turnMainRunLoop { transcript.view.visibleCells.count > 1 && transcript.atEnd }
+        // The window's safe area arrives after its first layout: wait until the insets hold,
+        // as they do in the app before a reader touches the transcript.
+        var insets = transcript.view.adjustedContentInset
+        var still = 0
+        turnMainRunLoop {
+            let now = transcript.view.adjustedContentInset
+            still = now == insets ? still + 1 : 0
+            insets = now
+            return still >= 10 && transcript.atEnd
+        }
         return transcript
     }
 
