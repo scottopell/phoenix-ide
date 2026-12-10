@@ -128,10 +128,12 @@ pub(crate) enum ProposalError {
 
 impl From<phoenix_db::DbError> for ProposalError {
     fn from(error: phoenix_db::DbError) -> Self {
-        match error {
-            phoenix_db::DbError::ConversationNotFound(_) => Self::NotFound,
-            phoenix_db::DbError::FederationSendAuthorityInactive => Self::AuthorityInactive,
-            other => Self::Internal(other.to_string()),
+        if matches!(error, phoenix_db::DbError::ConversationNotFound(_)) {
+            Self::NotFound
+        } else if matches!(error, phoenix_db::DbError::FederationSendAuthorityInactive) {
+            Self::AuthorityInactive
+        } else {
+            Self::Internal(error.to_string())
         }
     }
 }
@@ -300,6 +302,7 @@ impl TaskProposalService {
 
     /// Decide the exact inspected occurrence. Every gate is re-evaluated under
     /// the conversation's mutation admission; the reducer re-checks the guard.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn decide(
         &self,
         request: DecisionRequest,

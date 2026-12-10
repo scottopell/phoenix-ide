@@ -80,6 +80,10 @@ fn receipt_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<TaskDecisionRecei
 impl Database {
     /// Claim a decision. `authority` is `Some` for a remote caller and is
     /// checked in the same transaction, so a revoked peer never claims.
+    ///
+    /// # Errors
+    /// Returns `FederationSendAuthorityInactive` for an inactive caller, or a
+    /// database error.
     pub async fn claim_task_proposal_decision(
         &self,
         authority: Option<&FederationSendAuthority>,
@@ -152,6 +156,9 @@ impl Database {
 
     /// Drop a claim whose decision the runtime refused, so the occurrence stays
     /// decidable. Only the claiming call's own receipt is removed.
+    ///
+    /// # Errors
+    /// Returns a database error.
     pub async fn release_task_proposal_decision(
         &self,
         source: &TaskDecisionSourceKey,

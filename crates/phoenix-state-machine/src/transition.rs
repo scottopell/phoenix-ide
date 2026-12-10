@@ -6957,11 +6957,15 @@ mod tests {
         let input = result
             .effects
             .iter()
-            .find_map(|effect| match effect {
-                Effect::PersistUserInputMessage {
+            .find_map(|effect| {
+                if let Effect::PersistUserInputMessage {
                     origin, message_id, ..
-                } => Some((origin, message_id)),
-                _ => None,
+                } = effect
+                {
+                    Some((origin, message_id))
+                } else {
+                    None
+                }
             })
             .expect("feedback is persisted as an input message");
         assert_eq!(input.0, source.origin());

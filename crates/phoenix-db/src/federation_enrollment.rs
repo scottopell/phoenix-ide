@@ -355,6 +355,55 @@ impl Database {
     }
 }
 
+impl crate::Database {
+    /// Read-only proof that the caller's enrollment is still active.
+    ///
+    /// # Errors
+    /// Returns `FederationSendAuthorityInactive` when the enrollment is absent
+    /// or revoked, or a database error.
+    pub async fn require_active_federation_send_authority(
+        &self,
+        authority: &FederationSendAuthority,
+    ) -> DbResult<()> {
+        let mut tx = self.pool().begin().await?;
+        require_federation_send_authority_tx(&mut tx, authority).await
+    }
+}
+
+impl crate::Database {
+    /// Whether this caller's active wait-profile subscription on the product was
+    /// handed the question request, proved in the same read as the caller's
+    /// active enrollment. A question is the Coordinator's to answer only after
+    /// it was reported to that Coordinator.
+    ///
+    /// # Errors
+    /// Returns `FederationSendAuthorityInactive` when the enrollment is absent
+    /// or revoked, or a database error.
+    pub async fn caller_was_handed_question(
+        &self,
+        authority: &FederationSendAuthority,
+        product_conversation_id: &str,
+        request_id: &str,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool().begin().await?;
+        let enrollment = federation_send_enrollment_id_tx(&mut tx, authority).await?;
+        let handed: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM federation_subscriptions s
+                 JOIN federation_terminal_identities i ON i.subscription_id = s.id
+                 WHERE s.enrollment_id = ?1 AND s.product_id = ?2 AND s.state = 'active'
+                   AND s.event_profile = 'terminal_and_waits_v2'
+                   AND i.occurrence_kind = 'question_request' AND i.occurrence_id = ?3)",
+        )
+        .bind(enrollment.to_string())
+        .bind(product_conversation_id)
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        Ok(handed)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -780,46 +829,5 @@ mod tests {
         .execute(db.pool())
         .await
         .is_err());
-    }
-}
-
-impl crate::Database {
-    /// Read-only proof that the caller's enrollment is still active.
-    pub async fn require_active_federation_send_authority(
-        &self,
-        authority: &FederationSendAuthority,
-    ) -> DbResult<()> {
-        let mut tx = self.pool().begin().await?;
-        require_federation_send_authority_tx(&mut tx, authority).await
-    }
-}
-
-impl crate::Database {
-    /// Whether this caller's active wait-profile subscription on the product was
-    /// handed the question request, proved in the same read as the caller's
-    /// active enrollment. A question is the Coordinator's to answer only after
-    /// it was reported to that Coordinator.
-    pub async fn caller_was_handed_question(
-        &self,
-        authority: &FederationSendAuthority,
-        product_conversation_id: &str,
-        request_id: &str,
-    ) -> DbResult<bool> {
-        let mut tx = self.pool().begin().await?;
-        let enrollment = federation_send_enrollment_id_tx(&mut tx, authority).await?;
-        let handed: bool = sqlx::query_scalar(
-            "SELECT EXISTS(
-                 SELECT 1 FROM federation_subscriptions s
-                 JOIN federation_terminal_identities i ON i.subscription_id = s.id
-                 WHERE s.enrollment_id = ?1 AND s.product_id = ?2 AND s.state = 'active'
-                   AND s.event_profile = 'terminal_and_waits_v2'
-                   AND i.occurrence_kind = 'question_request' AND i.occurrence_id = ?3)",
-        )
-        .bind(enrollment.to_string())
-        .bind(product_conversation_id)
-        .bind(request_id)
-        .fetch_one(&mut *tx)
-        .await?;
-        Ok(handed)
     }
 }

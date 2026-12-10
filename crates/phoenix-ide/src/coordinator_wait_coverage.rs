@@ -18,6 +18,7 @@ enum Actor {
     Final,
 }
 
+#[derive(Clone, Copy)]
 struct Exit {
     actor: Actor,
     transition: &'static str,
@@ -25,7 +26,7 @@ struct Exit {
 
 struct Row {
     kind: ConvStateKind,
-    exits: &'static [Exit],
+    exits: Vec<Exit>,
 }
 
 const fn exit(actor: Actor, transition: &'static str) -> Exit {
@@ -37,38 +38,38 @@ const STOP: Exit = exit(Actor::Human, "UserCancel (Stop)");
 #[allow(clippy::too_many_lines)]
 fn row(kind: ConvStateKind) -> Row {
     use Actor::{Automatic, Coordinator, External, Final, Human};
-    let exits: &'static [Exit] = match kind {
-        ConvStateKind::Idle => &[exit(
+    let exits: Vec<Exit> = match kind {
+        ConvStateKind::Idle => vec![exit(
             Coordinator("send_conversation_message"),
             "UserMessage -> LlmRequesting",
         )],
-        ConvStateKind::LlmRequesting => &[
+        ConvStateKind::LlmRequesting => vec![
             exit(Automatic, "LlmResponse -> ToolExecuting | Idle"),
             exit(Automatic, "LlmError -> ServerOverloadRetrying | Error"),
             STOP,
         ],
-        ConvStateKind::SeededLlmRequesting => &[
+        ConvStateKind::SeededLlmRequesting => vec![
             exit(Automatic, "LlmResponse -> ToolExecuting | Idle"),
             exit(Automatic, "LlmError -> ServerOverloadRetrying | Error"),
         ],
-        ConvStateKind::ServerOverloadRetrying => &[
+        ConvStateKind::ServerOverloadRetrying => vec![
             exit(Automatic, "RetryTimeout -> LlmRequesting"),
             exit(Automatic, "OverloadRetryDeadlineExpired -> Error"),
             STOP,
         ],
-        ConvStateKind::ToolExecuting => &[
+        ConvStateKind::ToolExecuting => vec![
             exit(Automatic, "ToolComplete -> LlmRequesting"),
             exit(Automatic, "propose_task -> AwaitingTaskApproval"),
             exit(Automatic, "ask_user_question -> AwaitingUserResponse"),
             STOP,
         ],
         ConvStateKind::CancellingTool | ConvStateKind::CancellingSubAgents => {
-            &[exit(Automatic, "ToolAborted | SubAgentResult -> Idle")]
+            vec![exit(Automatic, "ToolAborted | SubAgentResult -> Idle")]
         }
         ConvStateKind::AwaitingSubAgents => {
-            &[exit(Automatic, "SubAgentResult -> LlmRequesting"), STOP]
+            vec![exit(Automatic, "SubAgentResult -> LlmRequesting"), STOP]
         }
-        ConvStateKind::AwaitingContinuation => &[
+        ConvStateKind::AwaitingContinuation => vec![
             exit(
                 Automatic,
                 "ContinuationResponse -> ContextExhausted | handoff",
@@ -78,17 +79,17 @@ fn row(kind: ConvStateKind) -> Row {
                 "ContinuationError -> RecoverableContinuationFailure",
             ),
         ],
-        ConvStateKind::RecoverableContinuationFailure => &[exit(
+        ConvStateKind::RecoverableContinuationFailure => vec![exit(
             Human,
             "UserTriggerContinuation -> AwaitingContinuation (retry in the UI)",
         )],
-        ConvStateKind::AwaitingRecovery => &[
+        ConvStateKind::AwaitingRecovery => vec![
             exit(Automatic, "CredentialBecameAvailable -> resume"),
             exit(Automatic, "CredentialHelperFailed -> Error"),
             exit(External, "an operator restores the credential or helper"),
             STOP,
         ],
-        ConvStateKind::Error => &[
+        ConvStateKind::Error => vec![
             exit(
                 Coordinator("send_conversation_message"),
                 "UserMessage -> LlmRequesting (user-resumable errors only)",
@@ -96,7 +97,7 @@ fn row(kind: ConvStateKind) -> Row {
             exit(Human, "DismissError -> Idle (user-resumable errors only)"),
             exit(External, "a non-resumable error needs its cause fixed"),
         ],
-        ConvStateKind::AwaitingTaskApproval => &[
+        ConvStateKind::AwaitingTaskApproval => vec![
             exit(
                 Coordinator("decide_task_proposal"),
                 "approve -> LlmRequesting",
@@ -109,7 +110,7 @@ fn row(kind: ConvStateKind) -> Row {
             exit(Human, "approve with compact-and-continue handoff"),
             STOP,
         ],
-        ConvStateKind::AwaitingUserResponse => &[
+        ConvStateKind::AwaitingUserResponse => vec![
             exit(
                 Coordinator("answer_conversation_question"),
                 "UserQuestionResponse -> LlmRequesting (watched questions only)",
@@ -117,7 +118,7 @@ fn row(kind: ConvStateKind) -> Row {
             exit(Human, "UserQuestionDismissed -> Idle"),
             exit(Human, "answer a question the Coordinator was not handed"),
         ],
-        ConvStateKind::ContextExhausted => &[
+        ConvStateKind::ContextExhausted => vec![
             exit(
                 Coordinator("continue_conversation"),
                 "create the successor transcript",
@@ -128,15 +129,15 @@ fn row(kind: ConvStateKind) -> Row {
         ConvStateKind::HandedOff
         | ConvStateKind::Terminal
         | ConvStateKind::Completed
-        | ConvStateKind::Failed => &[exit(Final, "none")],
-        ConvStateKind::Provisioning => &[
+        | ConvStateKind::Failed => vec![exit(Final, "none")],
+        ConvStateKind::Provisioning => vec![
             exit(Automatic, "creation job provisions -> LlmRequesting"),
             exit(
                 Coordinator("create_conversation"),
                 "retry the creation request id",
             ),
         ],
-        ConvStateKind::CreationFailed | ConvStateKind::CreationCancelled => &[exit(
+        ConvStateKind::CreationFailed | ConvStateKind::CreationCancelled => vec![exit(
             Coordinator("create_conversation"),
             "a new creation request",
         )],

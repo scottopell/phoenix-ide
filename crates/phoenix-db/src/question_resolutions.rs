@@ -216,6 +216,9 @@ impl Database {
     /// Whether this transcript already holds the message a question answer was
     /// recorded under. Unlike the resolution table, this also covers waits that
     /// predate ask identities.
+    ///
+    /// # Errors
+    /// Returns a database error.
     pub async fn transcript_has_message(
         &self,
         conversation_id: &str,

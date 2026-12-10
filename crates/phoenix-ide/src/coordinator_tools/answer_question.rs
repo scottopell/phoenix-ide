@@ -16,7 +16,7 @@ use crate::coordinator_watch_delivery::render_questions;
 use crate::send_chat_service::SendChatApplicationService;
 use crate::state_machine::state::{QuestionAnnotation, QuestionRequestId};
 use crate::state_machine::ConvState;
-use crate::tools::{Tool, ToolContext, ToolOutput};
+use crate::tools::{ToolContext, ToolOutput};
 
 pub(super) struct AnswerConversationQuestion {
     pub(super) federation: Option<crate::api::federation::FederationEnabled>,

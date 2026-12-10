@@ -21,6 +21,7 @@ pub(crate) const MAX_FEEDBACK_BYTES: usize = 32 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+#[allow(clippy::struct_field_names)]
 pub(crate) struct TaskProposalInspectRequest {
     pub destination_instance_id: InstanceId,
     pub caller_instance_id: InstanceId,
@@ -100,13 +101,12 @@ async fn inspect_result(
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let local = state.db.instance_id().await.map_err(native_error)?;
-    let authority = native_peer_authority(
+    native_peer_authority(
         peer.clone(),
         request.caller_instance_id,
         request.destination_instance_id,
         local,
     )?;
-    drop(authority);
     state
         .db
         .require_active_federation_send_authority(&peer.send_authority)
@@ -156,12 +156,12 @@ async fn decide_result(
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let local = state.db.instance_id().await.map_err(native_error)?;
-    drop(native_peer_authority(
+    native_peer_authority(
         peer.clone(),
         request.caller_instance_id,
         request.destination_instance_id,
         local,
-    )?);
+    )?;
     let source_call = &request.source.source_call;
     let origin = InputOrigin::RemoteCoordinator {
         instance_id: request.caller_instance_id,

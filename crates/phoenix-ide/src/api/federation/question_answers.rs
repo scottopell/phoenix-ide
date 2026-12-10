@@ -122,12 +122,12 @@ async fn answer_result(
         return Err(StatusCode::BAD_REQUEST.into());
     }
     let local = state.db.instance_id().await.map_err(native_error)?;
-    drop(native_peer_authority(
+    native_peer_authority(
         peer.clone(),
         request.caller_instance_id,
         request.destination_instance_id,
         local,
-    )?);
+    )?;
     let outcome = answer_outcome(state, &peer, &request).await?;
     native_json(
         &QuestionAnswerResponse {
@@ -141,6 +141,7 @@ async fn answer_result(
     )
 }
 
+#[allow(clippy::too_many_lines)]
 async fn answer_outcome(
     state: &AppState,
     peer: &PeerAuthenticated,
@@ -172,11 +173,12 @@ async fn answer_outcome(
             &request.request_id,
         )
         .await
-        .map_err(|error| match error {
-            phoenix_db::DbError::FederationSendAuthorityInactive => {
+        .map_err(|error| {
+            if matches!(error, phoenix_db::DbError::FederationSendAuthorityInactive) {
                 NativeActionFailure::from(StatusCode::FORBIDDEN)
+            } else {
+                native_db_error(error)
             }
-            other => native_db_error(other),
         })?;
     if !handed {
         return Ok(AnswerOutcome::NotHandedOver);

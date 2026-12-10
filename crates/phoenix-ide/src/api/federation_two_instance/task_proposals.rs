@@ -158,6 +158,7 @@ async fn is_pending(instance: &TestInstance, transcript: &str) -> bool {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn federated_plan_feedback_workflow_current_stale_and_replay() {
     let a = TestInstance::start().await;
     let b = TestInstance::start().await;
