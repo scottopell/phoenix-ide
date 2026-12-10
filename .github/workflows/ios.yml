@@ -115,12 +115,27 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY=""
 
+      # The capture tests scroll a fixture and screenshot it in each appearance for a
+      # person to look at; they are about a third of this step's time. A pull request
+      # skips them and main runs them all. A pull request carrying the `captures` label
+      # when it is pushed to runs them too.
       - name: Test no-server fixture scheme
+        env:
+          SKIP_CAPTURES: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'captures') }}
         run: |
           set -o pipefail
+          skip=()
+          if [[ "$SKIP_CAPTURES" == "true" ]]; then
+            while read -r name; do
+              skip+=("-skip-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name")
+            done < <(grep -rhoE 'func test[A-Za-z0-9]*Captur[A-Za-z0-9]*' UITests | sed 's/^func //' | sort -u)
+            [[ ${#skip[@]} -gt 0 ]] || { echo "no capture tests found to skip" >&2; exit 1; }
+            printf 'skipping %s\n' "${skip[@]}"
+          fi
           xcodebuild test \
             -project PhoenixMobile.xcodeproj \
             -scheme PhoenixMobileFixtures \
+            "${skip[@]}" \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.device }}" \
             -resultBundlePath PhoenixMobileFixtures.xcresult \
             CODE_SIGNING_ALLOWED=NO \
