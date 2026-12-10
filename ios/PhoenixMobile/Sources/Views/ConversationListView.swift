@@ -112,6 +112,8 @@ struct ConversationListView: View {
                     } label: {
                         Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("conversationList.settings")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {

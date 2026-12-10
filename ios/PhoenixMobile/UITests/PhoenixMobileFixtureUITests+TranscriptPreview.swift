@@ -1,0 +1,60 @@
+import XCTest
+
+extension PhoenixMobileFixtureUITests {
+    private func launchWithSeededConversation() {
+        app.terminate()
+        app.launchArguments = [
+            "-ui-testing-reset", "-seed-heavy-cache", "-seed-heavy-count", "51",
+            "-phoenix.serverURL", "https://127.0.0.1:1", "-phoenix.trustSelfSigned", "YES",
+        ]
+        app.launch()
+    }
+
+    /// Opens Settings and returns the "New transcript" switch, scrolled into view.
+    private func newTranscriptSwitch() -> XCUIElement {
+        app.buttons["conversationList.settings"].tap()
+        let toggle = app.switches["settings.newTranscript"]
+        for _ in 0..<6 where !(toggle.exists && toggle.isHittable) { app.swipeUp() }
+        XCTAssertTrue(toggle.isHittable, "the switch is in Settings")
+        return toggle
+    }
+
+    private func flip(_ toggle: XCUIElement) {
+        let control = toggle.switches.firstMatch
+        (control.exists ? control : toggle).tap()
+    }
+
+    /// ADR-370's preview: Settings chooses the transcript for conversations opened after the
+    /// change, off by default. The screenshots of the section are for review.
+    func testTheNewTranscriptIsChosenInSettings() throws {
+        defer { XCUIDevice.shared.appearance = .light }
+        for (name, appearance) in [("light", XCUIDevice.Appearance.light), ("dark", .dark)] {
+            XCUIDevice.shared.appearance = appearance
+            launchWithSeededConversation()
+            let row = app.buttons["conversationList.row.seeded-heavy"]
+            XCTAssertTrue(row.appears(within: 20), "the cached conversation is listed")
+            let toggle = newTranscriptSwitch()
+            XCTAssertEqual(toggle.value as? String, "0", "off by default")
+            attachScreenshot(named: "settings-new-transcript-\(name)")
+            guard name == "light" else { continue }
+
+            flip(toggle)
+            XCTAssertEqual(toggle.value as? String, "1")
+            app.buttons["Done"].tap()
+            row.tap()
+            XCTAssertTrue(app.collectionViews["conversation.transcript"].appears(within: 10), "opened on the new transcript")
+            app.navigationBars.buttons.firstMatch.tap()
+            XCTAssertTrue(row.appears(within: 10))
+
+            let again = newTranscriptSwitch()
+            XCTAssertEqual(again.value as? String, "1", "kept")
+            flip(again)
+            XCTAssertEqual(again.value as? String, "0")
+            app.buttons["Done"].tap()
+            row.tap()
+            XCTAssertTrue(app.scrollViews["conversation.transcript"].appears(within: 10), "back on today's transcript")
+            XCTAssertFalse(app.collectionViews["conversation.transcript"].exists)
+            app.navigationBars.buttons.firstMatch.tap()
+        }
+    }
+}

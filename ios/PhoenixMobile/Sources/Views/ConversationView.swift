@@ -272,6 +272,9 @@ struct ConversationTranscriptView: View {
     @State private var rowState = TranscriptRowState()
     /// The streaming reply's parse.
     @State private var replyStream = MarkdownStream()
+    /// The container this transcript was opened with: a change in Settings applies to
+    /// conversations opened after it.
+    @State private var usesCollection = TranscriptContainer.usesCollection
 
     @MainActor
     final class Seen {
@@ -366,7 +369,7 @@ struct ConversationTranscriptView: View {
     private static let offerHeight: CGFloat = 52
 
     var body: some View {
-        if TranscriptContainer.usesCollection {
+        if usesCollection {
             CollectionTranscript(
                 messages: messages, toolIndex: toolIndex, streamingText: streamingText,
                 streamingRequestId: streamingRequestId)
