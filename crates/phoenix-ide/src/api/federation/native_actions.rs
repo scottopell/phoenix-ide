@@ -1372,14 +1372,14 @@ async fn run_native_create_case(
             NATIVE_CREATE_REQUEST_BYTES
         ))
     ));
-    let outcome = tokio::time::timeout(
+    let outcome = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(5),
         remote_native_create(&fixture.state.db, &peer, &request),
     )
     .await
     .unwrap();
     assert_native_create_case_outcome(case, &outcome, &request);
-    let listener = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+    let listener = phoenix_time::timer::timeout(std::time::Duration::from_secs(5), server)
         .await
         .unwrap()
         .unwrap();

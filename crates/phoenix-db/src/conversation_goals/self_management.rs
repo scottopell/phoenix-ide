@@ -241,7 +241,7 @@ pub(super) async fn finalize(
                             applied_by: actor,
                         },
                     };
-                    let now = GoalTimestampUs::parse(chrono::Utc::now().timestamp_micros())?;
+                    let now = GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros())?;
                     let applied = super::apply_goal_tx(tx, &mutation, None, now, policies).await?;
                     notification = Some(super::GoalVersionCommittedNotification::new(
                         applied.snapshot().owner().clone(),

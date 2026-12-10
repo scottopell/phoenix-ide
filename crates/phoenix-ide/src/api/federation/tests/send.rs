@@ -773,7 +773,7 @@ async fn cancelled_request_keeps_detached_admission_and_gate_alive_until_durable
         let (app, body, bearer) = (app.clone(), body.clone(), bearer.clone());
         tokio::spawn(async move { route(&app, &body, Some(&bearer)).await })
     };
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
         while gate_strong_count(&state, admitted_id).await < 2 {
             tokio::task::yield_now().await;
         }
@@ -785,7 +785,7 @@ async fn cancelled_request_keeps_detached_admission_and_gate_alive_until_durable
     assert!(request_task.await.unwrap_err().is_cancelled());
     drop(blocker);
 
-    let completed = tokio::time::timeout(
+    let completed = phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         state.remote_message_admission.lock(admitted_id),
     )

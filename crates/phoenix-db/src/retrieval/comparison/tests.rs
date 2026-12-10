@@ -554,7 +554,7 @@ async fn a_write_between_a_pages_reads_is_outside_its_snapshot() {
         let mut cursor = retriever.start_comparison().await.unwrap();
         retriever.compare_page(&mut cursor).await
     });
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(10),
         barrier.hydrated.notified(),
     )

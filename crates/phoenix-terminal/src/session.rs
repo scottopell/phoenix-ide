@@ -244,7 +244,7 @@ struct OriginalTerminalRetirementTarget {
     handle: Option<Arc<TerminalHandle>>,
     child_exit: Option<ChildExitReceipt>,
     generation: TerminalRetirementGeneration,
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
     owner: TerminalRetirementOwner,
     registry: std::sync::Weak<Mutex<ActiveTerminalRegistryState>>,
 }
@@ -306,7 +306,7 @@ pub struct TerminalRetirementPermit {
     pub work_scope: ResourceScopeKey,
     pub instance: Option<TerminalInstanceIdentity>,
     generation: TerminalRetirementGeneration,
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
     owner: TerminalRetirementOwner,
     had_entry: bool,
     child_exit: Option<ChildExitReceipt>,
@@ -315,7 +315,7 @@ pub struct TerminalRetirementPermit {
 
 impl PreparedTerminalRetirement {
     fn try_enter_effect(&self) -> Result<(), TerminalRetirementEntryError> {
-        if tokio::time::Instant::now() >= self.original.deadline {
+        if phoenix_time::timer::Instant::now() >= self.original.deadline {
             return Err(TerminalRetirementEntryError::DeadlineExpired);
         }
         let map = match self.registry.0.try_lock() {
@@ -342,7 +342,7 @@ impl PreparedTerminalRetirement {
         if !valid {
             return Err(TerminalRetirementEntryError::StaleTarget);
         }
-        if tokio::time::Instant::now() >= original.deadline {
+        if phoenix_time::timer::Instant::now() >= original.deadline {
             return Err(TerminalRetirementEntryError::DeadlineExpired);
         }
         if self.target.retirement_requested.is_requested() {
@@ -398,7 +398,7 @@ impl PreparedTerminalRetirement {
         let attach_permit = {
             let map = registry.0.lock().expect("terminal registry poisoned");
             // The synchronous registry lock is not preemptible by Tokio timeouts.
-            if tokio::time::Instant::now() >= original.deadline {
+            if phoenix_time::timer::Instant::now() >= original.deadline {
                 return Err(TerminalRetirementOutcome::Residual {
                     reason: "terminal retirement deadline elapsed before teardown".into(),
                 });
@@ -452,7 +452,7 @@ impl PreparedTerminalRetirement {
     ) -> TerminalRetirementOutcome {
         let removed = {
             let mut map = registry.0.lock().expect("terminal registry poisoned");
-            if tokio::time::Instant::now() >= original.deadline {
+            if phoenix_time::timer::Instant::now() >= original.deadline {
                 drop(map);
                 drop(relay_authority);
                 return TerminalRetirementOutcome::Residual {
@@ -494,7 +494,7 @@ impl PreparedTerminalRetirement {
     pub async fn complete(self) -> TerminalRetirementOutcome {
         let original = &self.original;
         let target = self.target;
-        if tokio::time::Instant::now() >= original.deadline {
+        if phoenix_time::timer::Instant::now() >= original.deadline {
             return TerminalRetirementOutcome::Residual {
                 reason: "terminal retirement deadline elapsed before teardown".into(),
             };
@@ -504,13 +504,13 @@ impl PreparedTerminalRetirement {
             Err(outcome) => return outcome,
         };
         let Ok(Ok(relay_authority)) =
-            tokio::time::timeout_at(original.deadline, attach_permit.acquire_owned()).await
+            phoenix_time::timer::timeout_at(original.deadline, attach_permit.acquire_owned()).await
         else {
             return TerminalRetirementOutcome::Residual {
                 reason: "terminal relay did not release after teardown request".into(),
             };
         };
-        if tokio::time::Instant::now() >= original.deadline {
+        if phoenix_time::timer::Instant::now() >= original.deadline {
             drop(relay_authority);
             return TerminalRetirementOutcome::Residual {
                 reason: "terminal retirement deadline elapsed before master close".into(),
@@ -519,7 +519,7 @@ impl PreparedTerminalRetirement {
         {
             let map = self.registry.0.lock().expect("terminal registry poisoned");
             // The synchronous registry lock is not preemptible by Tokio timeouts.
-            if tokio::time::Instant::now() >= original.deadline {
+            if phoenix_time::timer::Instant::now() >= original.deadline {
                 return TerminalRetirementOutcome::Residual {
                     reason: "terminal retirement deadline elapsed before teardown".into(),
                 };
@@ -565,9 +565,9 @@ impl PreparedTerminalRetirement {
             .as_ref()
             .expect("captured terminal handle must have its original child receipt");
         if !matches!(
-            tokio::time::timeout_at(original.deadline, receipt.wait()).await,
+            phoenix_time::timer::timeout_at(original.deadline, receipt.wait()).await,
             Ok(Ok(_))
-        ) || tokio::time::Instant::now() >= original.deadline
+        ) || phoenix_time::timer::Instant::now() >= original.deadline
         {
             drop(relay_authority);
             return TerminalRetirementOutcome::Residual {
@@ -886,7 +886,7 @@ impl ActiveTerminals {
         RelayTeardownOwnership::RelayInitiated(Self::build_retirement_permit(
             scope,
             &mut map,
-            tokio::time::Instant::now() + TERMINAL_CLOSE_RETIREMENT_BUDGET,
+            phoenix_time::timer::Instant::now() + TERMINAL_CLOSE_RETIREMENT_BUDGET,
             TerminalRetirementOwner::Relay,
             Arc::downgrade(&self.0),
         ))
@@ -981,7 +981,7 @@ impl ActiveTerminals {
     fn build_retirement_permit(
         scope: &ResourceScopeKey,
         map: &mut ActiveTerminalRegistryState,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
         owner: TerminalRetirementOwner,
         registry: std::sync::Weak<Mutex<ActiveTerminalRegistryState>>,
     ) -> TerminalRetirementPermit {
@@ -1041,7 +1041,7 @@ impl ActiveTerminals {
     pub fn begin_retirement(&self, scope: &ResourceScopeKey) -> TerminalRetirementPermit {
         self.begin_retirement_by(
             scope,
-            tokio::time::Instant::now() + TERMINAL_CLOSE_RETIREMENT_BUDGET,
+            phoenix_time::timer::Instant::now() + TERMINAL_CLOSE_RETIREMENT_BUDGET,
         )
     }
 
@@ -1053,7 +1053,7 @@ impl ActiveTerminals {
     pub fn begin_retirement_by(
         &self,
         scope: &ResourceScopeKey,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
     ) -> TerminalRetirementPermit {
         let mut map = self.0.lock().expect("terminal registry poisoned");
         Self::build_retirement_permit(
@@ -1174,7 +1174,7 @@ impl ActiveTerminals {
             .handle
             .as_ref()
             .ok_or(PrepareTerminalRetirementError::NoPhysicalTarget)?;
-        if tokio::time::Instant::now() >= original.deadline {
+        if phoenix_time::timer::Instant::now() >= original.deadline {
             return Err(PrepareTerminalRetirementError::DeadlineExpired);
         }
         {
@@ -1195,7 +1195,7 @@ impl ActiveTerminals {
                 return Err(PrepareTerminalRetirementError::StalePermit);
             }
         }
-        if tokio::time::Instant::now() >= original.deadline {
+        if phoenix_time::timer::Instant::now() >= original.deadline {
             return Err(PrepareTerminalRetirementError::DeadlineExpired);
         }
         Ok(PreparedTerminalRetirement {
@@ -1224,7 +1224,7 @@ impl ActiveTerminals {
     pub(crate) async fn complete_retirement_by(
         &self,
         permit: &TerminalRetirementPermit,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
     ) -> TerminalRetirementOutcome {
         self.complete_retirement_by_observing(
             permit,
@@ -1237,7 +1237,7 @@ impl ActiveTerminals {
     pub(crate) async fn complete_retirement_by_observing<Observe>(
         &self,
         permit: &TerminalRetirementPermit,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
         observe_process_identity: Observe,
     ) -> TerminalRetirementOutcome
     where
@@ -1256,7 +1256,7 @@ impl ActiveTerminals {
         };
 
         let Ok(Ok(relay_authority)) =
-            tokio::time::timeout_at(deadline, attach_permit.acquire_owned()).await
+            phoenix_time::timer::timeout_at(deadline, attach_permit.acquire_owned()).await
         else {
             return TerminalRetirementOutcome::Residual {
                 reason: "terminal relay did not release after teardown request".to_string(),
@@ -1284,7 +1284,7 @@ impl ActiveTerminals {
         handle.close_master_fd();
 
         let receipt = handle.child_lifecycle.receipt();
-        let wait_outcome = tokio::time::timeout_at(deadline, receipt.wait()).await;
+        let wait_outcome = phoenix_time::timer::timeout_at(deadline, receipt.wait()).await;
         if !matches!(wait_outcome, Ok(Ok(_))) {
             let expected = permit
                 .instance

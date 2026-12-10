@@ -4,7 +4,7 @@ use super::*;
 use phoenix_core::domain::sm_state::{ConvState, QuestionRequestAuthority, UserQuestion};
 
 fn real_now() -> i64 {
-    chrono::Utc::now().timestamp_micros()
+    phoenix_time::utc_now().timestamp_micros()
 }
 
 fn approval(title: &str) -> ConvState {

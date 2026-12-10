@@ -9,6 +9,7 @@ description = "MCP (Model Context Protocol) client engine for Phoenix IDE: the J
 path = "src/lib.rs"
 
 [dependencies]
+phoenix-time = { workspace = true }
 # Runtime-environment detection (config/data dir resolution for server configs
 # and the OAuth token/registration store).
 phoenix-core = { workspace = true }
@@ -46,6 +47,7 @@ uuid = { workspace = true, features = ["v4"] }
 tracing = { workspace = true }
 
 [dev-dependencies]
+phoenix-time = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 futures = { workspace = true }

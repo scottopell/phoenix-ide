@@ -355,11 +355,11 @@ impl Database {
                 &root_id,
                 Some(revision),
                 command.title.as_str(),
-                &chrono::Utc::now().to_rfc3339(),
+                &phoenix_time::utc_now().to_rfc3339(),
             )
             .await?;
             let Some(slug) = slug else { return Ok(ProductConversationRenameResult::Stale); };
-            let now = chrono::Utc::now().timestamp_micros();
+            let now = phoenix_time::utc_now().timestamp_micros();
             sqlx::query("INSERT INTO product_conversation_rename_receipts (operation_id, product_conversation_id, name_revision_before, title, source_product_conversation_id, source_transcript_id, source_message_id, source_tool_use_id, naming_root_transcript_id, slug_at_commit, committed_at_unix_micros, source_instance_id) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)")
                 .bind(&command.operation_id).bind(command.product_conversation_id.as_str()).bind(revision).bind(command.title.as_str()).bind(command.source.product_conversation_id.as_str()).bind(&command.source.transcript_id).bind(&command.source.message_id).bind(&command.source.tool_use_id).bind(&root_id).bind(&slug).bind(now).bind(command.source.source_instance_id.to_string()).execute(&mut *tx).await?;
             Ok(ProductConversationRenameResult::Applied(ProductConversationRenameReceipt { operation_id: command.operation_id.clone(), product_conversation_id: command.product_conversation_id.clone(), title: command.title.as_str().into(), slug_at_commit: slug, naming_root_transcript_id: root_id, name_revision_before: revision, committed_at_unix_micros: now, source: (&command.source).into() }))

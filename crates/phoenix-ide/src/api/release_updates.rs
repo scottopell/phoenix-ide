@@ -16,6 +16,7 @@ use axum::{
     Json,
 };
 use chrono::{DateTime, Utc};
+use phoenix_time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
@@ -27,7 +28,6 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, OnceLock, RwLock},
-    time::{Duration, Instant},
 };
 use ts_rs::TS;
 use uuid::Uuid;
@@ -406,7 +406,7 @@ async fn cached_preview(refresh: bool) -> Result<(ReleasePreview, DateTime<Utc>)
     let preview = discover_release()
         .await
         .unwrap_or_else(|reason| ReleasePreview::Unavailable { reason });
-    let sampled_at = Utc::now();
+    let sampled_at = phoenix_time::utc_now();
     *cache.write().expect("preview cache poisoned") = Some(CachedPreview {
         cached_at: Instant::now(),
         sampled_at,
@@ -536,7 +536,7 @@ fn read_status(state: &AppState, backend: ReleaseUpdateBackend) -> ReleaseTransa
             .as_deref()
             .and_then(|raw| DateTime::parse_from_rfc3339(raw).ok())
             .is_some_and(|updated| {
-                Utc::now()
+                phoenix_time::utc_now()
                     .signed_duration_since(updated.with_timezone(&Utc))
                     .num_seconds()
                     > 120
@@ -666,7 +666,12 @@ pub async fn snapshot(
     let local = client_is_local(peer.ip(), &headers);
     let (preview, sampled_at) = cached_preview(query.refresh)
         .await
-        .unwrap_or_else(|reason| (ReleasePreview::Unavailable { reason }, Utc::now()));
+        .unwrap_or_else(|reason| {
+            (
+                ReleasePreview::Unavailable { reason },
+                phoenix_time::utc_now(),
+            )
+        });
     Json(ReleaseUpdateSnapshot {
         installation_ownership: ownership.clone(),
         current_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -969,7 +974,7 @@ pub async fn approve(
                 )
                     .into_response();
             }
-            Ok(None) => tokio::time::sleep(std::time::Duration::from_millis(200)).await,
+            Ok(None) => phoenix_time::timer::sleep(std::time::Duration::from_millis(200)).await,
         }
     }
 }
@@ -1104,7 +1109,7 @@ mod tests {
 
     #[test]
     fn cached_preview_preserves_discovery_sample_time() {
-        let sampled_at = Utc::now() - chrono::Duration::minutes(2);
+        let sampled_at = phoenix_time::utc_now() - chrono::Duration::minutes(2);
         let preview = ReleasePreview::Unavailable {
             reason: "offline".to_string(),
         };

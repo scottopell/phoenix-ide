@@ -32,7 +32,7 @@ impl Database {
         tls_trust: &PeerTlsTrust,
     ) -> DbResult<()> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let now = Utc::now().timestamp_micros();
+        let now = phoenix_time::utc_now().timestamp_micros();
         let tls_ca_certificate_pem = match tls_trust {
             PeerTlsTrust::PlatformRoots => None,
             PeerTlsTrust::PrivateCa { certificate_pem } => Some(certificate_pem.expose()),

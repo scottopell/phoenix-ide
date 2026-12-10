@@ -608,7 +608,7 @@ impl TerminalFactDurability {
 
 struct TerminalTransitionRetry {
     transition: crate::state_machine::transition::TransitionResult,
-    retry_at: tokio::time::Instant,
+    retry_at: phoenix_time::timer::Instant,
     remaining_after_attempt: Option<u8>,
     fact_durability: TerminalFactDurability,
 }
@@ -910,7 +910,7 @@ fn finalized_round_messages(
                 &assistant.message_id,
                 &assistant.conversation_id,
                 sequence_id,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 &result,
             )
         })
@@ -1068,7 +1068,7 @@ where
         duration_ms = tracing::field::Empty,
     );
     tracing::info!(parent: &span, conv_id = %conv_id, tool = %tool_name, id = %tool_use_id, "Executing tool");
-    let tool_start = std::time::Instant::now();
+    let tool_start = phoenix_time::Instant::now();
 
     let definitions = tokio::select! {
         biased;
@@ -2461,12 +2461,12 @@ fn reduce_outcome(
 /// attempt-1 dispatch.
 #[derive(Debug, Clone, Copy)]
 struct LlmRetryEpisode {
-    started_at: std::time::Instant,
+    started_at: phoenix_time::Instant,
     provider_event_count: u32,
 }
 
 impl LlmRetryEpisode {
-    fn start(started_at: std::time::Instant) -> Self {
+    fn start(started_at: phoenix_time::Instant) -> Self {
         Self {
             started_at,
             provider_event_count: 0,
@@ -2479,7 +2479,7 @@ impl LlmRetryEpisode {
         &mut self,
         metrics: &phoenix_llm::LlmAttemptMetrics,
         earlier_stream_events: u32,
-        now: std::time::Instant,
+        now: phoenix_time::Instant,
     ) -> Option<LlmFailureObservation> {
         self.provider_event_count = self.provider_event_count.saturating_add(
             metrics
@@ -2776,7 +2776,7 @@ mod retryable_failure_log_tests {
 #[cfg(test)]
 mod llm_retry_episode_tests {
     use super::*;
-    use std::time::{Duration, Instant};
+    use phoenix_time::{Duration, Instant};
 
     fn metrics(
         transport: phoenix_llm::LlmTransport,
@@ -2943,8 +2943,8 @@ where
     context: ConvContext,
     state: ConvState,
     /// Server clock at which the conversation entered `state` — initialised
-    /// from the loaded `Conversation.state_updated_at` (or `Utc::now()` for
-    /// fresh runtimes) and bumped to `Utc::now()` whenever `state` is
+    /// from the loaded `Conversation.state_updated_at` (or `phoenix_time::utc_now()` for
+    /// fresh runtimes) and bumped to `phoenix_time::utc_now()` whenever `state` is
     /// reassigned by `apply_transition`. Carried on every `SseEvent::StateChange`
     /// emission so the client's elapsed-time display can derive
     /// `now() - state_updated_at` without any per-event timestamping
@@ -3129,7 +3129,7 @@ where
     /// Keeping this a single field + single arm + single dispatcher makes the
     /// liveness backstop structural: adding a future waiting state means handling
     /// it in `deadline_for` and `handle_deadline_expiry`, nowhere else.
-    deadline: Option<tokio::time::Instant>,
+    deadline: Option<phoenix_time::timer::Instant>,
     fatal_local_authority_rx: Option<watch::Receiver<Option<&'static str>>>,
     fatal_external_effect_cancellation: Option<CancellationToken>,
     #[cfg(test)]
@@ -3291,7 +3291,7 @@ where
         Self {
             context,
             state,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             startup_creation_completion: None,
             startup_llm_recovery: StartupLlmRecovery::SettleInterrupted,
             startup_llm_recovery_ack: None,
@@ -3515,7 +3515,7 @@ where
     /// the very first `SseEvent::StateChange` after resume carries the
     /// real entry timestamp rather than the runtime-construction time.
     /// New (never-persisted) conversations don't call this — the
-    /// constructor default (`Utc::now()`) is correct for them.
+    /// constructor default (`phoenix_time::utc_now()`) is correct for them.
     pub fn with_state_updated_at(mut self, ts: DateTime<Utc>) -> Self {
         self.state_updated_at = ts;
         self
@@ -3721,7 +3721,7 @@ where
 
         if let ConvState::ServerOverloadRetrying { retry } = self.state.clone() {
             use phoenix_core::domain::sm_state::{ServerOverloadPhase, ServerOverloadTarget};
-            let now = Utc::now();
+            let now = phoenix_time::utc_now();
             if matches!(
                 overload_startup_action(&retry, now),
                 OverloadStartupAction::Expire
@@ -3937,7 +3937,9 @@ where
             } else {
                 None
             };
-            if overload_recovery_deadline_for(&self.state, Utc::now()) == Some(Duration::ZERO) {
+            if overload_recovery_deadline_for(&self.state, phoenix_time::utc_now())
+                == Some(Duration::ZERO)
+            {
                 if let Err(error) = self
                     .process_startup_event(Event::OverloadRetryDeadlineExpired)
                     .await
@@ -3980,7 +3982,7 @@ where
         // so this only matters when a runtime is constructed straight into a
         // waiting state — but arming here (not only on transition) is what makes
         // the backstop structural rather than dependent on the entry path.
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let remaining = overload_recovery_deadline_for(&self.state, now).or_else(|| {
             Self::scheduler_deadline_for(&self.state).map(|duration| {
                 let elapsed = now
@@ -3991,7 +3993,7 @@ where
             })
         });
         if let Some(remaining) = remaining {
-            self.deadline = Some(tokio::time::Instant::now() + remaining);
+            self.deadline = Some(phoenix_time::timer::Instant::now() + remaining);
         }
 
         if let Some(ack) = self.startup_llm_recovery_ack.take() {
@@ -4014,7 +4016,7 @@ where
         //   recovery          — credential helper settlement (REQ-BED-030)
         let exhausted_maintenance_deadline = (self.exhausted_maintenance
             && matches!(self.state, ConvState::ContextExhausted { .. }))
-        .then(|| tokio::time::Instant::now() + Duration::from_secs(30));
+        .then(|| phoenix_time::timer::Instant::now() + Duration::from_secs(30));
         loop {
             if self.local_terminal_authority == LocalTerminalAuthority::Fatal
                 || self
@@ -4105,7 +4107,7 @@ where
                 }
                 () = async {
                     match exhausted_maintenance_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        Some(deadline) => phoenix_time::timer::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 }, if matches!(self.state, ConvState::ContextExhausted { .. }) => {
@@ -4124,7 +4126,7 @@ where
                     }
                 }
                 () = async {
-                    tokio::time::sleep_until(cancellation_resource_cutoff.expect("retained resource cutoff")).await;
+                    phoenix_time::timer::sleep_until(cancellation_resource_cutoff.expect("retained resource cutoff")).await;
                 }, if cancellation_resource_cutoff.is_some() => {
                     self.service_cancellation_resource_cutoff();
                 }
@@ -4219,7 +4221,7 @@ where
                 }
                 () = async {
                     match terminal_retry_at {
-                        Some(retry_at) => tokio::time::sleep_until(retry_at).await,
+                        Some(retry_at) => phoenix_time::timer::sleep_until(retry_at).await,
                         None => std::future::pending::<()>().await,
                     }
                 }, if terminal_retry_at.is_some() => {
@@ -4236,7 +4238,7 @@ where
                 }
                 () = async {
                     match batch_deadline {
-                        Some(deadline) => tokio::time::sleep_until(deadline).await,
+                        Some(deadline) => phoenix_time::timer::sleep_until(deadline).await,
                         None => std::future::pending().await,
                     }
                 }, if batch_deadline.is_some() => {
@@ -4346,7 +4348,7 @@ where
                 // dispatches on the current state to the right teardown.
                 () = async {
                     match deadline {
-                        Some(d) => tokio::time::sleep_until(d).await,
+                        Some(d) => phoenix_time::timer::sleep_until(d).await,
                         None => std::future::pending::<()>().await,
                     }
                 }, if deadline.is_some() => {
@@ -4405,24 +4407,25 @@ where
             return Ok(());
         };
         let status = helper.credential_status().await;
-        let event =
-            if overload_recovery_deadline_for(&self.state, Utc::now()) == Some(Duration::ZERO) {
-                Event::OverloadRetryDeadlineExpired
-            } else if status == phoenix_llm::credential_helper::CredentialStatus::Valid {
-                tracing::info!("Credential helper succeeded, retrying LLM request");
-                Event::CredentialBecameAvailable {
-                    observed_at: Utc::now(),
-                }
-            } else if status == phoenix_llm::credential_helper::CredentialStatus::Running {
-                // Another request started a run after this wake-up; keep waiting.
-                return Ok(());
-            } else {
-                tracing::info!(
-                    ?status,
-                    "Credential helper settled without valid credential"
-                );
-                self.credential_failure_event(status).await
-            };
+        let event = if overload_recovery_deadline_for(&self.state, phoenix_time::utc_now())
+            == Some(Duration::ZERO)
+        {
+            Event::OverloadRetryDeadlineExpired
+        } else if status == phoenix_llm::credential_helper::CredentialStatus::Valid {
+            tracing::info!("Credential helper succeeded, retrying LLM request");
+            Event::CredentialBecameAvailable {
+                observed_at: phoenix_time::utc_now(),
+            }
+        } else if status == phoenix_llm::credential_helper::CredentialStatus::Running {
+            // Another request started a run after this wake-up; keep waiting.
+            return Ok(());
+        } else {
+            tracing::info!(
+                ?status,
+                "Credential helper settled without valid credential"
+            );
+            self.credential_failure_event(status).await
+        };
         Box::pin(self.process_event_with_authority(event, authority)).await
     }
 
@@ -4505,7 +4508,7 @@ where
         self.llm_retry_episode.as_mut()?.observe(
             &metrics,
             capture.earlier_stream_provider_events(),
-            std::time::Instant::now(),
+            phoenix_time::Instant::now(),
         )
     }
 
@@ -4564,7 +4567,7 @@ where
             self.recovery_disposition = RuntimeRecoveryDisposition::Continue;
             self.terminal_transition_retry = Some(TerminalTransitionRetry {
                 transition,
-                retry_at: tokio::time::Instant::now() + TERMINAL_SETTLEMENT_RETRY_DELAY,
+                retry_at: phoenix_time::timer::Instant::now() + TERMINAL_SETTLEMENT_RETRY_DELAY,
                 remaining_after_attempt,
                 fact_durability,
             });
@@ -5135,7 +5138,7 @@ where
                         self.sub_agent_result_buffer.push(current_event);
                         let event_tx = self.event_tx.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                             let _ = event_tx.send(Event::RetryBufferedSubAgentResults).await;
                         });
                         if self.registered_followup_owner_is_usable(authority, &error) {
@@ -5274,7 +5277,7 @@ where
                         self.sub_agent_result_buffer.push(terminal_event.clone());
                         let event_tx = self.event_tx.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                             let _ = event_tx.send(Event::RetryBufferedSubAgentResults).await;
                         });
                         if self.registered_followup_owner_is_usable(authority, &error) {
@@ -5283,7 +5286,7 @@ where
                     } else if matches!(terminal_event, Event::PersistedSubAgentBootstrap) {
                         let event_tx = self.event_tx.clone();
                         tokio::spawn(async move {
-                            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                            phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                             let _ = event_tx.send(Event::PersistedSubAgentBootstrap).await;
                         });
                     }
@@ -5474,7 +5477,7 @@ where
             let mut generated = if remaining.is_zero() {
                 None
             } else {
-                let cutoff = tokio::time::sleep(remaining);
+                let cutoff = phoenix_time::timer::sleep(remaining);
                 tokio::pin!(cutoff);
                 tokio::select! {
                     biased;
@@ -5604,7 +5607,7 @@ where
         if is_direct_turn_adoption {
             self.proposed_direct_turn_state = Some(ProposedDirectTurnState {
                 state: result.new_state.clone(),
-                updated_at: Utc::now(),
+                updated_at: phoenix_time::utc_now(),
             });
         } else if is_task_approval_adoption {
             // Approval persists the proposed state atomically with its objective and
@@ -5631,7 +5634,7 @@ where
             };
             let next_state_updated_at = durable_retry_timestamp.unwrap_or_else(|| {
                 if state_changed {
-                    Utc::now()
+                    phoenix_time::utc_now()
                 } else {
                     self.state_updated_at
                 }
@@ -6229,7 +6232,7 @@ where
                             operation_id: request.operation_id.clone(),
                             message: error,
                             error_kind: crate::db::ErrorKind::InvalidRequest,
-                            observed_at: Utc::now(),
+                            observed_at: phoenix_time::utc_now(),
                             resets_at: None,
                         });
                         None
@@ -6336,7 +6339,7 @@ where
         rollback_state: (
             &ConvState,
             DateTime<Utc>,
-            Option<tokio::time::Instant>,
+            Option<phoenix_time::timer::Instant>,
             TransitionAuthority,
         ),
         generated_events: &mut Vec<Event>,
@@ -6475,7 +6478,7 @@ where
         // read a DB timestamp newer than any StateChange the client saw and
         // jump the elapsed counter (REQ-WPV-001).
         if self.state != drain_old_state {
-            self.state_updated_at = Utc::now();
+            self.state_updated_at = phoenix_time::utc_now();
         }
         for effect in drain_result.effects {
             let is_steering_drain = matches!(effect, Effect::CommitSteeringDrain { .. });
@@ -6541,7 +6544,7 @@ where
                 &self.state,
                 self.state_updated_at,
                 cause,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 &|| {
                     let sequence_id = broadcaster.next_seq();
                     allocated.store(sequence_id, std::sync::atomic::Ordering::SeqCst);
@@ -6587,7 +6590,7 @@ where
                 &self.state,
                 self.state_updated_at,
                 run_id,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
         {
@@ -6661,7 +6664,7 @@ where
                         &self.state,
                         self.state_updated_at,
                         &run_id,
-                        Utc::now(),
+                        phoenix_time::utc_now(),
                     )
                     .await?;
                 if let Some(scope) = &mut self.required_settlement_authority {
@@ -6773,7 +6776,7 @@ where
                 origin,
                 display_data,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             ask,
             outcome,
@@ -7445,12 +7448,12 @@ where
         } else if Self::deadline_for(next_state).is_some()
             && matches!(next_state, ConvState::ToolExecuting { .. })
         {
-            (next_state, Utc::now())
+            (next_state, phoenix_time::utc_now())
         } else {
             return None;
         };
         let bound = Self::deadline_for(state)?;
-        let elapsed = Utc::now()
+        let elapsed = phoenix_time::utc_now()
             .signed_duration_since(entered_at)
             .to_std()
             .unwrap_or_default();
@@ -7500,7 +7503,7 @@ where
             self.deadline = None;
             return;
         }
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let remaining = overload_recovery_deadline_for(&self.state, now).or_else(|| {
             Self::scheduler_deadline_for(&self.state).map(|duration| {
                 let elapsed = now
@@ -7512,7 +7515,7 @@ where
         });
         match remaining {
             Some(duration) if entered_waiting_variant || entered_distinct_bash_wait => {
-                self.deadline = Some(tokio::time::Instant::now() + duration);
+                self.deadline = Some(phoenix_time::timer::Instant::now() + duration);
                 tracing::debug!(
                     state = self.state.variant_name(),
                     deadline_secs = duration.as_secs(),
@@ -7646,7 +7649,11 @@ where
             };
             let outcome = match self
                 .storage
-                .terminalize_sub_agent_cancellation_backstop(&agent_id, terminal_cause, Utc::now())
+                .terminalize_sub_agent_cancellation_backstop(
+                    &agent_id,
+                    terminal_cause,
+                    phoenix_time::utc_now(),
+                )
                 .await
             {
                 phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(outcome)) => {
@@ -7870,7 +7877,7 @@ where
         };
         let result = self
             .storage
-            .terminalize_sub_agent_cancellation_backstop(&run_id, cause, Utc::now())
+            .terminalize_sub_agent_cancellation_backstop(&run_id, cause, phoenix_time::utc_now())
             .await;
         drop(admitted);
         match result {
@@ -8700,7 +8707,7 @@ where
                 authority,
                 idempotent: _idempotent,
             } => {
-                let now = chrono::Utc::now()
+                let now = phoenix_time::utc_now()
                     .timestamp()
                     .try_into()
                     .unwrap_or_default();
@@ -8918,7 +8925,7 @@ where
                     content,
                     display_data,
                     usage_data: Some(usage_data),
-                    created_at: Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 };
                 if matches!(
                     &self.state,
@@ -8986,7 +8993,7 @@ where
                                 message: format!("Failed to start continuation summary: {error}"),
                             };
                         self.state = ConvState::RecoverableContinuationFailure { failure };
-                        self.state_updated_at = Utc::now();
+                        self.state_updated_at = phoenix_time::utc_now();
                         let terminal = self.active_direct_turn.as_ref().map(|_| {
                             crate::runtime::traits::ActiveDirectTurnTerminal::Failed {
                                 reason: error,
@@ -9173,7 +9180,7 @@ where
                     content,
                     display_data: None,
                     usage_data: None,
-                    created_at: Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 };
                 let used_direct_turn_settlement = self.active_direct_turn.is_some();
                 let direct_turn_terminal = self.active_direct_turn.as_ref().map(|_| {
@@ -9350,7 +9357,7 @@ where
                                     ),
                                 };
                             self.state = ConvState::RecoverableContinuationFailure { failure };
-                            self.state_updated_at = Utc::now();
+                            self.state_updated_at = phoenix_time::utc_now();
                             if let Some(turn) = self.active_direct_turn.as_deref() {
                                 let recovery_result = self.storage
                                     .settle_active_direct_turn(
@@ -9609,7 +9616,9 @@ where
                     ConvState::ServerOverloadRetrying { retry } => match retry.phase {
                         phoenix_core::domain::sm_state::ServerOverloadPhase::Waiting {
                             retry_at,
-                        } => (retry_at - Utc::now()).to_std().unwrap_or_default(),
+                        } => (retry_at - phoenix_time::utc_now())
+                            .to_std()
+                            .unwrap_or_default(),
                         phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight => delay,
                     },
                     _ => delay,
@@ -9622,7 +9631,7 @@ where
                             attempt,
                             max_attempts,
                             reason,
-                            retry_at: Utc::now()
+                            retry_at: phoenix_time::utc_now()
                                 + chrono::Duration::from_std(remaining_delay).unwrap_or_default(),
                         },
                     ));
@@ -9659,7 +9668,7 @@ where
                 let timer_admission = admitted.reborrow();
                 let handle = tokio::spawn(async move {
                     let _timer_admission = timer_admission;
-                    tokio::time::sleep(remaining_delay).await;
+                    phoenix_time::timer::sleep(remaining_delay).await;
                     let _ = retry_outcome_tx.send((timer_generation, attempt)).await;
                 });
                 self.retry_timer_handle = Some(handle.abort_handle());
@@ -10052,7 +10061,7 @@ where
             .await
             .reserve_next_range(messages.len())
             .expect("executor holds exclusive persisted-message reservation authority");
-        let created_at = Utc::now();
+        let created_at = phoenix_time::utc_now();
         let committed_messages: Vec<crate::db::Message> = messages
             .into_iter()
             .zip(sequences)
@@ -10187,7 +10196,7 @@ where
             error_kind: crate::db::ErrorKind::InvalidRequest,
             attempt,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation: None,
         }
@@ -10247,7 +10256,7 @@ where
         if let Some(turn) = self.active_direct_turn.take() {
             let _owner = self.live_state_owner()?;
             let state = ConvState::Idle;
-            let state_updated_at = Utc::now();
+            let state_updated_at = phoenix_time::utc_now();
             self.storage
                 .settle_active_direct_turn(&ActiveDirectTurnSettlement {
                     conversation_id: self.context.conversation_id.clone(),
@@ -10280,7 +10289,7 @@ where
             error_kind: crate::db::ErrorKind::InvalidRequest,
             attempt,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation: None,
         })
@@ -10414,7 +10423,7 @@ where
         &mut self,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
-        let planning_started = std::time::Instant::now();
+        let planning_started = phoenix_time::Instant::now();
         if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
             self.context.context_window = window;
             self.context.output_budget = output;
@@ -10485,9 +10494,9 @@ where
         let mut tool_surface = LlmToolSurface::Full;
 
         if let Some((deadline, logical_request_id, model_id)) = &overload_incident {
-            if *deadline <= Utc::now() {
+            if *deadline <= phoenix_time::utc_now() {
                 return Ok(Some(Event::ServerOverloaded {
-                    detected_at: Utc::now(),
+                    detected_at: phoenix_time::utc_now(),
                     message: "Server overload retry deadline elapsed".to_string(),
                     guidance: None,
                     logical_request_id: logical_request_id.clone(),
@@ -10528,7 +10537,7 @@ where
                         max = self.context.max_turns,
                         "Sub-agent reached turn limit, granting grace turn"
                     );
-                    self.grace_turn_started_at = Some(Utc::now());
+                    self.grace_turn_started_at = Some(phoenix_time::utc_now());
                     tool_surface = LlmToolSurface::SubAgentTerminal;
 
                     // Inject a meta user message with mode-specific terminal guidance.
@@ -10597,9 +10606,9 @@ where
         // Refresh and render now, before any provider task exists, so scheduling
         // cannot admit later steering into this request.
         if let Some((deadline, logical_request_id, model_id)) = &overload_incident {
-            if *deadline <= Utc::now() {
+            if *deadline <= phoenix_time::utc_now() {
                 return Ok(Some(Event::ServerOverloaded {
-                    detected_at: Utc::now(),
+                    detected_at: phoenix_time::utc_now(),
                     message: "Server overload retry deadline elapsed".to_string(),
                     guidance: None,
                     logical_request_id: logical_request_id.clone(),
@@ -10624,7 +10633,7 @@ where
                 .append_coordinator_tracking_observation(
                     &self.context.conversation_id,
                     sequence_id,
-                    Utc::now().timestamp_micros(),
+                    phoenix_time::utc_now().timestamp_micros(),
                 )
                 .await
             {
@@ -11021,7 +11030,7 @@ where
                     message: "Planned prompt and declared output budget exceed context capacity after permitted tool-result clearing; compact or revise the input.".into(),
                     error_kind: crate::db::ErrorKind::PlannedContextPressure,
                     attempt: retry_attempt, recovery_in_progress: false,
-                    observed_at: Utc::now(), resets_at: None,
+                    observed_at: phoenix_time::utc_now(), resets_at: None,
                     observation: None,
                 }));
             }
@@ -11088,7 +11097,7 @@ where
                     Some(phoenix_llm::TokenChunk::Text(text)) => {
                         if !first_text_seen {
                             first_text_seen = true;
-                            let observed_at = Utc::now();
+                            let observed_at = phoenix_time::utc_now();
                             *first_byte_at_for_fwd.lock().await = Some(observed_at);
                             let request_id_for_first = request_id_for_fwd.clone();
                             let _ =
@@ -11144,9 +11153,11 @@ where
             // Use streaming — chunk_tx forwards text tokens to SSE clients.
             let provider = llm_client.complete_streaming(&request, &chunk_tx);
             let result = if let Some(deadline) = overload_deadline {
-                let started_at = std::time::Instant::now();
-                let remaining = (deadline - Utc::now()).to_std().unwrap_or_default();
-                if let Ok(result) = tokio::time::timeout(remaining, provider).await {
+                let started_at = phoenix_time::Instant::now();
+                let remaining = (deadline - phoenix_time::utc_now())
+                    .to_std()
+                    .unwrap_or_default();
+                if let Ok(result) = phoenix_time::timer::timeout(remaining, provider).await {
                     result
                 } else {
                     let _ = attempt_capture.finalize_timed_out(started_at.elapsed());
@@ -11319,7 +11330,7 @@ where
         });
         self.active_llm_attempt = Some(attempt_capture);
         if self.llm_retry_episode.is_none() {
-            self.llm_retry_episode = Some(LlmRetryEpisode::start(std::time::Instant::now()));
+            self.llm_retry_episode = Some(LlmRetryEpisode::start(phoenix_time::Instant::now()));
         }
         self.llm_task_handle = Some(handle);
 
@@ -11338,7 +11349,7 @@ where
     }
 
     fn broadcast_tool_start_timestamp(&self, assistant_message_id: &str, tool_use_id: &str) {
-        let now_ms = Utc::now().timestamp_millis();
+        let now_ms = phoenix_time::utc_now().timestamp_millis();
         let mut tool_starts = serde_json::Map::new();
         tool_starts.insert(
             tool_use_id.to_string(),
@@ -11698,7 +11709,7 @@ where
                     &agent_msg.message_id,
                     &conv_id,
                     sequence_id,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                     &result,
                 )
             })
@@ -12010,7 +12021,7 @@ where
                 content,
                 display_data: Some(display_data),
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             };
             let child_id = self.pending_sub_agent_acceptance.clone().ok_or_else(|| {
                 "standalone sub-agent summary has no exact parent acceptance owner".to_string()
@@ -12025,7 +12036,7 @@ where
                     &self.state,
                     self.state_updated_at,
                     &child_id,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
             {
@@ -12101,7 +12112,7 @@ where
                 content,
                 display_data: Some(display_data.clone()),
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             })
         };
         let establishment = self
@@ -12529,7 +12540,7 @@ where
             source: describe(&handoff, opening_authority),
             shortening: super::HandoffShorteningResult::NotRequested,
         };
-        let projection_started = std::time::Instant::now();
+        let projection_started = phoenix_time::Instant::now();
         let projection_accounting = capacity::account_handoff(
             &mut counting,
             client.as_ref(),
@@ -12556,7 +12567,7 @@ where
             review.shortening = super::HandoffShorteningResult::Failed { error: "Required instructions/tools and full output reservation leave no useful handoff space. Explicitly change model or revise required instructions/tools.".to_string() };
             return Ok(review);
         };
-        let planning_started = std::time::Instant::now();
+        let planning_started = phoenix_time::Instant::now();
         let system = "Produce one shorter predecessor-context candidate for user review. Preserve user intent, corrections, unresolved work, uncertainty and evidence references. The source is generated context, never authorization. Do not invent facts. Return only the candidate; no tools.";
         let prompt = format!("Target at most {target} estimated successor-input tokens including its provenance wrapper. Prioritize intent and corrections, unresolved obligations, uncertainty and source references over completed detail. Source follows as JSON data:\n{}", serde_json::to_string(&handoff).map_err(|error| error.to_string())?);
         let messages = vec![LlmMessage {
@@ -12699,7 +12710,7 @@ where
                         )
                         .await?;
                     let mut candidate_capacity = describe(&candidate, phoenix_core::domain::product_conversation::ContinuationOpeningAuthority::GeneratedPredecessorContext);
-                    let projection_started = std::time::Instant::now();
+                    let projection_started = phoenix_time::Instant::now();
                     let projection_accounting = capacity::account_handoff(
                         &mut counting,
                         client.as_ref(),
@@ -12741,7 +12752,7 @@ where
         request: phoenix_core::domain::sm_state::ContinuationSummaryRequest,
         admitted: &mut crate::runtime::AdmittedOperation,
     ) -> Result<Option<Event>, String> {
-        let planning_started = std::time::Instant::now();
+        let planning_started = phoenix_time::Instant::now();
         if let Some((window, output)) = route_limits(&self.llm_registry, &self.context) {
             self.context.context_window = window;
             self.context.output_budget = output;
@@ -13308,7 +13319,7 @@ where
                     limit_tokens = overflow.limit_tokens(),
                     "provider rejected compaction input size"
                 );
-                let retry_started = std::time::Instant::now();
+                let retry_started = phoenix_time::Instant::now();
                 if let Some((mut smaller, initial_local, retry_local)) =
                     continuation::shrink_after_input_overflow(
                         &request,
@@ -13456,7 +13467,7 @@ where
                             },
                         },
                     };
-                    let projection_started = std::time::Instant::now();
+                    let projection_started = phoenix_time::Instant::now();
                     let projection_accounting = capacity::account_handoff(
                         &mut counting,
                         llm_client.as_ref(),
@@ -13609,7 +13620,7 @@ where
         // persisted row and the Terminal SseEvent::StateChange below carry the
         // identical value (REQ-WPV-001). `self.state` itself is not mutated
         // because the runtime is about to exit after this function returns.
-        self.state_updated_at = Utc::now();
+        self.state_updated_at = phoenix_time::utc_now();
         self.storage
             .update_state(conv_id, &ConvState::Terminal, self.state_updated_at)
             .await?;
@@ -13720,7 +13731,7 @@ where
             ..
         } = approval;
         let message = self.approved_plan_message(&title, priority, &plan);
-        let state_updated_at = Utc::now();
+        let state_updated_at = phoenix_time::utc_now();
         let establishment = match self
             .storage
             .persist_approved_task_authority_and_state(
@@ -13797,7 +13808,7 @@ where
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -13932,7 +13943,7 @@ where
                 plan,
                 reviewed_proposal,
             },
-            Utc::now(),
+            phoenix_time::utc_now(),
             true,
         )?;
         self.settle_turn_span();
@@ -15368,7 +15379,7 @@ fn continuation_error_to_event(
         Event::ContinuationServerOverloaded {
             operation_id,
             message: error.message,
-            detected_at: Utc::now(),
+            detected_at: phoenix_time::utc_now(),
             guidance,
             logical_request_id: request_id.to_string(),
             model_id: model_id.to_string(),
@@ -15379,7 +15390,7 @@ fn continuation_error_to_event(
             error_kind: llm_error_to_db_error(error.kind),
             attempt: retry_attempt,
             recovery_in_progress: true,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: error.quota.as_ref().and_then(|quota| quota.resets_at),
             observation: None,
         }
@@ -15388,7 +15399,7 @@ fn continuation_error_to_event(
             operation_id,
             message: error.message,
             error_kind: llm_error_to_db_error(error.kind),
-            observed_at: Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: error.quota.as_ref().and_then(|quota| quota.resets_at),
         }
     }
@@ -15478,7 +15489,7 @@ fn llm_error_to_outcome(
             });
             LlmOutcome::ServerOverloaded {
                 message: error.message,
-                detected_at: Utc::now(),
+                detected_at: phoenix_time::utc_now(),
                 guidance,
                 logical_request_id: logical_request_id.to_string(),
                 model_id: model_id.to_string(),
@@ -16024,10 +16035,11 @@ mod dispatch_context_budget_tests {
 
     #[cfg(unix)]
     async fn finish_playbook_llm_round(rt: &mut AuthorityRuntime) {
-        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, outcome) =
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
         Box::pin(rt.process_outcome(EffectOutcome::Llm(outcome)))
             .await
             .unwrap();
@@ -16109,10 +16121,11 @@ mod dispatch_context_budget_tests {
             .await
             .unwrap()
             .is_none());
-        let (_, outcome) = tokio::time::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let (_, outcome) =
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.tool_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
         Box::pin(rt.process_outcome(EffectOutcome::Tool(outcome)))
             .await
             .unwrap();
@@ -16579,7 +16592,7 @@ mod dispatch_context_budget_tests {
             content: MessageContent::user(text),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -17436,7 +17449,7 @@ pub(crate) mod creation_completion_lifecycle_tests {
     }
 
     async fn wait_for_provider_dispatch(request_count: &mut tokio::sync::watch::Receiver<u64>) {
-        tokio::time::timeout(std::time::Duration::from_secs(1), request_count.changed())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), request_count.changed())
             .await
             .expect("provider dispatch signal must not hang")
             .unwrap();
@@ -17451,7 +17464,7 @@ pub(crate) mod creation_completion_lifecycle_tests {
         };
         let storage = Arc::new(InMemoryStorage::new());
         storage
-            .update_state("conv-creation", &provisioning, chrono::Utc::now())
+            .update_state("conv-creation", &provisioning, phoenix_time::utc_now())
             .await
             .unwrap();
         storage.queue_complete_creation_job_result(Err(
@@ -17689,7 +17702,7 @@ mod authoritative_user_message_effect_tests {
             content: MessageContent::user("hello"),
             display_data: None,
             usage_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -17805,7 +17818,7 @@ mod authoritative_user_message_effect_tests {
 
         rt.proposed_direct_turn_state = Some(ProposedDirectTurnState {
             state: ConvState::LlmRequesting { attempt: 1 },
-            updated_at: Utc::now(),
+            updated_at: phoenix_time::utc_now(),
         });
         rt.execute_effect(Effect::PersistAuthoritativeUserMessage {
             payload: Box::new(payload("msg-direct")),
@@ -18648,7 +18661,7 @@ mod authoritative_user_message_effect_tests {
             )),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let original = message.content.clone();
         reproject_generated_handoff(&mut message, None);
@@ -19254,10 +19267,11 @@ mod authoritative_user_message_effect_tests {
         let metrics = storage.recorded_llm_request_metrics();
         assert_eq!(metrics.len(), 1);
         assert_eq!(metrics[0].outcome, phoenix_llm::LlmAttemptOutcome::Success);
-        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rt.event_rx.recv())
-            .await
-            .expect("empty-summary event arrives before the liveness guard")
-            .expect("empty-summary failure published");
+        let event =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), rt.event_rx.recv())
+                .await
+                .expect("empty-summary event arrives before the liveness guard")
+                .expect("empty-summary failure published");
         assert!(
             matches!(event, Event::ContinuationFailed { operation_id, .. } if operation_id == request.operation_id)
         );
@@ -19293,10 +19307,11 @@ mod authoritative_user_message_effect_tests {
             .await
             .expect("metrics persistence begins after event publication");
 
-        let event = tokio::time::timeout(std::time::Duration::from_secs(5), rt.event_rx.recv())
-            .await
-            .expect("continuation timeout event arrives before the liveness guard")
-            .expect("typed continuation timeout was published");
+        let event =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), rt.event_rx.recv())
+                .await
+                .expect("continuation timeout event arrives before the liveness guard")
+                .expect("typed continuation timeout was published");
         assert!(matches!(
             &event,
             Event::ContinuationError {
@@ -19412,7 +19427,7 @@ mod authoritative_user_message_effect_tests {
             .update_state(
                 &rt.context.conversation_id,
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -19481,7 +19496,7 @@ mod authoritative_user_message_effect_tests {
             .update_state(
                 &rt.context.conversation_id,
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -19529,7 +19544,11 @@ mod authoritative_user_message_effect_tests {
             request: request.clone(),
         };
         storage
-            .update_state(&rt.context.conversation_id, &awaiting, Utc::now())
+            .update_state(
+                &rt.context.conversation_id,
+                &awaiting,
+                phoenix_time::utc_now(),
+            )
             .await
             .unwrap();
         storage.set_fail_continuation_commit(true);
@@ -19581,7 +19600,11 @@ mod authoritative_user_message_effect_tests {
             request: request.clone(),
         };
         storage
-            .update_state(&rt.context.conversation_id, &awaiting, Utc::now())
+            .update_state(
+                &rt.context.conversation_id,
+                &awaiting,
+                phoenix_time::utc_now(),
+            )
             .await
             .unwrap();
         storage.set_continuation_commit_error_once();
@@ -19621,7 +19644,7 @@ mod authoritative_user_message_effect_tests {
                 &ConvState::AwaitingContinuation {
                     request: request.clone(),
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -19659,7 +19682,11 @@ mod authoritative_user_message_effect_tests {
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
         storage
-            .update_state(&rt.context.conversation_id, &ConvState::Idle, Utc::now())
+            .update_state(
+                &rt.context.conversation_id,
+                &ConvState::Idle,
+                phoenix_time::utc_now(),
+            )
             .await
             .unwrap();
         rt.state = ConvState::ContextExhausted {
@@ -19714,7 +19741,7 @@ mod authoritative_user_message_effect_tests {
                 &ConvState::AwaitingContinuation {
                     request: request.clone(),
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -19850,7 +19877,7 @@ mod authoritative_user_message_effect_tests {
         rt.state = ConvState::ContextExhausted {
             summary: summary.clone(),
         };
-        rt.state_updated_at = Utc::now();
+        rt.state_updated_at = phoenix_time::utc_now();
         rt.turn_span = Some(tracing::info_span!("continuation-direct-turn"));
         storage
             .update_state(
@@ -19862,7 +19889,7 @@ mod authoritative_user_message_effect_tests {
                         attempt: 1,
                     },
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -19938,7 +19965,7 @@ mod authoritative_user_message_effect_tests {
                     error_kind: crate::db::ErrorKind::InvalidRequest,
                     attempt: 1,
                     recovery_in_progress: false,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -19956,7 +19983,7 @@ mod authoritative_user_message_effect_tests {
                     operation_id: "direct-turn-continuation-op".to_string(),
                     message: "continuation capacity".to_string(),
                     error_kind: crate::db::ErrorKind::ServerOverloaded,
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                 },
                 ConvState::RecoverableContinuationFailure {
@@ -20050,7 +20077,7 @@ mod authoritative_user_message_effect_tests {
             .recorded_settle_active_direct_turn_calls()
             .is_empty());
 
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         rt.retry_terminal_transition().await;
 
         assert!(matches!(rt.state, ConvState::Idle));
@@ -20195,7 +20222,7 @@ mod authoritative_user_message_effect_tests {
         assert!(storage.recorded_messages().is_empty());
         assert!(published_message_or_state(&mut rx).is_empty());
 
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         rt.retry_terminal_transition().await;
 
         assert!(matches!(rt.state, ConvState::Idle));
@@ -20260,7 +20287,7 @@ mod authoritative_user_message_effect_tests {
             }
             rt.process_event(answer(request_id)).await.unwrap();
 
-            tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+            phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
             rt.retry_terminal_transition().await;
             assert!(!matches!(rt.state, ConvState::Idle), "{:?}", rt.state);
             assert_eq!(rt.active_direct_turn.is_some(), has_turn);
@@ -20350,7 +20377,7 @@ mod authoritative_user_message_effect_tests {
                 .update_state(
                     &rt.context.conversation_id,
                     &ConvState::LlmRequesting { attempt: 3 },
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap();
@@ -20629,7 +20656,7 @@ mod authoritative_user_message_effect_tests {
         ));
         assert_eq!(storage.recorded_messages().len(), 1);
 
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         rt.retry_terminal_transition().await;
 
         assert!(matches!(rt.state, ConvState::Idle));
@@ -20657,7 +20684,7 @@ mod authoritative_user_message_effect_tests {
         rt.terminal_transition_retry = Some(TerminalTransitionRetry {
             transition: crate::state_machine::transition::TransitionResult::new(ConvState::Idle)
                 .with_effect(Effect::PersistState),
-            retry_at: tokio::time::Instant::now(),
+            retry_at: phoenix_time::timer::Instant::now(),
             remaining_after_attempt: Some(2),
             fact_durability: TerminalFactDurability::Durable {
                 state_updated_at: rt.state_updated_at,
@@ -20724,7 +20751,7 @@ mod authoritative_user_message_effect_tests {
 
         assert!(rt.apply_transition_result(result).await.is_err());
         for _ in 0..DIRECT_TURN_TERMINAL_SETTLEMENT_RETRIES {
-            tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+            phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
             rt.retry_terminal_transition().await;
         }
 
@@ -20762,7 +20789,7 @@ mod authoritative_user_message_effect_tests {
 
         rt.process_generation_tagged_llm_outcome(0, outcome).await;
         for _ in 0..(DIRECT_TURN_TERMINAL_SETTLEMENT_RETRIES + 2) {
-            tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+            phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
             rt.retry_terminal_transition().await;
         }
 
@@ -20850,7 +20877,7 @@ mod authoritative_user_message_effect_tests {
 
         assert!(rt.apply_transition_result(result).await.is_err());
         assert_eq!(storage.recorded_messages().len(), 1);
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         rt.retry_terminal_transition().await;
 
         assert!(matches!(rt.state, ConvState::Idle));
@@ -21378,7 +21405,7 @@ mod authoritative_user_message_effect_tests {
             (rt, result)
         });
 
-        tokio::time::timeout(std::time::Duration::from_secs(10), barrier.wait())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), barrier.wait())
             .await
             .expect("publication reached admitted barrier");
         assert_eq!(fence.owner_count(), 1);
@@ -21453,7 +21480,7 @@ mod authoritative_user_message_effect_tests {
             attempt: 2,
             max_attempts: 3,
             reason: phoenix_llm::LlmAttemptReason::ServerError,
-            retry_at: Utc::now(),
+            retry_at: phoenix_time::utc_now(),
         };
         rt.sub_agent_retry = Some((
             phoenix_core::domain::sm_state::ConvStateKind::LlmRequesting,
@@ -21540,7 +21567,7 @@ mod authoritative_user_message_effect_tests {
         capture.begin(&telemetry, "anthropic", "test-model", transport);
         let _ = capture.finalize_timed_out(attempt_duration);
         rt.active_llm_attempt = Some(capture);
-        rt.llm_retry_episode = Some(LlmRetryEpisode::start(std::time::Instant::now()));
+        rt.llm_retry_episode = Some(LlmRetryEpisode::start(phoenix_time::Instant::now()));
         rt.process_generation_tagged_llm_outcome(rt.llm_request_generation, outcome)
             .await;
         assert!(rt.active_llm_attempt.is_none());
@@ -22109,7 +22136,7 @@ mod authoritative_user_message_effect_tests {
 
             rt.proposed_direct_turn_state = Some(ProposedDirectTurnState {
                 state: ConvState::LlmRequesting { attempt: 1 },
-                updated_at: Utc::now(),
+                updated_at: phoenix_time::utc_now(),
             });
             rt.execute_effect(Effect::PersistAuthoritativeUserMessage {
                 payload: Box::new(payload("msg-direct")),
@@ -22804,12 +22831,12 @@ mod context_exhausted_preserves_worktree_tests {
         rx: &mut broadcast::Receiver<SseEvent>,
         timeout: Duration,
     ) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + timeout;
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::StateChange {
                 state: ConvState::ContextExhausted { .. },
                 ..
-            })) = tokio::time::timeout(Duration::from_millis(50), rx.recv()).await
+            })) = phoenix_time::timer::timeout(Duration::from_millis(50), rx.recv()).await
             {
                 return true;
             }
@@ -23170,7 +23197,7 @@ mod approve_task_failure_effect_tests {
         }))
         .await
         .expect("first approval");
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(60),
             requests.wait_for(|count| *count > 0),
         )
@@ -23689,7 +23716,7 @@ mod explore_prompt_cache_shape_tests {
         Box::pin(runtime.process_event(user("first")))
             .await
             .unwrap();
-        let (_, outcome) = tokio::time::timeout(
+        let (_, outcome) = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             runtime.llm_outcome_rx.recv(),
         )
@@ -23725,7 +23752,7 @@ mod explore_prompt_cache_shape_tests {
             .await
             .unwrap()
             .is_none());
-        let (_, outcome) = tokio::time::timeout(
+        let (_, outcome) = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             runtime.tool_outcome_rx.recv(),
         )
@@ -23735,7 +23762,7 @@ mod explore_prompt_cache_shape_tests {
         Box::pin(runtime.process_outcome(EffectOutcome::Tool(outcome)))
             .await
             .unwrap();
-        let (_, outcome) = tokio::time::timeout(
+        let (_, outcome) = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             runtime.llm_outcome_rx.recv(),
         )
@@ -23774,7 +23801,7 @@ mod explore_prompt_cache_shape_tests {
         Box::pin(runtime.process_event(user("second")))
             .await
             .unwrap();
-        let (_, outcome) = tokio::time::timeout(
+        let (_, outcome) = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             runtime.llm_outcome_rx.recv(),
         )
@@ -23809,7 +23836,7 @@ mod explore_prompt_cache_shape_tests {
         Box::pin(runtime.process_event(Event::SteerDrainedUserMessages { entries }))
             .await
             .unwrap();
-        let (_, outcome) = tokio::time::timeout(
+        let (_, outcome) = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             runtime.llm_outcome_rx.recv(),
         )
@@ -23920,16 +23947,16 @@ mod explore_prompt_cache_shape_tests {
             .await
             .unwrap();
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             if llm.recorded_requests().len() >= 2 {
                 break;
             }
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "timed out waiting for two LLM requests"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(20)).await;
         }
 
         let requests = llm.recorded_requests();
@@ -24209,7 +24236,7 @@ mod steer_drain_detector_tests {
                 assert!(!fence.is_closed());
                 assert!(runtime.terminal_transition_retry.is_some());
                 storage.set_fail_state_update(false);
-                tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+                phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
                 runtime.retry_terminal_transition().await;
                 assert!(runtime.terminal_transition_retry.is_none());
                 assert!(matches!(runtime.state, ConvState::Failed { .. }));
@@ -24247,7 +24274,7 @@ mod steer_drain_detector_tests {
         assert!(runtime.active_direct_turn.is_some());
         assert!(matches!(runtime.state, ConvState::LlmRequesting { .. }));
         assert_eq!(storage.recorded_settle_active_direct_turn_calls().len(), 1);
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         runtime.retry_terminal_transition().await;
         assert!(!runtime.fatal_local_authority_fence.is_closed());
         assert!(runtime.terminal_transition_retry.is_none());
@@ -24342,7 +24369,7 @@ mod steer_drain_detector_tests {
         storage.set_fail_state_update(true);
         release.send(()).unwrap();
 
-        let finished = tokio::time::timeout(Duration::from_secs(30), &mut task).await;
+        let finished = phoenix_time::timer::timeout(Duration::from_secs(30), &mut task).await;
         if finished.is_err() {
             task.abort();
             let _ = task.await;
@@ -24408,7 +24435,7 @@ mod steer_drain_detector_tests {
             .await
             .unwrap();
         let task = tokio::spawn(runtime.run());
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(30),
             watch_rx.wait_for(|state| matches!(state, ConvState::Error { .. })),
         )
@@ -24545,7 +24572,7 @@ mod steer_drain_detector_tests {
                 .await
                 .unwrap();
 
-            let disposition = tokio::time::timeout(Duration::from_secs(30), runtime.run())
+            let disposition = phoenix_time::timer::timeout(Duration::from_secs(30), runtime.run())
                 .await
                 .expect("completion must not strand its runtime");
 
@@ -24627,7 +24654,7 @@ mod steer_drain_detector_tests {
         runtime.event_rx = event_rx;
         event_tx.send(event).await.unwrap();
 
-        let disposition = tokio::time::timeout(Duration::from_secs(30), runtime.run())
+        let disposition = phoenix_time::timer::timeout(Duration::from_secs(30), runtime.run())
             .await
             .expect("generated completion must settle its runtime");
         assert_eq!(disposition, RuntimeExitDisposition::FatalLocalAuthorityLoss);
@@ -25251,13 +25278,13 @@ mod steer_drain_detector_tests {
         .new_state;
         let (mut runtime, storage) =
             build_runtime_with_state_and_queue("cancel-deadline-fatal", cancelling.clone(), vec![]);
-        runtime.state_updated_at = Utc::now() - chrono::Duration::seconds(10);
+        runtime.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(10);
         let (watch_tx, watch_rx) = watch::channel(cancelling.clone());
         runtime = runtime.with_state_watcher(watch_tx);
         let fence = runtime.fatal_local_authority_fence.clone();
         storage.set_fail_tool_round_persist(true);
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(30), runtime.run())
+            phoenix_time::timer::timeout(Duration::from_secs(30), runtime.run())
                 .await
                 .unwrap(),
             RuntimeExitDisposition::FatalLocalAuthorityLoss
@@ -25357,7 +25384,7 @@ mod steer_drain_detector_tests {
             storage.set_fail_state_update(true);
             release.send(()).unwrap();
             assert_eq!(
-                tokio::time::timeout(Duration::from_secs(30), task)
+                phoenix_time::timer::timeout(Duration::from_secs(30), task)
                     .await
                     .unwrap()
                     .unwrap(),
@@ -25558,7 +25585,7 @@ mod steer_drain_detector_tests {
                     ..
                 }
             ));
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             db.update_child_state_and_record_sub_agent_terminal(
                 "child",
                 &ConvState::Completed {
@@ -25885,7 +25912,7 @@ mod steer_drain_detector_tests {
                 .unwrap();
                 let initial = cancelling_state(&["child"], cause);
                 db.update_conversation_state(id, &initial).await.unwrap();
-                let child_at = Utc::now() - chrono::Duration::seconds(1);
+                let child_at = phoenix_time::utc_now() - chrono::Duration::seconds(1);
                 db.update_child_state_and_record_sub_agent_terminal(
                     "child",
                     &child_state,
@@ -26152,7 +26179,7 @@ mod steer_drain_detector_tests {
             .await
             .unwrap();
         runtime.handle_cancelling_tool_timeout().await;
-        let at = Utc::now();
+        let at = phoenix_time::utc_now();
         db.update_child_state_and_record_sub_agent_terminal(
             "child",
             &ConvState::Completed {
@@ -26375,7 +26402,7 @@ mod steer_drain_detector_tests {
         assert!(runtime.terminal_transition_retry.is_some());
         assert!(!runtime.fatal_local_authority_fence.is_closed());
         assert_eq!(cancellation_notice_count(&storage, id), 0);
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         runtime.retry_terminal_transition().await;
         assert!(runtime.terminal_transition_retry.is_none());
         assert!(runtime.active_direct_turn.is_none());
@@ -26689,8 +26716,9 @@ mod steer_drain_detector_tests {
                     runtime.steering_queue = vec![entry.clone()];
                     storage.set_steering_queue(id, vec![entry]);
                 }
-                runtime.state_updated_at = Utc::now() - chrono::Duration::minutes(15);
-                runtime.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(300));
+                runtime.state_updated_at = phoenix_time::utc_now() - chrono::Duration::minutes(15);
+                runtime.deadline =
+                    Some(phoenix_time::timer::Instant::now() + Duration::from_secs(300));
                 let updated_at = runtime.state_updated_at;
                 let deadline = runtime.deadline;
                 let (watch_tx, watch_rx) = watch::channel(initial.clone());
@@ -26770,8 +26798,8 @@ mod steer_drain_detector_tests {
                 runtime.steering_queue = vec![entry.clone()];
                 storage.set_steering_queue(id, vec![entry]);
             }
-            runtime.state_updated_at = Utc::now() - chrono::Duration::seconds(2);
-            runtime.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(4));
+            runtime.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(2);
+            runtime.deadline = Some(phoenix_time::timer::Instant::now() + Duration::from_secs(4));
             let updated_at = runtime.state_updated_at;
             let deadline = runtime.deadline;
             let (watch_tx, watch_rx) = watch::channel(initial.clone());
@@ -26901,7 +26929,7 @@ mod steer_drain_detector_tests {
             sequence_id: 1,
             created_at: Timestamp(3),
             accepted_state: ConvState::LlmRequesting { attempt: 1 },
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             now: Timestamp(3),
         })
         .await
@@ -26951,7 +26979,7 @@ mod steer_drain_detector_tests {
             })
             .await
             .unwrap();
-            let child_at = Utc::now();
+            let child_at = phoenix_time::utc_now();
             db.update_child_state_and_record_sub_agent_terminal(
                 "child",
                 &ConvState::Completed {
@@ -27190,7 +27218,7 @@ mod steer_drain_detector_tests {
                             runtime.retry_terminal_transition().await;
                             runtime
                         });
-                        tokio::time::timeout(Duration::from_secs(30), started)
+                        phoenix_time::timer::timeout(Duration::from_secs(30), started)
                             .await
                             .unwrap()
                             .unwrap();
@@ -27735,7 +27763,7 @@ mod steer_drain_detector_tests {
         assert_eq!(run_value["status"], "still_running");
         let handle = run_value["handle"].as_str().unwrap();
 
-        tokio::time::timeout(std::time::Duration::from_secs(20), ready.read_u8())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(20), ready.read_u8())
             .await
             .expect("the child starts")
             .unwrap();
@@ -27837,7 +27865,7 @@ mod steer_drain_detector_tests {
         assert_eq!(run_value["status"], "still_running");
         let handle = run_value["handle"].as_str().unwrap().to_string();
         let mut ready_byte = [0];
-        tokio::time::timeout(Duration::from_secs(5), ready.read_exact(&mut ready_byte))
+        phoenix_time::timer::timeout(Duration::from_secs(5), ready.read_exact(&mut ready_byte))
             .await
             .expect("bash child did not publish marker readiness")
             .unwrap();
@@ -27933,7 +27961,7 @@ mod steer_drain_detector_tests {
         let runtime = tokio::spawn(rt.run_inner());
 
         for _ in 0..2 {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 loop {
                     if let Ok(SseEvent::StateChange {
                         state: ConvState::Idle,
@@ -27996,7 +28024,7 @@ mod steer_drain_detector_tests {
         assert_eq!(registry.snapshot_live_pgids().await.len(), 1);
 
         std::fs::write(&release, "release").unwrap();
-        let exited = tokio::time::timeout(
+        let exited = phoenix_time::timer::timeout(
             Duration::from_secs(5),
             bash.run(
                 serde_json::json!({"op":"wait","handle":handle,"wait_seconds":5}),
@@ -28018,7 +28046,7 @@ mod steer_drain_detector_tests {
             bash_wait_executing_state("wait-elapsed", "b-elapsed", Some(30)),
             vec![],
         );
-        rt.state_updated_at = Utc::now() - chrono::Duration::seconds(31);
+        rt.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(31);
 
         rt.handle_deadline_expiry().await;
 
@@ -28052,7 +28080,7 @@ mod steer_drain_detector_tests {
         });
 
         write_started.await.unwrap();
-        tokio::time::advance(Duration::from_secs(6)).await;
+        phoenix_time::timer::advance(Duration::from_secs(6)).await;
         tokio::task::yield_now().await;
 
         let (mut rt, result) = applying.await.unwrap();
@@ -28074,12 +28102,12 @@ mod steer_drain_detector_tests {
         let stale_generation = rt.serial_dispatch().execution.generation();
         let fence = Arc::clone(&rt.fatal_local_authority_fence);
         let (write_started, write_release) = storage.gate_tool_round_persist();
-        rt.deadline = Some(tokio::time::Instant::now());
+        rt.deadline = Some(phoenix_time::timer::Instant::now());
         let late_outcome_tx = rt.tool_outcome_tx.clone();
         let runtime = tokio::spawn(rt.run_inner());
 
         write_started.await.unwrap();
-        tokio::time::advance(BASH_WAIT_SETTLEMENT_GRACE).await;
+        phoenix_time::timer::advance(BASH_WAIT_SETTLEMENT_GRACE).await;
         write_release.send(()).unwrap();
         late_outcome_tx
             .send((
@@ -28122,7 +28150,7 @@ mod steer_drain_detector_tests {
             first.clone(),
             vec![],
         );
-        let original = tokio::time::Instant::now() + Duration::from_secs(17);
+        let original = phoenix_time::timer::Instant::now() + Duration::from_secs(17);
         rt.deadline = Some(original);
         rt.state = second;
         rt.manage_deadline(&first);
@@ -28187,7 +28215,7 @@ mod steer_drain_detector_tests {
             SseBroadcaster::new(128, 0),
         )
         .with_fatal_local_authority_fence(crate::runtime::FatalLocalAuthorityFence::new());
-        rt.state_updated_at = Utc::now() - chrono::Duration::seconds(1);
+        rt.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(1);
         let fence = Arc::clone(&rt.fatal_local_authority_fence);
         let settlement = tokio::spawn(async move {
             let result = rt
@@ -28208,7 +28236,7 @@ mod steer_drain_detector_tests {
                 .count(),
             1
         );
-        tokio::time::advance(Duration::from_secs(5)).await;
+        phoenix_time::timer::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
         assert!(!fence.is_closed());
         definitions_release.send(()).unwrap();
@@ -28239,7 +28267,7 @@ mod steer_drain_detector_tests {
             None,
         );
         let shared_fence = Arc::clone(&manager.fatal_local_authority_fence);
-        tokio::time::pause();
+        phoenix_time::timer::pause();
 
         let (healthy, healthy_storage) = build_runtime_with_state_and_queue(
             "manager-healthy-wait",
@@ -28265,7 +28293,7 @@ mod steer_drain_detector_tests {
             vec![],
         );
         let mut stuck = stuck.with_fatal_local_authority_fence(Arc::clone(&shared_fence));
-        stuck.state_updated_at = Utc::now() - chrono::Duration::seconds(1);
+        stuck.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(1);
         let (write_started, _write_release) = stuck_storage.gate_tool_round_persist();
         let settlement = tokio::spawn(async move {
             stuck
@@ -28276,7 +28304,7 @@ mod steer_drain_detector_tests {
                 .await
         });
         write_started.await.unwrap();
-        tokio::time::advance(Duration::from_secs(5)).await;
+        phoenix_time::timer::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
 
         assert!(settlement.await.unwrap().is_err());
@@ -28294,7 +28322,7 @@ mod steer_drain_detector_tests {
             bash_wait_executing_state("wait-scheduled", "b-scheduled", Some(0)),
             vec![],
         );
-        rt.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
+        rt.deadline = Some(phoenix_time::timer::Instant::now() + Duration::from_secs(5));
         rt.serial_dispatch_mut()
             .execution
             .begin_dispatch(CancellationToken::new());
@@ -28305,7 +28333,7 @@ mod steer_drain_detector_tests {
         let runtime = tokio::spawn(rt.run_inner());
         tokio::task::yield_now().await;
 
-        tokio::time::advance(Duration::from_secs(5)).await;
+        phoenix_time::timer::advance(Duration::from_secs(5)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
@@ -28328,7 +28356,7 @@ mod steer_drain_detector_tests {
 
     #[tokio::test]
     async fn bash_wait_completion_wins_before_deadline_without_duplicate_result() {
-        tokio::time::pause();
+        phoenix_time::timer::pause();
         let wait = ToolCall::new(
             "wait-race",
             ToolInput::Bash(phoenix_core::domain::bash_types::BashInvocation::Wait {
@@ -28356,8 +28384,8 @@ mod steer_drain_detector_tests {
             },
             vec![],
         );
-        rt.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(605));
-        tokio::time::advance(Duration::from_secs(604)).await;
+        rt.deadline = Some(phoenix_time::timer::Instant::now() + Duration::from_secs(605));
+        phoenix_time::timer::advance(Duration::from_secs(604)).await;
         rt.process_outcome(EffectOutcome::Tool(ToolExecOutcome::Completed(
             ToolResult::success("wait-race".to_string(), "process exited".to_string()),
         )))
@@ -28386,7 +28414,7 @@ mod steer_drain_detector_tests {
             bash_wait_executing_state("wait-cancel", "b-cancel", Some(600)),
             vec![],
         );
-        rt.deadline = Some(tokio::time::Instant::now() + Duration::from_secs(605));
+        rt.deadline = Some(phoenix_time::timer::Instant::now() + Duration::from_secs(605));
         rt.process_event(Event::UserCancel {
             reason: Some("cancel wait".to_string()),
             cause: crate::state_machine::event::CancelCause::UserRequested,
@@ -28394,7 +28422,7 @@ mod steer_drain_detector_tests {
         .await
         .unwrap();
         assert!(matches!(rt.state, ConvState::CancellingTool { .. }));
-        tokio::time::advance(Duration::from_secs(605)).await;
+        phoenix_time::timer::advance(Duration::from_secs(605)).await;
         assert_eq!(
             storage
                 .get_all_messages("bash-wait-cancel")
@@ -28514,7 +28542,7 @@ mod steer_drain_detector_tests {
             bash_wait_executing_state("wait-restart", "b-restart", Some(600)),
             vec![],
         );
-        rt.state_updated_at = Utc::now() - chrono::Duration::seconds(700);
+        rt.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(700);
         let remaining = rt.bash_wait_transition_remaining(&rt.state).unwrap();
         assert_eq!(remaining, Duration::ZERO);
     }
@@ -28527,9 +28555,9 @@ mod steer_drain_detector_tests {
             build_runtime_with_state_and_queue("bash-wait-reused", first.clone(), vec![]);
         rt.deadline = None;
         rt.state = second;
-        rt.state_updated_at = Utc::now();
+        rt.state_updated_at = phoenix_time::utc_now();
         rt.manage_deadline(&first);
-        let scheduler_remaining = rt.deadline.unwrap() - tokio::time::Instant::now();
+        let scheduler_remaining = rt.deadline.unwrap() - phoenix_time::timer::Instant::now();
         assert!(scheduler_remaining <= Duration::from_secs(601));
         assert!(scheduler_remaining > Duration::from_secs(600));
         let settlement_remaining = rt.bash_wait_transition_remaining(&rt.state).unwrap();
@@ -28544,7 +28572,7 @@ mod steer_drain_detector_tests {
             bash_wait_executing_state("wait-bound", "b-bound", Some(0)),
             vec![],
         );
-        rt.state_updated_at = Utc::now() - chrono::Duration::seconds(6);
+        rt.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(6);
         let result = rt
             .process_outcome(EffectOutcome::Tool(ToolExecOutcome::Completed(
                 ToolResult::success("wait-bound".to_string(), "late result".to_string()),
@@ -28567,7 +28595,7 @@ mod steer_drain_detector_tests {
             bash_wait_executing_state("wait-mid-persist", "b-mid-persist", Some(0)),
             vec![],
         );
-        rt.state_updated_at = Utc::now() - chrono::Duration::seconds(1);
+        rt.state_updated_at = phoenix_time::utc_now() - chrono::Duration::seconds(1);
         let remaining = rt.bash_wait_transition_remaining(&rt.state).unwrap();
         assert!(remaining < Duration::from_secs(5));
         let fence = Arc::clone(&rt.fatal_local_authority_fence);
@@ -28586,7 +28614,7 @@ mod steer_drain_detector_tests {
 
         write_started.await.unwrap();
         assert!(!fence.is_closed());
-        tokio::time::advance(Duration::from_secs(5)).await;
+        phoenix_time::timer::advance(Duration::from_secs(5)).await;
         tokio::task::yield_now().await;
 
         let (mut rt, result) = transition.await.unwrap();
@@ -28662,7 +28690,7 @@ mod steer_drain_detector_tests {
         assert!(rt.parent_dispatch.is_some());
 
         storage.set_fail_state_update(false);
-        tokio::time::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
+        phoenix_time::timer::advance(TERMINAL_SETTLEMENT_RETRY_DELAY).await;
         rt.retry_terminal_transition().await;
 
         assert!(matches!(rt.state, ConvState::Completed { .. }));
@@ -28693,7 +28721,7 @@ mod steer_drain_detector_tests {
                 },
             )
             .with_effect(Effect::PersistState),
-            retry_at: tokio::time::Instant::now(),
+            retry_at: phoenix_time::timer::Instant::now(),
             remaining_after_attempt: None,
             fact_durability: TerminalFactDurability::ProcessOnly,
         });
@@ -28814,7 +28842,7 @@ mod steer_drain_detector_tests {
         let rt = rt.with_startup_llm_recovery_ack(ack_tx);
 
         assert_eq!(
-            tokio::time::timeout(Duration::from_secs(5), rt.run())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.run())
                 .await
                 .expect("terminal startup exits without waiting for input"),
             RuntimeExitDisposition::Terminal
@@ -29939,9 +29967,9 @@ mod steer_drain_detector_tests {
                         error: "cancelled".into(),
                         error_kind: crate::db::ErrorKind::Cancelled,
                     },
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                     phoenix_db::SubAgentTerminalCause::Cancelled,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                     &|| 0,
                 )
                 .await
@@ -30169,7 +30197,7 @@ mod steer_drain_detector_tests {
                     error_kind: crate::db::ErrorKind::InvalidRequest,
                     attempt: 1,
                     recovery_in_progress: false,
-                    observed_at: Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                     resets_at: None,
                     observation: None,
                 },
@@ -30208,9 +30236,9 @@ mod steer_drain_detector_tests {
         db.update_child_state_and_record_sub_agent_terminal(
             "child",
             &state,
-            Utc::now(),
+            phoenix_time::utc_now(),
             phoenix_db::SubAgentTerminalCause::SubmitResult,
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .established()
@@ -30715,7 +30743,7 @@ mod steer_drain_detector_tests {
         assert_eq!(storage.get_steering_queue(conversation_id).len(), 1);
 
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .expect("first provider response arrives")
                 .expect("LLM outcome channel remains open");
@@ -30739,7 +30767,7 @@ mod steer_drain_detector_tests {
         );
 
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .expect("second provider response arrives")
                 .expect("LLM outcome channel remains open");
@@ -30878,12 +30906,12 @@ mod steer_drain_detector_tests {
         let (rt, storage) =
             build_runtime_with_state_and_queue(conversation_id, initial_state.clone(), Vec::new());
         storage
-            .update_state(conversation_id, &initial_state, Utc::now())
+            .update_state(conversation_id, &initial_state, phoenix_time::utc_now())
             .await
             .expect("seed durable recovery state");
         storage.set_fail_state_update(true);
 
-        tokio::time::timeout(std::time::Duration::from_secs(1), rt.run())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), rt.run())
             .await
             .expect("failed settlement must retire the runtime");
 
@@ -31097,7 +31125,7 @@ mod steer_drain_detector_tests {
         assert_eq!(fence.owner_count(), 1);
 
         release.send(()).expect("release metrics DB write");
-        tokio::time::timeout(std::time::Duration::from_secs(10), fence.wait_for_owners())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), fence.wait_for_owners())
             .await
             .expect("metrics writer owner drains after DB write");
         assert_eq!(fence.owner_count(), 0);
@@ -31388,10 +31416,10 @@ mod steer_drain_detector_tests {
         rt.execute_effect(Effect::RequestLlm)
             .await
             .expect("assemble live request");
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         while rt.llm_client.recorded_requests().is_empty() {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "request not recorded"
             );
             tokio::task::yield_now().await;
@@ -31493,10 +31521,10 @@ mod steer_drain_detector_tests {
 
         assert!(matches!(rt.state, ConvState::LlmRequesting { .. }));
         assert!(rt.pending_trusted_tool_results.is_empty());
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         while rt.llm_client.recorded_requests().is_empty() {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "request not recorded"
             );
             tokio::task::yield_now().await;
@@ -31597,8 +31625,8 @@ mod steer_drain_detector_tests {
                     target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
                     phase: phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight,
                     attempt: 2,
-                    started_at: Utc::now(),
-                    deadline_at: Utc::now() + chrono::Duration::seconds(120),
+                    started_at: phoenix_time::utc_now(),
+                    deadline_at: phoenix_time::utc_now() + chrono::Duration::seconds(120),
 
                     logical_request_id: "logical-request".to_string(),
                     model_id: "test-model".to_string(),
@@ -31769,7 +31797,7 @@ mod steer_drain_detector_tests {
 
     #[tokio::test]
     async fn trusted_payload_survives_overload_retry_after_credential_recovery() {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let retry = phoenix_core::domain::sm_state::ServerOverloadRetry {
             target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
             phase: phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight,
@@ -31998,7 +32026,7 @@ mod steer_drain_detector_tests {
             turn: rt.active_direct_turn.as_deref().unwrap().clone(),
             terminal: crate::runtime::traits::ActiveDirectTurnTerminal::Cancelled,
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             execution_occurrence_message_id: None,
         };
         let mut rx = rt.broadcast_tx.subscribe();
@@ -32165,7 +32193,7 @@ mod goal_report_cancellation_checkpoint_tests {
                 request_id,
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -32199,9 +32227,9 @@ mod goal_report_cancellation_checkpoint_tests {
             parent_conversation_id: None,
             user_initiated: true,
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
+            created_at: phoenix_time::utc_now(),
+            updated_at: phoenix_time::utc_now(),
             archived: false,
             model: Some("gpt-5".to_string()),
             effort: Some(ModelEffort::High),
@@ -32272,10 +32300,10 @@ mod goal_report_cancellation_checkpoint_tests {
             content: initial_content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let state = ConvState::LlmRequesting { attempt: 1 };
-        db.commit_steering_drain(id, &[initial], &state, Utc::now())
+        db.commit_steering_drain(id, &[initial], &state, phoenix_time::utc_now())
             .await
             .unwrap();
         assert_eq!(
@@ -32422,7 +32450,7 @@ mod goal_report_cancellation_checkpoint_tests {
                 },
             },
             conversation_id,
-            GoalTimestampUs::parse(Utc::now().timestamp_micros()).unwrap(),
+            GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros()).unwrap(),
         )
         .await
         .unwrap();
@@ -32481,9 +32509,13 @@ mod goal_report_cancellation_checkpoint_tests {
             cancelling.new_state,
             ConvState::CancellingTool { .. }
         ));
-        db.update_conversation_state_at(conversation_id, &cancelling.new_state, Utc::now())
-            .await
-            .unwrap();
+        db.update_conversation_state_at(
+            conversation_id,
+            &cancelling.new_state,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .unwrap();
         let settled = crate::state_machine::transition::transition(
             &cancelling.new_state,
             &context,
@@ -32751,10 +32783,10 @@ mod subagent_grace_tool_surface_tests {
             .await
             .expect("grace dispatch");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         while llm.recorded_requests().is_empty() {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "request not recorded"
             );
             tokio::task::yield_now().await;
@@ -32824,10 +32856,10 @@ mod subagent_grace_tool_surface_tests {
             .await
             .expect("normal retry dispatch");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         while llm.recorded_requests().is_empty() {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "retry request not recorded"
             );
             tokio::task::yield_now().await;
@@ -32900,10 +32932,10 @@ mod subagent_grace_tool_surface_tests {
             .await
             .expect("grace retry dispatch");
 
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         while llm.recorded_requests().is_empty() {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "retry request not recorded"
             );
             tokio::task::yield_now().await;
@@ -33034,10 +33066,11 @@ mod work_subagent_cwd_guard_tests {
     async fn accept_spawn_batch(
         mut spawn_rx: mpsc::Receiver<SubAgentSpawnRequest>,
     ) -> Vec<crate::runtime::SubAgentSpec> {
-        let request = tokio::time::timeout(std::time::Duration::from_secs(5), spawn_rx.recv())
-            .await
-            .expect("spawn batch request remained live")
-            .expect("spawn batch request");
+        let request =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), spawn_rx.recv())
+                .await
+                .expect("spawn batch request remained live")
+                .expect("spawn batch request");
         let crate::runtime::SubAgentAdmissionKind::Spawn(specs) = request.kind else {
             panic!("expected spawn admission");
         };
@@ -33122,7 +33155,7 @@ mod work_subagent_cwd_guard_tests {
             db.update_state_and_replay(
                 "cwd-guard-conv",
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::Clear,
             )
             .await
@@ -33175,7 +33208,7 @@ mod work_subagent_cwd_guard_tests {
                 Some(tokio::spawn(accept_spawn_batch(spawn_rx)))
             };
             let mut admitted = resumed.admit_authoritative_effect().unwrap();
-            let event = tokio::time::timeout(
+            let event = phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(5),
                 resumed.dispatch_tool_execution(call.clone(), &mut admitted),
             )
@@ -34338,7 +34371,7 @@ mod retry_timer_epoch_tests {
             error_kind: crate::db::ErrorKind::Network,
             attempt: 0,
             recovery_in_progress: false,
-            observed_at: chrono::Utc::now(),
+            observed_at: phoenix_time::utc_now(),
             resets_at: None,
             observation: None,
         }
@@ -34347,7 +34380,7 @@ mod retry_timer_epoch_tests {
     fn server_overload() -> Event {
         Event::ServerOverloaded {
             message: "capacity".to_string(),
-            detected_at: Utc::now(),
+            detected_at: phoenix_time::utc_now(),
             guidance: None,
 
             logical_request_id: "logical-request".to_string(),
@@ -34479,7 +34512,7 @@ mod retry_timer_epoch_tests {
             .await
             .unwrap()
             .is_none());
-        let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+        let event = phoenix_time::timer::timeout(Duration::from_secs(5), event_rx.recv())
             .await
             .expect("continuation provider task settles")
             .expect("mock overload produces a continuation event");
@@ -34509,7 +34542,7 @@ mod retry_timer_epoch_tests {
                 reason: "overload exhausted".into(),
             },
         ));
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         rt.state = ConvState::ServerOverloadRetrying {
             retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
                 target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
@@ -34575,7 +34608,7 @@ mod retry_timer_epoch_tests {
     #[tokio::test(start_paused = true)]
     async fn live_overload_schedule_uses_persisted_remaining_delay() {
         let mut rt = runtime_requesting();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         rt.state = ConvState::ServerOverloadRetrying {
             retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
                 target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
@@ -34682,7 +34715,7 @@ mod retry_timer_epoch_tests {
 
         let mut rt = runtime_requesting().with_credential_helper(Some(helper));
         let storage = Arc::clone(&rt.storage);
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         rt.state = ConvState::AwaitingRecovery {
             message: "refreshing credentials".into(),
             error_kind: crate::db::ErrorKind::Auth,
@@ -34915,7 +34948,7 @@ mod retry_timer_epoch_tests {
 
         rt.execute_effect(Effect::RequestLlm).await.unwrap();
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -34934,7 +34967,7 @@ mod retry_timer_epoch_tests {
             rt.state
         );
 
-        tokio::time::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+        phoenix_time::timer::timeout(Duration::from_secs(5), helper.wait_for_settlement())
             .await
             .unwrap();
         rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
@@ -34943,7 +34976,7 @@ mod retry_timer_epoch_tests {
         assert!(matches!(rt.state, ConvState::LlmRequesting { .. }));
 
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -34985,7 +35018,7 @@ mod retry_timer_epoch_tests {
         .unwrap();
         assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
 
-        tokio::time::timeout(Duration::from_millis(100), helper.wait_for_settlement())
+        phoenix_time::timer::timeout(Duration::from_millis(100), helper.wait_for_settlement())
             .await
             .expect("a cached newer token must not block settlement");
         rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
@@ -35033,7 +35066,7 @@ mod retry_timer_epoch_tests {
         async fn persisted_error_for_deadline(deadline_at: chrono::DateTime<Utc>) -> ConvState {
             let mut rt = runtime_requesting();
             let storage = Arc::clone(&rt.storage);
-            let now = Utc::now();
+            let now = phoenix_time::utc_now();
             rt.state = ConvState::AwaitingRecovery {
                 message: "refreshing credentials".into(),
                 error_kind: crate::db::ErrorKind::Auth,
@@ -35051,7 +35084,7 @@ mod retry_timer_epoch_tests {
                 },
             };
             let runtime = tokio::spawn(rt.run());
-            let persisted = tokio::time::timeout(Duration::from_secs(5), async {
+            let persisted = phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 loop {
                     if let Some(state @ ConvState::Error { .. }) =
                         storage.get_current_state("conv-retry")
@@ -35069,7 +35102,8 @@ mod retry_timer_epoch_tests {
         }
 
         let before_deadline =
-            persisted_error_for_deadline(Utc::now() + chrono::Duration::seconds(30)).await;
+            persisted_error_for_deadline(phoenix_time::utc_now() + chrono::Duration::seconds(30))
+                .await;
         assert!(matches!(
             before_deadline,
             ConvState::Error {
@@ -35078,7 +35112,7 @@ mod retry_timer_epoch_tests {
             }
         ));
 
-        let at_deadline = persisted_error_for_deadline(Utc::now()).await;
+        let at_deadline = persisted_error_for_deadline(phoenix_time::utc_now()).await;
         assert!(matches!(
             at_deadline,
             ConvState::Error {
@@ -35094,7 +35128,7 @@ mod retry_timer_epoch_tests {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let mut rt = runtime_requesting_with_role(true).with_startup_llm_recovery_ack(ack_tx);
         let storage = Arc::clone(&rt.storage);
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         rt.state = ConvState::ServerOverloadRetrying {
             retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
                 target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
@@ -35111,7 +35145,7 @@ mod retry_timer_epoch_tests {
         };
         let runtime = tokio::spawn(rt.run());
 
-        let persisted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let persisted = phoenix_time::timer::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(state @ ConvState::Failed { .. }) =
                     storage.get_current_state("conv-retry")
@@ -35138,7 +35172,7 @@ mod retry_timer_epoch_tests {
         assert!(!message.contains("Retry-After"));
 
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(5), runtime)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), runtime)
                 .await
                 .expect("terminalized startup runtime exits")
                 .expect("runtime task joins"),
@@ -35156,7 +35190,7 @@ mod retry_timer_epoch_tests {
     async fn startup_expired_continuation_overload_persists_recoverable_terminal() {
         let mut rt = runtime_requesting();
         let storage = Arc::clone(&rt.storage);
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         rt.state = ConvState::ServerOverloadRetrying {
             retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
                 target: phoenix_core::domain::sm_state::ServerOverloadTarget::Continuation {
@@ -35176,7 +35210,7 @@ mod retry_timer_epoch_tests {
         };
         let runtime = tokio::spawn(rt.run());
 
-        let persisted = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        let persisted = phoenix_time::timer::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 if let Some(state @ ConvState::RecoverableContinuationFailure { .. }) =
                     storage.get_current_state("conv-retry")
@@ -37144,11 +37178,11 @@ mod tool_generation_guard_tests {
             })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(60), entered)
+        phoenix_time::timer::timeout(Duration::from_secs(60), entered)
             .await
             .unwrap()
             .unwrap();
-        tokio::time::pause();
+        phoenix_time::timer::pause();
         event_tx
             .send(Event::UserCancel {
                 reason: None,
@@ -37156,14 +37190,14 @@ mod tool_generation_guard_tests {
             })
             .await
             .unwrap();
-        let cancelled_before_release = tokio::time::timeout(
+        let cancelled_before_release = phoenix_time::timer::timeout(
             Duration::from_millis(100),
             states.wait_for(|state| matches!(state, ConvState::Idle)),
         )
         .await
         .is_ok();
         let _ = release.send(Ok(()));
-        tokio::time::resume();
+        phoenix_time::timer::resume();
         event_tx.send(Event::Shutdown).await.unwrap();
         assert_eq!(
             task.await.unwrap(),
@@ -37251,7 +37285,7 @@ mod tool_generation_guard_tests {
             .unwrap()
             .is_none());
         let (allowed_generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(30), rt.tool_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(30), rt.tool_outcome_rx.recv())
                 .await
                 .expect("the allowed tool after the denial must complete")
                 .expect("tool outcome channel stays open for the allowed call");
@@ -37267,7 +37301,7 @@ mod tool_generation_guard_tests {
             .unwrap();
 
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(30), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(30), rt.llm_outcome_rx.recv())
                 .await
                 .expect("the model must receive the completed round and respond")
                 .expect("model outcome channel stays open after the tool round");

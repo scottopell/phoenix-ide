@@ -214,7 +214,7 @@ async fn uncertain_registered_setting_closes_authority_and_stops_https_superviso
         .await
         .unwrap()
         .is_none());
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
         let drive = async {
             committed.await.expect("registered setter never committed");
             assert!(!manager.local_authority_is_closed());

@@ -10,9 +10,9 @@ use std::os::unix::fs::FileTypeExt;
 use std::path::Path;
 use std::process::{Output, Stdio};
 
+use phoenix_time::timer::Instant;
 use tokio::io::AsyncReadExt;
 use tokio::process::Command;
-use tokio::time::Instant;
 
 /// Result of probing an existing socket path. Phoenix issues
 /// `tmux -S <sock> ls` and inspects the result.
@@ -131,7 +131,7 @@ async fn child_output(
     let status = if let Some(expires) = expires {
         tokio::select! {
             status = child.wait() => Some(status?),
-            () = tokio::time::sleep_until(expires) => None,
+            () = phoenix_time::timer::sleep_until(expires) => None,
             () = &mut cancelled => None,
         }
     } else {
@@ -163,7 +163,7 @@ async fn child_output(
         if let Some(expires) = expires {
             tokio::select! {
                 output = &mut readers => Some(output?),
-                () = tokio::time::sleep_until(expires) => None,
+                () = phoenix_time::timer::sleep_until(expires) => None,
                 () = &mut cancelled => None,
             }
         } else {

@@ -18,11 +18,11 @@
 //! The mode is auto-detected from the service manager's socket-passing contract.
 
 use chrono::{DateTime, Utc};
+use phoenix_time::{Duration, Instant};
 use std::net::SocketAddr;
 #[cfg(target_os = "macos")]
 use std::os::fd::FromRawFd;
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 
 /// Flag indicating SIGHUP was received (reload requested)
@@ -38,7 +38,7 @@ static START_WALL: std::sync::OnceLock<DateTime<Utc>> = std::sync::OnceLock::new
 /// Call at startup to record the process start time.
 pub fn record_start_time() {
     START_TIME.get_or_init(Instant::now);
-    START_WALL.get_or_init(Utc::now);
+    START_WALL.get_or_init(phoenix_time::utc_now);
 }
 
 /// Process uptime in seconds, or 0 if the start time was never recorded.

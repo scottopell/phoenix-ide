@@ -7,9 +7,9 @@ use super::process_sample::{
 };
 use super::AppState;
 use chrono::{DateTime, Utc};
+use phoenix_time::{Duration, Instant};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 
 const FRESHNESS_LEASE: Duration = Duration::from_millis(1_200);
@@ -334,7 +334,7 @@ async fn sample_generation(
     ));
 
     ResourceObservationGeneration {
-        sampled_at: Utc::now(),
+        sampled_at: phoenix_time::utc_now(),
         host,
         host_swap,
         observations: rows.into_iter().map(|row| (row.pid, row)).collect(),
@@ -352,7 +352,7 @@ mod tests {
 
     fn empty_generation() -> ResourceObservationGeneration {
         ResourceObservationGeneration {
-            sampled_at: Utc::now(),
+            sampled_at: phoenix_time::utc_now(),
             host_swap: [None; 2],
             host: HostResources {
                 logical_cpu_count: None,
@@ -524,7 +524,7 @@ mod tests {
                         },
                         || async move {
                             samples.fetch_add(1, Ordering::SeqCst);
-                            tokio::time::sleep(Duration::from_millis(20)).await;
+                            phoenix_time::timer::sleep(Duration::from_millis(20)).await;
                             empty_generation()
                         },
                     )

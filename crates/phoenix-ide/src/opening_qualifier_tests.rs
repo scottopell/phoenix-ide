@@ -119,13 +119,13 @@ fn validate_qualification_service(service_name: &str) -> Result<(), String> {
     Ok(())
 }
 
+use phoenix_time::timer::{timeout, timeout_at, Instant};
 use phoenix_workflow::ClientTurnKey;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::watch;
-use tokio::time::{timeout, timeout_at, Instant};
 
 use crate::db::{ContinuationOpeningRead, Database};
 
@@ -568,7 +568,7 @@ async fn actual_server_opening_qualifier() {
     let server = crate::run_server();
     tokio::pin!(server);
     let deadline = Instant::now() + DRIVER_BUDGET;
-    let mut ticks = tokio::time::interval(Duration::from_millis(25));
+    let mut ticks = phoenix_time::timer::interval(Duration::from_millis(25));
     let controller = async {
         loop {
             let (mut stream, _) = match listener.accept().await {
@@ -612,7 +612,7 @@ async fn actual_server_opening_qualifier() {
                 let _ = timeout(Duration::from_secs(60), &mut server).await;
                 break result;
             },
-            () = tokio::time::sleep_until(deadline) => {
+            () = phoenix_time::timer::sleep_until(deadline) => {
                 gate.fail();
                 let _ = timeout(Duration::from_secs(60), &mut server).await;
                 break Err("driver deadline".to_owned());

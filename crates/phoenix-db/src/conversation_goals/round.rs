@@ -674,7 +674,7 @@ impl Database {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::Utc;
+
     use phoenix_core::domain::db_schema::InputOrigin;
 
     fn fixture(name: &str, result: ToolResult) -> (Message, Vec<ToolRoundResult>, ConvState) {
@@ -691,7 +691,7 @@ mod tests {
             display_data: None,
             usage_data: None,
             origin: InputOrigin::SystemGenerated,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         (
             assistant,
@@ -737,7 +737,7 @@ mod tests {
             display_data: None,
             usage_data: None,
             origin: origin.clone(),
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let mut tx = db.pool().begin().await.unwrap();
         crate::insert_message_tx(&mut tx, &message).await.unwrap();
@@ -761,7 +761,7 @@ mod tests {
             execution: GoalExecution::parse(1, 2).unwrap(),
             results: &results,
             state: &state,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
         };
         assert!(validate_round_shape(&checkpoint).is_ok());
     }
@@ -777,7 +777,7 @@ mod tests {
             execution: GoalExecution::parse(1, 2).unwrap(),
             results: &results,
             state: &state,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
         };
         assert!(validate_round_shape(&checkpoint).is_err());
         let (assistant, results, state) = fixture(
@@ -789,7 +789,7 @@ mod tests {
             execution: GoalExecution::parse(1, 2).unwrap(),
             results: &results,
             state: &state,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
         };
         assert!(validate_round_shape(&checkpoint).is_ok());
     }

@@ -21,6 +21,7 @@ test-support = []
 phoenix-core = { workspace = true }
 
 [dependencies]
+phoenix-time = { workspace = true }
 # Shared domain vocabulary (persisted schema types, ConvState, ContentBlock,
 # LlmLanguage, Priority, the task-approval handoff parcel, …).
 phoenix-core = { workspace = true }

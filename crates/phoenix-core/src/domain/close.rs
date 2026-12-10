@@ -1448,7 +1448,7 @@ mod tests {
                 Some(outcome)
             );
         }
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         assert!(CloseObligation::parse(
             CloseAttemptId::parse("attempt").unwrap(),
             ProductConversationId::parse("product").unwrap(),
@@ -1855,7 +1855,7 @@ mod tests {
     fn close_obligation_completion_fields_are_structural() {
         let attempt_id = CloseAttemptId::parse("attempt-1").unwrap();
         let product_conversation_id = ProductConversationId::parse("root-1").unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
 
         let snapshot = CloseRetirementSnapshot::parse("generation-1", "fingerprint-1").unwrap();
         assert!(CloseObligation::parse(

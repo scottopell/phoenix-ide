@@ -2072,7 +2072,7 @@ pub struct PrStatusResponse {
 
 impl PrStatusResponse {
     pub fn not_found() -> Self {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         Self {
             found: false,
             pr: None,
@@ -2109,7 +2109,7 @@ impl PrStatusResponse {
     }
 
     pub fn unavailable(reason: PrUnavailableReason) -> Self {
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         Self {
             refresh: PrRefreshMetadata {
                 state: PrRefreshState::Unavailable,

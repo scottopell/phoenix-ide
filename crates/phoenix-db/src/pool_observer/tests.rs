@@ -1,7 +1,7 @@
 use super::{operation, PoolObserver, PoolWindow, MAX_CONNECTIONS, PROBE, SLOTS, UNLABELED};
 use crate::Database;
+use phoenix_time::{Duration, Instant};
 use std::future::Future as _;
-use std::time::{Duration, Instant};
 
 const BOUND: Duration = Duration::from_secs(10);
 
@@ -20,7 +20,7 @@ async fn database() -> (tempfile::TempDir, Database) {
 }
 
 async fn until(what: &str, mut done: impl FnMut() -> bool) {
-    tokio::time::timeout(BOUND, async {
+    phoenix_time::timer::timeout(BOUND, async {
         while !done() {
             tokio::task::yield_now().await;
         }
@@ -256,7 +256,7 @@ async fn a_window_counts_work_but_not_the_probe_and_starts_empty_again() {
     nothing_held(db.pool_observer()).await;
     let held = operation("slow_work", db.pool().acquire()).await.unwrap();
     // test-timing-allow: the checkout must last long enough to count as long
-    tokio::time::sleep(PoolWindow::LONG).await;
+    phoenix_time::timer::sleep(PoolWindow::LONG).await;
     drop(held);
     nothing_held(db.pool_observer()).await;
     let window = db.pool_observer().take_window();

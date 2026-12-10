@@ -4,9 +4,9 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use phoenix_core::work_scope::ResourceScopeKey;
+use phoenix_time::timer::Instant;
 use thiserror::Error;
 use tokio::sync::{OwnedRwLockWriteGuard, RwLock};
-use tokio::time::Instant;
 
 use super::{
     record_handle_in_report, retirement_target_has_live_member, BashRetirementTarget,
@@ -87,7 +87,7 @@ impl super::PreparedBashRetirement {
         if Instant::now() >= deadline {
             return Err(NativeBashRetirementError::DeadlineExpired);
         }
-        let writer = tokio::time::timeout_at(deadline, Arc::clone(&entry).write_owned())
+        let writer = phoenix_time::timer::timeout_at(deadline, Arc::clone(&entry).write_owned())
             .await
             .map_err(|_| NativeBashRetirementError::DeadlineExpired)?;
         if Instant::now() >= deadline {
@@ -101,17 +101,18 @@ impl super::PreparedBashRetirement {
             .unverified_launch
             .load(std::sync::atomic::Ordering::Acquire)
             .then_some(super::BashScopeUncertainty::UnregisteredLaunch);
-        let signal = tokio::time::timeout_at(deadline, handle.prepare_native_leaf(deadline))
-            .await
-            .map_err(|_| NativeBashRetirementError::DeadlineExpired)?
-            .map_err(|error| match error {
-                NativeBashSignalError::Unsupported => NativeBashRetirementError::Unsupported,
-                NativeBashSignalError::Expired => NativeBashRetirementError::DeadlineExpired,
-                error @ (NativeBashSignalError::WrongPhase
-                | NativeBashSignalError::NotStopped
-                | NativeBashSignalError::Io(_)) => NativeBashRetirementError::Native(error),
-            })?
-            .ok_or(NativeBashRetirementError::NoLiveLeader)?;
+        let signal =
+            phoenix_time::timer::timeout_at(deadline, handle.prepare_native_leaf(deadline))
+                .await
+                .map_err(|_| NativeBashRetirementError::DeadlineExpired)?
+                .map_err(|error| match error {
+                    NativeBashSignalError::Unsupported => NativeBashRetirementError::Unsupported,
+                    NativeBashSignalError::Expired => NativeBashRetirementError::DeadlineExpired,
+                    error @ (NativeBashSignalError::WrongPhase
+                    | NativeBashSignalError::NotStopped
+                    | NativeBashSignalError::Io(_)) => NativeBashRetirementError::Native(error),
+                })?
+                .ok_or(NativeBashRetirementError::NoLiveLeader)?;
         if Instant::now() >= deadline {
             return Err(NativeBashRetirementError::DeadlineExpired);
         }
@@ -271,7 +272,7 @@ impl NativeBashRetirement {
             self.report.kill_failures.push((self.target.pgid, reason));
             return NativeBashRetirementOutcome::Unverified(self.report.clone());
         }
-        let observed = tokio::time::timeout_at(self.deadline, async {
+        let observed = phoenix_time::timer::timeout_at(self.deadline, async {
             retirement_target_has_live_member(&self.target)
         })
         .await;
@@ -327,7 +328,7 @@ async fn await_waiter_settlement(
     if Instant::now() >= deadline {
         return Err("original Bash retirement deadline expired before waiter settlement".into());
     }
-    let result = tokio::time::timeout_at(deadline, async {
+    let result = phoenix_time::timer::timeout_at(deadline, async {
         loop {
             let state = observer.borrow_and_update().clone();
             match state {
@@ -361,7 +362,7 @@ mod tests {
     async fn waiter_settlement_uses_original_remaining_deadline() {
         let (_sender, observer) = tokio::sync::watch::channel(WaiterSettlement::Pending);
         let deadline = Instant::now() + Duration::from_secs(10);
-        tokio::time::advance(Duration::from_secs(9)).await;
+        phoenix_time::timer::advance(Duration::from_secs(9)).await;
         let wait = await_waiter_settlement(observer, deadline);
         let mut wait = std::pin::pin!(wait);
         let first = std::future::poll_fn(|cx| {
@@ -369,7 +370,7 @@ mod tests {
         })
         .await;
         assert!(first.is_pending());
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         assert!(wait.await.unwrap_err().contains("deadline expired"));
         assert_eq!(Instant::now(), deadline);
     }
@@ -386,7 +387,7 @@ mod tests {
             .unwrap_err()
             .contains("reader drain timed out"));
         sender.send_replace(WaiterSettlement::Settled);
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         assert!(await_waiter_settlement(observer, deadline)
             .await
             .unwrap_err()

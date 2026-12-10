@@ -216,7 +216,7 @@ fn publish_refresh(
     path: &PathBuf,
     mut previous: AuthFile,
     response: RefreshResponse,
-) -> Result<(AuthFile, Option<std::time::SystemTime>), CodexAuthError> {
+) -> Result<(AuthFile, Option<phoenix_time::SystemTime>), CodexAuthError> {
     let _publication = lock_auth_file_publication();
     match read_auth_file(path) {
         Ok(current) if current == previous => {}
@@ -240,13 +240,13 @@ fn jwt_exp(token: &str) -> Option<i64> {
 }
 
 fn now_unix() -> i64 {
-    std::time::SystemTime::now()
+    phoenix_time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(0))
 }
 
 fn now_iso8601_utc() -> String {
-    chrono::Utc::now()
+    phoenix_time::utc_now()
         .format("%Y-%m-%dT%H:%M:%S+00:00")
         .to_string()
 }
@@ -321,7 +321,7 @@ struct CachedToken {
     /// stat the file and force a re-read if the mtime has changed, so a
     /// `codex login` against a different account mid-session is picked up
     /// even if the previously-cached token is still within its `exp` window.
-    file_mtime: Option<std::time::SystemTime>,
+    file_mtime: Option<phoenix_time::SystemTime>,
 }
 
 /// State protected by the inner mutex. Holding the mutex through the entire
@@ -343,7 +343,7 @@ enum ForceRefresh {
 /// Return the file mtime, or `None` if it can't be read (the caller treats
 /// `None` as "file changed" so a stat failure forces a re-read rather than
 /// silently serving a stale cache).
-fn file_mtime(path: &PathBuf) -> Option<std::time::SystemTime> {
+fn file_mtime(path: &PathBuf) -> Option<phoenix_time::SystemTime> {
     std::fs::metadata(path).ok().and_then(|m| m.modified().ok())
 }
 

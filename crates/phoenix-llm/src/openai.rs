@@ -20,13 +20,13 @@ use phoenix_core::domain::responses_replay::{
     ChatResponseSet, ChatToolSignature, ProviderResponseSet, ResponsesResponseSet,
 };
 use phoenix_core::domain::tool_discovery::ToolDiscoveryMode;
+use phoenix_time::{Duration, Instant};
 use reqwest::header::HeaderMap;
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use tokio_tungstenite::{connect_async, tungstenite};
 
@@ -1434,7 +1434,7 @@ async fn complete_codex_websocket(
     let result = async {
         if session.socket.is_none() {
             let (socket, _) =
-                tokio::time::timeout(CODEX_WS_CONNECT_TIMEOUT, connect_async(upgrade))
+                phoenix_time::timer::timeout(CODEX_WS_CONNECT_TIMEOUT, connect_async(upgrade))
                     .await
                     .map_err(|_| {
                         CodexWsError::fallback(LlmError::network(
@@ -1448,7 +1448,7 @@ async fn complete_codex_websocket(
         }
         let socket = session.socket.as_mut().expect("socket initialized");
         let dispatch_at = Instant::now();
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             frame_timeout,
             socket.send(tungstenite::Message::Text(envelope.to_string().into())),
         )
@@ -1459,7 +1459,7 @@ async fn complete_codex_websocket(
         let mut response_id = None;
         let mut server_output = Vec::new();
         loop {
-            let message = tokio::time::timeout(frame_timeout, socket.next())
+            let message = phoenix_time::timer::timeout(frame_timeout, socket.next())
                 .await
                 .map_err(|_| CodexWsError::fallback(LlmError::network("WebSocket frame timeout")))?
                 .ok_or_else(|| {
@@ -5024,7 +5024,7 @@ mod tests {
         state.ws_headers.lock().await.push(headers);
         let connection = state.connections.fetch_add(1, Ordering::SeqCst);
         ws.on_upgrade(move |mut socket| async move {
-            while let Some(Ok(AxumWsMessage::Text(text))) = tokio::time::timeout(
+            while let Some(Ok(AxumWsMessage::Text(text))) = phoenix_time::timer::timeout(
                 Duration::from_secs(5),
                 socket.recv(),
             )
@@ -5048,7 +5048,7 @@ mod tests {
                         state
                             .shared_delay_started
                             .store(true, Ordering::SeqCst);
-                        tokio::time::timeout(
+                        phoenix_time::timer::timeout(
                             Duration::from_secs(30),
                             state.shared_delay_release.notified(),
                         )
@@ -5091,7 +5091,7 @@ mod tests {
                 }
                 if marker.contains("stall") {
                     // test-timing-allow: scripted server stall is the timeout behavior under test
-                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    phoenix_time::timer::sleep(Duration::from_secs(60)).await;
                     continue;
                 }
                 if marker.contains("rate-error") {
@@ -5192,7 +5192,7 @@ mod tests {
             .contains("shared-deadline-fallback")
         {
             // test-timing-allow: paused time proves HTTP fallback gets only remaining budget
-            tokio::time::sleep(Duration::from_secs(60)).await;
+            phoenix_time::timer::sleep(Duration::from_secs(60)).await;
         }
         (
             [("content-type", "text/event-stream")],
@@ -6199,7 +6199,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::mpsc::channel(8);
         let receiver = tokio::spawn(async move {
             let mut text = String::new();
-            while let Some(chunk) = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            while let Some(chunk) = phoenix_time::timer::timeout(Duration::from_secs(5), rx.recv())
                 .await
                 .expect("public replay channel closes before the fixture deadline")
             {
@@ -6347,7 +6347,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn per_frame_timeout_does_not_bound_a_72_minute_logical_attempt() {
-        let logical_dispatch = tokio::time::Instant::now();
+        let logical_dispatch = phoenix_time::timer::Instant::now();
         let request = request_with(&[("incident", MessageRole::User)]);
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel(1);
         let mut websocket = ResponsesStreamAccumulator::new(Instant::now(), &request);
@@ -6362,14 +6362,14 @@ mod tests {
         // 30-second guard while the logical attempt reaches 71.25 minutes.
         for _ in 0..285 {
             let guarded_frame = tokio::spawn(async {
-                tokio::time::timeout(CODEX_WS_FRAME_TIMEOUT, async {
+                phoenix_time::timer::timeout(CODEX_WS_FRAME_TIMEOUT, async {
                     // test-timing-allow: paused Tokio time reproduces recurring frames inside the idle guard
-                    tokio::time::sleep(Duration::from_secs(15)).await;
+                    phoenix_time::timer::sleep(Duration::from_secs(15)).await;
                 })
                 .await
             });
             tokio::task::yield_now().await;
-            tokio::time::advance(Duration::from_secs(15)).await;
+            phoenix_time::timer::advance(Duration::from_secs(15)).await;
             guarded_frame
                 .await
                 .unwrap()
@@ -6384,7 +6384,7 @@ mod tests {
                 .unwrap();
             assert!(!websocket.done);
         }
-        tokio::time::advance(Duration::from_secs(8)).await;
+        phoenix_time::timer::advance(Duration::from_secs(8)).await;
         assert_eq!(logical_dispatch.elapsed(), Duration::from_secs(4_283));
         assert_eq!(
             websocket.telemetry.snapshot(false).generation_event_count,
@@ -6400,7 +6400,7 @@ mod tests {
         // stream snapshot describes only this fallback segment.
         let mut http = ResponsesStreamAccumulator::new(Instant::now(), &request);
         for _ in 0..282 {
-            tokio::time::advance(Duration::from_millis(150)).await;
+            phoenix_time::timer::advance(Duration::from_millis(150)).await;
             http.process_event(
                 "response.reasoning_summary_text.delta",
                 &reasoning,
@@ -6410,7 +6410,7 @@ mod tests {
             .unwrap();
         }
         for _ in 0..5 {
-            tokio::time::advance(Duration::from_millis(150)).await;
+            phoenix_time::timer::advance(Duration::from_millis(150)).await;
             http.process_event(
                 "response.created",
                 &serde_json::json!({"type":"response.created"}).to_string(),
@@ -6419,7 +6419,7 @@ mod tests {
             .await
             .unwrap();
         }
-        tokio::time::advance(Duration::from_millis(3_550)).await;
+        phoenix_time::timer::advance(Duration::from_millis(3_550)).await;
         let terminal = serde_json::json!({
             "type":"response.completed",
             "response":{
@@ -6446,13 +6446,13 @@ mod tests {
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = bool>,
     {
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = phoenix_time::Instant::now() + Duration::from_secs(5);
         loop {
             if ready().await {
                 return;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                phoenix_time::Instant::now() < deadline,
                 "timed out waiting for mock phase: {phase}"
             );
             tokio::task::yield_now().await;
@@ -6488,7 +6488,7 @@ mod tests {
         );
         let task = tokio::spawn(async move {
             Box::pin(crate::service::enforce_attempt_deadline(
-                crate::service::LlmAttemptDeadline::new(Duration::from_secs(10)),
+                crate::service::LlmAttemptDeadline::virtual_time(Duration::from_secs(10)),
                 &request,
                 complete_streaming(
                     &codex_spec(),
@@ -6513,7 +6513,7 @@ mod tests {
         .await;
         assert_eq!(state.connections.load(Ordering::SeqCst), 1);
 
-        tokio::time::advance(Duration::from_secs(8)).await;
+        phoenix_time::timer::advance(Duration::from_secs(8)).await;
         state.shared_delay_release.notify_one();
         wait_for_mock_phase("fresh WebSocket request", || async {
             state.connections.load(Ordering::SeqCst) == 2
@@ -6534,7 +6534,7 @@ mod tests {
         );
         assert!(!task.is_finished());
 
-        tokio::time::advance(Duration::from_secs(2)).await;
+        phoenix_time::timer::advance(Duration::from_secs(2)).await;
         let error = task
             .await
             .unwrap()
@@ -6625,7 +6625,7 @@ mod tests {
                 .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(1), async {
+        phoenix_time::timer::timeout(Duration::from_secs(1), async {
             while state.ws_requests.lock().await.is_empty() {
                 tokio::task::yield_now().await;
             }

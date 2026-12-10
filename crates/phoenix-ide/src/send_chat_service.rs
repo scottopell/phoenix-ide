@@ -1180,7 +1180,7 @@ fn submitted_identity_from_request(req: &SendChatRequest) -> SubmittedDirectTurn
 }
 
 fn now_timestamp() -> Timestamp {
-    let now = chrono::Utc::now().timestamp();
+    let now = phoenix_time::utc_now().timestamp();
     Timestamp(u64::try_from(now).unwrap_or_default())
 }
 
@@ -1952,7 +1952,7 @@ mod tests {
         use phoenix_core::domain::sm_state::{
             ServerOverloadPhase, ServerOverloadRetry, ServerOverloadTarget,
         };
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         let state = |target| crate::db::ConvState::ServerOverloadRetrying {
             retry: ServerOverloadRetry {
                 target,
@@ -2124,7 +2124,7 @@ mod tests {
         .bind(&successor.id)
         .bind(opening_key)
         .bind(handoff)
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(db.pool())
         .await
         .unwrap();

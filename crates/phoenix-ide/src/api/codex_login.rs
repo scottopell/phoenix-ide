@@ -281,7 +281,7 @@ async fn bind_loopback_with_retry(
     // axum graceful shutdown to release the listener after the cancel token
     // fires; capped so a genuine third-party port hog doesn't stall login.
     for attempt in 1..=6u32 {
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
         match LoopbackServer::start(expected_state.to_string()).await {
             Ok(srv) => {
                 tracing::debug!(
@@ -421,7 +421,7 @@ async fn drive_pkce(
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(LoginError::Cancelled),
-            () = tokio::time::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled),
+            () = phoenix_time::timer::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled),
             cb = &mut server.callback_rx => {
                 match cb.map_err(|_| LoginError::Loopback("callback channel closed".into()))? {
                     CallbackPayload::Success { code, state: returned_state } => {
@@ -455,7 +455,7 @@ async fn drive_pkce(
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(LoginError::Cancelled),
-            () = tokio::time::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled),
+            () = phoenix_time::timer::sleep(PKCE_TIMEOUT) => return Err(LoginError::Cancelled),
             manual = manual_rx => {
                 let m = manual.map_err(|_| {
                     LoginError::Loopback("manual code channel closed (no loopback)".into())
@@ -520,7 +520,7 @@ async fn settle_pkce(
 /// eagerly). Idempotent: if the entry has already been swept, this is a no-op.
 fn schedule_pkce_sweep(mgr: Arc<CodexLoginManager>, session_id: String) {
     tokio::spawn(async move {
-        tokio::time::sleep(SETTLED_SESSION_RETENTION).await;
+        phoenix_time::timer::sleep(SETTLED_SESSION_RETENTION).await;
         let mut sessions = mgr.pkce.lock().await;
         sessions.remove(&session_id);
     });
@@ -864,7 +864,7 @@ async fn settle_device(
 /// See [`schedule_pkce_sweep`].
 fn schedule_device_sweep(mgr: Arc<CodexLoginManager>, session_id: String) {
     tokio::spawn(async move {
-        tokio::time::sleep(SETTLED_SESSION_RETENTION).await;
+        phoenix_time::timer::sleep(SETTLED_SESSION_RETENTION).await;
         let mut sessions = mgr.device.lock().await;
         sessions.remove(&session_id);
     });
@@ -1265,7 +1265,7 @@ mod tests {
     ) -> Arc<codex_credential::CodexCredential> {
         use base64::Engine as _;
         let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
-        let exp = chrono::Utc::now().timestamp() + 3600;
+        let exp = phoenix_time::utc_now().timestamp() + 3600;
         let jwt = format!(
             "{}.{}.",
             encode(br#"{"alg":"none"}"#),
@@ -1301,7 +1301,7 @@ mod tests {
         assert!(!built.load(std::sync::atomic::Ordering::SeqCst));
     }
     use phoenix_llm::codex_login::{finalize_login, DeviceCode, LoginError, TokenResponse};
-    use std::time::Instant;
+    use phoenix_time::Instant;
 
     #[test]
     fn extract_manual_callback_parses_full_redirect_url() {

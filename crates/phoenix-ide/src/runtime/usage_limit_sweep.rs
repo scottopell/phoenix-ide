@@ -39,9 +39,9 @@ const SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 /// clears correctly: `determine_resume_state` restores the usage-limit Error on
 /// recreate so the `DismissError` below applies.)
 pub async fn run(runtime: Arc<RuntimeManager>) {
-    let mut ticker = tokio::time::interval(SWEEP_INTERVAL);
+    let mut ticker = phoenix_time::timer::interval(SWEEP_INTERVAL);
     // A slow scan must not let ticks pile up into a burst afterwards.
-    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    ticker.set_missed_tick_behavior(phoenix_time::timer::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         sweep_once(&runtime).await;
@@ -62,7 +62,7 @@ async fn sweep_once(runtime: &Arc<RuntimeManager>) {
         }
     };
 
-    let now = Utc::now();
+    let now = phoenix_time::utc_now();
     let mut cleared = 0usize;
     for (conv_id, state) in convs {
         // The SQL narrows to usage-limit errors; this applies the time gate.

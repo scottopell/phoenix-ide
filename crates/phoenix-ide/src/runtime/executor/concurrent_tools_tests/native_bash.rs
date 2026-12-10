@@ -232,7 +232,7 @@ async fn registered_bash_fast_sibling_finishes_before_held_foreground_call() {
 
     // Capture observations without asserting until after release: the old
     // serial implementation must also release its held native child on failure.
-    let before_release = tokio::time::timeout(
+    let before_release = phoenix_time::timer::timeout(
         GUARD,
         observe_native_overlap(
             &mut held_started,
@@ -245,14 +245,14 @@ async fn registered_bash_fast_sibling_finishes_before_held_foreground_call() {
     .await;
 
     release_held.write_all(b"release\n").await.unwrap();
-    let idle = tokio::time::timeout(
+    let idle = phoenix_time::timer::timeout(
         GUARD,
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .map(|result| result.map(|_| ()));
     let _ = events.send(Event::Shutdown).await;
-    let stopped = tokio::time::timeout(GUARD, &mut actor).await;
+    let stopped = phoenix_time::timer::timeout(GUARD, &mut actor).await;
     if stopped.is_err() {
         actor.abort();
     }

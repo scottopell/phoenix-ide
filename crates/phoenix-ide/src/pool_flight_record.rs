@@ -4,15 +4,14 @@
 //! watches and reports, the other only writes the fatal record.
 
 use crate::db::Database;
-use chrono::Utc;
 use phoenix_db::{ConnectionHolder, PoolWindow, PROBE};
+use phoenix_time::{Duration, Instant, SystemTime};
 use serde::Serialize;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
 
 mod policy;
 use policy::{Policy, Thresholds, Trigger};
@@ -115,7 +114,7 @@ fn record(
         version: 1,
         trigger,
         boundary,
-        written_at: Utc::now().to_rfc3339(),
+        written_at: phoenix_time::utc_now().to_rfc3339(),
         pid: std::process::id(),
         uptime_ms: pulse.now(),
         pool_max: db.pool().options().get_max_connections(),
@@ -339,7 +338,7 @@ fn begin(db: &Database, data_dir: &Path, thresholds: Thresholds) -> std::io::Res
     tokio::spawn(async move {
         loop {
             beat.beat.store(beat.now(), Ordering::Relaxed);
-            tokio::time::sleep(TICK).await;
+            phoenix_time::timer::sleep(TICK).await;
         }
     });
     let (probe, pool) = (Arc::clone(&pulse), db.pool().clone());
@@ -348,7 +347,7 @@ fn begin(db: &Database, data_dir: &Path, thresholds: Thresholds) -> std::io::Res
             probe.probe_since.store(probe.now(), Ordering::Relaxed);
             drop(pool.acquire().await);
             probe.probe_since.store(0, Ordering::Relaxed);
-            tokio::time::sleep(PROBE_EVERY).await;
+            phoenix_time::timer::sleep(PROBE_EVERY).await;
         }
     }));
     Ok(Watch {

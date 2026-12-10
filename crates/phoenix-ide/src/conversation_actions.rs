@@ -1538,7 +1538,7 @@ default = ["alpha", "beta"]
             .await
         });
         entered_rx.await.unwrap();
-        let write = tokio::time::timeout(
+        let write = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(10),
             db.set_default_llm_language(LlmLanguage::Caveman),
         )

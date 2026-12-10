@@ -7,10 +7,10 @@
 //! `Authorization: Bearer <password>`. When `PHOENIX_PASSWORD` is unset, owner
 //! auth is bypassed and every federation surface refuses.
 
+use phoenix_time::{Duration, Instant};
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 
 use axum::{
     body::Body,

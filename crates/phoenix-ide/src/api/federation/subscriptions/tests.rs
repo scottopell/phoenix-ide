@@ -447,7 +447,7 @@ async fn dropping_sync_owner_aborts_in_flight_work_instead_of_detaching_it() {
     let (sync, held) = held_sync_task().await;
     drop(sync);
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), held)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), held)
             .await
             .unwrap()
             .is_err()
@@ -461,7 +461,7 @@ async fn closed_runtime_authority_aborts_retained_work_and_does_not_launch_a_new
     state.runtime.begin_process_shutdown();
     sync.sync_pass(&state.runtime).await;
     assert!(
-        tokio::time::timeout(std::time::Duration::from_secs(1), held)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), held)
             .await
             .unwrap()
             .is_err()

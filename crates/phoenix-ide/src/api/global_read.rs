@@ -3057,7 +3057,7 @@ mod previous_transcripts_tests {
         .await
         .unwrap();
         sqlx::query("INSERT INTO conversations (id, product_conversation_id, slug, user_initiated, runtime_role, state_updated_at, created_at, updated_at, work_scope_id) VALUES ('prev-current', ?1, 'current', 1, 'user', ?2, ?2, ?2, ?3)")
-            .bind(product.as_str()).bind(chrono::Utc::now().to_rfc3339())
+            .bind(product.as_str()).bind(phoenix_time::utc_now().to_rfc3339())
             .bind(root.attached_work_scope_id.as_ref().map(phoenix_core::work_scope::WorkScopeId::as_str))
             .execute(&mut *tx).await.unwrap();
         sqlx::query("DELETE FROM product_continuation_reservations WHERE predecessor_conversation_id = 'prev-root'").execute(&mut *tx).await.unwrap();
@@ -4182,7 +4182,7 @@ mod tests {
             },
             message_type: phoenix_core::domain::db_schema::MessageType::User,
             origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
             snippet: "message body".to_string(),
             score: 0.0,
             transcript_generation: 0,
@@ -4234,7 +4234,7 @@ mod tests {
                 char_range: None,
             },
             message_type: crate::db::MessageType::User,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
             snippet: "evidence".to_string(),
             origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
             score: 0.0,
@@ -4267,7 +4267,7 @@ mod tests {
             content: phoenix_core::domain::db_schema::MessageContent::User(content),
             display_data: None,
             usage_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         let rendered = render_full_message_text(&message);
@@ -5149,7 +5149,7 @@ mod tests {
              ) VALUES (?1, 'work', 'active', 'unowned_cwd', '/server/current', ?2, ?2)",
         )
         .bind(current_scope_id.as_str())
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(db.pool())
         .await
         .unwrap();

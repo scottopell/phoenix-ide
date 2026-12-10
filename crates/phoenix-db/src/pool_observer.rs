@@ -6,10 +6,10 @@
 //! symbols or waits. Operations are static labels, so no SQL, parameter or row
 //! data can be recorded.
 
+use phoenix_time::{Duration, Instant};
 use sqlx::sqlite::{SqliteConnection, SqlitePoolOptions};
 use std::future::Future;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
 
 /// The serving pool's size, which is what bounds the storage below.
 pub const MAX_CONNECTIONS: usize = 10;

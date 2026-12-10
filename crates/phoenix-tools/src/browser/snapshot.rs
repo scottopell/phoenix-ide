@@ -70,10 +70,13 @@ impl BrowserSnapshotTool {
             Err(error) => return ToolOutput::error(format!("Failed to get browser: {error}")),
         };
         let mut session = session.write().await;
-        session.last_activity = std::time::Instant::now();
-        let result =
-            tokio::time::timeout(timeout, session.accessibility_snapshot(input.interactive)).await;
-        session.last_activity = std::time::Instant::now();
+        session.last_activity = phoenix_time::Instant::now();
+        let result = phoenix_time::timer::timeout(
+            timeout,
+            session.accessibility_snapshot(input.interactive),
+        )
+        .await;
+        session.last_activity = phoenix_time::Instant::now();
         match result {
             Ok(Ok(output)) if output.len() <= 4096 => ToolOutput::success(output),
             Ok(Ok(output)) => {

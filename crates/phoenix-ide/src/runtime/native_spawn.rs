@@ -1,5 +1,4 @@
 use super::{AdmittedOperation, RuntimeManager, SubAgentAdmissionResponse};
-use chrono::Utc;
 use std::sync::{Arc, Mutex};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -266,7 +265,7 @@ impl RuntimeManager {
         let authority = lifecycle.arm_write(owner);
         let result = self
             .db
-            .close_live_unactivated_sub_agent_batch(batch, Utc::now())
+            .close_live_unactivated_sub_agent_batch(batch, phoenix_time::utc_now())
             .await;
         let evidence = match result {
             phoenix_db::workflow::LocalAuthorityResult::DurableFactEstablished(Ok(terminals)) => {

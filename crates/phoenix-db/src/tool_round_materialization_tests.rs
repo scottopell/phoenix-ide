@@ -89,7 +89,7 @@ async fn restart_acknowledges_only_matching_durable_child_terminal_calls() {
         .await
         .unwrap();
         if let Some((cause, state)) = terminal {
-            let now = Utc::now();
+            let now = phoenix_time::utc_now();
             db.update_child_state_and_record_sub_agent_terminal(child, state, now, *cause, now)
                 .await
                 .established()
@@ -633,7 +633,7 @@ async fn scoped_materialization_ignores_unselected_malformed_buffers() {
         .unwrap();
     let selected = std::collections::HashSet::from(["selected".to_owned()]);
     assert_eq!(
-        db.materialize_in_flight_tool_rounds(&Utc::now(), Some(&selected))
+        db.materialize_in_flight_tool_rounds(&phoenix_time::utc_now(), Some(&selected))
             .await
             .unwrap(),
         selected
@@ -798,7 +798,7 @@ fn restart_preserves_ordinary_skill_body() {
     let (_, rows) = build_materialized_tool_round(
         "ordinary-conversation",
         1,
-        &Utc::now(),
+        &phoenix_time::utc_now(),
         &assistant(&[("ordinary", "skill")]),
         &[ToolResult::success(
             "ordinary".into(),

@@ -117,7 +117,7 @@ async fn issue_native_spawn(
     let mut admitted = request.control.subscribe_batch_admitted();
     let manager = Arc::clone(manager);
     let task = tokio::spawn(async move { manager.handle_spawn_request(request).await });
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         admitted.wait_for(|admitted| *admitted),
     )
@@ -212,11 +212,11 @@ async fn native_full_submission_stays_owned_and_cancels_in_the_real_loop() {
     let event_tx = runtime.event_tx.clone();
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
-    tokio::time::timeout(Duration::from_secs(60), observed)
+    phoenix_time::timer::timeout(Duration::from_secs(60), observed)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     event_tx
         .send(Event::UserCancel {
             reason: None,
@@ -224,11 +224,11 @@ async fn native_full_submission_stays_owned_and_cancels_in_the_real_loop() {
         })
         .await
         .unwrap();
-    let interrupted = tokio::time::timeout(Duration::from_millis(100), control.cancelled())
+    let interrupted = phoenix_time::timer::timeout(Duration::from_millis(100), control.cancelled())
         .await
         .is_ok();
-    tokio::time::resume();
-    let settled_before_capacity = tokio::time::timeout(
+    phoenix_time::timer::resume();
+    let settled_before_capacity = phoenix_time::timer::timeout(
         Duration::from_secs(60),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
@@ -276,7 +276,7 @@ async fn native_parent_write_owner_loss_or_cutoff_cannot_claim_unissued_batch() 
         barrier.wait().await;
         let held_connection = manager.db().pool().acquire().await.unwrap();
         barrier.wait().await;
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(60),
             issued.wait_for(|issued| *issued == Some(true)),
         )
@@ -570,10 +570,10 @@ async fn native_run_loop_accepts_cancellation_while_admission_response_is_outsta
         .await
         .unwrap();
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
-    tokio::time::timeout(Duration::from_secs(60), control.cancelled())
+    phoenix_time::timer::timeout(Duration::from_secs(60), control.cancelled())
         .await
         .expect("native cancellation disposition was signalled");
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         state_rx.wait_for(|state| matches!(state, ConvState::Idle)),
     )
@@ -830,7 +830,7 @@ async fn native_queued_before_consumer_cancellation_cutoff_is_not_sqlite_uncerta
         control.is_closed(),
         "revocation permanently closes admission for this exact native command"
     );
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         issue_attempt.wait_for(|issued| *issued == Some(false)),
     )
@@ -1306,7 +1306,7 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
             SubAgentOutcome::BudgetExhausted { report: None },
         )
     };
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let next_sequence = db.get_last_sequence_id(&child_id).await.unwrap() + 1;
     assert!(matches!(
         db.record_sub_agent_terminal_with_receipt(
@@ -1440,13 +1440,13 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
         Some(spawning_parent_id.as_str())
     );
     if matches!(ending, ContinuationTestEnding::CancellationCutoff) {
-        tokio::time::timeout(Duration::from_secs(20), llm.cutoff_model_started.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(20), llm.cutoff_model_started.notified())
             .await
             .unwrap();
         assert_continuation_cutoff_joins_controller(&mut parent_runtime, &db, &run_id).await;
         return;
     }
-    let terminal = tokio::time::timeout(Duration::from_secs(20), outcomes.recv())
+    let terminal = phoenix_time::timer::timeout(Duration::from_secs(20), outcomes.recv())
         .await
         .unwrap()
         .unwrap();
@@ -1546,7 +1546,7 @@ async fn assert_continuation_cutoff_joins_controller(
         assert!(!db.sub_agent_terminal_is_accepted(run_id).await.unwrap());
         drop(lease);
     };
-    tokio::time::timeout(Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(Duration::from_secs(10), async {
         tokio::join!(
             parent.settle_continuation_cancellation_cutoff(run_id.to_owned()),
             observe_closed_controller

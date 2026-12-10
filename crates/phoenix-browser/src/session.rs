@@ -15,6 +15,7 @@ use chromiumoxide::{
     Page,
 };
 use futures::StreamExt;
+use phoenix_time::{Duration, Instant};
 use serde::{Serialize, Serializer};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -22,7 +23,6 @@ use std::sync::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex as StdMutex,
 };
-use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
@@ -377,7 +377,7 @@ async fn init_phase<T>(
     timeout: Duration,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T, BrowserError> {
-    tokio::time::timeout(timeout, future)
+    phoenix_time::timer::timeout(timeout, future)
         .await
         .map_err(|_| BrowserError::InitPhaseTimeout { phase, timeout })
 }
@@ -1294,7 +1294,7 @@ impl BrowserSession {
             }
         }
 
-        let graceful = tokio::time::timeout(SESSION_INIT_TIMEOUT, async {
+        let graceful = phoenix_time::timer::timeout(SESSION_INIT_TIMEOUT, async {
             self.browser
                 .close()
                 .await
@@ -1317,7 +1317,7 @@ impl BrowserSession {
                 }
                 Ok(Ok(())) => unreachable!(),
             }
-            match tokio::time::timeout(SESSION_INIT_TIMEOUT, self.browser.kill()).await {
+            match phoenix_time::timer::timeout(SESSION_INIT_TIMEOUT, self.browser.kill()).await {
                 Ok(Some(Err(error))) => {
                     return Err(BrowserTerminationError::KillFailed(error.to_string()));
                 }
@@ -1577,7 +1577,7 @@ struct BrowserRetirementOriginalIdentity {
     captured_slots: Vec<CapturedRetirementInstance>,
     generation: BrowserRetirementGeneration,
     had_entries: bool,
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
 }
 
 #[must_use = "retirement remains fenced until exact completion or explicit rollback"]
@@ -1593,7 +1593,7 @@ pub struct BrowserRetirementPermit {
 
 impl BrowserRetirementPermit {
     #[must_use]
-    pub fn deadline(&self) -> tokio::time::Instant {
+    pub fn deadline(&self) -> phoenix_time::timer::Instant {
         self.original.deadline
     }
 }
@@ -1876,7 +1876,7 @@ pub struct BrowserPreparedRetirement {
     current_kill: Arc<StdMutex<Option<Arc<KillAttempt>>>>,
     teardown_failed: Arc<AtomicBool>,
     audience: BrowserSessionAudience,
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
     selection: PreparedRetirementSelection,
 }
 
@@ -1895,7 +1895,7 @@ impl BrowserPreparedRetirement {
         let (gate, guards) = match self.selection {
             PreparedRetirementSelection::Existing(existing) => {
                 existing.custody_group.retain(custody);
-                return match tokio::time::timeout_at(
+                return match phoenix_time::timer::timeout_at(
                     self.deadline,
                     self.manager.wait_for_kill_completion(existing.attempt),
                 )
@@ -1912,7 +1912,7 @@ impl BrowserPreparedRetirement {
             }
             PreparedRetirementSelection::New { gate, launch } => (gate, launch),
         };
-        if tokio::time::Instant::now() >= self.deadline {
+        if phoenix_time::timer::Instant::now() >= self.deadline {
             drop((gate, guards));
             return BrowserRetirementOutcome::Residual {
                 reason: "browser retirement deadline elapsed".into(),
@@ -1974,7 +1974,7 @@ impl BrowserPreparedRetirement {
             attempt_task.complete(Ok(()));
             Ok::<(), BrowserError>(())
         });
-        match tokio::time::timeout_at(self.deadline, task).await {
+        match phoenix_time::timer::timeout_at(self.deadline, task).await {
             Ok(Ok(Ok(()))) => BrowserRetirementOutcome::Retired,
             Ok(Ok(Err(error))) => BrowserRetirementOutcome::Residual {
                 reason: error.to_string(),
@@ -2073,7 +2073,7 @@ impl BrowserSessionManager {
         let manager_weak = Arc::downgrade(&manager);
         tokio::spawn(async move {
             loop {
-                tokio::time::sleep(CLEANUP_INTERVAL).await;
+                phoenix_time::timer::sleep(CLEANUP_INTERVAL).await;
                 // Try to upgrade weak reference - if manager is dropped, exit loop
                 if let Some(manager) = manager_weak.upgrade() {
                     manager.cleanup_idle_sessions().await;
@@ -2890,7 +2890,7 @@ impl BrowserSessionManager {
         self: &Arc<Self>,
         permit: &BrowserRetirementPermit,
         expected: &BrowserSessionInstanceIdentity,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
     ) -> Result<BrowserPreparedRetirement, String> {
         if !self.permit_is_authentic(permit) || deadline > permit.original.deadline {
             return Err("browser retirement permit is invalid or deadline was extended".into());
@@ -2906,7 +2906,7 @@ impl BrowserSessionManager {
         let effective_deadline = deadline.min(permit.original.deadline);
         let slot = captured.slot.clone();
         let (scope, current_kill, teardown_failed, audience, existing_attempt) = {
-            let state = tokio::time::timeout_at(effective_deadline, self.state.read())
+            let state = phoenix_time::timer::timeout_at(effective_deadline, self.state.read())
                 .await
                 .map_err(|_| "browser retirement deadline elapsed".to_string())?;
             let key = Self::permit_fence_key(permit);
@@ -2986,18 +2986,19 @@ impl BrowserSessionManager {
         permit: &BrowserRetirementPermit,
         expected: &BrowserSessionInstanceIdentity,
         slot: &CapturedLaunchSlot,
-        effective_deadline: tokio::time::Instant,
+        effective_deadline: phoenix_time::timer::Instant,
     ) -> Result<PreparedRetirementSelection, String> {
         // Acquire the exact captured launch and revalidate after waiting for the gate.
-        let gate = tokio::time::timeout_at(
+        let gate = phoenix_time::timer::timeout_at(
             effective_deadline,
             slot.0.retirement_gate.clone().lock_owned(),
         )
         .await
         .map_err(|_| "browser retirement gate wait timed out".to_string())?;
-        let launch_result = tokio::time::timeout_at(effective_deadline, slot.0.lock_for_teardown())
-            .await
-            .map_err(|_| "browser launch slot wait timed out".to_string())?;
+        let launch_result =
+            phoenix_time::timer::timeout_at(effective_deadline, slot.0.lock_for_teardown())
+                .await
+                .map_err(|_| "browser launch slot wait timed out".to_string())?;
         let launch = launch_slot::PreparedLaunchGuards {
             state: launch_result.0,
             ready_session: launch_result.1,
@@ -3009,7 +3010,7 @@ impl BrowserSessionManager {
             return Err("captured durable launch identity changed".into());
         }
         {
-            let state = tokio::time::timeout_at(effective_deadline, self.state.read())
+            let state = phoenix_time::timer::timeout_at(effective_deadline, self.state.read())
                 .await
                 .map_err(|_| "browser registry validation timed out".to_string())?;
             let key = Self::permit_fence_key(permit);
@@ -3049,7 +3050,7 @@ impl BrowserSessionManager {
     pub async fn begin_retirement(&self, work_scope: &ResourceScopeKey) -> BrowserRetirementPermit {
         self.begin_retirement_with_deadline(
             work_scope,
-            tokio::time::Instant::now() + Duration::from_secs(30),
+            phoenix_time::timer::Instant::now() + Duration::from_secs(30),
         )
         .await
     }
@@ -3057,7 +3058,7 @@ impl BrowserSessionManager {
     pub async fn begin_retirement_with_deadline(
         &self,
         work_scope: &ResourceScopeKey,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
     ) -> BrowserRetirementPermit {
         let (generation, current): (BrowserRetirementGeneration, Vec<BrowserRetirementSession>) = {
             let mut state = self.state.write().await;
@@ -3127,7 +3128,7 @@ impl BrowserSessionManager {
         self.begin_retirement_for_actor_with_deadline(
             work_scope,
             actor,
-            tokio::time::Instant::now() + Duration::from_secs(30),
+            phoenix_time::timer::Instant::now() + Duration::from_secs(30),
         )
         .await
     }
@@ -3136,7 +3137,7 @@ impl BrowserSessionManager {
         &self,
         work_scope: &ResourceScopeKey,
         actor: &EffectiveResourceAccess,
-        deadline: tokio::time::Instant,
+        deadline: phoenix_time::timer::Instant,
     ) -> BrowserRetirementPermit {
         let actor_key = session_key(work_scope, actor);
         let (generation, current): (
@@ -4180,8 +4181,8 @@ mod lifecycle_hook_tests {
     use phoenix_core::work_scope::{
         EffectiveResourceAccess, ResourceAuthority, ResourceScopeKey, WorkScopeId,
     };
+    use phoenix_time::Instant;
     use std::sync::Arc;
-    use std::time::Instant;
     use tokio::sync::RwLock;
 
     fn install_sink() -> (
@@ -4454,7 +4455,7 @@ mod lifecycle_hook_tests {
             let manager = Arc::clone(&manager);
             tokio::spawn(async move { manager.reopen_after_permit(stale).await })
         };
-        tokio::time::timeout(std::time::Duration::from_secs(1), entered.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), entered.notified())
             .await
             .expect("stale reopen reached the deterministic barrier");
 
@@ -4628,7 +4629,7 @@ mod lifecycle_hook_tests {
             0,
             "kill Chrome root"
         );
-        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
             while first
                 .write()
                 .await

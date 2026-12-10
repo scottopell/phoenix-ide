@@ -6,8 +6,8 @@
 //! See `specs/terminal/design.md §Command Tracker` and `terminal.allium` for
 //! the authoritative behavioural contract.
 
+use phoenix_time::SystemTime;
 use std::collections::VecDeque;
-use std::time::SystemTime;
 
 use vte::{Params, Perform};
 

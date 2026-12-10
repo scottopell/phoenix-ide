@@ -5,12 +5,12 @@
 //! further signaling, or cleanup. Drop closes the fd only; it NEVER resumes a process.
 //! No ordinary signaling wrapper is routed through this API.
 
+use phoenix_time::timer::Instant;
 #[cfg(target_os = "linux")]
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 use std::{io, sync::Arc};
 #[cfg(target_os = "linux")]
 use tokio::sync::OwnedRwLockReadGuard;
-use tokio::time::Instant;
 
 use super::Handle;
 #[cfg(target_os = "linux")]
@@ -104,9 +104,10 @@ impl Handle {
             if Instant::now() >= deadline {
                 return Err(NativeBashSignalError::Expired);
             }
-            let guard = tokio::time::timeout_at(deadline, Arc::clone(&self.state).read_owned())
-                .await
-                .map_err(|_| NativeBashSignalError::Expired)?;
+            let guard =
+                phoenix_time::timer::timeout_at(deadline, Arc::clone(&self.state).read_owned())
+                    .await
+                    .map_err(|_| NativeBashSignalError::Expired)?;
             if Instant::now() >= deadline {
                 return Err(NativeBashSignalError::Expired);
             }
@@ -282,7 +283,7 @@ impl NativeBashSignal {
                     self.phase = Phase::StopObserved;
                     return Ok(());
                 }
-                tokio::time::sleep_until(std::cmp::min(
+                phoenix_time::timer::sleep_until(std::cmp::min(
                     self.deadline,
                     Instant::now() + std::time::Duration::from_millis(10),
                 ))
@@ -501,7 +502,7 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut owner = handle.prepare_native_leaf(deadline).await.unwrap().unwrap();
         owner.try_request_stop().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), owner.observe_stopped())
+        phoenix_time::timer::timeout(Duration::from_secs(5), owner.observe_stopped())
             .await
             .expect("stop observation remains live")
             .unwrap();
@@ -530,14 +531,14 @@ mod tests {
     #[tokio::test]
     async fn group_kill_requires_explicit_resume_before_state_pin_release() {
         use super::super::{FinalCause, TOMBSTONE_TAIL_LINES};
-        use std::time::{Duration, SystemTime};
+        use phoenix_time::{Duration, SystemTime};
 
         let mut child = stopped_sleep_child();
         let handle = child_handle(&child);
         let deadline = Instant::now() + Duration::from_secs(10);
         let mut owner = handle.prepare_native_leaf(deadline).await.unwrap().unwrap();
         owner.try_request_stop().unwrap();
-        tokio::time::timeout(Duration::from_secs(5), owner.observe_stopped())
+        phoenix_time::timer::timeout(Duration::from_secs(5), owner.observe_stopped())
             .await
             .expect("stop observation remains live")
             .unwrap();
@@ -569,11 +570,13 @@ mod tests {
         // Group SIGKILL can make exact-leader SIGCONT return ESRCH; that is accepted.
         owner.resume_after_writer_release().unwrap();
         owner.release_state_pin_after_writer_release().unwrap();
-        assert!(tokio::time::timeout(Duration::from_secs(5), transition)
-            .await
-            .expect("terminal transition unblocked by state-pin release"));
+        assert!(
+            phoenix_time::timer::timeout(Duration::from_secs(5), transition)
+                .await
+                .expect("terminal transition unblocked by state-pin release")
+        );
         // Direct-child wait is the test's reap boundary; no runtime/source authority is implied.
-        tokio::time::timeout(Duration::from_secs(5), child.wait())
+        phoenix_time::timer::timeout(Duration::from_secs(5), child.wait())
             .await
             .expect("group-killed child reaps")
             .unwrap();

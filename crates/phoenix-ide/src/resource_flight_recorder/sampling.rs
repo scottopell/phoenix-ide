@@ -7,7 +7,7 @@ use std::time::Duration;
 const CADENCE: Duration = Duration::from_secs(60);
 
 fn unix_ms() -> Option<u64> {
-    u64::try_from(chrono::Utc::now().timestamp_millis()).ok()
+    u64::try_from(phoenix_time::utc_now().timestamp_millis()).ok()
 }
 
 fn unavailable(phase: Phase) -> Sample {
@@ -123,7 +123,7 @@ fn stopped(handle: &Handle) -> bool {
 }
 
 async fn next_attempt(handle: &Handle) -> bool {
-    tokio::time::sleep(CADENCE).await;
+    phoenix_time::timer::sleep(CADENCE).await;
     !stopped(handle)
 }
 
@@ -307,11 +307,11 @@ mod tests {
             tokio::select! {
                 biased;
                 _ = &mut next => panic!("sampling started before cadence"),
-                () = tokio::time::sleep(Duration::from_secs(59)) => {}
+                () = phoenix_time::timer::sleep(Duration::from_secs(59)) => {}
             }
-            tokio::time::advance(Duration::from_secs(1)).await;
+            phoenix_time::timer::advance(Duration::from_secs(1)).await;
             assert!(next.await);
-            tokio::time::advance(Duration::from_secs(300)).await;
+            phoenix_time::timer::advance(Duration::from_secs(300)).await;
         }
     }
 

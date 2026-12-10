@@ -294,7 +294,7 @@ async fn cancelled_remote_preference_request_keeps_source_admission_and_authorit
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), received_rx)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), received_rx)
         .await
         .expect("peer must receive the bounded request")
         .unwrap();
@@ -314,11 +314,11 @@ async fn cancelled_remote_preference_request_keeps_source_admission_and_authorit
     ));
 
     release_tx.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), server)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), server)
         .await
         .expect("peer must finish responding")
         .unwrap();
-    let _guard = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+    let _guard = phoenix_time::timer::timeout(std::time::Duration::from_secs(10), admission)
         .await
         .expect("source admission must resume after peer settlement");
 }

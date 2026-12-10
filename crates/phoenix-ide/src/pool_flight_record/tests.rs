@@ -43,7 +43,7 @@ fn await_file(directory: &Path, name: &str) -> String {
         }
         assert!(Instant::now() < until, "no record at {path:?}");
         // test-timing-allow: polls a file from outside the runtime under test
-        std::thread::sleep(Duration::from_millis(50));
+        phoenix_time::sleep_blocking(Duration::from_millis(50));
     }
 }
 
@@ -95,7 +95,7 @@ fn a_blocked_runtime_is_recorded_while_it_is_blocked() {
         let db = database(directory.path()).await;
         let _watch = begin(&db, directory.path(), QUICK).unwrap();
         // test-timing-allow: the heartbeat must run before the runtime is blocked
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(100)).await;
         // Blocks the only thread that could run async work.
         await_file(directory.path(), "record.0.json")
     });
@@ -123,7 +123,7 @@ fn a_fatal_stop_is_written_while_the_watcher_is_stuck_and_the_runtime_blocked() 
         let watch = begin(&db, directory.path(), QUICK).unwrap();
         // Long enough for the watcher to start the write that never returns.
         // test-timing-allow: blocking the runtime past its threshold is the trigger
-        std::thread::sleep(QUICK.stalled_runtime * 2);
+        phoenix_time::sleep_blocking(QUICK.stalled_runtime * 2);
         watch.fatal_stop("test_boundary");
         // Owners let go right after the fence closes; the record must not care.
         drop(held);
@@ -224,7 +224,7 @@ async fn a_restart_continues_after_the_newest_file_whatever_the_clock_did() {
         .write(true)
         .open(target.join("record.0.json"))
         .unwrap()
-        .set_modified(std::time::SystemTime::now() + Duration::from_secs(3_600))
+        .set_modified(phoenix_time::SystemTime::now() + Duration::from_secs(3_600))
         .unwrap();
     for written in 1..FILES * 2 + 3 {
         let mut files = Files::new(&target, "record");
@@ -250,7 +250,7 @@ async fn a_dropped_watch_lets_go_of_the_database() {
     let pulse = Arc::downgrade(&watch.pulse);
     db.pool().close().await;
     drop(watch);
-    tokio::time::timeout(Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(Duration::from_secs(10), async {
         // The heartbeat task is the only owner that may remain.
         while pulse.strong_count() > 1 {
             tokio::task::yield_now().await;

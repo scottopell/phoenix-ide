@@ -42,8 +42,8 @@ pub fn parse_duration(s: &str) -> Option<Duration> {
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(15);
 
-fn checked_deadline(timeout: Duration) -> Option<std::time::Instant> {
-    std::time::Instant::now().checked_add(timeout)
+fn checked_deadline(timeout: Duration) -> Option<phoenix_time::Instant> {
+    phoenix_time::Instant::now().checked_add(timeout)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -76,7 +76,7 @@ async fn operation_phase<T>(
     timeout: Duration,
     future: impl std::future::Future<Output = T>,
 ) -> Result<T, String> {
-    tokio::time::timeout(timeout, future)
+    phoenix_time::timer::timeout(timeout, future)
         .await
         .map_err(|_| format!("Browser {phase} timed out after {timeout:?}"))
 }
@@ -158,7 +158,7 @@ impl BrowserNavigateTool {
         };
 
         let mut guard = session.write().await;
-        guard.last_activity = std::time::Instant::now();
+        guard.last_activity = phoenix_time::Instant::now();
 
         if let Err(error) = guard.ensure_touch_idle() {
             return ToolOutput::error(format!("Navigation refused: {error}"));
@@ -455,7 +455,7 @@ impl BrowserEvalTool {
             .await
             .map_err(|error| format!("Failed to get browser: {error}"))?;
         let mut guard = session.write().await;
-        guard.last_activity = std::time::Instant::now();
+        guard.last_activity = phoenix_time::Instant::now();
         let params = EvaluateParams::builder()
             .expression(&input.expression)
             .await_promise(input.r#await)
@@ -653,17 +653,17 @@ impl BrowserTakeScreenshotTool {
         };
 
         let mut guard = session.write().await;
-        guard.last_activity = std::time::Instant::now();
+        guard.last_activity = phoenix_time::Instant::now();
 
         // Take screenshot with timeout
         let result = if let Some(selector) = &input.selector {
             // Element screenshot
             let element_result =
-                tokio::time::timeout(timeout, guard.page.find_element(selector)).await;
+                phoenix_time::timer::timeout(timeout, guard.page.find_element(selector)).await;
 
             match element_result {
                 Ok(Ok(element)) => {
-                    match tokio::time::timeout(
+                    match phoenix_time::timer::timeout(
                         timeout,
                         element.screenshot(CaptureScreenshotFormat::Png),
                     )
@@ -680,7 +680,7 @@ impl BrowserTakeScreenshotTool {
         } else {
             // Full page screenshot
             let params = ScreenshotParams::builder().build();
-            tokio::time::timeout(timeout, guard.page.screenshot(params)).await
+            phoenix_time::timer::timeout(timeout, guard.page.screenshot(params)).await
         };
 
         match result {
@@ -983,7 +983,7 @@ impl BrowserResizeTool {
         };
 
         let mut guard = session.write().await;
-        guard.last_activity = std::time::Instant::now();
+        guard.last_activity = phoenix_time::Instant::now();
 
         let result = operation_phase(
             BrowserOperationPhase::Resize,
@@ -1109,7 +1109,7 @@ impl BrowserWaitForSelectorTool {
         };
 
         let poll_interval = Duration::from_millis(100);
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
 
         loop {
             // Check if element exists/is visible
@@ -1165,7 +1165,7 @@ impl BrowserWaitForSelectorTool {
             }
 
             // Wait before next poll
-            tokio::time::sleep(poll_interval).await;
+            phoenix_time::timer::sleep(poll_interval).await;
         }
     }
 }
@@ -1256,12 +1256,13 @@ impl BrowserClickTool {
         };
 
         let mut guard = session.write().await;
-        guard.last_activity = std::time::Instant::now();
+        guard.last_activity = phoenix_time::Instant::now();
         let selector = match &input.target {
             BrowserTarget::Selector(selector) => selector,
             BrowserTarget::Reference(reference) => {
-                let result = tokio::time::timeout(timeout, guard.click_reference(reference)).await;
-                guard.last_activity = std::time::Instant::now();
+                let result =
+                    phoenix_time::timer::timeout(timeout, guard.click_reference(reference)).await;
+                guard.last_activity = phoenix_time::Instant::now();
                 return match result {
                     Ok(Ok(())) => ToolOutput::success(format!("Clicked {reference}")),
                     Ok(Err(error)) => ToolOutput::error(error.to_string()),
@@ -1280,7 +1281,7 @@ impl BrowserClickTool {
                 serde_json::to_string(selector).unwrap()
             );
             let poll_interval = Duration::from_millis(100);
-            let start = std::time::Instant::now();
+            let start = phoenix_time::Instant::now();
 
             loop {
                 match operation_phase(
@@ -1305,7 +1306,7 @@ impl BrowserClickTool {
                 if start.elapsed() >= timeout {
                     return ToolOutput::error(format!("Timeout waiting for element '{selector}'"));
                 }
-                tokio::time::sleep(poll_interval).await;
+                phoenix_time::timer::sleep(poll_interval).await;
             }
         }
 
@@ -1348,12 +1349,12 @@ pub struct BrowserTypeTool;
 async fn focus_element_until(
     page: &chromiumoxide::Page,
     selector: &str,
-    deadline: std::time::Instant,
+    deadline: phoenix_time::Instant,
 ) -> Result<chromiumoxide::element::Element, String> {
     let selector_json = serde_json::to_string(selector).unwrap();
     match operation_phase(
         BrowserOperationPhase::TypeFocus,
-        deadline.saturating_duration_since(std::time::Instant::now()),
+        deadline.saturating_duration_since(phoenix_time::Instant::now()),
         async {
             let element = page
                 .find_element(selector)
@@ -1457,16 +1458,16 @@ impl BrowserTypeTool {
         };
 
         let mut guard = session.write().await;
-        guard.last_activity = std::time::Instant::now();
+        guard.last_activity = phoenix_time::Instant::now();
         let selector = match &input.target {
             BrowserTarget::Selector(selector) => selector,
             BrowserTarget::Reference(reference) => {
-                let result = tokio::time::timeout(
+                let result = phoenix_time::timer::timeout(
                     timeout,
                     guard.type_reference(reference, &input.text, input.clear),
                 )
                 .await;
-                guard.last_activity = std::time::Instant::now();
+                guard.last_activity = phoenix_time::Instant::now();
                 return match result {
                     Ok(Ok(())) => ToolOutput::success(format!(
                         "Typed {} characters into {reference}",
@@ -1505,7 +1506,7 @@ async fn type_selector(
     if clear {
         match operation_phase(
             BrowserOperationPhase::TypeClear,
-            deadline.saturating_duration_since(std::time::Instant::now()),
+            deadline.saturating_duration_since(phoenix_time::Instant::now()),
             page.evaluate(format!("document.querySelector({selector_json}).select()")),
         )
         .await
@@ -1518,7 +1519,7 @@ async fn type_selector(
         }
         match operation_phase(
             BrowserOperationPhase::TypeClear,
-            deadline.saturating_duration_since(std::time::Instant::now()),
+            deadline.saturating_duration_since(phoenix_time::Instant::now()),
             element.press_key("Backspace"),
         )
         .await
@@ -1539,7 +1540,7 @@ async fn type_selector(
         if !part.is_empty() {
             match operation_phase(
                 BrowserOperationPhase::TypeInput,
-                deadline.saturating_duration_since(std::time::Instant::now()),
+                deadline.saturating_duration_since(phoenix_time::Instant::now()),
                 element.type_str(part),
             )
             .await
@@ -1555,7 +1556,7 @@ async fn type_selector(
         if i < parts.len() - 1 {
             match operation_phase(
                 BrowserOperationPhase::TypeInput,
-                deadline.saturating_duration_since(std::time::Instant::now()),
+                deadline.saturating_duration_since(phoenix_time::Instant::now()),
                 element.press_key("Enter"),
             )
             .await

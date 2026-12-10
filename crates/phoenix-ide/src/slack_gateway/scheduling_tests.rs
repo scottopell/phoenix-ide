@@ -45,7 +45,7 @@ async fn live_blockquoted_reply_is_accepted_once_after_owner_and_root_verificati
         .slack_scan_status(&c.workspace, &c.owner, true, "healthy", None)
         .await
         .unwrap();
-    let seconds = chrono::Utc::now().timestamp();
+    let seconds = phoenix_time::utc_now().timestamp();
     let ts = format!("{seconds}.000001");
     let root = format!("{}.000001", seconds - 60);
     let search = detailed_search_hit(
@@ -128,7 +128,7 @@ async fn channel_discovery_baselines_then_accepts_once_with_shared_allowance() {
         .set_slack_configuration(&serde_json::to_string(&c).unwrap())
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp();
+    let now = phoenix_time::utc_now().timestamp();
     let items = Arc::new(Mutex::new(vec![format!("{}.000001", now - 60)]));
     let observed = items.clone();
     let fixture: Arc<slack::FixtureCall> = Arc::new(move |tool, args| {
@@ -272,7 +272,7 @@ async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
     let inbox = || db.slack_channel_inbox(&c.workspace, &c.owner, "CINBOX");
     let previous_completion = inbox().await.unwrap().unwrap().last_scan_at_unix_micros;
 
-    let seconds = chrono::Utc::now().timestamp();
+    let seconds = phoenix_time::utc_now().timestamp();
     let capped_ts = format!("{}.000001", seconds - 60);
     let newer_ts = format!("{seconds}.000001");
     let capped_page = detailed_search_hit("CINBOX", &capped_ts, "", LIVE_PAGE_LIMIT);
@@ -351,7 +351,7 @@ async fn live_submission_limit_survives_an_unverifiable_hit() {
         inbox_channel: Some("CINBOX".into()),
         ..config()
     };
-    let seconds = chrono::Utc::now().timestamp();
+    let seconds = phoenix_time::utc_now().timestamp();
     let old_ts = format!("{}.000001", seconds - 60);
     let new_ts = format!("{seconds}.000001");
     for malformed_search in [false, true] {
@@ -571,7 +571,7 @@ async fn read_access_inspection_shares_the_automatic_gate_allowance_and_backoff(
         .await
         .unwrap();
     sqlx::query("UPDATE slack_gateway_accounts SET retry_at_us=?1")
-        .bind(chrono::Utc::now().timestamp_micros() + 120_000_000)
+        .bind(phoenix_time::utc_now().timestamp_micros() + 120_000_000)
         .execute(fresh.db.pool())
         .await
         .unwrap();
@@ -599,7 +599,7 @@ async fn changing_accounts_does_not_inherit_the_previous_retry_deadline() {
         .await
         .unwrap();
     sqlx::query("UPDATE slack_gateway_accounts SET retry_at_us=?1")
-        .bind(chrono::Utc::now().timestamp_micros() + 3_600_000_000)
+        .bind(phoenix_time::utc_now().timestamp_micros() + 3_600_000_000)
         .execute(state.db.pool())
         .await
         .unwrap();
@@ -680,7 +680,7 @@ async fn startup_recovery_retries_a_database_failure_without_restarting_phoenix(
         .unwrap();
     sqlx::query("CREATE TRIGGER refuse_fixture_recovery BEFORE UPDATE ON slack_gateway_returns WHEN OLD.state='attempting' AND NEW.state='uncertain' BEGIN SELECT RAISE(ABORT,'transient recovery fixture'); END").execute(state.db.pool()).await.unwrap();
     start(state.clone());
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
         loop {
             let status: Option<String> =
                 sqlx::query_scalar("SELECT status FROM slack_gateway_accounts")
@@ -700,7 +700,7 @@ async fn startup_recovery_retries_a_database_failure_without_restarting_phoenix(
         .await
         .unwrap();
     state.db.slack_gateway_wakeup().notify_one();
-    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
         loop {
             if state
                 .db
@@ -928,7 +928,7 @@ async fn backlog() -> Backlog {
         .slack_baseline_complete(&c.workspace, &c.owner)
         .await
         .unwrap();
-    let now = chrono::Utc::now().timestamp();
+    let now = phoenix_time::utc_now().timestamp();
     let sources: Vec<_> = (0..7)
         .map(|n| {
             let ts = format!("{}.000001", now - n * 60);
@@ -944,7 +944,7 @@ async fn backlog() -> Backlog {
                 ),
                 instruction: String::new(),
                 context: "fixture".into(),
-                observed_at_unix_micros: chrono::Utc::now().timestamp_micros(),
+                observed_at_unix_micros: phoenix_time::utc_now().timestamp_micros(),
                 kind: phoenix_db::SlackRequestKind::Briefing,
                 trigger_kind: phoenix_db::SlackTriggerKind::Reaction,
             }
@@ -978,7 +978,7 @@ async fn deleted_hit_does_not_block_baseline_or_a_later_page() {
         .set_app_setting("slack_gateway", &serde_json::to_string(&c).unwrap())
         .await
         .unwrap();
-    let ts = format!("{}.000001", chrono::Utc::now().timestamp());
+    let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
     let sources = ["CDELETED", "CLATER"].map(|channel| phoenix_db::SlackSource {
         workspace: c.workspace.clone(),
         owner: c.owner.clone(),
@@ -1102,7 +1102,7 @@ async fn delivery_wakeups_share_one_budget_and_idle_never_searches() {
     assert_eq!(used.load(Ordering::Relaxed), 16);
     let mut slack = slack::Slack::new(state.mcp_manager.clone(), &c);
     slack.fixture = Some(Arc::new(|_, _| panic!("idle delivery must not call Slack")));
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     for _ in 0..100 {
         driver::tick(&state, &c, &slack, Pass::Delivery)
             .await
@@ -1121,9 +1121,9 @@ async fn delivery_wakeups_share_one_budget_and_idle_never_searches() {
 async fn call_window_only_renews_after_sixty_seconds() {
     let mut window = BudgetWindow::new();
     window.current().store(16, Ordering::Relaxed);
-    tokio::time::advance(std::time::Duration::from_secs(59)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(59)).await;
     assert_eq!(window.current().load(Ordering::Relaxed), 16);
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(1)).await;
     assert_eq!(window.current().load(Ordering::Relaxed), 0);
 }
 
@@ -1238,7 +1238,7 @@ async fn throttled_scan_keeps_page_and_delivery_cannot_bypass_backoff() {
         .fetch_one(state.db.pool())
         .await
         .unwrap();
-    assert!(row.get::<i64, _>("retry_at_us") > chrono::Utc::now().timestamp_micros());
+    assert!(row.get::<i64, _>("retry_at_us") > phoenix_time::utc_now().timestamp_micros());
     assert_eq!(row.get::<String, _>("status"), "backing_off");
     let cursor: String =
         sqlx::query_scalar("SELECT cursor FROM slack_gateway_discovery WHERE kind='reaction'")
@@ -1302,7 +1302,7 @@ async fn successful_unthrottled_pass_clears_an_expired_retry_deadline() {
         ..
     } = backlog().await;
     sqlx::query("UPDATE slack_gateway_accounts SET retry_at_us=?1,status='backing_off'")
-        .bind(chrono::Utc::now().timestamp_micros() - 1)
+        .bind(phoenix_time::utc_now().timestamp_micros() - 1)
         .execute(state.db.pool())
         .await
         .unwrap();
@@ -1375,7 +1375,7 @@ async fn acknowledgment_throttle_is_reported_as_backoff() {
         .await
         .unwrap();
     assert_eq!(row.get::<String, _>("status"), "backing_off");
-    assert!(row.get::<i64, _>("retry_at_us") > chrono::Utc::now().timestamp_micros());
+    assert!(row.get::<i64, _>("retry_at_us") > phoenix_time::utc_now().timestamp_micros());
     assert!(row.get::<Option<String>, _>("last_error").is_some());
     assert_eq!(slack.calls.load(Ordering::Relaxed), 3);
     assert_eq!(slack.pages.load(Ordering::Relaxed), 0);
@@ -1542,10 +1542,10 @@ async fn late_prefix_backlog() -> LatePrefixBacklog {
         fixture,
         ..
     } = backlog().await;
-    let after = (chrono::Utc::now().date_naive() - chrono::Days::new(4)).to_string();
+    let after = (phoenix_time::utc_now().date_naive() - chrono::Days::new(4)).to_string();
     sqlx::query("INSERT INTO slack_gateway_discovery(workspace,owner,kind,after_date,complete) VALUES (?1,?2,'prefix',?3,1), (?1,?2,'reaction',?3,0)")
         .bind(&c.workspace).bind(&c.owner).bind(after).execute(state.db.pool()).await.unwrap();
-    let stamp = format!("{}.000001", chrono::Utc::now().timestamp());
+    let stamp = format!("{}.000001", phoenix_time::utc_now().timestamp());
     let prefix_reads = Arc::new(std::sync::atomic::AtomicU32::new(0));
     let observed = prefix_reads.clone();
     let with_prefix: Arc<slack::FixtureCall> = Arc::new(move |tool, args| {

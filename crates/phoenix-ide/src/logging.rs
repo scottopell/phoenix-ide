@@ -304,8 +304,8 @@ impl TracingHandles {
         }
     }
 
-    pub fn shutdown_tracer_until(&self, deadline: tokio::time::Instant) {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+    pub fn shutdown_tracer_until(&self, deadline: phoenix_time::timer::Instant) {
+        let remaining = deadline.saturating_duration_since(phoenix_time::timer::Instant::now());
         if remaining.is_zero() {
             return;
         }

@@ -63,7 +63,7 @@ pub(crate) mod tests {
                     return true;
                 }
                 // test-timing-allow: bounded polling for the kernel to report the exit
-                Ok(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
+                Ok(_) => phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await,
             }
         }
         false

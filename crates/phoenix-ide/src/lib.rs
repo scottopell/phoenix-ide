@@ -642,7 +642,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     run_marker::begin(
         runtime_env.data_dir(),
         logging::process_log_config().fatal_file.as_deref(),
-        hot_restart::started_at().unwrap_or_else(chrono::Utc::now),
+        hot_restart::started_at().unwrap_or_else(phoenix_time::utc_now),
     );
 
     // REQ-BASH-007: install the child subreaper so descendants whose
@@ -701,7 +701,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     let terminal_obligated_conversations = db.terminal_obligated_conversation_ids().await?;
     startup.count("conversations", terminal_obligated_conversations.len());
     startup.enter("abandon_unactivated_sub_agent_batches");
-    db.abandon_all_unactivated_sub_agent_batches(chrono::Utc::now())
+    db.abandon_all_unactivated_sub_agent_batches(phoenix_time::utc_now())
         .await?;
 
     // Reset all conversations to idle on startup (REQ-BED-007)
@@ -964,8 +964,8 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         {
             return;
         }
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(5));
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut interval = phoenix_time::timer::interval(std::time::Duration::from_secs(5));
+        interval.set_missed_tick_behavior(phoenix_time::timer::MissedTickBehavior::Skip);
         loop {
             interval.tick().await;
             if !crate::continuation_service::drain_automatic_continuations(
@@ -1163,7 +1163,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     crate::tools::bash::shutdown_kill_tree(&bash_handles_for_shutdown).await;
 
     // REQ-BROWSER-001: the Chrome guardian covers a close that overruns.
-    match tokio::time::timeout(
+    match phoenix_time::timer::timeout(
         std::time::Duration::from_secs(5),
         runtime_for_fatal.browser_sessions().shutdown_all(),
     )
@@ -1311,7 +1311,7 @@ async fn mark_orphan_terminal(db: &Database, conversation_id: &str) -> db::DbRes
             },
             projection: Some(phoenix_db::workflow::PersistedConversationProjection {
                 state: db::ConvState::Terminal,
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             }),
             provider_replay_settlement:
                 phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -1670,7 +1670,7 @@ mod reconcile_worktrees_tests {
                 .as_ref()
                 .map(phoenix_core::work_scope::WorkScopeId::as_str),
         )
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(&mut *tx)
         .await
         .unwrap();

@@ -135,7 +135,7 @@ fn next_poll_delay() -> Duration {
 
 pub(crate) async fn run(manager: Arc<RuntimeManager>) {
     loop {
-        tokio::time::sleep(next_poll_delay()).await;
+        phoenix_time::timer::sleep(next_poll_delay()).await;
         if let Err(err) = poll_once(&manager).await {
             tracing::debug!(error = %err, "background PR status poll failed");
         }

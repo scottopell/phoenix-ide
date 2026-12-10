@@ -128,7 +128,7 @@ impl Database {
             let source = ParentReconcileSource::from_row(&row)?;
             sqlx::query(ESTABLISH_PARENT_RECONCILE_ACTION_SQL)
                 .bind(conversation_id)
-                .bind(Utc::now().to_rfc3339())
+                .bind(phoenix_time::utc_now().to_rfc3339())
                 .execute(&mut *tx)
                 .await?;
             Ok::<_, DbError>(source)
@@ -1096,7 +1096,7 @@ impl Database {
             };
         }
 
-        let admitted_at = Utc::now().timestamp_micros();
+        let admitted_at = phoenix_time::utc_now().timestamp_micros();
         sqlx::query(
             "INSERT INTO sub_agent_batches (
                  batch_id, parent_conversation_id, parallel_work_qualified,
@@ -1275,7 +1275,7 @@ impl Database {
                 return Err(lifecycle_conflict("Coordinator children require Explore mode without an ambient filesystem or WorkScope; ordinary children require a filesystem"));
             }
         }
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let now_text = now.to_rfc3339();
         let idle = serde_json::to_string(&ConvState::Idle)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
@@ -1293,7 +1293,7 @@ impl Database {
              ON CONFLICT(conversation_id) DO NOTHING",
         )
         .bind(&batch.parent_conversation_id)
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(&mut *tx)
         .await?;
 
@@ -1468,7 +1468,7 @@ impl Database {
             let encoded = serde_json::to_string(&state).map_err(|e| DbError::Serialization(e.to_string()))?;
             crate::list_write::query("UPDATE conversations SET state = ?2, state_kind = ?3, state_updated_at = ?4, updated_at = ?5 WHERE id = ?1")
                 .bind(&origin.parent_conversation_id).bind(&encoded).bind(crate::conv_state_kind(&state))
-                .bind(state_updated_at.to_rfc3339()).bind(Utc::now().to_rfc3339()).execute(&mut *tx).await?;
+                .bind(state_updated_at.to_rfc3339()).bind(phoenix_time::utc_now().to_rfc3339()).execute(&mut *tx).await?;
             Ok::<_, DbError>((tx, state, encoded))
         }.await;
         let (tx, state, encoded) = match prepared {
@@ -2483,7 +2483,7 @@ impl Database {
         .bind(state_json)
         .bind(crate::conv_state_kind(state))
         .bind(state_updated_at.to_rfc3339())
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(&mut *tx)
         .await?
         .rows_affected();
@@ -2977,14 +2977,14 @@ mod tests {
                     false,
                     &[("child", SubAgentExecutionAuthority::WriteCapable)],
                 ),
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .established()
             .unwrap()
             .unwrap();
             let membership = native_membership();
-            let phase_entered_at = Utc::now() - chrono::Duration::days(1);
+            let phase_entered_at = phoenix_time::utc_now() - chrono::Duration::days(1);
             db.update_conversation_state_at("parent", &membership.previous_state, phase_entered_at)
                 .await
                 .unwrap();
@@ -3040,7 +3040,7 @@ mod tests {
                 false,
                 &[("child", SubAgentExecutionAuthority::WriteCapable)],
             ),
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .established()
@@ -3061,7 +3061,7 @@ mod tests {
                 _ => unreachable!(),
             }
             assert!(
-                db.establish_unactivated_sub_agent_membership(&wrong, Utc::now())
+                db.establish_unactivated_sub_agent_membership(&wrong, phoenix_time::utc_now())
                     .await
                     .established()
                     .unwrap()
@@ -3102,7 +3102,7 @@ mod tests {
             ],
         );
         assert!(db
-            .close_live_unactivated_sub_agent_batch(&closure, Utc::now())
+            .close_live_unactivated_sub_agent_batch(&closure, phoenix_time::utc_now())
             .await
             .established()
             .unwrap()
@@ -3223,7 +3223,7 @@ mod tests {
             .established()
             .unwrap()
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.update_child_state_and_record_sub_agent_terminal(
             "child",
             &ConvState::Failed {
@@ -3302,7 +3302,7 @@ mod tests {
     }
 
     async fn settle_fixture_budget(db: &Database, run_id: &str) {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.update_child_state_and_record_sub_agent_terminal(
             run_id,
             &ConvState::Failed {
@@ -3327,10 +3327,18 @@ mod tests {
         scope: Option<&WorkScopeId>,
         sequence: i64,
     ) -> DbResult<SubAgentContinuationAdmission> {
-        db.admit_sub_agent_continuation(invocation, input, scope, false, 1000, Utc::now(), sequence)
-            .await
-            .established()
-            .unwrap()
+        db.admit_sub_agent_continuation(
+            invocation,
+            input,
+            scope,
+            false,
+            1000,
+            phoenix_time::utc_now(),
+            sequence,
+        )
+        .await
+        .established()
+        .unwrap()
     }
 
     #[tokio::test]
@@ -3451,7 +3459,7 @@ mod tests {
             );
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query("INSERT INTO work_scopes (id, authority_kind, lifecycle, environment_kind, cwd, created_at, updated_at) VALUES ('different-scope', 'work', 'active', 'unowned_cwd', '/tmp', ?1, ?1)")
             .bind(&now).execute(db.pool()).await.unwrap();
         sqlx::query("UPDATE conversations SET work_scope_id = 'different-scope' WHERE id = ?1")
@@ -3579,7 +3587,7 @@ mod tests {
                 scope.as_ref(),
                 false,
                 1000,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 2,
             )
             .await
@@ -3599,9 +3607,13 @@ mod tests {
             Some(SubAgentOutcome::BudgetExhausted { report: None }),
         );
         assert_eq!(
-            db.request_sub_agent_cancellation("child", SubAgentTerminalCause::TimedOut, Utc::now())
-                .await
-                .unwrap(),
+            db.request_sub_agent_cancellation(
+                "child",
+                SubAgentTerminalCause::TimedOut,
+                phoenix_time::utc_now()
+            )
+            .await
+            .unwrap(),
             SubAgentCancellationOutcome::AlreadyTerminal,
         );
         assert_eq!(
@@ -3620,7 +3632,7 @@ mod tests {
                 scope.as_ref(),
                 false,
                 1000,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 3,
             )
             .await
@@ -3656,7 +3668,7 @@ mod tests {
             scope.as_ref(),
             false,
             1000,
-            Utc::now(),
+            phoenix_time::utc_now(),
             2,
         )
         .await
@@ -3757,7 +3769,7 @@ mod tests {
             scope.as_ref(),
             false,
             1000,
-            Utc::now(),
+            phoenix_time::utc_now(),
             2,
         )
         .await
@@ -3835,7 +3847,7 @@ mod tests {
             additional_turns: 15,
             instruction: None,
         };
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let child_result = "Checked the edit.";
         let invocation = completed_continuation_fixture(&db, &input, now, child_result).await;
         let parent_id = &invocation.parent_conversation_id;
@@ -3940,7 +3952,8 @@ mod tests {
         };
         let child_result = "Checked the edit.";
         let invocation =
-            completed_continuation_fixture(&db, &input, Utc::now(), child_result).await;
+            completed_continuation_fixture(&db, &input, phoenix_time::utc_now(), child_result)
+                .await;
         let ConvState::ToolExecuting {
             assistant_message, ..
         } = db.get_conversation("parent").await.unwrap().state
@@ -4015,7 +4028,7 @@ mod tests {
             scope.as_ref(),
             false,
             1000,
-            Utc::now(),
+            phoenix_time::utc_now(),
             2,
         )
         .await
@@ -4294,14 +4307,18 @@ mod tests {
             .established()
             .unwrap()
             .unwrap();
-        db.record_sub_agent_terminal("child", SubAgentTerminalCause::SubmitResult, Utc::now())
-            .await
-            .unwrap();
+        db.record_sub_agent_terminal(
+            "child",
+            SubAgentTerminalCause::SubmitResult,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .unwrap();
 
-        db.abandon_all_unactivated_sub_agent_batches(Utc::now())
+        db.abandon_all_unactivated_sub_agent_batches(phoenix_time::utc_now())
             .await
             .unwrap();
-        db.abandon_all_unactivated_sub_agent_batches(Utc::now())
+        db.abandon_all_unactivated_sub_agent_batches(phoenix_time::utc_now())
             .await
             .unwrap();
 
@@ -4342,7 +4359,7 @@ mod tests {
                 .established()
                 .unwrap()
                 .unwrap();
-            let terminal_at = Utc::now();
+            let terminal_at = phoenix_time::utc_now();
             db.record_sub_agent_terminal(
                 "child",
                 SubAgentTerminalCause::RuntimeFailure,
@@ -4351,8 +4368,8 @@ mod tests {
             .await
             .unwrap();
             let state = ConvState::Idle;
-            let state_at = Utc::now();
-            let accepted_at = Utc::now();
+            let state_at = phoenix_time::utc_now();
+            let accepted_at = phoenix_time::utc_now();
             let result = db
                 .update_parent_state_and_accept_sub_agent_with_commit(
                     "parent",
@@ -4398,7 +4415,7 @@ mod tests {
             &[("child", SubAgentExecutionAuthority::WriteCapable)],
         );
         let terminals = db
-            .close_live_unactivated_sub_agent_batch(&closure, Utc::now())
+            .close_live_unactivated_sub_agent_batch(&closure, phoenix_time::utc_now())
             .await
             .established()
             .unwrap()
@@ -4439,7 +4456,11 @@ mod tests {
                 &[("child", SubAgentExecutionAuthority::WriteCapable)],
             );
             let result = db
-                .close_live_unactivated_sub_agent_batch_with_cut(&closure, Utc::now(), cut)
+                .close_live_unactivated_sub_agent_batch_with_cut(
+                    &closure,
+                    phoenix_time::utc_now(),
+                    cut,
+                )
                 .await;
             match cut {
                 TerminalEvidenceTransactionCut::BeforeCommit => {
@@ -4482,9 +4503,9 @@ mod tests {
         db.update_child_state_and_record_sub_agent_terminal(
             "child",
             &outcome,
-            Utc::now(),
+            phoenix_time::utc_now(),
             SubAgentTerminalCause::SubmitResult,
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .established()
@@ -4498,14 +4519,14 @@ mod tests {
         );
         closure.parent_conversation_id = "other-parent".into();
         assert!(db
-            .close_live_unactivated_sub_agent_batch(&closure, Utc::now())
+            .close_live_unactivated_sub_agent_batch(&closure, phoenix_time::utc_now())
             .await
             .established()
             .unwrap()
             .is_err());
         closure.parent_conversation_id = "parent".into();
         let terminals = db
-            .close_live_unactivated_sub_agent_batch(&closure, Utc::now())
+            .close_live_unactivated_sub_agent_batch(&closure, phoenix_time::utc_now())
             .await
             .established()
             .unwrap()
@@ -4531,7 +4552,7 @@ mod tests {
             .unwrap()
             .unwrap();
 
-        db.abandon_unactivated_sub_agent_batch("batch", Utc::now())
+        db.abandon_unactivated_sub_agent_batch("batch", phoenix_time::utc_now())
             .await
             .unwrap();
 
@@ -4648,7 +4669,7 @@ mod tests {
             ))
             .await
             .unwrap();
-        let at = Utc::now();
+        let at = phoenix_time::utc_now();
         let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(2));
         let claim_barrier = barrier.clone();
         let claim = tokio::spawn(async move {
@@ -4696,7 +4717,7 @@ mod tests {
             ))
             .await
             .unwrap();
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             let state = ConvState::Failed {
                 error: "backstop cancelled".into(),
                 error_kind: ErrorKind::Cancelled,
@@ -4793,7 +4814,7 @@ mod tests {
                 error: submitted_report.unwrap_or_default().into(),
                 error_kind: ErrorKind::TurnLimitExhausted,
             };
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             let receipt = db
                 .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
                 .await
@@ -4858,7 +4879,7 @@ mod tests {
     async fn accepting_a_submission_answers_its_call() {
         for (tool, input, state, cause, text) in submissions() {
             let db = submitted_child(tool, input).await;
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             let receipt = db
                 .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
                 .await
@@ -4918,8 +4939,10 @@ mod tests {
                     .await
                     .unwrap();
             }
-            db.record_full_orphan_repair_pass(Utc::now()).await.unwrap();
-            let at = Utc::now();
+            db.record_full_orphan_repair_pass(phoenix_time::utc_now())
+                .await
+                .unwrap();
+            let at = phoenix_time::utc_now();
             db.establish_child_terminal_projection(
                 "child",
                 &state,
@@ -4974,7 +4997,7 @@ mod tests {
                 TerminalEvidenceTransactionCut::AfterCommitLookupUnavailable,
             ] {
                 let db = submitted_child(tool, input.clone()).await;
-                let at = Utc::now();
+                let at = phoenix_time::utc_now();
                 let _ = db
                     .establish_child_terminal_projection(
                         "child",
@@ -5009,7 +5032,7 @@ mod tests {
         };
         let [(tool, input, state, cause, _), _] = submissions();
         let db = submitted_child(tool, input.clone()).await;
-        let before_submission = Utc::now() - chrono::Duration::hours(1);
+        let before_submission = phoenix_time::utc_now() - chrono::Duration::hours(1);
         for expected in [1, 0] {
             let receipt = db
                 .record_sub_agent_terminal_with_receipt(
@@ -5080,7 +5103,7 @@ mod tests {
             ),
         ] {
             let db = submitted_child(tool, input).await;
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             let receipt = db
                 .record_sub_agent_terminal_with_receipt("child", &state, at, cause, at, &|| 9)
                 .await
@@ -5092,7 +5115,7 @@ mod tests {
             assert_eq!(db.get_conversation("child").await.unwrap().state, state);
         }
         let db = submitted_child("submit_result", serde_json::json!({"result": "done"})).await;
-        let at = Utc::now();
+        let at = phoenix_time::utc_now();
         db.add_message(
             "answer",
             "child",
@@ -5171,7 +5194,7 @@ mod tests {
             ))
             .await
             .unwrap();
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             db.update_child_state_and_record_sub_agent_terminal("child", &state, at, cause, at)
                 .await
                 .established()
@@ -5223,7 +5246,7 @@ mod tests {
             ))
             .await
             .unwrap();
-            let terminal_at = Utc::now();
+            let terminal_at = phoenix_time::utc_now();
             let backstop = ConvState::Failed {
                 error: "Sub-agent did not report within the cancellation deadline".to_string(),
                 error_kind,
@@ -5302,7 +5325,7 @@ mod tests {
         ))
         .await
         .unwrap();
-        let terminal_at = Utc::now();
+        let terminal_at = phoenix_time::utc_now();
         assert!(db
             .accept_sub_agent_terminal("child", terminal_at)
             .await
@@ -5335,7 +5358,7 @@ mod tests {
             .record_sub_agent_terminal("child", SubAgentTerminalCause::TimedOut, terminal_at)
             .await
             .is_err());
-        let accepted_at = Utc::now();
+        let accepted_at = phoenix_time::utc_now();
         assert_eq!(
             db.accept_sub_agent_terminal("child", accepted_at)
                 .await

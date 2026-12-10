@@ -1,0 +1,33 @@
+id: no-direct-time
+language: Rust
+severity: error
+message: |
+  Use Phoenix's time API for clock reads and timers. Import native clock types
+  from `phoenix_time`, async timers from `phoenix_time::timer`, and use
+  `DeadlineClock` for deadlines that must include host suspend.
+rule:
+  any:
+    - all:
+        - any:
+            - kind: scoped_identifier
+            - kind: scoped_type_identifier
+        - any:
+            - regex: '^(::\s*)?tokio\s*::\s*time\b'
+            - regex: '^(::\s*)?std\s*::\s*time\s*::\s*(Instant|SystemTime)\b'
+            - regex: '^(::\s*)?std\s*::\s*thread\s*::\s*(sleep|park_timeout)\b'
+            - regex: '^(::\s*)?libc\s*::\s*(time|clock_gettime|clock_gettime_nsec_np|gettimeofday|nanosleep|clock_nanosleep|sleep|usleep|mach_absolute_time|mach_continuous_time)\b'
+    - all:
+        - kind: use_declaration
+        - any:
+            - regex: '^use\s+(::\s*)?tokio\s*::\s*(time\b|\{[^;]*\btime\b)'
+            - regex: '^use\s+(::\s*)?std\s*::\s*time\s*(as\b|;|::\s*(\*|\{[^;]*\b(Instant|SystemTime)\b))'
+            - regex: '^use\s+(::\s*)?std\s*::\s*\{[^;]*\btime\s*(as\b|,|\}|::\s*(\*|\{[^;]*\b(Instant|SystemTime)\b|Instant\b|SystemTime\b))'
+    - all:
+        - kind: call_expression
+        - any:
+            - regex: '^(::\s*)?(chrono\s*::\s*)?(Utc|Local)\s*::\s*(now|today)\s*\('
+            - regex: '^(::\s*)?(time\s*::\s*)?OffsetDateTime\s*::\s*now_(utc|local)\s*\('
+            - regex: '^thread\s*::\s*(sleep|park_timeout)\s*\('
+ignores:
+  - "crates/phoenix-time/src/lib.rs"
+  - "crates/phoenix-time/src/timer.rs"

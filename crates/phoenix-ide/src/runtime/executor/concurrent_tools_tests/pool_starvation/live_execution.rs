@@ -148,7 +148,7 @@ impl Fixture {
 
     async fn begin_finished_preparations(&mut self) {
         self.begin();
-        tokio::time::timeout(Duration::from_secs(60), async {
+        phoenix_time::timer::timeout(Duration::from_secs(60), async {
             while !self
                 .runtime
                 .foreground_dispatch
@@ -162,7 +162,7 @@ impl Fixture {
     }
 
     async fn observe(&mut self) -> Option<Event> {
-        let observation = tokio::time::timeout(
+        let observation = phoenix_time::timer::timeout(
             Duration::from_secs(60),
             self.runtime.foreground_dispatch.observe(),
         )
@@ -186,7 +186,7 @@ impl Fixture {
     }
 
     async fn next_start(&mut self) -> Started {
-        tokio::time::timeout(Duration::from_secs(60), self.starts.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(60), self.starts.recv())
             .await
             .unwrap()
             .unwrap()
@@ -194,7 +194,7 @@ impl Fixture {
 
     async fn result(&mut self, ordinal: usize) -> Event {
         self.runtime.tool_executor.releases[ordinal].add_permits(1);
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(60),
             self.runtime
                 .join_batch_call_for_test(&format!("call-{ordinal}")),
@@ -215,7 +215,7 @@ impl Fixture {
         let mut held = Vec::new();
         for _ in free..self.db.pool().options().get_max_connections() {
             held.push(
-                tokio::time::timeout(Duration::from_secs(60), self.db.pool().acquire())
+                phoenix_time::timer::timeout(Duration::from_secs(60), self.db.pool().acquire())
                     .await
                     .unwrap()
                     .unwrap(),
@@ -225,7 +225,7 @@ impl Fixture {
     }
 
     async fn drain_cancelled(&mut self) {
-        tokio::time::timeout(Duration::from_secs(60), async {
+        phoenix_time::timer::timeout(Duration::from_secs(60), async {
             while !matches!(self.runtime.state, ConvState::Idle) {
                 if let Some(event) = self.observe().await {
                     self.runtime.process_event(event).await.unwrap();
@@ -303,7 +303,7 @@ async fn ten_executed_calls_refill_and_commit_on_one_free_connection() {
     ));
     assert!(!fixture.runtime.fatal_local_authority_fence.is_closed());
     if let Some(task) = &mut fixture.runtime.llm_task_handle {
-        tokio::time::timeout(Duration::from_secs(60), task)
+        phoenix_time::timer::timeout(Duration::from_secs(60), task)
             .await
             .unwrap()
             .unwrap();
@@ -345,7 +345,7 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
         let mut finished = std::collections::HashSet::new();
         while finished.len() != 8 {
             finished.insert(
-                tokio::time::timeout(Duration::from_secs(60), fixture.finishes.recv())
+                phoenix_time::timer::timeout(Duration::from_secs(60), fixture.finishes.recv())
                     .await
                     .expect("every held execution retires before database connections are released")
                     .unwrap(),
@@ -359,7 +359,7 @@ async fn stop_retires_live_siblings_while_sqlite_save_and_preparation_are_blocke
         );
         drop(held);
     };
-    let (saved, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+    let (saved, ()) = phoenix_time::timer::timeout(Duration::from_secs(60), async {
         tokio::join!(save, control)
     })
     .await
@@ -388,7 +388,7 @@ async fn finished_results_and_rejected_stop(reject: bool) {
     assert!(fixture.observe().await.is_none());
     assert_eq!(fixture.next_start().await.ordinal, 0);
     fixture.runtime.tool_executor.releases[0].add_permits(1);
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         fixture.runtime.join_batch_call_for_test("call-0"),
     )
@@ -410,7 +410,7 @@ async fn finished_results_and_rejected_stop(reject: bool) {
         assert!(fixture.starts.try_recv().is_err());
         assert!(publications.try_recv().is_err());
         drop(held);
-        let outcome = tokio::time::timeout(Duration::from_secs(60), stop)
+        let outcome = phoenix_time::timer::timeout(Duration::from_secs(60), stop)
             .await
             .unwrap();
         if reject {

@@ -2,13 +2,13 @@ use super::process_sample::{cpu_time_for_identity, group_identities_by_pgid, Pro
 use super::resource_monitor::{ResourceMonitor, ResourceObservationGeneration};
 use chrono::{DateTime, Utc};
 use phoenix_core::work_scope::ResourceScopeKey;
+use phoenix_time::{Duration, Instant};
 use phoenix_tools::bash::registry::{
     BashHandleRegistry, LiveHandleProcessGroup, LiveHandleSnapshot,
 };
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::sync::Mutex;
 use ts_rs::TS;
 
@@ -117,8 +117,8 @@ impl WorkScopeLoadService {
     fn spawn_sampler(service: &Arc<Self>) {
         let weak = Arc::downgrade(service);
         tokio::spawn(async move {
-            let mut timer = tokio::time::interval(CADENCE);
-            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mut timer = phoenix_time::timer::interval(CADENCE);
+            timer.set_missed_tick_behavior(phoenix_time::timer::MissedTickBehavior::Skip);
             timer.tick().await;
             loop {
                 timer.tick().await;
@@ -146,7 +146,7 @@ impl WorkScopeLoadService {
             let groups = groups.clone();
             move || {
                 let (readings, complete) = read_cpu(&groups);
-                (readings, complete, Instant::now(), Utc::now())
+                (readings, complete, Instant::now(), phoenix_time::utc_now())
             }
         })
         .await
@@ -265,7 +265,7 @@ impl WorkScopeLoadService {
             observation.as_deref(),
             &state,
             Instant::now(),
-            Utc::now(),
+            phoenix_time::utc_now(),
             memory_snapshot_stable(&snapshot, &latest, scope)
                 && memory_snapshot_stable(&latest, &current, scope),
         )
@@ -312,7 +312,7 @@ impl WorkScopeLoadService {
             .snapshot_live_process_groups_with_epochs()
             .await;
         let now = Instant::now();
-        let sampled_at = Utc::now();
+        let sampled_at = phoenix_time::utc_now();
         Ok(scopes
             .iter()
             .map(|scope| {
@@ -675,7 +675,7 @@ mod tests {
             None,
             &CpuState::default(),
             Instant::now(),
-            Utc::now(),
+            phoenix_time::utc_now(),
             memory_snapshot_stable(&before, &after, &a),
         );
         assert_eq!((summary.memory_bytes, summary.process_count), (None, None));
@@ -698,7 +698,7 @@ mod tests {
                 None,
                 &CpuState::default(),
                 Instant::now(),
-                Utc::now(),
+                phoenix_time::utc_now(),
                 memory_snapshot_stable(&idle, &idle, &a)
             )
             .memory_bytes,
@@ -712,7 +712,7 @@ mod tests {
             None,
             &CpuState::default(),
             Instant::now(),
-            Utc::now(),
+            phoenix_time::utc_now(),
             memory_snapshot_stable(&idle, &before, &a),
         );
         assert_eq!((started.memory_bytes, started.process_count), (None, None));
@@ -744,7 +744,7 @@ mod tests {
             None,
             &CpuState::default(),
             Instant::now(),
-            Utc::now(),
+            phoenix_time::utc_now(),
             stable,
         );
         assert_eq!(summary.live_jobs, 1);
@@ -777,7 +777,7 @@ mod tests {
         let mut state = CpuState {
             previous: Some(CpuPoint {
                 at: now,
-                sampled_at: Utc::now(),
+                sampled_at: phoenix_time::utc_now(),
                 readings: BTreeMap::new(),
                 complete: BTreeMap::new(),
                 launches: BTreeMap::from([(
@@ -797,7 +797,7 @@ mod tests {
                 None,
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 memory_snapshot_stable(&before, &after, scope),
             );
             assert_eq!(summary.live_jobs, 1);
@@ -1047,7 +1047,7 @@ mod tests {
     fn point(now: Instant, seconds: f64) -> CpuPoint {
         CpuPoint {
             at: now,
-            sampled_at: Utc::now(),
+            sampled_at: phoenix_time::utc_now(),
             readings: BTreeMap::from([(
                 "work:a".into(),
                 BTreeMap::from([
@@ -1157,7 +1157,7 @@ mod tests {
                 .transition_to_terminal(
                     FinalCause::Exited { exit_code: Some(0) },
                     Duration::from_secs(1),
-                    std::time::SystemTime::now(),
+                    phoenix_time::SystemTime::now(),
                     TOMBSTONE_TAIL_LINES
                 )
                 .await
@@ -1202,7 +1202,7 @@ mod tests {
                 None,
                 state,
                 at,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 true,
             )
         };
@@ -1269,7 +1269,7 @@ mod tests {
                 None,
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 true,
             );
             assert_eq!(summary.cpu_cores_latest, None, "{invalid}");
@@ -1282,7 +1282,7 @@ mod tests {
                 None,
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 true,
             );
             assert_eq!(summary.cpu_cores_latest, None);
@@ -1452,7 +1452,16 @@ mod tests {
             elapsed: Duration::from_secs(5),
             cores: BTreeMap::from([("work:a".into(), Some(1.0))]),
         });
-        let result = summarize(&scope, &[], None, None, &state, now, Utc::now(), true);
+        let result = summarize(
+            &scope,
+            &[],
+            None,
+            None,
+            &state,
+            now,
+            phoenix_time::utc_now(),
+            true,
+        );
         assert_eq!(result.cpu_cores_latest, Some(0.0));
         assert_eq!(result.cpu_sampled_at, None);
         assert_eq!(result.cpu_one_minute.average_cores, Some(1.0));
@@ -1466,7 +1475,7 @@ mod tests {
         let scope =
             ResourceScopeKey::Work(phoenix_core::work_scope::WorkScopeId::parse("a").unwrap());
         let groups = vec![group(scope.clone(), "b-1")];
-        let cpu_at = Utc::now() - chrono::Duration::seconds(3);
+        let cpu_at = phoenix_time::utc_now() - chrono::Duration::seconds(3);
         let mut state = CpuState {
             previous: Some(CpuPoint {
                 at: now.checked_sub(Duration::from_secs(3)).unwrap(),
@@ -1482,7 +1491,7 @@ mod tests {
             ..CpuState::default()
         };
         state.latest.insert(scope.stable_key(), Some(0.5));
-        let memory_at = Utc::now();
+        let memory_at = phoenix_time::utc_now();
         let result = summarize(&scope, &groups, Some(1), None, &state, now, memory_at, true);
         assert_eq!(result.sampled_at, memory_at);
         assert_eq!(result.cpu_sampled_at, Some(cpu_at));
@@ -1514,7 +1523,7 @@ mod tests {
         let b = ResourceScopeKey::Work(phoenix_core::work_scope::WorkScopeId::parse("b").unwrap());
         let groups = vec![group(a.clone(), "b-1"), group(b.clone(), "b-2")];
         let mut observation = ResourceObservationGeneration {
-            sampled_at: Utc::now(),
+            sampled_at: phoenix_time::utc_now(),
             host_swap: [None; 2],
             host: HostResources {
                 logical_cpu_count: None,
@@ -1557,7 +1566,7 @@ mod tests {
             Some(&observation),
             &state,
             now,
-            Utc::now(),
+            phoenix_time::utc_now(),
             true,
         );
         let b_summary = summarize(
@@ -1567,7 +1576,7 @@ mod tests {
             Some(&observation),
             &state,
             now,
-            Utc::now(),
+            phoenix_time::utc_now(),
             true,
         );
         assert_eq!(
@@ -1600,7 +1609,7 @@ mod tests {
                 Some(&observation),
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 memory_snapshot_stable(&before_claim, &after_claim, scope),
             );
             assert_eq!((summary.memory_bytes, summary.process_count), (None, None));
@@ -1618,7 +1627,7 @@ mod tests {
                 Some(&observation),
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 true,
             )
             .memory_bytes,
@@ -1633,7 +1642,7 @@ mod tests {
                 Some(&observation),
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 true,
             )
             .memory_bytes,
@@ -1649,7 +1658,7 @@ mod tests {
                 Some(&observation),
                 &state,
                 now,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 true,
             )
             .process_count,
