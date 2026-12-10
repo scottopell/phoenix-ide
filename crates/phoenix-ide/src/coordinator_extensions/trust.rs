@@ -189,6 +189,12 @@ impl PathTrust {
         Ok(path)
     }
 
+    /// True for a regular, non-symlink file (a stray entry rather than a skill directory).
+    #[must_use]
+    pub fn is_plain_file(path: &Path) -> bool {
+        std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file())
+    }
+
     /// Names of the entries of a trusted, already-validated directory, sorted.
     ///
     /// # Errors

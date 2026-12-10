@@ -9,6 +9,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 const MAX_DESCRIPTION_CHARS: usize = 2000;
+const MAX_SCHEMA_BYTES: usize = 32 * 1024;
 
 /// Process-wide extension state: the immutable snapshot plus the connection
 /// pool for the servers some identity activates. The pool never reads MCP
@@ -100,6 +101,12 @@ impl CoordinatorExtensions {
                 continue;
             }
             let full_name = format!("{server}__{}", tool.name);
+            if serde_json::to_string(&tool.input_schema)
+                .map_or(true, |schema| schema.len() > MAX_SCHEMA_BYTES)
+            {
+                tracing::warn!(tool = %full_name, "external MCP tool schema exceeds {MAX_SCHEMA_BYTES} bytes, skipping");
+                continue;
+            }
             if !seen.insert(full_name.clone()) {
                 tracing::debug!(tool = %full_name, "external MCP tool name conflicts with an existing tool, skipping");
                 continue;

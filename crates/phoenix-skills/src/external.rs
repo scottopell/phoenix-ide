@@ -42,6 +42,8 @@ pub fn is_valid_extension_name(name: &str) -> bool {
         .next()
         .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
         && name.len() <= 64
+        && !name.ends_with('-')
+        && !name.contains("--")
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
@@ -213,6 +215,8 @@ mod tests {
             "A",
             "a_b",
             "a__b",
+            "a--b",
+            "a-",
             "a:b",
             "a/b",
             "a b",

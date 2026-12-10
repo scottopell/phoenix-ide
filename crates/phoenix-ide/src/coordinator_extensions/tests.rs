@@ -981,3 +981,43 @@ async fn the_live_coordinator_executor_binds_by_product_identity() {
         .any(|n| n.starts_with("mock__")));
     assert!(executor.coordinator_extension_prompt().is_none());
 }
+
+#[tokio::test]
+async fn stray_skill_entries_are_skipped_but_untrusted_ones_drop_the_scope() {
+    let f = Fixture::new();
+    f.policy_file(
+        &f.user,
+        "version = 1\n[extensions.\"ember\"]\nskills = [\"tidy\"]\n",
+    );
+    f.write(
+        &f.user,
+        "coordinator-skills/tidy/SKILL.md",
+        "---\ndescription: d\n---\nb",
+    );
+    f.write(&f.user, "coordinator-skills/README", "notes");
+    f.write(&f.user, "coordinator-skills/.DS_Store", "x");
+    std::fs::create_dir_all(f.user.join("coordinator-skills/empty")).unwrap();
+    mode(&f.user.join("coordinator-skills/empty"), 0o755);
+    let snapshot = f.snapshot();
+    let policy = snapshot
+        .policy_for(&id("ember"))
+        .expect("stray entries do not drop the scope");
+    assert_eq!(policy.skills().unwrap().skills().len(), 1);
+    assert!(snapshot
+        .diagnostics()
+        .iter()
+        .any(|l| l.contains("'empty' ignored: no SKILL.md")));
+
+    // Too many entries is refused whole rather than truncated silently.
+    for n in 0..70 {
+        let dir = f.user.join(format!("coordinator-skills/extra-{n}"));
+        std::fs::create_dir_all(&dir).unwrap();
+        mode(&dir, 0o755);
+    }
+    let snapshot = f.snapshot();
+    assert!(snapshot.policy_for(&id("ember")).is_none());
+    assert!(snapshot
+        .diagnostics()
+        .iter()
+        .any(|l| l.contains("at most 64")));
+}

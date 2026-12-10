@@ -263,15 +263,32 @@ fn load_scope(
     match trust.child_dir(&root, SKILLS_DIR_NAME) {
         Ok(dir) => {
             let names = PathTrust::list_names(&dir).map_err(|e| e.to_string())?;
-            for name in names.into_iter().take(MAX_SKILL_DIRECTORIES) {
+            if names.len() > MAX_SKILL_DIRECTORIES {
+                return Err(format!(
+                    "{SKILLS_DIR_NAME} holds {} entries; at most {MAX_SKILL_DIRECTORIES} are supported",
+                    names.len()
+                ));
+            }
+            for name in names {
                 if !is_valid_extension_name(&name) {
-                    diagnostics.push(format!("skill directory '{name}' ignored: invalid name"));
+                    diagnostics.push(format!("skill entry '{name}' ignored: invalid name"));
+                    continue;
+                }
+                if PathTrust::is_plain_file(&dir.join(&name)) {
+                    diagnostics.push(format!("skill entry '{name}' ignored: not a directory"));
                     continue;
                 }
                 let skill_dir = trust.child_dir(&dir, &name).map_err(|e| e.to_string())?;
-                let text = trust
-                    .read_file(&skill_dir, SKILL_FILE_NAME, MAX_EXTERNAL_SKILL_BYTES)
-                    .map_err(|e| format!("{name}/{SKILL_FILE_NAME}: {e}"))?;
+                let text =
+                    match trust.read_file(&skill_dir, SKILL_FILE_NAME, MAX_EXTERNAL_SKILL_BYTES) {
+                        Ok(text) => text,
+                        Err(TrustError::Missing) => {
+                            diagnostics
+                                .push(format!("skill '{name}' ignored: no {SKILL_FILE_NAME}"));
+                            continue;
+                        }
+                        Err(error) => return Err(format!("{name}/{SKILL_FILE_NAME}: {error}")),
+                    };
                 match ExternalSkill::parse(&name, scope, &text) {
                     Ok(skill) => {
                         skills.insert(name, skill);

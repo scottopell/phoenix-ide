@@ -77,4 +77,12 @@ creating files owned by another user.
 No reload endpoint, no hot reload, no database storage, no OAuth flow for
 extension servers, no companion skill files, no second named Coordinator and no
 UI. Authority text, not this feature, decides whether Ember should act through a
-state-changing external tool.
+state-changing external tool; no code gate enforces that.
+
+The trusted-owner set is root plus the Phoenix user. A process running as the
+Phoenix user (including an ordinary conversation's shell) can therefore edit
+user-scope files, which take effect at the next restart. The system root is
+writable only by root and is the hardened choice. A skills directory holds at
+most 64 entries; stray files and empty directories are skipped, while any
+untrusted entry drops the scope. External MCP tool schemas over 32 KiB are not
+advertised.
