@@ -1,0 +1,159 @@
+import SwiftUI
+import XCTest
+
+@testable import PhoenixMobile
+
+/// Following on the collection transcript (REQ-IOS-028, ADR-370), told by the scroll
+/// view's delegate: the reader's gestures, not where the view is, decide.
+@MainActor
+final class TranscriptCollectionFollowTests: XCTestCase {
+    private var window: UIWindow?
+
+    override func tearDown() async throws {
+        window?.isHidden = true
+        window = nil
+    }
+
+    private static func message(_ index: Int, _ text: String = "long enough that it takes up more than a single line of the screen.") -> Message {
+        try! JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"f\#(index)","sequence_id":\#(index + 1),"message_type":"agent","content":[{"type":"text","text":"Message \#(index), \#(text)"}]}"#.utf8))
+    }
+
+    @MainActor private struct Transcript {
+        let controller: TranscriptCollectionController
+        var view: UICollectionView { controller.collectionView }
+        var messages: [Message]
+        var reply = ""
+        var start: Int64?
+
+        func update() {
+            controller.update(
+                messages: messages, toolIndex: [:], streamingText: reply, streamingRequestId: reply.isEmpty ? nil : "r",
+                environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), streamStartSequence: start)
+        }
+
+        /// A row in the middle of the view and where it is below the view's safe top, which
+        /// the window's safe area can move after the view is first laid out.
+        func readRow() -> (item: Int, y: CGFloat)? {
+            let middle = view.contentOffset.y + view.bounds.height / 2
+            guard let cell = view.visibleCells.min(by: { abs($0.frame.midY - middle) < abs($1.frame.midY - middle) }),
+                  let path = view.indexPath(for: cell) else { return nil }
+            return (path.item, cell.frame.minY - view.contentOffset.y - view.adjustedContentInset.top)
+        }
+
+        /// Where row `item` is on screen, if drawn.
+        func screenY(_ item: Int) -> CGFloat? {
+            view.layoutIfNeeded()
+            return view.cellForItem(at: IndexPath(item: item, section: 0)).map {
+                $0.frame.minY - view.contentOffset.y - view.adjustedContentInset.top
+            }
+        }
+
+        var endOffset: CGFloat { view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height }
+        var atEnd: Bool { abs(view.contentOffset.y - endOffset) <= 1 }
+    }
+
+    private func transcript(_ count: Int = 40) throws -> Transcript {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        let controller = TranscriptCollectionController()
+        window.rootViewController = controller
+        window.isHidden = false
+        self.window = window
+        var transcript = Transcript(controller: controller, messages: (0..<count).map { Self.message($0) })
+        transcript.reply = "The reply starts here."
+        transcript.update()
+        turnMainRunLoop { transcript.view.visibleCells.count > 1 && transcript.atEnd }
+        return transcript
+    }
+
+    /// The reader drags by `distance` points toward the start (negative: toward the end)
+    /// and lets go.
+    private func drag(_ transcript: Transcript, by distance: CGFloat) {
+        let view = transcript.view
+        transcript.controller.scrollViewWillBeginDragging(view)
+        for _ in 0..<10 {
+            view.contentOffset.y -= distance / 10
+            transcript.controller.scrollViewDidScroll(view)
+            view.layoutIfNeeded()
+        }
+        transcript.controller.scrollViewDidEndDragging(view, willDecelerate: false)
+        // The rows the drag brought into view are sized: let that layout finish.
+        var last = transcript.readRow()
+        turnMainRunLoop(atMost: 100) {
+            let now = transcript.readRow()
+            defer { last = now }
+            return now?.item == last?.item && now?.y == last?.y && now != nil
+        }
+    }
+
+    private func grow(_ transcript: inout Transcript, lines: Int = 3) {
+        for line in 0..<lines { transcript.reply += "\n\nA line \(line) of the reply, long enough to wrap onto a second line here." }
+        transcript.update()
+    }
+
+    func testAGrowingReplyIsFollowed() throws {
+        var transcript = try transcript()
+        grow(&transcript)
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "followed as it grows")
+    }
+
+    func testAReaderWhoDragsBackReadsAndIsNotMoved() throws {
+        var transcript = try transcript()
+        drag(transcript, by: 300)
+        XCTAssertEqual(transcript.controller.scroll.mode, .reading)
+        let read = try XCTUnwrap(transcript.readRow())
+        grow(&transcript)
+        turnMainRunLoop(atMost: 50) { false }
+        XCTAssertEqual(try XCTUnwrap(transcript.screenY(read.item)), read.y, accuracy: 1, "not moved while reading")
+    }
+
+    func testBackAtTheTailTheReaderFollowsAgain() throws {
+        var transcript = try transcript()
+        drag(transcript, by: 300)
+        drag(transcript, by: transcript.view.contentOffset.y - transcript.endOffset)
+        XCTAssertEqual(transcript.controller.scroll.mode, .following)
+        grow(&transcript)
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "followed again")
+    }
+
+    func testWhatArrivesWhileReadingIsOfferedAndTheOfferShowsIt() throws {
+        var transcript = try transcript()
+        drag(transcript, by: 300)
+        let read = try XCTUnwrap(transcript.readRow())
+        transcript.messages.append(Self.message(100))
+        transcript.reply = ""
+        transcript.update()
+        XCTAssertTrue(transcript.controller.follow.offersNew, "offered")
+        turnMainRunLoop(atMost: 50) { false }
+        XCTAssertEqual(try XCTUnwrap(transcript.screenY(read.item)), read.y, accuracy: 1, "nothing moved")
+        transcript.controller.follow.showNew()
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "the offer shows the end")
+        XCTAssertFalse(transcript.controller.follow.offersNew, "and goes")
+        XCTAssertEqual(transcript.controller.scroll.mode, .following)
+    }
+
+    /// What arrived during the reply is drawn below it; taller than half the view, the
+    /// reply's end is followed above it, not the transcript's end.
+    func testAboveATallBelowTheReplysEndIsFollowed() throws {
+        var transcript = try transcript()
+        transcript.start = Int64(transcript.messages.count)
+        transcript.messages += (200..<215).map { Self.message($0) }
+        transcript.update()
+        // The opening ends with the reader's first touch; the transcript's end is not the tail.
+        drag(transcript, by: 0)
+        grow(&transcript, lines: 6)
+        let view = transcript.view
+        func replyEndBelow() -> CGFloat? {
+            guard let cell = view.visibleCells.first(where: { cell in
+                guard let path = view.indexPath(for: cell) else { return false }
+                return path.item == transcript.messages.count - 15
+            }) else { return nil }
+            return cell.frame.maxY - (view.contentOffset.y + view.bounds.height - view.adjustedContentInset.bottom)
+        }
+        XCTAssertTrue(turnMainRunLoop { (replyEndBelow().map { abs($0) <= 20 }) ?? false },
+                      "the reply's end at the bottom edge: \(String(describing: replyEndBelow()))")
+        XCTAssertFalse(transcript.atEnd, "not the transcript's end")
+    }
+}

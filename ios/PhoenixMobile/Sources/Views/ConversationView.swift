@@ -369,7 +369,8 @@ struct ConversationTranscriptView: View {
         if TranscriptContainer.usesCollection {
             CollectionTranscript(
                 messages: messages, toolIndex: toolIndex, streamingText: streamingText,
-                streamingRequestId: streamingRequestId)
+                streamingRequestId: streamingRequestId, outboxSession: outboxSession,
+                streamStartSequence: streamStartSequence, jump: jump)
         } else {
             lazyStackBody
         }
