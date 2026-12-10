@@ -48,10 +48,12 @@ struct ConversationView: View {
         }
         .onAppear {
             session.start()
+            ScrollMeter.shared.conversation = session.conversationId
             readCursor.appeared()
             advanceRead()
         }
         .onDisappear {
+            ScrollMeter.shared.transcriptGone()
             readCursor.disappeared()
             session.closeView()
             Task { await session.draft.saveNow() }
@@ -468,6 +470,13 @@ struct ConversationTranscriptView: View {
                 // top is the reader's.
                 if !messages.isEmpty { DispatchQueue.main.async { [seen] in seen.bridge.showedEnd() } }
                 let newBelow = $newBelow
+                seen.bridge.scrolling = { moving in
+                    if moving {
+                        ScrollMeter.shared.began(.stack)
+                    } else {
+                        ScrollMeter.shared.ended(.stack)
+                    }
+                }
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
                     let wasFollowing = seen.scroll.mode == .following

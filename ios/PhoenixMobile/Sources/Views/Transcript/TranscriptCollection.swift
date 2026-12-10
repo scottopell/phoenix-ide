@@ -447,6 +447,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     // MARK: - The reader
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
+        ScrollMeter.shared.began(.collection)
         gestureOffset = scrollView.contentOffset.y
         send(.readerBegan(geometry))
     }
@@ -462,10 +463,15 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     }
 
     func scrollViewDidEndDragging(_ scrollView: UIScrollView, willDecelerate decelerate: Bool) {
-        if !decelerate { send(.readerStopped(geometry)) }
+        if !decelerate { readerStopped() }
     }
 
     func scrollViewDidEndDecelerating(_ scrollView: UIScrollView) {
+        readerStopped()
+    }
+
+    private func readerStopped() {
+        ScrollMeter.shared.ended(.collection)
         send(.readerStopped(geometry))
     }
 

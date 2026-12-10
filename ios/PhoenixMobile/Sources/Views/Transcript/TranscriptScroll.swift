@@ -158,6 +158,8 @@ final class TranscriptScrollBridge: NSObject {
 
     /// What the reader did.
     var reader: (TranscriptScroll.Event) -> Void = { _ in }
+    /// A reader's scroll began (true) or stopped (false).
+    var scrolling: (Bool) -> Void = { _ in }
     /// How far the end of what is followed is below the view's bottom edge.
     var targetBelow: () -> CGFloat = { 0 }
     /// The view's width changed: rows were laid out again.
@@ -249,7 +251,10 @@ final class TranscriptScrollBridge: NSObject {
         lastInsets = view.adjustedContentInset
         laidOut()
         if gesture(view) {
-            if !readerMoving { layoutChangesBeforeGesture = layoutChangesAtCommit }
+            if !readerMoving {
+                layoutChangesBeforeGesture = layoutChangesAtCommit
+                scrolling(true)
+            }
             readerMoving = true
             if let event = TranscriptScroll.readerMove(
                 from: old, to: new, targetBelow: targetBelow(), beyondContent: beyondContent(view), laidOut: resized) {
@@ -268,10 +273,12 @@ final class TranscriptScrollBridge: NSObject {
         guard readerMoving else { return }
         guard let view = scrollView else {
             readerMoving = false
+            scrolling(false)
             return
         }
         guard !gesture(view) else { return }
         readerMoving = false
+        scrolling(false)
         laidOutDuringGesture = layoutChanges != layoutChangesBeforeGesture
         reader(.readerLetGo(atTail: TranscriptScroll.atTail(below: targetBelow())))
     }
