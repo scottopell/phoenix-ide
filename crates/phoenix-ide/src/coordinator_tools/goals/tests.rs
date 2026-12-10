@@ -1485,6 +1485,8 @@ async fn production_coordinator_registry_has_exact_instance_selector_contract() 
         "apply_goal",
         "create_conversation",
         "rename_conversation",
+        "inspect_task_proposal",
+        "decide_task_proposal",
     ];
 
     assert!(!definitions
@@ -1500,6 +1502,8 @@ async fn production_coordinator_registry_has_exact_instance_selector_contract() 
             "send_conversation_message"
                 | "watch_conversation"
                 | "unwatch_conversation"
+                | "inspect_task_proposal"
+                | "decide_task_proposal"
                 | "prepare_goal"
                 | "apply_goal"
                 | "create_conversation"
