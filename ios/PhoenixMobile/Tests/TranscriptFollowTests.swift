@@ -639,7 +639,7 @@ class TranscriptFollowTests: XCTestCase {
         settle()
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
-        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
+        try XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
             XCTAssertEqual(try below(view), place, accuracy: 2, "the reply did not move")
         }
     }
