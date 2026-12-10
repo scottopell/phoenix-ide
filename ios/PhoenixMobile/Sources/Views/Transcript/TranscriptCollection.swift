@@ -1,18 +1,6 @@
 import SwiftUI
 import UIKit
 
-/// Which container draws the transcript (ADR-370). The collection view replaces the lazy
-/// stack slice by slice; until it is the default, it is chosen here.
-enum TranscriptContainer {
-    static let key = "transcript.container"
-    static let collection = "collection"
-    static let stack = "stack"
-
-    static var usesCollection: Bool {
-        UserDefaults.standard.string(forKey: key) == collection
-    }
-}
-
 /// One row of the collection transcript: a message by its id, or the reply as it streams.
 enum TranscriptRow: Hashable, Sendable {
     /// A `TranscriptUnit`, by its id: a message, or a run of tool activity.
@@ -48,7 +36,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The offset at the last move of a reader's gesture.
     private var gestureOffset: CGFloat = 0
     private var messageCount = 0
-    private var conversation: String?
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
     private var jumpToken: UUID?
@@ -186,7 +173,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         if sent { send(.explicitEnd) }
         messageCount = list.count
-        conversation = list.first?.conversation_id
         // What a row draws changed: its height is measured again when it is drawn.
         for row in changed { heights[row] = nil }
 
@@ -449,7 +435,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     // MARK: - The reader
 
     func scrollViewWillBeginDragging(_ scrollView: UIScrollView) {
-        ScrollMeter.shared.began(.collection, conversation: conversation)
         gestureOffset = scrollView.contentOffset.y
         send(.readerBegan(geometry))
     }
@@ -473,7 +458,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     }
 
     private func readerStopped() {
-        ScrollMeter.shared.ended(.collection)
         send(.readerStopped(geometry))
     }
 

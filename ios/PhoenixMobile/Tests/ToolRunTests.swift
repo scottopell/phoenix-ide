@@ -129,8 +129,8 @@ final class ToolRunTests: XCTestCase {
         XCTAssertEqual(TranscriptUnit.build(messages, compact: false).count, messages.count)
     }
 
-    /// Off on the lazy-stack transcript, until closing an opened run cannot block it (42040).
-    func testTheDefaultIsOffOnTheLazyStack() {
-        XCTAssertFalse(CompactToolActivity.defaultOn)
+    /// On by default: an opened run closes again on the collection transcript (42040).
+    func testTheDefaultIsOn() {
+        XCTAssertTrue(CompactToolActivity.defaultOn)
     }
 }

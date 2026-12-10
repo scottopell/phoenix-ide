@@ -5,7 +5,6 @@ extension PhoenixMobileFixtureUITests {
         app.launchArguments = [
             "-ui-testing-reset", "-seed-heavy-cache", "-seed-heavy-count", "\(count)", "-main-thread-watchdog-ms", "3000",
             "-phoenix.serverURL", "https://127.0.0.1:1", "-phoenix.trustSelfSigned", "YES",
-            "-transcript.container", "collection",
         ] + extra
         app.launch()
     }

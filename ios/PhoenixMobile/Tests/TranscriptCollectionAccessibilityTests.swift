@@ -85,15 +85,6 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         }.joined(separator: "; ")
     }
 
-    func testTheLazyStackForComparison() throws {
-        let messages = (0..<30).map(Self.message)
-        let controller = UIHostingController(rootView: ConversationTranscriptView(
-            messages: messages, toolIndex: [:], streamingText: "").frame(height: 600))
-        try host(controller)
-        let found = elements(controller.view)
-        print("lazy stack: \(found.count) elements: " + describe(found))
-    }
-
     private func check(_ collection: UICollectionView, _ name: String) {
         turnMainRunLoop { elements(collection).contains { ($0.accessibilityValue ?? $0.accessibilityLabel ?? "").hasPrefix("Message 29") } }
         let found = elements(collection)
