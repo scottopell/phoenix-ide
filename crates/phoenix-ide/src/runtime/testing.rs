@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 pub struct MockLlmClient {
     responses: Mutex<VecDeque<Result<LlmResponse, LlmError>>>,
     freeze_failure: Mutex<Option<LlmError>>,
+    input_counts: Mutex<VecDeque<phoenix_llm::ProviderInputCount>>,
+    counted_requests: Mutex<Vec<LlmRequest>>,
     model_id: String,
     /// Record of all requests made
     pub requests: Mutex<Vec<LlmRequest>>,
@@ -42,6 +44,8 @@ impl MockLlmClient {
         Self {
             responses: Mutex::new(VecDeque::new()),
             freeze_failure: Mutex::new(None),
+            input_counts: Mutex::new(VecDeque::new()),
+            counted_requests: Mutex::new(Vec::new()),
             model_id: model_id.into(),
             requests: Mutex::new(Vec::new()),
             request_count_tx,
@@ -56,6 +60,14 @@ impl MockLlmClient {
     /// Queue an error response
     pub fn queue_error(&self, error: LlmError) {
         self.responses.lock().unwrap().push_back(Err(error));
+    }
+
+    pub fn queue_input_count(&self, count: phoenix_llm::ProviderInputCount) {
+        self.input_counts.lock().unwrap().push_back(count);
+    }
+
+    pub fn recorded_counts(&self) -> Vec<LlmRequest> {
+        self.counted_requests.lock().unwrap().clone()
     }
 
     pub fn fail_freeze_once(&self, error: LlmError) {
@@ -80,6 +92,14 @@ impl LlmClient for MockLlmClient {
             return Err(error);
         }
         Ok(self)
+    }
+
+    async fn count_input(
+        &self,
+        request: &LlmRequest,
+    ) -> Result<Option<phoenix_llm::ProviderInputCount>, LlmError> {
+        self.counted_requests.lock().unwrap().push(request.clone());
+        Ok(self.input_counts.lock().unwrap().pop_front())
     }
 
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
