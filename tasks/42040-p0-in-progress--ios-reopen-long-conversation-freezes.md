@@ -114,6 +114,22 @@ launch-argument open, accessibility switch).
   collection transcript is the only one, remove the footer's warning, and remove the
   skip in `testAnOpenedRunClosesAgain`.
 
+## Slice (c) device step: scroll hitches, both containers (ADR-370)
+
+On a physical iPhone, Release build, the same long conversation (hundreds of messages
+with tool calls) for both runs. About five minutes.
+
+1. In Xcode: Product > Profile (Release). Choose the Animation Hitches template.
+2. Edit Scheme > Profile > Arguments: add `-transcript.container collection`.
+3. Record. Open the conversation, wait 3 s, then flick up hard five times in a row, to
+   about 60 messages from the end. Stop recording.
+4. Note from the Hitches track: the hitch count, the total hitch time (ms), and the
+   device's frame interval (8.3 ms on ProMotion, 16.7 ms otherwise).
+5. Change the argument to `-transcript.container stack` and repeat steps 3 and 4 with
+   the same gesture.
+6. The gate holds when the collection's hitch count and its total hitch time are each
+   no greater than the lazy stack's. Put both sets of numbers in this task.
+
 ## The collection transcript (ADR-370), first numbers
 
 - Seeded-cache watchdog test, same harness, 3 runs each:

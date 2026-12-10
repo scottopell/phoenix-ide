@@ -14,7 +14,8 @@ enum TranscriptContainer {
 
 /// One row of the collection transcript: a message by its id, or the reply as it streams.
 enum TranscriptRow: Hashable, Sendable {
-    case message(String)
+    /// A `TranscriptUnit`, by its id: a message, or a run of tool activity.
+    case unit(String)
     case streaming
 }
 
@@ -25,6 +26,7 @@ struct CollectionTranscript: UIViewControllerRepresentable {
     let streamingText: String
     var streamingRequestId: String?
     @Environment(AppModel.self) private var model: AppModel?
+    @AppStorage(CompactToolActivity.key) private var compactToolActivity = CompactToolActivity.defaultOn
 
     func makeUIViewController(context: Context) -> TranscriptCollectionController {
         TranscriptCollectionController()
@@ -34,7 +36,8 @@ struct CollectionTranscript: UIViewControllerRepresentable {
         controller.update(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId,
-            environment: TranscriptRowEnvironment(values: context.environment, model: model))
+            environment: TranscriptRowEnvironment(values: context.environment, model: model),
+            compact: compactToolActivity)
     }
 }
 
@@ -45,7 +48,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private(set) var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRow>!
 
-    private var messages: [String: Message] = [:]
+    private var units: [String: TranscriptUnit] = [:]
     private var rows: [TranscriptRow] = []
     /// The reply as it streams, observed by its one cell.
     private let streaming = StreamingReply()
@@ -65,6 +68,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private(set) var rowsConfigured: Set<TranscriptRow> = []
     /// Heights reported that changed what was known.
     private(set) var heightsChanged = 0
+    /// The rows a height is kept for.
+    var rowsWithHeights: Set<TranscriptRow> { Set(heights.keys) }
     /// Rows sized before their cells were made.
     private(set) var presized = 0
     var layoutPasses: Int { layout.passes }
@@ -93,8 +98,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         collectionView.backgroundColor = .clear
         collectionView.keyboardDismissMode = .interactive
         collectionView.alwaysBounceVertical = true
-        // A cell made ahead of the screen is a hosted row sized for nothing in view.
-        collectionView.isPrefetchingEnabled = false
         collectionView.delegate = self
         collectionView.accessibilityIdentifier = "conversation.transcript"
         view.addSubview(collectionView)
@@ -113,22 +116,25 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 
     func update(
         messages list: [Message], toolIndex: [String: ToolUseRef], streamingText: String,
-        streamingRequestId: String?, environment: TranscriptRowEnvironment
+        streamingRequestId: String?, environment: TranscriptRowEnvironment, compact: Bool = false
     ) {
         loadViewIfNeeded()
         context.take(environment, toolIndex: toolIndex)
+        let built = TranscriptUnit.build(list, compact: compact)
         var changed: [TranscriptRow] = []
-        var next: [String: Message] = [:]
-        for message in list {
-            next[message.message_id] = message
-            if let old = messages[message.message_id], old != message {
-                changed.append(.message(message.message_id))
+        var next: [String: TranscriptUnit] = [:]
+        for unit in built {
+            next[unit.id] = unit
+            if let old = units[unit.id], old.messages != unit.messages {
+                changed.append(.unit(unit.id))
             }
         }
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
-        messages = next
-        rows = list.map { .message($0.message_id) } + (streamingText.isEmpty ? [] : [.streaming])
+        for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
+        if streamingText.isEmpty { heights[.streaming] = nil }
+        units = next
+        rows = built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
         // What a row draws changed: its height is measured again when it is drawn.
         for row in changed { heights[row] = nil }
 
@@ -179,11 +185,19 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let report: (CGFloat) -> Void = { [weak self] height in self?.measured(row, height) }
         let context = context
         switch row {
-        case .message(let id):
-            guard let message = messages[id] else { return nil }
-            return AnyView(MeasuredRow(report: report) {
-                ContextualRow(context: context) { MessageView(message: message, toolIndex: $0.toolIndex) }
-            })
+        case .unit(let id):
+            switch units[id] {
+            case .message(let message):
+                return AnyView(MeasuredRow(report: report) {
+                    ContextualRow(context: context) { MessageView(message: message, toolIndex: $0.toolIndex) }
+                })
+            case .toolRun(let run):
+                return AnyView(MeasuredRow(report: report) {
+                    ContextualRow(context: context) { ToolRunRow(run: run, toolIndex: $0.toolIndex) }
+                })
+            case nil:
+                return nil
+            }
         case .streaming:
             let streaming = streaming
             return AnyView(MeasuredRow(report: report) {

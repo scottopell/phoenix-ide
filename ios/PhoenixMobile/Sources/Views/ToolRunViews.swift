@@ -23,6 +23,14 @@ enum TranscriptUnit: Identifiable {
         }
     }
 
+    /// The messages it draws, in order.
+    var messages: [Message] {
+        switch self {
+        case .message(let message): [message]
+        case .toolRun(let run): run.messages
+        }
+    }
+
     func contains(_ messageID: String) -> Bool {
         switch self {
         case .message(let message): message.message_id == messageID

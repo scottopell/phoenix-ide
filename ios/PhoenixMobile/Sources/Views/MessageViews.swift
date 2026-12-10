@@ -11,7 +11,15 @@ struct MessageView: View {
     let message: Message
     var toolIndex: [String: ToolUseRef] = [:]
 
+    #if DEBUG
+    /// The messages drawn since the set was emptied: which rows a scroll reached.
+    @MainActor static var drawnForTesting: Set<String> = []
+    #endif
+
     var body: some View {
+        #if DEBUG
+        let _ = Self.drawnForTesting.insert(message.message_id)
+        #endif
         // Recovery markers (dismissed errors, answered questions) persist
         // with display_data.hidden — the web renderer skips them; so do we.
         if message.display_data?["hidden"]?.boolValue == true {
