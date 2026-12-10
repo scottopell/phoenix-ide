@@ -4,8 +4,10 @@ import SwiftUI
 /// the whole app, in Settings.
 enum CompactToolActivity {
     static let key = "transcript.compactToolActivity"
-    /// The default until the reader chooses.
-    static let defaultOn = true
+    /// The default until the reader chooses: off while the transcript is the lazy stack, on
+    /// which closing an opened run can block the main thread under an assistive client
+    /// (task 42040).
+    static let defaultOn = false
 }
 
 /// What the transcript draws as one row: a message, or a run of tool calls and their results.
@@ -37,7 +39,9 @@ enum TranscriptUnit: Identifiable {
         var units: [TranscriptUnit] = []
         var pending: [Message] = []
         var calls: [(id: String, name: String)] = []
-        var callIDs: Set<String> = []
+        /// Calls of the run still without their result, by id: a result joins the run only
+        /// while one of its calls with that id is unanswered.
+        var unanswered: [String: Int] = [:]
         func flush() {
             let run = ToolRun(messages: pending, calls: calls)
             if calls.count >= 2, run.isComplete {
@@ -47,15 +51,16 @@ enum TranscriptUnit: Identifiable {
             }
             pending = []
             calls = []
-            callIDs = []
+            unanswered = [:]
         }
         for message in messages {
             if let uses = toolOnlyCalls(message) {
                 pending.append(message)
                 calls += uses
-                callIDs.formUnion(uses.map(\.id))
+                for use in uses { unanswered[use.id, default: 0] += 1 }
             } else if message.message_type == "tool", let id = message.content["tool_use_id"]?.stringValue,
-                      callIDs.contains(id) {
+                      (unanswered[id] ?? 0) > 0 {
+                unanswered[id]! -= 1
                 pending.append(message)
             } else {
                 flush()

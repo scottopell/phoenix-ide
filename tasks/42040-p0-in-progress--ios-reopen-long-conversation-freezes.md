@@ -108,3 +108,8 @@ launch-argument open, accessibility switch).
 - Closing an opened run is its own test, `testAnOpenedRunClosesAgain`. It runs with the
   main-thread watchdog on the collection transcript only, and is skipped with this task
   named on the lazy stack. Slice (c) removes the skip.
+- Until slice (c): compact tool activity is off by default (`CompactToolActivity.defaultOn
+  = false`), and the Settings footer says that closing an opened run can freeze the app
+  with VoiceOver or Voice Control. Slice (c) checklist: set the default on when the
+  collection transcript is the only one, remove the footer's warning, and remove the
+  skip in `testAnOpenedRunClosesAgain`.

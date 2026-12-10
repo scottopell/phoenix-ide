@@ -62,7 +62,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Conversation")
                 } footer: {
-                    Text("Runs of tool calls are one row that opens to each call and result.")
+                    Text("Runs of tool calls are one row that opens to each call and result. Closing an opened run can freeze the app with VoiceOver or Voice Control until the new transcript lands.")
                 }
 
                 Section {

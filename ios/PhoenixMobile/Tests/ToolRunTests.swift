@@ -129,7 +129,8 @@ final class ToolRunTests: XCTestCase {
         XCTAssertEqual(TranscriptUnit.build(messages, compact: false).count, messages.count)
     }
 
-    func testTheDefaultIsCompact() {
-        XCTAssertTrue(CompactToolActivity.defaultOn)
+    /// Off on the lazy-stack transcript, until closing an opened run cannot block it (42040).
+    func testTheDefaultIsOffOnTheLazyStack() {
+        XCTAssertFalse(CompactToolActivity.defaultOn)
     }
 }
