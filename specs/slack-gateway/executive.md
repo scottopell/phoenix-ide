@@ -77,15 +77,22 @@ starting a workflow sample without enough remaining allowance. Clarifications an
 plain follow-ups stay in Phoenix. The original Slack discussion is never the
 automatic return destination.
 
+Regression fixtures use the connector's blockquoted exact and parent-scoped
+reply reads. Phoenix removes the outer framing before checking reactions, emoji
+prefixes, and the forwarded-note boundary. The inbox fixture covers a search
+result accompanied by Slack's prose page-limit notice. Phoenix verifies the
+result, reports the incomplete scan, and restarts from the current window.
+
 ## Production boundary
 
 Saved capture is an opt-in addition under [ADR-250](../adrs/250_saved-messages-create-private-any-age-captures.md).
 It accepts any source age, initializes independently, and has no source-message
 acknowledgment or thread response. It has been deployed and an owner-run capture
-has produced a native briefing. The personal-channel addition is not deployed or activated.
+has produced a native briefing.
 
 Production runs the canonical public schema with the single-emoji and Saved
-features installed. The channel addition requires a preserving schema upgrade.
+features installed. Read-only checks on v0.13.2-rc.40 also verified an initialized
+submission channel and reproduced the connector formats covered above.
 Private configuration, recipients, and operational records stay outside
 the public repository.
 
@@ -123,10 +130,7 @@ missing compatibility probe argument; both are corrected with regression coverag
 A follow-up check also retains the workspace-identity argument form, which omits
 that optional argument. Its regression test and final review recheck pass.
 
-Production-owned read inspection has demonstrated Saved access. Channel forwarding
-has been checked read-only through the chat connector; that check does not establish
-Phoenix-owned channel transport qualification or authorize activation. Before channel
-activation, qualify the installed transport and approve a controlled live test. Local tests
+Production-owned read inspection has demonstrated Saved access. Local tests
 exercise any-age and any-author sources, independent scopes, restart continuity,
 private outcomes and shared scheduling. A simulated collection beyond the
 connector's page ceiling must remain visibly incomplete, preserve readiness and

@@ -1,6 +1,6 @@
 //! One non-overlapping pass; all work admission uses the native service.
 use super::{
-    slack::{Page, Slack},
+    slack::{Page, PageEnd, Slack, PAGE_LIMIT_REACHED},
     Config, Pass, QueryKind,
 };
 use crate::api::AppState;
@@ -257,8 +257,10 @@ pub(super) async fn discover_ordered(
                 Ok(PageProgress::Retained) => failed[index] = true,
                 Err(e) => {
                     failed[index] = true;
+                    let provider_limited =
+                        e == PAGE_LIMIT_REACHED || e.contains("page_limit_exceeded");
                     if kind == QueryKind::Saved {
-                        let restart = e.contains("page_limit_exceeded")
+                        let restart = provider_limited
                             || e.contains("invalid_cursor")
                             || e.contains("Repeated Saved cursor");
                         state
@@ -267,7 +269,7 @@ pub(super) async fn discover_ordered(
                             .await
                             .map_err(err)?;
                     } else if kind == QueryKind::Inbox {
-                        let restart = e.contains("page_limit_exceeded")
+                        let restart = provider_limited
                             || e.contains("invalid_cursor")
                             || e.contains("Repeated submission cursor");
                         state
@@ -400,19 +402,32 @@ async fn discover_page(
         (scan.get("cursor"), scan.get("after_date"))
     };
     let page = slack.search(c, kind, cursor.as_deref(), &after).await?;
-    if kind == QueryKind::Saved && page.cursor.is_some() && page.cursor == cursor {
-        return Err("Repeated Saved cursor; discovery remains incomplete".into());
-    }
-    if kind == QueryKind::Inbox && page.cursor.is_some() && page.cursor == cursor {
-        return Err("Repeated submission cursor; discovery remains incomplete".into());
+    if page
+        .next_cursor()
+        .is_some_and(|next| Some(next) == cursor.as_deref())
+    {
+        match kind {
+            QueryKind::Saved => {
+                return Err("Repeated Saved cursor; discovery remains incomplete".into())
+            }
+            QueryKind::Inbox => {
+                return Err("Repeated submission cursor; discovery remains incomplete".into())
+            }
+            QueryKind::Prefix | QueryKind::Reaction => {}
+        }
     }
     if !accept_page_sources(state, c, slack, &page, kind, baseline).await? {
         return Ok(PageProgress::Retained);
     }
+    let next = match &page.end {
+        PageEnd::Complete => None,
+        PageEnd::Next(cursor) => Some(cursor.as_str()),
+        PageEnd::ProviderLimit => return Err(PAGE_LIMIT_REACHED.into()),
+    };
     if kind == QueryKind::Saved {
         state
             .db
-            .slack_saved_checkpoint(&c.workspace, &c.owner, page.cursor.as_deref())
+            .slack_saved_checkpoint(&c.workspace, &c.owner, next)
             .await
             .map_err(err)?;
     } else if kind == QueryKind::Inbox {
@@ -424,15 +439,15 @@ async fn discover_page(
                 c.inbox_channel
                     .as_deref()
                     .ok_or("Submission channel unavailable")?,
-                page.cursor.as_deref(),
+                next,
             )
             .await
             .map_err(err)?;
     } else {
         sqlx::query("UPDATE slack_gateway_discovery SET cursor=?4,complete=?5 WHERE workspace=?1 AND owner=?2 AND kind=?3")
-            .bind(&c.workspace).bind(&c.owner).bind(kind.as_str()).bind(&page.cursor).bind(page.cursor.is_none()).execute(state.db.pool()).await.map_err(err)?;
+            .bind(&c.workspace).bind(&c.owner).bind(kind.as_str()).bind(next).bind(next.is_none()).execute(state.db.pool()).await.map_err(err)?;
     }
-    Ok(if page.cursor.is_none() {
+    Ok(if next.is_none() {
         PageProgress::Complete
     } else {
         PageProgress::Advanced
@@ -1473,9 +1488,10 @@ mod tests {
                         ts.replace('.', "")
                     ),
                     observed_at_unix_micros: 100,
+                    text_layout: super::super::slack::TextLayout::Plain,
                 })
                 .collect(),
-            cursor: None,
+            end: PageEnd::Complete,
         };
         assert!(
             accept_page_sources(&state, &c, &slack, &page, QueryKind::Reaction, true)

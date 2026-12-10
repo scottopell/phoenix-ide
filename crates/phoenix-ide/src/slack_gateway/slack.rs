@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 pub(super) const CALL_LIMIT: u32 = 16;
+pub(super) const PAGE_LIMIT_REACHED: &str = "Page limit reached - more results exist, but no more pages can be fetched. Narrow the query (more specific terms, or in:, from: or date filters) to see them.";
 const BUDGET_EXHAUSTED: &str = "Gateway call budget exhausted; operation was not dispatched";
 
 pub(super) struct Slack {
@@ -30,10 +31,47 @@ pub(super) struct Hit {
     pub root: String,
     pub url: String,
     pub observed_at_unix_micros: i64,
+    pub text_layout: TextLayout,
+}
+#[derive(Debug, Clone, Copy)]
+pub(super) enum TextLayout {
+    Plain,
+    Blockquoted,
+}
+impl TextLayout {
+    fn decode(self, rendered: &str) -> Result<String, String> {
+        match self {
+            Self::Plain => Ok(rendered.to_owned()),
+            Self::Blockquoted => {
+                let lines = rendered
+                    .lines()
+                    .map(|line| {
+                        line.strip_prefix("> ")
+                            .or_else(|| (line == ">").then_some(""))
+                            .ok_or("Unexpected Slack blockquote framing")
+                    })
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok(lines.join("\n"))
+            }
+        }
+    }
 }
 pub(super) struct Page {
     pub hits: Vec<Hit>,
-    pub cursor: Option<String>,
+    pub end: PageEnd,
+}
+pub(super) enum PageEnd {
+    Complete,
+    Next(String),
+    ProviderLimit,
+}
+impl Page {
+    pub fn next_cursor(&self) -> Option<&str> {
+        match &self.end {
+            PageEnd::Next(cursor) => Some(cursor),
+            PageEnd::Complete | PageEnd::ProviderLimit => None,
+        }
+    }
 }
 pub(super) struct VerifiedSource {
     pub source: SlackSource,
@@ -331,6 +369,7 @@ impl Slack {
             .trim_end()
             .strip_suffix("\n\nNo thread messsages")
             .ok_or("Exact source read did not isolate one message")?;
+        let raw = hit.text_layout.decode(raw)?;
         if inbox && author != c.owner {
             return Ok(None);
         }
@@ -345,18 +384,18 @@ impl Slack {
         if !saved
             && !inbox
             && !reaction
-            && (author != c.owner || strip_trigger(raw, &c.trigger_emoji).is_none())
+            && (author != c.owner || strip_trigger(&raw, &c.trigger_emoji).is_none())
         {
             return Ok(None);
         }
-        let owner_prefix = author == c.owner && strip_trigger(raw, &c.trigger_emoji).is_some();
+        let owner_prefix = author == c.owner && strip_trigger(&raw, &c.trigger_emoji).is_some();
         let Some((reactions, reaction_read_verified)) = self
-            .source_reactions(c, hit, raw, owner_prefix || saved || inbox)
+            .source_reactions(c, hit, &raw, owner_prefix || saved || inbox)
             .await?
         else {
             return Ok(None);
         };
-        let body = reactions.message_body(raw)?;
+        let body = reactions.message_body(&raw)?;
         let prefix = strip_trigger(&body, &c.trigger_emoji);
         if !saved
             && !inbox
@@ -377,7 +416,7 @@ impl Slack {
         let thread = field(&v, "messages")?;
         thread_source(thread, &hit.root)?;
         if hit.root != hit.ts {
-            verify_thread_reply(&v, &hit.ts, &author, &body, &reactions)?;
+            verify_thread_reply(&v, hit, &author, &body, &reactions)?;
         }
         let kind = if !saved && author == c.owner {
             SlackRequestKind::Explicit
@@ -526,7 +565,7 @@ fn source_bounds(ts: &str) -> Result<(String, String), String> {
 
 fn verify_thread_reply(
     value: &Value,
-    ts: &str,
+    hit: &Hit,
     author: &str,
     body: &str,
     reactions: &ReactionEvidence,
@@ -538,7 +577,8 @@ fn verify_thread_reply(
         .rsplit_once("\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\n")
         .ok_or("Source is not verified in the claimed root thread")?;
     let (reply_author, reply_body) =
-        thread_source(&format!("=== THREAD PARENT MESSAGE ===\n{reply}"), ts)?;
+        thread_source(&format!("=== THREAD PARENT MESSAGE ===\n{reply}"), &hit.ts)?;
+    let reply_body = hit.text_layout.decode(reply_body.trim_end())?;
     if reply_author != author || reactions.message_body(&reply_body)?.trim() != body.trim() {
         return Err("Thread reply differs from the exact source".into());
     }
@@ -741,9 +781,10 @@ fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
     let paging = field(v, "pagination_info")?;
     let paging = paging.trim();
     let paging = paging.strip_suffix(r"\n").unwrap_or(paging).trim();
-    let cursor = match paging {
-        "End of results" | "End of results - No more pages available." => None,
-        _ => Some(
+    let end = match paging {
+        "End of results" | "End of results - No more pages available." => PageEnd::Complete,
+        PAGE_LIMIT_REACHED => PageEnd::ProviderLimit,
+        _ => PageEnd::Next(
             paging
                 .strip_prefix("For the next page of results use cursor `")
                 .and_then(|value| value.strip_suffix('`'))
@@ -756,10 +797,17 @@ fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
     // Exactly one result per page: never interpret source text containing a
     // forged result header as another search hit. Pagination is outside source text.
     if let Some((_, part)) = results.split_once("### Result ") {
-        let header = part
-            .split_once("\nText:")
-            .map(|(header, _)| header)
-            .ok_or("Missing source text")?;
+        let (header, preview) = part.split_once("\nText:").ok_or("Missing source text")?;
+        // In the blockquoted connector layout the Text label is followed by a
+        // space and newline. Only the subsequent exact read supplies the body.
+        let text_layout = if results.starts_with("# Search Results for: ")
+            && preview.starts_with(" \n")
+            && preview.ends_with("\n\n---\n\n")
+        {
+            TextLayout::Blockquoted
+        } else {
+            TextLayout::Plain
+        };
         let channel_line = header
             .lines()
             .find(|l| l.starts_with("Channel:"))
@@ -816,6 +864,7 @@ fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
             root,
             url: url.into(),
             observed_at_unix_micros: chrono::Utc::now().timestamp_micros(),
+            text_layout,
         });
     }
     if hits.is_empty()
@@ -826,7 +875,7 @@ fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
     {
         return Err("Unrecognized Slack search format".into());
     }
-    Ok(Page { hits, cursor })
+    Ok(Page { hits, end })
 }
 fn validate_ts(ts: &str) -> Result<(), String> {
     let Some((a, b)) = ts.split_once('.') else {
@@ -1017,6 +1066,7 @@ mod tests {
             root: ts.clone(),
             url: "source".into(),
             observed_at_unix_micros: 1,
+            text_layout: TextLayout::Plain,
         };
         for author in ["UOWNER", "UOTHER"] {
             let mut slack = Slack::new(Arc::new(McpClientManager::new()), &c);
@@ -1285,6 +1335,7 @@ mod tests {
                 root: ts,
                 url: "source".into(),
                 observed_at_unix_micros: 1,
+                text_layout: TextLayout::Plain,
             };
             let result = slack
                 .source(&c, &hit, QueryKind::emoji(reaction_query))
@@ -1334,6 +1385,7 @@ mod tests {
                 root: ts,
                 url: "source".into(),
                 observed_at_unix_micros: 1,
+                text_layout: TextLayout::Plain,
             };
             let result = slack.source(&c, &hit, QueryKind::emoji(reaction)).await;
             if prefix {
@@ -1368,6 +1420,7 @@ mod tests {
                 root: "100.000001".into(),
                 url: "https://example.slack.com/archives/C123/p100000001".into(),
                 observed_at_unix_micros: 1000,
+                text_layout: TextLayout::Plain,
             };
             let source = slack
                 .source(&c, &hit, QueryKind::Saved)
@@ -1471,6 +1524,7 @@ mod tests {
                 root: root.clone(),
                 url: "https://example.slack.com/source".into(),
                 observed_at_unix_micros: 1,
+                text_layout: TextLayout::Plain,
             };
             assert_eq!(slack.source(&c, &hit, mode).await.is_ok(), matches);
             assert_eq!(slack.calls.load(Ordering::Relaxed), 2);
@@ -1485,10 +1539,10 @@ mod tests {
             "End of results - No more pages available.",
             r"End of results - No more pages available.\n",
         ] {
-            assert!(parse_page(&page(terminal), &config())
-                .unwrap()
-                .cursor
-                .is_none());
+            assert!(matches!(
+                parse_page(&page(terminal), &config()).unwrap().end,
+                PageEnd::Complete
+            ));
         }
         assert_eq!(
             parse_page(
@@ -1496,8 +1550,7 @@ mod tests {
                 &config()
             )
             .unwrap()
-            .cursor
-            .as_deref(),
+            .next_cursor(),
             Some("opaque=")
         );
         for malformed in [
@@ -1559,6 +1612,7 @@ mod tests {
                     root: ts.clone(),
                     url: "source".into(),
                     observed_at_unix_micros: 1,
+                    text_layout: TextLayout::Plain,
                 };
                 let mut slack = Slack::new(state.mcp_manager.clone(), &c);
                 let calls = Arc::new(AtomicU32::new(0));
@@ -1614,33 +1668,53 @@ mod tests {
     #[tokio::test]
     async fn exact_source_body_controls_trigger_and_instruction() {
         let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
-        for (body, reaction, expected) in [
-            ("Edited away the trigger", false, None),
-            (
-                "🔥 New complete instruction",
-                false,
-                Some("New complete instruction"),
-            ),
-            (
-                "Latest plain follow-up",
-                true,
-                Some("Latest plain follow-up"),
-            ),
-            (
-                "🔥 preserve\nReactions: rollout (1)",
-                false,
-                Some("preserve\nReactions: rollout (1)"),
-            ),
-            (
-                "🔥 preserve\nReactions: rollout (1)",
-                true,
-                Some("preserve\nReactions: rollout (1)"),
-            ),
-        ] {
+        for (blockquoted, (body, reaction, expected)) in
+            [false, true].into_iter().flat_map(|blockquoted| {
+                [
+                    ("Edited away the trigger", false, None),
+                    ("> 🔥 Quoted instruction only", false, None),
+                    (
+                        "🔥 New complete instruction",
+                        false,
+                        Some("New complete instruction"),
+                    ),
+                    (
+                        "Latest plain follow-up",
+                        true,
+                        Some("Latest plain follow-up"),
+                    ),
+                    (
+                        "🔥 preserve\nReactions: rollout (1)",
+                        false,
+                        Some("preserve\nReactions: rollout (1)"),
+                    ),
+                    (
+                        "🔥 preserve\nReactions: rollout (1)",
+                        true,
+                        Some("preserve\nReactions: rollout (1)"),
+                    ),
+                ]
+                .map(move |case| (blockquoted, case))
+            })
+        {
             let c = config();
             let ts = format!("{}.000001", chrono::Utc::now().timestamp());
             let mut slack = Slack::new(state.mcp_manager.clone(), &c);
             let exact_ts = ts.clone();
+            let rendered = if reaction {
+                format!("{body}\nReactions: fire (1)")
+            } else {
+                body.to_owned()
+            };
+            let rendered = if blockquoted {
+                rendered
+                    .lines()
+                    .map(|line| format!("> {line}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            } else {
+                rendered
+            };
             slack.fixture = Some(Arc::new(move |tool, args| match tool {
                 "slack_read_thread" => {
                     if args["limit"] == 1 {
@@ -1649,7 +1723,7 @@ mod tests {
                         assert_eq!(args["latest"], latest);
                     }
                     Ok(
-                        json!({"messages":format!("=== THREAD PARENT MESSAGE ===\nFrom: Owner (UOWNER)\nTime: fixture\nMessage TS: {exact_ts}\n{body}{}\n\nNo thread messsages\n", if reaction {"\nReactions: fire (1)"} else {""}),"pagination_info":"There are no more messages in this thread."}),
+                        json!({"messages":format!("=== THREAD PARENT MESSAGE ===\nFrom: Owner (UOWNER)\nTime: fixture\nMessage TS: {exact_ts}\n{rendered}\n\nNo thread messsages\n"),"pagination_info":"There are no more messages in this thread."}),
                     )
                 }
                 "slack_get_reactions" => Ok(
@@ -1657,7 +1731,15 @@ mod tests {
                 ),
                 _ => panic!("Unexpected source tool: {tool}"),
             }));
-            let page = parse_page(&json!({"results":format!("### Result 1 of 1\nChannel: DM (ID: C123)\nMessage_ts: {ts}\nPermalink: [link](https://example.slack.com/archives/C123/p{})\nText: 🔥 Stale search instruction", ts.replace('.', "")),"pagination_info":"End of results"}), &c).unwrap();
+            let (header, preview) = if blockquoted {
+                (
+                    "# Search Results for: 🔥\n\n## Messages (1 results)\n",
+                    " \n> 🔥 Stale search instruction\n\n---\n\n",
+                )
+            } else {
+                ("", " 🔥 Stale search instruction")
+            };
+            let page = parse_page(&json!({"results":format!("{header}### Result 1 of 1\nChannel: DM (ID: C123)\nMessage_ts: {ts}\nPermalink: [link](https://example.slack.com/archives/C123/p{})\nText:{preview}", ts.replace('.', "")),"pagination_info":"End of results"}), &c).unwrap();
             let hit = &page.hits[0];
             let source = slack
                 .source(&c, hit, QueryKind::emoji(reaction))
@@ -1957,7 +2039,7 @@ mod tests {
         let decoded = decode_result(&response.to_string()).unwrap();
         let page = parse_page(&decoded, &config()).unwrap();
         assert!(page.hits.is_empty());
-        assert!(page.cursor.is_none());
+        assert!(matches!(page.end, PageEnd::Complete));
     }
     #[test]
     fn search_keeps_exact_thread_and_requires_pagination() {
