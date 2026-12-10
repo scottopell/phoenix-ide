@@ -207,7 +207,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         // Entries are made on this device only, so a new last one was just sent: the reader
         // follows it.
-        let sent = queuedIds.last.map { !self.queuedIds.contains($0) } ?? false
+        // What is queued when the transcript opens was not just sent.
+        let opened = dataSource.snapshot().numberOfItems > 0
+        let sent = opened && (queuedIds.last.map { !self.queuedIds.contains($0) } ?? false)
         // What is queued changed: the queue's row is sized again.
         if queuedIds != self.queuedIds { heights[.queue] = nil }
         self.queuedIds = queuedIds
