@@ -87,10 +87,23 @@ struct ToolRun {
 
     var id: String { messages.first?.message_id ?? "" }
 
-    private var results: [String: Message] {
-        var results: [String: Message] = [:]
-        for message in messages where message.message_type == "tool" {
-            if let id = message.content["tool_use_id"]?.stringValue { results[id] = message }
+    /// Each call's result by the call's place in `calls`. A result answers the latest call
+    /// before it with its id that has none yet: a provider may use an id again.
+    private var results: [Int: Message] {
+        var results: [Int: Message] = [:]
+        var open: [Int] = []
+        var next = 0
+        for message in messages {
+            if message.message_type == "tool" {
+                guard let id = message.content["tool_use_id"]?.stringValue,
+                      let at = open.lastIndex(where: { calls[$0].id == id })
+                else { continue }
+                results[open.remove(at: at)] = message
+            } else if let blocks = message.content.arrayValue {
+                let count = blocks.filter { $0["type"]?.stringValue == "tool_use" && $0["name"]?.stringValue != "think" }.count
+                open += (next..<min(next + count, calls.count))
+                next += count
+            }
         }
         return results
     }
@@ -99,18 +112,13 @@ struct ToolRun {
     /// is the last one reported for its handle, so a later wait that saw it end closes it.
     var isComplete: Bool {
         let results = results
-        let byID = Dictionary(calls.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         var latest: [String: Bool] = [:]
-        for message in messages where message.message_type == "tool" {
-            guard let id = message.content["tool_use_id"]?.stringValue,
-                  let call = byID[id],
-                  let outcome = bash(call, message), let handle = outcome.handle
-            else { continue }
-            latest[handle] = outcome.inFlight
+        for (i, result) in results.sorted(by: { $0.value.sequence_id < $1.value.sequence_id }) {
+            if let outcome = bash(calls[i], result), let handle = outcome.handle { latest[handle] = outcome.inFlight }
         }
-        return calls.allSatisfy { call in
-            guard let result = results[call.id] else { return false }
-            guard let outcome = bash(call, result) else { return true }
+        return calls.indices.allSatisfy { i in
+            guard let result = results[i] else { return false }
+            guard let outcome = bash(calls[i], result) else { return true }
             return !(outcome.handle.flatMap { latest[$0] } ?? outcome.inFlight)
         }
     }
@@ -118,12 +126,10 @@ struct ToolRun {
     /// Results marked as errors, and bash commands that exited non-zero or were killed,
     /// which the server returns without the error mark (`BashResult.isFailure`).
     var failed: Int {
-        let results = results
-        return calls.filter { call in
-            guard let result = results[call.id] else { return false }
+        results.filter { i, result in
             let marked = result.content["is_error"]?.boolValue
                 ?? (result.content["error"] != nil && result.content["error"] != .null)
-            return marked || (bash(call, result)?.failure ?? false)
+            return marked || (bash(calls[i], result)?.failure ?? false)
         }.count
     }
 

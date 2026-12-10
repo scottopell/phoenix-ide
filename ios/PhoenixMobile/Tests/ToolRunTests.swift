@@ -91,6 +91,26 @@ final class ToolRunTests: XCTestCase {
         XCTAssertEqual(again.count, 1)
     }
 
+    /// A provider may use a call's id again in a later response: the earlier call's result
+    /// does not answer the later one, which stays under way until its own result comes.
+    func testAReusedCallIDIsAnsweredOnlyByItsOwnResult() throws {
+        func call(_ message: String, _ id: String, _ seq: Int64) throws -> Message {
+            try JSONDecoder().decode(Message.self, from: Data(#"{"message_id":"\#(message)","sequence_id":\#(seq),"message_type":"agent","content":[{"type":"tool_use","id":"\#(id)","name":"read_file","input":{"path":"a"}}]}"#.utf8))
+        }
+        func result(_ message: String, _ id: String, _ seq: Int64) -> Message {
+            Message(message_id: message, conversation_id: nil, sequence_id: seq, message_type: "tool",
+                    content: .object(["tool_use_id": .string(id), "content": .string("ok"), "is_error": .bool(false)]),
+                    display_data: nil, created_at: nil)
+        }
+        let underWay = try [call("u1", "x", 1), result("r1", "x", 2), call("u2", "x", 3)]
+        XCTAssertEqual(kinds(TranscriptUnit.build(underWay, compact: true)), ["agent", "tool", "agent"], "the second call is under way")
+        let done = try underWay + [result("r2", "x", 4)]
+        guard case .toolRun(let run) = try XCTUnwrap(TranscriptUnit.build(done, compact: true).first) else {
+            return XCTFail("one run once both are answered")
+        }
+        XCTAssertEqual(run.summary, "read_file 2")
+    }
+
     func testOneCallAloneIsNotARun() {
         let messages = Array(FixtureScenario.toolRunMessages.prefix(4))
         XCTAssertEqual(kinds(TranscriptUnit.build(messages, compact: true)), ["user", "agent", "agent", "tool"])
