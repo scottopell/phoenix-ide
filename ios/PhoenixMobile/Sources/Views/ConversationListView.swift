@@ -34,6 +34,9 @@ struct ConversationListView: View {
         NavigationStack(path: $navPath) {
             VStack(spacing: 0) {
                 OfflineBanner()
+                #if DEBUG
+                    .onAppear { MainThreadWatchdog.mark("list appear") }
+                #endif
                 Button {
                     guard !openingCoordinator else { return }
                     openingCoordinator = true

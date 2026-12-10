@@ -16,7 +16,7 @@ extension PhoenixMobileFixtureUITests {
     /// after a 3 s gap, and the next query then fails.
     func testALongCachedConversationOpensWithoutBlockingTheMainThread() throws {
         launchSeeded()
-        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Seeded heavy conversation")).firstMatch
+        let row = app.buttons["conversationList.row.seeded-heavy"]
         XCTAssertTrue(row.appears(within: 20), "the cached conversation is listed")
         for pass in 1...2 {
             row.tap()
@@ -28,8 +28,27 @@ extension PhoenixMobileFixtureUITests {
             let last = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "tool result 232")).firstMatch
             XCTAssertTrue(last.exists, "pass \(pass): opened at its end")
             app.navigationBars.buttons.firstMatch.tap()
-            XCTAssertTrue(row.appears(within: 5))
+            assertBackInTheList(row, pass: pass)
         }
+    }
+
+    /// After Back, the list is shown again with its row. Says which way it was not: the
+    /// watchdog ended the app (with what the main thread was doing, and whether it was
+    /// running or waiting), the app ended without a watchdog record, or the app runs and the
+    /// row is missing.
+    private func assertBackInTheList(_ row: XCUIElement, pass: Int) {
+        let deadline = Date().addingTimeInterval(5)
+        while Date() < deadline {
+            guard app.state == .runningForeground else {
+                return XCTFail("pass \(pass): the app ended after Back: \(whyTheAppEnded())")
+            }
+            if row.exists { return }
+            pause(0.5)
+        }
+        guard app.state == .runningForeground else {
+            return XCTFail("pass \(pass): the app ended after Back: \(whyTheAppEnded())")
+        }
+        XCTFail("pass \(pass): the app runs, and the list row is missing 5 s after Back")
     }
 
     /// ADR-370: an accessibility query builds cells for the rows in view, whatever the
@@ -41,7 +60,7 @@ extension PhoenixMobileFixtureUITests {
         for count in [51, 484] {
             app.terminate()
             launchSeeded(count: count, ["-transcript-cell-count"])
-            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Seeded heavy conversation")).firstMatch
+            let row = app.buttons["conversationList.row.seeded-heavy"]
             XCTAssertTrue(row.appears(within: 20))
             row.tap()
             for _ in 0..<4 {
@@ -64,5 +83,15 @@ extension PhoenixMobileFixtureUITests {
         }
         XCTAssertLessThanOrEqual(abs((configured[484] ?? 0) - (configured[51] ?? 0)), 1,
                                  "not by the conversation's length: \(configured)")
+    }
+
+    /// Relaunches the app to read the record its watchdog leaves before it ends the app.
+    private func whyTheAppEnded() -> String {
+        app.launchArguments = ["-main-thread-watchdog-record"]
+        app.launch()
+        let record = element("debug.watchdogRecord")
+        guard record.appears(within: 20) else { return "the app's watchdog record could not be read" }
+        let value = record.value as? String ?? "none"
+        return value == "none" ? "no watchdog record: the app ended before its main thread was held 3 s (a crash)" : "watchdog record: \(value)"
     }
 }

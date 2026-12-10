@@ -904,16 +904,22 @@ mod tests {
             .spawn()
             .unwrap();
         let root = current_process_identity(leader.id()).unwrap();
-        let mut failures = 3;
+        // Every listing fails until three have failed with the root already gone
+        // when they were asked for. Failing only once the root is seen gone would
+        // let the root exit between that look and the listing, and end the wait
+        // on a listing that succeeded.
+        let mut failed_while_gone = 0;
         let ended = super::terminate_among(root, true, || {
-            if presence(root) == Presence::Gone && failures > 0 {
-                failures -= 1;
+            if failed_while_gone < 3 {
+                if presence(root) == Presence::Gone {
+                    failed_while_gone += 1;
+                }
                 return Err(std::io::Error::other("listing failed"));
             }
             super::all_pids()
         });
         leader.wait().unwrap();
-        assert_eq!(failures, 0, "a failed listing ended the wait");
+        assert_eq!(failed_while_gone, 3, "a failed listing ended the wait");
         assert!(ended);
     }
 
