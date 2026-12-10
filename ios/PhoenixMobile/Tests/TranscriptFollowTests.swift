@@ -68,8 +68,12 @@ class TranscriptFollowTests: XCTestCase {
     /// height is an estimate in a lazy stack, and says nothing.
     private func below(_ view: UIScrollView) -> CGFloat {
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        // On screen only: a container may size rows in views it keeps hidden.
+        func shown(_ view: UIView) -> Bool {
+            sequence(first: view, next: \.superview).allSatisfy { !$0.isHidden && $0.alpha > 0 }
+        }
         let text = all(view).compactMap { $0 as? UITextView }.first {
-            $0.window != nil && ($0.text.hasPrefix("Start.") || $0.text.hasPrefix("The first words"))
+            $0.window != nil && shown($0) && ($0.text.hasPrefix("Start.") || $0.text.hasPrefix("The first words"))
         }
         guard let text else { return .infinity }
         return text.convert(text.bounds, to: view).maxY - view.bounds.maxY

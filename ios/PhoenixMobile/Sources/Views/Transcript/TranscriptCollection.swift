@@ -65,7 +65,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// Since the last placement: the reply's text grew it, or something arrived.
     private var replyGrew = false
     private var arrivedPending = false
-    private var replyParses = 0
+    /// The reply's text length when it was last sized.
+    private var replyLength = 0
     private var messageCount = 0
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
@@ -351,15 +352,16 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     }
 
     /// A row's height, from its cell's first size or a later change. The reply grew by its
-    /// own text when its parse changed since it was last sized, not by something the
+    /// own text when its text is longer than when it was last sized, not by something the
     /// reader opened in it.
     private func took(_ row: TranscriptRow, _ height: CGFloat) {
         let known = heights[row]
         heights[row] = height
         guard row == .streaming else { return }
-        let parsed = streaming.stream.parseCount != replyParses
-        replyParses = streaming.stream.parseCount
-        if let known, height > known + 0.5, parsed { replyGrew = true }
+        let length = streaming.text.utf16.count
+        let longer = length > replyLength
+        replyLength = length
+        if let known, height > known + 0.5, longer { replyGrew = true }
     }
 
     /// After a change of rows or size: the end while opening or asked for; else, while
