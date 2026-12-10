@@ -155,6 +155,24 @@ class TranscriptFollowTests: XCTestCase {
         }
     }
 
+    /// A message's text in the middle of the view, and where it is in the view. A
+    /// container may change the offset to keep what is shown in place, as rows above are
+    /// sized: what is read is the text, not the offset.
+    private func readText(_ view: UIScrollView) -> (text: String, y: CGFloat)? {
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let middle = view.bounds.midY
+        let texts = all(view).compactMap { $0 as? UITextView }.filter { $0.window != nil && $0.text.hasPrefix("Message ") }
+        guard let text = texts.min(by: { abs($0.convert($0.bounds, to: view).midY - middle) < abs($1.convert($1.bounds, to: view).midY - middle) })
+        else { return nil }
+        return (text.text, text.convert(text.bounds, to: view).minY - view.bounds.minY)
+    }
+
+    private func y(of text: String, in view: UIScrollView) -> CGFloat? {
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        return all(view).compactMap { $0 as? UITextView }.first { $0.window != nil && $0.text == text }
+            .map { $0.convert($0.bounds, to: view).minY - view.bounds.minY }
+    }
+
     func testABubbleThatComesBackIntoViewMovesNothing() throws {
         let model = Model("Start.")
         let view = try transcript(model)
@@ -166,7 +184,9 @@ class TranscriptFollowTests: XCTestCase {
         settle()
         read { view.contentOffset.y = bottom - 250 }
         settle()
-        XCTAssertEqual(view.contentOffset.y, bottom - 250, accuracy: 2)
+        let read = try XCTUnwrap(readText(view), "a message is in view")
+        settle()
+        XCTAssertEqual(try XCTUnwrap(y(of: read.text, in: view)), read.y, accuracy: 2, "what is read stays where it is")
     }
 
     func testAReaderInsideALongReplyIsNotMoved() throws {

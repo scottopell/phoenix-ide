@@ -128,7 +128,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     override func viewDidLoad() {
         super.viewDidLoad()
         layout.height = { [weak self] row in self?.heights[row] }
-        layout.measured = { [weak self] row, height in self?.heights[row] = height }
+        layout.measured = { [weak self] row, height in self?.took(row, height) }
         layout.keepsEnd = { [weak self] in self?.keepsEnd ?? false }
         let collectionView = TranscriptCollectionView(frame: view.bounds, collectionViewLayout: layout)
         collectionView.didLayout = { [weak self] in self?.placeAfterLayout() }
@@ -174,7 +174,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
                 changed.append(.unit(unit.id))
             }
         }
-        let replyBefore = !streaming.text.isEmpty
+        let textBefore = streaming.text
+        let replyBefore = !textBefore.isEmpty
         let replyEnded = replyBefore && streamingText.isEmpty
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
@@ -193,8 +194,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         // Entries are made on this device only, so a new last one was just sent: the reader
         // follows it.
         let sent = queuedIds.last.map { !self.queuedIds.contains($0) } ?? false
+        // What is queued changed: the queue's row is sized again.
+        if queuedIds != self.queuedIds { heights[.queue] = nil }
         self.queuedIds = queuedIds
         if sent { showEndFromHere() }
+        // Once the transcript has opened, a change of what it draws ends the opening.
+        if dataSource.snapshot().numberOfItems > 0, streamingText != textBefore || list.count != messageCount {
+            opening = false
+        }
         // Something arrived: a follower is shown it, a reader is offered it.
         if dataSource.snapshot().numberOfItems > 0,
            TranscriptScroll.arrived(messagesBefore: messageCount, after: list.count,
@@ -337,15 +344,22 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func measured(_ row: TranscriptRow, _ height: CGFloat) {
         guard collectionView.bounds.width == measuredWidth, height > 0 else { return }
         guard let known = heights[row], abs(known - height) >= 0.5 else { return }
-        // The reply grew by its own text, not by something the reader opened in it.
-        if row == .streaming, height > known, streaming.stream.parseCount != replyParses {
-            replyParses = streaming.stream.parseCount
-            replyGrew = true
-        }
         #if DEBUG
         heightsChanged += 1
         #endif
         layout.resize(row, to: height)
+    }
+
+    /// A row's height, from its cell's first size or a later change. The reply grew by its
+    /// own text when its parse changed since it was last sized, not by something the
+    /// reader opened in it.
+    private func took(_ row: TranscriptRow, _ height: CGFloat) {
+        let known = heights[row]
+        heights[row] = height
+        guard row == .streaming else { return }
+        let parsed = streaming.stream.parseCount != replyParses
+        replyParses = streaming.stream.parseCount
+        if let known, height > known + 0.5, parsed { replyGrew = true }
     }
 
     /// After a change of rows or size: the end while opening or asked for; else, while
@@ -440,6 +454,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             showEnd()
             return
         }
+        #if DEBUG
+        ConversationTranscriptView.replyEndFollowsForTesting += 1
+        #endif
         let top = -view.adjustedContentInset.top
         let end = max(top, layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
         let target = min(end, max(top, targetEnd(withQueue: false) + view.adjustedContentInset.bottom - view.bounds.height))

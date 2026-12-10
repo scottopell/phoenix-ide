@@ -187,9 +187,9 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         let transcript = try transcript()
         drag(transcript, by: 50)
         XCTAssertEqual(transcript.controller.scroll.mode, .following, "near the tail")
-        let place = transcript.view.contentOffset.y
+        let read = try XCTUnwrap(transcript.readRow())
         turnMainRunLoop(atMost: 30) { false }
-        XCTAssertEqual(transcript.view.contentOffset.y, place, accuracy: 1, "kept where it was let go")
+        XCTAssertEqual(try XCTUnwrap(transcript.screenY(read.item)), read.y, accuracy: 1, "kept where it was let go")
         XCTAssertFalse(transcript.atEnd)
     }
 }
