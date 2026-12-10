@@ -292,7 +292,7 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         transcript.reply += " ok"
         transcript.update()
         untilSized(transcript)
-        drag(transcript, by: 60)
+        // Followed at the end, and nothing touched: the reader taps the disclosure.
         let place = transcript.view.contentOffset.y
         let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(transcript.reply))
         guard let summary = content.rows.first(where: { if case .summary = $0.kind { true } else { false } }) else {
