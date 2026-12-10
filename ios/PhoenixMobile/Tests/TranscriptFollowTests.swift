@@ -182,11 +182,15 @@ class TranscriptFollowTests: XCTestCase {
         settle()
         model.text += " and a few more words that arrive meanwhile, over several lines of the bubble"
         settle()
-        read { view.contentOffset.y = bottom - 250 }
+        var read: (text: String, y: CGFloat)?
+        self.read {
+            view.contentOffset.y = bottom - 250
+            view.layoutIfNeeded()
+            read = readText(view)
+        }
         settle()
-        let read = try XCTUnwrap(readText(view), "a message is in view")
-        settle()
-        XCTAssertEqual(try XCTUnwrap(y(of: read.text, in: view)), read.y, accuracy: 2, "what is read stays where it is")
+        let shown = try XCTUnwrap(read, "a message is in view")
+        XCTAssertEqual(try XCTUnwrap(y(of: shown.text, in: view)), shown.y, accuracy: 2, "what is read stays where it is")
     }
 
     func testAReaderInsideALongReplyIsNotMoved() throws {
