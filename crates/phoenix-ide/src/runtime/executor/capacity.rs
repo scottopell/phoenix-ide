@@ -69,6 +69,7 @@ impl SuccessorCapacity {
 }
 
 use super::{LlmClient, LlmRequest};
+use crate::runtime::HandoffCapacityStatus;
 
 #[derive(Debug, Clone, Copy)]
 pub(super) enum EstimateShape {
@@ -310,7 +311,6 @@ pub(super) async fn account_handoff(
     if let Some(count) = evidence.provider {
         review.provider_input_tokens = Some(count.tokens());
         review.counting_method = count_method(Some(count));
-        use crate::runtime::HandoffCapacityStatus;
         if count.tokens() <= input_limit {
             review.status = HandoffCapacityStatus::Ready {
                 target_tokens: review
