@@ -48,7 +48,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The offset at the last move of a reader's gesture.
     private var gestureOffset: CGFloat = 0
     private var messageCount = 0
-    private var conversation: String?
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
     private var jumpToken: UUID?
@@ -186,7 +185,6 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         if sent { send(.explicitEnd) }
         messageCount = list.count
-        conversation = list.first?.conversation_id
         // What a row draws changed: its height is measured again when it is drawn.
         for row in changed { heights[row] = nil }
 
