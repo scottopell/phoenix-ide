@@ -159,10 +159,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
                 changed.append(.unit(unit.id))
             }
         }
-        let textBefore = streaming.text
-        let replyBefore = !textBefore.isEmpty
-        // Another reply, with or without an empty one between.
-        let anotherReply = streaming.requestId != nil && streamingRequestId != nil && streamingRequestId != streaming.requestId
+        let change = TranscriptPlacement.change(
+            messagesBefore: messageCount, after: list.count, replyBefore: streaming.text, replyAfter: streamingText,
+            requestBefore: streaming.requestId, requestAfter: streamingRequestId)
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
@@ -180,12 +179,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         // What is queued changed: the queue's row is sized again.
         if queuedIds != self.queuedIds { heights[.queue] = nil }
         self.queuedIds = queuedIds
-        if opened, streamingText != textBefore || list.count != messageCount || anotherReply {
-            let arrived = anotherReply || TranscriptScroll.arrived(
-                messagesBefore: messageCount, after: list.count, replyBefore: replyBefore, replyAfter: !streamingText.isEmpty)
-            send(.changed(
-                arrived: arrived, replyBoundary: (replyBefore && streamingText.isEmpty) || anotherReply,
-                followMoves: ConversationTranscriptView.Seen.followMoves))
+        if opened, change.changed {
+            send(.changed(arrived: change.arrived, replyBoundary: change.replyBoundary,
+                          followMoves: ConversationTranscriptView.Seen.followMoves))
         }
         if sent { send(.explicitEnd) }
         messageCount = list.count

@@ -89,6 +89,20 @@ struct TranscriptPlacement: Equatable {
     private var replyTextGrew = false
     private var replyHeightGrew = false
 
+    /// What a change of what is drawn says: whether it changed at all, whether something
+    /// arrived (a message, or a reply that started, ended or replaced another), and whether
+    /// a reply ended or another took its place.
+    static func change(
+        messagesBefore: Int, after: Int, replyBefore: String, replyAfter: String,
+        requestBefore: String?, requestAfter: String?
+    ) -> (changed: Bool, arrived: Bool, replyBoundary: Bool) {
+        let replaced = requestBefore != nil && requestAfter != nil && requestBefore != requestAfter
+        let ended = !replyBefore.isEmpty && replyAfter.isEmpty
+        let arrived = replaced || TranscriptScroll.arrived(
+            messagesBefore: messagesBefore, after: after, replyBefore: !replyBefore.isEmpty, replyAfter: !replyAfter.isEmpty)
+        return (replyAfter != replyBefore || after != messagesBefore || replaced, arrived, ended || replaced)
+    }
+
     /// The end is kept, whatever rows above it change.
     var keepsEnd: Bool { opening || explicitPending }
 
