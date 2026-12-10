@@ -1140,14 +1140,15 @@ THE SYSTEM SHALL distinguish provider-counted, verified local-tokenizer, and con
 AND SHALL bind a count to the exact prepared request and selected route
 AND SHALL NOT treat model aliases, a shared API protocol, or public text tokenization alone as proof of complete request accounting.
 
-WHEN local planning would otherwise clear, compact, or reject input and the configured route explicitly supports input counting
+WHEN local planning indicates that input may exceed capacity, or would otherwise reduce or reject input, and the configured route explicitly supports input counting
 THE SYSTEM SHALL attempt at most one remote count across all candidates in one logical request-planning operation, including its clearing and handoff planning, with a finite absolute timeout and no counting retry
 AND SHALL use a supported count as planning evidence with any provider-documented uncertainty
+AND SHALL preserve that evidence across planning passes for the same frozen input
 AND SHALL fall back to local planning on unavailable, failed, or timed-out counting without changing model, route, or credentials.
 
 THE SYSTEM SHALL compare predicted occupancy with actual provider usage only for the same dispatched prepared request
 AND SHALL preserve unknown usage as unknown
-AND SHALL NOT require remote counting for requests local planning accepts, automatic tokenizer downloads, endpoint capability probing, or a durable counting workflow.
+AND SHALL NOT depend on remote counting availability, automatic tokenizer downloads, endpoint capability probing, or a durable counting workflow.
 
 ### REQ-LLM-004l: Model and Route Changes Preserve Work
 

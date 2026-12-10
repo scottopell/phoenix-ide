@@ -387,6 +387,34 @@ the conversation-level details or all reported validation gates. This is not
 cross-provider, measured cache, or semantic-continuity qualification. ADR-146
 records the capacity decisions.
 
+The local estimate has separate policies for ordinary requests and compaction.
+Both apply a count threshold to the part of the base estimate above 8,192
+tokens. The threshold adds 50% for ordinary requests and 105% for compaction.
+The ordinary fallback keeps the base estimate. The compaction fallback adds
+60% above the same floor. These thresholds share one count budget and preserve
+the provider's evidence when a planner pass leaves the input unchanged.
+
+Calibration used production usage from November 20 through December 10, 2026,
+joined to the exact dispatched capacity plan and attempt, including cached input.
+The sample included 4,485 ordinary requests and 10 compactions with base
+estimates of at least 10,000 tokens. A conversation-level split put 1,810
+ordinary requests and three compactions in the holdout. A 12% ordinary fallback
+margin would have crossed the input limit on 29 fitting holdout requests and
+caught zero new over-budget requests in that sample. The 60% compaction margin
+caught one otherwise-missed input above the planned budget in each split. It
+also crossed the planning budget on one fitting calibration compaction. The
+sample includes observed successful requests only. Separately, the two
+incident rejections measured about 1.56× and 2.00× the old estimate. The lower
+compaction margin preserves more history on routes without counting. The
+measured-rejection retry in PR #1464 covers larger errors.
+
+Neon staging's native Vertex count took 215–604 ms for four synthetic tool-free
+fixtures. Native count and Chat Completions prompt usage were 43/92 for a short
+handoff, 11,292/11,016 for code, 52,677/49,366 for escaped JSON, and 1,153/1,173
+for text with an image. These differences support treating a future gateway
+adapter's count as an estimate. The planner change uses the existing optional
+count interface. Gateway route enablement requires a declared count capability.
+
 Qualification reuses focused fixtures rather than claiming cache performance:
 `capacity_diagnostics_prefix_causes_are_multiple_and_content_free` covers a cold
 comparison, unchanged appended history, and classified deliberate invalidation;

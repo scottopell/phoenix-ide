@@ -94,7 +94,9 @@ mod self_goal;
 mod self_goal_tests;
 mod tool_execution;
 mod tool_preparation;
-use capacity::{CapacityDecision, CountingBudget, RequestCapacity, SuccessorCapacity};
+use capacity::{
+    CapacityDecision, CountingBudget, EstimateShape, RequestCapacity, SuccessorCapacity,
+};
 use tool_execution::ToolExecutionSlot;
 #[cfg(test)]
 mod provider_tool_policy_tests;
@@ -10938,11 +10940,9 @@ where
         let mut clearing_changed = false;
         if exceeds_capacity || should_sweep {
             let input_budget = if exceeds_capacity {
-                self.context
-                    .context_window
-                    .saturating_sub(self.context.output_budget)
+                EstimateShape::Ordinary
+                    .raw_budget(clearing_room)
                     .saturating_sub(fixed_tokens)
-                    .saturating_sub(trusted_token_reserve)
             } else {
                 clearing_room
             };
@@ -10975,7 +10975,7 @@ where
                 .unwrap()
                 .unwrap_or(prior_watermark)
                 > prior_watermark;
-            if clearing_changed {
+            if !same_input_messages(&planned_request.messages, &accounting.request().messages) {
                 let previous_accounting = accounting;
                 accounting = counting
                     .account(
@@ -10989,11 +10989,10 @@ where
                     .await
                     .with_superseded(previous_accounting);
             }
-            if (exceeds_capacity || clearing_changed)
-                && accounting
-                    .occupancy()
-                    .saturating_add(self.context.output_budget)
-                    > self.context.context_window
+            if accounting
+                .occupancy()
+                .saturating_add(self.context.output_budget)
+                > self.context.context_window
             {
                 let mut plan = accounting.plan(
                     &telemetry,
@@ -12975,12 +12974,15 @@ where
         let policy = CompactionPolicy::for_coordinator(self.context.is_coordinator);
         let mut continuation_prompt = policy.instruction(&rejected_tool_calls);
         continuation_prompt.push_str(&history.selection_notice(&conv_id));
+        let input_limit = context_window
+            .saturating_sub(continuation_output_reserve)
+            .saturating_sub(CONTINUATION_MIN_HEADROOM_TOKENS);
+        let fallback_raw_input_limit = EstimateShape::Compaction.raw_budget(input_limit);
         let next_compaction_overhead = estimate_text_tokens(&continuation_prompt)
             .saturating_add(estimate_text_tokens(policy.system_prompt()))
-            .saturating_add(continuation_output_reserve)
-            .saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS)
             .saturating_add(CONTINUATION_SAFETY_MARGIN_TOKENS * 2);
-        let next_compaction_input_budget = context_window.saturating_sub(next_compaction_overhead);
+        let next_compaction_input_budget =
+            fallback_raw_input_limit.saturating_sub(next_compaction_overhead);
         let handoff_target = handoff_target
             .min(next_compaction_input_budget)
             .saturating_sub(
@@ -13069,27 +13071,41 @@ where
                 &complete_request.messages[..complete_request.messages.len() - 1],
             ));
         let counted = counting
-            .account(
+            .account_compaction(
                 llm_client.as_ref(),
-                complete_request.clone(),
+                complete_request,
                 local_input,
-                context_window
-                    .saturating_sub(continuation_output_reserve)
-                    .saturating_sub(CONTINUATION_MIN_HEADROOM_TOKENS),
+                input_limit,
             )
             .await;
         let complete_fits = counted.provider.is_some()
-            && counted
-                .occupancy()
-                .saturating_add(continuation_output_reserve)
-                .saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS)
-                <= context_window
+            && counted.occupancy() <= input_limit
             && continuation_limits
                 .max_history_messages(1)
-                .is_none_or(|cap| complete_request.messages.len() - 1 <= cap);
+                .is_none_or(|cap| counted.request().messages.len() - 1 <= cap);
+        let estimated_input = counted.local_prediction;
+        let mut raw_input_limit = fallback_raw_input_limit;
+        if let Some(count) = counted
+            .provider
+            .filter(|count| count.tokens() > input_limit)
+        {
+            let protected_input = fixed_tokens
+                .saturating_sub(continuation_output_reserve)
+                .saturating_add(
+                    history
+                        .handoff
+                        .as_ref()
+                        .map_or(0, |handoff| estimate_message_tokens(&handoff.message)),
+                );
+            let measured_budget = local_input.saturating_mul(input_limit) / count.tokens();
+            raw_input_limit = raw_input_limit.min(measured_budget.max(protected_input));
+        }
+        let planning_window = raw_input_limit
+            .saturating_add(continuation_output_reserve)
+            .saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS);
         if !complete_fits
             && (RequestCapacity {
-                context_window,
+                context_window: planning_window,
                 input_tokens: fixed_tokens
                     .saturating_sub(continuation_output_reserve)
                     .saturating_add(CONTINUATION_MIN_HEADROOM_TOKENS),
@@ -13107,7 +13123,7 @@ where
                     llm_client.as_ref(),
                     RequestPlanKind::Compaction,
                     context_window,
-                    local_input,
+                    estimated_input,
                     InputReductionAction::None,
                     RequestPlanOutcome::CapacityConflict,
                     planning_started,
@@ -13144,7 +13160,7 @@ where
             )
         };
         let budget = if complete_fits {
-            let mut retained = complete_request.messages.clone();
+            let mut retained = counted.request().messages.clone();
             retained.pop();
             ContinuationBudgetResult {
                 messages: retained,
@@ -13163,7 +13179,7 @@ where
             match plan_with_handoff(
                 messages,
                 history.handoff.map(|handoff| handoff.message),
-                context_window,
+                planning_window,
                 fixed_tokens,
                 history_item_cap,
             ) {
@@ -13175,7 +13191,7 @@ where
                             llm_client.as_ref(),
                             RequestPlanKind::Compaction,
                             context_window,
-                            local_input,
+                            estimated_input,
                             InputReductionAction::BoundedHistory,
                             RequestPlanOutcome::CapacityConflict,
                             planning_started,
@@ -13214,55 +13230,28 @@ where
             content: vec![ContentBlock::text(&continuation_prompt)],
         });
         let attempt_capture = phoenix_llm::LlmAttemptCapture::new();
-        let mut request = LlmRequest {
-            messages,
-            system: vec![SystemContent::new(system_prompt)],
-            provider_replay: None,
-            output_replay: Vec::new(),
-            tool_availability: phoenix_core::domain::tool_availability::ToolAvailability::all(
-                vec![],
-            ), // No tools for continuation
-            // Handoff quality favors completeness; cap high enough that a
-            // thorough summary is not truncated mid-thought.
-            max_tokens: output_token_limit,
-            effective_effort,
-            service_tier: effective_service_tier,
-            telemetry: Some(phoenix_llm::LlmRequestTelemetry {
-                capacity_plan_id: None,
-                conversation_id: conv_id.clone(),
-                root_conversation_id: root_conv_id,
-                request_id: request_id.clone(),
-                retry_attempt,
-                attempt_capture: attempt_capture.clone(),
-            }),
-            // Same conversation as the main loop — different system
-            // prompt won't share a prefix in practice, but using the
-            // conv id keeps the cache cohort coherent.
-            cache_key: PromptCacheKey::stable(&conv_id),
-        };
-
-        let mut telemetry = request.telemetry.take();
-        let final_accounting = if complete_fits {
+        let mut telemetry = Some(phoenix_llm::LlmRequestTelemetry {
+            capacity_plan_id: None,
+            conversation_id: conv_id.clone(),
+            root_conversation_id: root_conv_id.clone(),
+            request_id: request_id.clone(),
+            retry_attempt,
+            attempt_capture: attempt_capture.clone(),
+        });
+        let final_accounting = if same_input_messages(&messages, &counted.request().messages) {
             counted
         } else {
-            let local = estimate_messages_tokens(&request.messages).saturating_add(
-                estimate_fixed_request_tokens(system_prompt, &request.tool_availability),
-            );
+            let mut request = counted.request().clone();
+            let local = fixed_tokens
+                .saturating_sub(continuation_output_reserve)
+                .saturating_add(estimate_messages_tokens(&messages[..messages.len() - 1]));
+            request.messages = messages;
             counting
-                .account(
-                    llm_client.as_ref(),
-                    request,
-                    local,
-                    context_window.saturating_sub(continuation_output_reserve),
-                )
+                .account_compaction(llm_client.as_ref(), request, local, input_limit)
                 .await
                 .with_superseded(counted)
         };
-        let plan_outcome = if final_accounting
-            .occupancy()
-            .saturating_add(continuation_output_reserve)
-            > context_window
-        {
+        let plan_outcome = if final_accounting.occupancy() > input_limit {
             RequestPlanOutcome::CapacityConflict
         } else {
             RequestPlanOutcome::Ready
@@ -13272,7 +13261,7 @@ where
             llm_client.as_ref(),
             RequestPlanKind::Compaction,
             context_window,
-            local_input,
+            estimated_input,
             if reduced_history {
                 InputReductionAction::BoundedHistory
             } else {
@@ -13332,13 +13321,16 @@ where
                         smaller.telemetry.take().expect("compaction identity");
                     retry_telemetry.request_id = uuid::Uuid::new_v4().to_string();
                     retry_telemetry.attempt_capture = phoenix_llm::LlmAttemptCapture::new();
-                    let accounting = capacity::InputAccounting::local(smaller, retry_local);
+                    let accounting = capacity::InputAccounting::local(
+                        smaller,
+                        EstimateShape::Compaction.estimate(retry_local),
+                    );
                     let mut retry_plan = accounting.plan(
                         &retry_telemetry,
                         llm_client.as_ref(),
                         RequestPlanKind::Compaction,
                         context_window,
-                        initial_local,
+                        EstimateShape::Compaction.estimate(initial_local),
                         InputReductionAction::BoundedHistory,
                         RequestPlanOutcome::Ready,
                         retry_started,
@@ -13493,7 +13485,17 @@ where
                     {
                         tracing::warn!(%error, "failed to record successor projection plan");
                     }
-                    let validation = (if successor_review.fits() { Ok(()) } else { successor_capacity.validate(projected_handoff_tokens) }).and_then(|()| {
+                    let successor_validation = if successor_review.fits() {
+                        Ok(())
+                    } else if let Some(provider_tokens) = successor_review.provider_input_tokens {
+                        let input_limit = context_window
+                            .saturating_sub(successor_review.output_reservation_tokens)
+                            .saturating_sub(successor_review.successor_working_room_tokens);
+                        Err(format!("The provider counted {provider_tokens} input tokens for the successor, exceeding its {input_limit}-token input budget after the output reservation and successor working room. Review a shorter handoff or select a model with more input capacity."))
+                    } else {
+                        successor_capacity.validate(projected_handoff_tokens)
+                    };
+                    let validation = successor_validation.and_then(|()| {
                         let compaction_handoff_tokens = estimate_compaction_handoff_tokens(&summary);
                         if compaction_handoff_tokens > next_compaction_input_budget {
                             Err(format!("The generated handoff needs an estimated {compaction_handoff_tokens} tokens in its next compaction projection; that projection's target is {next_compaction_input_budget}. The next compaction must also retain this handoff with full output reservation. Review a shorter handoff or explicitly select a model with more available input capacity."))
@@ -14331,6 +14333,13 @@ fn plan_continuation_suffix(
         headroom_tokens,
         minimum_headroom_satisfied: headroom_tokens >= CONTINUATION_MIN_HEADROOM_TOKENS,
     }
+}
+
+fn same_input_messages(left: &[LlmMessage], right: &[LlmMessage]) -> bool {
+    left.len() == right.len()
+        && left.iter().zip(right).all(|(a, b)| {
+            a.role == b.role && a.source_message_id == b.source_message_id && a.content == b.content
+        })
 }
 
 fn estimate_messages_tokens(messages: &[LlmMessage]) -> usize {
@@ -18202,7 +18211,7 @@ mod authoritative_user_message_effect_tests {
             .unwrap();
         storage.set_accepted_continuation_handoff_message_id(&conv, "accepted");
         for i in 0..150 {
-            let text = format!("message {i}: {}", "prior structured activity ".repeat(700));
+            let text = format!("message {i}: {}", "prior structured activity ".repeat(530));
             storage
                 .add_message(
                     &format!("history-{i}"),
@@ -18243,6 +18252,95 @@ mod authoritative_user_message_effect_tests {
         let event = rt.event_rx.try_recv().unwrap();
         assert!(rt.event_rx.try_recv().is_err());
         (requests, event)
+    }
+
+    #[tokio::test]
+    async fn continuation_count_over_budget_blocks_unchanged_input_and_allows_a_smaller_suffix() {
+        for reducible in [false, true] {
+            let (mut rt, storage, _rx) = runtime(
+                DirectTurnMaterializationEligibility::StaleAuthority,
+                AuthoritativeUserMessageMaterialization::StaleAuthority,
+            );
+            rt.context.context_window = 116_384;
+            rt.context.output_budget = 8_192;
+            let conv = rt.context.conversation_id.clone();
+            let seed = if reducible {
+                "Keep the accepted handoff intact.".to_owned()
+            } else {
+                "seed ".repeat(47_000)
+            };
+            storage
+                .add_message("accepted", &conv, &MessageContent::user(&seed), None, None)
+                .await
+                .unwrap();
+            storage.set_accepted_continuation_handoff_message_id(&conv, "accepted");
+            if reducible {
+                storage
+                    .add_message(
+                        "optional",
+                        &conv,
+                        &MessageContent::user("seed ".repeat(47_000)),
+                        None,
+                        None,
+                    )
+                    .await
+                    .unwrap();
+            }
+            let counted_tokens = 100_001;
+            rt.llm_client
+                .queue_input_count(phoenix_llm::ProviderInputCount::OpenAiCompleteInput {
+                    tokens: counted_tokens,
+                });
+            let request = phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                operation_id: "count-before-trimming".into(),
+                rejected_tool_calls: vec![],
+                attempt: 1,
+            };
+            rt.state = ConvState::AwaitingContinuation {
+                request: request.clone(),
+            };
+            let result = rt
+                .execute_effect(Effect::RequestContinuation { request })
+                .await
+                .unwrap();
+            if let Some(task) = rt.llm_task_handle.take() {
+                task.await.unwrap();
+            }
+            let counted = rt.llm_client.recorded_counts();
+            let dispatched = rt.llm_client.recorded_requests();
+            assert_eq!(counted.len(), 1);
+
+            let plans = storage.capacity_plans.lock().unwrap();
+            let plan = plans
+                .iter()
+                .find(|plan| plan.kind == RequestPlanKind::Compaction)
+                .unwrap();
+            if reducible {
+                assert!(result.is_none());
+                assert_eq!(dispatched.len(), 1);
+                assert!(dispatched[0].messages.len() < counted[0].messages.len());
+                assert_eq!(
+                    dispatched[0].messages[0].content,
+                    counted[0].messages[0].content
+                );
+                assert_eq!(dispatched[0].reserved_output_tokens(), 8_192);
+                let original = plan.superseded_count.as_ref().unwrap();
+                assert_eq!(original.provider_input_tokens, Some(100_001));
+                assert!(original.local_prediction_tokens < 100_000);
+            } else {
+                assert!(matches!(
+                    result,
+                    Some(Event::ContinuationFailed {
+                        error_kind: crate::db::ErrorKind::ContextCapacityConflict,
+                        ..
+                    })
+                ));
+                assert!(dispatched.is_empty());
+                assert!(plan.local_prediction_tokens < 100_000);
+                assert_eq!(plan.provider_input_tokens, Some(100_001));
+                assert!(plan.superseded_count.is_none());
+            }
+        }
     }
 
     #[tokio::test]
