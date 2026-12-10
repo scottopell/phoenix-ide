@@ -155,7 +155,7 @@ struct PatchResultCard: View {
     let display: PatchDisplay
     /// What the result's text says besides the diff.
     var notes = PatchNotes("")
-    @State private var expanded = false
+    @RowOpen("patch") private var expanded: Bool
     /// The card's width: the lines fill it, and scroll when longer.
     @State private var width: CGFloat = 0
 

@@ -79,7 +79,7 @@ struct ReadFileText: Equatable {
 struct ReadFileResultCard: View {
     let display: ReadFileDisplay
     let text: ReadFileText
-    @State private var expanded = false
+    @RowOpen("readFile") private var expanded: Bool
     @State private var width: CGFloat = 0
 
     static let collapsedLines = 20
