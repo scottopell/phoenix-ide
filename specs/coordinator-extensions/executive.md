@@ -85,4 +85,10 @@ user-scope files, which take effect at the next restart. The system root is
 writable only by root and is the hardened choice. A skills directory holds at
 most 64 entries; stray files and empty directories are skipped, while any
 untrusted entry drops the scope. External MCP tool schemas over 32 KiB are not
-advertised.
+advertised. Parse diagnostics keep only the parser's message before its first
+quote or backtick and a line number. The runtime manager receives the extension
+snapshot at construction on the server path; the ordinary-only `drive_turn`
+runtime and test constructors default to an empty one and never serve a
+Coordinator. Extension servers connect shortly after startup; until then a
+recovered Coordinator lists no extension tools, as with a late-connecting MCP
+server, and gains them on a later request.

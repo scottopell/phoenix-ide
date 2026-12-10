@@ -1066,6 +1066,13 @@ fn parse_errors_never_echo_file_content_into_diagnostics_or_logs() {
         format!("version = 1\ntoken = \"{SECRET}\"\n"),
         // Duplicate key carrying the credential.
         format!("version = 1\nversion = \"{SECRET}\"\n"),
+        // A value whose own text contains an escaped quote.
+        format!("version = \"pa\\\"ss-{SECRET}\"\n"),
+        // A bare scalar and a credential-shaped key name in the wrong place.
+        format!("version = 1\n[extensions.\"a\"]\nmcp_servers = 12345\n"),
+        format!("version = 1\n{SECRET} = 1\n"),
+        format!("version = 1\n[extensions.\"a\"]\n{SECRET} = true\n"),
+        format!("version = 1\n[extensions.\"a\"]\nmcp_tools = 'literal-{SECRET}'\n"),
     ];
     for content in cases {
         let f = Fixture::new();
@@ -1091,6 +1098,8 @@ fn parse_errors_never_echo_file_content_into_diagnostics_or_logs() {
         for text in [&rendered, &captured] {
             assert!(!text.contains(SECRET), "credential leaked: {text}");
             assert!(!text.contains("TOPSECRET"), "credential leaked: {text}");
+            assert!(!text.contains("12345"), "value leaked: {text}");
+            assert!(!text.contains("literal-"), "value leaked: {text}");
         }
         assert!(snapshot.policy_for(&id("ember")).is_none());
     }

@@ -49,23 +49,15 @@ pub struct ScopeConfig {
     pub activations: BTreeMap<ProductConversationId, ScopeActivation>,
 }
 
-/// A parse diagnostic that never echoes file content: the parser's own message
-/// (quoted values redacted, length capped) plus the line number. `toml`'s
-/// `Display` renders source excerpts, which can hold credentials from `env`.
+/// A parse diagnostic that never echoes file content. `toml`'s `Display`
+/// renders source excerpts, and its message embeds offending values and key
+/// names in double quotes (Debug-escaped, so a value may contain `\"`) or
+/// backticks. Only the message text before the first quote or backtick is kept,
+/// plus the line number.
 fn safe_parse_error(content: &str, error: &toml::de::Error) -> String {
-    let mut message = String::new();
-    let mut quoted = false;
-    for c in error.message().chars() {
-        match (c, quoted) {
-            ('"', false) => {
-                quoted = true;
-                message.push_str("\"…\"");
-            }
-            ('"', true) => quoted = false,
-            (_, true) => {}
-            (c, false) => message.push(c),
-        }
-    }
+    let message = error.message();
+    let end = message.find(['"', '`', '\'']).unwrap_or(message.len());
+    let message = message[..end].trim_end_matches([' ', ':', ',']).to_string();
     let message: String = message.chars().take(240).collect();
     match error.span() {
         Some(span) => {
