@@ -258,7 +258,9 @@ pub(crate) async fn remote_inspect(
         } if *product_conversation_id != request.product_conversation_id => {
             Err(native_protocol("inspection names a different conversation"))
         }
-        Inspection::Pending(_) | Inspection::NotPending { .. } => Ok(response.inspection),
+        Inspection::Pending(_) | Inspection::NotPending { .. } => {
+            Ok(response.inspection.mark_peer_text())
+        }
     }
 }
 
@@ -334,5 +336,20 @@ pub(crate) async fn remote_decide(
             "response identities do not match the decision request",
         ));
     }
-    Ok(response.outcome)
+    match &response.outcome {
+        DecisionOutcome::Applied { occurrence, .. }
+        | DecisionOutcome::Replayed { occurrence, .. }
+            if *occurrence != request.guard.occurrence =>
+        {
+            Err(native_protocol(
+                "response names a different proposal occurrence than the request",
+            ))
+        }
+        DecisionOutcome::Applied { .. }
+        | DecisionOutcome::Replayed { .. }
+        | DecisionOutcome::Stale(_)
+        | DecisionOutcome::NotPending { .. }
+        | DecisionOutcome::Conflict(_)
+        | DecisionOutcome::Refused { .. } => Ok(response.outcome.mark_peer_text()),
+    }
 }

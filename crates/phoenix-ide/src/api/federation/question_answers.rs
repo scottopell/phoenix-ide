@@ -54,6 +54,27 @@ pub(crate) enum AnswerOutcome {
     },
 }
 
+impl AnswerOutcome {
+    /// A destination's free text, bounded and marked as the peer's.
+    pub(crate) fn mark_peer_text(self) -> Self {
+        use super::peer_text::PeerSuppliedText;
+        match self {
+            Self::Refused { reason } => Self::Refused {
+                reason: PeerSuppliedText::from_peer(&reason).to_string(),
+            },
+            Self::NotWaiting { conversation_state } => Self::NotWaiting {
+                conversation_state: PeerSuppliedText::from_peer(&conversation_state).to_string(),
+            },
+            other @ (Self::Answered
+            | Self::Replayed
+            | Self::NotHandedOver
+            | Self::StaleRequest { .. }
+            | Self::AnswersMismatch
+            | Self::StaleTranscript { .. }) => other,
+        }
+    }
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct QuestionAnswerResponse {
@@ -155,16 +176,6 @@ async fn answer_outcome(
     if conversation.runtime_role != crate::work_scope::RuntimeRole::User {
         return Err(StatusCode::CONFLICT.into());
     }
-    let aggregate = state
-        .db
-        .get_ordinary_product_conversation(&conversation.product_conversation_id)
-        .await
-        .map_err(native_db_error)?;
-    if aggregate.latest_transcript_row_id != conversation.id {
-        return Ok(AnswerOutcome::StaleTranscript {
-            current_transcript_id: aggregate.latest_transcript_row_id,
-        });
-    }
     let handed = state
         .db
         .caller_was_handed_question(
@@ -183,8 +194,19 @@ async fn answer_outcome(
     if !handed {
         return Ok(AnswerOutcome::NotHandedOver);
     }
+    let aggregate = state
+        .db
+        .get_ordinary_product_conversation(&conversation.product_conversation_id)
+        .await
+        .map_err(native_db_error)?;
+    if aggregate.latest_transcript_row_id != conversation.id {
+        return Ok(AnswerOutcome::StaleTranscript {
+            current_transcript_id: aggregate.latest_transcript_row_id,
+        });
+    }
     let source_call = &request.source.source_call;
     let message_id = answer_message_id(request.caller_instance_id, source_call);
+    let message_id_for_replay = message_id.clone();
     if state
         .db
         .transcript_has_message(&conversation.id, &message_id)
@@ -254,9 +276,22 @@ async fn answer_outcome(
             .await
         {
             Ok(()) => AnswerOutcome::Answered,
-            Err(error) => AnswerOutcome::Refused {
-                reason: crate::task_proposal_actions::app_error_text(error),
-            },
+            Err(error) => {
+                // A concurrent retry of the same call can lose the race for the
+                // conversation lock after the first call already answered.
+                if state
+                    .db
+                    .transcript_has_message(&conversation.id, &message_id_for_replay)
+                    .await
+                    .map_err(native_db_error)?
+                {
+                    AnswerOutcome::Replayed
+                } else {
+                    AnswerOutcome::Refused {
+                        reason: crate::task_proposal_actions::app_error_text(error),
+                    }
+                }
+            }
         },
     )
 }
@@ -327,5 +362,5 @@ pub(crate) async fn remote_answer(
             "response identities do not match the answer request",
         ));
     }
-    Ok(response.outcome)
+    Ok(response.outcome.mark_peer_text())
 }

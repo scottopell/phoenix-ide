@@ -273,7 +273,8 @@ impl ClassifiedEffect {
                 display_data: None,
                 usage_data: None,
                 message_id,
-                idempotent: false,
+                // A retried decision names the same message; persisting it again is a no-op.
+                idempotent: true,
                 origin,
             })),
             Effect::PersistAuthoritativeUserMessage {

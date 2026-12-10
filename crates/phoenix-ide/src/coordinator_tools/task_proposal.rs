@@ -143,8 +143,16 @@ impl instance::RoutedTool for InspectTaskProposal {
         &self,
         input: Value,
         route: instance::Route<crate::api::federation::ResolvedPeer>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> ToolOutput {
+        if let Err(error) = self
+            .service
+            .db()
+            .require_current_coordinator_transcript(&ctx.conversation_id)
+            .await
+        {
+            return ToolOutput::error(format!("only the current Coordinator may inspect: {error}"));
+        }
         let input = match serde_json::from_value::<InspectInput>(input) {
             Ok(input) => input,
             Err(error) => return ToolOutput::error(format!("invalid input: {error}")),

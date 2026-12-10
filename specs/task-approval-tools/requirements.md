@@ -55,7 +55,7 @@ THE SYSTEM SHALL NOT record a Coordinator decision with the user's origin.
 ## REQ-TAT-005 — Idempotent, conflict-detecting retries
 
 THE SYSTEM SHALL claim each decision durably against its deciding tool call and the proposal occurrence before dispatch
-AND SHALL return the original result for an exact retry of the same call without redoing it
+AND SHALL return the original result for an exact retry of the same call without redoing it, treating a claim whose decision message never landed as never having taken effect
 AND SHALL report a different request under the same call as a conflict
 AND SHALL report a second call on an occurrence an earlier call already decided as a conflict, unless the occurrence is still pending, in which case the earlier claim never took effect and is released.
 
@@ -65,11 +65,12 @@ THE SYSTEM SHALL release its claim so the occurrence stays decidable.
 ## REQ-TAT-006 — Authority and federation
 
 WHEN the caller is a remote Coordinator
-THE SYSTEM SHALL verify the caller's active enrollment in the same transaction as the claim
+THE SYSTEM SHALL verify the caller's active enrollment in the transaction that claims the decision, and in the same read as the inspection
 AND SHALL attribute the decision to the authenticated caller instance
 AND SHALL apply the same destination-owned service a local Coordinator uses.
 
-THE SYSTEM SHALL expose inspection and decision to the current Coordinator only, on this instance by default or one saved peer by explicit selector, with no local fallback for a remote selector.
+THE SYSTEM SHALL expose inspection and decision to the current Coordinator only, on this instance by default or one saved peer by explicit selector, with no local fallback for a remote selector
+AND SHALL mark a peer's free text in results as the peer's.
 
 ## REQ-TAT-007 — Visibility of the wait
 

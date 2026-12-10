@@ -2799,7 +2799,8 @@ fn task_rejected_result(
             display_data: None,
             usage_data: None,
             message_id,
-            idempotent: false,
+            // A retried decision names the same message; persisting it again is a no-op.
+            idempotent: source.is_some(),
         })
         .with_effect(Effect::PersistState)
         .with_effect(Effect::notify_state_change())
