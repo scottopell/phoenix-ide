@@ -63,6 +63,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// above a tall queue has the reply's end above the view: a size change does not move
     /// it there.
     private var placedBounds: CGSize = .zero
+    /// The view's insets then: the keyboard and the safe area change them, as a size does.
+    private var placedInsets: UIEdgeInsets = .zero
     private var placedAtTarget = false
     /// The reader asked for the end ("New messages", a message sent from here): shown
     /// whatever the follow, also under VoiceOver.
@@ -495,14 +497,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             if abs(content - restyledContent) < 0.5 { restyled = false }
             restyledContent = content
         }
-        let resized = size != placedBounds || restyled
+        let resized = size != placedBounds || collectionView.adjustedContentInset != placedInsets || restyled
         guard replyGrew || arrivedPending || resized else { return }
         replyGrew = false
         arrivedPending = false
         if (resized && placedAtTarget) || TranscriptScroll.followsGrowth(targetBelow: targetBelow(withQueue: withQueue)) {
             placeTarget(withQueue: withQueue)
         } else if resized {
-            placedBounds = size
+            placed()
         }
     }
 
@@ -526,6 +528,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// What the view was placed for: the view's size.
     private func placed() {
         placedBounds = collectionView.bounds.size
+        placedInsets = collectionView.adjustedContentInset
     }
 
     private func showEnd() {

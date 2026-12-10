@@ -309,7 +309,8 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         // message arrives below it.
         transcript.request = "r2"
         transcript.reply = "The next reply."
-        transcript.start = Int64(transcript.messages.count + 1)
+        // Started after all that is drawn: only what arrives now is below it.
+        transcript.start = 300
         transcript.messages.append(Self.message(300, "short"))
         transcript.update()
         for _ in 0..<3 { grow(&transcript, lines: 2) }
