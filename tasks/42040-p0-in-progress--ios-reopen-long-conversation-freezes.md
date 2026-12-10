@@ -82,3 +82,29 @@ launch-argument open, accessibility switch).
   - Not run with only `.alignment`: the regression test, the real-app batch and the full suites.
 - **Option B:** a UIKit collection-view transcript, `ios-transcript-container/plan.md` in the coordinator notes. Awaiting Scott's decision.
 - **Regression test** (seeded cache, no server, watchdog) is on the A branch. It fails 3/3 on main's transcript code at the main-thread assertion.
+
+## A second trigger: a tall row that shrinks
+
+- Compact tool runs (REQ-IOS-030) made it visible: collapsing an opened run of seven
+  calls blocked the main thread on CI. `testRunsOfToolCallsAreOneRowEach` hung after the
+  tap that closes the run, with "main thread busy for 30.0s".
+- Reproduced locally: the first run without load, then 2 of 4 runs under CPU load
+  (six `yes` processes), each at that tap. The same device and runtime passed 4 of 4
+  without load.
+- Ten samples taken while the app held more than 90% CPU. The main thread is in SwiftUI's
+  lazy stack in every one: `LazySubviewPlacements` 36-65 frames and `measureEstimates`
+  29-39 per sample, under `ScrollViewLayout` / `placeSubviews`. The tool-run code shows
+  only as `ToolRun.id.getter` (ForEach identity, 5-8 frames). `TranscriptUnit.build`,
+  `ToolRun.isComplete` and the bash-outcome cache do not appear.
+- So the trigger is a tall row shrinking under the bottom anchor while an accessibility
+  client queries the tree, the same loop as a cached reopen. For users that means
+  VoiceOver, Voice Control or Switch Control.
+- Same class, not observed to block: the machine-input rows (Slice A,
+  `testMachineInputsAreOneLineUntilOpened`) and a Markdown disclosure
+  (`testADisclosureOpensAndCloses`) also open and close rows on the lazy stack. Both
+  pass on CI and locally. Neither has been run under load or with a sampler, so
+  whether they can hit the loop is untested. Their rows change height less than an
+  opened tool run does.
+- Closing an opened run is its own test, `testAnOpenedRunClosesAgain`. It runs with the
+  main-thread watchdog on the collection transcript only, and is skipped with this task
+  named on the lazy stack. Slice (c) removes the skip.
