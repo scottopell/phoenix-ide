@@ -938,7 +938,6 @@ async fn names_are_restricted_and_invalid_definitions_never_activate() {
 
 #[tokio::test]
 async fn the_live_coordinator_executor_binds_by_product_identity() {
-    use crate::runtime::RuntimeManager;
     let f = Fixture::new();
     let db = crate::db::Database::open_in_memory().await.unwrap();
     let coordinator = db
@@ -947,18 +946,9 @@ async fn the_live_coordinator_executor_binds_by_product_identity() {
         .unwrap();
     let product = coordinator.product_conversation_id.as_str().to_string();
     f.policy_file(&f.user, &f.server_policy("U", &[&product], None));
-    let manager = Arc::new(RuntimeManager::new(
-        db,
-        Arc::new(phoenix_llm::ModelRegistry::new_empty()),
-        crate::platform::PlatformCapability::None {
-            details: "test".into(),
-        },
-        Arc::new(crate::tools::mcp::McpClientManager::new()),
-        None,
-    ));
     let runtime = runtime_for(f.snapshot());
     runtime.connect().await;
-    manager.set_coordinator_extensions(runtime);
+    let manager = Arc::new(new_manager(db, runtime));
 
     let executor = manager
         .coordinator_tool_executor(&coordinator, Arc::from(Vec::new()))
@@ -1019,4 +1009,156 @@ async fn stray_skill_entries_are_skipped_but_untrusted_ones_drop_the_scope() {
         .diagnostics()
         .iter()
         .any(|l| l.contains("at most 64")));
+}
+
+fn new_manager(
+    db: crate::db::Database,
+    extensions: Arc<ExtensionRuntime>,
+) -> crate::runtime::RuntimeManager {
+    let retriever: Arc<dyn crate::db::MessageRetriever> = Arc::new(db.fts_retriever());
+    crate::runtime::RuntimeManager::new_with_coordinator_extensions(
+        db,
+        Arc::new(phoenix_llm::ModelRegistry::new_empty()),
+        retriever,
+        crate::platform::PlatformCapability::None {
+            details: "test".into(),
+        },
+        Arc::new(crate::tools::mcp::McpClientManager::new()),
+        None,
+        &phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect(),
+        extensions,
+    )
+}
+
+#[derive(Clone, Default)]
+struct LogCapture(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogCapture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogCapture {
+    type Writer = Self;
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+const SECRET: &str = "sk-live-TOPSECRET-0123456789";
+
+#[test]
+fn parse_errors_never_echo_file_content_into_diagnostics_or_logs() {
+    // Each file puts a credential on or next to the line the parser rejects.
+    let cases = [
+        // Syntax error on the credential's own line (unterminated inline table).
+        format!(
+            "version = 1\n[mcp_servers.m]\ncommand = \"/bin/m\"\nenv = {{ TOKEN = \"{SECRET}\" \n"
+        ),
+        // A typed field given a credential-bearing value of the wrong type.
+        format!("version = \"{SECRET}\"\n"),
+        // Unknown field whose value is the credential.
+        format!("version = 1\ntoken = \"{SECRET}\"\n"),
+        // Duplicate key carrying the credential.
+        format!("version = 1\nversion = \"{SECRET}\"\n"),
+    ];
+    for content in cases {
+        let f = Fixture::new();
+        f.policy_file(&f.user, &content);
+        let logs = LogCapture::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_max_level(tracing::Level::TRACE)
+            .with_ansi(false)
+            .finish();
+        let snapshot = tracing::subscriber::with_default(subscriber, || f.snapshot());
+        let rendered = format!("{:?}", snapshot.diagnostics());
+        assert!(rendered.contains("user scope ignored"), "{rendered}");
+        assert!(
+            rendered.contains("coordinator-extensions.toml: invalid TOML"),
+            "{rendered}"
+        );
+        let captured = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert!(
+            captured.contains("user scope ignored"),
+            "warning is logged: {captured}"
+        );
+        for text in [&rendered, &captured] {
+            assert!(!text.contains(SECRET), "credential leaked: {text}");
+            assert!(!text.contains("TOPSECRET"), "credential leaked: {text}");
+        }
+        assert!(snapshot.policy_for(&id("ember")).is_none());
+    }
+}
+
+#[test]
+fn parse_errors_report_a_line_number_and_the_parser_message_only() {
+    let mut diags = Vec::new();
+    let error = config::parse_scope("version = 1\n\n[mcp_servers\n", &mut diags).unwrap_err();
+    assert!(error.starts_with("invalid TOML at line 3:"), "{error}");
+    assert!(error.chars().count() < 300);
+}
+
+#[tokio::test]
+async fn startup_recovery_materializes_a_coordinator_with_the_installed_extensions() {
+    // A Coordinator mid-continuation at startup is materialized by
+    // `AppState::new` before it returns; it must already see the extensions.
+    let f = Fixture::new();
+    let db = crate::db::Database::open_in_memory().await.unwrap();
+    let coordinator = db
+        .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
+        .await
+        .unwrap();
+    db.update_conversation_state(
+        &coordinator.id,
+        &phoenix_core::domain::sm_state::ConvState::AwaitingContinuation {
+            request: phoenix_core::domain::sm_state::ContinuationSummaryRequest {
+                operation_id: "startup-recovery-op".to_string(),
+                rejected_tool_calls: Vec::new(),
+                attempt: 1,
+            },
+        },
+    )
+    .await
+    .unwrap();
+    let product = coordinator.product_conversation_id.as_str().to_string();
+    f.policy_file(&f.user, &f.server_policy("U", &[&product], None));
+    let extensions = runtime_for(f.snapshot());
+
+    let root = tempfile::tempdir().unwrap();
+    let mut startup =
+        phoenix_core::startup_phases::StartupTimeline::begin("coordinator_extensions_test");
+    let state = crate::api::AppState::new(
+        db,
+        Arc::new(phoenix_llm::ModelRegistry::new_empty()),
+        crate::platform::PlatformCapability::None {
+            details: "test".into(),
+        },
+        Arc::new(crate::tools::mcp::McpClientManager::new()),
+        None,
+        None,
+        Arc::new(crate::api::deployment::DeploymentConfig::for_tests()),
+        Arc::new(phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(root.path())),
+        phoenix_core::domain::instance_identity::PeerTlsTrust::PlatformRoots,
+        extensions,
+        &mut startup,
+    )
+    .await
+    .unwrap();
+    let observed = state
+        .runtime
+        .coordinator_extension_bindings
+        .lock()
+        .unwrap()
+        .clone();
+    assert!(
+        observed.contains(&(coordinator.id.clone(), true)),
+        "startup recovery built the Coordinator executor without extensions: {observed:?}"
+    );
+    assert!(!observed.iter().any(|(_, bound)| !bound), "{observed:?}");
 }

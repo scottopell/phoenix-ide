@@ -115,6 +115,14 @@ THE SYSTEM SHALL read the operator configuration once at process start into an
 immutable snapshot; changing configuration SHALL take effect only after the
 process restarts.
 
+THE SYSTEM SHALL make that snapshot part of the runtime manager at construction, so
+no Coordinator runtime, including one recovered during startup, is built without
+it.
+
+THE SYSTEM SHALL NOT include configuration file content, including quoted values
+and source excerpts, in parse diagnostics or logs; a parse failure reports the
+parser's message with quoted text redacted and the line number.
+
 THE SYSTEM SHALL serve activated servers from a connection pool that never reads
 the shared MCP configuration files and shares no state with the ordinary
 conversation pool, and SHALL NOT start OAuth-authorized servers for Coordinator

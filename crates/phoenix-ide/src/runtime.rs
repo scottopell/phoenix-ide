@@ -729,9 +729,12 @@ pub struct RuntimeManager {
     /// Set once at startup when an owner password is configured; outbound
     /// federation refuses while it is empty.
     federation: std::sync::OnceLock<crate::api::federation::FederationEnabled>,
-    /// Operator-activated Coordinator extensions; set once at startup, absent otherwise.
-    coordinator_extensions:
-        std::sync::OnceLock<Arc<crate::coordinator_extensions::ExtensionRuntime>>,
+    /// Operator-activated Coordinator extensions, fixed at construction so no
+    /// runtime can be materialized before they are in place.
+    coordinator_extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
+    /// Test observation of each Coordinator executor build: (transcript id, extensions bound).
+    #[cfg(test)]
+    pub(crate) coordinator_extension_bindings: std::sync::Mutex<Vec<(String, bool)>>,
     llm_registry: Arc<ModelRegistry>,
     message_retriever: Arc<dyn crate::db::MessageRetriever>,
     platform: PlatformCapability,
@@ -2620,14 +2623,6 @@ impl RuntimeManager {
         self.federation.get().copied()
     }
 
-    /// Install the process's operator extension state. Effective once.
-    pub fn set_coordinator_extensions(
-        &self,
-        extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
-    ) {
-        let _ = self.coordinator_extensions.set(extensions);
-    }
-
     /// The prompt section for a Coordinator identity's active extensions.
     pub(crate) fn append_coordinator_extension_prompt(
         &self,
@@ -2646,7 +2641,7 @@ impl RuntimeManager {
         &self,
         identity: &phoenix_core::domain::product_conversation::ProductConversationId,
     ) -> Option<crate::coordinator_extensions::CoordinatorExtensions> {
-        self.coordinator_extensions.get()?.bind(identity)
+        self.coordinator_extensions.bind(identity)
     }
 
     pub(crate) fn live_materialized_handle_count(&self) -> Option<u64> {
@@ -2693,7 +2688,6 @@ impl RuntimeManager {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn new_with_message_retriever_and_runtime_env(
         db: Database,
         llm_registry: Arc<ModelRegistry>,
@@ -2702,6 +2696,32 @@ impl RuntimeManager {
         mcp_manager: Arc<crate::tools::mcp::McpClientManager>,
         credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
         runtime_env: &phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
+    ) -> Self {
+        Self::new_with_coordinator_extensions(
+            db,
+            llm_registry,
+            message_retriever,
+            platform,
+            mcp_manager,
+            credential_helper,
+            runtime_env,
+            crate::coordinator_extensions::ExtensionRuntime::new(
+                crate::coordinator_extensions::ExtensionSnapshot::empty(),
+            ),
+        )
+    }
+
+    /// Construct with the operator's Coordinator extensions already in place.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn new_with_coordinator_extensions(
+        db: Database,
+        llm_registry: Arc<ModelRegistry>,
+        message_retriever: Arc<dyn crate::db::MessageRetriever>,
+        platform: PlatformCapability,
+        mcp_manager: Arc<crate::tools::mcp::McpClientManager>,
+        credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
+        runtime_env: &phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
+        coordinator_extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
     ) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel(32);
         let (cancel_tx, cancel_rx) = mpsc::channel(32);
@@ -2739,7 +2759,9 @@ impl RuntimeManager {
         Self {
             db,
             federation: std::sync::OnceLock::new(),
-            coordinator_extensions: std::sync::OnceLock::new(),
+            coordinator_extensions,
+            #[cfg(test)]
+            coordinator_extension_bindings: std::sync::Mutex::new(Vec::new()),
             llm_registry,
             message_retriever,
             platform,
@@ -5806,6 +5828,11 @@ impl RuntimeManager {
             crate::skills::builtin::default_extract_dir().as_deref(),
         );
         let coordinator_extensions = self.coordinator_extensions_for(&conv.product_conversation_id);
+        #[cfg(test)]
+        self.coordinator_extension_bindings
+            .lock()
+            .unwrap()
+            .push((conv.id.clone(), coordinator_extensions.is_some()));
         let registry = self
             .coordinator_tool_registry(&conv.id, coordinator_catalog.clone())
             .await?

@@ -49,13 +49,47 @@ pub struct ScopeConfig {
     pub activations: BTreeMap<ProductConversationId, ScopeActivation>,
 }
 
+/// A parse diagnostic that never echoes file content: the parser's own message
+/// (quoted values redacted, length capped) plus the line number. `toml`'s
+/// `Display` renders source excerpts, which can hold credentials from `env`.
+fn safe_parse_error(content: &str, error: &toml::de::Error) -> String {
+    let mut message = String::new();
+    let mut quoted = false;
+    for c in error.message().chars() {
+        match (c, quoted) {
+            ('"', false) => {
+                quoted = true;
+                message.push_str("\"…\"");
+            }
+            ('"', true) => quoted = false,
+            (_, true) => {}
+            (c, false) => message.push(c),
+        }
+    }
+    let message: String = message.chars().take(240).collect();
+    match error.span() {
+        Some(span) => {
+            let line = content
+                .as_bytes()
+                .iter()
+                .take(span.start)
+                .filter(|byte| **byte == b'\n')
+                .count()
+                + 1;
+            format!("invalid TOML at line {line}: {message}")
+        }
+        None => format!("invalid TOML: {message}"),
+    }
+}
+
 /// Parse `content`; entry-level problems are recorded in `diagnostics` and
 /// drop only that entry.
 ///
 /// # Errors
 /// Structural problems (TOML syntax, unknown fields, unsupported version).
 pub fn parse_scope(content: &str, diagnostics: &mut Vec<String>) -> Result<ScopeConfig, String> {
-    let raw: RawFile = toml::from_str(content).map_err(|e| e.to_string())?;
+    let raw: RawFile =
+        toml::from_str(content).map_err(|error| safe_parse_error(content, &error))?;
     if raw.version != SUPPORTED_VERSION {
         return Err(format!("unsupported version {}", raw.version));
     }
