@@ -644,6 +644,20 @@ async fn wait_for_optional_cancellation(cancellation: Option<CancellationToken>)
 /// Primary enforcement is max turns (REQ-PROJ-008). This catches stuck tool execution.
 const DEFAULT_SUBAGENT_TIMEOUT: Duration = Duration::from_mins(20);
 
+/// How long a sub-agent waits in `AwaitingRecovery` for its credential source to
+/// finish recovering before it fails with a timeout. Shorter than the helper's
+/// own run deadline so the child reports its own bounded wait first.
+pub(crate) const SUB_AGENT_CREDENTIAL_RECOVERY_BOUND: Duration = Duration::from_mins(10);
+const _: () = assert!(
+    SUB_AGENT_CREDENTIAL_RECOVERY_BOUND.as_secs()
+        <= phoenix_llm::credential_helper::HELPER_RUN_DEADLINE.as_secs()
+);
+
+/// Failure text when the helper behind a sub-agent's credential settled
+/// without a credential. A helper failure is not a request to sign in.
+const SUB_AGENT_HELPER_FAILED_MESSAGE: &str =
+    "Credential recovery failed: the credential helper finished without a credential";
+
 /// Backstop deadline forcing `CancellingTool` to a terminal-direction state
 /// even when the tool task never observes its cancellation token and never
 /// returns (REQ-BED-005a, spec `config.cancellation_deadline`). The cooperative
@@ -3183,6 +3197,8 @@ where
     /// Credential helper for recovery settlement (REQ-BED-030).
     /// When the state is `AwaitingRecovery`, the select loop awaits `settled.notified()`.
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
+    /// How long a sub-agent stays in `AwaitingRecovery` before it times out.
+    sub_agent_credential_recovery_bound: Duration,
     /// Probe of the pinned access plan, consulted when the helper fails.
     connectivity_checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
     agent_config: phoenix_agents::AgentConfig,
@@ -3388,6 +3404,7 @@ where
             direct_turn_cancellation_initiated: false,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
+            sub_agent_credential_recovery_bound: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND,
             connectivity_checker: None,
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
@@ -3500,6 +3517,12 @@ where
         self
     }
 
+    #[cfg(test)]
+    fn with_sub_agent_credential_recovery_bound(mut self, bound: Duration) -> Self {
+        self.sub_agent_credential_recovery_bound = bound;
+        self
+    }
+
     pub fn with_connectivity_checker(
         mut self,
         checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
@@ -3583,6 +3606,17 @@ where
         self
     }
 
+    /// The bounded credential wait this child is in, if any.
+    fn sub_agent_reconnect(&self) -> Option<crate::api::wire::SubAgentReconnect> {
+        if !matches!(self.state, ConvState::AwaitingRecovery { .. }) {
+            return None;
+        }
+        let bound = chrono::Duration::from_std(self.sub_agent_credential_recovery_bound).ok()?;
+        Some(crate::api::wire::SubAgentReconnect {
+            deadline_at: self.state_updated_at + bound,
+        })
+    }
+
     /// Record this child's current phase and show it on the parent's stream.
     async fn publish_sub_agent_activity(&mut self) {
         let Some(sender) = &self.sub_agent_activity else {
@@ -3597,6 +3631,7 @@ where
             &self.state,
             self.state_updated_at,
             self.sub_agent_retry.map(|(_, retry)| retry),
+            self.sub_agent_reconnect(),
         );
         sender.send_replace(Some(activity.clone()));
         if let Some((parent_conversation_id, dispatcher)) = &self.parent_dispatch {
@@ -3988,7 +4023,9 @@ where
         // waiting state — but arming here (not only on transition) is what makes
         // the backstop structural rather than dependent on the entry path.
         let now = phoenix_time::utc_now();
-        let remaining = overload_recovery_deadline_for(&self.state, now).or_else(|| {
+        let remaining = overload_recovery_deadline_for(&self.state, now)
+            .or_else(|| self.sub_agent_credential_recovery_remaining(now))
+            .or_else(|| {
             Self::scheduler_deadline_for(&self.state).map(|duration| {
                 let elapsed = now
                     .signed_duration_since(self.state_updated_at)
@@ -4460,7 +4497,11 @@ where
             }
         }
         Event::CredentialHelperFailed {
-            message: "Authentication failed — click Retry to try again".to_string(),
+            message: if self.context.is_sub_agent {
+                SUB_AGENT_HELPER_FAILED_MESSAGE.to_string()
+            } else {
+                "Authentication failed — click Retry to try again".to_string()
+            },
             cause: CredentialFailureCause::HelperFailed,
         }
     }
@@ -7416,6 +7457,19 @@ where
         }
     }
 
+    /// Time a sub-agent has left to wait for its credential source, counted from
+    /// when it entered `AwaitingRecovery`.
+    fn sub_agent_credential_recovery_remaining(&self, now: DateTime<Utc>) -> Option<Duration> {
+        if !self.context.is_sub_agent || !matches!(self.state, ConvState::AwaitingRecovery { .. }) {
+            return None;
+        }
+        let elapsed = now
+            .signed_duration_since(self.state_updated_at)
+            .to_std()
+            .unwrap_or_default();
+        Some(self.sub_agent_credential_recovery_bound.saturating_sub(elapsed))
+    }
+
     fn scheduler_deadline_for(state: &ConvState) -> Option<Duration> {
         match state {
             ConvState::ToolExecuting { current_tool, .. } => {
@@ -7509,7 +7563,9 @@ where
             return;
         }
         let now = phoenix_time::utc_now();
-        let remaining = overload_recovery_deadline_for(&self.state, now).or_else(|| {
+        let remaining = overload_recovery_deadline_for(&self.state, now)
+            .or_else(|| self.sub_agent_credential_recovery_remaining(now))
+            .or_else(|| {
             Self::scheduler_deadline_for(&self.state).map(|duration| {
                 let elapsed = now
                     .signed_duration_since(self.state_updated_at)
@@ -7555,6 +7611,18 @@ where
             ConvState::CancellingTool { .. } => self.handle_cancelling_tool_timeout().await,
             ConvState::CancellingSubAgents { .. } => {
                 self.handle_cancelling_sub_agents_timeout().await;
+            }
+            ConvState::AwaitingRecovery {
+                resume: phoenix_core::domain::sm_state::RecoveryResumeTarget::ConversationTurn,
+                ..
+            } if self.context.is_sub_agent => {
+                let bound = self.sub_agent_credential_recovery_bound;
+                if let Err(error) = self
+                    .process_event(Event::CredentialRecoveryExpired { bound })
+                    .await
+                {
+                    tracing::warn!(%error, "Failed to expire sub-agent credential recovery");
+                }
             }
             ConvState::AwaitingRecovery {
                 resume:

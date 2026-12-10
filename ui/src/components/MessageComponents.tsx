@@ -3462,7 +3462,7 @@ function SubAgentLiveStatus({ activity }: { activity: SubAgentActivityView }) {
     const timer = window.setInterval(() => setNowMs(Date.now()), 1_000);
     return () => window.clearInterval(timer);
   }, []);
-  const retrying = activity.retry !== null;
+  const retrying = activity.retry !== null || activity.reconnect !== null;
   return (
     <div className={`subagent-live-status${retrying ? ' retrying' : ''}`} data-testid="subagent-live-status">
       {formatSubAgentLiveStatus(activity, nowMs)}

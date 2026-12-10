@@ -477,6 +477,8 @@ pub struct SubAgentActivity {
     pub tool: Option<String>,
     pub state_updated_at: DateTime<Utc>,
     pub retry: Option<SubAgentRetry>,
+    /// Present while the child waits for its credential source to recover.
+    pub reconnect: Option<SubAgentReconnect>,
 }
 
 impl SubAgentActivity {
@@ -487,6 +489,7 @@ impl SubAgentActivity {
         state: &crate::state_machine::state::ConvState,
         state_updated_at: DateTime<Utc>,
         retry: Option<SubAgentRetry>,
+        reconnect: Option<SubAgentReconnect>,
     ) -> Self {
         let tool =
             if let crate::state_machine::state::ConvState::ToolExecuting { current_tool, .. } =
@@ -503,8 +506,17 @@ impl SubAgentActivity {
             tool,
             state_updated_at,
             retry,
+            reconnect,
         }
     }
+}
+
+/// A sub-agent's bounded wait for its credential source to finish recovering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+pub struct SubAgentReconnect {
+    /// When the child stops waiting and fails with a timeout.
+    pub deadline_at: DateTime<Utc>,
 }
 
 /// The automatic retry a sub-agent last scheduled in its current request.

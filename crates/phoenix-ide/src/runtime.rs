@@ -11016,6 +11016,7 @@ mod scope_liveness_tests {
                     &ConvState::LlmRequesting { attempt: 2 },
                     phoenix_time::utc_now(),
                     None,
+                    None,
                 ),
             ))),
         }

@@ -343,6 +343,7 @@ export const SubAgentActivitySchema = v.looseObject({
     reason: v.picklist(LLM_ATTEMPT_REASON_OPTIONS),
     retry_at: v.string(),
   })),
+  reconnect: v.nullable(v.looseObject({ deadline_at: v.string() })),
 }) satisfies v.GenericSchema<unknown, WireSubAgentActivity>;
 
 // Every event schema below carries `sequence_id: v.number()` as a required
