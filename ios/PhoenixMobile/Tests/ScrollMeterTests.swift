@@ -15,7 +15,7 @@ final class ScrollMeterTests: XCTestCase {
     func testAt60HzOneLongGapIsOneHitch() {
         let frame = 1.0 / 60
         let drawn = frames(Array(repeating: frame, count: 9) + [0.050], every: frame)
-        let summary = ScrollMeter.summary(timestamps: drawn.timestamps, durations: drawn.durations)
+        let summary = ScrollMeter.summary(began: drawn.timestamps[0] - 0.5 * frame, timestamps: drawn.timestamps, durations: drawn.durations)
         XCTAssertEqual(summary.frames, 11)
         XCTAssertEqual(summary.hitches, 1)
         XCTAssertEqual(summary.hitchTime, (0.050 - frame) * 1000, accuracy: 0.01)
@@ -25,13 +25,25 @@ final class ScrollMeterTests: XCTestCase {
     func testAt120HzTwoFramesIsAHitchAndOneAndAQuarterIsNot() {
         let frame = 1.0 / 120
         let drawn = frames([frame, 2 * frame, 1.25 * frame, frame], every: frame)
-        let summary = ScrollMeter.summary(timestamps: drawn.timestamps, durations: drawn.durations)
+        let summary = ScrollMeter.summary(began: drawn.timestamps[0] - 0.5 * frame, timestamps: drawn.timestamps, durations: drawn.durations)
         XCTAssertEqual(summary.hitches, 1)
         XCTAssertEqual(summary.hitchTime, frame * 1000, accuracy: 0.01)
     }
 
+    /// The first frame is measured from when the scroll began: a first row that holds the
+    /// main thread as the gesture starts is a hitch; a first frame on time is not.
+    func testALateFirstFrameIsAHitchAndAnOnTimeOneIsNot() {
+        let frame = 1.0 / 120
+        let late = ScrollMeter.summary(began: 0, timestamps: [0.060, 0.060 + frame], durations: [frame, frame])
+        XCTAssertEqual(late.hitches, 1)
+        XCTAssertEqual(late.hitchTime, (0.060 - frame) * 1000, accuracy: 0.01)
+        XCTAssertEqual(late.worstGap, 60, accuracy: 0.01)
+        let onTime = ScrollMeter.summary(began: 0, timestamps: [0.8 * frame, 1.8 * frame], durations: [frame, frame])
+        XCTAssertEqual(onTime.hitches, 0)
+    }
+
     func testNoFramesNoHitches() {
-        let summary = ScrollMeter.summary(timestamps: [], durations: [])
+        let summary = ScrollMeter.summary(began: 0, timestamps: [], durations: [])
         XCTAssertEqual(summary.frames, 0)
         XCTAssertEqual(summary.hitches, 0)
     }

@@ -38,6 +38,8 @@ final class ScrollMeter {
     @ObservationIgnored private let timestamps: UnsafeMutableBufferPointer<CFTimeInterval>
     @ObservationIgnored private let durations: UnsafeMutableBufferPointer<CFTimeInterval>
     @ObservationIgnored private var count = 0
+    /// When the reader's scroll began: the wait to the first frame counts too.
+    @ObservationIgnored private var start: CFTimeInterval = 0
     @ObservationIgnored private var rows = 0
 
     private init() {
@@ -53,6 +55,7 @@ final class ScrollMeter {
         }
         measuring = container
         count = 0
+        start = CACurrentMediaTime()
         rows = 0
         let link = CADisplayLink(target: Tick(self), selector: #selector(Tick.tick))
         // Every frame the display can draw, 120 Hz on ProMotion (with
@@ -70,7 +73,7 @@ final class ScrollMeter {
         link = nil
         measuring = nil
         let summary = Self.summary(
-            timestamps: Array(timestamps.prefix(count)), durations: Array(durations.prefix(count)))
+            began: start, timestamps: Array(timestamps.prefix(count)), durations: Array(durations.prefix(count)))
         var result = results[container] ?? Result()
         result.frames += summary.frames
         result.hitches += summary.hitches
@@ -105,16 +108,17 @@ final class ScrollMeter {
     }
 
     /// Frames drawn, the gaps between them over one and a half of the display's frame (a
-    /// hitch), the time past the expected frame at each hitch, and the longest gap.
+    /// hitch), the time past the expected frame at each hitch, and the longest gap. The
+    /// first frame is measured from when the scroll began, against its own duration.
     nonisolated static func summary(
-        timestamps: [CFTimeInterval], durations: [CFTimeInterval]
+        began: CFTimeInterval, timestamps: [CFTimeInterval], durations: [CFTimeInterval]
     ) -> (frames: Int, hitches: Int, hitchTime: Double, worstGap: Double) {
         var hitches = 0
         var hitchTime: Double = 0
         var worst: Double = 0
-        for i in timestamps.indices.dropFirst() {
-            let gap = timestamps[i] - timestamps[i - 1]
-            let frame = durations[i - 1]
+        for i in timestamps.indices {
+            let gap = timestamps[i] - (i == 0 ? began : timestamps[i - 1])
+            let frame = durations[i == 0 ? 0 : i - 1]
             worst = max(worst, gap)
             if frame > 0, gap > frame * 1.5 {
                 hitches += 1
