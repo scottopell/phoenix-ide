@@ -1130,8 +1130,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// quarter second apart agree.
     func attachScreenshotInEachAppearance(named name: String, file: StaticString = #filePath, line: UInt = #line) {
         let control = element("fixture.appearance")
+        /// The control (pinned over the fixture, outside what scrolls) is tapped once the
+        /// screen is still, as a tap made while a row that just opened still moves was lost,
+        /// and it then says the appearance it set.
+        func set(_ label: String) {
+            guard control.label != label else { return }
+            waitUntilTheScreenIsStill()
+            control.tap()
+            XCTAssertTrue(control.wait(for: \.label, toEqual: label, timeout: 5),
+                          "the appearance control took the tap: it says \(control.label)", file: file, line: line)
+        }
         for (dark, suffix) in [(false, "light"), (true, "dark")] {
-            if control.label != (dark ? "Dark" : "Light") { control.tap() }
+            set(dark ? "Dark" : "Light")
             var shot = XCUIScreen.main.screenshot()
             var brightness = (try? averageBrightness(shot.image)) ?? -1
             let end = Date().addingTimeInterval(5)
@@ -1150,7 +1160,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
-        if control.label != "Light" { control.tap() }
+        set("Light")
+    }
+
+    /// Until two screenshots a quarter second apart are the same, at most five seconds.
+    func waitUntilTheScreenIsStill() {
+        var last = XCUIScreen.main.screenshot().pngRepresentation
+        for _ in 0..<20 {
+            pause(0.25)
+            let now = XCUIScreen.main.screenshot().pngRepresentation
+            if now == last { return }
+            last = now
+        }
     }
 
     func element(_ identifier: String) -> XCUIElement {
