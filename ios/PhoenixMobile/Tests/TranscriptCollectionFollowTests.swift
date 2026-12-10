@@ -192,4 +192,31 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         XCTAssertEqual(try XCTUnwrap(transcript.screenY(read.item)), read.y, accuracy: 1, "kept where it was let go")
         XCTAssertFalse(transcript.atEnd)
     }
+
+    /// At another text size, rows are sized again and the end is kept in view.
+    func testATextSizeChangeKeepsTheEndInView() throws {
+        var transcript = try transcript()
+        grow(&transcript)
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "followed")
+        let content = transcript.view.contentSize.height
+        transcript.controller.traitOverrides.preferredContentSizeCategory = .accessibilityExtraLarge
+        XCTAssertTrue(turnMainRunLoop { transcript.view.contentSize.height > content + 100 && transcript.atEnd },
+                      "sized again and still at the end: \(transcript.view.contentSize.height) against \(content)")
+    }
+
+    /// A parse of the reply that lands after the view was placed for another reason (here
+    /// the view's size) is growth of the reply, and is followed.
+    func testAParseThatLandsAfterAPlacementIsFollowed() throws {
+        var transcript = try transcript()
+        grow(&transcript)
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd })
+        // Two quick tokens: the second parse waits for the stream's next turn.
+        grow(&transcript, lines: 1)
+        grow(&transcript, lines: 4)
+        // Placed again by a smaller view before that parse is drawn.
+        window?.frame.size.height -= 40
+        window?.layoutIfNeeded()
+        transcript.view.layoutIfNeeded()
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "the parse that landed later is followed")
+    }
 }

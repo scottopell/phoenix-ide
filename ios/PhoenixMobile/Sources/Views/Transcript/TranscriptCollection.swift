@@ -66,9 +66,11 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// Since the last placement: the reply's text grew it, or something arrived.
     private var replyGrew = false
     private var arrivedPending = false
-    /// The reply's text length when the view was last placed, or the reader let go: the
-    /// reply grew by its own text when it is longer than that.
-    private var replyLength = 0
+    /// The reply's parse drawn when the view was last placed, or the reader let go: the
+    /// reply grew by its own text when a later parse is drawn.
+    private var replyParses = 0
+    /// The text size changed: rows are sized again, and what is followed placed again.
+    private var restyled = false
     private var messageCount = 0
     private var queuedIds: [String] = []
     private var outboxSession: ConversationSession?
@@ -151,6 +153,11 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             view.dequeueConfiguredReusableCell(using: registration, for: path, item: row)
         }
         follow.showNew = { [weak self] in self?.showNewMessages() }
+        // Rows are as tall as their text: at another text size, each is sized again, and
+        // what is followed is kept in view.
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
+            self.textSizeChanged()
+        }
         #if DEBUG
         Self.current = self
         #endif
@@ -257,6 +264,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         settle()
     }
 
+    private func textSizeChanged() {
+        heights = [:]
+        restyled = true
+        layout.invalidateLayout()
+        collectionView.setNeedsLayout()
+    }
+
     /// Heights hold for one width: at another, every row is sized again.
     private func matchWidth() {
         let width = collectionView.bounds.width
@@ -354,12 +368,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     }
 
     /// A row's height, from its cell's first size or a later change. The reply grew by its
-    /// own text, not by something the reader opened in it, when its text is longer than
-    /// when the view was last placed.
+    /// own text, not by something the reader opened in it, when a parse later than the one
+    /// drawn when the view was last placed is drawn.
     private func took(_ row: TranscriptRow, _ height: CGFloat) {
         let known = heights[row]
         heights[row] = height
-        if row == .streaming, let known, height > known + 0.5, streaming.text.utf16.count > replyLength {
+        if row == .streaming, let known, height > known + 0.5, streaming.stream.parseCount > replyParses {
             replyGrew = true
         }
     }
@@ -441,7 +455,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let withQueue = withQueue
         guard follows else { return }
         let size = collectionView.bounds.size
-        let resized = size != placedBounds
+        let resized = size != placedBounds || restyled
         guard replyGrew || arrivedPending || resized else { return }
         replyGrew = false
         arrivedPending = false
@@ -466,10 +480,11 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         placed()
     }
 
-    /// What the view was placed for: the reply's length and the view's size.
+    /// What the view was placed for: the reply's parse as drawn, and the view's size.
     private func placed() {
         placedBounds = collectionView.bounds.size
-        replyLength = streaming.text.utf16.count
+        replyParses = streaming.stream.parseCount
+        restyled = false
     }
 
     private func showEnd() {
