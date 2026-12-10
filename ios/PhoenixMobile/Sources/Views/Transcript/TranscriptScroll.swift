@@ -82,6 +82,21 @@ struct TranscriptScroll: Equatable {
         wasFollowing && laidOutDuringGesture
     }
 
+    /// What a move during the reader's gesture says: it reads when it leaves the tail. A
+    /// move past either end (a bounce) or one the layout made is not the reader's.
+    static func readerMove(
+        from old: CGFloat, to new: CGFloat, targetBelow: CGFloat, beyondContent: Bool, laidOut: Bool = false
+    ) -> Event? {
+        guard !beyondContent, !laidOut, leavesTail(from: old, to: new, targetBelow: targetBelow) else { return nil }
+        return .readerLeftTail
+    }
+
+    /// What reaching the top without a gesture (a tap on the status bar) says: the reader
+    /// reads, unless the end of what is followed is still at the tail.
+    static func topReached(targetBelow: CGFloat) -> Event? {
+        atTail(below: targetBelow) ? nil : .readerSettled(atTail: false)
+    }
+
     /// Whether something arrived: a message, or a reply that started or ended. A follower
     /// is shown it, a reader is offered it.
     static func arrived(messagesBefore: Int, after: Int, replyBefore: Bool, replyAfter: Bool) -> Bool {
@@ -241,14 +256,14 @@ final class TranscriptScrollBridge: NSObject {
                 scrolling(true)
             }
             readerMoving = true
-            guard !beyondContent(view) else { return }
-            if !resized, TranscriptScroll.leavesTail(from: old, to: new, targetBelow: targetBelow()) {
-                reader(.readerLeftTail)
+            if let event = TranscriptScroll.readerMove(
+                from: old, to: new, targetBelow: targetBelow(), beyondContent: beyondContent(view), laidOut: resized) {
+                reader(event)
             }
         } else if endShown, !resized, new < old, abs(new + view.adjustedContentInset.top) < 0.5,
-                  !TranscriptScroll.atTail(below: targetBelow())
+                  let event = TranscriptScroll.topReached(targetBelow: targetBelow())
         {
-            reader(.readerSettled(atTail: false))
+            reader(event)
         }
     }
 
