@@ -243,15 +243,10 @@ async fn channel_discovery_baselines_then_accepts_once_with_shared_allowance() {
     assert!(progress.last_error.unwrap().contains("page_limit_exceeded"));
 }
 
-#[tokio::test]
-async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
-    let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
-    let c = Config {
-        inbox_channel: Some("CINBOX".into()),
-        ..config()
-    };
-    let db = &state.db;
-    db.set_slack_configuration(&serde_json::to_string(&c).unwrap())
+const LIVE_PAGE_LIMIT: &str = "Page limit reached - more results exist, but no more pages can be fetched. Narrow the query (more specific terms, or in:, from: or date filters) to see them.\n";
+
+async fn seed_retained_submission_cursor(db: &crate::db::Database, c: &Config) {
+    db.set_slack_configuration(&serde_json::to_string(c).unwrap())
         .await
         .unwrap();
     db.slack_channel_begin_scan(&c.workspace, &c.owner, "CINBOX", "2000-01-01")
@@ -263,14 +258,24 @@ async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
     db.slack_channel_checkpoint(&c.workspace, &c.owner, "CINBOX", Some("capped-position"))
         .await
         .unwrap();
+}
+
+#[tokio::test]
+async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
+    let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+    let c = Config {
+        inbox_channel: Some("CINBOX".into()),
+        ..config()
+    };
+    let db = &state.db;
+    seed_retained_submission_cursor(db, &c).await;
     let inbox = || db.slack_channel_inbox(&c.workspace, &c.owner, "CINBOX");
     let previous_completion = inbox().await.unwrap().unwrap().last_scan_at_unix_micros;
 
     let seconds = chrono::Utc::now().timestamp();
     let capped_ts = format!("{}.000001", seconds - 60);
     let newer_ts = format!("{seconds}.000001");
-    let limit = "Page limit reached - more results exist, but no more pages can be fetched. Narrow the query (more specific terms, or in:, from: or date filters) to see them.\n";
-    let capped_page = detailed_search_hit("CINBOX", &capped_ts, "", limit);
+    let capped_page = detailed_search_hit("CINBOX", &capped_ts, "", LIVE_PAGE_LIMIT);
     let latest_page = detailed_search_hit(
         "CINBOX",
         &newer_ts,
@@ -319,7 +324,10 @@ async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
         assert!(progress.baseline_complete && progress.scan_in_progress);
         assert!(progress.cursor.is_none());
         assert_eq!(progress.last_scan_at_unix_micros, previous_completion);
-        assert_eq!(progress.last_error.as_deref(), Some(limit.trim_end()));
+        assert_eq!(
+            progress.last_error.as_deref(),
+            Some(LIVE_PAGE_LIMIT.trim_end())
+        );
         let mut actual = db
             .slack_requests(&c.workspace, &c.owner)
             .await
@@ -335,6 +343,92 @@ async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
     assert!(head_queries
         .iter()
         .all(|filters| !filters.ends_with("after:2000-01-01")));
+}
+
+#[tokio::test]
+async fn live_submission_limit_survives_an_unverifiable_hit() {
+    let c = Config {
+        inbox_channel: Some("CINBOX".into()),
+        ..config()
+    };
+    let seconds = chrono::Utc::now().timestamp();
+    let old_ts = format!("{}.000001", seconds - 60);
+    let new_ts = format!("{seconds}.000001");
+    for malformed_search in [false, true] {
+        let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+        let db = &state.db;
+        seed_retained_submission_cursor(db, &c).await;
+        let inbox = || db.slack_channel_inbox(&c.workspace, &c.owner, "CINBOX");
+        let last_complete = inbox().await.unwrap().unwrap().last_scan_at_unix_micros;
+        let capped = if malformed_search {
+            json!({"results":"Unrecognized output","pagination_info":LIVE_PAGE_LIMIT})
+        } else {
+            detailed_search_hit("CINBOX", &old_ts, "", LIVE_PAGE_LIMIT)
+        };
+        let newest = detailed_search_hit("CINBOX", &new_ts, "", "End of results");
+        let unavailable = old_ts.clone();
+        let fixture: Arc<slack::FixtureCall> = Arc::new(move |tool, args| match tool {
+            "slack_search_public_and_private"
+                if args["filters"].as_str().unwrap().starts_with("in:") =>
+            {
+                match args["cursor"].as_str() {
+                    Some("capped-position") => Ok(capped.clone()),
+                    None => Ok(newest.clone()),
+                    other => panic!("Unexpected cursor {other:?}"),
+                }
+            }
+            "slack_search_public_and_private" => {
+                Ok(json!({"results":"No results found","pagination_info":"End of results"}))
+            }
+            "slack_read_thread" => {
+                let ts = args["message_ts"].as_str().unwrap();
+                if ts == unavailable {
+                    assert!(!malformed_search);
+                    return Err("Exact message read failed".into());
+                }
+                Ok(
+                    json!({"messages":format!("=== THREAD PARENT MESSAGE ===\nFrom: Owner (UOWNER)\nTime: fixture\nMessage TS: {ts}\n> Investigate\n\nNo thread messsages\n"),"pagination_info":"There are no more messages in this thread."}),
+                )
+            }
+            _ => panic!("Unexpected discovery call: {tool}"),
+        });
+        let mut slack = slack::Slack::new(state.mcp_manager.clone(), &c);
+        slack.fixture = Some(fixture.clone());
+        driver::discover_ordered(&state, &c, &slack, QueryKind::Inbox)
+            .await
+            .unwrap();
+        let progress = inbox().await.unwrap().unwrap();
+        assert!(progress.baseline_complete && progress.scan_in_progress);
+        assert!(progress.cursor.is_none());
+        assert_eq!(progress.last_scan_at_unix_micros, last_complete);
+        let error = progress.last_error.unwrap();
+        assert!(error.starts_with(LIVE_PAGE_LIMIT.trim_end()));
+        assert!(error.contains(if malformed_search {
+            "Unrecognized Slack search format"
+        } else {
+            "Exact message read failed"
+        }));
+        let observed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM slack_gateway_observations WHERE message_ts=?1 AND capture_scope='emoji')")
+            .bind(&old_ts)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(observed, !malformed_search);
+        assert!(db
+            .slack_requests(&c.workspace, &c.owner)
+            .await
+            .unwrap()
+            .is_empty());
+
+        let mut slack = slack::Slack::new(state.mcp_manager.clone(), &c);
+        slack.fixture = Some(fixture);
+        driver::discover_ordered(&state, &c, &slack, QueryKind::Inbox)
+            .await
+            .unwrap();
+        let requests = db.slack_requests(&c.workspace, &c.owner).await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].source.message_ts, new_ts);
+    }
 }
 
 #[test]

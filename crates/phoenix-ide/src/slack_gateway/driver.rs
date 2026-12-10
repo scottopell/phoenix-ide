@@ -1,6 +1,6 @@
 //! One non-overlapping pass; all work admission uses the native service.
 use super::{
-    slack::{Page, PageEnd, Slack, PAGE_LIMIT_REACHED},
+    slack::{Page, PageEnd, PageError, Slack},
     Config, Pass, QueryKind,
 };
 use crate::api::AppState;
@@ -255,10 +255,11 @@ pub(super) async fn discover_ordered(
                 }
                 Ok(PageProgress::Advanced) => progressed = true,
                 Ok(PageProgress::Retained) => failed[index] = true,
-                Err(e) => {
+                Err(error) => {
                     failed[index] = true;
-                    let provider_limited =
-                        e == PAGE_LIMIT_REACHED || e.contains("page_limit_exceeded");
+                    let e = error.to_string();
+                    let provider_limited = matches!(error, PageError::ProviderLimit(_))
+                        || e.contains("page_limit_exceeded");
                     if kind == QueryKind::Saved {
                         let restart = provider_limited
                             || e.contains("invalid_cursor")
@@ -369,7 +370,10 @@ async fn refresh_prefix(
     slack: &Slack,
     after: &str,
 ) -> Result<(), String> {
-    let page = slack.search(c, QueryKind::Prefix, None, after).await?;
+    let page = slack
+        .search(c, QueryKind::Prefix, None, after)
+        .await
+        .map_err(|error| error.to_string())?;
     accept_page_sources(state, c, slack, &page, QueryKind::Prefix, true).await?;
     Ok(())
 }
@@ -380,14 +384,14 @@ async fn discover_page(
     slack: &Slack,
     kind: QueryKind,
     baseline: bool,
-) -> Result<PageProgress, String> {
+) -> Result<PageProgress, PageError> {
     let (cursor, after) = if kind == QueryKind::Saved {
         let inbox = state
             .db
             .slack_saved_inbox(&c.workspace, &c.owner)
             .await
             .map_err(err)?
-            .ok_or("Saved inbox is unavailable")?;
+            .ok_or_else(|| "Saved inbox is unavailable".to_owned())?;
         (inbox.cursor, String::new())
     } else if kind == QueryKind::Inbox {
         let row = sqlx::query("SELECT cursor,after_date FROM slack_gateway_channel_inboxes WHERE workspace=?1 AND owner=?2 AND channel=?3")
@@ -408,21 +412,28 @@ async fn discover_page(
     {
         match kind {
             QueryKind::Saved => {
-                return Err("Repeated Saved cursor; discovery remains incomplete".into())
+                return Err(PageError::Other(
+                    "Repeated Saved cursor; discovery remains incomplete".into(),
+                ))
             }
             QueryKind::Inbox => {
-                return Err("Repeated submission cursor; discovery remains incomplete".into())
+                return Err(PageError::Other(
+                    "Repeated submission cursor; discovery remains incomplete".into(),
+                ))
             }
             QueryKind::Prefix | QueryKind::Reaction => {}
         }
     }
-    if !accept_page_sources(state, c, slack, &page, kind, baseline).await? {
+    if !accept_page_sources(state, c, slack, &page, kind, baseline)
+        .await
+        .map_err(|error| page.end.read_failure(error))?
+    {
         return Ok(PageProgress::Retained);
     }
     let next = match &page.end {
         PageEnd::Complete => None,
         PageEnd::Next(cursor) => Some(cursor.as_str()),
-        PageEnd::ProviderLimit => return Err(PAGE_LIMIT_REACHED.into()),
+        PageEnd::ProviderLimit => return Err(PageError::ProviderLimit(None)),
     };
     if kind == QueryKind::Saved {
         state
@@ -438,7 +449,7 @@ async fn discover_page(
                 &c.owner,
                 c.inbox_channel
                     .as_deref()
-                    .ok_or("Submission channel unavailable")?,
+                    .ok_or_else(|| "Submission channel unavailable".to_owned())?,
                 next,
             )
             .await

@@ -80,8 +80,9 @@ automatic return destination.
 Regression fixtures use the connector's blockquoted exact and parent-scoped
 reply reads. Phoenix removes the outer framing before checking reactions, emoji
 prefixes, and the forwarded-note boundary. The inbox fixture covers a search
-result accompanied by Slack's prose page-limit notice. Phoenix verifies the
-result, reports the incomplete scan, and restarts from the current window.
+result accompanied by Slack's prose page-limit notice. Phoenix attempts to
+verify the result and restarts from the current window, keeping the scan
+incomplete and reporting any verification failure alongside the provider limit.
 
 ## Production boundary
 

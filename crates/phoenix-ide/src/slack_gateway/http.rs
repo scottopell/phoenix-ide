@@ -129,7 +129,7 @@ async fn inspect_reads(
         let page = slack
             .search(c, kind, None, &after)
             .await
-            .map_err(AppError::BadRequest)?;
+            .map_err(|error| AppError::BadRequest(error.to_string()))?;
         let mut verified = 0;
         for hit in &page.hits {
             if let Some(source) = slack

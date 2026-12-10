@@ -3,11 +3,12 @@ use super::{Config, QueryKind};
 use phoenix_db::{SlackRequestKind, SlackSource};
 use phoenix_tools::mcp::{McpClientManager, McpConnState, McpConnectionBinding, McpOneShotError};
 use serde_json::{json, Value};
+use std::fmt;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
 pub(super) const CALL_LIMIT: u32 = 16;
-pub(super) const PAGE_LIMIT_REACHED: &str = "Page limit reached - more results exist, but no more pages can be fetched. Narrow the query (more specific terms, or in:, from: or date filters) to see them.";
+const PAGE_LIMIT_REACHED: &str = "Page limit reached - more results exist, but no more pages can be fetched. Narrow the query (more specific terms, or in:, from: or date filters) to see them.";
 const BUDGET_EXHAUSTED: &str = "Gateway call budget exhausted; operation was not dispatched";
 
 pub(super) struct Slack {
@@ -64,6 +65,41 @@ pub(super) enum PageEnd {
     Complete,
     Next(String),
     ProviderLimit,
+}
+impl PageEnd {
+    pub fn read_failure(&self, detail: String) -> PageError {
+        match self {
+            Self::ProviderLimit => PageError::ProviderLimit(Some(detail)),
+            Self::Complete | Self::Next(_) => PageError::Other(detail),
+        }
+    }
+}
+#[derive(Debug)]
+pub(super) enum PageError {
+    ProviderLimit(Option<String>),
+    Other(String),
+}
+impl From<String> for PageError {
+    fn from(detail: String) -> Self {
+        Self::Other(detail)
+    }
+}
+impl fmt::Display for PageError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ProviderLimit(detail) => {
+                formatter.write_str(PAGE_LIMIT_REACHED)?;
+                if let Some(detail) = detail {
+                    write!(
+                        formatter,
+                        " Returned result could not be verified. {detail}"
+                    )?;
+                }
+                Ok(())
+            }
+            Self::Other(detail) => formatter.write_str(detail),
+        }
+    }
 }
 impl Page {
     pub fn next_cursor(&self) -> Option<&str> {
@@ -250,7 +286,11 @@ impl Slack {
                 }),
             )
             .await?;
-        if parse_page(&evidence, c)?.hits.is_empty() {
+        if parse_page(&evidence, c)
+            .map_err(|error| error.to_string())?
+            .hits
+            .is_empty()
+        {
             return Err("Authenticated Slack workspace could not be established".into());
         }
         Ok(())
@@ -261,7 +301,7 @@ impl Slack {
         kind: QueryKind,
         cursor: Option<&str>,
         after_date: &str,
-    ) -> Result<Page, String> {
+    ) -> Result<Page, PageError> {
         // after: is exclusive on calendar date, so include the preceding boundary.
         let reactions = kind == QueryKind::Reaction;
         let (filters, keywords) = if kind == QueryKind::Saved {
@@ -272,7 +312,7 @@ impl Slack {
                     "in:<#{}> from:<@{}> after:{after_date}",
                     c.inbox_channel
                         .as_deref()
-                        .ok_or("Submission channel is not configured")?,
+                        .ok_or_else(|| "Submission channel is not configured".to_owned())?,
                     c.owner
                 ),
                 vec![],
@@ -776,8 +816,7 @@ pub(super) fn strip_trigger<'a>(text: &'a str, name: &str) -> Option<&'a str> {
         .map(|s| s.trim_start_matches('\u{fe0f}'))
 }
 
-fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
-    let results = field(v, "results")?;
+fn parse_page(v: &Value, c: &Config) -> Result<Page, PageError> {
     let paging = field(v, "pagination_info")?;
     let paging = paging.trim();
     let paging = paging.strip_suffix(r"\n").unwrap_or(paging).trim();
@@ -789,11 +828,17 @@ fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
                 .strip_prefix("For the next page of results use cursor `")
                 .and_then(|value| value.strip_suffix('`'))
                 .filter(|cursor| !cursor.is_empty() && !cursor.contains(['`', '\n', '\r']))
-                .ok_or("Unrecognized Slack pagination; scan remains incomplete")?
+                .ok_or_else(|| "Unrecognized Slack pagination; scan remains incomplete".to_owned())?
                 .to_owned(),
         ),
     };
-    let mut hits = Vec::new();
+    let hits = field(v, "results")
+        .and_then(|results| parse_search_hits(results, c))
+        .map_err(|error| end.read_failure(error))?;
+    Ok(Page { hits, end })
+}
+
+fn parse_search_hits(results: &str, c: &Config) -> Result<Vec<Hit>, String> {
     // Exactly one result per page: never interpret source text containing a
     // forged result header as another search hit. Pagination is outside source text.
     if let Some((_, part)) = results.split_once("### Result ") {
@@ -858,24 +903,23 @@ fn parse_page(v: &Value, c: &Config) -> Result<Page, String> {
             .find(|(k, _)| k == "thread_ts")
             .map_or_else(|| ts.to_string(), |(_, v)| v.into_owned());
         validate_ts(&root)?;
-        hits.push(Hit {
+        return Ok(vec![Hit {
             channel: channel.into(),
             ts: ts.into(),
             root,
             url: url.into(),
             observed_at_unix_micros: chrono::Utc::now().timestamp_micros(),
             text_layout,
-        });
+        }]);
     }
-    if hits.is_empty()
-        && !matches!(
-            results.trim(),
-            "No results found" | "# Search Results for: \n\nNo results found."
-        )
-    {
-        return Err("Unrecognized Slack search format".into());
+    if matches!(
+        results.trim(),
+        "No results found" | "# Search Results for: \n\nNo results found."
+    ) {
+        Ok(Vec::new())
+    } else {
+        Err("Unrecognized Slack search format".into())
     }
-    Ok(Page { hits, end })
 }
 fn validate_ts(ts: &str) -> Result<(), String> {
     let Some((a, b)) = ts.split_once('.') else {
