@@ -55,9 +55,12 @@ pub struct ScopeConfig {
 /// backticks. Only the message text before the first quote or backtick is kept,
 /// plus the line number.
 fn safe_parse_error(content: &str, error: &toml::de::Error) -> String {
-    let message = error.message();
-    let end = message.find(['"', '`', '\'']).unwrap_or(message.len());
-    let message = message[..end].trim_end_matches([' ', ':', ',']).to_string();
+    let message: String = error
+        .message()
+        .chars()
+        .take_while(|c| !matches!(c, '"' | '`' | '\''))
+        .collect();
+    let message = message.trim_end_matches([' ', ':', ',']).to_string();
     let message: String = message.chars().take(240).collect();
     match error.span() {
         Some(span) => {

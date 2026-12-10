@@ -1069,7 +1069,7 @@ fn parse_errors_never_echo_file_content_into_diagnostics_or_logs() {
         // A value whose own text contains an escaped quote.
         format!("version = \"pa\\\"ss-{SECRET}\"\n"),
         // A bare scalar and a credential-shaped key name in the wrong place.
-        format!("version = 1\n[extensions.\"a\"]\nmcp_servers = 12345\n"),
+        "version = 1\n[extensions.\"a\"]\nmcp_servers = 12345\n".to_string(),
         format!("version = 1\n{SECRET} = 1\n"),
         format!("version = 1\n[extensions.\"a\"]\n{SECRET} = true\n"),
         format!("version = 1\n[extensions.\"a\"]\nmcp_tools = 'literal-{SECRET}'\n"),
