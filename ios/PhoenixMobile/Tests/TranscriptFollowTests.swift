@@ -3,9 +3,11 @@ import XCTest
 
 @testable import PhoenixMobile
 
-/// Where the transcript is while a reply arrives.
+/// Where the transcript is while a reply arrives (REQ-IOS-028), on the lazy stack. The
+/// same cases run on the collection transcript (ADR-370) in
+/// `TranscriptFollowOnTheCollectionTests`: the rules are the container's to keep.
 @MainActor
-final class TranscriptFollowTests: XCTestCase {
+class TranscriptFollowTests: XCTestCase {
     @Observable
     final class Model {
         var text: String
@@ -74,8 +76,17 @@ final class TranscriptFollowTests: XCTestCase {
     }
 
     /// The reader moves the transcript, as with a finger; where it stops is decided once
-    /// the run loop has run.
+    /// the run loop has run. On the collection, the gesture is told by the scroll view's
+    /// delegate, as UIKit tells it.
     private func read(_ move: () -> Void) {
+        if TranscriptContainer.usesCollection, let controller = TranscriptCollectionController.current,
+           let view = controller.collectionView {
+            controller.scrollViewWillBeginDragging(view)
+            move()
+            controller.scrollViewDidScroll(view)
+            controller.scrollViewDidEndDragging(view, willDecelerate: false)
+            return
+        }
         TranscriptScrollBridge.readerGestureForTesting = true
         defer { TranscriptScrollBridge.readerGestureForTesting = false }
         move()
@@ -569,5 +580,17 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertLessThan(below(view), 1)
         grow(model, 3)
         XCTAssertLessThan(below(view), 1)
+    }
+}
+
+/// The follow cases above, on the collection transcript (ADR-370).
+@MainActor
+final class TranscriptFollowOnTheCollectionTests: TranscriptFollowTests {
+    override func setUp() async throws {
+        UserDefaults.standard.set(TranscriptContainer.collection, forKey: TranscriptContainer.key)
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.removeObject(forKey: TranscriptContainer.key)
     }
 }
