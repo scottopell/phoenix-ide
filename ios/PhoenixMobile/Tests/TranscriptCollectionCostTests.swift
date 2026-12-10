@@ -83,15 +83,16 @@ final class TranscriptCollectionCostTests: XCTestCase {
             controller.update(messages: self.messages, toolIndex: [:], streamingText: text, streamingRequestId: "cost", environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
         }
         update("The reply starts here.")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        turnMainRunLoop { controller.rowsConfigured.contains(.streaming) && controller.collectionView.visibleCells.count > 1 }
         let configured = controller.cellsConfigured
         let costs = stream(update: update, layout: { controller.view.layoutIfNeeded() })
         print("streamed token cost, collection: \(costs)")
 
         XCTAssertEqual(controller.cellsConfigured, configured, "600 tokens configured no cell")
         let view = controller.collectionView!
-        let end = view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height
-        XCTAssertEqual(view.contentOffset.y, end, accuracy: 1, "the end is in view as the reply grows")
+        func end() -> CGFloat { view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height }
+        turnMainRunLoop { abs(view.contentOffset.y - end()) <= 1 }
+        XCTAssertEqual(view.contentOffset.y, end(), accuracy: 1, "the end is in view as the reply grows")
     }
 
     func testAStreamedTokenOnTheLazyStack() throws {
@@ -182,7 +183,7 @@ final class TranscriptCollectionCostTests: XCTestCase {
             controller.update(messages: messages, toolIndex: [:], streamingText: text, streamingRequestId: "cost", environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
         }
         update("The reply starts here.")
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        turnMainRunLoop { controller.rowsConfigured.contains(.streaming) && controller.collectionView.visibleCells.count > 1 }
         let configured = controller.cellsConfigured
         return (stream(update: update, layout: { controller.view.layoutIfNeeded() }), controller, configured)
     }
@@ -196,8 +197,45 @@ final class TranscriptCollectionCostTests: XCTestCase {
         print("streamed token cost at \(all.count), collection: \(costs)")
         XCTAssertEqual(controller.cellsConfigured, configured, "600 tokens configured no cell")
         let view = controller.collectionView!
-        let end = view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height
-        XCTAssertEqual(view.contentOffset.y, end, accuracy: 1, "the end is in view as the reply grows")
+        func end() -> CGFloat { view.contentSize.height + view.adjustedContentInset.bottom - view.bounds.height }
+        turnMainRunLoop { abs(view.contentOffset.y - end()) <= 1 }
+        XCTAssertEqual(view.contentOffset.y, end(), accuracy: 1, "the end is in view as the reply grows")
+    }
+
+    private func flickReady(_ all: [Message]) throws -> TranscriptCollectionController {
+        warmUp(all)
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        controller.update(messages: all, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
+        turnMainRunLoop { controller.collectionView.visibleCells.count > 0 }
+        controller.scrollViewWillBeginDragging(controller.collectionView)
+        return controller
+    }
+
+    /// Up through the 484-message heavy fixture, a step of 60 points at a time, until the
+    /// message 100 above the end is drawn. Steps are counted, not timed: the cells make at
+    /// most one hosting graph per row drawn (ADR-370's slice (c) gate (1)).
+    func testAFlickThroughALongConversation() throws {
+        let all = FixtureScenario.heavyMessages()
+        let controller = try flickReady(all)
+        let view = controller.collectionView!
+        let target = all[all.count - 101].message_id
+        let madeBefore = controller.hostingsMade
+        MessageView.drawnForTesting = []
+        var steps = 0
+        while !MessageView.drawnForTesting.contains(target), steps < 2000,
+              view.contentOffset.y > -view.adjustedContentInset.top {
+            view.contentOffset.y = max(-view.adjustedContentInset.top, view.contentOffset.y - 60)
+            view.layoutIfNeeded()
+            RunLoop.main.run(until: Date())
+            steps += 1
+        }
+        let rows = MessageView.drawnForTesting.count
+        let made = controller.hostingsMade - madeBefore
+        print("flick by steps, collection: \(steps) steps, \(rows) rows drawn, \(made) hosting controllers made")
+        XCTAssertTrue(MessageView.drawnForTesting.contains(target), "did not reach the row in \(steps) steps")
+        XCTAssertGreaterThan(rows, 50, "the flick crossed many rows")
+        XCTAssertLessThanOrEqual(made, rows, "one hosting graph per row drawn, never more")
     }
 
     /// Moves the transcript by `step` points on each display frame, as a flick does, and
@@ -219,36 +257,30 @@ final class TranscriptCollectionCostTests: XCTestCase {
         }
     }
 
-    /// A flick toward the start of the 484-message heavy fixture until the message 100 above
-    /// the end is drawn: the rows drawn, the hosting controllers made and the frames dropped
-    /// per new row, printed as a measurement for ADR-370's slice (c) gate. On a shared runner
-    /// a time is the runner's speed, so nothing here is asserted but that the flick ran.
-    func testAFlickThroughALongConversation() throws {
+    /// The same flick on display frames, for the frames dropped per new row. A measurement
+    /// for local runs only (`PHOENIX_MEASURE_FLICK=1`): on a shared runner a time is the
+    /// runner's speed, and nothing here can fail the test.
+    func testTheFramesAFlickDrops() throws {
+        guard ProcessInfo.processInfo.environment["PHOENIX_MEASURE_FLICK"] == "1" else {
+            throw XCTSkip("a timing measurement: set PHOENIX_MEASURE_FLICK=1 to run it")
+        }
         let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let controller = TranscriptCollectionController()
-        try host(controller)
-        controller.update(messages: all, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        let controller = try flickReady(all)
         let view = controller.collectionView!
-        controller.scrollViewWillBeginDragging(view)
         let madeBefore = controller.hostingsMade
         MessageView.drawnForTesting = []
         let flick = Flick(view, step: 60, target: all[all.count - 101].message_id)
         let link = CADisplayLink(target: flick, selector: #selector(Flick.tick))
         link.add(to: .main, forMode: .common)
-        let deadline = Date().addingTimeInterval(20)
+        let deadline = Date().addingTimeInterval(60)
         while !flick.done, Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        link.invalidate()
         let gaps = zip(flick.ticks.dropFirst(), flick.ticks).map { $0 - $1 }
         let frame = gaps.min() ?? (1.0 / 60)
         let dropped = gaps.filter { $0 > frame * 1.5 }.count
         let rows = MessageView.drawnForTesting.count
-        let made = controller.hostingsMade - madeBefore
         print(String(format: "flick, collection: %d rows drawn, %d hosting controllers made, %d of %d frames dropped (%.2f a row), worst gap %.1f ms",
-                     rows, made, dropped, gaps.count, Double(dropped) / Double(max(rows, 1)), (gaps.max() ?? 0) * 1000))
-        XCTAssertTrue(MessageView.drawnForTesting.contains(all[all.count - 101].message_id), "the flick reached its row")
-        XCTAssertGreaterThan(rows, 50, "the flick crossed many rows")
-        XCTAssertLessThanOrEqual(made, rows, "one hosting graph per row drawn, never more")
+                     rows, controller.hostingsMade - madeBefore, dropped, gaps.count, Double(dropped) / Double(max(rows, 1)), (gaps.max() ?? 0) * 1000))
     }
 
     /// ADR-370's slice (c) gate (1): a row costs the collection no more than the lazy stack.
@@ -272,7 +304,7 @@ final class TranscriptCollectionCostTests: XCTestCase {
                           environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
         collection.view.layoutIfNeeded()
         let collectionMs = (CACurrentMediaTime() - start) * 1000
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        turnMainRunLoop { textViews(collection.collectionView) > 0 }
         let inCollection = textViews(collection.collectionView)
         let graphs = collection.hostingsMade - madeBefore
 
@@ -288,7 +320,7 @@ final class TranscriptCollectionCostTests: XCTestCase {
         window.rootViewController = stack
         stack.view.layoutIfNeeded()
         let stackMs = (CACurrentMediaTime() - start) * 1000
-        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        turnMainRunLoop { textViews(stack.view) >= textViews(collection.collectionView) }
         let inStack = textViews(stack.view)
 
         print(String(format: "one row's first layout: collection %.1f ms, lazy stack %.1f ms; text views %d and %d",

@@ -29,14 +29,14 @@ final class TranscriptCollectionHeightsTests: XCTestCase {
         let environment = TranscriptRowEnvironment(values: EnvironmentValues(), model: nil)
         controller.update(messages: (0..<30).map(Self.message), toolIndex: [:], streamingText: "a reply",
                           streamingRequestId: "r", environment: environment)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        turnMainRunLoop { controller.rowsWithHeights.contains(.streaming) && controller.rowsWithHeights.contains(.unit("h29")) }
         XCTAssertTrue(controller.rowsWithHeights.contains(.streaming), "the streaming row was sized")
         XCTAssertTrue(controller.rowsWithHeights.contains(.unit("h29")), "the last message was sized")
 
         let kept = (20..<25).map(Self.message)
         controller.update(messages: kept, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
         let drawn = Set(kept.map { TranscriptRow.unit($0.message_id) })
+        turnMainRunLoop { controller.rowsWithHeights.isSubset(of: drawn) && !controller.rowsWithHeights.isEmpty }
         XCTAssertTrue(controller.rowsWithHeights.isSubset(of: drawn),
                       "heights only for rows still drawn: \(controller.rowsWithHeights.subtracting(drawn))")
     }

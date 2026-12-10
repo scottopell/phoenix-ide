@@ -27,8 +27,9 @@ final class TranscriptRowStateTests: XCTestCase {
         }
     }
 
-    /// Draws a probe in a fresh hosting controller and returns whether it was open last.
-    private func draw(_ store: TranscriptRowState, scope: String, opens: Bool = false) throws -> Bool? {
+    /// Draws a probe in a fresh hosting controller and returns whether it was open last,
+    /// once it is `expected` or the run loop has turned long enough to say it never is.
+    private func draw(_ store: TranscriptRowState, scope: String, opens: Bool = false, expected: Bool) throws -> Bool? {
         var last: Bool?
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -38,7 +39,7 @@ final class TranscriptRowStateTests: XCTestCase {
             .environment(store))
         window.isHidden = false
         self.window = window
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        turnMainRunLoop(atMost: 300) { last == expected }
         window.isHidden = true
         self.window = nil
         return last
@@ -46,16 +47,16 @@ final class TranscriptRowStateTests: XCTestCase {
 
     func testARowDrawnAgainIsStillOpen() throws {
         let store = TranscriptRowState()
-        XCTAssertEqual(try draw(store, scope: "m1/use:a", opens: true), true, "opened")
-        XCTAssertEqual(try draw(store, scope: "m1/use:a"), true, "drawn again by a new view, still open")
+        XCTAssertEqual(try draw(store, scope: "m1/use:a", opens: true, expected: true), true, "opened")
+        XCTAssertEqual(try draw(store, scope: "m1/use:a", expected: true), true, "drawn again by a new view, still open")
     }
 
     func testOnlyThePartThatWasOpenedIsOpen() throws {
         let store = TranscriptRowState()
-        _ = try draw(store, scope: "m1/use:a", opens: true)
-        XCTAssertEqual(try draw(store, scope: "m1/use:b"), false, "another call in the same message")
-        XCTAssertEqual(try draw(store, scope: "m2/use:a"), false, "the same call id in another message")
-        XCTAssertEqual(try draw(TranscriptRowState(), scope: "m1/use:a"), false, "another transcript")
+        XCTAssertEqual(try draw(store, scope: "m1/use:a", opens: true, expected: true), true, "opened")
+        XCTAssertEqual(try draw(store, scope: "m1/use:b", expected: false), false, "another call in the same message")
+        XCTAssertEqual(try draw(store, scope: "m2/use:a", expected: false), false, "the same call id in another message")
+        XCTAssertEqual(try draw(TranscriptRowState(), scope: "m1/use:a", expected: false), false, "another transcript")
     }
 
     private struct LocalProbe: View {
@@ -95,10 +96,10 @@ final class TranscriptRowStateTests: XCTestCase {
         window.rootViewController = hosting
         window.isHidden = false
         self.window = window
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        turnMainRunLoop(atMost: 300) { last == 1 }
         XCTAssertEqual(last, 1, "the first row's state")
         hosting.rootView = probe("m2", bumps: false)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        turnMainRunLoop(atMost: 300) { last == 0 }
         XCTAssertEqual(last, 0, "the same view drawing another row starts from its initial value")
     }
 }
