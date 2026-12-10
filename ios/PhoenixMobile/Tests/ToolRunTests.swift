@@ -47,6 +47,50 @@ final class ToolRunTests: XCTestCase {
         XCTAssertEqual(kinds(TranscriptUnit.build(stillRunning, compact: true)), ["agent", "tool", "agent", "tool"], "under way")
     }
 
+    /// A command that outlasted its wait reports still running; a later wait on its handle
+    /// that saw it end closes the run, while one that saw it still running does not.
+    func testALaterWaitThatSawTheCommandEndClosesTheRun() throws {
+        func bashPair(_ id: String, _ input: String, _ text: String) throws -> [Message] {
+            try [
+                JSONDecoder().decode(Message.self, from: Data(#"{"message_id":"a\#(id)","sequence_id":1,"message_type":"agent","content":[{"type":"tool_use","id":"\#(id)","name":"bash","input":\#(input)}]}"#.utf8)),
+                Message(message_id: "t\(id)", conversation_id: nil, sequence_id: 2, message_type: "tool",
+                        content: .object(["tool_use_id": .string(id), "content": .string(text), "is_error": .bool(false)]),
+                        display_data: nil, created_at: nil),
+            ]
+        }
+        let started = try bashPair("w1", #"{"cmd":"make"}"#, #"{"status":"still_running","handle":"b-7","lines":[]}"#)
+        let ended = try started
+            + bashPair("w2", #"{"op":"wait","handle":"b-7"}"#, #"{"status":"exited","handle":"b-7","exit_code":0,"lines":[]}"#)
+        guard case .toolRun(let run) = try XCTUnwrap(TranscriptUnit.build(ended, compact: true).first) else {
+            return XCTFail("one run: \(kinds(TranscriptUnit.build(ended, compact: true)))")
+        }
+        XCTAssertEqual(run.summary, "bash 2")
+        let stillGoing = try started
+            + bashPair("w3", #"{"op":"wait","handle":"b-7"}"#, #"{"status":"still_running","handle":"b-7","lines":[]}"#)
+        XCTAssertEqual(kinds(TranscriptUnit.build(stillGoing, compact: true)), ["agent", "tool", "agent", "tool"], "still under way")
+    }
+
+    /// The transcript groups its runs again on each redraw, as a reply streams: a bash
+    /// result is read once, not on every redraw.
+    func testARedrawReadsNoBashResultAgain() throws {
+        let output = (0..<100).map { #""line \#($0)""# }.joined(separator: ",")
+        var messages: [Message] = []
+        for i in 0..<200 {
+            messages += try [
+                JSONDecoder().decode(Message.self, from: Data(#"{"message_id":"ra\#(i)","sequence_id":\#(2 * i),"message_type":"agent","content":[{"type":"tool_use","id":"r\#(i)","name":"bash","input":{"cmd":"x"}}]}"#.utf8)),
+                Message(message_id: "rt\(i)", conversation_id: nil, sequence_id: Int64(2 * i + 1), message_type: "tool",
+                        content: .object(["tool_use_id": .string("r\(i)"), "content": .string(#"{"status":"exited","exit_code":0,"lines":[\#(output)]}"#), "is_error": .bool(false)]),
+                        display_data: nil, created_at: nil),
+            ]
+        }
+        let first = TranscriptUnit.build(messages, compact: true)
+        let decoded = BashOutcome.decodes
+        let again = TranscriptUnit.build(messages, compact: true)
+        XCTAssertEqual(BashOutcome.decodes, decoded, "nothing decoded again")
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(again.count, 1)
+    }
+
     func testOneCallAloneIsNotARun() {
         let messages = Array(FixtureScenario.toolRunMessages.prefix(4))
         XCTAssertEqual(kinds(TranscriptUnit.build(messages, compact: true)), ["user", "agent", "agent", "tool"])

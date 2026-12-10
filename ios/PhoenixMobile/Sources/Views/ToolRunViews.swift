@@ -92,12 +92,22 @@ struct ToolRun {
         return results
     }
 
-    /// Every call has its result, and no bash command is still running.
+    /// Every call has its result, and no bash command is still running: a command's state
+    /// is the last one reported for its handle, so a later wait that saw it end closes it.
     var isComplete: Bool {
         let results = results
+        var latest: [String: Bool] = [:]
+        for message in messages where message.message_type == "tool" {
+            guard let id = message.content["tool_use_id"]?.stringValue,
+                  let call = calls.first(where: { $0.id == id }),
+                  let outcome = bash(call, message), let handle = outcome.handle
+            else { continue }
+            latest[handle] = outcome.inFlight
+        }
         return calls.allSatisfy { call in
             guard let result = results[call.id] else { return false }
-            return !(bash(call, result)?.isInFlight ?? false)
+            guard let outcome = bash(call, result) else { return true }
+            return !(outcome.handle.flatMap { latest[$0] } ?? outcome.inFlight)
         }
     }
 
@@ -109,15 +119,14 @@ struct ToolRun {
             guard let result = results[call.id] else { return false }
             let marked = result.content["is_error"]?.boolValue
                 ?? (result.content["error"] != nil && result.content["error"] != .null)
-            return marked || (bash(call, result)?.isFailure ?? false)
+            return marked || (bash(call, result)?.failure ?? false)
         }.count
     }
 
-    private func bash(_ call: (id: String, name: String), _ result: Message) -> BashResult? {
+    private func bash(_ call: (id: String, name: String), _ result: Message) -> BashOutcome? {
         guard call.name == "bash", let text = result.content["content"]?.stringValue else { return nil }
-        return BashResult(resultText: text)
+        return BashOutcome.of(result.message_id, text)
     }
-
     /// "6 tool calls".
     var label: String { calls.count == 1 ? "1 tool call" : "\(calls.count) tool calls" }
 
@@ -132,6 +141,49 @@ struct ToolRun {
         var line = order.map { "\($0) \(counts[$0]!)" }.joined(separator: ", ")
         if failed > 0 { line += " · \(failed) failed" }
         return line
+    }
+}
+
+/// What a run needs from a bash result, read once per result: the transcript groups its
+/// runs again on each redraw, and decoding every command's output each time stalls it.
+struct BashOutcome: Sendable {
+    let handle: String?
+    let inFlight: Bool
+    let failure: Bool
+
+    private static let cache = Cache()
+
+    #if DEBUG
+    /// Results decoded since launch.
+    static var decodes: Int { cache.decodes }
+    #endif
+
+    /// The outcome of result `id` whose text is `text`; nil for plain-text output.
+    static func of(_ id: String, _ text: String) -> BashOutcome? {
+        cache.outcome(id, text)
+    }
+
+    private final class Cache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (text: String, outcome: BashOutcome?)] = [:]
+        private(set) var decodes = 0
+
+        func outcome(_ id: String, _ text: String) -> BashOutcome? {
+            lock.lock()
+            if let entry = entries[id], entry.text == text {
+                lock.unlock()
+                return entry.outcome
+            }
+            lock.unlock()
+            let outcome = BashResult(resultText: text).map {
+                BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure)
+            }
+            lock.lock()
+            decodes += 1
+            entries[id] = (text, outcome)
+            lock.unlock()
+            return outcome
+        }
     }
 }
 
