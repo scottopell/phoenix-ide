@@ -515,7 +515,7 @@ async fn acquire_permit(
     handle: Arc<TerminalHandle>,
 ) -> Option<(Arc<TerminalHandle>, OwnedSemaphorePermit)> {
     let sem = Arc::clone(&handle.attach_permit);
-    match tokio::time::timeout(ATTACH_PERMIT_TIMEOUT, sem.acquire_owned()).await {
+    match phoenix_time::timer::timeout(ATTACH_PERMIT_TIMEOUT, sem.acquire_owned()).await {
         Ok(Ok(permit)) => Some((handle, permit)),
         Ok(Err(e)) => {
             // Semaphore closed — shouldn't happen (we never call `close()`).
@@ -589,7 +589,7 @@ fn build_pty_io(master_fd_raw: std::os::unix::io::RawFd) -> Result<PtyMasterIo, 
 
 /// Receive WS frames until a resize (0x01) frame arrives. Times out after 10 s.
 async fn wait_for_resize(ws: &mut futures::stream::SplitStream<WebSocket>) -> Option<Dims> {
-    tokio::time::timeout(Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(Duration::from_secs(10), async {
         while let Some(msg) = ws.next().await {
             if let Ok(Message::Binary(data)) = msg {
                 if data.len() >= 5 && data[0] == 0x01 {
@@ -776,7 +776,7 @@ mod reclaim_tests {
         io.write_all(b"printf '\\137_PHOENIX_PTY_READY_\\137\\n'\n")
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             let mut output = Vec::new();
             let mut buf = [0; 1024];
             loop {
@@ -1018,7 +1018,7 @@ mod reclaim_tests {
             shell_end.write_all(&shell_writes).await.unwrap();
         }
         // Let the reader ingest.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
 
         let exit = relay.await.unwrap();
         drop(drain);
@@ -1038,7 +1038,7 @@ mod reclaim_tests {
         let conn_1 = tokio::spawn(async move { run_connection(h1, writes_1).await });
 
         // Give conn_1 time to acquire the permit and start its relay.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(30)).await;
         handle.stop_tx.send(StopReason::Detach).unwrap();
 
         let (exit_1, _) = conn_1.await.unwrap();
@@ -1055,7 +1055,7 @@ mod reclaim_tests {
         let writes_2 = full_command("cmd2", "out2\n", Some(0));
         let conn_2 = tokio::spawn(async move { run_connection(h2, writes_2).await });
 
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(80)).await;
         handle.stop_tx.send(StopReason::Detach).unwrap();
 
         let (exit_2, _) = conn_2.await.unwrap();
@@ -1091,7 +1091,7 @@ mod reclaim_tests {
         let h1 = Arc::clone(&handle);
         let writes_1 = full_command("a", "1\n", Some(0));
         let conn_1 = tokio::spawn(async move { run_connection(h1, writes_1).await });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(30)).await;
         handle.stop_tx.send(StopReason::Detach).unwrap();
         let (_, _) = conn_1.await.unwrap();
 
@@ -1109,7 +1109,7 @@ mod reclaim_tests {
         let h2 = Arc::clone(&handle);
         let writes_2 = full_command("b", "2\n", Some(0));
         let conn_2 = tokio::spawn(async move { run_connection(h2, writes_2).await });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(30)).await;
         handle.stop_tx.send(StopReason::Detach).unwrap();
         let (_, _) = conn_2.await.unwrap();
 
@@ -1150,7 +1150,7 @@ mod reclaim_tests {
 
         // Give the sitting relay time to acquire the permit and subscribe
         // to stop_tx.
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(30)).await;
         assert_eq!(
             handle.attach_permit.available_permits(),
             0,
@@ -1186,7 +1186,7 @@ mod reclaim_tests {
 
                 // Simulate a relay lifetime. If another racer is holding the
                 // permit concurrently, `max_seen` will observe > 1.
-                tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+                phoenix_time::timer::sleep(std::time::Duration::from_millis(40)).await;
 
                 inflight.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
                 drop(permit);
@@ -1249,7 +1249,7 @@ mod reclaim_tests {
             .expect("initial acquire");
 
         // Reclaimer should time out (not proceed without the permit).
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
         let result = acquire_permit("stuck-test", Arc::clone(&handle)).await;
         let elapsed = start.elapsed();
 
@@ -1286,7 +1286,7 @@ mod reclaim_tests {
         // would take.
         let h = Arc::clone(&handle);
         let conn = tokio::spawn(async move { run_connection(h, Vec::new()).await });
-        tokio::time::sleep(std::time::Duration::from_millis(30)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(30)).await;
 
         // TearDown path — models conversation-terminal cleanup (REQ-TERM-012).
         handle.stop_tx.send(StopReason::TearDown).unwrap();

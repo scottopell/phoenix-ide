@@ -10,11 +10,10 @@ use crate::db::{
     WorkScopePrObservation,
 };
 use crate::git_ops::run_git;
-use chrono::Utc;
+use phoenix_time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::time::{Duration, Instant};
 
 const ARTIFACT_VERSION: u32 = 1;
 const LOG_SNIPPET_LIMIT: usize = 16 * 1024;
@@ -606,7 +605,7 @@ fn get_pr_status_for_repo_branch_with_client(
     repository_identity: &str,
     branch_name: &str,
 ) -> PrStatusRefresh {
-    let attempted_at = Utc::now().to_rfc3339();
+    let attempted_at = phoenix_time::utc_now().to_rfc3339();
     let prs = match client.pr_list_for_head_in_repo(repository_identity, branch_name) {
         Ok(prs) => prs,
         Err(error) => {
@@ -658,7 +657,7 @@ fn get_pr_status_for_target_with_client(
     client: &dyn GhClient,
     target: &GhPrTarget,
 ) -> PrStatusRefresh {
-    let attempted_at = Utc::now().to_rfc3339();
+    let attempted_at = phoenix_time::utc_now().to_rfc3339();
     let pr = match client.pr_view(target) {
         Ok(pr) => pr,
         Err(e) => {
@@ -735,7 +734,7 @@ fn status_refresh_from_prs(
 }
 
 fn get_pr_status_with_client(client: &dyn GhClient, branch_name: &str) -> PrStatusRefresh {
-    let attempted_at = Utc::now().to_rfc3339();
+    let attempted_at = phoenix_time::utc_now().to_rfc3339();
     let prs = match client.pr_list_for_head(branch_name) {
         Ok(prs) => prs,
         Err(e) => {
@@ -1003,7 +1002,7 @@ fn capture_pr_auto_fix_context_for_pr_item(
         .filter(is_actionable_feedback)
         .collect();
     let actionable_total = u32::try_from(actionable_items.len()).unwrap_or(u32::MAX);
-    let fetched_at = Utc::now().to_rfc3339();
+    let fetched_at = phoenix_time::utc_now().to_rfc3339();
     let artifact = PrAutoFixContextArtifact {
         manifest_version: ARTIFACT_VERSION,
         fetched_at: fetched_at.clone(),
@@ -1166,7 +1165,7 @@ fn fresh_response(
     checks: CapturedPrChecks,
     attempted_at: String,
 ) -> PrStatusResponse {
-    let refreshed_at = Utc::now().to_rfc3339();
+    let refreshed_at = phoenix_time::utc_now().to_rfc3339();
     PrStatusResponse {
         found: true,
         unavailable_reason: None,
@@ -2136,7 +2135,7 @@ fn run_gh_raw_with_deadline(
                 },
             });
         }
-        std::thread::sleep(Duration::from_millis(50));
+        phoenix_time::sleep_blocking(Duration::from_millis(50));
     };
     Ok(GhOutput {
         status,

@@ -300,9 +300,11 @@ pub(super) async fn dispatch(
     let Some(deadline) = overload_deadline else {
         return provider.await;
     };
-    let started_at = std::time::Instant::now();
-    let remaining = (deadline - chrono::Utc::now()).to_std().unwrap_or_default();
-    if let Ok(result) = tokio::time::timeout(remaining, provider).await {
+    let started_at = phoenix_time::Instant::now();
+    let remaining = (deadline - phoenix_time::utc_now())
+        .to_std()
+        .unwrap_or_default();
+    if let Ok(result) = phoenix_time::timer::timeout(remaining, provider).await {
         return result;
     }
     let _ = request
@@ -341,7 +343,7 @@ mod tests {
             content: MessageContent::user(text),
             display_data: None,
             usage_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 

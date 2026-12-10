@@ -277,14 +277,14 @@ async fn child_query_database_schema(parent_kind: &str) -> Option<Value> {
         )
         .await
         .unwrap();
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(30),
         recorder.child_request_seen.notified(),
     )
     .await
     .expect("RuntimeManager dispatched the child LLM request");
     let mut states = handle.state_rx.clone();
-    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         states
             .wait_for(|state| matches!(state, crate::state_machine::state::ConvState::Idle))
             .await

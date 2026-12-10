@@ -1,7 +1,7 @@
 use super::*;
 use crate::access::parse_declared_access_for_test;
+use phoenix_time::Instant;
 use std::sync::Mutex;
-use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 /// Minimal HTTP server: answers every request with the current

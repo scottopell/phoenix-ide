@@ -7,12 +7,12 @@
 use crate::owner_guard::{self, HostScope, Observed, Presence};
 use phoenix_core::process_identity::{current_process_identity, ProcessIdentity};
 use phoenix_core::runtime_env::PhoenixRuntimeEnvironment;
+use phoenix_time::{Duration, Instant};
 use std::io;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 
 const RECORD_VERSION: u32 = 1;
 const LOCK_LIMIT: Duration = Duration::from_secs(5);
@@ -172,7 +172,7 @@ impl LaunchRecords {
     pub(crate) async fn wait_for_sweep(&self) {
         #[cfg(test)]
         self.waiting.notify_one();
-        if tokio::time::timeout(SWEEP_WAIT, self.sweep.lock())
+        if phoenix_time::timer::timeout(SWEEP_WAIT, self.sweep.lock())
             .await
             .is_err()
         {
@@ -188,7 +188,7 @@ impl LaunchRecords {
 
     #[cfg(test)]
     pub(crate) async fn launch_is_waiting(&self) -> bool {
-        tokio::time::timeout(Duration::from_secs(20), self.waiting.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(20), self.waiting.notified())
             .await
             .is_ok()
     }
@@ -253,7 +253,7 @@ impl LaunchRecords {
                     "browser launch lock is held elsewhere",
                 ));
             }
-            std::thread::sleep(Duration::from_millis(10));
+            phoenix_time::sleep_blocking(Duration::from_millis(10));
         }
     }
 
@@ -453,7 +453,7 @@ impl LaunchRecords {
             if Instant::now() >= deadline {
                 return Ok(residue);
             }
-            std::thread::sleep(Duration::from_millis(20));
+            phoenix_time::sleep_blocking(Duration::from_millis(20));
         }
     }
 
@@ -587,7 +587,7 @@ impl LaunchRecords {
             if Instant::now() >= deadline {
                 return Settled::Hidden;
             }
-            std::thread::sleep(Duration::from_millis(10));
+            phoenix_time::sleep_blocking(Duration::from_millis(10));
         }
     }
 

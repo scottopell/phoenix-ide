@@ -496,7 +496,7 @@ pub(crate) fn is_invalid_runtime_cwd_error(error: &str) -> bool {
 /// Manager for all conversation runtimes
 struct FatalLocalAuthorityFenceState {
     closed: bool,
-    fatal_deadline: Option<tokio::time::Instant>,
+    fatal_deadline: Option<phoenix_time::timer::Instant>,
     owners: usize,
 }
 
@@ -556,9 +556,9 @@ impl FatalLocalAuthorityFence {
     fn close_inner(&self, boundary: &'static str, signal_fatal_authority_loss: bool) {
         let mut state = self.state.lock().expect("fatal authority fence poisoned");
         state.closed = true;
-        state
-            .fatal_deadline
-            .get_or_insert_with(|| tokio::time::Instant::now() + crate::tls::SHUTDOWN_GRACE);
+        state.fatal_deadline.get_or_insert_with(|| {
+            phoenix_time::timer::Instant::now() + crate::tls::SHUTDOWN_GRACE
+        });
         #[cfg(test)]
         let _ = self.owners_at_first_close.compare_exchange(
             usize::MAX,
@@ -617,7 +617,7 @@ impl FatalLocalAuthorityFence {
         self.tx.borrow().is_some()
     }
 
-    pub(crate) fn fatal_deadline(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn fatal_deadline(&self) -> Option<phoenix_time::timer::Instant> {
         self.state
             .lock()
             .expect("fatal authority fence poisoned")
@@ -2034,7 +2034,7 @@ mod public_overload_state_tests {
 
     #[test]
     fn public_projection_exposes_only_overload_target_discriminator() {
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         let projected = public_conversation_state(&ConvState::ServerOverloadRetrying {
             retry: ServerOverloadRetry {
                 target: ServerOverloadTarget::Continuation {
@@ -3736,7 +3736,10 @@ impl RuntimeManager {
             let repository = repository.clone();
             async move {
                 let Some(_summary) = repository
-                    .reconcile_legacy_continuation_atomically(&conversation_id, Utc::now())
+                    .reconcile_legacy_continuation_atomically(
+                        &conversation_id,
+                        phoenix_time::utc_now(),
+                    )
                     .await
                     .map_err(|error| error.to_string())?
                 else {
@@ -3764,7 +3767,7 @@ impl RuntimeManager {
         self.fatal_local_authority_fence.is_closed()
     }
 
-    pub(crate) fn fatal_local_authority_deadline(&self) -> Option<tokio::time::Instant> {
+    pub(crate) fn fatal_local_authority_deadline(&self) -> Option<phoenix_time::timer::Instant> {
         self.fatal_local_authority_fence.fatal_deadline()
     }
 
@@ -3832,18 +3835,18 @@ impl RuntimeManager {
                     },
                     (legacy, product) => {
                         tracing::error!(?legacy, ?product, "failed to read creation deadline");
-                        Some(chrono::Utc::now() + chrono::Duration::seconds(1))
+                        Some(phoenix_time::utc_now() + chrono::Duration::seconds(1))
                     }
                 };
                 #[cfg(test)]
                 let no_deadline = next_deadline.is_none();
                 let delay = next_deadline.map_or(CREATION_RECONCILE_INTERVAL, |deadline| {
-                    (deadline - chrono::Utc::now())
+                    (deadline - phoenix_time::utc_now())
                         .to_std()
                         .unwrap_or(std::time::Duration::ZERO)
                         .min(CREATION_RECONCILE_INTERVAL)
                 });
-                let reconcile_sleep = tokio::time::sleep(delay);
+                let reconcile_sleep = phoenix_time::timer::sleep(delay);
                 #[cfg(test)]
                 let reconcile_sleep = async {
                     let mut sleep = std::pin::pin!(reconcile_sleep);
@@ -4053,7 +4056,7 @@ impl RuntimeManager {
                 .await?;
             if matches!(
                 &conversation.state,
-                ConvState::ServerOverloadRetrying { retry } if retry.deadline_at <= chrono::Utc::now()
+                ConvState::ServerOverloadRetrying { retry } if retry.deadline_at <= phoenix_time::utc_now()
             ) {
                 self.settle_persisted_llm_request(&conversation_id).await?;
                 continue;
@@ -4420,7 +4423,7 @@ impl RuntimeManager {
                 turn: turn.clone(),
                 terminal,
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 execution_occurrence_message_id: None,
             },
         )
@@ -4450,7 +4453,7 @@ impl RuntimeManager {
                     error_kind: crate::db::ErrorKind::InvalidRequest,
                     resets_at: None,
                 },
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 execution_occurrence_message_id: execution_occurrence_message_id
                     .map(str::to_string),
             },
@@ -4466,7 +4469,7 @@ impl RuntimeManager {
         baton_recovery: Option<&BatonRecovery>,
         occurrence_recovery: Option<&ExecutionOccurrenceRecovery>,
     ) -> Result<(), String> {
-        let state_updated_at = Utc::now();
+        let state_updated_at = phoenix_time::utc_now();
         let error_state = ConvState::Error {
             message: format!(
                 "The server restarted while this accepted request was pending, and recovery could not initialize: {initialization_error}"
@@ -5032,7 +5035,7 @@ impl RuntimeManager {
                 parent_scope,
                 parallel_work_qualified,
                 timeout_millis,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 sequence_id,
             )
             .await;
@@ -5329,7 +5332,7 @@ impl RuntimeManager {
                 {
                     return Ok(None);
                 }
-                tokio::time::timeout(
+                phoenix_time::timer::timeout(
                     std::time::Duration::from_millis(timeout_millis),
                     live.retired.cancelled(),
                 )
@@ -5417,7 +5420,7 @@ impl RuntimeManager {
         }
         let dispatch = match self
             .db
-            .claim_sub_agent_initial_dispatch(run_id, Utc::now())
+            .claim_sub_agent_initial_dispatch(run_id, phoenix_time::utc_now())
             .await
         {
             phoenix_db::SubAgentInitialDispatchAuthority::Established(dispatch) => dispatch,
@@ -5455,12 +5458,13 @@ impl RuntimeManager {
         let manager = Arc::clone(self);
         let run_id = run_id.to_string();
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(dispatch.timeout_millis)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(dispatch.timeout_millis))
+                .await;
             match manager
                 .request_sub_agent_cancellation(
                     &run_id,
                     phoenix_db::SubAgentTerminalCause::TimedOut,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
             {
@@ -5503,7 +5507,7 @@ impl RuntimeManager {
         {
             return Ok(());
         }
-        let terminal_at = Utc::now();
+        let terminal_at = phoenix_time::utc_now();
         let error_kind = crate::db::ErrorKind::SubAgentError;
         let state = ConvState::Failed {
             error: error.into(),
@@ -5679,7 +5683,7 @@ impl RuntimeManager {
                             phoenix_db::SubAgentTerminalCause::Cancelled
                         }
                     },
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await;
             dispositions.push((agent_id, outcome));
@@ -5887,7 +5891,7 @@ impl RuntimeManager {
                         "runtime.recovery_projection_ms" = tracing::field::Empty,
                         "otel.status_code" = tracing::field::Empty,
                     );
-                    let started = std::time::Instant::now();
+                    let started = phoenix_time::Instant::now();
                     let result = Box::pin(
                         worker_manager
                             .materialize_runtime(&worker_conversation_id, exhausted_maintenance),
@@ -6869,7 +6873,7 @@ impl RuntimeManager {
             }
         };
 
-        let recovery_started = std::time::Instant::now();
+        let recovery_started = phoenix_time::Instant::now();
         let mut active_direct_turn = crate::runtime::traits::MessageStore::load_active_direct_turn(
             &storage,
             conversation_id,
@@ -8082,7 +8086,7 @@ impl RuntimeManager {
     ) -> tokio::task::JoinHandle<()> {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(100)).await;
             if let Err(error) = manager.get_or_create(&conversation_id).await {
                 let released = manager
                     .release_failed_reconstruction_broadcaster(&conversation_id, &stale_broadcaster)
@@ -8378,7 +8382,7 @@ impl RuntimeManager {
     ///
     /// Returns `(state, state_updated_at, needs_auto_continue)`. The
     /// `state_updated_at` is the row's value when the resumed state matches
-    /// the persisted row, or `Utc::now()` when auto-continue synthesises a
+    /// the persisted row, or `phoenix_time::utc_now()` when auto-continue synthesises a
     /// different state (whose entry time is resume-time). The executor uses
     /// it to seed `ConversationRuntime.state_updated_at` so the first
     /// post-resume `SseEvent::StateChange` carries the real entry time, not
@@ -8463,7 +8467,11 @@ impl RuntimeManager {
                 .await
                 .map_err(|error| error.to_string())?
         {
-            return Ok((ConvState::LlmRequesting { attempt: 1 }, Utc::now(), true));
+            return Ok((
+                ConvState::LlmRequesting { attempt: 1 },
+                phoenix_time::utc_now(),
+                true,
+            ));
         }
 
         if let Some(auto_continue) = self
@@ -8485,7 +8493,11 @@ impl RuntimeManager {
             .await?
             .is_some_and(|occurrence| occurrence.needs_resume())
         {
-            return Ok((ConvState::LlmRequesting { attempt: 1 }, Utc::now(), true));
+            return Ok((
+                ConvState::LlmRequesting { attempt: 1 },
+                phoenix_time::utc_now(),
+                true,
+            ));
         }
 
         let messages = self
@@ -8536,7 +8548,7 @@ impl RuntimeManager {
         let resume_state_updated_at = if decision.state == conv.state {
             row_state_updated_at
         } else {
-            Utc::now()
+            phoenix_time::utc_now()
         };
         Ok((
             decision.state,
@@ -9473,7 +9485,7 @@ mod broadcaster_tests {
     /// any field on the struct itself.
     fn test_message(seq: i64, message_id: &str) -> crate::db::Message {
         use crate::db::{MessageContent, MessageType};
-        use chrono::Utc;
+
         crate::db::Message {
             origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
             message_id: message_id.to_string(),
@@ -9483,7 +9495,7 @@ mod broadcaster_tests {
             content: MessageContent::agent(vec![phoenix_llm::ContentBlock::text("hi")]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -10183,7 +10195,7 @@ mod scope_liveness_tests {
                 sequence_id,
                 presentation_mode: ConvState::Idle.presentation_mode().to_string(),
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             })
             .unwrap();
         assert!(matches!(
@@ -10271,7 +10283,7 @@ mod scope_liveness_tests {
              FROM conversations WHERE id = ?1",
         )
         .bind(conversation_id)
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(manager.db().pool())
         .await
         .unwrap();
@@ -10386,7 +10398,7 @@ mod scope_liveness_tests {
             .fatal_deadline()
             .expect("first close sets fatal deadline");
 
-        tokio::time::advance(std::time::Duration::from_secs(5)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(5)).await;
         fence.close("second_boundary");
 
         assert_eq!(*fatal.borrow_and_update(), Some("first_boundary"));
@@ -10538,7 +10550,7 @@ mod scope_liveness_tests {
         });
         tokio::task::yield_now().await;
         assert!(!drain.is_finished());
-        tokio::time::advance(crate::tls::SHUTDOWN_GRACE).await;
+        phoenix_time::timer::advance(crate::tls::SHUTDOWN_GRACE).await;
         assert!(drain.await.expect("bounded drain task joins").is_none());
     }
 
@@ -10871,7 +10883,7 @@ mod scope_liveness_tests {
             .request_sub_agent_cancellation(
                 agent_id,
                 phoenix_db::SubAgentTerminalCause::Cancelled,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect("durable cancellation");
@@ -11002,7 +11014,7 @@ mod scope_liveness_tests {
                     id.to_string(),
                     child_id.to_string(),
                     &ConvState::LlmRequesting { attempt: 2 },
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                     None,
                 ),
             ))),
@@ -11089,7 +11101,7 @@ mod scope_liveness_tests {
         manager
             .publish_sub_agent_activity("parent", activity.clone())
             .await;
-        match tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+        match phoenix_time::timer::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .expect("activity broadcast arrives")
             .unwrap()
@@ -11177,7 +11189,7 @@ mod scope_liveness_tests {
                     .unwrap(),
             );
             assert!(matches!(
-                manager.db().claim_sub_agent_initial_dispatch(&spec.agent_id, Utc::now()).await,
+                manager.db().claim_sub_agent_initial_dispatch(&spec.agent_id, phoenix_time::utc_now()).await,
                 phoenix_db::SubAgentInitialDispatchAuthority::Established(dispatch)
                     if dispatch.outcome == phoenix_db::SubAgentInitialDispatchOutcome::Claimed
             ));
@@ -11202,7 +11214,7 @@ mod scope_liveness_tests {
                     .await;
             }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), barrier.wait())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), barrier.wait())
             .await
             .expect("production child cancellation reaches dispatch");
         for spec in &specs[..2] {
@@ -11279,7 +11291,7 @@ mod scope_liveness_tests {
             events.recv().await,
             Some(Event::PersistedSubAgentBootstrap)
         ));
-        tokio::time::timeout(std::time::Duration::from_secs(30), barrier.wait())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), barrier.wait())
             .await
             .expect("real per-child timeout reaches dispatch");
         assert_controller_fenced(&manager, &owner, &spec.agent_id).await;
@@ -11333,10 +11345,11 @@ mod scope_liveness_tests {
                     .await
             }
         });
-        let request = tokio::time::timeout(std::time::Duration::from_secs(30), acknowledged.recv())
-            .await
-            .unwrap()
-            .unwrap();
+        let request =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), acknowledged.recv())
+                .await
+                .unwrap()
+                .unwrap();
         let request = request.into_event();
         assert!(matches!(request.event, Event::UserCancel { .. }));
         assert_controller_fenced(&manager, &owner, child_id).await;
@@ -11368,7 +11381,7 @@ mod scope_liveness_tests {
                 assert!(matches!(
                     manager
                         .db()
-                        .claim_sub_agent_initial_dispatch(prepared, Utc::now())
+                        .claim_sub_agent_initial_dispatch(prepared, phoenix_time::utc_now())
                         .await,
                     phoenix_db::SubAgentInitialDispatchAuthority::Established(_)
                 ));
@@ -11378,7 +11391,7 @@ mod scope_liveness_tests {
                         .request_sub_agent_cancellation(
                             prepared,
                             phoenix_db::SubAgentTerminalCause::Cancelled,
-                            Utc::now(),
+                            phoenix_time::utc_now(),
                         )
                         .await
                         .unwrap(),
@@ -11392,7 +11405,7 @@ mod scope_liveness_tests {
                     .record_sub_agent_terminal(
                         prepared,
                         phoenix_db::SubAgentTerminalCause::SubmitResult,
-                        Utc::now(),
+                        phoenix_time::utc_now(),
                     )
                     .await
                     .unwrap();
@@ -11449,7 +11462,7 @@ mod scope_liveness_tests {
         assert!(matches!(
             manager
                 .db()
-                .claim_sub_agent_initial_dispatch(&spec.agent_id, Utc::now())
+                .claim_sub_agent_initial_dispatch(&spec.agent_id, phoenix_time::utc_now())
                 .await,
             phoenix_db::SubAgentInitialDispatchAuthority::Established(_)
         ));
@@ -11488,10 +11501,11 @@ mod scope_liveness_tests {
                     .await
             }
         });
-        let request = tokio::time::timeout(std::time::Duration::from_secs(30), acknowledged.recv())
-            .await
-            .expect("ordinary child cancellation reaches acknowledged dispatch")
-            .unwrap();
+        let request =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), acknowledged.recv())
+                .await
+                .expect("ordinary child cancellation reaches acknowledged dispatch")
+                .unwrap();
         let request = request.into_event();
         assert!(manager
             .bash_handles()
@@ -11665,7 +11679,7 @@ mod scope_liveness_tests {
                 let manager = manager.clone();
                 async move { manager.reconcile_startup_obligated_parents().await }
             });
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     match registry
                         .reserve_spawn_for_controller(&owner, &controller)
@@ -12053,7 +12067,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         let mut states = runtime.state_rx.clone();
-        let completion = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let completion = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             states
                 .wait_for(|state| matches!(state, ConvState::Idle | ConvState::Error { .. }))
                 .await
@@ -12103,7 +12117,7 @@ mod scope_liveness_tests {
         // Release the bounded command before any regression assertion can panic.
         std::fs::write(home.join("release-parent-bash"), "release").unwrap();
         if let Some(registered) = &registered {
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
                 registered
                     .handle
                     .exit_observer()
@@ -12352,7 +12366,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         let mut states = handle.state_rx.clone();
-        let completion = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        let completion = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             states
                 .wait_for(|state| matches!(state, ConvState::Idle | ConvState::Error { .. }))
                 .await
@@ -12506,9 +12520,12 @@ mod scope_liveness_tests {
                 .map_err(|error| phoenix_llm::LlmError::invalid_request(error.to_string()))?;
             *self.observed_state.lock().expect("observed state lock") = Some(conversation.state);
             self.entered.notify_one();
-            tokio::time::timeout(std::time::Duration::from_secs(30), self.release.notified())
-                .await
-                .expect("test released provider");
+            phoenix_time::timer::timeout(
+                std::time::Duration::from_secs(30),
+                self.release.notified(),
+            )
+            .await
+            .expect("test released provider");
             Ok(phoenix_llm::LlmResponse {
                 provider_replay: None,
                 content: Vec::new(),
@@ -12654,7 +12671,7 @@ mod scope_liveness_tests {
                     .await
             })
         };
-        let request = tokio::time::timeout(
+        let request = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(1),
             acknowledged_event_rx.recv(),
         )
@@ -12667,7 +12684,7 @@ mod scope_liveness_tests {
         assert!(!sender.is_finished(), "channel admission is not success");
         drop(acknowledgement);
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), sender)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(1), sender)
                 .await
                 .expect("runtime settlement rejection must not hang")
                 .unwrap(),
@@ -12821,7 +12838,7 @@ mod scope_liveness_tests {
             )]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         broadcaster
             .admitted_publication(&mut admitted)
@@ -12888,7 +12905,7 @@ mod scope_liveness_tests {
                 )]),
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             })
             .expect("queue admitted successor");
         drop(admitted);
@@ -12946,7 +12963,7 @@ mod scope_liveness_tests {
             assert_eq!(fence.diagnostic_recordings.load(Ordering::Relaxed), 0);
             assert_eq!(fence.owners_at_first_close(), Some(1));
             assert!(fence.try_acquire().is_err());
-            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            phoenix_time::timer::advance(std::time::Duration::from_secs(1)).await;
             fence.close(boundary);
             assert_eq!(*fence.tx.borrow(), Some(boundary));
             assert!(counter(category).count() > before);
@@ -12964,7 +12981,7 @@ mod scope_liveness_tests {
     #[tokio::test]
     async fn fatal_fence_shares_one_deadline_across_owner_and_runtime_map_drains() {
         let manager = Arc::new(test_manager().await);
-        tokio::time::pause();
+        phoenix_time::timer::pause();
         let owner = manager.acquire_local_authority_pass().unwrap();
         let barrier = Arc::new(tokio::sync::Barrier::new(2));
         *manager.fatal_runtime_map_barrier.lock().await = Some(Arc::clone(&barrier));
@@ -12973,11 +12990,11 @@ mod scope_liveness_tests {
             tokio::spawn(async move { manager.fence_fatal_local_authority().await })
         };
         tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(20)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(20)).await;
         drop(owner);
         barrier.wait().await;
 
-        tokio::time::advance(std::time::Duration::from_secs(11)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(11)).await;
         for _ in 0..3 {
             tokio::task::yield_now().await;
         }
@@ -13129,7 +13146,7 @@ mod scope_liveness_tests {
         drop(projection_guard);
         barrier.wait().await;
 
-        let outcome = tokio::time::timeout(std::time::Duration::from_secs(2), wake)
+        let outcome = phoenix_time::timer::timeout(std::time::Duration::from_secs(2), wake)
             .await
             .expect("wake must settle")
             .expect("wake task joins")
@@ -13372,7 +13389,7 @@ mod scope_liveness_tests {
             .await
             .expect("enqueue joins")
             .expect("enqueue reaches the replacement runtime");
-        let delivered = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        let delivered = phoenix_time::timer::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 if let SseEvent::Message { message, .. } =
                     events.recv().await.expect("runtime event")
@@ -13462,7 +13479,7 @@ mod scope_liveness_tests {
         .expect("make replacement runtime construction fail");
         barrier.wait().await;
 
-        tokio::time::timeout(std::time::Duration::from_secs(2), enqueue)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(2), enqueue)
             .await
             .expect("enqueue must settle")
             .expect("enqueue task joins")
@@ -13479,7 +13496,7 @@ mod scope_liveness_tests {
             vec!["accepted-before-reconstruction"]
         );
         assert!(manager.try_get_handle(conversation_id).await.is_none());
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(2), async {
             while let Ok(_) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) =
                 stale_events.recv().await
             {}
@@ -13524,7 +13541,7 @@ mod scope_liveness_tests {
         }
 
         assert!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), release)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(1), release)
                 .await
                 .expect("release must settle after construction failure")
                 .expect("release task joins")
@@ -13542,7 +13559,7 @@ mod scope_liveness_tests {
         let conversation_id = "missing-approval-reconstruction";
         let reserved = manager.conversation_broadcaster(conversation_id).await;
         let mut events = reserved.subscribe();
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             manager.schedule_runtime_recreation(conversation_id.to_string(), reserved),
         )
@@ -13630,7 +13647,7 @@ mod scope_liveness_tests {
             .expect("seed queue");
 
         assert_eq!(
-            tokio::time::timeout(
+            phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(2),
                 manager.wake_deferred_steering(conversation_id),
             )
@@ -13729,7 +13746,7 @@ mod scope_liveness_tests {
             )
             .await
             .expect("settle unrelated dispatch failure");
-        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(2), async {
             loop {
                 if matches!(
                     manager.effective_conversation_state(conversation_id).await,
@@ -13889,11 +13906,11 @@ mod scope_liveness_tests {
                     retry: phoenix_core::domain::sm_state::ServerOverloadRetry {
                         target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
                         phase: phoenix_core::domain::sm_state::ServerOverloadPhase::Waiting {
-                            retry_at: Utc::now() + chrono::Duration::minutes(1),
+                            retry_at: phoenix_time::utc_now() + chrono::Duration::minutes(1),
                         },
                         attempt: 2,
-                        started_at: Utc::now(),
-                        deadline_at: Utc::now() + chrono::Duration::minutes(2),
+                        started_at: phoenix_time::utc_now(),
+                        deadline_at: phoenix_time::utc_now() + chrono::Duration::minutes(2),
                         logical_request_id: "logical-request".to_string(),
                         model_id: "test-model".to_string(),
                     },
@@ -13909,11 +13926,11 @@ mod scope_liveness_tests {
                                 rejected_tool_calls: Vec::new(),
                             },
                         phase: phoenix_core::domain::sm_state::ServerOverloadPhase::Waiting {
-                            retry_at: Utc::now() + chrono::Duration::minutes(1),
+                            retry_at: phoenix_time::utc_now() + chrono::Duration::minutes(1),
                         },
                         attempt: 2,
-                        started_at: Utc::now(),
-                        deadline_at: Utc::now() + chrono::Duration::minutes(2),
+                        started_at: phoenix_time::utc_now(),
+                        deadline_at: phoenix_time::utc_now() + chrono::Duration::minutes(2),
                         logical_request_id: "logical-request".to_string(),
                         model_id: "test-model".to_string(),
                     },
@@ -13933,8 +13950,8 @@ mod scope_liveness_tests {
                                 phase:
                                     phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight,
                                 attempt: 3,
-                                started_at: Utc::now(),
-                                deadline_at: Utc::now() + chrono::Duration::minutes(2),
+                                started_at: phoenix_time::utc_now(),
+                                deadline_at: phoenix_time::utc_now() + chrono::Duration::minutes(2),
                                 logical_request_id: "logical-request".to_string(),
                                 model_id: "test-model".to_string(),
                             },
@@ -13958,8 +13975,8 @@ mod scope_liveness_tests {
                                 phase:
                                     phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight,
                                 attempt: 3,
-                                started_at: Utc::now(),
-                                deadline_at: Utc::now() + chrono::Duration::minutes(2),
+                                started_at: phoenix_time::utc_now(),
+                                deadline_at: phoenix_time::utc_now() + chrono::Duration::minutes(2),
                                 logical_request_id: "logical-request".to_string(),
                                 model_id: "test-model".to_string(),
                             },
@@ -14041,7 +14058,7 @@ mod scope_liveness_tests {
                 .expect("startup materializes the continuation owner")
                 .state_rx
                 .clone();
-            tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     if matches!(
                         &*state_rx.borrow_and_update(),
@@ -14250,7 +14267,7 @@ mod scope_liveness_tests {
                 .state,
             observed
         );
-        tokio::time::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
             .await
             .expect("admitted continuation reaches provider");
         assert_eq!(
@@ -14314,11 +14331,12 @@ mod scope_liveness_tests {
             let retirement = mgr.retire_scope_after_browser_teardown(&scope);
             tokio::pin!(retirement);
 
-            assert!(
-                tokio::time::timeout(std::time::Duration::from_millis(50), &mut retirement,)
-                    .await
-                    .is_err()
-            );
+            assert!(phoenix_time::timer::timeout(
+                std::time::Duration::from_millis(50),
+                &mut retirement,
+            )
+            .await
+            .is_err());
             let lifecycle: String =
                 sqlx::query_scalar("SELECT lifecycle FROM work_scopes WHERE id = ?1")
                     .bind(scope_id.as_str())
@@ -14338,7 +14356,7 @@ mod scope_liveness_tests {
                 reservation.mark_unregistered();
             }
             drop(reservation);
-            tokio::time::timeout(std::time::Duration::from_secs(2), &mut retirement)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(2), &mut retirement)
                 .await
                 .expect("settled launch must release retirement waiter");
             // Exercise a later browser edge after the reservation has already settled.
@@ -14467,7 +14485,7 @@ mod scope_liveness_tests {
                         .transition_to_terminal(
                             FinalCause::Exited { exit_code: Some(0) },
                             std::time::Duration::ZERO,
-                            std::time::SystemTime::now(),
+                            phoenix_time::SystemTime::now(),
                             0,
                         )
                         .await;
@@ -14655,7 +14673,7 @@ mod scope_liveness_tests {
                 sequence_id: seq,
                 presentation_mode: idle.presentation_mode().to_string(),
                 state: idle.clone(),
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             })
             .expect("shared channel has receiver");
         assert!(matches!(
@@ -15054,7 +15072,7 @@ mod scope_liveness_tests {
             DatabaseTerminalRecovery::Committed {
                 projection: Box::new(phoenix_db::workflow::PersistedConversationProjection {
                     state: ConvState::Idle,
-                    state_updated_at: Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 }),
             },
         )
@@ -15149,7 +15167,7 @@ mod scope_liveness_tests {
             sequence_id: 1,
             created_at: Timestamp(3),
             accepted_state: ConvState::LlmRequesting { attempt: 1 },
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             now: Timestamp(3),
         })
         .await
@@ -15201,7 +15219,7 @@ mod scope_liveness_tests {
             .update_state_and_replay(
                 conversation_id,
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
                 &phoenix_core::domain::provider_replay::ProviderReplayUpdate::Anthropic(
                     replay_response,
                 ),
@@ -15216,7 +15234,7 @@ mod scope_liveness_tests {
                 terminal: phoenix_workflow::TurnTerminal::Completed,
                 projection: phoenix_db::workflow::PersistedConversationProjection {
                     state: ConvState::Idle,
-                    state_updated_at: Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 },
                 response_message_id: Some("direct-final-response".to_string()),
             },
@@ -15413,7 +15431,7 @@ mod scope_liveness_tests {
             sequence_id,
             created_at: Timestamp(3),
             accepted_state: ConvState::LlmRequesting { attempt: 1 },
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             now: Timestamp(3),
         })
         .await
@@ -15553,7 +15571,7 @@ mod scope_liveness_tests {
                 turn: active,
                 terminal: ActiveDirectTurnTerminal::Cancelled,
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 execution_occurrence_message_id: None,
             },
         )
@@ -15633,7 +15651,7 @@ mod scope_liveness_tests {
                 origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             ask: AskReference {
                 message_id: None,
@@ -15642,7 +15660,7 @@ mod scope_liveness_tests {
             },
             outcome: QuestionOutcome::Dismissed,
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             replay_update: None,
             terminal: Some((turn, ActiveDirectTurnTerminal::Completed)),
         };
@@ -15894,7 +15912,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(30),
             manager.settle_persisted_llm_requests(),
         )
@@ -16385,7 +16403,7 @@ mod scope_liveness_tests {
         let handle = manager.get_or_create(&global.id).await.unwrap();
         let mut states = handle.state_rx.clone();
         manager.dispatch_standalone_turn(&global.id).await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             loop {
                 if *states.borrow_and_update() == ConvState::Idle {
                     let terminal: Option<String> = sqlx::query_scalar(
@@ -16473,7 +16491,7 @@ mod scope_liveness_tests {
             let manager = Arc::clone(&manager);
             async move { manager.settle_persisted_llm_requests().await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
             .await
             .expect("provider entered");
         {
@@ -16660,7 +16678,7 @@ mod scope_liveness_tests {
             let manager = Arc::clone(&manager);
             async move { manager.settle_persisted_llm_requests().await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
             .await
             .expect("provider entered");
         assert!(matches!(
@@ -16968,7 +16986,7 @@ mod scope_liveness_tests {
                 turn: classified.turn.clone(),
                 terminal: ActiveDirectTurnTerminal::Completed,
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 execution_occurrence_message_id: None,
             })
             .await
@@ -17075,7 +17093,7 @@ mod scope_liveness_tests {
                 turn: classified.turn.clone(),
                 terminal: ActiveDirectTurnTerminal::Completed,
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 execution_occurrence_message_id: None,
             })
             .await
@@ -17737,7 +17755,7 @@ mod scope_liveness_tests {
                 turn: active,
                 terminal: ActiveDirectTurnTerminal::Completed,
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 execution_occurrence_message_id: None,
             },
         )
@@ -17801,7 +17819,7 @@ mod scope_liveness_tests {
             let manager = Arc::clone(&manager);
             async move { manager.settle_persisted_llm_requests().await }
         });
-        tokio::time::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), llm.entered.notified())
             .await
             .expect("provider entered");
         {
@@ -18025,7 +18043,7 @@ mod scope_liveness_tests {
             "the terminal row is selected from queued steering before the interrupted row"
         );
 
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(30),
             manager.settle_persisted_llm_requests(),
         )
@@ -18164,10 +18182,10 @@ mod scope_liveness_tests {
                     content,
                     display_data: None,
                     usage_data: None,
-                    created_at: Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 }],
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect("commit steering drain");
@@ -18236,7 +18254,7 @@ mod scope_liveness_tests {
             .update_conversation_state_at(
                 conversation_id,
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect("persist requesting state");
@@ -18260,7 +18278,7 @@ mod scope_liveness_tests {
         )
         .bind(conversation_id)
         .bind("approval-message")
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(manager.db().pool())
         .await
         .expect("persist approval owner");
@@ -18298,7 +18316,7 @@ mod scope_liveness_tests {
                     seed_message_id: "seed-message".to_string(),
                     attempt: 1,
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect("persist seeded state");
@@ -18357,10 +18375,10 @@ mod scope_liveness_tests {
                     content,
                     display_data: None,
                     usage_data: None,
-                    created_at: Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 }],
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect("commit steering drain");
@@ -18428,10 +18446,10 @@ mod scope_liveness_tests {
                     content,
                     display_data: None,
                     usage_data: None,
-                    created_at: Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 }],
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect("commit skill steering drain");
@@ -18467,7 +18485,7 @@ mod scope_liveness_tests {
             .create_conversation("overload", "overload", "/tmp", true, None, None)
             .await
             .expect("create");
-        let started_at = Utc::now();
+        let started_at = phoenix_time::utc_now();
         let expected = ConvState::ServerOverloadRetrying {
             retry: ServerOverloadRetry {
                 target: ServerOverloadTarget::Ordinary,
@@ -18541,7 +18559,7 @@ mod scope_liveness_tests {
             .create_conversation("ul", "slug", "/tmp", true, None, None)
             .await
             .expect("create");
-        let reset = Utc::now();
+        let reset = phoenix_time::utc_now();
         mgr.db()
             .update_conversation_state(
                 "ul",
@@ -18676,7 +18694,7 @@ mod scope_liveness_tests {
                 assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
             } else {
                 let mut states = recreated.state_rx.clone();
-                tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
                     loop {
                         if *states.borrow_and_update() == ConvState::Idle {
                             break;

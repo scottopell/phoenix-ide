@@ -16,12 +16,12 @@ use chromiumoxide::{
 };
 use futures::StreamExt;
 use phoenix_core::process_identity::current_process_identity;
+use phoenix_time::Instant;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 #[cfg(test)]
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Instant;
 use tokio::sync::{Notify, RwLock};
 use tokio::task::JoinHandle;
 
@@ -656,7 +656,7 @@ fn spawn_profile_cleanup(
 async fn apply_initial_device(
     operation: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<(), BrowserError> {
-    tokio::time::timeout(std::time::Duration::from_secs(15), operation)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(15), operation)
         .await
         .map_err(|_| {
             BrowserError::OperationFailed(
@@ -881,7 +881,7 @@ pub(super) mod tests {
             )
             .await
         });
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             tokio::task::spawn_blocking(move || entered_rx.recv()),
         )
@@ -940,10 +940,10 @@ pub(super) mod tests {
             "completed result does not release custody while physical cleanup is live"
         );
         release_tx.send(()).unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), changed.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), changed.notified())
             .await
             .expect("blocking closure releases custody after cleanup");
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             after_completion_changed.notified(),
         )
@@ -1253,7 +1253,7 @@ pub(super) mod tests {
                     commands.fetch_add(1, Ordering::SeqCst);
                     if pending && command == 1 {
                         // test-timing-allow: consuming 8s of the shared 15s deadline makes a restarted second-command budget exceed the 20s test bound.
-                        tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+                        phoenix_time::timer::sleep(std::time::Duration::from_secs(8)).await;
                     }
                     if command == failing_command {
                         if pending {
@@ -1436,7 +1436,7 @@ pub(super) mod tests {
                     .await
             })
         };
-        let event = tokio::time::timeout(std::time::Duration::from_secs(5), events.recv())
+        let event = phoenix_time::timer::timeout(std::time::Duration::from_secs(5), events.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1484,17 +1484,17 @@ pub(super) mod tests {
             "spawned kill retains both caller custodies while blocked on slot"
         );
         drop(state_guard);
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             manager.wait_for_kill_completion(attempt),
         )
         .await
         .unwrap()
         .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), changed.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), changed.notified())
             .await
             .expect("kill task releases initial custody after bookkeeping");
-        tokio::time::timeout(std::time::Duration::from_secs(5), late_changed.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), late_changed.notified())
             .await
             .expect("kill task releases late custody after bookkeeping");
         assert!(dropped.load(Ordering::SeqCst));
@@ -1554,14 +1554,14 @@ pub(super) mod tests {
             BrowserSessionLifecycleKind::TeardownPending
         );
         if let Some(closed) = closed {
-            tokio::time::timeout(std::time::Duration::from_secs(5), closed)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), closed)
                 .await
                 .expect("kill enters stop_and_delete before abort")
                 .unwrap();
         }
         handle.abort();
         assert!(handle.await.unwrap_err().is_cancelled());
-        assert!(tokio::time::timeout(
+        assert!(phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             manager.wait_for_kill_completion(attempt)
         )
@@ -1612,7 +1612,7 @@ pub(super) mod tests {
 
     #[tokio::test]
     async fn default_device_pending_command_times_out_and_retains_cleanup_authority() {
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(20),
             assert_default_device_failure_retains_cleanup(2, true),
         )
@@ -1730,7 +1730,7 @@ pub(super) mod tests {
         drop(gate);
         done_rx.await.unwrap().unwrap();
         assert_eq!(stop_attempts.load(Ordering::SeqCst), 1);
-        tokio::time::timeout(std::time::Duration::from_secs(5), cancelled_rx)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), cancelled_rx)
             .await
             .expect("scenario cancellation must be observed")
             .expect("scenario cancellation observer remains connected");
@@ -1794,7 +1794,8 @@ pub(super) mod tests {
             stop_attempts: stop_attempts.clone(),
             dropped: Arc::new(AtomicBool::new(false)),
         });
-        let original_deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+        let original_deadline =
+            phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(5);
         let permit = manager
             .begin_retirement_with_deadline(&scope, original_deadline)
             .await;
@@ -1817,7 +1818,7 @@ pub(super) mod tests {
         let slot = reserve_in_manager(&manager, &scope).await;
         let permit = manager.begin_retirement(&scope).await;
         let held = slot.state.write().await;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(20);
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_millis(20);
         let result = manager
             .prepare_retirement_resource(&permit, &permit.instances[0], deadline)
             .await;
@@ -1940,9 +1941,12 @@ pub(super) mod tests {
             tokio::spawn(async move {
                 let mut state = slot.state.write().await;
                 entered.notify_one();
-                tokio::time::timeout(std::time::Duration::from_secs(20), release.notified())
-                    .await
-                    .expect("launch release event");
+                phoenix_time::timer::timeout(
+                    std::time::Duration::from_secs(20),
+                    release.notified(),
+                )
+                .await
+                .expect("launch release event");
                 *state = LaunchState::UnobservableAttempt(
                     "injected timeout after caller cancellation".into(),
                 );
@@ -1950,7 +1954,7 @@ pub(super) mod tests {
             })
         };
         *slot.driver.lock().unwrap() = Some(driver);
-        tokio::time::timeout(std::time::Duration::from_secs(20), entered.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(20), entered.notified())
             .await
             .expect("launch entered event");
         let waiter = {

@@ -593,7 +593,6 @@ async fn failed_update_trigger_rolls_back_without_changing_preference() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Compares both initial settings through the same summary-commit sequence.
 async fn native_setting_changes_are_prospective_at_summary_commit() {
-    use chrono::Utc;
     use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
     use phoenix_core::domain::sm_state::{ContinuationSummaryRequest, ConvState};
 
@@ -646,7 +645,7 @@ async fn native_setting_changes_are_prospective_at_summary_commit() {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
             origin: InputOrigin::SystemGenerated,
         };
         let exhausted = ConvState::ContextExhausted {
@@ -705,7 +704,6 @@ async fn native_setting_changes_are_prospective_at_summary_commit() {
 #[tokio::test]
 #[allow(clippy::too_many_lines)] // Runs the approved and unrelated operations through the same commit.
 async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
-    use chrono::Utc;
     use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
     use phoenix_core::domain::sm_state::{ContinuationSummaryRequest, ConvState};
 
@@ -729,7 +727,7 @@ async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
             origin: InputOrigin::SystemGenerated,
         };
         let awaiting = |operation: &str| ConvState::AwaitingContinuation {
@@ -753,7 +751,7 @@ async fn approved_compaction_is_admitted_when_auto_continue_is_off() {
             &approval,
             &message("approval", 1, MessageContent::user("approved")),
             &awaiting("approved"),
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap()

@@ -2,12 +2,12 @@
 
 use nix::sys::signal::{kill, Signal};
 use nix::unistd::Pid;
+use phoenix_time::{Duration, Instant};
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::os::unix::process::ExitStatusExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
 
 const BOUND: Duration = Duration::from_secs(90);
 const LISTENING: &str = "server listening";

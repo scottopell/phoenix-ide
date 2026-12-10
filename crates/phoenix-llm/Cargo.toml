@@ -16,6 +16,7 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
+phoenix-time = { workspace = true }
 libc = { workspace = true }
 # Shared domain vocabulary: ContentBlock/Usage (llm_types), runtime env probe,
 # retry/quota policy, and the persisted error-kind schema.
@@ -54,6 +55,7 @@ sha2 = { workspace = true }
 rand = { workspace = true }
 
 [dev-dependencies]
+phoenix-time = { workspace = true, features = ["test-support"] }
 tokio = { workspace = true, features = ["test-util"] }
 # test-support exposes phoenix-core's #[cfg(test)] constructors
 # (PhoenixRuntimeEnvironment::with_root, ContentBlock::tool_use, …) across the

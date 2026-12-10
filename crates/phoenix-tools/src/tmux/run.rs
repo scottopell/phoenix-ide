@@ -1,7 +1,7 @@
 //! Pit-of-success helper for running inspectable shell commands in tmux.
 
+use phoenix_time::{Duration, Instant};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use serde::Deserialize;
@@ -530,7 +530,7 @@ async fn wait_for_text_response(
                 }
                 return error_envelope("cancelled", "tmux_run cancelled while waiting for readiness");
             }
-            () = tokio::time::sleep(READINESS_POLL_INTERVAL) => {}
+            () = phoenix_time::timer::sleep(READINESS_POLL_INTERVAL) => {}
         }
     }
 }

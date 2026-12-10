@@ -21,11 +21,11 @@
 //!   doesn't require swapping the `Arc<HandleState>` (which would
 //!   invalidate readers' ring snapshots).
 
+use phoenix_time::SystemTime;
 use std::sync::{
     atomic::{AtomicU64, Ordering},
     Arc,
 };
-use std::time::SystemTime;
 
 use phoenix_core::process_identity::{current_process_identity, ProcessIdentity};
 use phoenix_core::work_scope::{ResourceAuthority, ResourceScopeKey};
@@ -760,7 +760,8 @@ impl Handle {
             pidfd.stopped = true;
             let pidfd_id = libc::id_t::try_from(pidfd.pidfd)
                 .map_err(|_| std::io::Error::from_raw_os_error(libc::EINVAL))?;
-            let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(500);
+            let deadline =
+                phoenix_time::timer::Instant::now() + std::time::Duration::from_millis(500);
             loop {
                 let mut stop_state = std::mem::MaybeUninit::<libc::siginfo_t>::zeroed();
                 let observed = unsafe {
@@ -811,7 +812,7 @@ impl Handle {
                         Ok(None)
                     };
                 }
-                if tokio::time::Instant::now() >= deadline {
+                if phoenix_time::timer::Instant::now() >= deadline {
                     let resumed = unsafe {
                         libc::syscall(
                             libc::SYS_pidfd_send_signal,
@@ -833,7 +834,7 @@ impl Handle {
                         )))
                     };
                 }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                phoenix_time::timer::sleep(std::time::Duration::from_millis(10)).await;
             }
         };
         result
@@ -1184,7 +1185,7 @@ mod tests {
             guard.disarm();
         }
         // changed() with a tiny timeout should NOT see anything.
-        let did_change = tokio::time::timeout(Duration::from_millis(50), rx.changed())
+        let did_change = phoenix_time::timer::timeout(Duration::from_millis(50), rx.changed())
             .await
             .is_ok();
         assert!(

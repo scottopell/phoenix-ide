@@ -130,14 +130,15 @@ fn stream_request(reference: &str, options: &[(&str, &str)]) -> Request<Body> {
 }
 
 async fn stream_init(router: &Router, request: Request<Body>) -> Value {
-    let response = tokio::time::timeout(Duration::from_secs(5), router.clone().oneshot(request))
-        .await
-        .expect("stream response timeout")
-        .unwrap();
+    let response =
+        phoenix_time::timer::timeout(Duration::from_secs(5), router.clone().oneshot(request))
+            .await
+            .expect("stream response timeout")
+            .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()["content-type"], "text/event-stream");
     let mut body = response.into_body().into_data_stream();
-    let chunk = tokio::time::timeout(Duration::from_secs(5), body.next())
+    let chunk = phoenix_time::timer::timeout(Duration::from_secs(5), body.next())
         .await
         .expect("init timeout")
         .expect("init chunk")
@@ -297,7 +298,7 @@ async fn exact_stream_rejects_malformed_and_duplicate_selectors_before_subscribi
         "reference=.&open_id=no", "reference=.&open_id=00000000-0000-0000-0000-000000000000&open_id=00000000-0000-0000-0000-000000000001",
     ] {
         let request = Request::get(format!("/api/conversation-reads/stream?{query}")).body(Body::empty()).unwrap();
-        let response = tokio::time::timeout(Duration::from_secs(5), router.clone().oneshot(request)).await.expect("invalid query response timeout").unwrap();
+        let response = phoenix_time::timer::timeout(Duration::from_secs(5), router.clone().oneshot(request)).await.expect("invalid query response timeout").unwrap();
         assert!(response.status().is_client_error(), "{query}: {}", response.status());
     }
 }

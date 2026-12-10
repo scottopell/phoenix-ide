@@ -14,6 +14,7 @@ path = "src/lib.rs"
 test-support = ["phoenix-core/test-support"]
 
 [dependencies]
+phoenix-time = { workspace = true }
 # WorkScope (session keying) and PhoenixRuntimeEnvironment (Chrome cache dir).
 phoenix-core = { workspace = true }
 

@@ -394,7 +394,7 @@ async fn watched_event(db: &Database, case: &str, event_text: &str) -> String {
             sequence_id: 1,
             created_at: Timestamp(10),
             accepted_state: ConvState::LlmRequesting { attempt: 1 },
-            state_updated_at: chrono::Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             now: Timestamp(10),
         })
         .await
@@ -405,7 +405,7 @@ async fn watched_event(db: &Database, case: &str, event_text: &str) -> String {
     };
     let projection = PersistedConversationProjection {
         state: ConvState::Idle,
-        state_updated_at: chrono::Utc::now(),
+        state_updated_at: phoenix_time::utc_now(),
     };
     let obligation = DirectTurnTerminalObligationInput {
         turn_id,

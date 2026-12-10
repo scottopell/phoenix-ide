@@ -88,7 +88,7 @@ async fn read_on_change(
     // `changes` was subscribed in `join`; a write between then and this
     // task's first poll is still unseen here, so it is read.
     while changes.changed().await.is_ok() {
-        tokio::time::sleep(LIST_CHANGE_SETTLE).await;
+        phoenix_time::timer::sleep(LIST_CHANGE_SETTLE).await;
         if hubs.leave_if_unwatched(lifecycle, &latest) {
             return;
         }
@@ -126,7 +126,7 @@ mod tests {
         // The reader task is spawned but has not run on this
         // single-threaded runtime when the write is counted.
         crate::db::list_write::count_write_for_test();
-        tokio::time::timeout(std::time::Duration::from_secs(5), latest.changed())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), latest.changed())
             .await
             .expect("the reader reads the write counted before it first ran")
             .unwrap();
@@ -155,10 +155,10 @@ mod tests {
         db.create_conversation("unwatched", "unwatched", "/tmp", true, None, None)
             .await
             .unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), async {
             while hubs.running() > 0 {
                 // test-timing-allow: the reader leaves only after its settling interval, and reports nothing when it does; this polls at that interval for the removal.
-                tokio::time::sleep(LIST_CHANGE_SETTLE).await;
+                phoenix_time::timer::sleep(LIST_CHANGE_SETTLE).await;
             }
         })
         .await

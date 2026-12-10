@@ -12,12 +12,12 @@ use crate::{HttpAuth, McpTransport, ServerMessageSink, SharedBearer, StaticCred,
 use async_trait::async_trait;
 use futures::StreamExt;
 use phoenix_core::sse_lines::{LineSplitter, SseLimitExceeded};
+use phoenix_time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
@@ -322,7 +322,7 @@ pub(crate) fn parse_retry_after(value: &str) -> Option<Duration> {
         return value.parse().ok().map(Duration::from_secs);
     }
     httpdate::parse_http_date(value).ok().map(|date| {
-        date.duration_since(std::time::SystemTime::now())
+        date.duration_since(phoenix_time::SystemTime::now())
             .unwrap_or_default()
     })
 }
@@ -712,7 +712,7 @@ impl ServerStream {
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         "MCP server-initiated stream dropped; reconnecting"
                     );
-                    tokio::time::sleep(delay).await;
+                    phoenix_time::timer::sleep(delay).await;
                     if !productive && retry_hint.is_none() {
                         backoff = (backoff * 2).min(Self::BACKOFF_MAX);
                     }
@@ -1362,7 +1362,7 @@ mod tests {
 
         async fn wait_for_requests(&self, count: usize) {
             let mut receiver = self.request_count.subscribe();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 while *receiver.borrow_and_update() < count {
                     receiver.changed().await.expect("test server still running");
                 }
@@ -1545,7 +1545,7 @@ mod tests {
             }
             if response.delay_ms > 0 {
                 // test-timing-allow: scripted HTTP response latency drives recovery/timeout behavior
-                tokio::time::sleep(Duration::from_millis(response.delay_ms)).await;
+                phoenix_time::timer::sleep(Duration::from_millis(response.delay_ms)).await;
             }
             let response_body = match &response.echo_result {
                 Some(result) => serde_json::json!({
@@ -1845,7 +1845,7 @@ mod tests {
         server.push_responses(vec![echo_id_response(&call_result)]);
 
         let (defs, call) = tokio::join!(manager.tool_definitions(), async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(100)).await;
             manager
                 .call_tool("remote", "report", serde_json::json!({}))
                 .await
@@ -2039,7 +2039,7 @@ mod tests {
         // Past one local backoff interval a buggy poll loop would have issued a
         // second GET; a stopped stream stays at one.
         // test-timing-allow: crossing the retry interval proves a terminal response stops polling
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(1200)).await;
         assert_eq!(
             server.get_requests.lock().unwrap().len(),
             1,
@@ -2058,7 +2058,7 @@ mod tests {
             .expect("connect");
 
         server.wait_for_requests(4).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while !mcp.tools_changed.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
@@ -2069,7 +2069,7 @@ mod tests {
         // The GET carried the negotiated session, and the stream stopped rather
         // than re-GETting a dead session in a loop.
         // test-timing-allow: crossing the reconnect interval proves a dead session is not retried
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(300)).await;
         let gets = server.get_recorded();
         assert_eq!(gets.len(), 1, "a dead session must not be re-GETted");
         assert_eq!(gets[0].header("mcp-session-id"), Some("sess-1"));
@@ -2089,7 +2089,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 let handle = manager.servers.read().await.get("remote").cloned().unwrap();
                 if handle.snapshot().epoch > 0 && handle.snapshot().is_ready() {
@@ -2136,7 +2136,7 @@ mod tests {
         };
         server.push_responses(vec![delete_ack()]);
         drop(manager);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while weak_servers.upgrade().is_some() || weak_transport.upgrade().is_some() {
                 tokio::task::yield_now().await;
             }
@@ -2270,7 +2270,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].tool_count, 1);
@@ -2349,7 +2349,7 @@ mod tests {
         let (first, second) = tokio::join!(
             manager.call_tool("remote", "report", serde_json::json!({})),
             async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                phoenix_time::timer::sleep(Duration::from_millis(100)).await;
                 manager
                     .call_tool("remote", "report", serde_json::json!({}))
                     .await
@@ -2673,7 +2673,8 @@ mod tests {
             )])
             .await;
         let settled =
-            tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks()).await;
+            phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
+                .await;
         assert!(
             settled.is_ok(),
             "status={:?}; requests={:?}",
@@ -2723,7 +2724,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), async {
             loop {
                 if manager.status().await[0].next_retry_at.is_some() {
                     break;
@@ -2735,7 +2736,7 @@ mod tests {
         .unwrap();
         let status = &manager.status().await[0];
         assert_eq!(status.state, crate::McpConnState::Recovering);
-        assert!(status.next_retry_at.unwrap() >= chrono::Utc::now().timestamp() + 88);
+        assert!(status.next_retry_at.unwrap() >= phoenix_time::utc_now().timestamp() + 88);
         assert!(status.pending_oauth_url.is_none());
         assert_eq!(
             server
@@ -2744,7 +2745,7 @@ mod tests {
             1
         );
         manager.reload_from_configs(vec![]).await;
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
     }
@@ -2799,7 +2800,7 @@ mod tests {
                 .reload_from_configs(vec![("remote".into(), config.clone())])
                 .await;
             let handle = manager.servers.read().await.get("remote").unwrap().clone();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            phoenix_time::timer::timeout(Duration::from_secs(3), async {
                 while handle.snapshot().next_retry_at.is_none() {
                     tokio::task::yield_now().await;
                 }
@@ -2807,7 +2808,7 @@ mod tests {
             .await
             .unwrap();
             let deadline = handle.snapshot().next_retry_at.unwrap();
-            assert!(deadline >= chrono::Utc::now().timestamp() + 88);
+            assert!(deadline >= phoenix_time::utc_now().timestamp() + 88);
             assert_eq!(
                 manager
                     .reload_from_configs(vec![("remote".into(), config)])
@@ -2830,7 +2831,7 @@ mod tests {
                     .is_some());
             }
             manager.reload_from_configs(vec![]).await;
-            tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert!(manager.status().await.is_empty());
@@ -2872,7 +2873,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
         let status = &manager.status().await[0];
@@ -2943,11 +2944,11 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), observed.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), transport.quiesce())
+        phoenix_time::timer::timeout(Duration::from_secs(5), transport.quiesce())
             .await
             .unwrap()
             .unwrap();
@@ -3007,7 +3008,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), observed.recv())
             .await
             .unwrap()
             .unwrap();
@@ -3022,13 +3023,13 @@ mod tests {
                 .await,
             Err(crate::McpOneShotError::Uncertain(_))
         ));
-        tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
             .await
             .unwrap();
         // The original server has not replied. Its local caller must already
         // be cancelled, with no stale success and no replay of either request.
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), old_call)
+            phoenix_time::timer::timeout(Duration::from_secs(5), old_call)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -3124,14 +3125,14 @@ mod tests {
         let mut replacement = handshake_responses("recovered").into_iter();
         server.push_responses(vec![delayed(replacement.next().unwrap(), 500)]);
         server.push_responses(replacement.collect());
-        let result = tokio::time::timeout(
+        let result = phoenix_time::timer::timeout(
             Duration::from_millis(400),
             manager.call_tool("remote", "report", serde_json::json!({})),
         )
         .await
         .expect("an active handshake must not extend the original 100ms call budget");
         assert!(result.unwrap_err().contains("deadline"));
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3159,7 +3160,7 @@ mod tests {
             status_response(503, &[]),
         ]);
         server.push_responses(handshake_responses("recovered"));
-        let result = tokio::time::timeout(
+        let result = phoenix_time::timer::timeout(
             Duration::from_secs(2),
             manager.call_tool("remote", "report", serde_json::json!({})),
         )
@@ -3167,7 +3168,7 @@ mod tests {
         .expect("the caller must not wait for the five-second retry timer");
         assert!(result.is_err());
         assert!(manager.status().await[0].next_retry_at.is_some());
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3200,7 +3201,7 @@ mod tests {
             .call_tool_once("remote", "report", serde_json::json!({}), schema)
             .await;
         assert!(matches!(result, Err(crate::McpOneShotError::Uncertain(_))));
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3259,7 +3260,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3413,7 +3414,7 @@ mod tests {
                 http_config(&old.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), async {
             loop {
                 let handle = manager.servers.read().await.get("remote").unwrap().clone();
                 if handle.snapshot().next_retry_at.is_some() {
@@ -3431,7 +3432,7 @@ mod tests {
             )])
             .await;
         assert!(changed.failed.is_empty(), "{:?}", changed.failed);
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3452,7 +3453,7 @@ mod tests {
         assert_eq!(parse_retry_after("7"), Some(Duration::from_secs(7)));
         assert_eq!(parse_retry_after("-1"), None);
         assert_eq!(parse_retry_after("later"), None);
-        let future = chrono::Utc::now() + chrono::Duration::seconds(120);
+        let future = phoenix_time::utc_now() + chrono::Duration::seconds(120);
         for format in [
             "%a, %d %b %Y %H:%M:%S GMT",
             "%A, %d-%b-%y %H:%M:%S GMT",
@@ -3495,7 +3496,7 @@ mod tests {
             );
             *transport.session_id.lock().unwrap() = Some("retained-session".into());
             let task = tokio::spawn(async { panic!("fixture stream panic") });
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 while !task.is_finished() {
                     tokio::task::yield_now().await;
                 }
@@ -3822,11 +3823,11 @@ mod tests {
     }
 
     fn far_future() -> i64 {
-        chrono::Utc::now().timestamp() + 3600
+        phoenix_time::utc_now().timestamp() + 3600
     }
 
     fn in_the_past() -> i64 {
-        chrono::Utc::now().timestamp() - 3600
+        phoenix_time::utc_now().timestamp() - 3600
     }
 
     async fn connect_http_managed(
@@ -3867,7 +3868,7 @@ mod tests {
         manager: &McpClientManager,
         publications: &mut watch::Receiver<u64>,
     ) -> String {
-        tokio::time::timeout(Duration::from_secs(10), publications.changed())
+        phoenix_time::timer::timeout(Duration::from_secs(10), publications.changed())
             .await
             .expect("OAuth URL published in time")
             .expect("OAuth runtime still active");
@@ -3990,7 +3991,7 @@ mod tests {
             .expect("authorization completes");
         assert_eq!(name, "remote");
 
-        tokio::time::timeout(Duration::from_secs(10), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(10), manager.await_background_tasks())
             .await
             .expect("server connected in background");
         assert!(manager.status().await.iter().any(|s| s.tool_count == 1));
@@ -4579,7 +4580,7 @@ mod tests {
                         .await
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4634,12 +4635,12 @@ mod tests {
                 .complete_oauth_authorization(&params["state"], "code", Some(&server.base()))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), leader)
+            phoenix_time::timer::timeout(Duration::from_secs(5), leader)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), follower)
+            phoenix_time::timer::timeout(Duration::from_secs(5), follower)
                 .await
                 .unwrap()
                 .unwrap()
@@ -4744,7 +4745,7 @@ mod tests {
                     http_config(&old.url, HttpAuth::None),
                 )])
                 .await;
-            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4754,12 +4755,12 @@ mod tests {
                 HttpAuth::Static(StaticCred::Bearer("static-token".into())),
             );
             if shutdown {
-                tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+                phoenix_time::timer::timeout(Duration::from_secs(5), manager.shutdown())
                     .await
                     .unwrap();
                 assert!(manager.servers.read().await.is_empty());
             } else {
-                let result = tokio::time::timeout(
+                let result = phoenix_time::timer::timeout(
                     Duration::from_secs(5),
                     manager.reload_from_configs(vec![("remote".into(), desired.clone())]),
                 )
@@ -4809,7 +4810,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -4831,13 +4832,13 @@ mod tests {
                     .await
             }
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), reload)
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), reload)
             .await
             .unwrap()
             .unwrap();
         assert!(result.failed.is_empty(), "{:?}", result.failed);
         release.add_permits(1);
-        let _ = tokio::time::timeout(Duration::from_secs(5), call)
+        let _ = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .unwrap()
             .unwrap();
@@ -4908,7 +4909,7 @@ mod tests {
                     }
                 })
             };
-            tokio::time::timeout(Duration::from_secs(15), started_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(15), started_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4942,11 +4943,11 @@ mod tests {
                 "in-flight recovery owns the mutation fence"
             );
             release.add_permits(1);
-            tokio::time::timeout(Duration::from_secs(5), reload)
+            phoenix_time::timer::timeout(Duration::from_secs(5), reload)
                 .await
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), call)
+            phoenix_time::timer::timeout(Duration::from_secs(5), call)
                 .await
                 .unwrap()
                 .unwrap();
@@ -4996,7 +4997,7 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r.http_method() != "DELETE"));
-        tokio::time::timeout(Duration::from_secs(15), handle.wait_for_settled())
+        phoenix_time::timer::timeout(Duration::from_secs(15), handle.wait_for_settled())
             .await
             .unwrap();
         assert!(handle.snapshot().is_ready());
@@ -5138,7 +5139,7 @@ mod tests {
             if case != "same_challenge" {
                 server.push_responses(handshake_responses("sess-2"));
             }
-            tokio::time::timeout(Duration::from_secs(15), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(15), manager.await_background_tasks())
                 .await
                 .unwrap();
             if case == "same_challenge" {
@@ -5247,7 +5248,7 @@ mod tests {
             .await
             .unwrap();
         let handle = manager.servers.read().await.get("remote").unwrap().clone();
-        tokio::time::timeout(Duration::from_secs(5), handle.wait_for_settled())
+        phoenix_time::timer::timeout(Duration::from_secs(5), handle.wait_for_settled())
             .await
             .unwrap();
         assert!(handle.snapshot().is_ready());
@@ -5281,7 +5282,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5291,12 +5292,12 @@ mod tests {
             "removal waits behind token refresh"
         );
         release.add_permits(1);
-        let result = tokio::time::timeout(Duration::from_secs(5), removal)
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), removal)
             .await
             .unwrap();
         assert!(result.failed.is_empty());
         assert_eq!(result.removed, vec!["remote"]);
-        let _ = tokio::time::timeout(Duration::from_secs(5), call)
+        let _ = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .unwrap()
             .unwrap();
@@ -5346,7 +5347,7 @@ mod tests {
             ])
             .await;
         assert!(result.failed.is_empty());
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5356,7 +5357,7 @@ mod tests {
         server.push_responses(vec![echo_id_response(
             &serde_json::json!({"content": [{"type":"text","text":"ok"}]}),
         )]);
-        let output = tokio::time::timeout(
+        let output = phoenix_time::timer::timeout(
             Duration::from_secs(5),
             manager.call_tool("remote", "report", serde_json::json!({})),
         )
@@ -5425,7 +5426,7 @@ mod tests {
                 .complete_oauth_authorization(&state, "fast-code", Some(&server.base()))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), handle.wait_for_settled())
+            phoenix_time::timer::timeout(Duration::from_secs(5), handle.wait_for_settled())
                 .await
                 .unwrap();
             manager
@@ -5697,7 +5698,7 @@ mod tests {
         );
         assert!(pending_auth_url(&manager).await.is_none());
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Failed);
-        tokio::time::timeout(Duration::from_secs(1), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(1), manager.await_background_tasks())
             .await
             .unwrap();
         let handle = manager.servers.read().await.get("remote").unwrap().clone();
@@ -5850,7 +5851,7 @@ mod tests {
             .complete_oauth_authorization(&params["state"], "code", Some(&server.base()))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -5909,7 +5910,7 @@ mod tests {
             .complete_oauth_authorization(&next["state"], "code", Some(&server.base()))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -5984,7 +5985,7 @@ mod tests {
                     http_config(&server.url, HttpAuth::None),
                 )])
                 .await;
-            tokio::time::timeout(Duration::from_secs(25), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(25), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -6085,9 +6086,12 @@ mod tests {
                         http_config(&server.url, HttpAuth::None),
                     )])
                     .await;
-                tokio::time::timeout(Duration::from_secs(15), manager.await_background_tasks())
-                    .await
-                    .unwrap();
+                phoenix_time::timer::timeout(
+                    Duration::from_secs(15),
+                    manager.await_background_tasks(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     manager.status().await[0].state,
                     crate::McpConnState::Unauthorized
@@ -6173,7 +6177,7 @@ mod tests {
                 )])
                 .await;
             assert_eq!(result.added, vec!["remote"]);
-            tokio::time::timeout(Duration::from_secs(15), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(15), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -6268,7 +6272,7 @@ mod tests {
                     http_config(&server.url, HttpAuth::None),
                 )])
                 .await;
-            tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(server.recorded_for_path("/token").len(), 1);
@@ -6291,7 +6295,7 @@ mod tests {
                 .complete_oauth_authorization(&params["state"], "code", Some(&server.base()))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -6816,7 +6820,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(10), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(10), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, McpConnState::Ready);

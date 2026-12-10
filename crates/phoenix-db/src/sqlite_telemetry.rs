@@ -5,9 +5,9 @@ use crate::sqlite_workload::{
     SqliteWorkloadCollector, TypedOutcomeObservation,
 };
 use crate::{DbError, DbResult};
+use phoenix_time::{Duration, Instant};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 use tracing::field;
 
 const SLOW_POOL_ACQUISITION: Duration = Duration::from_millis(100);
@@ -890,7 +890,7 @@ mod tests {
     use crate::sqlite_workload::unix_now_micros;
     use crate::sqlite_workload::SqliteSnapshotWindow;
     use crate::{Database, Message, MessageContent, MessageType};
-    use chrono::Utc;
+
     use libsqlite3_sys as ffi;
     use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
     use std::str::FromStr;
@@ -1223,7 +1223,7 @@ mod tests {
                 content: MessageContent::user("sensitive payload sentinel"),
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             db.sqlite_workload_collector.clone(),
         )

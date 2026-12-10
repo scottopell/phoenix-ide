@@ -1261,7 +1261,7 @@ async fn native_registered_creation_read_replays_historical_publication_after_ta
             &request_id,
             "native-history-fixture",
             "native-history-claim",
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::minutes(5),
         )
         .await
@@ -1280,7 +1280,7 @@ async fn native_registered_creation_read_replays_historical_publication_after_ta
             .unwrap());
     }
     let conversation_id = format!("native-history-{request_id}");
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let scope = WorkScopeId::new();
     assert!(db
         .publish_product_creation_atomically(&crate::db::ProductCreationPublishInput {
@@ -1375,10 +1375,10 @@ async fn native_registered_creation_read_replays_historical_publication_after_ta
             content,
             display_data: None,
             usage_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }],
         &phoenix_core::domain::sm_state::ConvState::LlmRequesting { attempt: 0 },
-        chrono::Utc::now(),
+        phoenix_time::utc_now(),
     )
     .await
     .unwrap();
@@ -1796,7 +1796,7 @@ async fn cancelled_remote_continue_through_route_wrapper_keeps_admission_and_aut
         )
         .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), received_rx)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), received_rx)
         .await
         .expect("peer request must arrive")
         .unwrap();
@@ -1823,11 +1823,11 @@ async fn cancelled_remote_continue_through_route_wrapper_keeps_admission_and_aut
     ));
 
     release_tx.send(()).unwrap();
-    tokio::time::timeout(std::time::Duration::from_secs(10), server)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), server)
         .await
         .expect("peer must settle")
         .unwrap();
-    let _guard = tokio::time::timeout(std::time::Duration::from_secs(10), admission)
+    let _guard = phoenix_time::timer::timeout(std::time::Duration::from_secs(10), admission)
         .await
         .expect("source admission resumes after peer settlement");
     assert_eq!(runtime.fatal_authority_owner_count(), 0);
@@ -1966,7 +1966,7 @@ async fn insert_project_option(db: &crate::db::Database, id: &str, path: &std::p
     sqlx::query("INSERT INTO projects (id, canonical_path, created_at) VALUES (?1, ?2, ?3)")
         .bind(id)
         .bind(path.to_str().unwrap())
-        .bind(chrono::Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(db.pool())
         .await
         .unwrap();

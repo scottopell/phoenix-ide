@@ -1,6 +1,6 @@
 use super::{reads_before_the_save, settling, SettlementWait};
 use crate::{Database, SqliteWorkloadCollector};
-use std::time::{Duration, Instant};
+use phoenix_time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 
 const ACQUIRE: Duration = Duration::from_secs(2);
@@ -54,7 +54,7 @@ fn retries(db: &Database) -> u64 {
 }
 
 async fn bounded<F: std::future::Future>(work: F) -> F::Output {
-    tokio::time::timeout(BOUND, work)
+    phoenix_time::timer::timeout(BOUND, work)
         .await
         .expect("bounded wait")
 }
@@ -455,7 +455,7 @@ const WRITES: [Write; 7] = [
 
 async fn write(db: &Database, which: Write) {
     let state = crate::ConvState::Idle;
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let assistant = crate::Message {
         origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
         message_id: "assistant".into(),

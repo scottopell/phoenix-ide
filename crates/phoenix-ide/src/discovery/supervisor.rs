@@ -75,5 +75,5 @@ async fn sleep_with_jitter(base: Duration) {
     let millis = base.as_millis();
     let jitter_max = u64::try_from((millis / 5).max(1)).unwrap_or(u64::MAX);
     let jitter = rand::rng().random_range(0..=jitter_max);
-    tokio::time::sleep(base + Duration::from_millis(jitter)).await;
+    phoenix_time::timer::sleep(base + Duration::from_millis(jitter)).await;
 }

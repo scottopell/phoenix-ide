@@ -82,7 +82,7 @@ async fn accept_next_tool(runtime: &mut TestRuntime<DiscoveryClient, SearchCatal
         .unwrap()
         .is_none());
     let (_, outcome) =
-        tokio::time::timeout(Duration::from_secs(30), runtime.tool_outcome_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(30), runtime.tool_outcome_rx.recv())
             .await
             .unwrap()
             .unwrap();

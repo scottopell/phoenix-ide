@@ -1055,7 +1055,7 @@ fn search_remote_branches(
 }
 
 /// Cached `git ls-remote` results. Key: canonical repo path. Value: (refs, timestamp).
-type LsRemoteCacheMap = std::collections::HashMap<PathBuf, (Vec<String>, std::time::Instant)>;
+type LsRemoteCacheMap = std::collections::HashMap<PathBuf, (Vec<String>, phoenix_time::Instant)>;
 static LS_REMOTE_CACHE: std::sync::LazyLock<std::sync::Mutex<LsRemoteCacheMap>> =
     std::sync::LazyLock::new(|| std::sync::Mutex::new(LsRemoteCacheMap::new()));
 
@@ -1103,7 +1103,7 @@ fn ls_remote_cached(cwd: &std::path::Path) -> Result<Vec<String>, AppError> {
         let mut cache = LS_REMOTE_CACHE
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        cache.insert(repo_root, (refs.clone(), std::time::Instant::now()));
+        cache.insert(repo_root, (refs.clone(), phoenix_time::Instant::now()));
     }
 
     Ok(refs)
@@ -1255,7 +1255,7 @@ async fn pr_status_response_for_missing_worktree(
     state: &AppState,
     work_scope: &phoenix_core::work_scope::WorkScopeId,
 ) -> Result<PrStatusResponse, AppError> {
-    let attempted_at = chrono::Utc::now().to_rfc3339();
+    let attempted_at = phoenix_time::utc_now().to_rfc3339();
     let associated = state
         .runtime
         .db()
@@ -2430,7 +2430,7 @@ mod tests {
         cwd: &std::path::Path,
         conv_mode: ConvMode,
     ) -> crate::db::Conversation {
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         crate::db::Conversation {
             attached_work_scope_id: Some(
                 crate::work_scope::WorkScopeId::parse("test-work").unwrap(),

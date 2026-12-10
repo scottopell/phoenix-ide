@@ -226,7 +226,7 @@ fn is_restart_marker(message: &Message) -> bool {
 mod tests {
     use super::*;
     use crate::db::{SystemContent, ToolContent, UserContent};
-    use chrono::Utc;
+
     use serde_json::json;
 
     // Helper to create a user message
@@ -246,7 +246,7 @@ mod tests {
             }),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -271,7 +271,7 @@ mod tests {
             content: MessageContent::Agent(blocks),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -288,7 +288,7 @@ mod tests {
             }]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -314,7 +314,7 @@ mod tests {
             content: MessageContent::Agent(blocks),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -334,7 +334,7 @@ mod tests {
             )),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -561,7 +561,7 @@ mod tests {
                 content: MessageContent::Agent(vec![]),
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             tool_result(3, "some-tool", "output"),
         ];
@@ -628,7 +628,7 @@ mod tests {
             }),
             display_data: Some(json!({ "hidden": true })),
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -659,7 +659,7 @@ mod tests {
             }),
             display_data: Some(json!({ "hidden": true })),
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -699,7 +699,7 @@ mod tests {
             }),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -798,7 +798,7 @@ mod tests {
 mod proptests {
     use super::*;
     use crate::db::{ToolContent, UserContent};
-    use chrono::Utc;
+
     use proptest::prelude::*;
     use serde_json::json;
 
@@ -858,7 +858,7 @@ mod proptests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 

@@ -1,4 +1,3 @@
-use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, Sqlite, Transaction};
@@ -637,7 +636,7 @@ impl Database {
             ));
         }
         ensure_registry(tx, &owner).await?;
-        let now = Utc::now().timestamp_micros();
+        let now = phoenix_time::utc_now().timestamp_micros();
         let (id, revision, changed) = match mutation {
             TrackingMutation::Record { record } => {
                 let id = create_tracking_item_tx(tx, record, TrackingInitialReview::Reviewed, now)

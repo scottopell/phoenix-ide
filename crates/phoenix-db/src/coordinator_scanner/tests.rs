@@ -303,7 +303,7 @@ async fn question_reply_and_unknown_provenance_remain_readable_and_reconcilable(
         .unwrap();
 
     let first_observation_us =
-        chrono::Utc::now().timestamp_micros() - TRACKING_REVIEW_INTERVAL_US - 1;
+        phoenix_time::utc_now().timestamp_micros() - TRACKING_REVIEW_INTERVAL_US - 1;
     let cue = observe_tracking(&db, &source, 100, first_observation_us)
         .await
         .requested_item_due_for_review

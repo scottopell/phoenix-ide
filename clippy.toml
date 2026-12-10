@@ -1,0 +1,12 @@
+disallowed-methods = [
+    { path = "chrono::Utc::now", reason = "use phoenix_time::utc_now" },
+    { path = "chrono::Local::now", reason = "use phoenix_time::local_now" },
+    { path = "time::OffsetDateTime::now_utc", reason = "use phoenix_time::offset_utc_now" },
+    { path = "tokio::time::sleep", reason = "use phoenix_time::timer::sleep" },
+    { path = "tokio::time::sleep_until", reason = "use phoenix_time::timer::sleep_until" },
+    { path = "tokio::time::timeout", reason = "use phoenix_time::timer::timeout" },
+    { path = "tokio::time::timeout_at", reason = "use phoenix_time::timer::timeout_at" },
+    { path = "tokio::time::interval", reason = "use phoenix_time::timer::interval" },
+    { path = "tokio::time::interval_at", reason = "add an explicit Phoenix timer wrapper if needed" },
+    { path = "std::thread::sleep", reason = "use phoenix_time::sleep_blocking" },
+]

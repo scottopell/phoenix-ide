@@ -528,7 +528,7 @@ impl LlmService for LoggingService {
                 );
             }
         }
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
         let result = self.inner.complete(request).instrument(span.clone()).await;
         let duration = start.elapsed();
         Self::record_outcome(&span, &result);
@@ -577,7 +577,7 @@ impl LlmService for LoggingService {
                 );
             }
         }
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
 
         let result = self
             .inner

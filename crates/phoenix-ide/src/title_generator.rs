@@ -5,9 +5,9 @@
 use phoenix_llm::{
     ContentBlock, LlmMessage, LlmRequest, LlmResponse, LlmService, MessageRole, PromptCacheKey,
 };
+use phoenix_time::timer::timeout;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::time::timeout;
 
 use phoenix_core::llm_language::TITLE_PROMPT;
 

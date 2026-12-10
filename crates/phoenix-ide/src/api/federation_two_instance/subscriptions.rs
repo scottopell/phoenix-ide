@@ -72,7 +72,7 @@ async fn commit_terminal(
             command,
             projection: Some(PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             }),
             provider_replay_settlement: ProviderReplaySettlement::Preserve,
         })
@@ -1164,7 +1164,7 @@ async fn subscription_https_transport_rejects_malformed_oversized_redirect_and_t
                             .into_response(),
                         "timeout" => {
                             // test-timing-allow: the delayed response must exceed the client deadline
-                            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                            phoenix_time::timer::sleep(std::time::Duration::from_secs(1)).await;
                             axum::http::StatusCode::OK.into_response()
                         }
                         _ => unreachable!(),
@@ -1215,7 +1215,7 @@ async fn slow_https_subscription_pass_has_one_total_budget_before_local_direct_t
                 async move {
                     seen.fetch_add(1, Ordering::SeqCst);
                     // test-timing-allow: the response must outlive the total sync-pass budget
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    phoenix_time::timer::sleep(std::time::Duration::from_secs(2)).await;
                     axum::http::StatusCode::OK
                 }
             }),
@@ -1259,7 +1259,7 @@ async fn slow_https_subscription_pass_has_one_total_budget_before_local_direct_t
         admitted,
         crate::send_chat_service::SendChatOutcome::Delivered
     );
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     let mut sync = SubscriptionSync::default();
     sync.sync_pass(&a.state.runtime).await;
     assert!(started.elapsed() < SYNC_PASS_BUDGET + std::time::Duration::from_millis(250));
@@ -1279,7 +1279,7 @@ async fn slow_https_subscription_pass_has_one_total_budget_before_local_direct_t
         .candidates
         .iter()
         .any(|turn| turn.conversation.0 == local.id));
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     sync.sync_pass(&a.state.runtime).await;
     assert!(started.elapsed() < SYNC_PASS_BUDGET + std::time::Duration::from_millis(250));
     assert_eq!(
@@ -1313,7 +1313,7 @@ async fn healthy_300ms_subscription_requests_finish_across_bounded_passes_withou
                             seen.fetch_add(1, Ordering::SeqCst);
                         }
                         // test-timing-allow: elapsed delay is the behavior under the bounded-pass test
-                        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                        phoenix_time::timer::sleep(std::time::Duration::from_millis(300)).await;
                     }
                     next.run(request).await
                 }
@@ -1337,9 +1337,9 @@ async fn healthy_300ms_subscription_requests_finish_across_bounded_passes_withou
     let mut sync = SubscriptionSync::default();
     let mut emitted = false;
     let mut passes = 0;
-    tokio::time::timeout(std::time::Duration::from_secs(8), async {
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(8), async {
         loop {
-            let started = std::time::Instant::now();
+            let started = phoenix_time::Instant::now();
             sync.sync_pass(&a.state.runtime).await;
             assert!(started.elapsed() < SYNC_PASS_BUDGET + std::time::Duration::from_millis(250));
             passes += 1;
@@ -1768,7 +1768,7 @@ async fn revocation_during_saved_peer_create_ends_the_persisted_retry_identity()
                     async move {
                         if request.uri().path() == "/api/federation/peer/subscriptions/v2/create" {
                             entered.notify_one();
-                            tokio::time::timeout(
+                            phoenix_time::timer::timeout(
                                 std::time::Duration::from_secs(5),
                                 release.notified(),
                             )
@@ -1804,7 +1804,7 @@ async fn revocation_during_saved_peer_create_ends_the_persisted_retry_identity()
             .await
         }
     });
-    tokio::time::timeout(std::time::Duration::from_secs(5), entered.notified())
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(5), entered.notified())
         .await
         .unwrap();
     let remote = a
@@ -2054,7 +2054,7 @@ async fn disconnected_age_gap_retains_terminal_evidence_and_has_remote_presentat
         .unwrap();
     let authority =
         phoenix_db::FederationSendAuthority::new(enrollment.caller_instance_id, verifier);
-    let failed_at_us = chrono::Utc::now().timestamp_micros() + MAX_DISCONNECTED_AGE_US + 1;
+    let failed_at_us = phoenix_time::utc_now().timestamp_micros() + MAX_DISCONNECTED_AGE_US + 1;
     let expired = b
         .state
         .db

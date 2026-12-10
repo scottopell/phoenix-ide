@@ -23,6 +23,9 @@
 
 use std::path::{Path, PathBuf};
 
+/// Phoenix's clock and timer APIs.
+pub use phoenix_time as time;
+
 /// Subdirectory under `$HOME` that holds all Phoenix data.
 const PHOENIX_HOME_SUBDIR: &str = ".phoenix-ide";
 /// Subdirectory under `temp_dir()` for Phoenix-namespaced scratch files.

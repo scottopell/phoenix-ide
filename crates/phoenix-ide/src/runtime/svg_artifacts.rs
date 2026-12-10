@@ -276,7 +276,7 @@ mod tests {
                         .map(|_| ())
                 }
             });
-            tokio::time::timeout(
+            phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(10),
                 crate::tls::wait_for_fatal_local_authority(&mut receiver),
             )
@@ -306,7 +306,7 @@ mod tests {
                     .await
             });
             if matches!(repository.outcome, Outcome::Pending) {
-                tokio::time::timeout(
+                phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(10),
                     repository.started.notified(),
                 )
@@ -347,7 +347,7 @@ mod tests {
                 )
                 .await
         });
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(10),
             repository.started.notified(),
         )

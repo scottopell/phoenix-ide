@@ -304,7 +304,7 @@ impl Fts5Retriever {
     async fn wait_at_source_snapshot_test_barrier(&self) {
         if let Some(barrier) = &self.source_snapshot_test_barrier {
             barrier.hydrated.notify_one();
-            tokio::time::timeout(
+            phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(10),
                 barrier.release.notified(),
             )
@@ -1915,7 +1915,7 @@ mod tests {
             content: MessageContent::user("stale confidential artifact"),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         db.update_message_display_data("hidden-race", &serde_json::json!({ "hidden": true }))
@@ -2387,7 +2387,7 @@ mod tests {
         retriever.install_source_snapshot_test_barrier(barrier.clone());
         let reconcile =
             tokio::spawn(async move { retriever.reconcile_message("m-stale-plan").await });
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(10),
             barrier.hydrated.notified(),
         )

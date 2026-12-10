@@ -49,7 +49,7 @@ pub fn install_reaper() {
 /// deadline, then observe handle exits while time remains. This best-effort
 /// pass cannot prove descendant absence or that process groups were reaped.
 pub async fn shutdown_kill_tree_until(
-    deadline: tokio::time::Instant,
+    deadline: phoenix_time::timer::Instant,
     registry: &BashHandleRegistry,
 ) {
     let teardown = async {
@@ -71,15 +71,18 @@ pub async fn shutdown_kill_tree_until(
 
         let mut signaled_handles = Vec::new();
         for handle in live_handles {
-            if tokio::time::Instant::now() >= deadline {
+            if phoenix_time::timer::Instant::now() >= deadline {
                 tracing::warn!(
                     handle_id = %handle.handle_id,
                     "shutdown_kill_tree: global deadline expired before signaling this handle"
                 );
                 break;
             }
-            match tokio::time::timeout_at(deadline, handle.signal_live_incarnation(libc::SIGKILL))
-                .await
+            match phoenix_time::timer::timeout_at(
+                deadline,
+                handle.signal_live_incarnation(libc::SIGKILL),
+            )
+            .await
             {
                 Ok(Ok(Some(_pgid))) => signaled_handles.push(handle),
                 Ok(Ok(None)) => tracing::warn!(
@@ -102,7 +105,7 @@ pub async fn shutdown_kill_tree_until(
         }
 
         for handle in signaled_handles {
-            if tokio::time::Instant::now() >= deadline {
+            if phoenix_time::timer::Instant::now() >= deadline {
                 tracing::warn!(
                     handle_id = %handle.handle_id,
                     "shutdown_kill_tree: global deadline expired before handle exit observation"
@@ -114,7 +117,7 @@ pub async fn shutdown_kill_tree_until(
                 tracing::debug!(handle_id = %handle.handle_id, "shutdown_kill_tree: terminal handle exit observed");
                 continue;
             }
-            match tokio::time::timeout_at(deadline, exit.changed()).await {
+            match phoenix_time::timer::timeout_at(deadline, exit.changed()).await {
                 Ok(Ok(())) if exit.borrow().is_some() => {
                     tracing::debug!(handle_id = %handle.handle_id, "shutdown_kill_tree: handle exit observed after signal");
                 }
@@ -130,7 +133,10 @@ pub async fn shutdown_kill_tree_until(
             }
         }
     };
-    if tokio::time::timeout_at(deadline, teardown).await.is_err() {
+    if phoenix_time::timer::timeout_at(deadline, teardown)
+        .await
+        .is_err()
+    {
         tracing::warn!(
             "shutdown_kill_tree: global deadline expired during registry snapshot or shutdown pass; remaining handles are unverified"
         );
@@ -139,7 +145,7 @@ pub async fn shutdown_kill_tree_until(
 
 pub async fn shutdown_kill_tree(registry: &BashHandleRegistry) {
     shutdown_kill_tree_until(
-        tokio::time::Instant::now() + Duration::from_secs(SHUTDOWN_KILL_GRACE_SECONDS),
+        phoenix_time::timer::Instant::now() + Duration::from_secs(SHUTDOWN_KILL_GRACE_SECONDS),
         registry,
     )
     .await;
@@ -155,7 +161,7 @@ mod tests {
         // No live handles → returns immediately without sleeping the full
         // grace period. We don't assert timing precisely; just that it
         // doesn't panic and returns.
-        let start = std::time::Instant::now();
+        let start = phoenix_time::Instant::now();
         shutdown_kill_tree(&registry).await;
         // The early-return path skips the sleep.
         assert!(start.elapsed() < Duration::from_secs(1));
@@ -183,7 +189,7 @@ mod tests {
         let table = registry.get_or_create(&scope).await;
         table.write().await.insert(handle.clone());
         shutdown_kill_tree_until(
-            tokio::time::Instant::now() + Duration::from_secs(1),
+            phoenix_time::timer::Instant::now() + Duration::from_secs(1),
             &registry,
         )
         .await;
@@ -207,10 +213,10 @@ mod tests {
         let _guard = table.write().await;
         // Keep the lock held until shutdown returns. The inner deadline must
         // cancel snapshot acquisition, not start a fresh per-handle budget.
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(1),
             shutdown_kill_tree_until(
-                tokio::time::Instant::now() + Duration::from_millis(10),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(10),
                 &registry,
             ),
         )

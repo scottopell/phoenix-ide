@@ -2995,7 +2995,7 @@ where
         .try_acquire_owned()
         .map_err(|_| RemoteReadLimitError::Admission)?;
     let task = spawn_with_admission_permit(permit, operation);
-    match tokio::time::timeout(deadline, task).await {
+    match phoenix_time::timer::timeout(deadline, task).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(error)) => {
             tracing::error!(%error, "remote read task failed");
@@ -6394,12 +6394,12 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), started_rx)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(
-            tokio::time::timeout(std::time::Duration::from_secs(1), deadline_task)
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(1), deadline_task)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -6407,7 +6407,7 @@ mod tests {
         );
         assert!(admitted.clone().try_acquire_owned().is_err());
         finish_tx.send(()).unwrap();
-        let released = tokio::time::timeout(
+        let released = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(1),
             admitted.clone().acquire_owned(),
         )
@@ -8026,7 +8026,7 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(std::time::Duration::from_secs(1), started_rx)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), started_rx)
             .await
             .unwrap()
             .unwrap();
@@ -8036,7 +8036,7 @@ mod tests {
         assert!(admission.clone().try_acquire_owned().is_err());
 
         finish_tx.send(()).unwrap();
-        let released = tokio::time::timeout(
+        let released = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(1),
             admission.clone().acquire_owned(),
         )

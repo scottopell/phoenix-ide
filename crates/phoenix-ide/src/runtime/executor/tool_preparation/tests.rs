@@ -84,11 +84,11 @@ async fn cancellation_while_read_held(mut runtime: TestRuntime, (entered, releas
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     events
         .send(Event::UserCancel {
             reason: None,
@@ -96,14 +96,14 @@ async fn cancellation_while_read_held(mut runtime: TestRuntime, (entered, releas
         })
         .await
         .unwrap();
-    let cancelled = tokio::time::timeout(
+    let cancelled = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .is_ok();
     let revoked = release.send(Ok(())).is_err();
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     events.send(Event::Shutdown).await.unwrap();
     assert_eq!(
         task.await.unwrap(),
@@ -515,7 +515,7 @@ async fn rejected_cancel_checkpoint_revokes_read_without_false_completion_or_lat
         .unwrap_err();
     assert!(error.contains("injected state update failure"));
     assert!(matches!(runtime.state, ConvState::ToolExecuting { .. }));
-    tokio::time::timeout(Duration::from_secs(10), release.closed())
+    phoenix_time::timer::timeout(Duration::from_secs(10), release.closed())
         .await
         .expect("read was revoked despite the rejected checkpoint");
     assert!(
@@ -570,7 +570,7 @@ async fn ordinary_live_catalog_wait_cannot_launch_after_cancellation() {
         .await
         .unwrap()
         .is_none());
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
@@ -579,7 +579,7 @@ async fn ordinary_live_catalog_wait_cannot_launch_after_cancellation() {
     runtime.event_rx = receiver;
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     events
         .send(Event::UserCancel {
             reason: None,
@@ -587,15 +587,15 @@ async fn ordinary_live_catalog_wait_cannot_launch_after_cancellation() {
         })
         .await
         .unwrap();
-    let cancelled_before_release = tokio::time::timeout(
+    let cancelled_before_release = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .is_ok();
     let read_revoked = release.send(Ok(())).is_err();
-    tokio::time::resume();
-    tokio::time::timeout(
+    phoenix_time::timer::resume();
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
@@ -666,19 +666,19 @@ async fn required_read_failure_stops_the_owning_actor(read: RequiredRead) {
         })
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     release
         .send(Err(format!("{read:?} lookup failed")))
         .unwrap();
-    let stopped = tokio::time::timeout(Duration::from_millis(100), &mut task)
+    let stopped = phoenix_time::timer::timeout(Duration::from_millis(100), &mut task)
         .await
         .ok()
         .map(Result::unwrap);
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     if stopped.is_none() {
         events.send(Event::Shutdown).await.unwrap();
         assert_eq!(
@@ -734,7 +734,7 @@ async fn cancelling_after_a_serial_preparation_finished_keeps_its_result() {
             .execute_effect(Effect::ExecuteTool { tool: call })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), async {
+        phoenix_time::timer::timeout(Duration::from_secs(10), async {
             while !runtime.foreground_dispatch.every_preparation_finished() {
                 tokio::task::yield_now().await;
             }
@@ -809,7 +809,7 @@ async fn rejected_stop_parks_a_finished_denial(queued_second_call: bool) {
         runtime.foreground_dispatch,
         ForegroundDispatch::Serial(_)
     ));
-    tokio::time::timeout(Duration::from_secs(10), async {
+    phoenix_time::timer::timeout(Duration::from_secs(10), async {
         while !runtime.foreground_dispatch.every_preparation_finished() {
             tokio::task::yield_now().await;
         }
@@ -829,7 +829,7 @@ async fn rejected_stop_parks_a_finished_denial(queued_second_call: bool) {
     runtime.storage.set_fail_state_update(false);
 
     // The runtime loop's foreground branch, for as long as it yields anything.
-    let quiet = tokio::time::timeout(Duration::from_millis(500), async {
+    let quiet = phoenix_time::timer::timeout(Duration::from_millis(500), async {
         loop {
             let observation = runtime.foreground_dispatch.observe().await;
             if let Some(event) = runtime.accept_foreground_observation(observation).unwrap() {
@@ -859,7 +859,7 @@ async fn rejected_stop_parks_a_finished_denial(queued_second_call: bool) {
     );
 
     runtime.process_event(stop()).await.unwrap();
-    let event = tokio::time::timeout(
+    let event = phoenix_time::timer::timeout(
         Duration::from_secs(10),
         runtime.observe_tool_preparation_for_test(),
     )
@@ -910,7 +910,7 @@ async fn preparations_waiting_on_tool_servers_leave_admission_to_other_batches()
             .execute_effect(Effect::ExecuteTool { tool: call })
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(10), entered)
+        phoenix_time::timer::timeout(Duration::from_secs(10), entered)
             .await
             .expect("the preparation reaches its tool-server wait")
             .unwrap();
@@ -924,7 +924,7 @@ async fn preparations_waiting_on_tool_servers_leave_admission_to_other_batches()
     idle.execute_effect(Effect::ExecuteTool { tool: call })
         .await
         .unwrap();
-    let event = tokio::time::timeout(
+    let event = phoenix_time::timer::timeout(
         Duration::from_secs(10),
         idle.observe_tool_preparation_for_test(),
     )

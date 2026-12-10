@@ -65,7 +65,7 @@ fn request(
 }
 
 async fn complete(client: &dyn LlmService, request: &LlmRequest) -> Result<String, String> {
-    let response = tokio::time::timeout(Duration::from_secs(180), client.complete(request))
+    let response = phoenix_time::timer::timeout(Duration::from_secs(180), client.complete(request))
         .await
         .map_err(|_| "provider call timed out after 180 seconds")?
         .map_err(|error| {

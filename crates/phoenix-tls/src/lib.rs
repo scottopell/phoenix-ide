@@ -220,7 +220,7 @@ fn ca_issuer(
 }
 
 fn validity_window(valid_days: i64) -> Result<(OffsetDateTime, OffsetDateTime), Box<dyn Error>> {
-    let now = OffsetDateTime::now_utc();
+    let now = phoenix_time::offset_utc_now();
     let not_before = now
         .checked_sub(time::Duration::seconds(DAY_SECONDS))
         .ok_or("certificate not_before underflow")?;
@@ -464,7 +464,7 @@ mod tests {
     fn validity_window_brackets_now_and_spans_expected_seconds() {
         let valid_days = 397;
         let (not_before, not_after) = validity_window(valid_days).unwrap();
-        let now = OffsetDateTime::now_utc();
+        let now = phoenix_time::offset_utc_now();
 
         assert!(not_before < now, "not_before should precede now");
         assert!(now < not_after, "not_after should follow now");

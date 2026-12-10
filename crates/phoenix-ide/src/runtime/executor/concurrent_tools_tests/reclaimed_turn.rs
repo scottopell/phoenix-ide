@@ -45,7 +45,7 @@ async fn a_reclaimed_turns_first_event_asks_the_model_nothing() {
     );
     let conversation = ConversationAuthority("turn".into());
     let repo = db.workflow_repository();
-    let now = u64::try_from(chrono::Utc::now().timestamp()).unwrap();
+    let now = u64::try_from(phoenix_time::utc_now().timestamp()).unwrap();
     let created = repo
         .accept_authoritative_turn(&AcceptAuthoritativeTurn {
             client_key: ClientTurnKey::new("key").unwrap(),

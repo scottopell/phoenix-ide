@@ -606,7 +606,7 @@ impl Database {
         let title = crate::NormalizedConversationTitle::parse(title)?;
         let mut connection = self.pool.acquire().await?;
         let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
         let result = async {
             let resolved =
                 Self::resolve_ordinary_product_conversation_on(&mut transaction, reference).await?;
@@ -1906,8 +1906,8 @@ mod tests {
         ContinuationContent, ContinueOutcome, ConvState, MessageContent,
         NewContinuationDispatchIntent,
     };
+    use phoenix_time::Instant;
     use phoenix_workflow::ClientTurnKey;
-    use std::time::Instant;
 
     async fn full_message_page_rows(
         connection: &mut SqliteConnection,
@@ -2402,7 +2402,7 @@ mod tests {
 
     #[tokio::test]
     async fn cancelled_snapshot_returns_a_clean_connection() {
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(30),
             assert_cancelled_snapshot_returns_a_clean_connection(),
         )

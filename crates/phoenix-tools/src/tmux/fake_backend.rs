@@ -9,7 +9,7 @@ use std::process::{ExitStatus, Output};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use async_trait::async_trait;
-use tokio::time::Instant;
+use phoenix_time::timer::Instant;
 
 use phoenix_core::process_identity::ProcessIdentity;
 

@@ -13,6 +13,7 @@ name = "phoenix-tls"
 path = "src/main.rs"
 
 [dependencies]
+phoenix-time = { workspace = true }
 rcgen = { workspace = true, features = ["pem", "aws_lc_rs"] }
 x509-cert = { workspace = true, features = ["pem", "std"] }
 time = { workspace = true }

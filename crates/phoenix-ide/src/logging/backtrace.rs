@@ -428,12 +428,12 @@ mod tests {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(30);
         let written = |path: &std::path::Path| {
             std::fs::read_to_string(path)
                 .is_ok_and(|text| text.contains("a plain panic") && text.contains("frames 0x"))
         };
-        while !(written(&log) && written(&fatal)) && std::time::Instant::now() < deadline {
+        while !(written(&log) && written(&fatal)) && phoenix_time::Instant::now() < deadline {
             std::thread::yield_now();
         }
         let both = (written(&log), written(&fatal));

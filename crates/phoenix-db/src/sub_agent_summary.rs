@@ -208,7 +208,7 @@ mod tests {
             })
             .await
             .unwrap();
-            let at = Utc::now();
+            let at = phoenix_time::utc_now();
             db.update_child_state_and_record_sub_agent_terminal(
                 "child",
                 &ConvState::Completed {
@@ -234,7 +234,7 @@ mod tests {
                 content,
                 display_data: Some(serde_json::json!({"type": "subagent_summary", "results": []})),
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             };
             let result = db
                 .persist_sub_agent_summary_and_accept_at_cut(&message, &state, at, "child", at, cut)

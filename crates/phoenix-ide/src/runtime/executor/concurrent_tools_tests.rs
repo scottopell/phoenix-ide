@@ -6,7 +6,7 @@ use phoenix_llm::{LlmResponse, ToolDefinition, Usage};
 use tokio::sync::Semaphore;
 
 async fn next_started(starts: &mut mpsc::UnboundedReceiver<String>) -> String {
-    tokio::time::timeout(Duration::from_secs(60), starts.recv())
+    phoenix_time::timer::timeout(Duration::from_secs(60), starts.recv())
         .await
         .expect("owned tool start must become observable")
         .expect("the owning tool task retains its start sender")
@@ -210,14 +210,14 @@ async fn held_first_actor_journey(fail_fast: bool) {
         .await
         .unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(60), starts.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(60), starts.recv())
             .await
             .unwrap()
             .as_deref(),
         Some("slow-command")
     );
-    tokio::time::pause();
-    let sibling_accepted_while_first_held = tokio::time::timeout(
+    phoenix_time::timer::pause();
+    let sibling_accepted_while_first_held = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| {
             matches!(state, ConvState::ToolExecuting { completed_results, .. }
@@ -227,9 +227,9 @@ async fn held_first_actor_journey(fail_fast: bool) {
     .await
     .is_ok();
     let requests_before_barrier = llm.recorded_requests().len();
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     release_first.add_permits(1);
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
@@ -372,23 +372,25 @@ async fn cap_eight_refills_after_a_later_sibling_commits_while_first_stays_held(
     for _ in 0..8 {
         next_started(&mut starts).await;
     }
-    tokio::time::pause();
-    let ninth_started_early = tokio::time::timeout(Duration::from_millis(100), starts.recv())
-        .await
-        .is_ok();
-    tokio::time::resume();
+    phoenix_time::timer::pause();
+    let ninth_started_early =
+        phoenix_time::timer::timeout(Duration::from_millis(100), starts.recv())
+            .await
+            .is_ok();
+    phoenix_time::timer::resume();
     release_fast.add_permits(1);
     let ninth = next_started(&mut starts).await;
     let after_refill = states.borrow().clone();
     let finished_before_slow_release = tools.finished.lock().unwrap().clone();
-    tokio::time::pause();
-    let tenth_started_early = tokio::time::timeout(Duration::from_millis(100), starts.recv())
-        .await
-        .is_ok();
-    tokio::time::resume();
+    phoenix_time::timer::pause();
+    let tenth_started_early =
+        phoenix_time::timer::timeout(Duration::from_millis(100), starts.recv())
+            .await
+            .is_ok();
+    phoenix_time::timer::resume();
     let requests_before_slow_release = llm.recorded_requests().len();
     release.add_permits(9);
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(60),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
@@ -521,7 +523,7 @@ async fn launch_preparations(runtime: &mut BatchRuntime, count: usize) {
 
 async fn drain_cancelled_batch(runtime: &mut BatchRuntime) {
     while !matches!(runtime.state, ConvState::Idle) {
-        let observation = tokio::time::timeout(
+        let observation = phoenix_time::timer::timeout(
             Duration::from_secs(60),
             runtime.foreground_dispatch.observe(),
         )
@@ -657,10 +659,13 @@ async fn nonrepresentative_wait_keeps_its_cutoff_and_retires_only_its_task() {
     runtime.process_event(event).await.unwrap();
     assert_eq!(runtime.foreground_dispatch.batch_deadline(), Some(cutoff));
     assert_eq!(runtime.deadline, None);
-    tokio::time::pause();
-    tokio::time::advance(cutoff.saturating_duration_since(tokio::time::Instant::now())).await;
+    phoenix_time::timer::pause();
+    phoenix_time::timer::advance(
+        cutoff.saturating_duration_since(phoenix_time::timer::Instant::now()),
+    )
+    .await;
     runtime.expire_batch_waits().await.unwrap();
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     assert!(runtime.foreground_dispatch.batch_deadline().is_none());
     {
         let tokens = runtime.tool_executor.tokens.lock().unwrap();
@@ -696,15 +701,15 @@ async fn cancel_stops_all_eight_active_calls_and_never_starts_unissued_tail() {
     for _ in 0..8 {
         next_started(&mut starts).await;
     }
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     events.send(user_cancel()).await.unwrap();
-    let timely = tokio::time::timeout(
+    let timely = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .is_ok();
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     events.send(Event::Shutdown).await.unwrap();
     task.await.unwrap();
     assert!(
@@ -757,20 +762,20 @@ async fn cancellation_during_batch_read(work_scope: bool) {
     runtime.event_rx = receiver;
     let (state_tx, mut states) = watch::channel(runtime.state.clone());
     let task = tokio::spawn(runtime.with_state_watcher(state_tx).run());
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     events.send(user_cancel()).await.unwrap();
-    let timely = tokio::time::timeout(
+    let timely = phoenix_time::timer::timeout(
         Duration::from_millis(100),
         states.wait_for(|state| matches!(state, ConvState::Idle)),
     )
     .await
     .is_ok();
     let revoked = release.send(Ok(())).is_err();
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     events.send(Event::Shutdown).await.unwrap();
     task.await.unwrap();
     assert!(timely, "a held batch read cannot queue Cancel beyond 100ms");
@@ -853,7 +858,7 @@ async fn required_sibling_read_failure(work_scope: bool) {
     let llm = Arc::clone(&runtime.llm_client);
     let fence = runtime.fatal_local_authority_fence.clone();
     let task = tokio::spawn(runtime.run());
-    tokio::time::timeout(Duration::from_secs(60), entered)
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
         .await
         .unwrap()
         .unwrap();
@@ -861,7 +866,7 @@ async fn required_sibling_read_failure(work_scope: bool) {
         .send(Err("required sibling authority read failed".into()))
         .unwrap();
     assert_eq!(
-        tokio::time::timeout(Duration::from_secs(60), task)
+        phoenix_time::timer::timeout(Duration::from_secs(60), task)
             .await
             .unwrap()
             .unwrap(),
@@ -982,10 +987,13 @@ async fn forced_batch_retirement_drains_ready_receipts_and_retires_every_owner_o
     runtime.join_batch_call_for_test("call-1").await;
     runtime.process_event(user_cancel()).await.unwrap();
     let deadline = runtime.deadline.unwrap();
-    tokio::time::pause();
-    tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    phoenix_time::timer::pause();
+    phoenix_time::timer::advance(
+        deadline.saturating_duration_since(phoenix_time::timer::Instant::now()),
+    )
+    .await;
     runtime.handle_cancelling_tool_timeout().await;
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     assert!(matches!(runtime.state, ConvState::Idle));
     assert!(starts.try_recv().is_err());
     let messages = runtime.storage.get_all_messages("ordinary-batch");
@@ -1084,10 +1092,13 @@ async fn child_batch_notifies_parent_only_after_all_owners_and_full_checkpoint()
         "a child cannot notify parent while a sibling still owns an invocation"
     );
     let deadline = runtime.deadline.unwrap();
-    tokio::time::pause();
-    tokio::time::advance(deadline.saturating_duration_since(tokio::time::Instant::now())).await;
+    phoenix_time::timer::pause();
+    phoenix_time::timer::advance(
+        deadline.saturating_duration_since(phoenix_time::timer::Instant::now()),
+    )
+    .await;
     runtime.handle_cancelling_tool_timeout().await;
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     assert!(matches!(runtime.state, ConvState::Failed { .. }));
     assert!(matches!(
         runtime.storage.get_current_state("ordinary-batch"),

@@ -102,7 +102,7 @@ async fn call(command: &[String], request: Request<'_>) -> Result<Response, Noti
         })?;
     let mut stdin = child.stdin.take().ok_or("Missing notification input")?;
     let stdout = child.stdout.take().ok_or("Missing notification output")?;
-    let result = tokio::time::timeout(COMMAND_TIMEOUT, async {
+    let result = phoenix_time::timer::timeout(COMMAND_TIMEOUT, async {
         stdin
             .write_all(&payload)
             .await

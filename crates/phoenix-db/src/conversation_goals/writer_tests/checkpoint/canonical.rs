@@ -291,7 +291,7 @@ async fn canonical_goal_report_wakes_federated_waiter_after_commit() {
             )
             .await
     });
-    tokio::time::timeout(StdDuration::from_secs(1), async {
+    phoenix_time::timer::timeout(StdDuration::from_secs(1), async {
         while db.goal_version_waiter_count() != 1 {
             tokio::task::yield_now().await;
         }

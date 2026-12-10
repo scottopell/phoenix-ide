@@ -24,6 +24,7 @@ use phoenix_llm::{
     ContentBlock, LlmConfig, LlmMessage, LlmRequest, LlmService, MessageRole, ModelEffort,
     ModelRegistry, PromptCacheKey, SystemContent, ToolDefinition,
 };
+use phoenix_time::{Duration, Instant};
 use phoenix_tools::{ToolContext, ToolRegistry};
 use phoenix_workflow::{
     AcceptedDisposition, ClientTurnKey, ConversationAuthority, PreparedTurn, Timestamp,
@@ -32,11 +33,7 @@ use phoenix_workflow::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{
-    path::Path,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{path::Path, sync::Arc};
 
 const CASES: &str = include_str!("../../../../scripts/qa/ember-event-eval/cases.json");
 const EXPECTED: &str = include_str!("../../../../scripts/qa/ember-event-eval/expected.json");
@@ -212,7 +209,7 @@ async fn capture_occurrence(
     };
     let projection = PersistedConversationProjection {
         state: ConvState::Idle,
-        state_updated_at: chrono::Utc::now(),
+        state_updated_at: phoenix_time::utc_now(),
     };
     let obligation = DirectTurnTerminalObligationInput {
         turn_id,
@@ -543,7 +540,8 @@ async fn trial(
         .len();
         budget.calls += 1;
         let call_started = Instant::now();
-        let result = tokio::time::timeout(Duration::from_secs(60), client.complete(&request)).await;
+        let result =
+            phoenix_time::timer::timeout(Duration::from_secs(60), client.complete(&request)).await;
         let response = match result {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {

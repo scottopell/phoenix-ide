@@ -792,7 +792,7 @@ mod tests {
             None,
             None,
             &phoenix_core::domain::sm_state::ConvState::Idle,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap();

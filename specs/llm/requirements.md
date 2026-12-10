@@ -830,6 +830,8 @@ AND SHALL keep any newer token and any other account's credentials eligible for 
 
 WHEN Phoenix dispatches an LLM provider attempt
 THE SYSTEM SHALL capture one absolute total deadline that bounds credential resolution, connection establishment, transport sends and reads, provider activity, transport recovery, fallback, body consumption, and response normalization for that attempt
+AND SHALL measure the deadline on a monotonic clock that includes host suspend
+AND SHALL check for expiration before processing further provider activity after resume
 AND SHALL NOT renew the deadline because of provider events, non-visible generation, keepalives, reconnects, authentication retry, or fallback
 
 WHEN a local connect, frame, or request timeout applies

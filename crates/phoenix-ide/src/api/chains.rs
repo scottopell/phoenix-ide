@@ -509,7 +509,7 @@ mod tests {
         for pair in ids.windows(2) {
             let predecessor_id = pair[0];
             let id = pair[1];
-            let now = chrono::Utc::now().to_rfc3339();
+            let now = phoenix_time::utc_now().to_rfc3339();
             let scope_id = format!("scope-{id}");
             let mut tx = db.pool().begin().await.unwrap();
             sqlx::query("PRAGMA defer_foreign_keys = ON")

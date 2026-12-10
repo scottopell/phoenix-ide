@@ -330,7 +330,9 @@ async fn ember_watch_list_recovery() {
         };
         record["provider_requests"] = json!(index + 1);
         let response =
-            match tokio::time::timeout(Duration::from_secs(60), client.complete(&request)).await {
+            match phoenix_time::timer::timeout(Duration::from_secs(60), client.complete(&request))
+                .await
+            {
                 Ok(Ok(response)) => response,
                 Ok(Err(error)) => {
                     record["termination"] = json!("provider_error");

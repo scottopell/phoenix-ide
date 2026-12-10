@@ -1,6 +1,5 @@
 use std::str::FromStr;
 
-use chrono::Utc;
 use phoenix_core::domain::instance_identity::{
     FederationCredentialVerifier, InstanceId, PeerDisplayName,
 };
@@ -224,7 +223,7 @@ impl Database {
         .fetch_optional(&mut *tx)
         .await?;
         let now = persisted_timestamp(
-            observed_clock_us.unwrap_or_else(|| Utc::now().timestamp_micros()),
+            observed_clock_us.unwrap_or_else(|| phoenix_time::utc_now().timestamp_micros()),
             previous_created_at,
         )?;
         sqlx::query(
@@ -302,7 +301,7 @@ impl Database {
         .fetch_optional(&mut *tx)
         .await?;
         let now = persisted_timestamp(
-            observed_clock_us.unwrap_or_else(|| Utc::now().timestamp_micros()),
+            observed_clock_us.unwrap_or_else(|| phoenix_time::utc_now().timestamp_micros()),
             previous_created_at,
         )?;
         let result = sqlx::query(

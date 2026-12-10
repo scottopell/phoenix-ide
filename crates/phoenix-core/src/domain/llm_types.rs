@@ -475,7 +475,7 @@ struct LlmAttemptIdentity {
     provider: String,
     model: String,
     fallback_transport: LlmTransport,
-    started_at: std::time::Instant,
+    started_at: phoenix_time::Instant,
 }
 
 impl Default for LlmAttemptCapture {
@@ -530,7 +530,7 @@ impl LlmAttemptCapture {
                 provider: provider.to_string(),
                 model: model.to_string(),
                 fallback_transport,
-                started_at: std::time::Instant::now(),
+                started_at: phoenix_time::Instant::now(),
             });
         }
     }

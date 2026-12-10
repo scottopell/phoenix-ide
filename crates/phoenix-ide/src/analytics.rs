@@ -483,7 +483,7 @@ mod tests {
     use serde_json::json;
 
     fn msg(id: &str, seq: i64, content: MessageContent, display_data: Option<Value>) -> Message {
-        msg_in("c", id, seq, Utc::now(), content, display_data)
+        msg_in("c", id, seq, phoenix_time::utc_now(), content, display_data)
     }
 
     fn msg_in(
@@ -560,7 +560,7 @@ mod tests {
                 "parent",
                 "a-parent",
                 1,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 MessageContent::Agent(vec![ContentBlock::ToolUse {
                     id: "reused".to_string(),
                     name: "bash".to_string(),
@@ -572,7 +572,7 @@ mod tests {
                 "parent",
                 "t-parent",
                 2,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 MessageContent::Tool(ToolContent::new("reused", "parent result", false)),
                 Some(json!({ "duration_ms": 11 })),
             ),
@@ -580,7 +580,7 @@ mod tests {
                 "sub",
                 "a-sub",
                 1,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 MessageContent::Agent(vec![ContentBlock::ToolUse {
                     id: "reused".to_string(),
                     name: "bash".to_string(),
@@ -592,7 +592,7 @@ mod tests {
                 "sub",
                 "t-sub",
                 2,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 MessageContent::Tool(ToolContent::new("reused", "sub result", true)),
                 Some(json!({ "duration_ms": 22 })),
             ),
@@ -660,9 +660,9 @@ mod tests {
             parent_conversation_id: None,
             user_initiated: true,
             state: crate::state_machine::ConvState::Idle,
-            state_updated_at: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
+            created_at: phoenix_time::utc_now(),
+            updated_at: phoenix_time::utc_now(),
             archived: false,
             transcript_generation: 1,
             model: Some("mock".to_string()),
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn first_byte_anchor_uses_source_conversation_preceding_message() {
-        let start = Utc::now();
+        let start = phoenix_time::utc_now();
         let anchors = vec![
             UsageAnchorRow {
                 conversation_id: "parent".to_string(),

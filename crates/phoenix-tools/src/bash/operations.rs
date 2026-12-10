@@ -12,9 +12,9 @@
 //! "exactly one operation per call" mutual exclusion structurally
 //! representable rather than runtime-checked.
 
+use phoenix_time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 #[cfg(test)]
 use tokio::io::AsyncReadExt;
 
@@ -744,7 +744,8 @@ async fn run_run_with_identity_probe_mode(
                             .await
                     }
                 };
-                let Ok(Ok(inserted)) = tokio::time::timeout(REGISTRATION_TIMEOUT, commit).await
+                let Ok(Ok(inserted)) =
+                    phoenix_time::timer::timeout(REGISTRATION_TIMEOUT, commit).await
                 else {
                     return settle_unregistered_run(
                         spawned,
@@ -866,7 +867,7 @@ impl LaunchGate {
     async fn release(self) -> Result<(), String> {
         use tokio::io::AsyncWriteExt;
         let mut writer = self.writer;
-        match tokio::time::timeout(LAUNCH_RELEASE_TIMEOUT, async {
+        match phoenix_time::timer::timeout(LAUNCH_RELEASE_TIMEOUT, async {
             writer
                 .write_all(&self.payload)
                 .await
@@ -924,7 +925,7 @@ async fn settle_direct_child(child: &mut tokio::process::Child) -> Option<FinalC
             return None;
         }
     }
-    match tokio::time::timeout(UNREGISTERED_SETTLEMENT_TIMEOUT, child.wait()).await {
+    match phoenix_time::timer::timeout(UNREGISTERED_SETTLEMENT_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => return Some(exit_status_to_cause(status)),
         Ok(Err(error)) => {
             tracing::error!(%error, errno = error.raw_os_error(), "unregistered bash wait failed; no further signal attempted");
@@ -944,7 +945,7 @@ async fn settle_direct_child(child: &mut tokio::process::Child) -> Option<FinalC
     if let Err(error) = child.start_kill() {
         tracing::error!(%error, errno = error.raw_os_error(), "unregistered bash direct-child termination failed");
     }
-    match tokio::time::timeout(DIRECT_CHILD_KILL_TIMEOUT, child.wait()).await {
+    match phoenix_time::timer::timeout(DIRECT_CHILD_KILL_TIMEOUT, child.wait()).await {
         Ok(Ok(status)) => Some(exit_status_to_cause(status)),
         Ok(Err(error)) => {
             tracing::error!(%error, errno = error.raw_os_error(), "unregistered bash reap failed");
@@ -963,7 +964,7 @@ async fn drain_unregistered_readers(
     mut readers: tokio::task::JoinSet<std::io::Result<()>>,
     ring: Arc<tokio::sync::Mutex<RingBuffer>>,
 ) -> bool {
-    let complete = tokio::time::timeout(READER_DRAIN_TIMEOUT, async {
+    let complete = phoenix_time::timer::timeout(READER_DRAIN_TIMEOUT, async {
         let mut complete = true;
         while let Some(result) = readers.join_next().await {
             complete &= matches!(result, Ok(Ok(())));
@@ -1460,7 +1461,7 @@ fn start_io_tasks(
     if let Some(reporter) = progress_reporter.clone() {
         let progress_handle = handle.clone();
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(LIVE_PROGRESS_MIN_INTERVAL);
+            let mut interval = phoenix_time::timer::interval(LIVE_PROGRESS_MIN_INTERVAL);
             interval.tick().await;
             while reporter.is_active() {
                 interval.tick().await;
@@ -1524,7 +1525,7 @@ async fn read_pipe_to_ring<R>(
         // This reuses the existing reader task — no per-handle timer thread.
         let read_result = tokio::select! {
             r = pipe.read(&mut buf) => Some(r),
-            () = tokio::time::sleep(idle_flush) => None,
+            () = phoenix_time::timer::sleep(idle_flush) => None,
         };
         let Some(read_result) = read_result else {
             // Idle timeout: flush a held partial, then keep reading.
@@ -1615,7 +1616,7 @@ impl LiveBashProgressPoller {
     fn spawn(handle: Arc<Handle>, reporter: Arc<LiveBashProgressReporter>) -> Self {
         let task_reporter = reporter.clone();
         let task = tokio::spawn(async move {
-            let mut interval = tokio::time::interval(LIVE_PROGRESS_MIN_INTERVAL);
+            let mut interval = phoenix_time::timer::interval(LIVE_PROGRESS_MIN_INTERVAL);
             interval.tick().await;
             while task_reporter.is_active() {
                 interval.tick().await;
@@ -1678,7 +1679,7 @@ impl LiveBashProgressReporter {
         let prior_output_bytes = self
             .last_emitted_output_bytes
             .load(std::sync::atomic::Ordering::Acquire);
-        let now_ms = std::time::SystemTime::now()
+        let now_ms = phoenix_time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let prior_at = self
@@ -1875,7 +1876,7 @@ async fn drain_then_transition_to_terminal(
         }
         failure
     };
-    let drain_reason = match tokio::time::timeout(READER_DRAIN_TIMEOUT, drain).await {
+    let drain_reason = match phoenix_time::timer::timeout(READER_DRAIN_TIMEOUT, drain).await {
         Ok(reason) => reason,
         Err(_) => Some("reader drain timed out".to_string()),
     };
@@ -1982,7 +1983,7 @@ async fn race_run_response(
             // appropriate response from current state.
             terminal_or_panic_response(&handle, &read_args, true, false, Some(cmd)).await
         }
-        () = tokio::time::sleep(Duration::from_secs(wait_seconds)) => {
+        () = phoenix_time::timer::sleep(Duration::from_secs(wait_seconds)) => {
             background_run_response(&handle, Duration::from_secs(wait_seconds), &read_args, cmd).await
         }
     }
@@ -2043,7 +2044,7 @@ async fn run_wait(
         Ok(()) = exit_rx.changed() => {
             terminal_or_panic_response(&handle, &read_args, false, false, None).await
         }
-        () = tokio::time::sleep(Duration::from_secs(wait_seconds)) => {
+        () = phoenix_time::timer::sleep(Duration::from_secs(wait_seconds)) => {
             still_running_response(&handle, Duration::from_secs(wait_seconds), &read_args, &handle.cmd, BashCommandEcho::Include).await
         }
     };
@@ -2145,7 +2146,7 @@ async fn run_kill(
             )
             .await
         }
-        () = tokio::time::sleep(kill_response_timeout) => {
+        () = phoenix_time::timer::sleep(kill_response_timeout) => {
             // Mark kill_pending_kernel via the foundation helper.
             // The waiter task remains alive — a late exit will eventually
             // demote the handle to tombstoned.
@@ -2797,7 +2798,7 @@ mod tests {
         expected_exit: i32,
     ) -> UnregisteredChild {
         // wait caches the real status and leaves stdout/stderr unread for settlement.
-        let status = tokio::time::timeout(Duration::from_secs(10), child.child.wait())
+        let status = phoenix_time::timer::timeout(Duration::from_secs(10), child.child.wait())
             .await
             .expect("fixture child did not reach its terminal phase")
             .expect("wait for fixture child");
@@ -2814,7 +2815,7 @@ mod tests {
 
     #[cfg(unix)]
     async fn wait_for_fixture_file(path: &std::path::Path) {
-        tokio::time::timeout(Duration::from_secs(10), async {
+        phoenix_time::timer::timeout(Duration::from_secs(10), async {
             while !path.exists() {
                 tokio::task::yield_now().await;
             }
@@ -2840,7 +2841,7 @@ mod tests {
             .await
             .expect("owned native command handle");
         let mut exit_rx = handle.exit_observer();
-        tokio::time::timeout(Duration::from_secs(10), exit_rx.wait_for(Option::is_some))
+        phoenix_time::timer::timeout(Duration::from_secs(10), exit_rx.wait_for(Option::is_some))
             .await
             .expect("native command lifecycle did not settle")
             .expect("native command lifecycle observer closed");
@@ -2918,7 +2919,7 @@ mod tests {
         assert!(!report.has_failures(), "{report:?}");
         std::fs::write(command_release, "").unwrap();
         let mut exit = handle.exit_observer();
-        tokio::time::timeout(Duration::from_secs(10), exit.wait_for(Option::is_some))
+        phoenix_time::timer::timeout(Duration::from_secs(10), exit.wait_for(Option::is_some))
             .await
             .unwrap()
             .unwrap();
@@ -3111,7 +3112,7 @@ mod tests {
         let mut stdin = child.stdin.take().unwrap();
         stdin.write_all(&payload).await.unwrap();
         // test-timing-allow: withhold EOF for a bounded interval to prove a complete payload does not execute during the held-gate window
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(100)).await;
         assert!(
             !pid_file.exists(),
             "complete payload must not execute before EOF"
@@ -3121,7 +3122,7 @@ mod tests {
             "launcher must remain alive behind the gate"
         );
         drop(stdin);
-        let recorded_pid = tokio::time::timeout(Duration::from_secs(3), async {
+        let recorded_pid = phoenix_time::timer::timeout(Duration::from_secs(3), async {
             loop {
                 if let Ok(contents) = std::fs::read_to_string(&pid_file) {
                     if let Ok(pid) = contents.parse::<u32>() {
@@ -3140,7 +3141,7 @@ mod tests {
             "exec must preserve birth identity"
         );
         std::fs::write(marker, "").unwrap();
-        let status = tokio::time::timeout(Duration::from_secs(3), child.wait())
+        let status = phoenix_time::timer::timeout(Duration::from_secs(3), child.wait())
             .await
             .expect("launcher command did not exit")
             .unwrap();
@@ -3240,10 +3241,11 @@ mod tests {
                 .handle_id,
             handle.handle_id
         );
-        let fence = tokio::time::timeout(Duration::from_secs(3), registry.begin_teardown(&scope))
-            .await
-            .expect("registered release failure must settle pending custody")
-            .expect("owner teardown fence");
+        let fence =
+            phoenix_time::timer::timeout(Duration::from_secs(3), registry.begin_teardown(&scope))
+                .await
+                .expect("registered release failure must settle pending custody")
+                .expect("owner teardown fence");
         assert_eq!(
             fence.scope_uncertainty().await,
             Some(crate::bash::registry::BashScopeUncertainty::UnregisteredLaunch)
@@ -3290,7 +3292,7 @@ mod tests {
             SpawnProtocol::Gated,
             |pid| {
                 // test-timing-allow: delay identity observation to verify the native fast command remains correct across delayed process-identity probing
-                std::thread::sleep(Duration::from_millis(75));
+                phoenix_time::sleep_blocking(Duration::from_millis(75));
                 let (observed, record) = rca_probe_record(pid);
                 *probe_record.lock().unwrap() = Some((pid, record));
                 observed.ok()
@@ -3414,7 +3416,7 @@ mod tests {
             Some("unregistered_killed" | "unregistered_exited")
         ));
         assert!(!dir.path().join("side-effect.txt").exists());
-        let fence = tokio::time::timeout(
+        let fence = phoenix_time::timer::timeout(
             Duration::from_secs(3),
             ctx.bash_handle_registry().begin_teardown(&scope),
         )
@@ -3464,7 +3466,7 @@ mod tests {
             SpawnProtocol::Gated,
             |pid| {
                 // test-timing-allow: delay identity observation to verify the native explore command still enforces repository-write denial
-                std::thread::sleep(Duration::from_millis(75));
+                phoenix_time::sleep_blocking(Duration::from_millis(75));
                 observe_process_identity(pid).ok()
             },
         )
@@ -3554,13 +3556,13 @@ mod tests {
             )
             .await
         });
-        tokio::time::timeout(Duration::from_secs(3), launched.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(3), launched.notified())
             .await
             .expect("launch did not reach the registration barrier");
         caller.abort();
         let _ = caller.await;
         drop(held_lock.lock().unwrap().take());
-        tokio::time::timeout(Duration::from_secs(3), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), async {
             while registry.owner_handles(&ctx.work_scope).await.is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -3568,7 +3570,7 @@ mod tests {
         .await
         .expect("caller cancellation lost registration owner");
         std::fs::write(dir.path().join("release"), "").unwrap();
-        tokio::time::timeout(Duration::from_secs(3), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), async {
             while !dir.path().join("finished").exists() {
                 tokio::task::yield_now().await;
             }
@@ -3648,7 +3650,7 @@ mod tests {
             started_at: Instant::now(),
         };
         // Keep the executor runnable: OS child progress must not auto-advance Tokio time.
-        let watchdog = std::time::Instant::now();
+        let watchdog = phoenix_time::Instant::now();
         while !dir.path().join("ready").exists() {
             assert!(
                 watchdog.elapsed() < Duration::from_secs(5),
@@ -3674,10 +3676,10 @@ mod tests {
         // Cross the reader-drain budget while the child is deliberately still live.
         let elapsed = READER_DRAIN_TIMEOUT + Duration::from_millis(1);
         assert!(elapsed < UNREGISTERED_SETTLEMENT_TIMEOUT);
-        tokio::time::advance(elapsed).await;
+        phoenix_time::timer::advance(elapsed).await;
         assert!(!settlement.is_finished());
         release.write_all(b"release\n").await.unwrap();
-        let watchdog = std::time::Instant::now();
+        let watchdog = phoenix_time::Instant::now();
         while !settlement.is_finished() {
             assert!(
                 watchdog.elapsed() < Duration::from_secs(5),
@@ -3705,11 +3707,11 @@ mod tests {
             if let Err(error) = self.0.kill() {
                 eprintln!("RCA child cleanup kill failed: {error}");
             }
-            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let deadline = phoenix_time::Instant::now() + Duration::from_secs(5);
             loop {
                 match self.0.try_wait() {
                     Ok(Some(_)) => return,
-                    Ok(None) if std::time::Instant::now() < deadline => {
+                    Ok(None) if phoenix_time::Instant::now() < deadline => {
                         std::thread::yield_now();
                     }
                     Ok(None) => {
@@ -3760,7 +3762,7 @@ mod tests {
             .expect("release owned child");
 
         let expected_pid = libc::pid_t::try_from(pid).expect("child pid fits pid_t");
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let deadline = phoenix_time::Instant::now() + Duration::from_secs(5);
         loop {
             let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
             // SAFETY: pid is this test's unreaped owned child. WNOWAIT retains it.
@@ -3777,7 +3779,7 @@ mod tests {
                 break;
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                phoenix_time::Instant::now() < deadline,
                 "owned child did not exit"
             );
             std::thread::yield_now();
@@ -3820,7 +3822,7 @@ mod tests {
         let cmd = "printf RCA_LEGACY_SENTINEL; exit 0";
         let mut child = injected_unregistered_child(&ctx, dir.path(), cmd, |_| None);
         let pid = child.child.id().expect("owned legacy child pid");
-        let status = tokio::time::timeout(Duration::from_secs(5), child.child.wait())
+        let status = phoenix_time::timer::timeout(Duration::from_secs(5), child.child.wait())
             .await
             .expect("injected owned child exits before legacy settlement")
             .expect("wait for injected owned child");
@@ -4069,7 +4071,7 @@ mod tests {
             std::fs::read_to_string(dir.path().join("count")).unwrap(),
             "once"
         );
-        let permit = tokio::time::timeout(
+        let permit = phoenix_time::timer::timeout(
             Duration::from_secs(2),
             registry.begin_retirement(&ctx.work_scope),
         )
@@ -4103,7 +4105,7 @@ mod tests {
             .reserve_spawn(&ctx.work_scope)
             .await
             .unwrap();
-        let response = tokio::time::timeout(
+        let response = phoenix_time::timer::timeout(
             Duration::from_secs(2),
             settle_unregistered_run(
                 child,
@@ -4213,7 +4215,7 @@ mod tests {
             Err(BashHandleError::SpawnFenced)
         ));
         drop(future);
-        let permit = tokio::time::timeout(
+        let permit = phoenix_time::timer::timeout(
             Duration::from_secs(3),
             registry.begin_retirement(&ctx.work_scope),
         )
@@ -4366,7 +4368,7 @@ mod tests {
         spawned.sandbox_scratch_dir = Some(scratch.clone());
         let stdout = spawned.child_mut().stdout.take().expect("child stdout");
         let mut ready = String::new();
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             Duration::from_secs(5),
             BufReader::new(stdout).read_line(&mut ready),
         )
@@ -4376,7 +4378,7 @@ mod tests {
         assert_eq!(ready.trim(), "ready");
 
         drop(spawned);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 if !group_has_live_member(pgid).expect("inspect process group") {
                     break;
@@ -4625,7 +4627,7 @@ mod tests {
         }
 
         // Advance past the idle-flush threshold; the select! timer wins.
-        tokio::time::advance(Duration::from_secs(PARTIAL_IDLE_FLUSH_SECONDS + 1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(PARTIAL_IDLE_FLUSH_SECONDS + 1)).await;
         tokio::task::yield_now().await;
 
         {
@@ -5201,7 +5203,7 @@ mod tests {
             .await
         );
         assert!(!handle.state().await.is_terminal());
-        tokio::time::advance(READER_DRAIN_TIMEOUT).await;
+        phoenix_time::timer::advance(READER_DRAIN_TIMEOUT).await;
         waiter.await;
         assert!(handle.state().await.is_terminal());
         assert!(matches!(
@@ -5480,7 +5482,7 @@ mod tests {
         let ready_handle = lookup_handle(&ctx, &handle_id)
             .await
             .expect("lookup handle for readiness");
-        tokio::time::timeout(Duration::from_secs(10), async {
+        phoenix_time::timer::timeout(Duration::from_secs(10), async {
             loop {
                 {
                     let state = ready_handle.state().await;
@@ -5496,7 +5498,7 @@ mod tests {
                         }
                     }
                 }
-                tokio::time::sleep(Duration::from_millis(10)).await;
+                phoenix_time::timer::sleep(Duration::from_millis(10)).await;
             }
         })
         .await

@@ -175,13 +175,13 @@ mod tests {
                 content: MessageContent::user(&queue[0].text),
                 display_data: None,
                 usage_data: None,
-                created_at: chrono::Utc::now(),
+                created_at: phoenix_time::utc_now(),
             };
             db.commit_steering_drain(
                 &attacker,
                 &[message],
                 &ConvState::LlmRequesting { attempt: 1 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -241,7 +241,7 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        let now = Timestamp(chrono::Utc::now().timestamp().try_into().unwrap());
+        let now = Timestamp(phoenix_time::utc_now().timestamp().try_into().unwrap());
         let claim = repository
             .claim_authoritative_turn(&ClaimAuthoritativeTurnInput {
                 turn_id: turn.id,
@@ -261,7 +261,7 @@ mod tests {
                 sequence_id: 3,
                 created_at: now,
                 accepted_state: ConvState::LlmRequesting { attempt: 1 },
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 now,
             })
             .await;

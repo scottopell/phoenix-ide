@@ -13,7 +13,7 @@ fn message(id: &str) -> Message {
         content: MessageContent::user("Original event\n  bytes: λ <>&\n"),
         display_data: None,
         usage_data: None,
-        created_at: chrono::Utc::now(),
+        created_at: phoenix_time::utc_now(),
     }
 }
 
@@ -255,7 +255,7 @@ async fn settling_message_carries_its_question_resolution_on_private_and_shared_
         origin: InputOrigin::SystemGenerated,
         display_data: Some(serde_json::json!({ "hidden": true })),
         usage_data: None,
-        created_at: chrono::Utc::now(),
+        created_at: phoenix_time::utc_now(),
     };
     let request_authority = phoenix_core::domain::sm_state::QuestionRequestAuthority::new();
     db.update_conversation_state(
@@ -279,7 +279,7 @@ async fn settling_message_carries_its_question_resolution_on_private_and_shared_
             },
             outcome: QuestionOutcome::Dismissed,
             state: phoenix_core::domain::sm_state::ConvState::Idle,
-            state_updated_at: chrono::Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             replay_update: None,
             terminal: None,
         })

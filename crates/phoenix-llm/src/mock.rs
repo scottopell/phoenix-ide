@@ -518,7 +518,7 @@ async fn wait_for_stream_gate(port: u16) -> Result<(), LlmError> {
         }
         Ok::<(), std::io::Error>(())
     };
-    tokio::time::timeout(std::time::Duration::from_secs(30), wait)
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(30), wait)
         .await
         .map_err(|_| LlmError::timed_out("mock stream gate was not released".to_string()))?
         .map_err(|error| LlmError::network(format!("mock stream gate failed: {error}")))
@@ -944,14 +944,14 @@ async fn stream_text_with_optional_stall(
             if let Some((after_n, ms)) = stall {
                 if !stall_fired && chunks_sent >= after_n {
                     stall_fired = true;
-                    tokio::time::sleep(std::time::Duration::from_millis(ms)).await;
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(ms)).await;
                 }
             }
             let _ = chunk_tx.send(TokenChunk::Text(buf.clone())).await;
             buf.clear();
             chunks_sent += 1;
             // Small delay between chunks: 15-40ms feels realistic
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(20)).await;
         }
     }
 
@@ -1042,7 +1042,7 @@ impl LlmService for MockLlmService {
         // the default 200ms — useful for exercising the StateBar's
         // pre-first-byte `awaiting LLM response Ns` window.
         let ttft_ms = parse_ttft_ms(request).unwrap_or(200);
-        tokio::time::sleep(std::time::Duration::from_millis(ttft_ms)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(ttft_ms)).await;
 
         // Stream the text portion. `[[stall:after_n,ms]]` inserts a
         // mid-stream sleep after the first `after_n` chunks to drive
@@ -1360,7 +1360,7 @@ mod tests {
             Scenario::PlainText
         ));
         let (chunk_tx, _chunk_rx) = mpsc::channel(256);
-        let response = tokio::time::timeout(
+        let response = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(10),
             MockLlmService.complete_streaming(&request, &chunk_tx),
         )
@@ -1390,7 +1390,7 @@ mod tests {
                 async move { MockLlmService.complete_streaming(&request, &chunk_tx).await },
             );
         let (mut stream, _) =
-            tokio::time::timeout(std::time::Duration::from_secs(5), listener.accept())
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), listener.accept())
                 .await
                 .expect("streaming mock must connect to the gate")
                 .unwrap();
@@ -1399,13 +1399,13 @@ mod tests {
             "connection alone must not release the mock"
         );
         assert!(
-            tokio::time::timeout(std::time::Duration::from_millis(50), chunk_rx.recv())
+            phoenix_time::timer::timeout(std::time::Duration::from_millis(50), chunk_rx.recv())
                 .await
                 .is_err(),
             "streaming began or closed before release"
         );
         stream.write_all(b"R").await.unwrap();
-        tokio::time::timeout(std::time::Duration::from_secs(5), gate)
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(5), gate)
             .await
             .expect("released mock must finish streaming")
             .unwrap()

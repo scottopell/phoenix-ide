@@ -820,7 +820,7 @@ impl Database {
     /// # Errors
     /// Returns an error if the timestamp write fails.
     pub async fn touch_remote_subscription(&self, remote: &RemoteSubscription) -> DbResult<()> {
-        sqlx::query("UPDATE federation_remote_subscriptions SET last_sync_at_us = ?3 WHERE destination_instance_id = ?1 AND subscription_id = ?2").bind(remote.reference.instance_id.to_string()).bind(remote.subscription_id.to_string()).bind(chrono::Utc::now().timestamp_micros()).execute(&self.pool).await?;
+        sqlx::query("UPDATE federation_remote_subscriptions SET last_sync_at_us = ?3 WHERE destination_instance_id = ?1 AND subscription_id = ?2").bind(remote.reference.instance_id.to_string()).bind(remote.subscription_id.to_string()).bind(phoenix_time::utc_now().timestamp_micros()).execute(&self.pool).await?;
         Ok(())
     }
 }

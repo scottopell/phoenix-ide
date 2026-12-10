@@ -21,7 +21,7 @@ use axum::{
     response::IntoResponse,
     Json,
 };
-use chrono::{Duration, Utc};
+use chrono::Duration;
 use phoenix_core::builtin_models::{BuiltinModelId, RetiredModelId};
 use serde::Serialize;
 use std::collections::{BTreeMap, BTreeSet};
@@ -866,7 +866,7 @@ pub async fn usage_overview(State(state): State<AppState>) -> impl IntoResponse 
         }
     };
 
-    let now = Utc::now();
+    let now = phoenix_time::utc_now();
     let ttft_since = (now - Duration::days(TTFT_WINDOW_DAYS - 1)).date_naive();
     let ttft_rows = match state
         .db
@@ -1026,7 +1026,10 @@ pub async fn usage_overview(State(state): State<AppState>) -> impl IntoResponse 
 
     let capacity = match state
         .db
-        .usage_capacity_diagnostics(None, &(Utc::now() - Duration::days(30)).to_rfc3339())
+        .usage_capacity_diagnostics(
+            None,
+            &(phoenix_time::utc_now() - Duration::days(30)).to_rfc3339(),
+        )
         .await
     {
         Ok(rows) => capacity_diagnostics(rows),

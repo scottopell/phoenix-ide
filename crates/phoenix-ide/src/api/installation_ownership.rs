@@ -216,7 +216,7 @@ fn bare_evidence(
 
 #[cfg(target_os = "linux")]
 async fn probe_bare_supervisor(runtime_env: &PhoenixRuntimeEnvironment) -> BareSupervisorEvidence {
-    use tokio::time::{timeout, Duration};
+    use phoenix_time::timer::{timeout, Duration};
 
     let socket_path = runtime_env.phoenix_home().join("run/supervisor.sock");
     match validate_bare_socket(&socket_path) {

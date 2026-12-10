@@ -371,7 +371,7 @@ fn now_for_retry() -> DateTime<Utc> {
             return now;
         }
     }
-    Utc::now()
+    phoenix_time::utc_now()
 }
 
 #[cfg(test)]

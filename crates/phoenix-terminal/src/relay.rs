@@ -890,7 +890,7 @@ mod tests {
         });
 
         // Give the relay a moment to ingest the write, then signal detach.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
         stop_tx.send(StopReason::Detach).unwrap();
 
         let exit = relay.await.unwrap();
@@ -940,7 +940,7 @@ mod tests {
             .await
         });
 
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(20)).await;
         stop_tx.send(StopReason::TearDown).unwrap();
 
         let exit = relay.await.unwrap();
@@ -984,7 +984,7 @@ mod tests {
             .write_all(&full_command("first", "ok\n", Some(0)))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
         stop_tx_1.send(StopReason::Detach).unwrap();
 
         let exit_1 = relay_1.await.unwrap();
@@ -1017,7 +1017,7 @@ mod tests {
             .write_all(&full_command("second", "also ok\n", Some(0)))
             .await
             .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
         stop_tx_2.send(StopReason::Detach).unwrap();
         let exit_2 = relay_2.await.unwrap();
         assert_eq!(exit_2, RelayExit::Stopped(StopReason::Detach));
@@ -1048,7 +1048,7 @@ mod tests {
         stop_tx.send_replace(StopReason::Running);
         let stop_rx = stop_tx.subscribe();
 
-        let exit = tokio::time::timeout(
+        let exit = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(1),
             run_relay(
                 pty_end,

@@ -210,7 +210,7 @@ mod tests {
     #[test]
     fn terminal_commit_preserves_reducer_state_and_uses_obligation_timestamp() {
         let mut state = ConvState::Idle;
-        let proposed_timestamp = Utc::now();
+        let proposed_timestamp = phoenix_time::utc_now();
         let obligation_timestamp = proposed_timestamp + chrono::Duration::seconds(1);
         let mut state_updated_at = proposed_timestamp;
         let mut terminal_fact = TerminalFactDurability::ProcessOnly;

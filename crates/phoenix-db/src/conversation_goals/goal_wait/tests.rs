@@ -150,9 +150,11 @@ async fn unrelated_owner_notification_does_not_satisfy_wait() {
     )
     .await
     .unwrap();
-    assert!(tokio::time::timeout(Duration::from_millis(20), &mut waiter)
-        .await
-        .is_err());
+    assert!(
+        phoenix_time::timer::timeout(Duration::from_millis(20), &mut waiter)
+            .await
+            .is_err()
+    );
 
     db.apply_conversation_goal(
         &create(&owner, "goal-wait-filtered-owner"),

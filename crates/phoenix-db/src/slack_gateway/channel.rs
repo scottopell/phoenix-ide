@@ -39,7 +39,7 @@ impl Database {
         cursor: Option<&str>,
     ) -> DbResult<()> {
         sqlx::query("UPDATE slack_gateway_channel_inboxes SET cursor=?4,scan_in_progress=?5,baseline_complete=MAX(baseline_complete,?6),last_scan_at_unix_micros=CASE WHEN ?6 THEN ?7 ELSE last_scan_at_unix_micros END,last_error=CASE WHEN ?6 THEN NULL ELSE last_error END WHERE workspace=?1 AND owner=?2 AND channel=?3")
-            .bind(workspace).bind(owner).bind(channel).bind(cursor).bind(cursor.is_some()).bind(cursor.is_none()).bind(chrono::Utc::now().timestamp_micros()).execute(self.pool()).await?;
+            .bind(workspace).bind(owner).bind(channel).bind(cursor).bind(cursor.is_some()).bind(cursor.is_none()).bind(phoenix_time::utc_now().timestamp_micros()).execute(self.pool()).await?;
         Ok(())
     }
 

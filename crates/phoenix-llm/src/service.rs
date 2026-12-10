@@ -6,6 +6,7 @@ use super::registry::{RejectionRecovery, RejectionTerminal};
 use super::types::{LlmRequest, LlmResponse};
 use super::{anthropic, openai, LlmAuth, LlmError, LlmService, TokenChunk, CODEX_BACKEND_URL};
 use async_trait::async_trait;
+use phoenix_time::DeadlineClock;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use tokio::sync::{mpsc, Mutex};
@@ -18,23 +19,37 @@ const DEFAULT_LLM_ATTEMPT_DEADLINE: std::time::Duration = std::time::Duration::f
 /// Total lifetime allowed for one provider attempt. The service captures one
 /// absolute instant at dispatch; transport retries and fallback cannot renew it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct LlmAttemptDeadline(std::time::Duration);
+pub struct LlmAttemptDeadline {
+    duration: std::time::Duration,
+    clock: DeadlineClock,
+}
 
 impl LlmAttemptDeadline {
     #[must_use]
     pub const fn new(duration: std::time::Duration) -> Self {
-        Self(duration)
+        Self {
+            duration,
+            clock: DeadlineClock::System,
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn virtual_time(duration: std::time::Duration) -> Self {
+        Self {
+            duration,
+            clock: DeadlineClock::Virtual,
+        }
     }
 
     #[must_use]
     pub const fn duration(self) -> std::time::Duration {
-        self.0
+        self.duration
     }
 }
 
 impl Default for LlmAttemptDeadline {
     fn default() -> Self {
-        Self(DEFAULT_LLM_ATTEMPT_DEADLINE)
+        Self::new(DEFAULT_LLM_ATTEMPT_DEADLINE)
     }
 }
 
@@ -43,20 +58,19 @@ pub(crate) async fn enforce_attempt_deadline<T>(
     request: &LlmRequest,
     operation: impl std::future::Future<Output = Result<T, LlmError>>,
 ) -> Result<T, LlmError> {
-    let started_at = tokio::time::Instant::now();
-    let deadline_at = started_at + policy.duration();
-    if let Ok(result) = tokio::time::timeout_at(deadline_at, operation).await {
-        result
-    } else {
-        if let Some(telemetry) = &request.telemetry {
-            let _ = telemetry
-                .attempt_capture
-                .finalize_timed_out(started_at.elapsed());
+    match policy.clock.timeout(policy.duration(), operation).await {
+        Ok(result) => result,
+        Err(expired) => {
+            if let Some(telemetry) = &request.telemetry {
+                let _ = telemetry
+                    .attempt_capture
+                    .finalize_timed_out(expired.elapsed);
+            }
+            Err(LlmError::timed_out(format!(
+                "LLM provider attempt exceeded its {}s total deadline",
+                policy.duration().as_secs()
+            )))
         }
-        Err(LlmError::timed_out(format!(
-            "LLM provider attempt exceeded its {}s total deadline",
-            policy.duration().as_secs()
-        )))
     }
 }
 
@@ -810,7 +824,7 @@ mod tests {
         let operation = async move {
             loop {
                 // test-timing-allow: paused Tokio time is the deadline behavior under test
-                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                phoenix_time::timer::sleep(std::time::Duration::from_secs(1)).await;
                 progress_capture.publish_progress(crate::ProviderStreamTelemetry {
                     dispatch_to_first_provider_event_ms: Some(1_000),
                     dispatch_to_first_generation_event_ms: Some(1_000),
@@ -831,7 +845,7 @@ mod tests {
             let request = request.clone();
             async move {
                 enforce_attempt_deadline(
-                    LlmAttemptDeadline::new(std::time::Duration::from_secs(10)),
+                    LlmAttemptDeadline::virtual_time(std::time::Duration::from_secs(10)),
                     &request,
                     operation,
                 )
@@ -840,9 +854,9 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(9)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(9)).await;
         assert!(!task.is_finished());
-        tokio::time::advance(std::time::Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(1)).await;
         let error = task.await.unwrap().expect_err("deadline must win");
         assert_eq!(error.kind, crate::LlmErrorKind::TimedOut);
         let metrics = capture.finalized().expect("timeout metric");
@@ -860,17 +874,17 @@ mod tests {
         let fallback_flag = reached_fallback.clone();
         let operation = async move {
             // test-timing-allow: paused Tokio time models the pre-fallback phase
-            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_secs(8)).await;
             fallback_flag.store(true, std::sync::atomic::Ordering::SeqCst);
             // test-timing-allow: paused Tokio time proves fallback cannot renew the deadline
-            tokio::time::sleep(std::time::Duration::from_secs(8)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_secs(8)).await;
             Ok::<(), LlmError>(())
         };
         let task = tokio::spawn({
             let request = request.clone();
             async move {
                 enforce_attempt_deadline(
-                    LlmAttemptDeadline::new(std::time::Duration::from_secs(10)),
+                    LlmAttemptDeadline::virtual_time(std::time::Duration::from_secs(10)),
                     &request,
                     operation,
                 )
@@ -879,11 +893,11 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        tokio::time::advance(std::time::Duration::from_secs(8)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(8)).await;
         tokio::task::yield_now().await;
         assert!(reached_fallback.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!task.is_finished());
-        tokio::time::advance(std::time::Duration::from_secs(2)).await;
+        phoenix_time::timer::advance(std::time::Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
         assert_eq!(
             task.await.unwrap().expect_err("shared deadline").kind,
@@ -903,11 +917,11 @@ mod tests {
         let (request, capture) = request_with_capture();
         begin_test_attempt(&capture, &request);
         let result = enforce_attempt_deadline(
-            LlmAttemptDeadline::new(std::time::Duration::from_secs(10)),
+            LlmAttemptDeadline::virtual_time(std::time::Duration::from_secs(10)),
             &request,
             async {
                 // test-timing-allow: paused Tokio time places success before the deadline
-                tokio::time::sleep(std::time::Duration::from_secs(9)).await;
+                phoenix_time::timer::sleep(std::time::Duration::from_secs(9)).await;
                 Ok::<_, LlmError>(())
             },
         )
@@ -1000,9 +1014,9 @@ mod tests {
             vec![],
             BTreeMap::new(),
         )
-        .with_attempt_deadline(LlmAttemptDeadline::new(std::time::Duration::from_millis(
-            100,
-        )));
+        .with_attempt_deadline(LlmAttemptDeadline::virtual_time(
+            std::time::Duration::from_millis(100),
+        ));
         service.use_codex_backend = true;
         let service: Arc<dyn LlmService> = Arc::new(service);
         let service = crate::LoggingService::new(service, "openai", crate::LlmTransport::HttpSse);
@@ -1310,7 +1324,7 @@ mod tests {
         use axum::{http::StatusCode, routing::post, Router};
         let dir = tempfile::tempdir().unwrap();
         let auth_path = dir.path().join("codex-auth.json");
-        let expires = std::time::SystemTime::now()
+        let expires = phoenix_time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_secs()

@@ -39,7 +39,7 @@ pub(super) async fn tick(
         .await
         .map_err(err)?;
     let retry_at = super::retry_deadline(&state.db, c).await?;
-    let backing_off = retry_at.is_some_and(|at| at > chrono::Utc::now().timestamp_micros());
+    let backing_off = retry_at.is_some_and(|at| at > phoenix_time::utc_now().timestamp_micros());
     let identity = if !needs_slack {
         Err("No Slack operation is required for local reconciliation".into())
     } else if backing_off {
@@ -145,7 +145,7 @@ pub(super) async fn discover_ordered(
     first: QueryKind,
 ) -> Result<(), String> {
     sqlx::query("DELETE FROM slack_gateway_observations WHERE first_observed_at_unix_micros<?1")
-        .bind((chrono::Utc::now() - chrono::Duration::days(7)).timestamp_micros())
+        .bind((phoenix_time::utc_now() - chrono::Duration::days(7)).timestamp_micros())
         .execute(state.db.pool())
         .await
         .map_err(err)?;
@@ -171,8 +171,8 @@ pub(super) async fn discover_ordered(
         false
     };
     let tz: chrono_tz::Tz = c.timezone.parse().map_err(|_| "Unknown timezone")?;
-    let after =
-        (chrono::Utc::now().with_timezone(&tz).date_naive() - chrono::Days::new(4)).to_string();
+    let after = (phoenix_time::utc_now().with_timezone(&tz).date_naive() - chrono::Days::new(4))
+        .to_string();
     let inbox_baseline = if let Some(channel) = &c.inbox_channel {
         state
             .db
@@ -207,7 +207,7 @@ pub(super) async fn discover_ordered(
     let mut done = [false, false, !c.saved_enabled, c.inbox_channel.is_none()];
     let mut failed = [false; 4];
     let mut emoji_error = None;
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(10);
     let refresh_needed: bool = baseline && sqlx::query_scalar::<_,bool>("SELECT EXISTS(SELECT 1 FROM slack_gateway_discovery WHERE workspace=?1 AND owner=?2 AND kind='prefix' AND (cursor IS NOT NULL OR complete=1))")
         .bind(&c.workspace).bind(&c.owner).fetch_one(state.db.pool()).await.map_err(err)?;
     let mut refreshed = false;
@@ -217,7 +217,7 @@ pub(super) async fn discover_ordered(
             && !refreshed
             && (first == QueryKind::Prefix || catchup_taken)
             && slack.can_refresh()
-            && tokio::time::Instant::now() < deadline
+            && phoenix_time::timer::Instant::now() < deadline
         {
             refreshed = true;
             if let Err(e) = refresh_prefix(state, c, slack, &after).await {
@@ -230,7 +230,7 @@ pub(super) async fn discover_ordered(
             if done[index] || failed[index] {
                 continue;
             }
-            if !slack.can_discover() || tokio::time::Instant::now() >= deadline {
+            if !slack.can_discover() || phoenix_time::timer::Instant::now() >= deadline {
                 break;
             }
             let calls_before = slack.pages.load(std::sync::atomic::Ordering::Relaxed);
@@ -296,7 +296,7 @@ pub(super) async fn discover_ordered(
                 && !refreshed
                 && catchup_taken
                 && slack.can_refresh()
-                && tokio::time::Instant::now() < deadline
+                && phoenix_time::timer::Instant::now() < deadline
             {
                 refreshed = true;
                 if let Err(e) = refresh_prefix(state, c, slack, &after).await {
@@ -310,7 +310,7 @@ pub(super) async fn discover_ordered(
                 .zip(failed)
                 .all(|(done, failed)| *done || failed)
             || !slack.can_discover()
-            || tokio::time::Instant::now() >= deadline
+            || phoenix_time::timer::Instant::now() >= deadline
         {
             break;
         }
@@ -1287,7 +1287,7 @@ mod tests {
                 ),
                 instruction: "Investigate this fixture".into(),
                 context: "Quoted fixture source".into(),
-                observed_at_unix_micros: chrono::Utc::now().timestamp_micros(),
+                observed_at_unix_micros: phoenix_time::utc_now().timestamp_micros(),
                 kind: SlackRequestKind::Explicit,
                 trigger_kind: if channel_submissions {
                     phoenix_db::SlackTriggerKind::Inbox
@@ -1305,7 +1305,7 @@ mod tests {
                 .unwrap();
             *ids.lock().unwrap() = vec![request.request_id.clone()];
             admit(&state, &c, &request).await.unwrap();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+            let result = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     let list = state
                         .db
@@ -1413,7 +1413,7 @@ mod tests {
             ..config()
         };
         let wakeup = state.db.clone().slack_gateway_wakeup();
-        tokio::time::timeout(std::time::Duration::from_secs(1), wakeup.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(1), wakeup.notified())
             .await
             .expect("committed reply must wake the gateway through a database clone");
         let mut slack = Slack::new(state.mcp_manager.clone(), &c);
@@ -1435,7 +1435,7 @@ mod tests {
             }
             _ => panic!("delivery wake must not start trigger discovery: {tool}"),
         }));
-        let started = std::time::Instant::now();
+        let started = phoenix_time::Instant::now();
         tick(&state, &c, &slack, Pass::Delivery).await.unwrap();
         assert_eq!(
             state
@@ -1485,7 +1485,7 @@ mod tests {
         };
         let mut slack = Slack::new(state.mcp_manager.clone(), &c);
         slack.fixture = Some(Arc::new(|_, _| Err("fixture source read failed".into())));
-        let seconds = chrono::Utc::now().timestamp();
+        let seconds = phoenix_time::utc_now().timestamp();
         let timestamps = [format!("{seconds}.000001"), format!("{seconds}.000002")];
         let page = Page {
             hits: timestamps

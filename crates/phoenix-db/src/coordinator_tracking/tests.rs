@@ -465,7 +465,7 @@ async fn tracking_observations_survive_continuation_without_rewriting_prefix_or_
     )
     .await;
     input(&db, &source, "Let's take an unrelated detour").await;
-    let now = Utc::now().timestamp_micros();
+    let now = phoenix_time::utc_now().timestamp_micros();
     let prefix = db.get_messages(&source).await.unwrap();
     let first = observation(&db, &source, now).await.unwrap();
     assert!(first.content.to_json()["text"]
@@ -667,7 +667,7 @@ async fn tracking_worst_case_escaped_titles_and_due_cue_fit_complete_context_bou
     .await
     .unwrap();
     input(&db, &source, "A normal turn with old requested work due").await;
-    let message = observation(&db, &source, Utc::now().timestamp_micros())
+    let message = observation(&db, &source, phoenix_time::utc_now().timestamp_micros())
         .await
         .unwrap();
     let text = message.content.to_json()["text"]

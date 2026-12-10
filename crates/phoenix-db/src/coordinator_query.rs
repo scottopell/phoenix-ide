@@ -1,9 +1,9 @@
 use libsqlite3_sys as ffi;
+use phoenix_time::{Duration, Instant};
 use serde::Serialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
-use std::time::{Duration, Instant};
 
 const MAX_ROWS: usize = 200;
 const MAX_BYTES: usize = 64 * 1024;
