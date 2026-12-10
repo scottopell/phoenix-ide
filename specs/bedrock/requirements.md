@@ -888,6 +888,11 @@ WHEN continuation summary is received for the active operation
 THE SYSTEM SHALL atomically store one continuation message and transition to context exhausted state
 AND duplicate or stale results SHALL NOT create another summary or overwrite newer state
 
+WHEN the provider rejects a compaction request with a measured input count above its limit
+THE SYSTEM SHALL use the rejection to replan one smaller submission within that generation attempt if optional history can be removed
+AND SHALL keep the same operation, model, route, frozen input source, full accepted handoff, required instructions, and full output reservation
+AND SHALL surface a recoverable capacity conflict if the input cannot be reduced or the resized request is rejected for capacity again.
+
 WHEN continuation request fails after standard retries
 THE SYSTEM SHALL retain the operation and its retry inputs in a recoverable state
 AND SHALL display the failure and offer an explicit retry for transient failures or revised-input/model recovery for deterministic capacity conflicts
