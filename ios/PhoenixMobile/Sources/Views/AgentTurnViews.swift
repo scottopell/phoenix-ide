@@ -38,6 +38,7 @@ struct AgentTurnRow: View {
                         ToolResultMessageView(content: result.content, toolUse: toolIndex[call.id], displayData: result.display_data)
                     }
                 }
+                .accessibilityElement(children: .contain)
                 .accessibilityIdentifier("transcript.toolChip.opened")
             }
         }
