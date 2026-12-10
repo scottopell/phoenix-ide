@@ -37,6 +37,7 @@ enum TranscriptUnit: Identifiable {
         var units: [TranscriptUnit] = []
         var pending: [Message] = []
         var calls: [(id: String, name: String)] = []
+        var callIDs: Set<String> = []
         func flush() {
             let run = ToolRun(messages: pending, calls: calls)
             if calls.count >= 2, run.isComplete {
@@ -46,13 +47,15 @@ enum TranscriptUnit: Identifiable {
             }
             pending = []
             calls = []
+            callIDs = []
         }
         for message in messages {
             if let uses = toolOnlyCalls(message) {
                 pending.append(message)
                 calls += uses
+                callIDs.formUnion(uses.map(\.id))
             } else if message.message_type == "tool", let id = message.content["tool_use_id"]?.stringValue,
-                      calls.contains(where: { $0.id == id }) {
+                      callIDs.contains(id) {
                 pending.append(message)
             } else {
                 flush()
