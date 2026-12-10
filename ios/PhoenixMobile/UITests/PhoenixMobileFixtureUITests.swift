@@ -1209,6 +1209,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case terminal
         case machineInputs = "machine-inputs"
         case toolRuns = "tool-runs"
+        case agentTurns = "agent-turns"
     }
 }
 

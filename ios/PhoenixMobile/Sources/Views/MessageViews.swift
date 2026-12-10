@@ -210,6 +210,8 @@ struct UserMessageView: View {
 struct AgentMessageView: View {
     let messageID: String
     let content: JSONValue
+    /// The tool calls are drawn by the turn's chips instead (REQ-IOS-030); `think` stays.
+    var hidesToolCalls = false
 
     /// The message's text blocks by their position in the content array.
     private var markdown: [Int: MarkdownContent] {
@@ -259,7 +261,9 @@ struct AgentMessageView: View {
         case "text":
             if let markdown { proseView(markdown) }
         case "tool_use":
-            ToolUseBlockView(block: block)  // dispatches to native renderers
+            if !(hidesToolCalls && block["name"]?.stringValue != "think") {
+                ToolUseBlockView(block: block)  // dispatches to native renderers
+            }
         case "thinking", "redacted_thinking":
             // Deliberately suppressed: interleaved reasoning is rendered via
             // the think tool card, not raw thinking blocks.

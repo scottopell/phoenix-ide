@@ -394,6 +394,9 @@ struct ConversationTranscriptView: View {
                         case .toolRun(let run):
                             ToolRunRow(run: run, toolIndex: toolIndex)
                                 .id(unit.id)
+                        case .agentTurn(let turn):
+                            AgentTurnRow(turn: turn, toolIndex: toolIndex)
+                                .id(unit.id)
                         }
                     }
                     if !streamingText.isEmpty {

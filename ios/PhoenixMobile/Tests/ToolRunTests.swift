@@ -9,6 +9,7 @@ final class ToolRunTests: XCTestCase {
             switch $0 {
             case .message(let message): message.message_type
             case .toolRun(let run): "run\(run.calls.count)"
+            case .agentTurn(let turn): "turn\(turn.calls.count)/\(turn.results.count)"
             }
         }
     }
