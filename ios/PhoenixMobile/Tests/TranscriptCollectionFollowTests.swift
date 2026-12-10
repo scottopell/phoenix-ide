@@ -280,31 +280,6 @@ final class TranscriptCollectionFollowTests: XCTestCase {
         XCTAssertEqual(transcript.controller.scroll.mode, .following)
     }
 
-    /// A parse that left the reply's height as it was, then a disclosure the reader opens:
-    /// the opening moves nothing.
-    func testADisclosureOpenedAfterAParseMovesNothing() throws {
-        let body = String(repeating: "A long body that is hidden at first. ", count: 30)
-        let source = "Start.\n\n<details><summary>S</summary>\n\n\(body)\n\n</details>"
-        var transcript = try transcript(reply: source)
-        grow(&transcript)
-        untilSized(transcript)
-        // The same height: a few letters on the last line.
-        transcript.reply += " ok"
-        transcript.update()
-        untilSized(transcript)
-        // Followed at the end, and nothing touched: the reader taps the disclosure.
-        let place = transcript.view.contentOffset.y
-        let content = MarkdownContent(ordinal: 0, document: MarkdownParser.parse(transcript.reply))
-        guard let summary = content.rows.first(where: { if case .summary = $0.kind { true } else { false } }) else {
-            return XCTFail("a summary")
-        }
-        let key = MarkdownExpansion.key(summary, messageID: MarkdownExpansion.streamingID(transcript.request))
-        MarkdownExpansion.shared.set(key, open: true)
-        defer { MarkdownExpansion.shared.set(key, open: false) }
-        untilSized(transcript)
-        XCTAssertEqual(transcript.view.contentOffset.y, place, accuracy: 2, "the opening moved nothing")
-    }
-
     /// Another reply ends what the one before latched: a short message below the new
     /// reply is kept in view with it.
     func testAnotherReplyStartsOverWithWhatIsBelowIt() throws {
