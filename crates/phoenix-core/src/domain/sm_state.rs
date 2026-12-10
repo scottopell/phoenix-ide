@@ -2397,6 +2397,7 @@ impl TryFrom<ConvState> for ParentState {
 impl TryFrom<ConvState> for SubAgentState {
     type Error = StateConversionError;
 
+    #[allow(clippy::too_many_lines)] // one arm per ConvState variant
     fn try_from(cs: ConvState) -> Result<Self, Self::Error> {
         match cs {
             // Core states
