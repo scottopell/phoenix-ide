@@ -56,6 +56,10 @@ jobs:
         working-directory: ios/PhoenixMobile
     steps:
       - uses: actions/checkout@v6
+        with:
+          # A pull request's merge commit and its parents: the fixture step reads what
+          # the pull request changed.
+          fetch-depth: 2
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -117,21 +121,35 @@ jobs:
             CODE_SIGN_IDENTITY=""
 
       # The capture tests scroll a fixture and screenshot it in each appearance for a
-      # person to look at; they are about a third of this step's time. A pull request
-      # skips them and main runs them all. A pull request carrying the `captures` label
-      # when it is pushed to runs them too.
+      # person to look at; they are about a third of this step's time. Main runs them
+      # all. A pull request runs the ones in the UI test files it changed, and all of
+      # them when it changed what every capture goes through: the shared UI test file,
+      # the fixture harness, the app's root or this workflow.
       - name: Test no-server fixture scheme
         env:
-          SKIP_CAPTURES: ${{ github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'captures') }}
+          ON_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           set -o pipefail
           skip=()
-          if [[ "$SKIP_CAPTURES" == "true" ]]; then
-            while read -r name; do
-              skip+=("-skip-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name")
-            done < <(grep -rhoE 'func test[A-Za-z0-9]*Captur[A-Za-z0-9]*' UITests | sed 's/^func //' | sort -u)
-            [[ ${#skip[@]} -gt 0 ]] || { echo "no capture tests found to skip" >&2; exit 1; }
-            printf 'skipping %s\n' "${skip[@]}"
+          if [[ "$ON_PULL_REQUEST" == "true" ]]; then
+            # HEAD is the merge of the pull request into its base; HEAD^1 is the base.
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            shared='^(ios/PhoenixMobile/UITests/PhoenixMobileFixtureUITests\.swift|ios/PhoenixMobile/Sources/Fixtures/FixtureHarness\.swift|ios/PhoenixMobile/Sources/PhoenixMobileApp\.swift|\.github/workflows/ios\.yml)$'
+            if grep -qE "$shared" <<<"$changed"; then
+              echo "running every capture test: the pull request changed what they share"
+            else
+              found=0
+              while IFS=: read -r file name; do
+                found=1
+                if grep -qxF "ios/PhoenixMobile/$file" <<<"$changed"; then
+                  echo "running $name: $file changed"
+                else
+                  skip+=("-skip-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name")
+                fi
+              done < <(grep -roE 'func test[A-Za-z0-9]*Captur[A-Za-z0-9]*' UITests | sed 's/:func /:/' | sort -u)
+              [[ $found -eq 1 ]] || { echo "no capture tests found" >&2; exit 1; }
+              [[ ${#skip[@]} -eq 0 ]] || printf 'skipping %s\n' "${skip[@]}"
+            fi
           fi
           xcodebuild test \
             -project PhoenixMobile.xcodeproj \
