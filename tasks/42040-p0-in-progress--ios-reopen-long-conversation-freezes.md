@@ -113,3 +113,16 @@ launch-argument open, accessibility switch).
   with VoiceOver or Voice Control. Slice (c) checklist: set the default on when the
   collection transcript is the only one, remove the footer's warning, and remove the
   skip in `testAnOpenedRunClosesAgain`.
+
+## The collection transcript (ADR-370), first numbers
+
+- Seeded-cache watchdog test, same harness, 3 runs each:
+  - new container (`-transcript.container collection`): passes 3 of 3;
+  - main's container at 0abef3468 (test added, transcript view unchanged): fails 3 of 3.
+- An accessibility query builds 15 cells at 51 messages and 15 at 484.
+- Observation, not a fix: with the flag off, main's lazy stack sits inside the
+  container switch (`if TranscriptContainer.usesCollection … else …`). Wrapped like
+  that, it passes the seeded test 3 of 3. This fits the earlier finding that any change
+  to the view's structure or heights moves SwiftUI off the configuration that doesn't
+  converge. Nothing relies on it, and the block is not kept on the flag-off path for a
+  control's sake.

@@ -488,6 +488,15 @@ final class ConversationListStore {
         }
     }
 
+    #if DEBUG
+    /// UI tests: a list cached with these rows, without a server.
+    static func seedForUITesting(_ conversations: [Conversation]) {
+        DiskStore.saveVersioned(
+            Cache(conversations: conversations, transcriptToAggregate: [:], aggregateToCachedTranscript: [:], lastRefreshed: Date()),
+            name: cacheName, version: schemaVersion)
+    }
+    #endif
+
     private func persistCache() {
         guard let lastRefreshed else { return }
         DiskStore.saveVersioned(

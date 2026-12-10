@@ -19,12 +19,14 @@ extension PhoenixMobileFixtureUITests {
         // From inside the transcript, which ends near the screen's middle on a tall phone.
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.45))
-        for step in 1...6 {
-            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .fast, thenHoldForDuration: 0)
-            pause(0.6)
+        // Half a fast drag at a time, held so that it does not fling: every row is on screen
+        // at one of the checks, which only rows in view answer.
+        for step in 1...12 {
+            start.press(forDuration: 0.05, thenDragTo: end, withVelocity: .slow, thenHoldForDuration: 0.2)
+            pause(0.4)
             seen.formUnion(expected.filter { element($0).exists })
             seenNoCode = seenNoCode || noCode.exists
-            attachScreenshotInEachAppearance(named: "fixture-terminal-up\(step)")
+            if step.isMultiple(of: 2) { attachScreenshotInEachAppearance(named: "fixture-terminal-up\(step / 2)") }
         }
         XCTAssertEqual(Set(expected).subtracting(seen), [], "each kind of card is shown")
         XCTAssertTrue(seenNoCode, "a result without an exit code says so, not exited 0")

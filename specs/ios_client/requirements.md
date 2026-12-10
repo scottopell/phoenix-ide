@@ -1542,3 +1542,17 @@ THE SYSTEM SHALL open the run
 
 THE SYSTEM SHALL NOT collapse agent prose, user messages, or machine-made inputs as part
 of a run, and SHALL NOT discard any call or result
+
+### REQ-IOS-031: The Transcript Stays Responsive to Assistive Technology
+
+WHEN an assistive client, such as VoiceOver, Voice Control or a UI test, asks for the
+transcript's elements
+THE SYSTEM SHALL build elements for the rows in or near the view only, as many for a
+conversation of hundreds of messages as for one of a page
+AND keep the main thread responding while it answers
+
+WHEN a conversation opens from what the device keeps
+THE SYSTEM SHALL show its end without a pause of the main thread longer than 100 ms
+once the rows' text has been drawn once in the app
+
+Each row's text SHALL reach assistive clients as text, as it is drawn.
