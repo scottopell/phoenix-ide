@@ -12,12 +12,14 @@ enum CompactToolActivity {
 enum TranscriptUnit: Identifiable {
     case message(Message)
     case toolRun(ToolRun)
+    case agentTurn(AgentTurn)
 
     /// The first message's: what a jump to any of its messages scrolls to.
     var id: String {
         switch self {
         case .message(let message): message.message_id
         case .toolRun(let run): run.id
+        case .agentTurn(let turn): turn.agent.message_id
         }
     }
 
@@ -25,6 +27,7 @@ enum TranscriptUnit: Identifiable {
         switch self {
         case .message(let message): message.message_id == messageID
         case .toolRun(let run): run.messages.contains { $0.message_id == messageID }
+        case .agentTurn(let turn): turn.agent.message_id == messageID || turn.results.values.contains { $0.message_id == messageID }
         }
     }
 
@@ -47,19 +50,33 @@ enum TranscriptUnit: Identifiable {
             pending = []
             calls = []
         }
+        var turn: AgentTurn?
+        func closeTurn() {
+            if let open = turn { units.append(.agentTurn(open)) }
+            turn = nil
+        }
         for message in messages {
-            if let uses = toolOnlyCalls(message) {
+            let resultID = message.message_type == "tool" ? message.content["tool_use_id"]?.stringValue : nil
+            if let id = resultID, turn?.calls.contains(where: { $0.id == id }) == true {
+                turn?.results[id] = message
+            } else if let uses = toolOnlyCalls(message) {
+                closeTurn()
                 pending.append(message)
                 calls += uses
-            } else if message.message_type == "tool", let id = message.content["tool_use_id"]?.stringValue,
-                      calls.contains(where: { $0.id == id }) {
+            } else if let id = resultID, calls.contains(where: { $0.id == id }) {
                 pending.append(message)
+            } else if let started = AgentTurn(message) {
+                flush()
+                closeTurn()
+                turn = started
             } else {
                 flush()
+                closeTurn()
                 units.append(.message(message))
             }
         }
         flush()
+        closeTurn()
         return units
     }
 
@@ -74,6 +91,50 @@ enum TranscriptUnit: Identifiable {
             calls.append((id, name))
         }
         return calls
+    }
+}
+
+/// How a call ended, from its result: under way while it has none or a bash command is
+/// still running; failed when the result is marked an error or a bash command exited
+/// non-zero or was killed, which the server returns without the mark (`BashResult.isFailure`).
+enum ToolOutcome: Equatable {
+    case underWay
+    case done
+    case failed
+
+    init(name: String, result: Message?) {
+        guard let result else { self = .underWay; return }
+        let bash = name == "bash" ? result.content["content"]?.stringValue.flatMap { BashResult(resultText: $0) } : nil
+        if bash?.isInFlight == true { self = .underWay; return }
+        let marked = result.content["is_error"]?.boolValue
+            ?? (result.content["error"] != nil && result.content["error"] != .null)
+        self = marked || (bash?.isFailure ?? false) ? .failed : .done
+    }
+}
+
+/// An agent message with prose and tool calls, and the calls' results.
+struct AgentTurn {
+    let agent: Message
+    let calls: [(id: String, name: String, block: JSONValue)]
+    var results: [String: Message] = [:]
+
+    /// An agent message with text and at least one tool call other than `think`.
+    init?(_ message: Message) {
+        guard message.message_type == "agent", let blocks = message.content.arrayValue,
+              blocks.contains(where: { $0["type"]?.stringValue == "text" && !($0["text"]?.stringValue ?? "").isEmpty })
+        else { return nil }
+        let calls = blocks.compactMap { block -> (id: String, name: String, block: JSONValue)? in
+            guard block["type"]?.stringValue == "tool_use", let name = block["name"]?.stringValue, name != "think",
+                  let id = block["id"]?.stringValue else { return nil }
+            return (id, name, block)
+        }
+        guard !calls.isEmpty else { return nil }
+        agent = message
+        self.calls = calls
+    }
+
+    func outcome(_ callID: String) -> ToolOutcome {
+        ToolOutcome(name: calls.first { $0.id == callID }?.name ?? "", result: results[callID])
     }
 }
 
@@ -95,27 +156,12 @@ struct ToolRun {
     /// Every call has its result, and no bash command is still running.
     var isComplete: Bool {
         let results = results
-        return calls.allSatisfy { call in
-            guard let result = results[call.id] else { return false }
-            return !(bash(call, result)?.isInFlight ?? false)
-        }
+        return calls.allSatisfy { ToolOutcome(name: $0.name, result: results[$0.id]) != .underWay }
     }
 
-    /// Results marked as errors, and bash commands that exited non-zero or were killed,
-    /// which the server returns without the error mark (`BashResult.isFailure`).
     var failed: Int {
         let results = results
-        return calls.filter { call in
-            guard let result = results[call.id] else { return false }
-            let marked = result.content["is_error"]?.boolValue
-                ?? (result.content["error"] != nil && result.content["error"] != .null)
-            return marked || (bash(call, result)?.isFailure ?? false)
-        }.count
-    }
-
-    private func bash(_ call: (id: String, name: String), _ result: Message) -> BashResult? {
-        guard call.name == "bash", let text = result.content["content"]?.stringValue else { return nil }
-        return BashResult(resultText: text)
+        return calls.filter { ToolOutcome(name: $0.name, result: results[$0.id]) == .failed }.count
     }
 
     /// "6 tool calls".

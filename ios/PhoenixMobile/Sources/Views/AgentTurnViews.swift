@@ -1,0 +1,234 @@
+import SwiftUI
+
+/// Which call of a turn the reader opened: one at a time per turn, kept outside the rows so a
+/// recycled row keeps it.
+@MainActor @Observable
+final class ToolChipSelection {
+    static let shared = ToolChipSelection()
+    private var selected: [String: String] = [:]
+
+    func selected(in turn: String) -> String? { selected[turn] }
+
+    func toggle(_ call: String, in turn: String) {
+        selected[turn] = selected[turn] == call ? nil : call
+    }
+}
+
+/// An agent message with prose and tool calls (REQ-IOS-030): its prose, then a chip for each
+/// call; a chip opens that call's card and result in place.
+struct AgentTurnRow: View {
+    let turn: AgentTurn
+    let toolIndex: [String: ToolUseRef]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private var selection: String? { ToolChipSelection.shared.selected(in: turn.agent.message_id) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            AgentMessageView(messageID: turn.agent.message_id, content: turn.agent.content, hidesToolCalls: true)
+            ChipFlow(spacing: 6) {
+                ForEach(turn.calls, id: \.id) { call in
+                    chip(call)
+                }
+            }
+            if let selection, let call = turn.calls.first(where: { $0.id == selection }) {
+                VStack(alignment: .leading, spacing: 6) {
+                    ToolUseBlockView(block: call.block)
+                    if let result = turn.results[call.id] {
+                        ToolResultMessageView(content: result.content, toolUse: toolIndex[call.id], displayData: result.display_data)
+                    }
+                }
+                .accessibilityIdentifier("transcript.toolChip.opened")
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func chip(_ call: (id: String, name: String, block: JSONValue)) -> some View {
+        let open = selection == call.id
+        let toggle = {
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
+                ToolChipSelection.shared.toggle(call.id, in: turn.agent.message_id)
+            }
+        }
+        if call.name == "bash" {
+            BashChip(block: call.block, result: turn.results[call.id], outcome: turn.outcome(call.id), open: open, action: toggle)
+        } else {
+            ToolChip(name: call.name, summary: ToolChip.summary(call.block["input"]), outcome: turn.outcome(call.id), open: open, action: toggle)
+        }
+    }
+}
+
+/// A call as one small chip: its tool, what it was given, and how it ended.
+struct ToolChip: View {
+    let name: String
+    let summary: String
+    let outcome: ToolOutcome
+    let open: Bool
+    let action: () -> Void
+
+    /// What distinguishes one call from another: a path, a command, a pattern, else the
+    /// first plain value, on one line.
+    static func summary(_ input: JSONValue?) -> String {
+        guard let input else { return "" }
+        for key in ["path", "file_path", "cmd", "command", "pattern", "query", "url"] {
+            if let value = input[key]?.stringValue, !value.isEmpty { return MachineInput.oneLine(value, max: 40) }
+        }
+        if case .object(let fields) = input {
+            for key in fields.keys.sorted() {
+                if let value = fields[key]?.stringValue, !value.isEmpty { return MachineInput.oneLine(value, max: 40) }
+            }
+        }
+        return ""
+    }
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 4) {
+                OutcomeMark(outcome: outcome)
+                Text(name).font(.caption.weight(.semibold))
+                if !summary.isEmpty {
+                    Text(summary).font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                }
+            }
+            .padding(.horizontal, 10)
+            .frame(minHeight: 44)
+            .background(open ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12), in: Capsule())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel([name, summary, outcome.spoken].filter { !$0.isEmpty }.joined(separator: ", "))
+        .accessibilityValue(open ? "Opened" : "")
+        .accessibilityAddTraits(open ? .isSelected : [])
+        .accessibilityIdentifier("transcript.toolChip")
+    }
+}
+
+/// A bash call as a wide chip: its command, how it ended and how long it took, and the last
+/// lines of its output.
+struct BashChip: View {
+    let block: JSONValue
+    let result: Message?
+    let outcome: ToolOutcome
+    let open: Bool
+    let action: () -> Void
+
+    static let tailLines = 3
+
+    private var bash: BashResult? { result?.content["content"]?.stringValue.flatMap { BashResult(resultText: $0) } }
+
+    private var command: String {
+        let input = block["input"]
+        let request = input?["request"] ?? input
+        return block["display"]?.stringValue ?? request?["cmd"]?.stringValue ?? ""
+    }
+
+    var status: String {
+        switch outcome {
+        case .underWay: return "running"
+        case .failed:
+            if let code = bash?.exitCode { return "exited \(code)" }
+            if bash?.status == "killed" || bash?.finalCause == "killed" { return "killed" }
+            return "failed"
+        case .done:
+            if let code = bash?.exitCode { return "exited \(code)" }
+            return "done"
+        }
+    }
+
+    var duration: String? {
+        guard let ms = bash?.durationMs else { return nil }
+        return ms < 1_000 ? "\(Int(ms)) ms" : String(format: "%.1f s", ms / 1_000)
+    }
+
+    var tail: [Substring] {
+        guard let text = bash?.outputText ?? result?.content["content"]?.stringValue else { return [] }
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let trimmed = lines.reversed().drop { $0.allSatisfy(\.isWhitespace) }.reversed()
+        return Array(trimmed.suffix(Self.tailLines))
+    }
+
+    var body: some View {
+        Button(action: action) {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    OutcomeMark(outcome: outcome)
+                    Text("$ \(command)").font(.caption.monospaced()).lineLimit(1).truncationMode(.middle)
+                    Spacer(minLength: 6)
+                    Text([status, duration].compactMap { $0 }.joined(separator: " · "))
+                        .font(.caption2)
+                        .foregroundStyle(outcome == .failed ? .red : .secondary)
+                }
+                ForEach(Array(tail.enumerated()), id: \.offset) { _, line in
+                    Text(String(line)).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(1)
+                }
+            }
+            .padding(8)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .background(open ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(["bash", command, [status, duration].compactMap { $0 }.joined(separator: ", ")].joined(separator: ", "))
+        .accessibilityValue(open ? "Opened" : "")
+        .accessibilityAddTraits(open ? .isSelected : [])
+        .accessibilityIdentifier("transcript.bashChip")
+    }
+}
+
+/// Done, failed or under way, as a small mark.
+struct OutcomeMark: View {
+    let outcome: ToolOutcome
+
+    var body: some View {
+        switch outcome {
+        case .done: Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+        case .failed: Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
+        case .underWay: ProgressView().controlSize(.mini)
+        }
+    }
+}
+
+extension ToolOutcome {
+    var spoken: String {
+        switch self {
+        case .done: "done"
+        case .failed: "failed"
+        case .underWay: "under way"
+        }
+    }
+}
+
+/// Chips left to right, wrapping onto the next line; a chip wider than the line takes the line.
+struct ChipFlow: Layout {
+    var spacing: CGFloat = 6
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? .infinity
+        return place(subviews, width: width).size
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        for (subview, frame) in zip(subviews, place(subviews, width: bounds.width).frames) {
+            subview.place(at: CGPoint(x: bounds.minX + frame.minX, y: bounds.minY + frame.minY),
+                          proposal: ProposedViewSize(frame.size))
+        }
+    }
+
+    private func place(_ subviews: Subviews, width: CGFloat) -> (frames: [CGRect], size: CGSize) {
+        var frames: [CGRect] = []
+        var x: CGFloat = 0, y: CGFloat = 0, line: CGFloat = 0, widest: CGFloat = 0
+        for subview in subviews {
+            var size = subview.sizeThatFits(ProposedViewSize(width: width, height: nil))
+            size.width = min(size.width, width)
+            if x > 0, x + size.width > width {
+                x = 0
+                y += line + spacing
+                line = 0
+            }
+            frames.append(CGRect(origin: CGPoint(x: x, y: y), size: size))
+            x += size.width + spacing
+            line = max(line, size.height)
+            widest = max(widest, x - spacing)
+        }
+        return (frames, CGSize(width: width.isFinite ? width : widest, height: y + line))
+    }
+}
