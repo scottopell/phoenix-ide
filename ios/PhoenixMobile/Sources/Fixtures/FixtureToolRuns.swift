@@ -58,19 +58,19 @@ extension FixtureScenario {
         }
         add("user", .object(["text": .string("Why does the nightly sync drop drafts? Find it and fix it.")]), origin: .userApi)
         prose("I'll read the sync code first, then the draft store.")
-        call("r1", "bash", .object(["command": .string("rg -n replaceAll Sources")]), result: "Sources/Sync/NightlySync.swift:44: DraftStore.replaceAll(with: drafts)")
+        call("r1", "bash", .object(["cmd": .string("rg -n replaceAll Sources")]), result: "Sources/Sync/NightlySync.swift:44: DraftStore.replaceAll(with: drafts)")
         call("r2", "read_file", .object(["path": .string("Sources/Sync/NightlySync.swift")]), result: "40\tfunc run() async throws {\n41\t  let drafts = try await api.drafts()\n44\t  DraftStore.replaceAll(with: drafts)")
         call("r3", "read_file", .object(["path": .string("Sources/Store/DraftStore.swift")]), result: "88\tstatic func replaceAll(with drafts: [Draft]) {\n89\t  deleteAll()")
-        call("r4", "bash", .object(["command": .string("rg -n updated_at Sources/Store")]), result: "Sources/Store/DraftStore.swift:97: if remote.updated_at > lastSync {")
-        call("r5", "bash", .object(["command": .string("swift test --filter DraftStoreTests")]), result: "error: no such module 'XCTest'", error: true)
-        call("r6", "bash", .object(["command": .string("xcodebuild test -scheme App -only-testing:AppTests/DraftStoreTests")]), result: "** TEST SUCCEEDED **")
+        call("r4", "bash", .object(["cmd": .string("rg -n updated_at Sources/Store")]), result: "Sources/Store/DraftStore.swift:97: if remote.updated_at > lastSync {")
+        call("r5", "bash", .object(["cmd": .string("swift test --filter DraftStoreTests")]), result: "error: no such module 'XCTest'", error: true)
+        call("r6", "bash", .object(["cmd": .string("xcodebuild test -scheme App -only-testing:AppTests/DraftStoreTests")]), result: "** TEST SUCCEEDED **")
         call("r7", "read_file", .object(["path": .string("Tests/DraftStoreTests.swift")]), result: "12\tfunc testReplaceAllWithAnEmptyStore() {")
         prose("Found it: `replaceAll` deletes every local draft before writing the server's copies, so a draft edited offline is lost. I'll merge by edit time instead.")
         call("r8", "patch", .object(["path": .string("Sources/Store/DraftStore.swift")]), result: "Applied 1 patch to Sources/Store/DraftStore.swift")
-        call("r9", "bash", .object(["command": .string("xcodebuild test -scheme App -only-testing:AppTests/DraftStoreTests")]), result: "** TEST SUCCEEDED **")
+        call("r9", "bash", .object(["cmd": .string("xcodebuild test -scheme App -only-testing:AppTests/DraftStoreTests")]), result: "** TEST SUCCEEDED **")
         prose("The merge keeps the later edit. Now the tests for the cases that were missing.")
         call("r10", "patch", .object(["path": .string("Tests/DraftStoreTests.swift")]), result: "Applied 1 patch to Tests/DraftStoreTests.swift")
-        call("r11", "bash", .object(["command": .string("xcodebuild test -scheme App")]), result: nil)
+        call("r11", "bash", .object(["cmd": .string("xcodebuild test -scheme App")]), result: nil)
         return messages
     }
 }
