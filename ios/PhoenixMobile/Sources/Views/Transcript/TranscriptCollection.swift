@@ -68,7 +68,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private(set) var rowsConfigured: Set<TranscriptRow> = []
     /// Heights reported that changed what was known.
     private(set) var heightsChanged = 0
-    /// Hosting controllers the cells made: one per cell, not per row.
+    /// Hosting controllers the cells made.
     var hostingsMade = 0
     /// The rows a height is kept for.
     var rowsWithHeights: Set<TranscriptRow> { Set(heights.keys) }
@@ -367,6 +367,7 @@ private struct StreamingReplyRow: View {
 /// A cell whose row is drawn by a hosting controller, a child of the transcript's (ADR-370).
 final class TranscriptHostingCell: UICollectionViewCell {
     private var hosting: UIHostingController<AnyView>?
+    private var hostedRow: TranscriptRow?
     /// The row's height as last sized at this width, if it still holds.
     var knownHeight: () -> CGFloat? = { nil }
 
@@ -381,20 +382,23 @@ final class TranscriptHostingCell: UICollectionViewCell {
         return fitted
     }
 
-    /// The cell keeps its hosting controller for every row it draws. Another row is drawn
-    /// with its own identity (`.id(row)`), so nothing of the row before, its views, its
-    /// elements or a selection, comes with it; what a reader opened is kept by the
-    /// transcript (`TranscriptRowState`), and rows hold no view state of their own.
+    /// The same row is drawn again in place; another row gets a hosting controller of its
+    /// own, so that nothing of the row before, its elements or a selection, comes with it.
     func host(_ row: TranscriptRow, _ view: AnyView, in parent: UIViewController) {
-        let identified = AnyView(view.id(row))
-        if let hosting {
-            hosting.rootView = identified
+        if let hosting, hostedRow == row {
+            hosting.rootView = view
             return
         }
+        if let old = hosting {
+            old.willMove(toParent: nil)
+            old.view.removeFromSuperview()
+            old.removeFromParent()
+        }
+        hostedRow = row
         #if DEBUG
         (parent as? TranscriptCollectionController)?.hostingsMade += 1
         #endif
-        let hosting = UIHostingController(rootView: identified)
+        let hosting = UIHostingController(rootView: view)
         hosting.safeAreaRegions = []
         hosting.view.backgroundColor = .clear
         hosting.view.frame = contentView.bounds
