@@ -70,9 +70,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// Since the last placement: the reply's text grew it, or something arrived.
     private var replyGrew = false
     private var arrivedPending = false
-    /// The reply's parse drawn when the view was last placed, or the reader let go: the
-    /// reply grew by its own text when a later parse is drawn.
-    private var replyParses = 0
+    /// In one update of the reply's cell: the bubble said it grew by its text, and the
+    /// row's height grew. Both together are the reply's growth.
+    private var replyTextGrew = false
+    private var replyHeightGrew = false
+    /// The end asked for is kept until the content's height settles.
+    private var explicitContent: CGFloat = -1
     /// The text size changed: rows are sized again over the next passes, and what is
     /// followed is placed after each until the content's height settles.
     private var restyled = false
@@ -159,6 +162,11 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             view.dequeueConfiguredReusableCell(using: registration, for: path, item: row)
         }
         follow.showNew = { [weak self] in self?.showNewMessages() }
+        streaming.grewByText = { [weak self] in
+            guard let self else { return }
+            self.replyTextGrew = true
+            self.pairReplyGrowth()
+        }
         // Rows are as tall as their text: at another text size, each is sized again, and
         // what is followed is kept in view.
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in
@@ -192,7 +200,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         let textBefore = streaming.text
         let replyBefore = !textBefore.isEmpty
-        let replyEnded = replyBefore && streamingText.isEmpty
+        // Another reply, with or without an empty one between: what this reply latched ends.
+        let anotherReply = streaming.requestId != nil && streamingRequestId != nil && streamingRequestId != streaming.requestId
+        let replyEnded = (replyBefore && streamingText.isEmpty) || anotherReply
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
@@ -382,9 +392,18 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func took(_ row: TranscriptRow, _ height: CGFloat) {
         let known = heights[row]
         heights[row] = height
-        if row == .streaming, let known, height > known + 0.5, streaming.stream.parseCount > replyParses {
-            replyGrew = true
+        if row == .streaming, let known, height > known + 0.5 {
+            replyHeightGrew = true
+            pairReplyGrowth()
         }
+    }
+
+    private func pairReplyGrowth() {
+        guard replyTextGrew, replyHeightGrew else { return }
+        replyTextGrew = false
+        replyHeightGrew = false
+        replyGrew = true
+        collectionView.setNeedsLayout()
     }
 
     /// After a change of rows or size: the end while opening or asked for; else, while
@@ -452,9 +471,16 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// what is followed, when the reply grew, something arrived or the view changed size.
     private func placeAfterLayout() {
         guard !rows.isEmpty, collectionView.bounds.height > 0 else { return }
+        defer {
+            // A growth not paired within this update of the cell is not the reply's.
+            replyTextGrew = false
+            replyHeightGrew = false
+        }
         if explicitEnd {
-            explicitEnd = false
             showEnd()
+            let content = layout.collectionViewContentSize.height
+            if abs(content - explicitContent) < 0.5 { explicitEnd = false }
+            explicitContent = content
             return
         }
         if opening {
@@ -497,10 +523,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         placedAtTarget = true
     }
 
-    /// What the view was placed for: the reply's parse as drawn, and the view's size.
+    /// What the view was placed for: the view's size.
     private func placed() {
         placedBounds = collectionView.bounds.size
-        replyParses = streaming.stream.parseCount
     }
 
     private func showEnd() {
@@ -526,12 +551,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         opening = false
         offer(false)
         explicitEnd = true
+        explicitContent = -1
         collectionView.setNeedsLayout()
     }
 
     /// "New messages": the end, followed from here.
     private func showNewMessages() {
         showEndFromHere()
+        sizeTheEnd()
         collectionView.layoutIfNeeded()
         placeAfterLayout()
     }
@@ -562,7 +589,11 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
         guard movedByReader else { return }
         let offset = scrollView.contentOffset.y
-        if scroll.mode == .following,
+        // Pulled past either end: the bounce back is not the reader's.
+        let top = -scrollView.adjustedContentInset.top
+        let bottom = max(top, scrollView.contentSize.height + scrollView.adjustedContentInset.bottom - scrollView.bounds.height)
+        let beyond = offset < top - 0.5 || offset > bottom + 0.5
+        if scroll.mode == .following, !beyond,
            TranscriptScroll.leavesTail(from: gestureOffset, to: offset, targetBelow: targetBelow) {
             scroll.apply(.readerLeftTail)
         }
@@ -679,13 +710,18 @@ final class StreamingReply {
     var requestId: String?
     /// Its parse, kept with it.
     @ObservationIgnored let stream = MarkdownStream()
+    /// The bubble grew by a parse of its text, by the bubble's own rule (not a disclosure
+    /// the reader opened in it).
+    @ObservationIgnored var grewByText: () -> Void = {}
 }
 
 private struct StreamingReplyRow: View {
     let reply: StreamingReply
 
     var body: some View {
-        StreamingBubble(text: reply.text, requestID: reply.requestId, stream: reply.stream)
+        StreamingBubble(
+            text: reply.text, requestID: reply.requestId, stream: reply.stream,
+            target: { _ in .end }, follow: { [reply] _ in reply.grewByText() })
     }
 }
 
