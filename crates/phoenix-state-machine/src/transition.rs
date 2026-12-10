@@ -4139,9 +4139,15 @@ pub fn transition_sub_agent(
         // ============================================================
         // Terminal state absorption (Completed / Failed)
         // ============================================================
+        // A first request and a request resumed after credential recovery both
+        // start the child's own turn at attempt 1 and dispatch only the request.
         (
             SubAgentState::Core(CoreState::Idle),
             SubAgentEvent::SubAgent(SubAgentOnlyEvent::PersistedBootstrap),
+        )
+        | (
+            SubAgentState::AwaitingRecovery { .. },
+            SubAgentEvent::SubAgent(SubAgentOnlyEvent::CredentialBecameAvailable),
         ) => Ok(
             SubAgentTransitionResult::new(SubAgentState::Core(CoreState::LlmRequesting {
                 attempt: 1,
@@ -4377,18 +4383,6 @@ pub fn transition_sub_agent(
             })
             .with_effect(Effect::PersistState)
             .with_effect(Effect::notify_state_change()),
-        ),
-
-        (
-            SubAgentState::AwaitingRecovery { .. },
-            SubAgentEvent::SubAgent(SubAgentOnlyEvent::CredentialBecameAvailable),
-        ) => Ok(
-            SubAgentTransitionResult::new(SubAgentState::Core(CoreState::LlmRequesting {
-                attempt: 1,
-            }))
-            .with_effect(Effect::PersistState)
-            .with_effect(Effect::notify_state_change())
-            .with_effect(Effect::RequestLlm),
         ),
 
         (
@@ -4748,11 +4742,12 @@ fn describe_wait_bound(bound: std::time::Duration) -> String {
     if bound.subsec_nanos() != 0 {
         return format!("{} ms", bound.as_millis());
     }
-    if secs >= 60 && secs.is_multiple_of(60) {
-        let minutes = secs / 60;
-        return format!("{minutes} {}", plural(minutes as u32, "minute", "minutes"));
-    }
-    format!("{secs} {}", plural(secs as u32, "second", "seconds"))
+    let (count, singular, plural) = if secs >= 60 && secs.is_multiple_of(60) {
+        (secs / 60, "minute", "minutes")
+    } else {
+        (secs, "second", "seconds")
+    };
+    format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
 fn sub_agent_budget_exhausted(report: Option<String>) -> (SubAgentState, SubAgentOutcome) {
@@ -9531,9 +9526,12 @@ mod tests {
         }
 
         fn notified(result: &TransitionResult) -> Option<&SubAgentOutcome> {
-            result.effects.iter().find_map(|effect| match effect {
-                Effect::NotifyParent { outcome } => Some(outcome),
-                _ => None,
+            result.effects.iter().find_map(|effect| {
+                if let Effect::NotifyParent { outcome } = effect {
+                    Some(outcome)
+                } else {
+                    None
+                }
             })
         }
 
@@ -9594,7 +9592,7 @@ mod tests {
             assert!(
                 result.effects.iter().all(|e| matches!(
                     e,
-                    Effect::RequestLlm | Effect::PersistState | Effect::NotifyStateChange { .. }
+                    Effect::RequestLlm | Effect::PersistState | Effect::NotifyStateChange
                 )),
                 "no tool or history effect on resume: {:?}",
                 result.effects

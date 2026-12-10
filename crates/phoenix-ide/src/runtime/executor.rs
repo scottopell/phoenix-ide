@@ -647,9 +647,9 @@ const DEFAULT_SUBAGENT_TIMEOUT: Duration = Duration::from_mins(20);
 /// How long a sub-agent waits in `AwaitingRecovery` for its credential source to
 /// finish recovering before it fails with a timeout. Shorter than the helper's
 /// own run deadline so the child reports its own bounded wait first.
-pub(crate) const SUB_AGENT_CREDENTIAL_RECOVERY_BOUND: Duration = Duration::from_mins(10);
+const SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS: u32 = 600;
 const _: () = assert!(
-    SUB_AGENT_CREDENTIAL_RECOVERY_BOUND.as_secs()
+    SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS as u64
         <= phoenix_llm::credential_helper::HELPER_RUN_DEADLINE.as_secs()
 );
 
@@ -3198,7 +3198,7 @@ where
     /// When the state is `AwaitingRecovery`, the select loop awaits `settled.notified()`.
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
     /// How long a sub-agent stays in `AwaitingRecovery` before it times out.
-    sub_agent_credential_recovery_bound: Duration,
+    sub_agent_credential_recovery_bound_secs: u32,
     /// Set while a sub-agent's pending request is re-issued after credential
     /// recovery: that request already spent its turn when it first dispatched.
     resumes_credential_recovery: bool,
@@ -3407,7 +3407,7 @@ where
             direct_turn_cancellation_initiated: false,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
-            sub_agent_credential_recovery_bound: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND,
+            sub_agent_credential_recovery_bound_secs: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS,
             resumes_credential_recovery: false,
             connectivity_checker: None,
             agent_config: phoenix_agents::AgentConfig::default(),
@@ -3522,8 +3522,8 @@ where
     }
 
     #[cfg(test)]
-    fn with_sub_agent_credential_recovery_bound(mut self, bound: Duration) -> Self {
-        self.sub_agent_credential_recovery_bound = bound;
+    fn with_sub_agent_credential_recovery_bound_secs(mut self, secs: u32) -> Self {
+        self.sub_agent_credential_recovery_bound_secs = secs;
         self
     }
 
@@ -3610,12 +3610,16 @@ where
         self
     }
 
+    fn sub_agent_credential_recovery_bound(&self) -> Duration {
+        Duration::from_secs(u64::from(self.sub_agent_credential_recovery_bound_secs))
+    }
+
     /// The bounded credential wait this child is in, if any.
     fn sub_agent_reconnect(&self) -> Option<crate::api::wire::SubAgentReconnect> {
         if !matches!(self.state, ConvState::AwaitingRecovery { .. }) {
             return None;
         }
-        let bound = chrono::Duration::from_std(self.sub_agent_credential_recovery_bound).ok()?;
+        let bound = chrono::Duration::from_std(self.sub_agent_credential_recovery_bound()).ok()?;
         Some(crate::api::wire::SubAgentReconnect {
             deadline_at: self.state_updated_at + bound,
         })
@@ -7475,7 +7479,7 @@ where
             .to_std()
             .unwrap_or_default();
         Some(
-            self.sub_agent_credential_recovery_bound
+            self.sub_agent_credential_recovery_bound()
                 .saturating_sub(elapsed),
         )
     }
@@ -7626,7 +7630,7 @@ where
                 resume: phoenix_core::domain::sm_state::RecoveryResumeTarget::ConversationTurn,
                 ..
             } if self.context.is_sub_agent => {
-                let bound = self.sub_agent_credential_recovery_bound;
+                let bound = self.sub_agent_credential_recovery_bound();
                 if let Err(error) = self
                     .process_event(Event::CredentialRecoveryExpired { bound })
                     .await
@@ -35176,13 +35180,13 @@ mod retry_timer_epoch_tests {
     }
 
     /// Attach a parent mailbox and an activity channel to a sub-agent runtime.
-    fn observe_sub_agent<S, L, T>(
-        mut rt: ConversationRuntime<S, L, T>,
-    ) -> (
+    type ObservedSubAgent<S, L, T> = (
         ConversationRuntime<S, L, T>,
         mpsc::Receiver<Event>,
         watch::Receiver<Option<crate::api::wire::SubAgentActivity>>,
-    )
+    );
+
+    fn observe_sub_agent<S, L, T>(mut rt: ConversationRuntime<S, L, T>) -> ObservedSubAgent<S, L, T>
     where
         S: Storage + Clone + 'static,
         L: LlmClient + 'static,
@@ -35478,7 +35482,7 @@ mod retry_timer_epoch_tests {
         let (mut rt, mut parent_rx, _activity) = observe_sub_agent(
             runtime_requesting_with_role(true)
                 .with_credential_helper(Some(Arc::clone(&helper)))
-                .with_sub_agent_credential_recovery_bound(Duration::from_secs(90)),
+                .with_sub_agent_credential_recovery_bound_secs(90),
         );
 
         rt.process_outcome(recovering_auth_outcome()).await.unwrap();
