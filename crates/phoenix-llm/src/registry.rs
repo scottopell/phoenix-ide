@@ -43,6 +43,13 @@ pub trait CredentialSource: Send + Sync + std::fmt::Debug {
     async fn last_error_hint(&self) -> Option<String> {
         None
     }
+    /// Whether the source explicitly reports that a human must sign in before
+    /// it can supply a credential. A failed or unavailable credential alone is
+    /// not a sign-in request; only sources with a typed sign-in condition
+    /// return `true`.
+    async fn sign_in_required(&self) -> bool {
+        false
+    }
 }
 
 /// What a caller may do after the provider rejected a request's credential.
@@ -97,6 +104,11 @@ impl CredentialSource for StaticCredential {
     }
 }
 
+/// Failure text when a credential source explicitly requires a human sign-in
+/// and offers no hint of its own.
+pub const SIGN_IN_REQUIRED_MESSAGE: &str =
+    "Sign-in required — sign in from Phoenix to continue";
+
 /// How an LLM credential should be sent in HTTP headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AuthStyle {
@@ -130,6 +142,14 @@ impl LlmAuth {
                 credential,
                 style: self.style,
             });
+        }
+        if self.source.sign_in_required().await {
+            let message = self
+                .source
+                .last_error_hint()
+                .await
+                .unwrap_or_else(|| SIGN_IN_REQUIRED_MESSAGE.to_string());
+            return Err(super::LlmError::sign_in_required(message));
         }
         let recovering = self.source.is_recovering().await;
         // Prefer the source's own hint (e.g. "sign in with Codex from Phoenix") over the
@@ -2744,6 +2764,91 @@ mod listing_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A credential source with no credential, scripted state.
+    #[derive(Debug)]
+    struct UnavailableSource {
+        recovering: bool,
+        sign_in_required: bool,
+        hint: Option<&'static str>,
+    }
+
+    #[async_trait::async_trait]
+    impl CredentialSource for UnavailableSource {
+        async fn get(&self) -> Option<String> {
+            None
+        }
+        async fn is_recovering(&self) -> bool {
+            self.recovering
+        }
+        async fn invalidate(&self) -> bool {
+            false
+        }
+        async fn on_rejected(&self, _rejected: &str) -> RejectionRecovery {
+            RejectionRecovery::Terminal(RejectionTerminal::NotRefreshable)
+        }
+        async fn last_error_hint(&self) -> Option<String> {
+            self.hint.map(str::to_string)
+        }
+        async fn sign_in_required(&self) -> bool {
+            self.sign_in_required
+        }
+    }
+
+    async fn resolve_error(source: UnavailableSource) -> crate::LlmError {
+        match LlmAuth::new(Arc::new(source), AuthStyle::PlainBearer)
+            .resolve()
+            .await
+        {
+            Err(error) => error,
+            Ok(_) => panic!("an unavailable source resolved a credential"),
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_sign_in_is_typed_and_never_waits() {
+        let error = resolve_error(UnavailableSource {
+            recovering: true,
+            sign_in_required: true,
+            hint: None,
+        })
+        .await;
+        assert!(error.requires_sign_in());
+        assert!(!error.recovery_in_progress, "nothing recovers on its own");
+        assert_eq!(error.message, SIGN_IN_REQUIRED_MESSAGE);
+
+        let hinted = resolve_error(UnavailableSource {
+            recovering: false,
+            sign_in_required: true,
+            hint: Some("sign in with Codex from Phoenix"),
+        })
+        .await;
+        assert!(hinted.requires_sign_in());
+        assert_eq!(hinted.message, "sign in with Codex from Phoenix");
+    }
+
+    #[tokio::test]
+    async fn a_missing_or_recovering_credential_is_not_a_sign_in_request() {
+        let recovering = resolve_error(UnavailableSource {
+            recovering: true,
+            sign_in_required: false,
+            hint: None,
+        })
+        .await;
+        assert!(!recovering.requires_sign_in());
+        assert!(recovering.recovery_in_progress);
+
+        let unavailable = resolve_error(UnavailableSource {
+            recovering: false,
+            sign_in_required: false,
+            hint: None,
+        })
+        .await;
+        assert!(!unavailable.requires_sign_in());
+        assert!(!unavailable.recovery_in_progress);
+        assert!(!unavailable.message.to_lowercase().contains("sign"));
+    }
+
     use crate::models::{EffortCapabilities, NativeDefault, ServiceTierCapabilities};
     use crate::parse_external_models;
     use crate::ModelEffort;

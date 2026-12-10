@@ -70,6 +70,25 @@ pub enum CodexAuthError {
     },
 }
 
+impl CodexAuthError {
+    /// Whether only a human sign-in can repair this failure. Transient,
+    /// superseded and I/O failures are not sign-in requests.
+    fn requires_sign_in(&self) -> bool {
+        match self {
+            CodexAuthError::NotFound(_)
+            | CodexAuthError::WrongAuthMode { .. }
+            | CodexAuthError::NoAccessToken(_)
+            | CodexAuthError::NoRefreshToken(_)
+            | CodexAuthError::RefreshTokenInvalid { .. } => true,
+            CodexAuthError::AccountMismatch
+            | CodexAuthError::RefreshSuperseded
+            | CodexAuthError::RefreshFailed(_)
+            | CodexAuthError::Io { .. }
+            | CodexAuthError::ParseAuthFile { .. } => false,
+        }
+    }
+}
+
 #[derive(Debug, Deserialize, Serialize, PartialEq)]
 struct AuthFile {
     auth_mode: Option<String>,
@@ -359,7 +378,14 @@ pub struct CodexCredential {
     /// `last_error_hint()` trait method so the UI shows actionable recovery
     /// guidance ("sign in with Codex from Phoenix") instead of the generic auth-failure
     /// message.
-    last_error: StdMutex<Option<String>>,
+    last_error: StdMutex<Option<LastFailure>>,
+}
+
+/// The most recent fetch failure: its user-facing hint and whether that
+/// failure explicitly needs a human sign-in.
+struct LastFailure {
+    hint: String,
+    sign_in_required: bool,
 }
 
 /// Credential view pinned to the account whose model catalog populated a
@@ -420,6 +446,10 @@ impl CredentialSource for AccountBoundCodexCredential {
         };
         state.force_refresh = Some(ForceRefresh::RejectedToken(cached.access_token));
         RejectionRecovery::RetryNow
+    }
+
+    async fn sign_in_required(&self) -> bool {
+        self.source.sign_in_required().await
     }
 
     async fn last_error_hint(&self) -> Option<String> {
@@ -621,10 +651,13 @@ impl CodexCredential {
                 Some(snapshot)
             }
             Err(error) => {
-                let hint = error_hint(&error);
+                let failure = LastFailure {
+                    hint: error_hint(&error),
+                    sign_in_required: error.requires_sign_in(),
+                };
                 tracing::warn!(%error, "codex_credential: get() failed");
                 if let Ok(mut guard) = self.last_error.lock() {
-                    *guard = Some(hint);
+                    *guard = Some(failure);
                 }
                 None
             }
@@ -722,8 +755,18 @@ impl CredentialSource for CodexCredential {
         }
     }
 
+    async fn sign_in_required(&self) -> bool {
+        self.last_error
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_ref().is_some_and(|failure| failure.sign_in_required))
+    }
+
     async fn last_error_hint(&self) -> Option<String> {
-        self.last_error.lock().ok().and_then(|g| g.clone())
+        self.last_error
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|failure| failure.hint.clone()))
     }
 }
 
@@ -835,6 +878,39 @@ mod tests {
             Err(CodexAuthError::RefreshSuperseded)
         ));
         assert!(!path.exists());
+    }
+
+    #[test]
+    fn only_failures_that_need_a_human_request_sign_in() {
+        let path = || PathBuf::from("auth.json");
+        assert!(CodexAuthError::NotFound(path()).requires_sign_in());
+        assert!(CodexAuthError::NoRefreshToken(path()).requires_sign_in());
+        assert!(CodexAuthError::RefreshTokenInvalid {
+            reason: "revoked".into()
+        }
+        .requires_sign_in());
+        assert!(!CodexAuthError::AccountMismatch.requires_sign_in());
+        assert!(!CodexAuthError::RefreshSuperseded.requires_sign_in());
+        assert!(!CodexAuthError::RefreshFailed("503".into()).requires_sign_in());
+        assert!(!CodexAuthError::Io {
+            path: path(),
+            err: std::io::Error::other("disk"),
+        }
+        .requires_sign_in());
+    }
+
+    #[tokio::test]
+    async fn missing_auth_file_reports_sign_in_required_through_the_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let credential = CodexCredential::new(dir.path().join("absent.json"));
+        assert!(!credential.sign_in_required().await, "nothing failed yet");
+        assert!(credential.get().await.is_none());
+        assert!(credential.sign_in_required().await);
+        assert!(credential
+            .last_error_hint()
+            .await
+            .unwrap()
+            .contains("sign in with Codex from Phoenix"));
     }
 
     #[tokio::test]

@@ -2078,6 +2078,13 @@ pub enum SubAgentState {
         error: String,
         error_kind: ErrorKind,
     },
+    /// Waiting for the credential source to finish recovering, then re-issuing
+    /// the pending request. A sub-agent resumes only its own turn, so the
+    /// resume target and recovery kind are fixed rather than carried.
+    AwaitingRecovery {
+        message: String,
+        error_kind: ErrorKind,
+    },
 }
 
 // ============================================================================
@@ -2138,6 +2145,15 @@ impl From<SubAgentState> for ConvState {
             SubAgentState::Core(core) => core.into(),
             SubAgentState::Completed { result } => ConvState::Completed { result },
             SubAgentState::Failed { error, error_kind } => ConvState::Failed { error, error_kind },
+            SubAgentState::AwaitingRecovery {
+                message,
+                error_kind,
+            } => ConvState::AwaitingRecovery {
+                message,
+                error_kind,
+                recovery_kind: RecoveryKind::Credential,
+                resume: RecoveryResumeTarget::ConversationTurn,
+            },
         }
     }
 }
@@ -2466,7 +2482,17 @@ impl TryFrom<ConvState> for SubAgentState {
             ConvState::Failed { error, error_kind } => {
                 Ok(SubAgentState::Failed { error, error_kind })
             }
-            // Parent-only states are invalid for sub-agent
+            ConvState::AwaitingRecovery {
+                message,
+                error_kind,
+                recovery_kind: RecoveryKind::Credential,
+                resume: RecoveryResumeTarget::ConversationTurn,
+            } => Ok(SubAgentState::AwaitingRecovery {
+                message,
+                error_kind,
+            }),
+            // Parent-only states are invalid for sub-agent. A recovery that
+            // resumes anything but the conversation turn belongs to a parent.
             ConvState::Provisioning { .. }
             | ConvState::CreationFailed { .. }
             | ConvState::CreationCancelled { .. }
@@ -2537,6 +2563,7 @@ impl SubAgentState {
             SubAgentState::Core(c) => c.variant_name(),
             SubAgentState::Completed { .. } => "Completed",
             SubAgentState::Failed { .. } => "Failed",
+            SubAgentState::AwaitingRecovery { .. } => "AwaitingRecovery",
         }
     }
 
@@ -2554,7 +2581,9 @@ impl SubAgentState {
     pub fn as_core(&self) -> Option<&CoreState> {
         match self {
             SubAgentState::Core(c) => Some(c),
-            SubAgentState::Completed { .. } | SubAgentState::Failed { .. } => None,
+            SubAgentState::Completed { .. }
+            | SubAgentState::Failed { .. }
+            | SubAgentState::AwaitingRecovery { .. } => None,
         }
     }
 }

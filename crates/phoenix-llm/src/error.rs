@@ -24,6 +24,7 @@ pub struct LlmError {
     pub quota: Option<Box<QuotaDetails>>,
     retry_after: Option<RetryAfter>,
     credential_rejected: bool,
+    sign_in_required: bool,
     input_context_overflow: Option<InputContextOverflow>,
 }
 
@@ -54,6 +55,7 @@ impl LlmError {
             quota: None,
             retry_after: None,
             credential_rejected: false,
+            sign_in_required: false,
             input_context_overflow: None,
         }
     }
@@ -89,6 +91,7 @@ impl LlmError {
             quota: None,
             retry_after,
             credential_rejected: false,
+            sign_in_required: false,
             input_context_overflow: None,
         }
     }
@@ -108,6 +111,7 @@ impl LlmError {
             quota: Some(Box::new(quota)),
             retry_after: None,
             credential_rejected: false,
+            sign_in_required: false,
             input_context_overflow: None,
         }
     }
@@ -121,6 +125,22 @@ impl LlmError {
             credential_rejected: true,
             ..Self::auth(message)
         }
+    }
+
+    /// An auth failure whose credential source explicitly reports that a human
+    /// must sign in. Never combined with `recovery_in_progress`: nothing is
+    /// recovering on its own, so a waiting caller must not wait.
+    pub fn sign_in_required(message: impl Into<String>) -> Self {
+        Self {
+            sign_in_required: true,
+            ..Self::auth(message)
+        }
+    }
+
+    /// Whether the credential source explicitly asked for a human sign-in.
+    #[must_use]
+    pub fn requires_sign_in(&self) -> bool {
+        self.sign_in_required
     }
 
     pub(crate) fn credential_rejected(&self) -> bool {
