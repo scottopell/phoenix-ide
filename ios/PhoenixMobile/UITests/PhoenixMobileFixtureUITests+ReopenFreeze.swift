@@ -16,7 +16,7 @@ extension PhoenixMobileFixtureUITests {
     /// after a 3 s gap, and the next query then fails.
     func testALongCachedConversationOpensWithoutBlockingTheMainThread() throws {
         launchSeeded()
-        let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Seeded heavy conversation")).firstMatch
+        let row = app.buttons["conversationList.row.seeded-heavy"]
         XCTAssertTrue(row.appears(within: 20), "the cached conversation is listed")
         for pass in 1...2 {
             row.tap()
@@ -60,7 +60,7 @@ extension PhoenixMobileFixtureUITests {
         for count in [51, 484] {
             app.terminate()
             launchSeeded(count: count, ["-transcript-cell-count"])
-            let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Seeded heavy conversation")).firstMatch
+            let row = app.buttons["conversationList.row.seeded-heavy"]
             XCTAssertTrue(row.appears(within: 20))
             row.tap()
             for _ in 0..<4 {

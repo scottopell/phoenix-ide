@@ -3,10 +3,10 @@ import Foundation
 
 /// `-main-thread-watchdog-ms <n>`: UI tests end the app when its main thread has not run a
 /// 100 ms timer for longer than n ms, so a blocked main thread fails the test at once
-/// rather than as a query that times out a minute later. Before it ends the app it writes a
-/// record: how long the main thread was held, what the app last marked it was doing, and
-/// whether the main thread was running (held by work, as in a layout loop) or waiting (a
-/// crash being reported, or a deadlock).
+/// rather than as a query that times out a minute later. Only the app's own work counts: a
+/// main thread held by XCTest's evaluation of a query is let run. Before it ends the app it
+/// writes a record: how long the main thread was held, what the app last marked it was
+/// doing, and the main thread's frames, innermost first.
 final class MainThreadWatchdog: @unchecked Sendable {
     static let flag = "-main-thread-watchdog-ms"
     private static let shared = MainThreadWatchdog()
@@ -30,23 +30,53 @@ final class MainThreadWatchdog: @unchecked Sendable {
         dog.lock.unlock()
     }
 
-    /// Whether a thread is running, and how busy it is.
-    private static func state(of thread: thread_act_t) -> String {
-        var info = thread_basic_info()
-        var count = mach_msg_type_number_t(MemoryLayout<thread_basic_info_data_t>.size / MemoryLayout<natural_t>.size)
-        let result = withUnsafeMutablePointer(to: &info) {
-            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
-                thread_info(thread, thread_flavor_t(THREAD_BASIC_INFO), $0, &count)
+    /// The main thread's return addresses, innermost first, read while it is suspended.
+    /// Memory is allocated before the suspension and the addresses are named after it, so
+    /// nothing here waits on a lock the main thread may hold.
+    private static func stack(of thread: thread_act_t, within bounds: ClosedRange<UInt>) -> [UInt] {
+        var pcs = [UInt](repeating: 0, count: 48)
+        var found = 0
+        guard thread_suspend(thread) == KERN_SUCCESS else { return [] }
+        var state = arm_thread_state64_t()
+        var count = mach_msg_type_number_t(MemoryLayout<arm_thread_state64_t>.size / MemoryLayout<natural_t>.size)
+        let result = withUnsafeMutablePointer(to: &state) {
+            $0.withMemoryRebound(to: natural_t.self, capacity: Int(count)) {
+                thread_get_state(thread, ARM_THREAD_STATE64, $0, &count)
             }
         }
-        guard result == KERN_SUCCESS else { return "its state unknown" }
-        let cpu = Int(info.cpu_usage) * 100 / Int(TH_USAGE_SCALE)
-        switch info.run_state {
-        case TH_STATE_RUNNING: return "running at \(cpu)% cpu (held by work)"
-        case TH_STATE_WAITING, TH_STATE_UNINTERRUPTIBLE:
-            return "waiting at \(cpu)% cpu (a crash being reported, or a deadlock)"
-        default: return "in run state \(info.run_state) at \(cpu)% cpu"
+        if result == KERN_SUCCESS {
+            pcs[0] = UInt(state.__pc)
+            pcs[1] = UInt(state.__lr)
+            found = 2
+            var fp = UInt(state.__fp)
+            while found < pcs.count, fp % 8 == 0, bounds.contains(fp), bounds.contains(fp + 15) {
+                let frame = UnsafePointer<UInt>(bitPattern: fp)!
+                let next = frame[0]
+                pcs[found] = frame[1]
+                found += 1
+                guard next > fp else { break }
+                fp = next
+            }
         }
+        thread_resume(thread)
+        return Array(pcs.prefix(found))
+    }
+
+    /// Libraries that only carry a call: the first frame from the top in any other library
+    /// says whose work held the thread.
+    private static let plumbing: Set<String> = [
+        "libsystem_kernel.dylib", "libsystem_trace.dylib", "libsystem_pthread.dylib", "libsystem_c.dylib",
+        "libsystem_malloc.dylib", "libsystem_platform.dylib", "libdispatch.dylib", "libobjc.A.dylib",
+        "libc++abi.dylib", "libc++.1.dylib", "CoreFoundation", "Foundation",
+    ]
+    private static let xcTest: Set<String> = ["XCTAutomationSupport", "XCTest", "XCTestCore", "XCUIAutomation"]
+
+    private static func name(_ pc: UInt) -> (image: String, symbol: String) {
+        var info = Dl_info()
+        guard pc != 0, dladdr(UnsafeRawPointer(bitPattern: pc), &info) != 0 else { return ("?", "?") }
+        let image = info.dli_fname.map { (String(cString: $0) as NSString).lastPathComponent } ?? "?"
+        let symbol = info.dli_sname.map { String(cString: $0) } ?? "?"
+        return (image, String(symbol.prefix(80)))
     }
 
     static func startIfRequested() {
@@ -54,6 +84,8 @@ final class MainThreadWatchdog: @unchecked Sendable {
         guard let i = args.firstIndex(of: flag), args.indices.contains(i + 1), let ms = Double(args[i + 1]) else { return }
         let limit = ms / 1000
         let main = mach_thread_self()
+        let top = UInt(bitPattern: pthread_get_stackaddr_np(pthread_self()))
+        let bounds = (top - UInt(pthread_get_stacksize_np(pthread_self())))...top
         let dog = shared
         dog.lock.lock()
         defer { dog.lock.unlock() }
@@ -74,12 +106,17 @@ final class MainThreadWatchdog: @unchecked Sendable {
                 let gap = Date().timeIntervalSince(dog.lastTick)
                 let trail = dog.marks.map { "'\($0)'" }.joined(separator: " > ")
                 dog.lock.unlock()
-                if gap > limit {
-                    let record = String(format: "main thread held %.1f s after %@, %@, at %@",
-                                        gap, trail, Self.state(of: main), ISO8601DateFormatter().string(from: Date()))
-                    try? record.write(to: recordURL, atomically: true, encoding: .utf8)
-                    fatalError(record)
-                }
+                guard gap > limit else { continue }
+                let frames = stack(of: main, within: bounds).map(name)
+                let owner = frames.first { !plumbing.contains($0.image) }?.image ?? "?"
+                // XCTest evaluating its own query on the main thread (an element at a time,
+                // each logged) is the test's time, not the app's: ended only past a hard cap.
+                if xcTest.contains(owner), gap < 30 { continue }
+                let shown = frames.prefix(12).map { "\($0.image) \($0.symbol)" }.joined(separator: " < ")
+                let record = String(format: "main thread held %.1f s after %@, in %@: %@ (at %@)",
+                                    gap, trail, owner, shown, ISO8601DateFormatter().string(from: Date()))
+                try? record.write(to: recordURL, atomically: true, encoding: .utf8)
+                fatalError(record)
             }
         }
     }
