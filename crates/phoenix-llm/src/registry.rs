@@ -106,8 +106,7 @@ impl CredentialSource for StaticCredential {
 
 /// Failure text when a credential source explicitly requires a human sign-in
 /// and offers no hint of its own.
-pub const SIGN_IN_REQUIRED_MESSAGE: &str =
-    "Sign-in required — sign in from Phoenix to continue";
+pub const SIGN_IN_REQUIRED_MESSAGE: &str = "Sign-in required — sign in from Phoenix to continue";
 
 /// How an LLM credential should be sent in HTTP headers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

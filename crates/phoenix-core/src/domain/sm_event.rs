@@ -1021,7 +1021,9 @@ pub enum ParentOnlyEvent {
 #[allow(dead_code)] // Variants used by split transition functions
 pub enum SubAgentOnlyEvent {
     PersistedBootstrap,
-    GraceTurnExhausted { result: Option<String> },
+    GraceTurnExhausted {
+        result: Option<String>,
+    },
     CredentialBecameAvailable,
     CredentialHelperFailed {
         message: String,

@@ -4026,14 +4026,14 @@ where
         let remaining = overload_recovery_deadline_for(&self.state, now)
             .or_else(|| self.sub_agent_credential_recovery_remaining(now))
             .or_else(|| {
-            Self::scheduler_deadline_for(&self.state).map(|duration| {
-                let elapsed = now
-                    .signed_duration_since(self.state_updated_at)
-                    .to_std()
-                    .unwrap_or_default();
-                duration.saturating_sub(elapsed)
-            })
-        });
+                Self::scheduler_deadline_for(&self.state).map(|duration| {
+                    let elapsed = now
+                        .signed_duration_since(self.state_updated_at)
+                        .to_std()
+                        .unwrap_or_default();
+                    duration.saturating_sub(elapsed)
+                })
+            });
         if let Some(remaining) = remaining {
             self.deadline = Some(phoenix_time::timer::Instant::now() + remaining);
         }
@@ -7467,7 +7467,10 @@ where
             .signed_duration_since(self.state_updated_at)
             .to_std()
             .unwrap_or_default();
-        Some(self.sub_agent_credential_recovery_bound.saturating_sub(elapsed))
+        Some(
+            self.sub_agent_credential_recovery_bound
+                .saturating_sub(elapsed),
+        )
     }
 
     fn scheduler_deadline_for(state: &ConvState) -> Option<Duration> {
@@ -7566,14 +7569,14 @@ where
         let remaining = overload_recovery_deadline_for(&self.state, now)
             .or_else(|| self.sub_agent_credential_recovery_remaining(now))
             .or_else(|| {
-            Self::scheduler_deadline_for(&self.state).map(|duration| {
-                let elapsed = now
-                    .signed_duration_since(self.state_updated_at)
-                    .to_std()
-                    .unwrap_or_default();
-                duration.saturating_sub(elapsed)
-            })
-        });
+                Self::scheduler_deadline_for(&self.state).map(|duration| {
+                    let elapsed = now
+                        .signed_duration_since(self.state_updated_at)
+                        .to_std()
+                        .unwrap_or_default();
+                    duration.saturating_sub(elapsed)
+                })
+            });
         match remaining {
             Some(duration) if entered_waiting_variant || entered_distinct_bash_wait => {
                 self.deadline = Some(phoenix_time::timer::Instant::now() + duration);
@@ -35188,11 +35191,7 @@ mod retry_timer_epoch_tests {
     fn sub_agent_failure(parent_rx: &mut mpsc::Receiver<Event>) -> (crate::db::ErrorKind, String) {
         match parent_rx.try_recv() {
             Ok(Event::SubAgentResult {
-                outcome:
-                    SubAgentOutcome::Failure {
-                        error,
-                        error_kind,
-                    },
+                outcome: SubAgentOutcome::Failure { error, error_kind },
                 ..
             }) => (error_kind, error),
             other => panic!("expected a sub-agent failure for the parent, got {other:?}"),
@@ -35484,7 +35483,10 @@ mod retry_timer_epoch_tests {
         assert_eq!(*error_kind, crate::db::ErrorKind::Auth);
         assert!(error.contains("credential helper finished without a credential"));
         assert!(!error.to_lowercase().contains("sign"), "{error}");
-        assert!(!error.contains("Retry"), "a child has no Retry button: {error}");
+        assert!(
+            !error.contains("Retry"),
+            "a child has no Retry button: {error}"
+        );
         let (kind, text) = sub_agent_failure(&mut parent_rx);
         assert_eq!(kind, crate::db::ErrorKind::Auth);
         assert_eq!(&text, error);

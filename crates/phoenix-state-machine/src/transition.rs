@@ -4370,12 +4370,14 @@ pub fn transition_sub_agent(
                 recovery_in_progress: true,
                 ..
             }),
-        ) => Ok(SubAgentTransitionResult::new(SubAgentState::AwaitingRecovery {
-            message,
-            error_kind: ErrorKind::Auth,
-        })
-        .with_effect(Effect::PersistState)
-        .with_effect(Effect::notify_state_change())),
+        ) => Ok(
+            SubAgentTransitionResult::new(SubAgentState::AwaitingRecovery {
+                message,
+                error_kind: ErrorKind::Auth,
+            })
+            .with_effect(Effect::PersistState)
+            .with_effect(Effect::notify_state_change()),
+        ),
 
         (
             SubAgentState::AwaitingRecovery { .. },
@@ -4433,10 +4435,12 @@ pub fn transition_sub_agent(
             SubAgentEvent::Core(CoreEvent::UserCancel { reason, cause }),
         ) => Ok(sub_agent_cancelled(reason, cause)),
 
-        (SubAgentState::AwaitingRecovery { .. }, event) => Err(TransitionError::InvalidTransition {
-            state: state.variant_name(),
-            event: event.variant_name(),
-        }),
+        (SubAgentState::AwaitingRecovery { .. }, event) => {
+            Err(TransitionError::InvalidTransition {
+                state: state.variant_name(),
+                event: event.variant_name(),
+            })
+        }
 
         // ============================================================
         // Sub-agent LLM error handling (non-retryable or exhausted -> Failed)
@@ -9501,7 +9505,8 @@ mod tests {
         use crate::event::CredentialFailureCause;
         use crate::state::SubAgentOutcome;
 
-        const GENERIC_FAILURE: &str = "Credential recovery failed: the credential helper exited without a credential";
+        const GENERIC_FAILURE: &str =
+            "Credential recovery failed: the credential helper exited without a credential";
         const SIGN_IN: &str = "Sign-in required — sign in from Phoenix to continue";
 
         fn awaiting() -> ConvState {
@@ -9542,7 +9547,10 @@ mod tests {
             .unwrap();
             assert_eq!(result.new_state, awaiting());
             assert!(notified(&result).is_none(), "the parent is not told");
-            assert!(result.effects.iter().any(|e| matches!(e, Effect::PersistState)));
+            assert!(result
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::PersistState)));
         }
 
         #[test]
@@ -9560,7 +9568,10 @@ mod tests {
                 ));
                 assert!(matches!(
                     notified(&result),
-                    Some(SubAgentOutcome::Failure { error_kind: ErrorKind::Auth, .. })
+                    Some(SubAgentOutcome::Failure {
+                        error_kind: ErrorKind::Auth,
+                        ..
+                    })
                 ));
             }
         }
@@ -9576,7 +9587,10 @@ mod tests {
             )
             .unwrap();
             assert_eq!(result.new_state, ConvState::LlmRequesting { attempt: 1 });
-            assert!(result.effects.iter().any(|e| matches!(e, Effect::RequestLlm)));
+            assert!(result
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::RequestLlm)));
             assert!(
                 result.effects.iter().all(|e| matches!(
                     e,
@@ -9605,7 +9619,10 @@ mod tests {
             assert!(!error.to_lowercase().contains("sign"), "{error}");
             assert!(matches!(
                 notified(&result),
-                Some(SubAgentOutcome::Failure { error_kind: ErrorKind::Auth, .. })
+                Some(SubAgentOutcome::Failure {
+                    error_kind: ErrorKind::Auth,
+                    ..
+                })
             ));
         }
 
@@ -9622,7 +9639,10 @@ mod tests {
             .unwrap();
             assert!(matches!(
                 result.new_state,
-                ConvState::Failed { error_kind: ErrorKind::ConnectivityUnavailable, .. }
+                ConvState::Failed {
+                    error_kind: ErrorKind::ConnectivityUnavailable,
+                    ..
+                }
             ));
         }
 
@@ -9644,7 +9664,10 @@ mod tests {
             assert!(!error.to_lowercase().contains("sign"), "{error}");
             assert!(matches!(
                 notified(&result),
-                Some(SubAgentOutcome::Failure { error_kind: ErrorKind::TimedOut, .. })
+                Some(SubAgentOutcome::Failure {
+                    error_kind: ErrorKind::TimedOut,
+                    ..
+                })
             ));
         }
 
@@ -9661,11 +9684,17 @@ mod tests {
             .unwrap();
             assert!(matches!(
                 cancelled.new_state,
-                ConvState::Failed { error_kind: ErrorKind::Cancelled, .. }
+                ConvState::Failed {
+                    error_kind: ErrorKind::Cancelled,
+                    ..
+                }
             ));
             assert!(matches!(
                 notified(&cancelled),
-                Some(SubAgentOutcome::Failure { error_kind: ErrorKind::Cancelled, .. })
+                Some(SubAgentOutcome::Failure {
+                    error_kind: ErrorKind::Cancelled,
+                    ..
+                })
             ));
 
             let timed_out = transition(
@@ -9677,7 +9706,10 @@ mod tests {
                 },
             )
             .unwrap();
-            assert!(matches!(notified(&timed_out), Some(SubAgentOutcome::TimedOut)));
+            assert!(matches!(
+                notified(&timed_out),
+                Some(SubAgentOutcome::TimedOut)
+            ));
         }
 
         #[test]
