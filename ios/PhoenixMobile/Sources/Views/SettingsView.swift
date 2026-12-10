@@ -75,7 +75,7 @@ struct SettingsView: View {
                 } header: {
                     Text("Preview")
                 } footer: {
-                    Text("Try the transcript that will replace today's. It applies to conversations you open after changing it. The meter counts the frames each transcript drops while you scroll it, for the last conversation scrolled.")
+                    Text("Try the transcript that will replace today's. It applies to conversations you open after changing it. The meter counts the frames each transcript drops while you scroll it, for the last conversation scrolled. Reset starts it.")
                 }
 
                 Section {

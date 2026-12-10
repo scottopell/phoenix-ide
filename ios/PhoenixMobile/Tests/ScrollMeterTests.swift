@@ -50,7 +50,7 @@ final class ScrollMeterTests: XCTestCase {
 
     /// The results are for the last conversation scrolled on each container.
     func testAnotherConversationStartsOver() {
-        let meter = ScrollMeter.shared
+        let meter = ScrollMeter()
         meter.reset()
         meter.conversation = "a"
         meter.began(.collection)
@@ -65,10 +65,23 @@ final class ScrollMeterTests: XCTestCase {
         XCTAssertTrue(meter.results.isEmpty)
     }
 
+    /// Until Reset starts it, the meter runs no display link and measures nothing.
+    func testNothingIsMeasuredUntilReset() {
+        let meter = ScrollMeter()
+        meter.began(.stack)
+        meter.ended(.stack)
+        XCTAssertFalse(meter.armed)
+        XCTAssertTrue(meter.results.isEmpty)
+        meter.reset()
+        meter.began(.stack)
+        meter.ended(.stack)
+        XCTAssertNotNil(meter.results[.stack])
+    }
+
     /// A transcript that goes away mid-scroll ends its measurement: the other container,
     /// scrolled next, is measured.
     func testATranscriptThatGoesAwayEndsItsMeasurement() {
-        let meter = ScrollMeter.shared
+        let meter = ScrollMeter()
         meter.reset()
         meter.conversation = "a"
         meter.began(.stack)

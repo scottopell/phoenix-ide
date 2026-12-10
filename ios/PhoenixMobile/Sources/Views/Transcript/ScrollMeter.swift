@@ -33,6 +33,8 @@ final class ScrollMeter {
     @ObservationIgnored var conversation: String?
 
     @ObservationIgnored private var measuring: Container?
+    /// Reset starts the meter: until then no display link runs, for anyone.
+    @ObservationIgnored private(set) var armed = false
     @ObservationIgnored private var link: CADisplayLink?
     @ObservationIgnored private let capacity = 8_192
     @ObservationIgnored private let timestamps: UnsafeMutableBufferPointer<CFTimeInterval>
@@ -42,14 +44,14 @@ final class ScrollMeter {
     @ObservationIgnored private var start: CFTimeInterval = 0
     @ObservationIgnored private var rows = 0
 
-    private init() {
+    init() {
         timestamps = .allocate(capacity: capacity)
         durations = .allocate(capacity: capacity)
     }
 
     /// A reader began to scroll a transcript in the conversation on screen.
     func began(_ container: Container) {
-        guard measuring == nil else { return }
+        guard armed, measuring == nil else { return }
         if results[container]?.conversation != conversation {
             results[container] = Result(conversation: conversation)
         }
@@ -98,6 +100,7 @@ final class ScrollMeter {
     func reset() {
         transcriptGone()
         results = [:]
+        armed = true
     }
 
     fileprivate func frame(_ link: CADisplayLink) {
