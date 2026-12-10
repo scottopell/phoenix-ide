@@ -2628,6 +2628,18 @@ impl RuntimeManager {
         let _ = self.coordinator_extensions.set(extensions);
     }
 
+    /// The prompt section for a Coordinator identity's active extensions.
+    pub(crate) fn append_coordinator_extension_prompt(
+        &self,
+        identity: &phoenix_core::domain::product_conversation::ProductConversationId,
+        prompt: &mut String,
+    ) {
+        if let Some(extensions) = self.coordinator_extensions_for(identity) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&extensions.policy().prompt_block());
+        }
+    }
+
     /// The extension binding for a Coordinator product identity, if the
     /// operator activated anything for it.
     pub(crate) fn coordinator_extensions_for(

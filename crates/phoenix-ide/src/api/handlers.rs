@@ -5148,13 +5148,10 @@ async fn get_system_prompt(
             catalog.as_ref(),
             &authority,
         );
-        if let Some(extensions) = state
-            .runtime
-            .coordinator_extensions_for(&conversation.product_conversation_id)
-        {
-            prompt.push_str("\n\n");
-            prompt.push_str(&extensions.policy().prompt_block());
-        }
+        state.runtime.append_coordinator_extension_prompt(
+            &conversation.product_conversation_id,
+            &mut prompt,
+        );
         crate::coordinator_home::append_context(
             &mut prompt,
             state

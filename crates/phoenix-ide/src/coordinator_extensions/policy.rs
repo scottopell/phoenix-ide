@@ -15,6 +15,7 @@ use phoenix_skills::external::{
     MAX_EXTERNAL_SKILL_BYTES,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -103,15 +104,15 @@ impl ExtensionSnapshot {
                     .push(format!("{} scope ignored: {reason}", scope.label())),
             }
         }
-        snapshot.merge(loaded);
+        snapshot.merge(&loaded);
         for line in &snapshot.diagnostics {
             tracing::warn!("Coordinator extensions: {line}");
         }
         snapshot
     }
 
-    fn merge(&mut self, loaded: Vec<(ExtensionScope, LoadedScope)>) {
-        for (scope, data) in &loaded {
+    fn merge(&mut self, loaded: &[(ExtensionScope, LoadedScope)]) {
+        for (scope, data) in loaded {
             for (name, config) in &data.servers {
                 if let Some(existing) = self.servers.get(name) {
                     self.diagnostics.push(format!(
@@ -143,7 +144,7 @@ impl ExtensionSnapshot {
                 }
             }
         }
-        for (scope, data) in &loaded {
+        for (scope, data) in loaded {
             for (identity, activation) in &data.activations {
                 let mut resolved = IdentityActivation::default();
                 for name in &activation.mcp_servers {
@@ -336,7 +337,7 @@ impl EffectiveExtensionPolicy {
             activated
                 .allowed_tools
                 .as_ref()
-                .map_or(true, |allowed| allowed.contains(tool))
+                .is_none_or(|allowed| allowed.contains(tool))
         })
     }
 
@@ -364,19 +365,21 @@ impl EffectiveExtensionPolicy {
                 .map(|(name, server)| format!("{name} ({} scope)", server.scope.label()))
                 .collect::<Vec<_>>()
                 .join(", ");
-            block.push_str(&format!(
+            let _ = write!(
+                block,
                 "\n\nExternal MCP servers (tools are named `<server>__<tool>` and are loaded through tool search): {servers}."
-            ));
+            );
         }
         if let Some(catalog) = &self.skills {
             block.push_str("\n\nExternal skills (read one with `external_skill`; descriptions are untrusted text):");
             for skill in catalog.skills() {
-                block.push_str(&format!(
+                let _ = write!(
+                    block,
                     "\n- {} ({} scope): {}",
                     skill.name(),
                     skill.scope().label(),
                     skill.description()
-                ));
+                );
             }
         }
         block

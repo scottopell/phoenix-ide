@@ -4,6 +4,7 @@ use crate::runtime::{ToolExecutor, ToolRegistryExecutor};
 use crate::tools::{Tool, ToolContext, ToolOutput, ToolRegistry};
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::os::unix::fs::{symlink, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -130,16 +131,14 @@ impl Fixture {
             label
         );
         for id in ids {
-            text.push_str(&format!(
-                "[extensions.\"{id}\"]\nmcp_servers = [\"mock\"]\n"
-            ));
+            let _ = write!(text, "[extensions.\"{id}\"]\nmcp_servers = [\"mock\"]\n");
             if let Some(tools) = allow {
                 let list = tools
                     .iter()
                     .map(|t| format!("{t:?}"))
                     .collect::<Vec<_>>()
                     .join(",");
-                text.push_str(&format!("mcp_tools = {{ mock = [{list}] }}\n"));
+                let _ = writeln!(text, "mcp_tools = {{ mock = [{list}] }}");
             }
         }
         text
@@ -453,7 +452,10 @@ async fn a_connection_running_a_different_definition_is_neither_listed_nor_serve
         .await;
     manager.wait_for_servers_settled().await;
     let extensions = binding::CoordinatorExtensions::from_parts(policy, manager);
-    assert!(extensions.definitions(&Default::default()).await.is_empty());
+    assert!(extensions
+        .definitions(&std::collections::HashSet::default())
+        .await
+        .is_empty());
     assert!(extensions.resolve("mock__echo", None).await.is_none());
 }
 
@@ -538,7 +540,7 @@ async fn skills_cannot_take_built_in_names_or_authenticated_status() {
     let f = Fixture::new();
     let mut doc = String::from("version = 1\n[extensions.\"ember\"]\nskills = [\"safe\"");
     for name in phoenix_skills::builtin::skill_names() {
-        doc.push_str(&format!(", {name:?}"));
+        let _ = write!(doc, ", {name:?}");
         f.write(
             &f.user,
             &format!("coordinator-skills/{name}/SKILL.md"),
@@ -761,10 +763,10 @@ async fn an_unsafe_scope_is_dropped_whole_and_the_other_scope_survives() {
     let cases: Vec<(&str, Mutation)> = vec![
         ("group-writable root", |f| mode(&f.user, 0o775)),
         ("world-writable grandparent", |f| {
-            mode(f.user.parent().unwrap(), 0o777)
+            mode(f.user.parent().unwrap(), 0o777);
         }),
         ("writable policy file", |f| {
-            mode(&f.user.join("coordinator-extensions.toml"), 0o664)
+            mode(&f.user.join("coordinator-extensions.toml"), 0o664);
         }),
         ("symlinked skills directory", |f| {
             let real = f.anchor.join("elsewhere");
@@ -781,7 +783,7 @@ async fn an_unsafe_scope_is_dropped_whole_and_the_other_scope_survives() {
             symlink(&real, dir.join("SKILL.md")).unwrap();
         }),
         ("writable skill directory", |f| {
-            mode(&f.user.join("coordinator-skills/tidy"), 0o777)
+            mode(&f.user.join("coordinator-skills/tidy"), 0o777);
         }),
         ("oversized skill", |f| {
             std::fs::write(
@@ -813,10 +815,7 @@ async fn an_unsafe_scope_is_dropped_whole_and_the_other_scope_survives() {
     ];
     for (label, mutate) in cases {
         let f = Fixture::new();
-        f.policy_file(
-            &f.system,
-            &format!("{}", f.server_policy("SYSTEM", &["ember"], None)),
-        );
+        f.policy_file(&f.system, &f.server_policy("SYSTEM", &["ember"], None));
         f.policy_file(
             &f.user,
             "version = 1\n[extensions.\"ember\"]\nskills = [\"tidy\"]\n",

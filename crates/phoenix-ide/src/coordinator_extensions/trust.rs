@@ -145,7 +145,7 @@ impl PathTrust {
                             target.display()
                         ))
                     })?;
-                    resolved = self.anchor.clone();
+                    resolved.clone_from(&self.anchor);
                     for component in inside.components().rev() {
                         pending.push_front(component.as_os_str().to_owned());
                     }
