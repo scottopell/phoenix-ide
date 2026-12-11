@@ -309,6 +309,7 @@ final class ConversationListStore {
             preservedByAggregate[row.aggregateIdentity] = listed.projecting(row)
         }
         apply(Self.merging(fresh, preserving: preservedByAggregate))
+        ComposerDraft.supply(Self.rowsPlaced(by: fresh), source: .list)
         if let page {
             let localChanges = readStateChangedAt
                 .filter { $0.value > token.readStateGeneration }

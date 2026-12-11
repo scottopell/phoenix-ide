@@ -152,4 +152,109 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(olderReceipt, .superseded)
         XCTAssertEqual(DiskStore.loadVersioned(String.self, name: "receipts", version: 1), "new")
     }
+
+    /// REQ-IOS-026: the relation a list, Product History or a lookup supplied is kept
+    /// with its source, replaced by a newer one, and kept when a list omits the row.
+    func testARelationIsKeptWithItsSource() async {
+        let a = ComposerDraft.shared(rowId: "a")
+        a.text = "half a thought"
+        await a.saveNow()
+        let empty = ComposerDraft.shared(rowId: "empty")
+        ComposerDraft.supply(["a": "pc-1", "empty": "pc-1", "other": "pc-2"], source: .list)
+        XCTAssertEqual(a.relation, DraftRelation(product_conversation_id: "pc-1", source: .list))
+        XCTAssertEqual(empty.relation?.product_conversation_id, "pc-1", "an empty draft keeps it in memory")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("empty").path), "with no file")
+        ComposerDraft.supply(["a": "pc-1"], source: .productHistory)
+        XCTAssertEqual(a.relation?.source, .productHistory, "the newer one")
+        ComposerDraft.supply(["b": "pc-3"], source: .list)
+        XCTAssertEqual(a.relation?.product_conversation_id, "pc-1", "kept when a list omits the row")
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation,
+                       DraftRelation(product_conversation_id: "pc-1", source: .productHistory))
+    }
+
+    /// A stored draft that is not open is given its relation too.
+    /// A relation supplied before the row has any draft is kept for it: a draft made
+    /// later starts with it, saves it and reads it back.
+    func testARelationSuppliedBeforeTheDraftExistsIsKept() async {
+        ComposerDraft.supply(["h": "pc-x"], source: .productHistory)
+        XCTAssertNil(DiskStore.names(withPrefix: ComposerDraft.fileName(rowId: "h")).first, "no file for an empty draft")
+        let draft = ComposerDraft.shared(rowId: "h")
+        draft.text = "written after History loaded"
+        await draft.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.shared(rowId: "h").relation,
+                       DraftRelation(product_conversation_id: "pc-x", source: .productHistory))
+    }
+
+    func testARelationReachesADraftThatIsNotOpen() async {
+        let a = ComposerDraft.shared(rowId: "a")
+        a.text = "x"
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        ComposerDraft.supply(["a": "pc-1"], source: .list)
+        await ComposerDraft.shared(rowId: "a").saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation?.product_conversation_id, "pc-1")
+    }
+
+    /// Ember's mark is kept with the draft, and a draft saved before the mark existed
+    /// reads as unmarked.
+    func testTheCoordinatorMarkIsKept() async throws {
+        let ember = ComposerDraft.shared(rowId: "ember")
+        ember.markCoordinator()
+        ember.text = "for Ember"
+        await ember.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertTrue(ComposerDraft.shared(rowId: "ember").isCoordinator)
+        try FileManager.default.createDirectory(at: file("old").deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(#"{"schema_version":1,"payload":{"text":"older","images":[],"highest_annotation_number":0,"annotations":[]}}"#.utf8)
+            .write(to: file("old"))
+        let old = ComposerDraft.shared(rowId: "old")
+        XCTAssertEqual(old.durability, .saved)
+        XCTAssertEqual(old.text, "older")
+        XCTAssertFalse(old.isCoordinator)
+        XCTAssertNil(old.relation)
+    }
+
+    /// A draft made while its relation is known starts with it, and keeps it once text
+    /// is typed: the list may have loaded before the composer opened.
+    func testADraftStartsWithTheRelationAlreadyKnown() async {
+        ComposerDraft.knownRelation = { $0 == "a" ? DraftRelation(product_conversation_id: "pc-1", source: .list) : nil }
+        defer { ComposerDraft.knownRelation = { _ in nil } }
+        let a = ComposerDraft.shared(rowId: "a")
+        XCTAssertEqual(a.relation?.product_conversation_id, "pc-1")
+        a.text = "typed after the list loaded"
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        ComposerDraft.knownRelation = { _ in nil }
+        XCTAssertEqual(ComposerDraft.shared(rowId: "a").relation?.product_conversation_id, "pc-1")
+    }
+
+    /// A cached response fills a missing relation and replaces no newer one.
+    func testACachedResponseFillsOnlyMissingRelations() async {
+        let a = ComposerDraft.shared(rowId: "a"), b = ComposerDraft.shared(rowId: "b")
+        a.text = "x"
+        b.text = "y"
+        await a.saveNow()
+        await b.saveNow()
+        ComposerDraft.supply(["a": "pc-new"], source: .list)
+        ComposerDraft.supply(["a": "pc-cached", "b": "pc-cached"], source: .productHistory, onlyWhereMissing: true)
+        XCTAssertEqual(a.relation, DraftRelation(product_conversation_id: "pc-new", source: .list))
+        XCTAssertEqual(b.relation, DraftRelation(product_conversation_id: "pc-cached", source: .productHistory))
+    }
+
+    /// Leaving the foreground saves at once a relation given to a draft no conversation
+    /// shows.
+    func testPendingSavesAreMadeAtOnce() async throws {
+        let a = ComposerDraft.shared(rowId: "a")
+        a.text = "x"
+        await a.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        ComposerDraft.supply(["a": "pc-1"], source: .list)
+        await ComposerDraft.savePending()
+        let stored = try String(contentsOf: file("a"))
+        XCTAssertTrue(stored.contains("pc-1"), "written before the second the save waits")
+    }
 }

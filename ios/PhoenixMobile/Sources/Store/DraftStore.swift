@@ -59,6 +59,9 @@ struct StoredDraft: Codable, Equatable, Sendable {
     var unfinished_note: DraftUnfinishedNote?
     var relation: DraftRelation?
     var submission: DraftSubmission?
+    /// Ember's: its relation, never looked up (REQ-IOS-026). Only true or absent.
+    // owned: drafts saved before the mark had none; absent is correct, no migration owed.
+    var coordinator: Bool?
 
     var isEmpty: Bool {
         text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -131,6 +134,7 @@ final class ComposerDraft {
     static func retireAll() {
         for draft in live.values { draft.retire() }
         live = [:]
+        supplied = [:]
         standIns = []
     }
 
@@ -150,8 +154,19 @@ final class ComposerDraft {
         if let draft = live[key] { return draft }
         let draft = ComposerDraft(rowId: rowId)
         live[key] = draft
+        // A draft starts with the relation already known for its row (ios_draft.allium):
+        // the newest a response supplied in this process, else the list's.
+        if draft.stored.relation == nil, let known = supplied[key] ?? knownRelation(rowId) { draft.supply(known) }
         return draft
     }
+
+    /// The relation the server has supplied for a row, as far as the app knows it: set
+    /// by the app model from its list.
+    static var knownRelation: (String) -> DraftRelation? = { _ in nil }
+
+    /// The newest relation each response supplied, by row, whether or not the row had a
+    /// draft then: a draft made later starts with it. Kept in memory only.
+    private static var supplied: [String: DraftRelation] = [:]
 
     /// Rows whose stored draft an in-memory one stands in for, for the rest of the process.
     private static var standIns: Set<String> = []
@@ -184,6 +199,50 @@ final class ComposerDraft {
     }
 
     // MARK: - Annotations (REQ-IOS-025, ios_draft.allium "editing")
+
+    /// The ProductConversation the server last placed this row in, and which response
+    /// said so (REQ-IOS-026).
+    var relation: DraftRelation? { stored.relation }
+
+    /// The row is Ember's.
+    var isCoordinator: Bool { stored.coordinator == true }
+
+    /// A list, Product History or a lookup named this row: the newest relation is kept.
+    /// An empty draft keeps it in memory, with no file.
+    func supply(_ relation: DraftRelation) {
+        guard stored.relation != relation else { return }
+        change { $0.relation = relation }
+    }
+
+    func markCoordinator() {
+        guard stored.coordinator != true else { return }
+        change { $0.coordinator = true }
+    }
+
+    /// Records the relations a list or Product History supplied, by row, on every
+    /// stored or open draft. A row the response does not name keeps what it has.
+    static func supply(
+        _ placed: [String: String], source: DraftRelation.Source, onlyWhereMissing: Bool = false
+    ) {
+        guard !placed.isEmpty else { return }
+        for (rowId, identity) in placed {
+            let key = DiskStore.baseDirectory.path + "\n" + rowId
+            // A cached response fills what is missing, and replaces nothing newer.
+            if onlyWhereMissing, supplied[key] != nil { continue }
+            supplied[key] = DraftRelation(product_conversation_id: identity, source: source)
+        }
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        // An open draft keeps it in memory while it is empty, and so has it once it is not.
+        let open = live.values.map(\.rowId)
+        for rowId in Set(stored + open) {
+            guard let identity = placed[rowId] else { continue }
+            let draft = shared(rowId: rowId)
+            // A cached response fills what is missing, and replaces nothing newer.
+            if onlyWhereMissing, draft.stored.relation != nil { continue }
+            draft.supply(DraftRelation(product_conversation_id: identity, source: source))
+        }
+    }
 
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
@@ -367,6 +426,12 @@ final class ComposerDraft {
         pendingSave?.cancel()
         pendingSave = nil
         await save()
+    }
+
+    /// Saves at once every open draft with changes waiting, also those no conversation
+    /// shows, as a list's relations: the app is leaving the foreground.
+    static func savePending() async {
+        for draft in live.values where draft.pendingSave != nil { await draft.saveNow() }
     }
 
     private func change(_ edit: (inout StoredDraft) -> Void) {

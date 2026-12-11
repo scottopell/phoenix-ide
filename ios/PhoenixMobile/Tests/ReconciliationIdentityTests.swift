@@ -225,6 +225,16 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertFalse(model.deletedProductHistoryIds.contains("product-A"))
     }
 
+    /// REQ-IOS-026: a list that names a row with a draft gives the draft its relation.
+    func testAListGivesADraftItsRelation() async throws {
+        let model = makeModel()
+        let draft = ComposerDraft.shared(rowId: "Y")
+        draft.text = "kept with its conversation"
+        await draft.saveNow()
+        await reconcile(model, products: [(id: "product-Y", row: "Y", root: "Y")])
+        XCTAssertEqual(draft.relation, DraftRelation(product_conversation_id: "product-Y", source: .list))
+    }
+
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
         let model = makeModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
