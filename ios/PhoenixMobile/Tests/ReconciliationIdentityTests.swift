@@ -369,3 +369,4 @@ private func loopbackListener() throws -> NWListener {
     let parameters = NWParameters.tcp
     parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: "127.0.0.1", port: .any)
     return try NWListener(using: parameters)
+}
