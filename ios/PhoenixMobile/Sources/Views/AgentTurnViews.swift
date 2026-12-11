@@ -120,10 +120,13 @@ struct BashChip: View {
 
     private var bash: BashResult? { result?.content["content"]?.stringValue.flatMap { BashResult(resultText: $0) } }
 
-    private var command: String {
+    var command: String {
+        if let display = block["display"]?.stringValue, !display.isEmpty { return display }
         let input = block["input"]
         let request = input?["request"] ?? input
-        return block["display"]?.stringValue ?? request?["cmd"]?.stringValue ?? ""
+        let op = request?["op"]?.stringValue ?? "run"
+        if op == "run" { return request?["cmd"]?.stringValue ?? "" }
+        return "\(op) \(request?["handle"]?.stringValue ?? "")"
     }
 
     var status: String {

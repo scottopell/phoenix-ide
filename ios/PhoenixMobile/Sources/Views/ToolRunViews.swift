@@ -44,6 +44,26 @@ enum TranscriptUnit: Identifiable {
         }
     }
 
+    /// The last state each bash handle reported, in message order.
+    private static func latestBash(_ messages: [Message]) -> [String: BashOutcome] {
+        var names: [String: String] = [:]
+        var latest: [String: BashOutcome] = [:]
+        for message in messages {
+            if message.message_type == "tool" {
+                guard let id = message.content["tool_use_id"]?.stringValue, names[id] == "bash",
+                      let text = message.content["content"]?.stringValue,
+                      let outcome = BashOutcome.of(message.message_id, text), let handle = outcome.handle
+                else { continue }
+                latest[handle] = outcome
+            } else if let blocks = message.content.arrayValue {
+                for block in blocks where block["type"]?.stringValue == "tool_use" {
+                    if let id = block["id"]?.stringValue, let name = block["name"]?.stringValue { names[id] = name }
+                }
+            }
+        }
+        return latest
+    }
+
     /// Messages in order, a run of tool activity as one unit. A run is consecutive agent
     /// messages that are only tool calls, `think` aside, with their results; it is one unit
     /// once it has at least two calls and every call has its result. A run still waiting
@@ -67,6 +87,7 @@ enum TranscriptUnit: Identifiable {
             calls = []
             unanswered = [:]
         }
+        let latest = latestBash(messages)
         var turn: AgentTurn?
         func closeTurn() {
             if let open = turn { units.append(.agentTurn(open)) }
@@ -92,6 +113,7 @@ enum TranscriptUnit: Identifiable {
                 flush()
                 closeTurn()
                 turn = started
+                turn?.latest = latest
             } else {
                 flush()
                 closeTurn()
@@ -125,9 +147,12 @@ enum ToolOutcome: Equatable {
     case done
     case failed
 
-    init(name: String, result: Message?) {
+    /// `latest` is the last state reported for each bash handle: a later wait that saw a
+    /// command end settles the call that started it.
+    init(name: String, result: Message?, latest: [String: BashOutcome] = [:]) {
         guard let result else { self = .underWay; return }
-        let bash = name == "bash" ? result.content["content"]?.stringValue.flatMap { BashOutcome.of(result.message_id, $0) } : nil
+        let own = name == "bash" ? result.content["content"]?.stringValue.flatMap { BashOutcome.of(result.message_id, $0) } : nil
+        let bash = own?.handle.flatMap { latest[$0] } ?? own
         if bash?.inFlight == true { self = .underWay; return }
         let marked = result.content["is_error"]?.boolValue
             ?? (result.content["error"] != nil && result.content["error"] != .null)
@@ -144,6 +169,8 @@ struct AgentTurn {
     var results: [String: Message] = [:]
     /// The results of its `think` calls, in order.
     var asides: [Message] = []
+    /// The last state reported for each bash handle in the transcript.
+    var latest: [String: BashOutcome] = [:]
 
     /// An agent message with text and at least one tool call other than `think`.
     init?(_ message: Message) {
@@ -164,7 +191,7 @@ struct AgentTurn {
     }
 
     func outcome(_ callID: String) -> ToolOutcome {
-        ToolOutcome(name: calls.first { $0.id == callID }?.name ?? "", result: results[callID])
+        ToolOutcome(name: calls.first { $0.id == callID }?.name ?? "", result: results[callID], latest: latest)
     }
 }
 

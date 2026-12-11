@@ -64,6 +64,27 @@ final class AgentTurnTests: XCTestCase {
         try JSONDecoder().decode(Message.self, from: Data(json.utf8))
     }
 
+    /// A running command's chip takes the last state its handle reported: a later wait that
+    /// saw it exit settles it, and a chip for a wait names the operation and the handle.
+    func testALaterWaitSettlesARunningChip() throws {
+        let messages = [
+            try message(#"{"message_id":"a","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Testing."},{"type":"tool_use","id":"b1","name":"bash","input":{"cmd":"make test"}}]}"#),
+            try message(#"{"message_id":"ar","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"b1","content":"{\"status\":\"still_running\",\"handle\":\"h-9\",\"waited_ms\":5000,\"lines\":[]}"}}"#),
+            try message(#"{"message_id":"w","sequence_id":3,"message_type":"agent","content":[{"type":"text","text":"Waiting."},{"type":"tool_use","id":"b2","name":"bash","input":{"op":"wait","handle":"h-9"}}]}"#),
+            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":0,\"duration_ms\":9000,\"lines\":[]}"}}"#),
+        ]
+        let turns = TranscriptUnit.build(messages, compact: true).compactMap {
+            if case .agentTurn(let turn) = $0 { return turn } else { return nil }
+        }
+        XCTAssertEqual(turns.count, 2)
+        XCTAssertEqual(turns[0].outcome("b1"), .done, "the wait saw it exit")
+        XCTAssertEqual(turns[1].outcome("b2"), .done)
+        let wait = BashChip(block: turns[1].calls[0].block, result: turns[1].results["b2"], outcome: .done, open: false) {}
+        XCTAssertEqual(wait.command, "wait h-9")
+        let run = BashChip(block: turns[0].calls[0].block, result: turns[0].results["b1"], outcome: .done, open: false) {}
+        XCTAssertEqual(run.command, "make test")
+    }
+
     /// A `think` call's result arriving before another call's does not close the turn: the
     /// later result still reaches its chip, and the thought stays with the turn.
     func testAThinkResultKeepsItsTurnOpen() throws {
