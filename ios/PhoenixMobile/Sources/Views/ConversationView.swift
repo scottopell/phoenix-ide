@@ -169,6 +169,8 @@ struct ConversationView: View {
                     Text("Open this conversation once while connected to read it offline.")
                 }
                 .frame(maxHeight: .infinity)
+                // The other rows' drafts are on this device, whether or not this transcript is.
+                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
             } else {
                 ConversationTranscriptView(
                     messages: session.messages,
