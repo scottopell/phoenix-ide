@@ -131,14 +131,25 @@ final class OtherDraftsTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
-        // Drawn as a conversation draws them, between its transcript and its composer, and
-        // walked as an assistive client reads them: if they had no height, nothing is found.
-        let host = UIHostingController(rootView: VStack(spacing: 0) {
-            Color.clear
+        // Above a composer the blocks take the room they need, within the cap: the
+        // composer below them is pushed down by about their height.
+        let above = UIHostingController(rootView: VStack(spacing: 0) {
             OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"), maxHeight: 600)
-            Color.gray.frame(height: 44)
+            Text("composer").frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("composer")
+            Spacer(minLength: 0)
         }
         .environment(TranscriptRowState()))
+        window.rootViewController = above
+        window.isHidden = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        let composerTop = try XCTUnwrap(elements(above.view).first { $0.identifier == "composer" }).object.accessibilityFrame.minY
+            - window.convert(CGPoint.zero, to: nil).y
+        XCTAssertGreaterThan(composerTop, 150, "the blocks have their height above the composer")
+        XCTAssertLessThan(composerTop, 650, "and no more than the cap")
+        // The same blocks as History draws them, walked as an assistive client reads them.
+        // (SwiftUI's scroll view does not expose these blocks to this walk.)
+        let host = UIHostingController(rootView: OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"))
+            .environment(TranscriptRowState()))
         window.rootViewController = host
         window.isHidden = false
         defer { window.isHidden = true }
