@@ -54,4 +54,17 @@ At 100x4, all 400 cells' TextKit stacks are still built when the table is laid o
 
 ## Follow-up
 
+**Decision: not yet.** The trigger is real conversations with tables of more than about 30 rows, or a frame-time trace that shows them.
+
+What a 100x4 table still costs, measured part by part (cold medians, optimized build, simulator):
+
+| Part | Cost | Depends on |
+|---|---|---|
+| Measure every cell for the table layout | 40 ms | every row; free once cached |
+| Build every cell's TextKit stack | 13 ms | 0.13 ms a row |
+| Draw | 39 ms | 0.39 ms a row |
+| The rest | 11 ms | the table as a whole |
+
+Building stacks and drawing only near the viewport would take 100x4 from about 104 to 70 ms cold, and from 63 to 27 ms warm. It needs the canvas to track its visible rect, which is KVO on the transcript's and the table's scroll offsets.
+
 Build and draw only the rows near the viewport. That means a TextKit stack and a drawn row only for the rows on screen and a screen beyond, made as the table or the transcript scrolls. Accessibility frames and jumps would then have to make a row's stacks on demand.
