@@ -11,7 +11,7 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertTrue(last.appears(within: 10), "the last message is drawn")
         pause(1)
         attachScreenshot(named: "opens-at-end-tall")
-        assertAboveTheComposer(last, "the tall fixture")
+        assertAtTheEnd(last, composer: "fixture.composer", "the tall fixture")
     }
 
     /// Task 26007: the seeded 484-message conversation, opened from the cache, shows its
@@ -30,7 +30,7 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertTrue(last.appears(within: 20), "the last message is drawn")
         pause(1.5)
         attachScreenshot(named: "opens-at-end-heavy")
-        assertAboveTheComposer(last, "the heavy conversation")
+        assertAtTheEnd(last, composer: "conversation.composer", "the heavy conversation")
         XCTAssertFalse(app.buttons["transcript.newMessages"].exists, "nothing is offered below")
         let state = element("debug.transcriptState").value as? String ?? ""
         let parts = state.split(separator: " ")
@@ -46,16 +46,19 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertEqual(offset, content + insetBottom - height, accuracy: 1, "at the end of its content: \(state)")
     }
 
-    /// The element's bottom is in the transcript and above the composer's top.
-    private func assertAboveTheComposer(_ last: XCUIElement, _ what: String, file: StaticString = #filePath, line: UInt = #line) {
-        let composer = element("conversation.composer")
+    /// The element ends in the transcript's last 200 pt, and above the composer.
+    private func assertAtTheEnd(
+        _ last: XCUIElement, composer id: String, _ what: String, file: StaticString = #filePath, line: UInt = #line
+    ) {
+        let composer = element(id)
         XCTAssertTrue(composer.exists, "\(what): the composer is shown", file: file, line: line)
-        let bottom = last.frame.maxY
-        XCTAssertLessThanOrEqual(bottom, composer.frame.minY + Self.frameTolerance,
-                                 "\(what): the last message ends above the composer (\(last.frame), composer \(composer.frame))",
+        XCTAssertTrue(transcriptView.exists, "\(what): the transcript is shown", file: file, line: line)
+        let bottom = last.frame.maxY, edge = transcriptView.frame.maxY
+        let frames = "last \(last.frame), transcript \(transcriptView.frame), composer \(composer.frame)"
+        XCTAssertLessThanOrEqual(bottom, edge + Self.frameTolerance, "\(what): the last message ends in view: \(frames)",
                                  file: file, line: line)
-        XCTAssertGreaterThan(bottom, composer.frame.minY - 200,
-                             "\(what): and just above it, not short of the end (\(last.frame), composer \(composer.frame))",
-                             file: file, line: line)
+        XCTAssertGreaterThan(bottom, edge - 200, "\(what): at the end, not short of it: \(frames)", file: file, line: line)
+        XCTAssertLessThanOrEqual(bottom, composer.frame.minY + Self.frameTolerance,
+                                 "\(what): above the composer: \(frames)", file: file, line: line)
     }
 }
