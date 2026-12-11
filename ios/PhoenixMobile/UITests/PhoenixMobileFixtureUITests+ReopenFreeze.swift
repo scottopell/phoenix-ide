@@ -19,17 +19,48 @@ extension PhoenixMobileFixtureUITests {
         let row = app.buttons["conversationList.row.seeded-heavy"]
         XCTAssertTrue(row.appears(within: 20), "the cached conversation is listed")
         for pass in 1...2 {
-            row.tap()
+            guard tapWhenSettled(row, "the list row", pass: pass) else { return }
             for _ in 0..<8 {
                 pause(1)
-                XCTAssertEqual(app.state, .runningForeground, "pass \(pass): the main thread was blocked")
+                guard running(pass: pass, while: "the conversation was open") else { return }
                 _ = app.staticTexts.count
             }
+            guard running(pass: pass, while: "the conversation was open") else { return }
             let last = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS %@", "tool result 232")).firstMatch
             XCTAssertTrue(last.exists, "pass \(pass): opened at its end")
-            app.navigationBars.buttons.firstMatch.tap()
+            guard tapWhenSettled(app.navigationBars.buttons["BackButton"], "Back", pass: pass) else { return }
             assertBackInTheList(row, pass: pass)
         }
+    }
+
+    /// Whether the app runs. If it does not, the failure quotes why it ended.
+    private func running(pass: Int, while doing: String) -> Bool {
+        guard app.state == .runningForeground else {
+            XCTFail("pass \(pass): the app ended while \(doing): \(whyTheAppEnded())")
+            return false
+        }
+        return true
+    }
+
+    /// Taps an element once it exists and can be hit, at its point on the screen, so a tap
+    /// does not depend on the element staying valid while XCUITest resolves it. If the app
+    /// ends first, the failure quotes why; if the element never settles, it says which.
+    private func tapWhenSettled(_ element: XCUIElement, _ name: String, pass: Int) -> Bool {
+        let deadline = Date().addingTimeInterval(20)
+        while Date() < deadline {
+            guard running(pass: pass, while: "waiting to tap \(name)") else { return false }
+            if element.exists, element.isHittable {
+                let frame = element.frame
+                app.coordinate(withNormalizedOffset: .zero)
+                    .withOffset(CGVector(dx: frame.midX, dy: frame.midY))
+                    .tap()
+                return true
+            }
+            pause(0.5)
+        }
+        guard running(pass: pass, while: "waiting to tap \(name)") else { return false }
+        XCTFail("pass \(pass): the app runs, and \(name) could not be tapped 20 s after it was looked for")
+        return false
     }
 
     /// After Back, the list is shown again with its row. Says which way it was not: the
