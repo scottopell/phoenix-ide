@@ -1,0 +1,138 @@
+import SwiftUI
+import XCTest
+
+@testable import PhoenixMobile
+
+/// REQ-IOS-026: the other unsent drafts of a ProductConversation are shown read-only,
+/// complete, with Copy text and Discard, above a row's composer and in History.
+@MainActor
+final class OtherDraftsTests: XCTestCase {
+    private static let automation: (get: @convention(c) () -> Int32, set: @convention(c) (Int32) -> Void)? = {
+        guard let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+              let get = dlsym(library, "_AXSAutomationEnabled"),
+              let set = dlsym(library, "_AXSSetAutomationEnabled")
+        else { return nil }
+        return (
+            unsafeBitCast(get, to: (@convention(c) () -> Int32).self),
+            unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self))
+    }()
+
+    private var previousDirectory: URL!
+
+    override func setUp() async throws {
+        previousDirectory = DiskStore.baseDirectory
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-other-drafts-\(UUID().uuidString)")
+        ComposerDraft.forgetStandInsForTesting()
+        ComposerDraft.forgetLiveDraftsForTesting()
+    }
+
+    override func tearDown() async throws {
+        ComposerDraft.forgetLiveDraftsForTesting()
+        try? FileManager.default.removeItem(at: DiskStore.baseDirectory)
+        DiskStore.baseDirectory = previousDirectory
+    }
+
+    private func draft(_ row: String, _ text: String, in product: String?) async -> ComposerDraft {
+        let draft = ComposerDraft.shared(rowId: row)
+        draft.text = text
+        if let product { draft.supply(DraftRelation(product_conversation_id: product, source: .list)) }
+        await draft.saveNow()
+        return draft
+    }
+
+    private let anchor = DraftTextAnchor(message_id: "m", sequence_id: 1, block_index: 0, utf16_start: 0, utf16_end: 5, quotation: "Hello")
+
+    /// Only the conversation's other non-empty drafts, stored or open; never the row's own,
+    /// another conversation's, or one with no known relation.
+    func testTheOtherDraftsAreTheConversationsOwn() async {
+        _ = await draft("A", "the row's own", in: "P")
+        _ = await draft("B", "an earlier transcript's", in: "P")
+        _ = await draft("C", "another conversation's", in: "Q")
+        _ = await draft("D", "no known relation", in: nil)
+        _ = await draft("E", "", in: "P")
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.others(in: "P", excluding: "A").map(\.rowId), ["B"])
+        XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["A", "B"], "in History")
+    }
+
+    /// Copy text holds all of it: text, notes, the note being written and a submission.
+    func testCopyTextIsComplete() async {
+        let draft = await draft("B", "Please check this.", in: "P")
+        XCTAssertTrue(draft.startNote(at: anchor))
+        draft.editUnfinishedNote("first note")
+        _ = draft.addUnfinishedNote()
+        XCTAssertTrue(draft.startNote(at: anchor))
+        draft.editUnfinishedNote("still writing")
+        let copied = draft.copiedText
+        XCTAssertTrue(copied.hasPrefix("Please check this."), copied)
+        XCTAssertTrue(copied.contains("Note 1 on \u{201C}Hello\u{201D}: first note"), copied)
+        XCTAssertTrue(copied.contains("Unfinished note on \u{201C}Hello\u{201D}: still writing"), copied)
+    }
+
+    /// Discard empties the draft, and is refused while a submission is being handed on.
+    func testDiscardIsRefusedWithASubmission() async {
+        let draft = await draft("B", "to drop", in: "P")
+        XCTAssertTrue(draft.discard())
+        XCTAssertTrue(draft.stored.isEmpty)
+        draft.text = "to send"
+        let recorded = await draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(recorded, .recorded)
+        XCTAssertFalse(draft.discard(), "its submission is not the reader's to drop")
+        XCTAssertEqual(draft.submission?.text, "to send")
+    }
+
+    /// Drawn above a composer: one block per other draft, its text read by VoiceOver,
+    /// with Copy text and Discard; Discard unavailable while a submission is under way.
+    func testTheBlocksAreDrawnWithTheirActions() async throws {
+        _ = await draft("A", "the row's own", in: "P")
+        _ = await draft("B", "an earlier transcript's draft", in: "P")
+        let sending = await draft("C", "being sent now", in: "P")
+        _ = await sending.recordSubmission(localId: "l1")
+        let previous = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+        defer { Self.automation?.set(previous) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        // Above a composer the blocks scroll: they take the room they need.
+        let above = UIHostingController(rootView: OtherDrafts(productConversationId: "P", excluding: "A", maxHeight: 600)
+            .environment(TranscriptRowState()))
+        window.rootViewController = above
+        window.isHidden = false
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertGreaterThan(above.sizeThatFits(in: CGSize(width: 390, height: 800)).height, 100, "the blocks take room")
+        // The same blocks as History draws them, walked as an assistive client reads them.
+        let host = UIHostingController(rootView: OtherDrafts(productConversationId: "P", excluding: "A")
+            .environment(TranscriptRowState()))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        var found: [(label: String, identifier: String, enabled: Bool)] = []
+        func walk(_ object: NSObject) {
+            if object.isAccessibilityElement {
+                let identifier = object.responds(to: NSSelectorFromString("accessibilityIdentifier"))
+                    ? (object.value(forKey: "accessibilityIdentifier") as? String ?? "") : ""
+                found.append((object.accessibilityLabel ?? "", identifier, !object.accessibilityTraits.contains(.notEnabled)))
+                return
+            }
+            var children = (object.accessibilityElements as? [NSObject]) ?? []
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count != NSNotFound, count > 0 {
+                children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            children.forEach(walk)
+            if children.isEmpty { (object as? UIView)?.subviews.forEach(walk) }
+        }
+        walk(host.view)
+        let labels = found.map(\.label)
+        XCTAssertTrue(labels.contains("an earlier transcript's draft"), labels.description)
+        XCTAssertTrue(labels.contains("Being sent: being sent now"), labels.description)
+        XCTAssertFalse(labels.contains("the row's own"), "the row's own draft is in its composer")
+        let discards = found.filter { $0.identifier == "otherDraft.discard" }
+        XCTAssertEqual(discards.count, 2)
+        XCTAssertEqual(discards.filter(\.enabled).count, 1, "unavailable with a submission")
+        XCTAssertEqual(found.filter { $0.identifier == "otherDraft.copy" }.count, 2)
+    }
+}

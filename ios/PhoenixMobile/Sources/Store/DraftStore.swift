@@ -243,6 +243,47 @@ final class ComposerDraft {
         }
     }
 
+    /// The other non-empty drafts the server placed in `productConversationId`, by row,
+    /// stored or open: what the read-only blocks show (REQ-IOS-026).
+    static func others(in productConversationId: String, excluding rowId: String?) -> [ComposerDraft] {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        return Set(stored + live.values.map(\.rowId)).subtracting([rowId].compactMap { $0 }).sorted()
+            .map { shared(rowId: $0) }
+            .filter { !$0.stored.isEmpty && $0.relation?.product_conversation_id == productConversationId }
+    }
+
+    /// Everything the draft holds as text, for Copy text: its text, its notes, the note
+    /// being written, and a submission still being handed to the queue.
+    var copiedText: String {
+        var parts: [String] = []
+        if !stored.text.isEmpty { parts.append(stored.text) }
+        for annotation in annotations {
+            parts.append("Note \(annotation.number) on \u{201C}\(annotation.anchor.quotation)\u{201D}: \(annotation.note)")
+        }
+        if let unfinished = stored.unfinished_note {
+            parts.append("Unfinished note on \u{201C}\(unfinished.anchor.quotation)\u{201D}: \(unfinished.note)")
+        }
+        if let submission = stored.submission, !submission.text.isEmpty {
+            parts.append("Being sent: \(submission.text)")
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Empties the draft's text, images and notes. Refused while a submission is being
+    /// handed to the queue, whose contents are not the reader's to drop.
+    @discardableResult
+    func discard() -> Bool {
+        guard stored.submission == nil else { return false }
+        change {
+            $0.text = ""
+            $0.images = []
+            $0.annotations = []
+            $0.unfinished_note = nil
+        }
+        return true
+    }
+
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
 

@@ -570,6 +570,7 @@ private struct ProductHistoryView: View {
             }
             Group {
                 if let cached {
+                    OtherDrafts(productConversationId: productConversationId, maxHeight: 240)
                     List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in

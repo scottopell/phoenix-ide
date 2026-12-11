@@ -182,6 +182,10 @@ struct ConversationView: View {
                     .padding(.horizontal, 12)
                     .background(.bar)
                 }
+                if let productConversationId = session.draft.relation?.product_conversation_id {
+                    OtherDrafts(productConversationId: productConversationId, excluding: session.conversationId,
+                                maxHeight: availableHeight * 0.3)
+                }
                 ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
             }
         }
