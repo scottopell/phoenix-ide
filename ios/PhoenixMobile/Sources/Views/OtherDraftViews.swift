@@ -11,19 +11,18 @@ struct OtherDrafts: View {
 
     /// Read when shown: which rows hold drafts changes only by this app's own actions.
     @State private var drafts: [ComposerDraft] = []
-    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
         let shown = drafts.filter { !$0.stored.isEmpty }
         Group {
             if !shown.isEmpty {
                 if let maxHeight {
-                    ScrollView {
-                        blocks(shown)
-                            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
-                    }
                     // As tall as the blocks, up to the limit; beyond it they scroll.
-                    .frame(height: min(contentHeight, maxHeight))
+                    ViewThatFits(in: .vertical) {
+                        blocks(shown)
+                        ScrollView { blocks(shown) }
+                    }
+                    .frame(maxHeight: maxHeight)
                     .background(.bar)
                 } else {
                     blocks(shown)
