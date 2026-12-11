@@ -142,38 +142,22 @@ jobs:
           ON_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           set -o pipefail
-          # A path a test file watches is obeyed by the rule below, so it must exist: a
-          # rename or a deletion fails here, in the pull request that makes it.
-          while IFS= read -r line; do
-            file=${line%%:*}
-            path=${line#*:// Runs on a pull request when it changes: }
-            [[ -e "$GITHUB_WORKSPACE/$path" ]] || { echo "::error::$file watches $path, which does not exist"; exit 1; }
-          done < <(grep -rH '^// Runs on a pull request when it changes: ' UITests || true)
-          skip=()
+          # Which capture tests to skip: scripts/ios_capture_skips.sh decides, under its own
+          # strict mode, and fails for a watched path that does not exist (tests/devpy).
+          changed=()
           if [[ "$ON_PULL_REQUEST" == "true" ]]; then
             # HEAD is the merge of the pull request into its base; HEAD^1 is the base.
-            changed=$(git diff --name-only HEAD^1 HEAD)
-            shared='^(ios/PhoenixMobile/UITests/PhoenixMobileFixtureUITests\.swift|ios/PhoenixMobile/Sources/Fixtures/FixtureHarness\.swift|ios/PhoenixMobile/Sources/PhoenixMobileApp\.swift|\.github/workflows/ios\.yml)$'
-            if grep -qE "$shared" <<<"$changed"; then
-              echo "running every capture test: the pull request changed what they share"
-            else
-              found=0
-              while IFS=: read -r file name; do
-                found=1
-                # A capture test's file may name other paths it watches, one per line, as
-                # "// Runs on a pull request when it changes: <path from the repository root>".
-                watched=$(sed -n 's|^// Runs on a pull request when it changes: ||p' "$file")
-                hit=$(grep -xF -f <(printf 'ios/PhoenixMobile/%s\n' "$file"; printf '%s\n' $watched) <<<"$changed" | head -1)
-                if [[ -n "$hit" ]]; then
-                  echo "running $name: $hit changed"
-                else
-                  skip+=("-skip-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name")
-                fi
-              done < <(grep -roE 'func test[A-Za-z0-9]*Captur[A-Za-z0-9]*' UITests | sed 's/:func /:/' | sort -u)
-              [[ $found -eq 1 ]] || { echo "no capture tests found" >&2; exit 1; }
-              [[ ${#skip[@]} -eq 0 ]] || printf 'skipping %s\n' "${skip[@]}"
-            fi
+            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-paths.txt"
+            changed=("$RUNNER_TEMP/changed-paths.txt")
           fi
+          skips=$(bash "$GITHUB_WORKSPACE/scripts/ios_capture_skips.sh" "$GITHUB_WORKSPACE" "${changed[@]}")
+          skip=()
+          while IFS= read -r line; do
+            if [[ -n "$line" ]]; then
+              skip+=("$line")
+              echo "skipping $line"
+            fi
+          done <<<"$skips"
           # A UI test that fails is run once more: hosted runners stop for seconds at a
           # time, and a query in flight then times out. One that fails twice fails the job.
           # The next step lists every test that needed its second run.
