@@ -40,13 +40,31 @@ struct MarkdownTableCanvas: UIViewRepresentable {
         CGSize(width: layout.widths.reduce(0, +), height: layout.heights.reduce(0, +))
     }
 
+    /// On the display's pixel grid, as SwiftUI places views.
+    private func pixel(_ value: CGFloat) -> CGFloat {
+        let scale = max(displayScale, 1)
+        return (value * scale).rounded() / scale
+    }
+
+    /// `rect`, with each edge on the pixel grid.
+    private func pixel(_ rect: CGRect) -> CGRect {
+        let x = pixel(rect.minX), y = pixel(rect.minY)
+        return CGRect(x: x, y: y, width: pixel(rect.maxX) - x, height: pixel(rect.maxY) - y)
+    }
+
     private var rows: [MarkdownTableCanvasView.Row] {
         var y: CGFloat = 0
+        var x: CGFloat = 0
+        let edges = layout.widths.map { width in
+            x += width
+            return x
+        }
         return table.rows.indices.map { row in
             defer { y += layout.heights[row] }
+            let exact = CGRect(x: 0, y: y, width: layout.widths.reduce(0, +), height: layout.heights[row])
             return MarkdownTableCanvasView.Row(
-                frame: CGRect(x: 0, y: y, width: layout.widths.reduce(0, +), height: layout.heights[row]),
-                widths: layout.widths, fill: MarkdownTableLayout.fill(row: row), isFirst: row == 0)
+                frame: pixel(exact), exact: exact, edges: edges, fill: MarkdownTableLayout.fill(row: row),
+                isFirst: row == 0)
         }
     }
 
@@ -72,8 +90,8 @@ struct MarkdownTableCanvas: UIViewRepresentable {
                         isCached: true, direction: nil, badges: cellBadges),
                     whole: wholeText.string == text.string ? nil : wholeText,
                     label: row == 0 && column == 0 ? label : table.label(row: row, column: column),
-                    frame: CGRect(
-                        x: x + padding.width, y: y + (layout.heights[row] - height) / 2, width: width, height: height),
+                    frame: pixel(CGRect(
+                        x: x + padding.width, y: y + (layout.heights[row] - height) / 2, width: width, height: height)),
                     row: row)
             }
         }
@@ -114,7 +132,13 @@ final class MarkdownTableCellText: MarkdownSpokenHost {
         self.start = start
         self.canvas = canvas
         let (storage, layout, container) = MarkdownLayout.stack(width: cell.frame.width)
-        storage.setAttributedString(cell.content.attributed)
+        let drawn = NSMutableAttributedString(attributedString: cell.content.attributed)
+        drawn.enumerateAttribute(.link, in: NSRange(location: 0, length: drawn.length)) { url, range, _ in
+            guard let url else { return }
+            drawn.removeAttribute(.link, range: range)
+            drawn.addAttribute(.markdownDrawnLink, value: url, range: range)
+        }
+        storage.setAttributedString(drawn)
         geometry = MarkdownTextGeometry(storage: storage, layout: layout, container: container, origin: cell.frame.origin)
     }
 
@@ -150,6 +174,7 @@ final class MarkdownTableRowView: UIView {
     var row: MarkdownTableCanvasView.Row?
     var cells: [MarkdownTableCellText] = []
     var line: CGFloat = 1
+    var scale: CGFloat = 1
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -171,21 +196,21 @@ final class MarkdownTableRowView: UIView {
     override func draw(_ rect: CGRect) {
         draws += 1
         guard let row, let context = UIGraphicsGetCurrentContext() else { return }
-        if let fill = row.fill {
-            fill.setFill()
-            context.fill(bounds)
-        }
-        UIColor.separator.setFill()
-        context.fill(CGRect(x: 0, y: 0, width: line, height: bounds.height))
-        var x: CGFloat = 0
-        for width in row.widths {
-            x += width
-            context.fill(CGRect(x: x - line, y: 0, width: line, height: bounds.height))
-        }
-        context.fill(CGRect(x: 0, y: bounds.height - line, width: bounds.width, height: line))
-        if row.isFirst { context.fill(CGRect(x: 0, y: 0, width: bounds.width, height: line)) }
         context.translateBy(x: -frame.minX, y: -frame.minY)
+        // Each rule is one pixel, at its edge's nearest pixel boundary.
+        UIColor.separator.setFill()
+        let exact = row.exact
+        func pixel(_ value: CGFloat) -> CGFloat { (value * scale).rounded() / scale }
+        let top = pixel(exact.minY), bottom = pixel(exact.maxY)
+        context.fill(CGRect(x: 0, y: top, width: line, height: bottom - top))
+        for edge in row.edges { context.fill(CGRect(x: pixel(edge) - line, y: top, width: line, height: bottom - top)) }
+        context.fill(CGRect(x: 0, y: bottom - line, width: pixel(exact.maxX), height: line))
+        if row.isFirst { context.fill(CGRect(x: 0, y: top, width: pixel(exact.maxX), height: line)) }
         for cell in cells {
+            context.saveGState()
+            // A text view clipped its text to its bounds: an inline code box at an edge too.
+            context.clip(to: cell.frame)
+            defer { context.restoreGState() }
             let paths = MarkdownDecoration.highlights(cell.highlighted, emphasized: cell.emphasized, in: cell.geometry)
             if let plain = paths.plain {
                 MarkdownAnnotationMark.highlight.setFill()
@@ -206,8 +231,12 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
     UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate, UIContextMenuInteractionDelegate
 {
     struct Row: Equatable {
+        /// On the pixel grid.
         var frame: CGRect
-        var widths: [CGFloat]
+        /// Where the layout puts the row, before it is put on the pixel grid.
+        var exact: CGRect
+        /// Each column's trailing edge, before it is put on the pixel grid.
+        var edges: [CGFloat]
         var fill: UIColor?
         var isFirst: Bool
     }
@@ -287,7 +316,10 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         for (index, view) in rowViews.enumerated() {
             view.frame = rows[index].frame
             view.row = rows[index]
+            // A layer's color, composited as SwiftUI's fills are.
+            view.backgroundColor = rows[index].fill ?? .clear
             view.line = line
+            view.scale = 1 / line
             view.cells = self.cells.filter { $0.row == index }
             view.setNeedsDisplay()
         }
@@ -422,9 +454,11 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         return super.gestureRecognizerShouldBegin(gestureRecognizer)
     }
 
+    /// With the text interaction's own gestures, which are on this view; never with a
+    /// scroll view's, so a drag that scrolls selects nothing.
     func gestureRecognizer(
         _ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer
-    ) -> Bool { true }
+    ) -> Bool { other.view === self }
 
     /// The word pressed, while a press selects by word.
     private var pressWord: NSRange?

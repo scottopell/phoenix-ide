@@ -1,6 +1,12 @@
 import CoreText
 import UIKit
 
+extension NSAttributedString.Key {
+    /// A link in text drawn without a text view: a layout manager draws `.link` in its
+    /// own color, and the text's color is the one to draw.
+    static let markdownDrawnLink = NSAttributedString.Key("PhoenixMarkdownDrawnLink")
+}
+
 /// Where a laid-out text is drawn: its TextKit 1 stack and the origin of its text
 /// container in a view. The one place that maps between points and characters, for a
 /// text view and for a table's drawn cells alike.
@@ -98,7 +104,8 @@ struct MarkdownTextGeometry {
     /// The link drawn under `point`.
     func link(at point: CGPoint) -> URL? {
         guard let index = character(at: point) else { return nil }
-        return storage.attribute(.link, at: index, effectiveRange: nil) as? URL
+        return (storage.attribute(.link, at: index, effectiveRange: nil)
+            ?? storage.attribute(.markdownDrawnLink, at: index, effectiveRange: nil)) as? URL
     }
 
     /// An insertion point's caret, where its line's runs place it in either direction.
