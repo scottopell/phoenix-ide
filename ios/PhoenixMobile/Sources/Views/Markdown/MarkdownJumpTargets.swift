@@ -39,6 +39,15 @@ final class MarkdownJumpTargets {
         let key = Key(messageID: jump.messageID, blockIndex: jump.blockIndex)
         pending = targets[key]?.view?.accept(jump) == true ? nil : jump
     }
+
+    /// Drops a jump still waiting for its block once its message is no longer drawn.
+    func keepPending(while drawn: (String) -> Bool) {
+        if let jump = pending, !drawn(jump.messageID) { pending = nil }
+    }
+
+    #if DEBUG
+    var pendingForTesting: MarkdownJump? { pending }
+    #endif
 }
 
 private struct MarkdownJumpTargetsKey: EnvironmentKey {

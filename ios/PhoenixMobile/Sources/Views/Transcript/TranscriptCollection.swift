@@ -23,6 +23,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private let streaming = StreamingReply()
     /// What every row reads besides its message, observed by the rows.
     private let context = TranscriptRowContext()
+    #if DEBUG
+    var jumpTargetsForTesting: MarkdownJumpTargets { context.jumpTargets }
+    #endif
 
     /// The rows' heights as drawn at `measuredWidth`; a row without one is estimated.
     private var heights: [TranscriptRow: CGFloat] = [:]
@@ -157,6 +160,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
         if streamingText.isEmpty { heights[.streaming] = nil }
         units = next
+        context.jumpTargets.keepPending { id in next.values.contains { $0.contains(id) } }
         self.outboxSession = outboxSession
         let queued = outboxSession != nil && !queuedIds.isEmpty
         if !queued { heights[.queue] = nil }

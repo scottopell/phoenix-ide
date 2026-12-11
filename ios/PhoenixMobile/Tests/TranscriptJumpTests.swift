@@ -92,4 +92,55 @@ final class TranscriptJumpTests: XCTestCase {
         let off = offCentre(cell.geometry.rect(of: range), in: view, scroll)
         XCTAssertLessThan(abs(off), 2, "the passage is \(off) pt from the middle")
     }
+
+    private final class Block: UIView, MarkdownJumpTarget {
+        var messageID = "m-1"
+        var accepted = 0
+        func accept(_ jump: MarkdownJump) -> Bool {
+            guard jump.messageID == messageID else { return false }
+            accepted += 1
+            return true
+        }
+    }
+
+    /// A jump that waits for its block is taken once: the block drawn again, or another
+    /// view reused for it, does not take it again.
+    func testAWaitingJumpIsTakenOnce() {
+        let targets = MarkdownJumpTargets()
+        targets.jump(MarkdownJump(messageID: "m-1", blockIndex: 2, range: NSRange(location: 0, length: 3)))
+        let block = Block()
+        targets.register(block, messageID: "m-1", blockIndex: 1)
+        XCTAssertEqual(block.accepted, 0, "another block of the message")
+        targets.register(block, messageID: "m-1", blockIndex: 2)
+        XCTAssertEqual(block.accepted, 1)
+        targets.register(block, messageID: "m-1", blockIndex: 2)
+        let reused = Block()
+        targets.register(reused, messageID: "m-1", blockIndex: 2)
+        XCTAssertEqual(block.accepted + reused.accepted, 1, "drawn again, or reused: not again")
+        XCTAssertNil(targets.pendingForTesting)
+    }
+
+    /// A jump whose message is no longer drawn is dropped: a block drawn later does not
+    /// take it, and another transcript never sees it.
+    func testAJumpWhoseMessageIsGoneIsDropped() throws {
+        let (controller, window) = try transcript()
+        defer { window.isHidden = true }
+        let targets = controller.jumpTargetsForTesting
+        // A block of the message that is never drawn: the jump waits.
+        update(controller, jump: MarkdownJump(messageID: "m-target", blockIndex: 99, range: NSRange(location: 0, length: 1)))
+        XCTAssertEqual(targets.pendingForTesting?.messageID, "m-target")
+        controller.update(
+            messages: messages.filter { $0.message_id != "m-target" }, toolIndex: [:], streamingText: "",
+            streamingRequestId: nil, environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
+        XCTAssertNil(targets.pendingForTesting, "dropped with its message")
+        let later = Block()
+        later.messageID = "m-target"
+        targets.register(later, messageID: "m-target", blockIndex: 99)
+        XCTAssertEqual(later.accepted, 0)
+
+        let (other, otherWindow) = try transcript()
+        defer { otherWindow.isHidden = true }
+        XCTAssertFalse(other.jumpTargetsForTesting === targets, "each transcript has its own")
+        XCTAssertNil(other.jumpTargetsForTesting.pendingForTesting)
+    }
 }
