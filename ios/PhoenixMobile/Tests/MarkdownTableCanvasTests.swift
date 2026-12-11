@@ -366,4 +366,63 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start)).minX, ink.minX, accuracy: 2)
         XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start + left.length)).minX, ink.maxX, accuracy: 2)
     }
+
+    /// An arrow key moves the way the cell's text runs: in a right-to-left cell, left is
+    /// forward; in a left-to-right one, backward.
+    func testArrowKeysFollowTheCellsDirection() throws {
+        func moved(_ canvas: MarkdownTableCanvasView, from offset: Int, _ direction: UITextLayoutDirection) -> Int? {
+            (canvas.position(from: MarkdownTableTextPosition(offset), in: direction, offset: 1) as? MarkdownTableTextPosition)?.offset
+        }
+        let hebrew = try hosted("| A |\n| --- |\n| שלום עולם |")
+        let rtl = try XCTUnwrap(hebrew.cells.last)
+        XCTAssertEqual(moved(hebrew, from: rtl.start + 2, .left), rtl.start + 3, "left is forward")
+        XCTAssertEqual(moved(hebrew, from: rtl.start + 2, .right), rtl.start + 1, "right is backward")
+        XCTAssertEqual(moved(hebrew, from: rtl.start + rtl.length, .right), rtl.start + rtl.length - 1, "from the end, by the last character")
+
+        let latin = try hosted("| A |\n| --- |\n| hello world |")
+        let ltr = try XCTUnwrap(latin.cells.last)
+        XCTAssertEqual(moved(latin, from: ltr.start + 2, .left), ltr.start + 1)
+        XCTAssertEqual(moved(latin, from: ltr.start + 2, .right), ltr.start + 3)
+        XCTAssertNil(moved(latin, from: ltr.start + 2, .up))
+
+        // Mixed directions: the cell's base direction decides, so repeated presses walk
+        // the cell one way, every step forward, no place twice.
+        for (source, key) in [("abc שלום def", UITextLayoutDirection.right), ("שלום abc עולם", .left)] {
+            let canvas = try hosted("| A |\n| --- |\n| \(source) |")
+            let cell = try XCTUnwrap(canvas.cells.last)
+            var at = cell.start
+            var seen: Set<Int> = [at]
+            while at < cell.start + cell.length {
+                let next = try XCTUnwrap(moved(canvas, from: at, key), "\(source) from \(at)")
+                XCTAssertEqual(next, at + 1, "\(source): forward by one")
+                XCTAssertTrue(seen.insert(next).inserted, "\(source): \(next) twice")
+                at = next
+            }
+        }
+
+        // Cells of opposite directions side by side: a move stops at the cell's edge and
+        // does not cross into the next cell and back.
+        let pair = try hosted("| A |\n| --- |\n| שלום |")
+        let header = try XCTUnwrap(pair.cells.first)
+        let hebrewCell = try XCTUnwrap(pair.cells.last)
+        // Checked while this table is shown: hosting the next one replaces it.
+        XCTAssertEqual(moved(pair, from: header.start + header.length, .right), header.start + header.length, "the header's end stays")
+        XCTAssertEqual(moved(pair, from: hebrewCell.start, .right), hebrewCell.start, "the Hebrew cell's start stays")
+        let wide = try hosted("| Ahead | שלום עולם |\n| --- | --- |\n| x | y |")
+        for cell in [try XCTUnwrap(wide.cells.first), try XCTUnwrap(wide.cells.dropFirst().first)] {
+            let edges = cell.start...(cell.start + cell.length)
+            for key in [UITextLayoutDirection.left, .right] {
+                var at = cell.start + cell.length / 2
+                var last = at
+                for _ in 0...(cell.length + 3) {
+                    let next = try XCTUnwrap(moved(wide, from: at, key))
+                    XCTAssertTrue(edges.contains(next), "\(cell.string) \(key.rawValue): \(next) outside the cell")
+                    last = at
+                    at = next
+                }
+                XCTAssertTrue(at == edges.lowerBound || at == edges.upperBound, "\(cell.string): at an edge, \(at)")
+                XCTAssertEqual(at, last, "\(cell.string): and stays there")
+            }
+        }
+    }
 }

@@ -450,7 +450,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private func show(_ jump: MarkdownJump, compact: Bool) {
         send(.jumped)
         let unit = units.values.first { $0.contains(jump.messageID) }
-        if case .toolRun(let run) = unit { MachineInputExpansion.shared.open(run.id) }
+        if case .toolRun(let run) = unit { context.rowState.set(.collapsed(run.id), open: true) }
         guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
         collectionView.layoutIfNeeded()
         collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)

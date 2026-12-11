@@ -127,6 +127,10 @@ struct MarkdownTextGeometry {
         return MarkdownTextCache.writingDirection(storage.string) == .rightToLeft
     }
 
+    /// Whether the text's paragraph runs right to left: its first strong character's
+    /// direction, as natural alignment decides.
+    var isBaseRightToLeft: Bool { MarkdownTextCache.writingDirection(storage.string) == .rightToLeft }
+
     /// An insertion point's caret, at the edge of the character it comes before, on the
     /// side that character's direction leads with; at a line's end, after the last one.
     func caret(at index: Int) -> CGRect {
