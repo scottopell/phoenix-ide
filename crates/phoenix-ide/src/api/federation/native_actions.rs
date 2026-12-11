@@ -1046,6 +1046,10 @@ fn native_create_status_case_body(
     }
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "one arm per scripted destination response"
+)]
 fn native_create_case_responses(
     case: &str,
     caller: InstanceId,
@@ -1094,7 +1098,12 @@ fn native_create_case_responses(
         }
         "shared_checkout_unsupported" => {
             status = "422 Unprocessable Entity";
-            br#"{"error_type":"invalid_request","error":"unknown field `workspace`"}"#.to_vec()
+            br#"{"error_type":"invalid_request","error":"invalid native action request"}"#.to_vec()
+        }
+        "shared_checkout_conflict" => {
+            status = "409 Conflict";
+            br#"{"error_type":"conflict","error":"native action conflicts with destination state"}"#
+                .to_vec()
         }
         "domain_rejection" => {
             status = "409 Conflict";
@@ -1287,6 +1296,14 @@ fn assert_native_create_case_outcome(
             Err(FederationClientError::NativeDomainRejected(message))
                 if message.contains("Use this checkout") && message.contains("created nothing")
         )),
+        "shared_checkout_conflict" => assert!(
+            matches!(
+                outcome,
+                Err(FederationClientError::NativeDomainRejected(message))
+                    if !message.contains("created nothing")
+            ),
+            "a conflict means a request with this id already exists"
+        ),
         "unsupported" => assert!(matches!(
             outcome,
             Err(FederationClientError::NativeEndpointUnsupported)
@@ -1338,7 +1355,10 @@ async fn native_create_test_fixture() -> NativeCreateTestFixture {
 }
 
 fn native_case_workspace(case: &str) -> ProductCreationWorkspace {
-    if case == "shared_checkout_unsupported" {
+    if matches!(
+        case,
+        "shared_checkout_unsupported" | "shared_checkout_conflict"
+    ) {
         ProductCreationWorkspace::UseThisCheckout
     } else {
         ProductCreationWorkspace::ManagedWorktree
@@ -1467,6 +1487,7 @@ async fn native_create_reconciles_only_uncertain_dispatch_failures_without_retry
         "invalid_product",
         "domain_rejection",
         "shared_checkout_unsupported",
+        "shared_checkout_conflict",
         "remote_failure",
         "unsupported",
         "disconnect",

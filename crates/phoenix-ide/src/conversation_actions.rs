@@ -478,6 +478,12 @@ struct CreationCwdPreparation {
 /// "Use this checkout" needs a Git checkout to share; a plain directory is
 /// refused rather than silently created as an ordinary Direct conversation.
 pub(crate) fn require_git_checkout(cwd: &Path) -> Result<(), String> {
+    if !cwd.is_dir() {
+        return Err(format!(
+            "Use this checkout needs an existing directory, but {} is not one",
+            cwd.display()
+        ));
+    }
     match crate::runtime::creation_worker::discover_product_repository(cwd)? {
         Some(_) => Ok(()),
         None => Err(format!(

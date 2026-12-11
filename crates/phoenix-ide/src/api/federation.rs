@@ -3931,10 +3931,12 @@ pub(crate) struct NativeActionFailure {
     body: NativeActionErrorBody,
 }
 
+const NATIVE_INVALID_REQUEST_TEXT: &str = "invalid native action request";
+
 impl NativeActionFailure {
     fn new(status: StatusCode, code: NativeActionErrorCode) -> Self {
         let error = match code {
-            NativeActionErrorCode::InvalidRequest => "invalid native action request",
+            NativeActionErrorCode::InvalidRequest => NATIVE_INVALID_REQUEST_TEXT,
             NativeActionErrorCode::Unauthorized => "native action authentication required",
             NativeActionErrorCode::Forbidden => "native action is not authorized",
             NativeActionErrorCode::NotFound => "native action target was not found",
@@ -5279,11 +5281,13 @@ pub(crate) async fn remote_native_create(
         }
         Err(FederationClientError::NativeDomainRejected(detail))
             if request.workspace
-                == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout =>
+                == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+                && detail.contains(NATIVE_INVALID_REQUEST_TEXT) =>
         {
             Err(FederationClientError::NativeDomainRejected(format!(
-                "destination rejected a Use this checkout creation and created nothing \
-                 (a destination that predates the choice rejects the field): {detail}"
+                "destination rejected the Use this checkout request as invalid and created nothing; \
+                 it may predate the choice, or the directory may not be a Git checkout there \
+                 ({detail})"
             )))
         }
         Err(error) => Err(error),

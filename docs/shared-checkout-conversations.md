@@ -11,7 +11,7 @@ Phoenix shows the choice only when the directory is a Git checkout.
 
 ## What "use this checkout" promises
 
-- The conversation's working directory is exactly the directory you selected, not the repository root.
+- The conversation's working directory is the directory you selected (its canonical path), not the repository root. A path that passes through a symbolic link is refused, as for any other new conversation.
 - Phoenix does not switch branches, reset, clean, stash, or edit your files, index or Git settings when it creates the conversation, retries or cancels the request, recovers after a restart, or closes the conversation. Close stops the conversation's own processes and moves it to History; the checkout stays as it is.
 - Several conversations can use the same checkout at once, and can sit next to managed conversations of the same repository. Each closes independently.
 

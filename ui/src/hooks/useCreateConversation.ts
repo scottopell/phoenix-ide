@@ -301,6 +301,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           setImages([]);
           setFiles([]);
           setSelectedLlmLanguage('phoenix-native');
+          setSelectedWorkspace('managed_worktree');
           clearNewConversationDraft();
           try {
             localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);

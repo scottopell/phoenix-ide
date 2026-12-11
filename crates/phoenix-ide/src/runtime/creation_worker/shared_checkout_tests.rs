@@ -385,6 +385,57 @@ async fn failed_shared_creation_on_a_plain_directory_creates_nothing() {
 }
 
 #[tokio::test]
+async fn shared_checkout_keeps_ordinary_path_validation_and_never_creates_directories() {
+    let fixture = dirty_checkout();
+    let before = snapshot(&fixture.repo);
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+    let link = fixture.repo.with_extension("link");
+    std::os::unix::fs::symlink(&fixture.repo, &link).unwrap();
+    let missing = fixture.repo.join("not-created-yet");
+    for (request_id, cwd, expected) in [
+        ("shared-symlink", link.clone(), None),
+        (
+            "shared-missing",
+            missing.clone(),
+            Some("needs an existing directory"),
+        ),
+    ] {
+        accept(
+            &db,
+            request_id,
+            &intent(&cwd, ProductCreationWorkspace::UseThisCheckout),
+        )
+        .await;
+        let claimed = db
+            .claim_product_creation(
+                request_id,
+                "worker",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let error = process_claimed_product_creation(&manager, &claimed)
+            .await
+            .unwrap_err();
+        if let Some(expected) = expected {
+            assert!(error.contains(expected), "{error}");
+        }
+        assert!(job(&db, request_id)
+            .await
+            .published_conversation_id
+            .is_none());
+        assert_no_git_ownership(&db, request_id).await;
+    }
+    assert!(!missing.exists());
+    std::fs::remove_file(&link).unwrap();
+    assert_eq!(snapshot(&fixture.repo), before);
+}
+
+#[tokio::test]
 async fn shared_and_managed_conversations_coexist_and_close_independently() {
     let fixture = dirty_checkout();
     let db = Database::open_in_memory().await.unwrap();

@@ -109,7 +109,12 @@ async fn process_claimed_product_creation(
         let home = manager.runtime_home().to_path_buf();
         move || {
             if shared_checkout {
-                crate::conversation_cwd::validate_conversation_cwd(&cwd)
+                if !Path::new(&cwd).is_dir() {
+                    return Err(format!(
+                        "Use this checkout needs an existing directory, but {cwd} is not one"
+                    ));
+                }
+                crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
             } else {
                 crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
             }
