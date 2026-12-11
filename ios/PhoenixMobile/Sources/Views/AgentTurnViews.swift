@@ -169,6 +169,14 @@ struct BashChip: View {
         return Array(trimmed.suffix(Self.tailLines))
     }
 
+    /// What VoiceOver reads: the command, how it ended and how long it took, then the
+    /// output lines the chip shows.
+    var spoken: String {
+        let head = ["bash", command, [status, duration].compactMap { $0 }.joined(separator: ", ")].joined(separator: ", ")
+        let lines = tail.map(String.init).filter { !$0.trimmingCharacters(in: .whitespaces).isEmpty }
+        return lines.isEmpty ? head : head + ". " + lines.joined(separator: "\n")
+    }
+
     var body: some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 3) {
@@ -189,7 +197,7 @@ struct BashChip: View {
             .background(open ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.12), in: RoundedRectangle(cornerRadius: 10))
         }
         .buttonStyle(.plain)
-        .accessibilityLabel(["bash", command, [status, duration].compactMap { $0 }.joined(separator: ", ")].joined(separator: ", "))
+        .accessibilityLabel(spoken)
         .accessibilityValue(open ? "Opened" : "")
         .accessibilityAddTraits(open ? .isSelected : [])
         .accessibilityIdentifier("transcript.bashChip")

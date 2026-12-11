@@ -35,6 +35,8 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertEqual(chip.duration, "41.2 s")
         XCTAssertEqual(chip.tail.count, BashChip.tailLines)
         XCTAssertEqual(chip.tail.last.map(String.init), "** TEST FAILED **")
+        XCTAssertTrue(chip.spoken.hasPrefix("bash, "), chip.spoken)
+        XCTAssertTrue(chip.spoken.hasSuffix(chip.tail.map(String.init).joined(separator: "\n")), "the shown output is spoken: \(chip.spoken)")
         let running = BashChip(block: turns[1].calls[1].block, result: turns[1].results["c5"], outcome: .underWay, open: false) {}
         XCTAssertEqual(running.status, "running")
         XCTAssertEqual(running.duration, "12.0 s", "a running command's time is how long it was waited on")
@@ -287,7 +289,7 @@ final class AgentTurnTests: XCTestCase {
         ]
         let waited = [
             try message(#"{"message_id":"w","sequence_id":3,"message_type":"agent","content":[{"type":"text","text":"Waiting."},{"type":"tool_use","id":"b2","name":"bash","input":{"op":"wait","handle":"h-9"}}]}"#),
-            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":65,\"duration_ms\":9000,\"lines\":[]}"}}"#),
+            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":65,\"duration_ms\":9000,\"lines\":[\"** TEST FAILED **\"]}"}}"#),
         ]
         let (controller, window) = try transcript(started)
         defer { window.isHidden = true }
@@ -302,6 +304,7 @@ final class AgentTurnTests: XCTestCase {
         let after = bashChipLabels(window)
         let first = try XCTUnwrap(after.first { $0.contains("make test") }, after.description)
         XCTAssertTrue(first.contains("exited 65") && first.contains("9.0 s") && !first.contains("running"), "the wait saw it exit: \(first)")
+        XCTAssertTrue(first.contains("** TEST FAILED **"), "its output, as the chip shows it, read with automation on: \(first)")
         XCTAssertTrue(after.contains { $0.contains("wait h-9") }, after.description)
     }
 }
