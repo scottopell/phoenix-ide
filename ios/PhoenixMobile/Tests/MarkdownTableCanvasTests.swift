@@ -384,5 +384,20 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertEqual(moved(latin, from: ltr.start + 2, .left), ltr.start + 1)
         XCTAssertEqual(moved(latin, from: ltr.start + 2, .right), ltr.start + 3)
         XCTAssertNil(moved(latin, from: ltr.start + 2, .up))
+
+        // Mixed directions: the cell's base direction decides, so repeated presses walk
+        // the cell one way, every step forward, no place twice.
+        for (source, key) in [("abc שלום def", UITextLayoutDirection.right), ("שלום abc עולם", .left)] {
+            let canvas = try hosted("| A |\n| --- |\n| \(source) |")
+            let cell = try XCTUnwrap(canvas.cells.last)
+            var at = cell.start
+            var seen: Set<Int> = [at]
+            while at < cell.start + cell.length {
+                let next = try XCTUnwrap(moved(canvas, from: at, key), "\(source) from \(at)")
+                XCTAssertEqual(next, at + 1, "\(source): forward by one")
+                XCTAssertTrue(seen.insert(next).inserted, "\(source): \(next) twice")
+                at = next
+            }
+        }
     }
 }
