@@ -124,16 +124,34 @@ final class AgentTurnTests: XCTestCase {
                 unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self))
     }()
 
-    /// How many opened chips a window shows, by their accessibility containers.
+    /// How many opened chips a window shows, by their accessibility containers. SwiftUI
+    /// makes its elements when they are asked for, so this asks for all of them.
     @MainActor
     private func openedChips(_ window: UIWindow) -> Int {
-        func walk(_ object: NSObject) -> Int {
-            let own = (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == "transcript.toolChip.opened" ? 1 : 0
-            let elements = (object.accessibilityElements as? [NSObject]) ?? []
-            if !elements.isEmpty { return own + elements.reduce(0) { $0 + walk($1) } }
-            return own + ((object as? UIView)?.subviews.filter { !$0.isHidden }.reduce(0) { $0 + walk($1) } ?? 0)
+        func identifier(_ object: NSObject) -> String? {
+            object.responds(to: NSSelectorFromString("accessibilityIdentifier"))
+                ? object.value(forKey: "accessibilityIdentifier") as? String : nil
         }
-        return walk(window)
+        func walk(_ object: NSObject) -> Int {
+            if let view = object as? UIView, view.isHidden { return 0 }
+            let own = identifier(object) == "transcript.toolChip.opened" ? 1 : 0
+            var children = (object.accessibilityElements as? [NSObject]) ?? []
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count != NSNotFound, count > 0 {
+                children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            if own == 1 { return 1 }
+            return children.reduce(0) { $0 + walk($1) }
+                + ((object as? UIView)?.subviews.reduce(0) { $0 + walk($1) } ?? 0)
+        }
+        // Elements are made on a later pass of the run loop.
+        var found = 0
+        for _ in 0..<10 {
+            found = walk(window)
+            if found > 0 { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        return found
     }
 
     @MainActor
