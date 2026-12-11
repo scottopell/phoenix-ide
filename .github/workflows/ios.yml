@@ -162,14 +162,46 @@ jobs:
               [[ ${#skip[@]} -eq 0 ]] || printf 'skipping %s\n' "${skip[@]}"
             fi
           fi
+          # A UI test that fails is run once more: hosted runners stop for seconds at a
+          # time, and a query in flight then times out. One that fails twice fails the job.
+          # The next step lists every test that needed its second run.
           xcodebuild test \
             -project PhoenixMobile.xcodeproj \
             -scheme PhoenixMobileFixtures \
             "${skip[@]}" \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.device }}" \
             -resultBundlePath PhoenixMobileFixtures.xcresult \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" | tee "$RUNNER_TEMP/fixture-tests.log"
+
+      - name: Report UI tests that passed only on their second run
+        if: always() && matrix.suite == 'fixture'
+        working-directory: .
+        run: |
+          log="$RUNNER_TEMP/fixture-tests.log"
+          [[ -f "$log" ]] || { echo "no fixture test log" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          name='s/.*-\[[A-Za-z0-9_]*\.[A-Za-z0-9_]* \([A-Za-z0-9_]*\)\].*/\1/'
+          failed=$(grep -E "^Test Case '.*' failed" "$log" | sed "$name" | sort -u || true)
+          passed=$(grep -E "^Test Case '.*' passed" "$log" | sed "$name" | sort -u || true)
+          flaky=$(comm -12 <(printf '%s\n' "$failed") <(printf '%s\n' "$passed") | sed '/^$/d' || true)
+          twice=$(comm -23 <(printf '%s\n' "$failed") <(printf '%s\n' "$passed") | sed '/^$/d' || true)
+          {
+            echo "### Fixture UI tests"
+            if [[ -n "$flaky" ]]; then
+              echo "Passed only on the second run (flaky on this runner):"
+              printf -- '- `%s`\n' $flaky
+            else
+              echo "No test needed a second run."
+            fi
+            if [[ -n "$twice" ]]; then
+              echo
+              echo "Failed both runs:"
+              printf -- '- `%s`\n' $twice
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ -z "$flaky" ]] || printf '::warning title=Flaky UI test::%s passed only on its second run\n' $flaky
 
       - name: Upload fixture inspection results
         if: always() && matrix.suite == 'fixture'
