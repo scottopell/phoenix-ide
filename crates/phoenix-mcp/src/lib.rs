@@ -5073,7 +5073,12 @@ impl McpClientManager {
     fn read_native_mcp_config(path: &Path) -> Result<HashMap<String, McpServerConfig>, String> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(HashMap::new()),
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && native_config_is_absent(path) =>
+            {
+                return Ok(HashMap::new());
+            }
             Err(error) => {
                 return Err(format!(
                     "Cannot read Phoenix config at {}: {}",
@@ -5124,8 +5129,15 @@ impl McpClientManager {
                     && valid_string_map("headers")
                     && http::build_request_headers(name, headers, auth).is_ok()
             }
-            McpServerConfig::Stdio { command, .. } => {
+            McpServerConfig::Stdio {
+                command, args, env, ..
+            } => {
                 !command.trim().is_empty()
+                    && !command.contains('\0')
+                    && args.iter().all(|arg| !arg.contains('\0'))
+                    && env.iter().all(|(key, value)| {
+                        !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
+                    })
                     && valid_string_map("env")
                     && entry.get("args").is_none_or(|args| {
                         args.as_array()
@@ -5321,6 +5333,20 @@ impl McpClientManager {
             }
         }
     }
+}
+
+fn native_config_is_absent(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                return ancestor != path
+                    && (!metadata.is_symlink() || std::fs::metadata(ancestor).is_ok());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
 }
 
 #[derive(serde::Deserialize)]
@@ -5657,6 +5683,12 @@ auth.headers = { "X-Api-Key" = "test-credential" }
             "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'https://example.com/mcp'\nheaders = { Authorization = 'bad placement' }",
             "version = 1\n[mcp_servers.remote]\ncommand = ' '",
             "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\nargs = [1]",
+            r#"version = 1
+[mcp_servers.remote]
+command = "ok"
+args = ["\u0000"]
+"#,
+            "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\nenv = { 'X=Y' = 'value' }",
             "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\ntimeoutSeconds = 0",
         ] {
             std::fs::write(&native, invalid).unwrap();
@@ -5666,6 +5698,40 @@ auth.headers = { "X-Api-Key" = "test-credential" }
                     .is_err()
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_native_config_symlink_is_a_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("config.toml");
+        let target = dir.path().join("shared.toml");
+        assert!(McpClientManager::read_config_sources(&native, &[])
+            .unwrap()
+            .is_empty());
+        std::os::unix::fs::symlink(&target, &native).unwrap();
+        assert!(McpClientManager::read_config_sources(&native, &[]).is_err());
+        std::fs::write(
+            target,
+            "version = 1\n[mcp_servers.local]\ncommand = '/bin/tools'",
+        )
+        .unwrap();
+        assert_eq!(
+            McpClientManager::read_config_sources(&native, &[])
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let parent = dir.path().join("phoenix-ide");
+        let target_dir = dir.path().join("settings");
+        let nested_config = parent.join("config.toml");
+        std::os::unix::fs::symlink(&target_dir, &parent).unwrap();
+        assert!(McpClientManager::read_config_sources(&nested_config, &[]).is_err());
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(McpClientManager::read_config_sources(&nested_config, &[])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
