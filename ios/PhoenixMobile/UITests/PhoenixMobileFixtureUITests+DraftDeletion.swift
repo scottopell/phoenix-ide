@@ -19,7 +19,7 @@ extension PhoenixMobileFixtureUITests {
             XCTAssertTrue(composer.appears(within: 5))
             composer.tap()
             composer.typeText("A draft not sent yet")
-            app.navigationBars.buttons.firstMatch.tap()
+            app.navigationBars.buttons["BackButton"].tap()
             pause(1.5)
             let settings = element("conversationList.settings")
             XCTAssertTrue(settings.appears(within: 5))
