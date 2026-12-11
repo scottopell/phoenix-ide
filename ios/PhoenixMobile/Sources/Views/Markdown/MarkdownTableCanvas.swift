@@ -93,7 +93,7 @@ struct MarkdownTableCanvas: UIViewRepresentable {
                     label: row == 0 && column == 0 ? label : table.label(row: row, column: column),
                     frame: pixel(CGRect(
                         x: x + padding.width, y: y + (layout.heights[row] - height) / 2, width: width, height: height)),
-                    row: row)
+                    row: row, column: column)
             }
         }
     }
@@ -108,17 +108,20 @@ struct MarkdownTableCanvas: UIViewRepresentable {
     }
 }
 
-/// One drawn cell: its laid-out text, and what is drawn and spoken with it.
+/// One drawn cell: its laid-out text, and what is drawn and spoken with it. The same
+/// cell keeps this object while its text stays the same, so VoiceOver's elements keep
+/// their host.
 @MainActor
 final class MarkdownTableCellText: MarkdownSpokenHost {
-    let content: SelectableTextBlock.Coordinator.Content
-    let whole: MarkdownText?
-    let label: String?
-    let frame: CGRect
-    let row: Int
+    private(set) var content: SelectableTextBlock.Coordinator.Content
+    private(set) var whole: MarkdownText?
+    private(set) var label: String?
+    private(set) var frame: CGRect
+    private(set) var row: Int
+    private(set) var column: Int
     /// Where the cell's text begins in the table's text.
-    let start: Int
-    let geometry: MarkdownTextGeometry
+    private(set) var start: Int
+    private(set) var geometry: MarkdownTextGeometry
     weak var canvas: MarkdownTableCanvasView?
     var highlighted: [NSRange] = []
     var emphasized: [NSRange] = []
@@ -130,17 +133,42 @@ final class MarkdownTableCellText: MarkdownSpokenHost {
         label = cell.label
         frame = cell.frame
         row = cell.row
+        column = cell.column
         self.start = start
         self.canvas = canvas
         let (storage, layout, container) = MarkdownLayout.stack(width: cell.frame.width)
-        let drawn = NSMutableAttributedString(attributedString: cell.content.attributed)
+        storage.setAttributedString(Self.drawn(cell.content))
+        geometry = MarkdownTextGeometry(storage: storage, layout: layout, container: container, origin: cell.frame.origin)
+    }
+
+    /// Takes the same cell's new frame, badges, metrics or label, keeping this object, its
+    /// text storage and its elements.
+    func refresh(_ cell: MarkdownTableCanvasView.Cell, start: Int) {
+        self.start = start
+        label = cell.label
+        whole = cell.whole
+        if !content.isSame(as: cell.content) {
+            content = cell.content
+            geometry.storage.setAttributedString(Self.drawn(cell.content))
+        }
+        if frame != cell.frame {
+            frame = cell.frame
+            geometry.container.size = CGSize(width: cell.frame.width, height: .greatestFiniteMagnitude)
+            geometry = MarkdownTextGeometry(
+                storage: geometry.storage, layout: geometry.layout, container: geometry.container,
+                origin: cell.frame.origin)
+        }
+    }
+
+    /// The text as drawn: a link keeps the text's color (see `markdownDrawnLink`).
+    private static func drawn(_ content: SelectableTextBlock.Coordinator.Content) -> NSAttributedString {
+        let drawn = NSMutableAttributedString(attributedString: content.attributed)
         drawn.enumerateAttribute(.link, in: NSRange(location: 0, length: drawn.length)) { url, range, _ in
             guard let url else { return }
             drawn.removeAttribute(.link, range: range)
             drawn.addAttribute(.markdownDrawnLink, value: url, range: range)
         }
-        storage.setAttributedString(drawn)
-        geometry = MarkdownTextGeometry(storage: storage, layout: layout, container: container, origin: cell.frame.origin)
+        return drawn
     }
 
     var text: MarkdownText { content.text }
@@ -248,10 +276,17 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         var label: String?
         var frame: CGRect
         var row: Int
+        var column: Int
 
         func isSame(as other: Cell) -> Bool {
-            frame == other.frame && row == other.row && label == other.label
+            frame == other.frame && row == other.row && column == other.column && label == other.label
                 && whole?.string == other.whole?.string && content.isSame(as: other.content)
+        }
+
+        /// The same cell's text, whatever its frame, badges or metrics: its host is kept.
+        func isSameText(as other: Cell) -> Bool {
+            row == other.row && column == other.column && content.text.isSame(as: other.content.text)
+                && whole?.string == other.whole?.string
         }
     }
 
@@ -294,20 +329,37 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         let same = rows == self.rows && cells.count == shownCells.count
             && zip(cells, shownCells).allSatisfy { $0.isSame(as: $1) }
         guard !same else { return }
+        // The selection's cell and where in it, to keep it if that cell's text stays.
+        let selected: (cell: MarkdownTableCellText, local: NSRange)? = selection.length > 0 && !self.cells.isEmpty
+            ? { let cell = self.cells[cellIndex(of: selection.location)]
+                return (cell, NSRange(location: selection.location - cell.start, length: selection.length)) }()
+            : nil
+        var kept: [Int: (MarkdownTableCellText, Cell)] = [:]
+        for (index, old) in shownCells.enumerated() where index < self.cells.count {
+            kept[old.row << 16 | old.column] = (self.cells[index], old)
+        }
         self.rows = rows
         shownCells = cells
         var start = 0
         self.cells = cells.map { cell in
             defer { start += cell.content.attributed.length + 1 }
+            if let (text, old) = kept[cell.row << 16 | cell.column], old.isSameText(as: cell) {
+                text.refresh(cell, start: start)
+                return text
+            }
             return MarkdownTableCellText(cell, start: start, canvas: self)
         }
         document = self.cells.map(\.string).joined(separator: "\n") as NSString
-        // A selection is of the text it was made in.
-        if selection.length > 0 || selection.location > 0 {
-            inputDelegate?.selectionWillChange(self)
+        // A selection in a cell whose text stays is kept, as each cell's text view kept its
+        // own; any other is of text that is gone.
+        inputDelegate?.selectionWillChange(self)
+        if let selected, self.cells.contains(where: { $0 === selected.cell }),
+           NSMaxRange(selected.local) <= selected.cell.length {
+            selection = NSRange(location: selected.cell.start + selected.local.location, length: selected.local.length)
+        } else {
             selection = NSRange(location: 0, length: 0)
-            inputDelegate?.selectionDidChange(self)
         }
+        inputDelegate?.selectionDidChange(self)
         while rowViews.count < rows.count {
             let view = MarkdownTableRowView()
             insertSubview(view, at: rowViews.count)

@@ -169,13 +169,21 @@ final class MarkdownTableCanvasTests: XCTestCase {
     private var controller: UIHostingController<AnyView>?
 
     /// A table whose source and settings can change in the same hosting controller.
+    private var openedInHost: [URL] = []
+
     private func hosted(
-        _ source: String, size: DynamicTypeSize = .large, weight: LegibilityWeight = .regular
+        _ source: String, size: DynamicTypeSize = .large, weight: LegibilityWeight = .regular,
+        marks: [MarkdownAnnotationMark] = []
     ) throws -> MarkdownTableCanvasView {
         let content = JSONValue.array([.object(["type": .string("text"), "text": .string(source)])])
         let view = AnyView(AgentMessageView(messageID: "m-1", content: content)
             .environment(\.dynamicTypeSize, size)
             .environment(\.legibilityWeight, weight)
+            .environment(\.markdownAnnotationMarks, marks)
+            .environment(\.openURL, OpenURLAction { [weak self] url in
+                self?.openedInHost.append(url)
+                return .handled
+            })
             .environment(TranscriptRowState())
             .frame(width: 360))
         if let controller {
@@ -241,22 +249,60 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertTrue(zip(display(canvas), before).allSatisfy { $0 > $1 }, "drawn again for dark mode")
     }
 
-    /// A selection is of the text it was made in: a new table in the same view, or new
-    /// text in the same table, leaves nothing selected.
-    func testASelectionDoesNotOutliveItsText() throws {
+    /// A selection in a cell whose text stays survives the table growing, as each cell's
+    /// text view kept its own; one in a table that is replaced does not.
+    func testASelectionSurvivesTheTableGrowingButNotAnotherTable() throws {
         let canvas = try hosted(Self.small)
         let cell = try XCTUnwrap(canvas.cells.last)
         canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start, length: 5))
         XCTAssertEqual(canvas.selectedText, "ready")
         let grown = Self.small + "\n| two | waiting |"
         XCTAssertTrue(try hosted(grown) === canvas)
-        XCTAssertEqual(canvas.selectedText, "", "an update of the same table")
+        XCTAssertEqual(canvas.selectedText, "ready", "a row arriving below keeps the selection")
 
         let next = try XCTUnwrap(canvas.cells.last)
         canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: next.start, length: 7))
         XCTAssertEqual(canvas.selectedText, "waiting")
         XCTAssertTrue(try hosted("| Other | Table |\n| --- | --- |\n| x | waiting too |") === canvas)
         XCTAssertEqual(canvas.selectedText, "", "another table in the same view")
+    }
+
+    /// VoiceOver holds a cell's elements, which hold their cell weakly: a cell whose text
+    /// stays keeps its object and its elements while the table grows, a column widens, or
+    /// its notes change; a cell whose text changed gets new ones.
+    func testACellKeepsItsHostAndElementsWhileTheTableChanges() throws {
+        let source = "| Name | Where |\n| --- | --- |\n| one | see [docs](https://x.y/a) |"
+        let canvas = try hosted(source)
+        let hosts = canvas.cells
+        let elements = hosts.map(\.spokenElements)
+        let link = try XCTUnwrap(elements.joined().first { $0.accessibilityTraits.contains(.link) })
+
+        // A row arrives whose text is wider: the columns widen, every frame moves.
+        _ = try hosted(source + "\n| a much longer name here | waiting for the deployment |")
+        let grown = canvas.cells
+        XCTAssertEqual(grown.count, hosts.count + 2)
+        for (index, host) in hosts.enumerated() {
+            XCTAssertTrue(grown[index] === host, "cell \(index) keeps its host")
+            XCTAssertTrue(zip(grown[index].spokenElements, elements[index]).allSatisfy { $0 === $1 }, "cell \(index) keeps its elements")
+        }
+        XCTAssertNotEqual(link.accessibilityFrame, .zero, "a kept element still has its frame")
+        openedInHost = []
+        XCTAssertTrue(link.accessibilityActivate())
+        XCTAssertEqual(openedInHost, [try XCTUnwrap(URL(string: "https://x.y/a"))], "a kept element still follows its link")
+
+        // Notes change: hosts stay, even where the note's number makes room in the line.
+        let one = try XCTUnwrap(canvas.cells.first { $0.string == "one" })
+        let block = Int(try XCTUnwrap(one.text.blockIndex))
+        let marks = [MarkdownAnnotationMark(
+            messageID: "m-1", blockIndex: block, range: NSRange(location: 0, length: 3), number: 1, note: "n", quotation: "one")]
+        _ = try hosted(source + "\n| a much longer name here | waiting for the deployment |", marks: marks)
+        XCTAssertTrue(canvas.cells.first { $0.string == "one" } === one, "a note keeps the cell's host")
+        XCTAssertFalse(one.highlighted.isEmpty, "and is drawn")
+
+        // A cell whose text changed gets a new host.
+        _ = try hosted("| Name | Where |\n| --- | --- |\n| uno | see [docs](https://x.y/a) |\n| a much longer name here | waiting for the deployment |", marks: marks)
+        XCTAssertFalse(canvas.cells.contains { $0 === one }, "a changed cell's host is new")
+        XCTAssertTrue(canvas.cells[1] === hosts[1], "an unchanged header keeps its host")
     }
 
     /// Select All is not offered: it would cross cells. Look Up and Translate read the
