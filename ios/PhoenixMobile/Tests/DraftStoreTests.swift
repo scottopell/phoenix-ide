@@ -175,6 +175,19 @@ final class DraftStoreTests: XCTestCase {
     }
 
     /// A stored draft that is not open is given its relation too.
+    /// A relation supplied before the row has any draft is kept for it: a draft made
+    /// later starts with it, saves it and reads it back.
+    func testARelationSuppliedBeforeTheDraftExistsIsKept() async {
+        ComposerDraft.supply(["h": "pc-x"], source: .productHistory)
+        XCTAssertNil(DiskStore.names(withPrefix: ComposerDraft.fileName(rowId: "h")).first, "no file for an empty draft")
+        let draft = ComposerDraft.shared(rowId: "h")
+        draft.text = "written after History loaded"
+        await draft.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.shared(rowId: "h").relation,
+                       DraftRelation(product_conversation_id: "pc-x", source: .productHistory))
+    }
+
     func testARelationReachesADraftThatIsNotOpen() async {
         let a = ComposerDraft.shared(rowId: "a")
         a.text = "x"
