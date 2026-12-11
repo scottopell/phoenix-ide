@@ -98,6 +98,7 @@ struct FixtureScenario: Identifiable {
         case subAgents = "subagents"
         case terminal
         case machineInputs = "machine-inputs"
+        case unknownTool = "unknown-tool"
         case toolRuns = "tool-runs"
     }
 
@@ -145,6 +146,7 @@ struct FixtureScenario: Identifiable {
         .subAgentsScenario,
         .terminalScenario,
         .machineInputsScenario,
+        .unknownToolScenario,
         .toolRunsScenario,
         .offlineScenario,
         .cachedScenario,

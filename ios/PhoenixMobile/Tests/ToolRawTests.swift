@@ -73,7 +73,7 @@ final class ToolRawRoutingTests: XCTestCase {
                 }
             }
         }
-        XCTAssertEqual(Set(ToolRenderer.allCases).subtracting([.generic]).subtracting(reached), [],
+        XCTAssertEqual(Set(ToolRenderer.allCases).subtracting([.generic, .plain]).subtracting(reached), [],
                        "each renderer of its own is reached by a fixture, through the raw menu")
     }
 

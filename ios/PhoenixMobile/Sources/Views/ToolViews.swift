@@ -31,16 +31,61 @@ enum ToolRenderer: Equatable, CaseIterable {
     case think
     case tmux
     case tmuxRun
+    /// A known tool without a card of its own: the generic cards, unmarked.
+    case plain
+    /// A tool this app does not know: the generic cards, marked as not drawn for it.
     case generic
 
-    /// Each tool with a renderer of its own, one line per tool, sorted by name.
+    /// Each tool the server installs, one line per tool, sorted by name. A tool not
+    /// listed (an MCP tool, or one newer than this app) is drawn as `.generic`.
     static let table: KeyValuePairs<String, ToolRenderer> = [
+        "answer_conversation_question": .plain,
+        "apply_goal": .plain,
+        "ask_user_question": .plain,
         "bash": .bash,
+        "browser_clear_console_logs": .plain,
+        "browser_click": .plain,
+        "browser_eval": .plain,
+        "browser_key_press": .plain,
+        "browser_navigate": .plain,
+        "browser_profile": .plain,
+        "browser_recent_console_logs": .plain,
+        "browser_resize": .plain,
+        "browser_snapshot": .plain,
         "browser_take_screenshot": .images,
+        "browser_type": .plain,
+        "browser_wait_for_selector": .plain,
+        "close_conversation": .plain,
+        "continue_conversation": .plain,
         "continue_subagent": .continueSubagent,
+        "create_conversation": .plain,
+        "keyword_search": .plain,
+        "list_user_questions": .plain,
+        "list_watched_conversations": .plain,
         "patch": .patch,
+        "post_user_question": .plain,
+        "prepare_goal": .plain,
+        "present_svg": .plain,
+        "previous_transcripts": .plain,
+        "propose_task": .plain,
+        "query_database": .plain,
+        "read_authority": .plain,
+        "read_automatic_continuation": .plain,
+        "read_conversation": .plain,
+        "read_event_evidence": .plain,
         "read_file": .readFile,
+        "read_goal": .plain,
         "read_image": .images,
+        "reminders": .plain,
+        "rename_conversation": .plain,
+        "resolve_reference": .plain,
+        "search": .plain,
+        "search_conversations": .plain,
+        "send_conversation_message": .plain,
+        "set_authority": .plain,
+        "set_automatic_continuation": .plain,
+        "skill": .plain,
+        "slack_gateway_reply": .plain,
         "spawn_agents": .spawnAgents,
         "submit_error": .submit,
         "submit_partial": .submit,
@@ -50,6 +95,12 @@ enum ToolRenderer: Equatable, CaseIterable {
         "think": .think,
         "tmux": .tmux,
         "tmux_run": .tmuxRun,
+        "tool_search": .plain,
+        "tracking": .plain,
+        "unwatch_conversation": .plain,
+        "watch_conversation": .plain,
+        "withdraw_user_question": .plain,
+        "work_scope_load": .plain,
     ]
 
     private static let byName = Dictionary(uniqueKeysWithValues: table.map { ($0.key, $0.value) })
@@ -73,7 +124,9 @@ struct ToolUseBlockView: View {
     var body: some View {
         switch Self.drawing(block) {
         case .hidden: EmptyView()
-        case .generic: GenericToolUseCard(block: block).rowScope("use:\(block["id"]?.stringValue ?? "")")
+        case .generic:
+            GenericToolUseCard(block: block, unknown: ToolIdentity.unknown(block["name"]?.stringValue))
+                .rowScope("use:\(block["id"]?.stringValue ?? "")")
         case .own(let card, let raw):
             ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
                 .rowScope("use:\(block["id"]?.stringValue ?? "")")
@@ -104,7 +157,7 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
-        case .images, .readFile, .terminalCommands, .generic: self = .generic
+        case .images, .readFile, .terminalCommands, .plain, .generic: self = .generic
         }
     }
 }
@@ -149,7 +202,10 @@ struct ToolResultMessageView: View {
     var body: some View {
         switch Self.drawing(content: content, toolUse: toolUse, displayData: displayData) {
         case .hidden: EmptyView()
-        case .generic: GenericToolResultCard(content: content).rowScope("result:\(content["tool_use_id"]?.stringValue ?? "")")
+        // Without the call, nothing is known of the tool to badge.
+        case .generic:
+            GenericToolResultCard(content: content, unknown: ToolIdentity.unknown(toolUse?.name))
+                .rowScope("result:\(content["tool_use_id"]?.stringValue ?? "")")
         case .own(let card, let raw):
             ToolRawMenu(raw: raw) { NativeToolResult(card: card) }
                 .rowScope("result:\(content["tool_use_id"]?.stringValue ?? "")")
@@ -232,7 +288,7 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
-        case .generic:
+        case .plain, .generic:
             self = .generic
         }
     }
