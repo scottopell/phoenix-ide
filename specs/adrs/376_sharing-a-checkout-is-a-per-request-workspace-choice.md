@@ -1,7 +1,7 @@
 # ADR-376: Sharing a checkout is a per-request workspace choice
 
 - **Status:** Accepted
-- **Date:** 2026-12-08
+- **Date:** 2026-12-11
 - **Affects:** REQ-PROJ-001, REQ-PROJ-002, REQ-PROJ-029, REQ-CCR-001, REQ-CCR-013, REQ-FED-022, REQ-FED-024, REQ-WL-002b
 
 ## Context

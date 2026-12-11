@@ -28,3 +28,11 @@ The Coordinator's `create_conversation` tool takes the same choice as `workspace
 ## Retrying
 
 The choice is part of the request. Retrying the same request replays it unchanged; changing or dropping the choice is a different request and is refused under the same request id.
+
+## What it looks like
+
+![The workspace choice with "Use this checkout" selected](screenshots/shared-checkout/choice-selected.png)
+
+![A conversation working in the shared directory, showing the checkout's own uncommitted changes](screenshots/shared-checkout/conversation-in-place.png)
+
+![A directory that is not a Git checkout offers no choice](screenshots/shared-checkout/plain-directory-no-choice.png)
