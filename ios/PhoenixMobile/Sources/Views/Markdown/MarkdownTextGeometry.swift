@@ -79,7 +79,11 @@ struct MarkdownTextGeometry {
 
     /// `range`, widened to whole composed characters.
     func composed(_ range: NSRange) -> NSRange {
-        let range = NSIntersectionRange(range, NSRange(location: 0, length: length))
+        // Clamped, not intersected: an empty range at the end is a place, which an
+        // intersection would move to the start.
+        let lower = min(max(range.location, 0), length)
+        let upper = min(max(NSMaxRange(range), lower), length)
+        let range = NSRange(location: lower, length: upper - lower)
         guard length > 0 else { return range }
         if range.length == 0 {
             guard range.location < length else { return range }

@@ -271,17 +271,29 @@ final class MarkdownTableCanvasTests: XCTestCase {
     }
 
     /// A selection never splits a composed character, such as an emoji, so Copy and Add
-    /// note get the text that is drawn.
+    /// note get the text that is drawn; an insertion point is never inside one.
     func testASelectionHoldsWholeComposedCharacters() throws {
         let canvas = try hosted("| A |\n| --- |\n| x😀y👩‍👩‍👧z |")
         let cell = try XCTUnwrap(canvas.cells.last)
-        // From inside the first emoji's surrogate pair to inside the family.
-        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start + 2, length: 4))
-        XCTAssertEqual(canvas.selectedText, "😀y👩‍👩‍👧")
-        for x in stride(from: cell.frame.minX, through: cell.frame.maxX, by: 1) {
-            let position = try XCTUnwrap(canvas.closestPosition(to: CGPoint(x: x, y: cell.frame.midY)) as? MarkdownTableTextPosition)
-            let local = position.offset - cell.start
-            XCTAssertEqual(cell.geometry.composed(NSRange(location: local, length: 0)).location, local, "x \(x)")
+        let text = cell.string as NSString
+        let emoji = text.rangeOfComposedCharacterSequence(at: 1)
+        let family = text.rangeOfComposedCharacterSequence(at: NSMaxRange(emoji) + 1)
+        XCTAssertGreaterThan(emoji.length, 1)
+        XCTAssertGreaterThan(family.length, 1)
+        // From inside the first emoji to inside the family: widened to both, whole.
+        canvas.selectedTextRange = MarkdownTableTextRange(
+            NSRange(location: cell.start + emoji.location + 1, length: family.location + 1 - emoji.location))
+        XCTAssertEqual(canvas.selectedText, text.substring(with: NSUnionRange(emoji, family)))
+        // The end of the text is a place of its own.
+        XCTAssertEqual(cell.geometry.composed(NSRange(location: text.length, length: 0)).location, text.length)
+        // Wherever a point falls, its position is between composed characters.
+        let boundaries = Set((0...text.length).filter { index in
+            index == text.length || text.rangeOfComposedCharacterSequence(at: index).location == index
+        })
+        for x in stride(from: cell.frame.minX - 4, through: cell.frame.maxX + 4, by: 1) {
+            let position = try XCTUnwrap(
+                canvas.closestPosition(to: CGPoint(x: x, y: cell.frame.midY)) as? MarkdownTableTextPosition)
+            XCTAssertTrue(boundaries.contains(position.offset - cell.start), "x \(x): \(position.offset - cell.start)")
         }
     }
 
