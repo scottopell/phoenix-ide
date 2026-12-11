@@ -252,7 +252,8 @@ final class ComposerDraft {
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
         return Set(stored + live.values.map(\.rowId)).subtracting([rowId].compactMap { $0 }).sorted()
             .map { shared(rowId: $0) }
-            .filter { !$0.stored.isEmpty && $0.relation?.product_conversation_id == productConversationId }
+            // A draft emptied by Discard whose removal failed is kept, to say so.
+            .filter { (!$0.stored.isEmpty || $0.durability == .unsaved) && $0.relation?.product_conversation_id == productConversationId }
     }
 
     /// Everything the draft holds as text, for Copy text: its text, its notes, the note

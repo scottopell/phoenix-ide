@@ -12,21 +12,21 @@ struct OtherDrafts: View {
     /// composer keeps the room.
     var collapsed = false
     @State private var opened: Set<String> = []
+    /// The blocks' own height, measured as they lay out.
+    @State private var contentHeight: CGFloat = 0
 
     var body: some View {
-        let shown = drafts.filter { !$0.stored.isEmpty }
+        // A draft whose discard has not been written stays, to say so.
+        let shown = drafts.filter { !$0.stored.isEmpty || $0.durability == .unsaved }
         if !shown.isEmpty {
-            if collapsed, opened.isEmpty {
-                // Summary rows only: as tall as they are, never more.
-                blocks(shown)
-                    .background(.bar)
-            } else if let maxHeight {
-                // As tall as the blocks, up to the limit; beyond it they scroll.
-                ViewThatFits(in: .vertical) {
+            if let maxHeight {
+                // As tall as the blocks, summaries or whole, up to the limit; beyond it
+                // they scroll.
+                ScrollView {
                     blocks(shown)
-                    ScrollView { blocks(shown) }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
                 }
-                .frame(maxHeight: maxHeight)
+                .frame(height: min(contentHeight, maxHeight))
                 .background(.bar)
             } else {
                 blocks(shown)
@@ -137,6 +137,18 @@ struct ReadOnlyDraftBlock: View {
                 .fullScreenCover(item: $shownImage) { shown in
                     DraftImageViewer(image: images[shown.id]) { shownImage = nil }
                 }
+            }
+            if draft.stored.isEmpty, draft.durability == .unsaved {
+                // Discarded in memory, but its file could not be removed: it would return.
+                HStack(spacing: 12) {
+                    Label("Not deleted from this device", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("Retry") { Task { await draft.saveNow() } }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("otherDraft.retryDiscard")
+                }
+                .frame(minHeight: 44)
             }
             HStack(spacing: 16) {
                 Button("Copy text") { Clipboard.pasteboard.string = draft.copiedText }
