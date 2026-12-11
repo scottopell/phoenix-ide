@@ -170,7 +170,6 @@ struct ConversationView: View {
                     } : nil)
                     .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)
                     .environment(\.markdownEmphasized, emphasized)
-                    .environment(\.markdownJump, jump)
                 StateDetailView(session: session, availableHeight: availableHeight)
                 if session.acceptsChatMessage, let unfinished = session.draft.unfinishedNote {
                     NoteDock(draft: session.draft, unfinished: unfinished)
