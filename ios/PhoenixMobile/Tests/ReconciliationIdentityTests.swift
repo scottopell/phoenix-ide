@@ -274,6 +274,28 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(draft.relation?.source, .lookup)
     }
 
+    /// REQ-IOS-026: a row known only by its draft's relation keeps its queue shown once
+    /// the draft is emptied, as by sending it.
+    func testARowsQueueIsFoundAfterItsDraftIsEmptied() async throws {
+        let model = makeModel()
+        model.installAPIForTesting()
+        let draft = ComposerDraft.shared(rowId: "B")
+        draft.text = "sent from B"
+        draft.supply(DraftRelation(product_conversation_id: "product-P", source: .list))
+        await draft.saveNow()
+        let stored = Outbox(conversationId: "B")
+        _ = await stored.enqueue(text: "queued on B")
+        draft.text = ""
+        await draft.saveNow()
+        XCTAssertTrue(ComposerDraft.others(in: "product-P", excluding: "A").isEmpty, "no draft block")
+        XCTAssertEqual(model.otherQueuedRows(of: "product-P", excluding: "A").rows.map(\.rowId), ["B"], "its queue still is")
+        // Also when the relation was supplied before the row had a draft.
+        ComposerDraft.supply(["C": "product-P"], source: .list)
+        let other = Outbox(conversationId: "C")
+        _ = await other.enqueue(text: "queued on C")
+        XCTAssertEqual(model.otherQueuedRows(of: "product-P", excluding: "A").rows.map(\.rowId), ["B", "C"])
+    }
+
     /// REQ-IOS-026, REQ-IOS-002: an entry whose message History has loaded for its own row
     /// is not shown queued; a message of the same id under another row does not count.
     func testAQueuedEntryDeliveredInHistoryIsNotShown() async throws {

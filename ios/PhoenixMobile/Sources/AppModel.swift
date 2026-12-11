@@ -634,7 +634,7 @@ final class AppModel {
         let history = cachedProductHistory(productConversationId: productConversationId)?.snapshot.segments ?? []
         var rows = Set(listStore.transcriptRowIds(forAggregateId: productConversationId))
         rows.formUnion(history.map(\.transcript_row_id))
-        rows.formUnion(ComposerDraft.others(in: productConversationId, excluding: nil).map(\.rowId))
+        rows.formUnion(ComposerDraft.rows(in: productConversationId))
         if let rowId { rows.remove(rowId) }
         var queued = QueuedRows()
         for row in rows.sorted() {

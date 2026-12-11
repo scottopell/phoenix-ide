@@ -268,6 +268,21 @@ final class ComposerDraft {
             .filter { (!$0.stored.isEmpty || $0.durability == .unsaved) && $0.relation?.product_conversation_id == productConversationId }
     }
 
+    /// Every row the server placed in `productConversationId`, as this app's drafts know
+    /// it: stored, open, or supplied in this process, whether or not the draft holds anything.
+    static func rows(in productConversationId: String) -> Set<String> {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        let store = DiskStore.baseDirectory.path + "\n"
+        let suppliedRows = supplied.compactMap { key, relation in
+            key.hasPrefix(store) && relation.product_conversation_id == productConversationId
+                ? String(key.dropFirst(store.count)) : nil
+        }
+        return Set(stored + live.values.map(\.rowId))
+            .filter { shared(rowId: $0).relation?.product_conversation_id == productConversationId }
+            .union(suppliedRows)
+    }
+
     /// Everything the draft holds as text, for Copy text: its text, its notes, the note
     /// being written, and a submission still being handed to the queue.
     var copiedText: String {
