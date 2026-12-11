@@ -348,6 +348,7 @@ private func loopbackListener() throws -> NWListener {
 
     /// REQ-IOS-026: a conversation deleted after the list forgot it is found by its row's
     /// draft relation, and every draft placed in it goes.
+    @MainActor
     func testADeletionTheListForgotIsFoundByTheDraftsRelation() async throws {
         let model = makeModel()
         for row in ["A", "B"] {
