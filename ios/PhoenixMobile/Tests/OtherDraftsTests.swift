@@ -145,4 +145,58 @@ final class OtherDraftsTests: XCTestCase {
         ComposerDraft.forgetLiveDraftsForTesting()
         XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["A", "C"], "after a relaunch too")
     }
+
+    private func elements(_ root: NSObject) -> [(object: NSObject, label: String, identifier: String)] {
+        var found: [(object: NSObject, label: String, identifier: String)] = []
+        func walk(_ object: NSObject) {
+            if object.isAccessibilityElement {
+                let identifier = object.responds(to: NSSelectorFromString("accessibilityIdentifier"))
+                    ? (object.value(forKey: "accessibilityIdentifier") as? String ?? "") : ""
+                found.append((object, object.accessibilityLabel ?? "", identifier))
+                return
+            }
+            var children = (object.accessibilityElements as? [NSObject]) ?? []
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count != NSNotFound, count > 0 {
+                children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            children.forEach(walk)
+            if children.isEmpty { (object as? UIView)?.subviews.forEach(walk) }
+        }
+        walk(root)
+        return found
+    }
+
+    /// With the keyboard up a block is only its one-line summary, so the composer keeps
+    /// the room; a tap shows the draft.
+    func testWithTheKeyboardUpABlockIsItsSummary() async throws {
+        let earlier = await draft("B", "an earlier transcript's draft", in: "P")
+        earlier.images = [ImagePayload(data: "aGVsbG8=", media_type: "image/png")]
+        await earlier.saveNow()
+        let previous = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+        defer { Self.automation?.set(previous) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        let host = UIHostingController(rootView: VStack(spacing: 0) {
+            Color.clear
+            OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"), maxHeight: 600, collapsed: true)
+            Color.gray.frame(height: 44)
+        }
+        .environment(TranscriptRowState()))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        var found = elements(host.view)
+        let summary = try XCTUnwrap(found.first { $0.identifier == "otherDraft.summary" }, found.map(\.label).description)
+        XCTAssertEqual(summary.label, "Unsent draft · 1 image")
+        XCTAssertFalse(found.map(\.label).contains("an earlier transcript's draft"), "only the summary")
+        XCTAssertTrue(summary.object.accessibilityActivate())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        found = elements(host.view)
+        XCTAssertTrue(found.map(\.label).contains("an earlier transcript's draft"), "a tap shows it")
+        XCTAssertFalse(found.contains { $0.identifier == "otherDraft.summary" })
+    }
 }

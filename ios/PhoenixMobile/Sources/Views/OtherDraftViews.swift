@@ -8,6 +8,10 @@ struct OtherDrafts: View {
     let drafts: [ComposerDraft]
     /// Above a composer the blocks scroll within this height; in History they do not.
     var maxHeight: CGFloat?
+    /// While the keyboard is up each block is its one-line summary, opened by a tap: the
+    /// composer keeps the room.
+    var collapsed = false
+    @State private var opened: Set<String> = []
 
     var body: some View {
         let shown = drafts.filter { !$0.stored.isEmpty }
@@ -29,11 +33,29 @@ struct OtherDrafts: View {
     private func blocks(_ shown: [ComposerDraft]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(shown, id: \.rowId) { draft in
-                ReadOnlyDraftBlock(draft: draft)
+                if collapsed, !opened.contains(draft.rowId) {
+                    Button { opened.insert(draft.rowId) } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                            Text(ReadOnlyDraftBlock.summary(draft)).font(.caption.weight(.semibold)).lineLimit(1)
+                            Spacer(minLength: 0)
+                        }
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Shows the draft")
+                    .accessibilityIdentifier("otherDraft.summary")
+                } else {
+                    ReadOnlyDraftBlock(draft: draft)
+                }
             }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
+        // Each time the keyboard comes up, every block is its summary again.
+        .onChange(of: collapsed) { _, collapsed in if collapsed { opened = [] } }
     }
 }
 
@@ -48,7 +70,10 @@ struct ReadOnlyDraftBlock: View {
         let id: Int
     }
 
-    private var summary: String {
+    private var summary: String { Self.summary(draft) }
+
+    /// "Unsent draft · 1 image · 1 note".
+    static func summary(_ draft: ComposerDraft) -> String {
         var parts = ["Unsent draft"]
         let images = draft.images.count + (draft.submission?.images.count ?? 0)
         if images > 0 { parts.append(images == 1 ? "1 image" : "\(images) images") }

@@ -21,6 +21,7 @@ struct ConversationView: View {
     /// The ProductConversation's other unsent drafts, read when the conversation opens and
     /// when its draft's relation becomes known.
     @State private var otherDrafts: [ComposerDraft] = []
+    @State private var keyboardShown = false
     @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
@@ -58,6 +59,12 @@ struct ConversationView: View {
             advanceRead()
         }
         .onChange(of: session.draft.relation) { readOtherDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardShown = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardShown = false
+        }
         .onDisappear {
             readCursor.disappeared()
             session.closeView()
@@ -189,7 +196,7 @@ struct ConversationView: View {
                     .padding(.horizontal, 12)
                     .background(.bar)
                 }
-                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3)
+                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
                 ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
             }
         }
