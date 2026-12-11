@@ -607,6 +607,11 @@ final class ConversationSession {
     /// draft still holds the submission it came from, and an entry made from a
     /// recorded submission also while the draft cannot be read.
     func withheldReason(for entry: OutboxEntry) -> String? {
+        Self.withheldReason(for: entry, draft: draft)
+    }
+
+    /// The same, from a row's draft alone: a row need not be open for it.
+    static func withheldReason(for entry: OutboxEntry, draft: ComposerDraft) -> String? {
         if entry.localId == draft.submission?.local_id {
             return "Waiting to finish saving this send"
         }

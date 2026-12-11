@@ -508,8 +508,8 @@ final class ComposerDraft {
     static func forgetLiveDraftsForTesting() { live = [:] }
 }
 
-/// Which drafts belong to which ProductConversation changed: a view that shows a
-/// conversation's other drafts reads them again.
+/// Which drafts belong to which ProductConversation, or what a queue holds, changed: a
+/// view that shows a conversation's other drafts and queued sends reads them again.
 @MainActor @Observable
 final class DraftRelations {
     static let shared = DraftRelations()

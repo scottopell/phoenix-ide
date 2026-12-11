@@ -638,16 +638,23 @@ final class AppModel {
         if let rowId { rows.remove(rowId) }
         var queued = QueuedRows()
         for row in rows.sorted() {
-            let entries = sessions[row]?.outbox.visibleEntries ?? Outbox.storedVisibleEntries(conversationId: row)
+            let entries: [OutboxEntry]?
+            if let owner = sessions[row] ?? drainSessions[row] {
+                // An open queue that could not be read shows nothing: it is named, not empty.
+                entries = owner.outbox.isReadable ? owner.outbox.visibleEntries : nil
+            } else {
+                entries = Outbox.storedVisibleEntries(conversationId: row)
+            }
             guard let entries else { queued.unreadable.append(row); continue }
             if !entries.isEmpty { queued.rows.append(.init(rowId: row, entries: entries)) }
         }
         return queued
     }
 
-    /// Why another row's entry is withheld, as far as an open session of that row knows.
+    /// Why another row's entry is withheld: from the row's draft, open or not.
     func withheldReason(row: String, entry: OutboxEntry) -> String? {
-        sessions[row]?.withheldReason(for: entry)
+        let draft = (sessions[row] ?? drainSessions[row])?.draft ?? ComposerDraft.shared(rowId: row)
+        return ConversationSession.withheldReason(for: entry, draft: draft)
     }
 
     /// Retry on another row's failed entry: the row is opened now, as its own composer

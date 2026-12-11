@@ -71,7 +71,10 @@ final class Outbox {
     }
 
     let conversationId: String
-    private(set) var entries: [OutboxEntry] = []
+    private(set) var entries: [OutboxEntry] = [] {
+        // Views showing other rows' queues read them again.
+        didSet { if entries != oldValue { DraftRelations.shared.changed() } }
+    }
     private var suppressedMessageIds: Set<String> = []
     /// False when the last disk write failed (storage full/unavailable).
     /// Queued entries then exist in memory only — the UI warns that they

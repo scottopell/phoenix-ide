@@ -299,8 +299,22 @@ final class ReconciliationIdentityTests: XCTestCase {
         // A session is what loads a row's transcript and talks to the server for it.
         XCTAssertEqual(model.sessionCountForTesting, sessionsBefore, "no row is opened to list its queue")
         XCTAssertTrue(model.otherQueuedRows(of: "product-P", excluding: "B").rows.isEmpty, "the open row's own queue is its own")
+        // Opened, an unreadable queue is still named, not shown as empty.
+        _ = model.session(for: "C")
+        XCTAssertEqual(model.otherQueuedRows(of: "product-P", excluding: "A").unreadable, ["C"])
+        // A queue change is announced, so a view showing it reads it again.
+        let before = DraftRelations.shared.version
+        _ = await stored.enqueue(text: "and another")
+        XCTAssertGreaterThan(DraftRelations.shared.version, before)
         let items = OtherDrafts.items(drafts: ComposerDraft.others(in: "product-P", excluding: "A"), queued: queued)
         XCTAssertEqual(items.map(\.id), ["draft:B", "draft:C", "entry:" + queued.rows[0].entries[0].localId, "unreadable"])
+        // Why an entry waits is known from its row's draft, the row not opened.
+        let held = ComposerDraft.shared(rowId: "B")
+        let recorded = await held.recordSubmission(localId: queued.rows[0].entries[0].localId)
+        XCTAssertEqual(recorded, .recorded)
+        XCTAssertEqual(model.withheldReason(row: "B", entry: queued.rows[0].entries[0]), "Waiting to finish saving this send")
+        // And the entry it came from shows once, in the draft's block.
+        XCTAssertFalse(OtherDrafts.items(drafts: ComposerDraft.others(in: "product-P", excluding: "A"), queued: queued).contains { $0.id.hasPrefix("entry:") })
     }
 
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
