@@ -43,7 +43,8 @@ final class AgentTurnTests: XCTestCase {
     func testAChipNamesWhatTheCallWasGiven() {
         XCTAssertEqual(ToolChip.summary(.object(["path": .string("Sources/Store/DraftStore.swift")])), "Sources/Store/DraftStore.swift")
         XCTAssertEqual(ToolChip.summary(.object(["b": .string("second"), "a": .string("first")])), "first")
-        XCTAssertEqual(ToolChip.summary(nil), "")
+        XCTAssertEqual(ToolChip.summary(nil), "no input")
+        XCTAssertEqual(ToolChip.summary(.object([:])), "no input", "never a blank summary")
         let one = JSONValue.object(["tasks": .array([.object(["task": .string("Fix the login flow")])])])
         XCTAssertEqual(ToolChip.summary(one), "Fix the login flow")
         let three = JSONValue.object(["tasks": .array(["Audit specs", "Write tests", "Review"].map { .object(["task": .string($0)]) })])

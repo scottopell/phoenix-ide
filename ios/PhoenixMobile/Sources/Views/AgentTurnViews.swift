@@ -74,7 +74,7 @@ struct ToolChip: View {
     /// What distinguishes one call from another: a path, a command, a pattern, else the
     /// first plain value, on one line.
     static func summary(_ input: JSONValue?) -> String {
-        guard let input else { return "" }
+        guard let input else { return "no input" }
         for key in ["path", "file_path", "cmd", "command", "pattern", "query", "url"] {
             if let value = input[key]?.stringValue, !value.isEmpty { return MachineInput.oneLine(value, max: 40) }
         }
@@ -87,7 +87,7 @@ struct ToolChip: View {
         if case .object(let fields) = input, !fields.isEmpty {
             return fields.count == 1 ? "1 field" : "\(fields.count) fields"
         }
-        return ""
+        return "no input"
     }
 
     /// The first non-empty string, depth first, an object's fields by name.
