@@ -31,6 +31,18 @@ enum TranscriptUnit: Identifiable {
         }
     }
 
+    /// How each of its chips ended. A turn's chips read the last state of the commands they
+    /// started, which a later message can change while its own messages stay the same.
+    var outcomes: [ToolOutcome] {
+        guard case .agentTurn(let turn) = self else { return [] }
+        return turn.calls.map { turn.outcome($0.id) }
+    }
+
+    /// It draws something other than `old` did.
+    func differs(from old: TranscriptUnit) -> Bool {
+        old.messages != messages || old.outcomes != outcomes
+    }
+
     func contains(_ messageID: String) -> Bool {
         switch self {
         case .message(let message): message.message_id == messageID

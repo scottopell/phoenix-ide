@@ -149,7 +149,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         var next: [String: TranscriptUnit] = [:]
         for unit in built + below {
             next[unit.id] = unit
-            if let old = units[unit.id], old.messages != unit.messages {
+            if let old = units[unit.id], unit.differs(from: old) {
                 changed.append(.unit(unit.id))
             }
         }
