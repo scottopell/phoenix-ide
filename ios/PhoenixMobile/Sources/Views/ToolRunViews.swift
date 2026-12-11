@@ -54,19 +54,28 @@ enum TranscriptUnit: Identifiable {
     }
 
     /// The last result each bash handle reported, in message order.
-    private static func latestBash(_ messages: [Message]) -> [String: Message] {
-        var names: [String: String] = [:]
-        var latest: [String: Message] = [:]
+    /// Each bash handle's last result and the last lines of its output. A read with `since`
+    /// returns only output after that offset, so its lines follow those seen before; any
+    /// other observation returns a whole window, which replaces them.
+    private static func latestBash(_ messages: [Message]) -> [String: BashObservation] {
+        var calls: [String: (name: String, incremental: Bool)] = [:]
+        var latest: [String: BashObservation] = [:]
         for message in messages {
             if message.message_type == "tool" {
-                guard let id = message.content["tool_use_id"]?.stringValue, names[id] == "bash",
+                guard let id = message.content["tool_use_id"]?.stringValue, let call = calls[id], call.name == "bash",
                       let text = message.content["content"]?.stringValue,
                       let outcome = BashOutcome.of(message.message_id, text), let handle = outcome.handle
                 else { continue }
-                latest[handle] = message
+                let lines = call.incremental ? (latest[handle]?.lines ?? []) + outcome.lines : outcome.lines
+                latest[handle] = BashObservation(result: message, lines: Array(lines.suffix(BashOutcome.tailLines)))
             } else if let blocks = message.content.arrayValue {
                 for block in blocks where block["type"]?.stringValue == "tool_use" {
-                    if let id = block["id"]?.stringValue, let name = block["name"]?.stringValue { names[id] = name }
+                    guard let id = block["id"]?.stringValue, let name = block["name"]?.stringValue else { continue }
+                    let input = block["input"]
+                    let request = input?["request"] ?? input
+                    // The server reads `lines` over `since`, and drops a `since` of 0.
+                    let since = request?["since"]?.numberValue ?? 0
+                    calls[id] = (name, since > 0 && request?["lines"] == nil)
                 }
             }
         }
@@ -176,7 +185,7 @@ struct AgentTurn {
     /// The results of its `think` calls, in order.
     var asides: [Message] = []
     /// The last result reported for each bash handle in the transcript.
-    var latest: [String: Message] = [:]
+    var latest: [String: BashObservation] = [:]
 
     /// An agent message with text and at least one tool call other than `think`.
     init?(_ message: Message) {
@@ -208,7 +217,17 @@ struct AgentTurn {
               let text = own.content["content"]?.stringValue,
               let handle = BashOutcome.of(own.message_id, text)?.handle
         else { return own }
-        return latest[handle] ?? own
+        return latest[handle]?.result ?? own
+    }
+
+    /// The last output lines a bash call's chip shows: every observation of its command
+    /// so far, not only the last one, which may be an empty incremental read.
+    func tail(_ callID: String) -> [String]? {
+        guard let own = results[callID], calls.first(where: { $0.id == callID })?.name == "bash",
+              let text = own.content["content"]?.stringValue,
+              let handle = BashOutcome.of(own.message_id, text)?.handle
+        else { return nil }
+        return latest[handle]?.lines
     }
 }
 
@@ -288,10 +307,20 @@ struct ToolRun {
 
 /// What a run needs from a bash result, read once per result: the transcript groups its
 /// runs again on each redraw, and decoding every command's output each time stalls it.
+/// A bash handle as last observed: its latest result, and its output's last lines.
+struct BashObservation: Equatable {
+    let result: Message
+    let lines: [String]
+}
+
 struct BashOutcome: Sendable {
     let handle: String?
     let inFlight: Bool
     let failure: Bool
+    /// The result's own output, its last lines.
+    let lines: [String]
+
+    static let tailLines = 3
 
     private static let cache = Cache()
 
@@ -299,6 +328,13 @@ struct BashOutcome: Sendable {
     /// Results decoded since launch.
     static var decodes: Int { cache.decodes }
     #endif
+
+    /// A text's last lines, trailing blank lines dropped.
+    static func lastLines(_ text: String) -> [String] {
+        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
+        let trimmed = lines.reversed().drop { $0.allSatisfy(\.isWhitespace) }.reversed()
+        return trimmed.suffix(tailLines).map(String.init)
+    }
 
     /// The outcome of result `id` whose text is `text`; nil for plain-text output.
     static func of(_ id: String, _ text: String) -> BashOutcome? {
@@ -331,7 +367,7 @@ struct BashOutcome: Sendable {
             let key = "\(id)#\(text.utf8.count)" as NSString
             if let entry = entries.object(forKey: key) { return entry.outcome }
             let outcome = BashResult(resultText: text).map {
-                BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure)
+                BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure, lines: BashOutcome.lastLines($0.outputText))
             }
             entries.setObject(Entry(outcome), forKey: key)
             lock.lock()

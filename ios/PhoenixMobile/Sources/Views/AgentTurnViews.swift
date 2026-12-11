@@ -56,7 +56,8 @@ private struct AgentTurnContent: View {
             }
         }
         if call.name == "bash" {
-            BashChip(block: call.block, result: turn.shownResult(call.id), outcome: turn.outcome(call.id), open: open, action: toggle)
+            BashChip(block: call.block, result: turn.shownResult(call.id), lines: turn.tail(call.id),
+                     outcome: turn.outcome(call.id), open: open, action: toggle)
         } else {
             ToolChip(name: call.name, summary: ToolChip.summary(call.block["input"]), outcome: turn.outcome(call.id), open: open, action: toggle)
         }
@@ -126,11 +127,13 @@ struct ToolChip: View {
 struct BashChip: View {
     let block: JSONValue
     let result: Message?
+    /// The command's last output lines across its observations, when its turn knows them.
+    var lines: [String]? = nil
     let outcome: ToolOutcome
     let open: Bool
     let action: () -> Void
 
-    static let tailLines = 3
+    static let tailLines = BashOutcome.tailLines
 
     private var bash: BashResult? { result?.content["content"]?.stringValue.flatMap { BashResult(resultText: $0) } }
 
@@ -163,10 +166,9 @@ struct BashChip: View {
     }
 
     var tail: [Substring] {
+        if let lines { return lines.map { Substring($0) } }
         guard let text = bash?.outputText ?? result?.content["content"]?.stringValue else { return [] }
-        let lines = text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)
-        let trimmed = lines.reversed().drop { $0.allSatisfy(\.isWhitespace) }.reversed()
-        return Array(trimmed.suffix(Self.tailLines))
+        return BashOutcome.lastLines(text).map { Substring($0) }
     }
 
     /// What VoiceOver reads: the command, how it ended and how long it took, then the

@@ -91,11 +91,56 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertEqual(turns[1].outcome("b2"), .failed)
         let wait = BashChip(block: turns[1].calls[0].block, result: turns[1].shownResult("b2"), outcome: .failed, open: false) {}
         XCTAssertEqual(wait.command, "wait h-9")
-        let run = BashChip(block: turns[0].calls[0].block, result: turns[0].shownResult("b1"), outcome: .failed, open: false) {}
+        let run = BashChip(block: turns[0].calls[0].block, result: turns[0].shownResult("b1"), lines: turns[0].tail("b1"), outcome: .failed, open: false) {}
         XCTAssertEqual(run.command, "make test")
         XCTAssertEqual(run.status, "exited 65", "the exit the wait saw")
         XCTAssertEqual(run.duration, "9.0 s")
         XCTAssertEqual(run.tail.map(String.init), ["** TEST FAILED **"])
+    }
+
+    /// Bash reads are output windows: a read with `since` returns only what came after,
+    /// so the chip's last lines follow on from those seen before, and an empty one keeps them.
+    func testAChipsOutputTailFollowsIncrementalReads() throws {
+        func turnsOf(_ messages: [Message]) -> [AgentTurn] {
+            TranscriptUnit.build(messages, compact: true).compactMap {
+                if case .agentTurn(let turn) = $0 { return turn } else { return nil }
+            }
+        }
+        func call(_ id: String, _ seq: Int, _ input: String) throws -> Message {
+            try message(#"{"message_id":"a\#(id)","sequence_id":\#(seq),"message_type":"agent","content":[{"type":"text","text":"Step."},{"type":"tool_use","id":"\#(id)","name":"bash","input":\#(input)}]}"#)
+        }
+        func result(_ id: String, _ seq: Int, _ body: String) throws -> Message {
+            let escaped = body.replacingOccurrences(of: "\"", with: "\\\"")
+            return try message(#"{"message_id":"r\#(id)","sequence_id":\#(seq),"message_type":"tool","content":{"tool_use_id":"\#(id)","content":"\#(escaped)"}}"#)
+        }
+        // Exited with three failure lines, then an empty incremental peek.
+        let exited = turnsOf([
+            try call("b1", 1, #"{"cmd":"make test"}"#),
+            try result("b1", 2, #"{"status":"exited","handle":"h-1","exit_code":65,"duration_ms":9000,"lines":["one failed","two failed","** TEST FAILED **"]}"#),
+            try call("b2", 3, #"{"op":"peek","handle":"h-1","since":40}"#),
+            try result("b2", 4, #"{"status":"exited","handle":"h-1","exit_code":65,"duration_ms":9000,"lines":[]}"#),
+        ])
+        XCTAssertEqual(exited[0].tail("b1"), ["one failed", "two failed", "** TEST FAILED **"], "an empty read keeps them")
+        XCTAssertEqual(exited[0].outcome("b1"), .failed)
+
+        // Running with output, then a wait with two new lines.
+        let waited = turnsOf([
+            try call("c1", 1, #"{"cmd":"make build"}"#),
+            try result("c1", 2, #"{"status":"still_running","handle":"h-2","waited_ms":5000,"lines":["a","b","c"]}"#),
+            try call("c2", 3, #"{"op":"wait","handle":"h-2","since":3}"#),
+            try result("c2", 4, #"{"status":"exited","handle":"h-2","exit_code":0,"duration_ms":7000,"lines":["d","e"]}"#),
+        ])
+        XCTAssertEqual(waited[0].tail("c1"), ["c", "d", "e"], "the old last line, then the two new")
+        XCTAssertEqual(waited[0].outcome("c1"), .done)
+
+        // A read without `since` is a whole window: it replaces what was seen.
+        let peeked = turnsOf([
+            try call("d1", 1, #"{"cmd":"make build"}"#),
+            try result("d1", 2, #"{"status":"still_running","handle":"h-3","waited_ms":5000,"lines":["a","b","c"]}"#),
+            try call("d2", 3, #"{"op":"peek","handle":"h-3"}"#),
+            try result("d2", 4, #"{"status":"still_running","handle":"h-3","waited_ms":6000,"lines":["x","y"]}"#),
+        ])
+        XCTAssertEqual(peeked[0].tail("d1"), ["x", "y"])
     }
 
     /// A `think` call's result arriving before another call's does not close the turn: the
