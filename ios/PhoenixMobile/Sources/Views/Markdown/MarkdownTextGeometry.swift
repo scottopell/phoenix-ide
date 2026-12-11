@@ -58,14 +58,28 @@ struct MarkdownTextGeometry {
         return (used.offsetBy(dx: origin.x, dy: origin.y), edge - room + origin.x)
     }
 
-    /// The insertion point nearest `point`.
+    /// The insertion point nearest `point`, between two composed characters.
     func index(nearest point: CGPoint) -> Int {
         guard length > 0 else { return 0 }
         var fraction: CGFloat = 0
         let character = layout.characterIndex(
             for: CGPoint(x: point.x - origin.x, y: point.y - origin.y), in: container,
             fractionOfDistanceBetweenInsertionPoints: &fraction)
-        return min(character + (fraction > 0.5 ? 1 : 0), length)
+        guard character < length else { return length }
+        let composed = storage.mutableString.rangeOfComposedCharacterSequence(at: character)
+        return fraction > 0.5 ? NSMaxRange(composed) : composed.location
+    }
+
+    /// `range`, widened to whole composed characters.
+    func composed(_ range: NSRange) -> NSRange {
+        let range = NSIntersectionRange(range, NSRange(location: 0, length: length))
+        guard length > 0 else { return range }
+        if range.length == 0 {
+            guard range.location < length else { return range }
+            let composed = storage.mutableString.rangeOfComposedCharacterSequence(at: range.location)
+            return NSRange(location: composed.location, length: 0)
+        }
+        return storage.mutableString.rangeOfComposedCharacterSequences(for: range)
     }
 
     /// The character drawn under `point`, if any.

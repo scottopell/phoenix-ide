@@ -551,11 +551,13 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         cells.lastIndex { $0.start <= offset } ?? 0
     }
 
+    /// `range` within one cell, and in whole composed characters.
     private func clamp(_ range: NSRange, to index: Int) -> NSRange {
         let cell = cells[index]
         let lower = min(max(range.location, cell.start), cell.start + cell.length)
         let upper = min(max(NSMaxRange(range), lower), cell.start + cell.length)
-        return NSRange(location: lower, length: upper - lower)
+        let local = cell.geometry.composed(NSRange(location: lower - cell.start, length: upper - lower))
+        return NSRange(location: local.location + cell.start, length: local.length)
     }
 
     private func rects(_ range: NSRange) -> [CGRect] {

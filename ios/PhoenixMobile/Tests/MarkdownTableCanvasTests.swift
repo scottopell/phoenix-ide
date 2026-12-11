@@ -269,4 +269,19 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertEqual(canvas.firstRect(for: range).width, try XCTUnwrap(cell.geometry.lineRects(
             of: NSRange(location: 6, length: 5)).first).width, accuracy: 0.01)
     }
+
+    /// A selection never splits a composed character, such as an emoji, so Copy and Add
+    /// note get the text that is drawn.
+    func testASelectionHoldsWholeComposedCharacters() throws {
+        let canvas = try hosted("| A |\n| --- |\n| x😀y👩‍👩‍👧z |")
+        let cell = try XCTUnwrap(canvas.cells.last)
+        // From inside the first emoji's surrogate pair to inside the family.
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start + 2, length: 4))
+        XCTAssertEqual(canvas.selectedText, "😀y👩‍👩‍👧")
+        for x in stride(from: cell.frame.minX, through: cell.frame.maxX, by: 1) {
+            let position = try XCTUnwrap(canvas.closestPosition(to: CGPoint(x: x, y: cell.frame.midY)) as? MarkdownTableTextPosition)
+            let local = position.offset - cell.start
+            XCTAssertEqual(cell.geometry.composed(NSRange(location: local, length: 0)).location, local, "x \(x)")
+        }
+    }
 }
