@@ -35,3 +35,23 @@ The probe that measured this is `TranscriptRowProfileTests`, on the local branch
 ## Order
 
 After ADR-370's slice (c). It is a smoothness improvement to a cost both containers already pay.
+
+## Drawn tables
+
+The drawn-table change draws a table's cells without text views.
+
+| Table (rows x cols) | Before: first layout + draw (ms) | After: first layout + draw (ms) |
+|---|---|---|
+| 21x4 | 171 | 26 |
+| 100x4 | 970 | 104 |
+
+At 100x4, all 400 cells' TextKit stacks are still built when the table is laid out, and all 100 row views are drawn at the first commit, whether or not they are on screen. Medians at 100x4:
+
+| Stage | Cold (ms) | Warm (ms) |
+|---|---|---|
+| Layout, including the table layout's first measurement | 64 | 24 |
+| Draw | 39 | 39 |
+
+## Follow-up
+
+Build and draw only the rows near the viewport. That means a TextKit stack and a drawn row only for the rows on screen and a screen beyond, made as the table or the transcript scrolls. Accessibility frames and jumps would then have to make a row's stacks on demand.
