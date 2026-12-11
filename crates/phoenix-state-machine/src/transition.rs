@@ -4139,9 +4139,15 @@ pub fn transition_sub_agent(
         // ============================================================
         // Terminal state absorption (Completed / Failed)
         // ============================================================
+        // A first request and a request resumed after credential recovery both
+        // start the child's own turn at attempt 1 and dispatch only the request.
         (
             SubAgentState::Core(CoreState::Idle),
             SubAgentEvent::SubAgent(SubAgentOnlyEvent::PersistedBootstrap),
+        )
+        | (
+            SubAgentState::AwaitingRecovery { .. },
+            SubAgentEvent::SubAgent(SubAgentOnlyEvent::CredentialBecameAvailable),
         ) => Ok(
             SubAgentTransitionResult::new(SubAgentState::Core(CoreState::LlmRequesting {
                 attempt: 1,
@@ -4313,32 +4319,7 @@ pub fn transition_sub_agent(
         // Sub-agent UserCancel -> Failed (from any other non-terminal core state)
         // ============================================================
         (SubAgentState::Core(_), SubAgentEvent::Core(CoreEvent::UserCancel { reason, cause })) => {
-            if cause == CancelCause::Timeout {
-                return Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
-                    error: "Sub-agent timed out".to_string(),
-                    error_kind: ErrorKind::TimedOut,
-                })
-                .with_effect(Effect::AbortLlm)
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::NotifyParent {
-                    outcome: SubAgentOutcome::TimedOut,
-                }));
-            }
-            let error = reason
-                .clone()
-                .unwrap_or_else(|| "Cancelled by parent".to_string());
-            Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
-                error: error.clone(),
-                error_kind: ErrorKind::Cancelled,
-            })
-            .with_effect(Effect::AbortLlm)
-            .with_effect(Effect::PersistState)
-            .with_effect(Effect::NotifyParent {
-                outcome: SubAgentOutcome::Failure {
-                    error,
-                    error_kind: ErrorKind::Cancelled,
-                },
-            }))
+            Ok(sub_agent_cancelled(reason, cause))
         }
 
         // Overload retry exhaustion is terminal for sub-agents. Core state uses
@@ -4376,6 +4357,83 @@ pub fn transition_sub_agent(
                 }));
             }
             Ok(core_result.into_sub_agent_result())
+        }
+
+        // ============================================================
+        // Sub-agent credential recovery: wait, then resume the same request
+        // ============================================================
+        // A credential source that is actively recovering holds the child in
+        // `AwaitingRecovery`; the history is untouched, so resuming re-issues
+        // only the pending request and re-runs no tool. A source that is not
+        // recovering (including one that explicitly requires a human sign-in)
+        // never reaches this arm: its error carries `recovery_in_progress:
+        // false` and fails the child immediately below.
+        (
+            SubAgentState::Core(CoreState::LlmRequesting { .. }),
+            SubAgentEvent::Core(CoreEvent::LlmError {
+                message,
+                error_kind: ErrorKind::Auth,
+                recovery_in_progress: true,
+                ..
+            }),
+        ) => Ok(
+            SubAgentTransitionResult::new(SubAgentState::AwaitingRecovery {
+                message,
+                error_kind: ErrorKind::Auth,
+            })
+            .with_effect(Effect::PersistState)
+            .with_effect(Effect::notify_state_change()),
+        ),
+
+        (
+            SubAgentState::AwaitingRecovery { error_kind, .. },
+            SubAgentEvent::SubAgent(SubAgentOnlyEvent::CredentialHelperFailed { message, cause }),
+        ) => {
+            let error_kind = credential_failure_kind(error_kind, cause);
+            Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
+                error: message.clone(),
+                error_kind: error_kind.clone(),
+            })
+            .with_effect(Effect::PersistState)
+            .with_effect(Effect::NotifyParent {
+                outcome: SubAgentOutcome::Failure {
+                    error: message,
+                    error_kind,
+                },
+            }))
+        }
+
+        (
+            SubAgentState::AwaitingRecovery { .. },
+            SubAgentEvent::SubAgent(SubAgentOnlyEvent::CredentialRecoveryExpired { bound }),
+        ) => {
+            let error = format!(
+                "Credential recovery did not finish within {}; the sub-agent stopped waiting",
+                describe_wait_bound(bound)
+            );
+            Ok(SubAgentTransitionResult::new(SubAgentState::Failed {
+                error: error.clone(),
+                error_kind: ErrorKind::TimedOut,
+            })
+            .with_effect(Effect::PersistState)
+            .with_effect(Effect::NotifyParent {
+                outcome: SubAgentOutcome::Failure {
+                    error,
+                    error_kind: ErrorKind::TimedOut,
+                },
+            }))
+        }
+
+        (
+            SubAgentState::AwaitingRecovery { .. },
+            SubAgentEvent::Core(CoreEvent::UserCancel { reason, cause }),
+        ) => Ok(sub_agent_cancelled(reason, cause)),
+
+        (SubAgentState::AwaitingRecovery { .. }, event) => {
+            Err(TransitionError::InvalidTransition {
+                state: state.variant_name(),
+                event: event.variant_name(),
+            })
         }
 
         // ============================================================
@@ -4632,7 +4690,64 @@ pub fn transition_sub_agent(
             let core_result = transition_core(core_state, context, core_event)?;
             Ok(core_result.into_sub_agent_result())
         }
+
+        // Recovery notifications are meaningful only while awaiting recovery.
+        (
+            SubAgentState::Core(_),
+            event @ SubAgentEvent::SubAgent(
+                SubAgentOnlyEvent::CredentialBecameAvailable
+                | SubAgentOnlyEvent::CredentialHelperFailed { .. }
+                | SubAgentOnlyEvent::CredentialRecoveryExpired { .. },
+            ),
+        ) => Err(TransitionError::InvalidTransition {
+            state: state.variant_name(),
+            event: event.variant_name(),
+        }),
     }
+}
+
+/// A sub-agent stopped by its parent: the REQ-SA-006 deadline reports
+/// `TimedOut`, any other cancel reports `Cancelled`.
+fn sub_agent_cancelled(reason: Option<String>, cause: CancelCause) -> SubAgentTransitionResult {
+    if cause == CancelCause::Timeout {
+        return SubAgentTransitionResult::new(SubAgentState::Failed {
+            error: "Sub-agent timed out".to_string(),
+            error_kind: ErrorKind::TimedOut,
+        })
+        .with_effect(Effect::AbortLlm)
+        .with_effect(Effect::PersistState)
+        .with_effect(Effect::NotifyParent {
+            outcome: SubAgentOutcome::TimedOut,
+        });
+    }
+    let error = reason.unwrap_or_else(|| "Cancelled by parent".to_string());
+    SubAgentTransitionResult::new(SubAgentState::Failed {
+        error: error.clone(),
+        error_kind: ErrorKind::Cancelled,
+    })
+    .with_effect(Effect::AbortLlm)
+    .with_effect(Effect::PersistState)
+    .with_effect(Effect::NotifyParent {
+        outcome: SubAgentOutcome::Failure {
+            error,
+            error_kind: ErrorKind::Cancelled,
+        },
+    })
+}
+
+/// Render a credential-recovery wait bound for a failure message
+/// ("15 minutes", "30 seconds", "250 ms").
+fn describe_wait_bound(bound: std::time::Duration) -> String {
+    let secs = bound.as_secs();
+    if bound.subsec_nanos() != 0 {
+        return format!("{} ms", bound.as_millis());
+    }
+    let (count, singular, plural) = if secs >= 60 && secs.is_multiple_of(60) {
+        (secs / 60, "minute", "minutes")
+    } else {
+        (secs, "second", "seconds")
+    };
+    format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
 fn sub_agent_budget_exhausted(report: Option<String>) -> (SubAgentState, SubAgentOutcome) {
@@ -9378,6 +9493,297 @@ mod tests {
                 .any(|e| matches!(e, Effect::RequestContinuation { .. })),
             "Sub-agent should NOT request continuation"
         );
+    }
+
+    mod sub_agent_credential_recovery {
+        use super::*;
+        use crate::event::CredentialFailureCause;
+        use crate::state::SubAgentOutcome;
+
+        const GENERIC_FAILURE: &str =
+            "Credential recovery failed: the credential helper exited without a credential";
+        const SIGN_IN: &str = "Sign-in required — sign in from Phoenix to continue";
+
+        fn awaiting() -> ConvState {
+            ConvState::AwaitingRecovery {
+                message: "Waiting for authentication".to_string(),
+                error_kind: ErrorKind::Auth,
+                recovery_kind: RecoveryKind::Credential,
+                resume: RecoveryResumeTarget::ConversationTurn,
+            }
+        }
+
+        fn auth_error(message: &str, recovery_in_progress: bool) -> Event {
+            Event::LlmError {
+                message: message.to_string(),
+                error_kind: ErrorKind::Auth,
+                attempt: 1,
+                recovery_in_progress,
+                observed_at: phoenix_time::utc_now(),
+                resets_at: None,
+                observation: None,
+            }
+        }
+
+        fn notified(result: &TransitionResult) -> Option<&SubAgentOutcome> {
+            result.effects.iter().find_map(|effect| {
+                if let Effect::NotifyParent { outcome } = effect {
+                    Some(outcome)
+                } else {
+                    None
+                }
+            })
+        }
+
+        #[test]
+        fn recovering_auth_error_waits_instead_of_failing() {
+            let result = transition(
+                &ConvState::LlmRequesting { attempt: 2 },
+                &sub_agent_context(),
+                auth_error("Waiting for authentication", true),
+            )
+            .unwrap();
+            assert_eq!(result.new_state, awaiting());
+            assert!(notified(&result).is_none(), "the parent is not told");
+            assert!(result
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::PersistState)));
+        }
+
+        #[test]
+        fn auth_error_without_recovery_fails_immediately_with_its_message() {
+            for message in ["Credential unavailable — check API key", SIGN_IN] {
+                let result = transition(
+                    &ConvState::LlmRequesting { attempt: 1 },
+                    &sub_agent_context(),
+                    auth_error(message, false),
+                )
+                .unwrap();
+                assert!(matches!(
+                    &result.new_state,
+                    ConvState::Failed { error, error_kind: ErrorKind::Auth } if error == message
+                ));
+                assert!(matches!(
+                    notified(&result),
+                    Some(SubAgentOutcome::Failure {
+                        error_kind: ErrorKind::Auth,
+                        ..
+                    })
+                ));
+            }
+        }
+
+        #[test]
+        fn recovered_credential_resumes_only_the_pending_request() {
+            let result = transition(
+                &awaiting(),
+                &sub_agent_context(),
+                Event::CredentialBecameAvailable {
+                    observed_at: phoenix_time::utc_now(),
+                },
+            )
+            .unwrap();
+            assert_eq!(result.new_state, ConvState::LlmRequesting { attempt: 1 });
+            assert!(result
+                .effects
+                .iter()
+                .any(|e| matches!(e, Effect::RequestLlm)));
+            assert!(
+                result.effects.iter().all(|e| matches!(
+                    e,
+                    Effect::RequestLlm | Effect::PersistState | Effect::NotifyStateChange
+                )),
+                "no tool or history effect on resume: {:?}",
+                result.effects
+            );
+        }
+
+        #[test]
+        fn helper_failure_is_generic_and_never_asks_for_sign_in() {
+            let result = transition(
+                &awaiting(),
+                &sub_agent_context(),
+                Event::CredentialHelperFailed {
+                    message: GENERIC_FAILURE.to_string(),
+                    cause: CredentialFailureCause::HelperFailed,
+                },
+            )
+            .unwrap();
+            let ConvState::Failed { error, error_kind } = &result.new_state else {
+                panic!("expected Failed, got {:?}", result.new_state);
+            };
+            assert_eq!(*error_kind, ErrorKind::Auth);
+            assert!(!error.to_lowercase().contains("sign"), "{error}");
+            assert!(matches!(
+                notified(&result),
+                Some(SubAgentOutcome::Failure {
+                    error_kind: ErrorKind::Auth,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn unreachable_plan_reports_connectivity() {
+            let result = transition(
+                &awaiting(),
+                &sub_agent_context(),
+                Event::CredentialHelperFailed {
+                    message: "unreachable".to_string(),
+                    cause: CredentialFailureCause::ConnectivityUnavailable,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                result.new_state,
+                ConvState::Failed {
+                    error_kind: ErrorKind::ConnectivityUnavailable,
+                    ..
+                }
+            ));
+        }
+
+        #[test]
+        fn expired_wait_is_a_timed_out_failure_not_the_agent_deadline() {
+            let result = transition(
+                &awaiting(),
+                &sub_agent_context(),
+                Event::CredentialRecoveryExpired {
+                    bound: std::time::Duration::from_secs(600),
+                },
+            )
+            .unwrap();
+            let ConvState::Failed { error, error_kind } = &result.new_state else {
+                panic!("expected Failed, got {:?}", result.new_state);
+            };
+            assert_eq!(*error_kind, ErrorKind::TimedOut);
+            assert!(error.contains("10 minutes"), "{error}");
+            assert!(!error.to_lowercase().contains("sign"), "{error}");
+            assert!(matches!(
+                notified(&result),
+                Some(SubAgentOutcome::Failure {
+                    error_kind: ErrorKind::TimedOut,
+                    ..
+                })
+            ));
+        }
+
+        #[test]
+        fn cancellation_and_agent_deadline_keep_their_outcomes() {
+            let cancelled = transition(
+                &awaiting(),
+                &sub_agent_context(),
+                Event::UserCancel {
+                    reason: None,
+                    cause: CancelCause::UserRequested,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                cancelled.new_state,
+                ConvState::Failed {
+                    error_kind: ErrorKind::Cancelled,
+                    ..
+                }
+            ));
+            assert!(matches!(
+                notified(&cancelled),
+                Some(SubAgentOutcome::Failure {
+                    error_kind: ErrorKind::Cancelled,
+                    ..
+                })
+            ));
+
+            let timed_out = transition(
+                &awaiting(),
+                &sub_agent_context(),
+                Event::UserCancel {
+                    reason: None,
+                    cause: CancelCause::Timeout,
+                },
+            )
+            .unwrap();
+            assert!(matches!(
+                notified(&timed_out),
+                Some(SubAgentOutcome::TimedOut)
+            ));
+        }
+
+        #[test]
+        fn recovery_notifications_outside_the_wait_are_rejected() {
+            for event in [
+                Event::CredentialBecameAvailable {
+                    observed_at: phoenix_time::utc_now(),
+                },
+                Event::CredentialRecoveryExpired {
+                    bound: std::time::Duration::from_secs(1),
+                },
+            ] {
+                assert!(transition(
+                    &ConvState::LlmRequesting { attempt: 1 },
+                    &sub_agent_context(),
+                    event,
+                )
+                .is_err());
+            }
+        }
+
+        #[test]
+        fn a_parent_only_resume_target_is_not_a_sub_agent_state() {
+            let state = ConvState::AwaitingRecovery {
+                message: "m".to_string(),
+                error_kind: ErrorKind::Auth,
+                recovery_kind: RecoveryKind::Credential,
+                resume: RecoveryResumeTarget::ContinuationSummary {
+                    request: ContinuationSummaryRequest {
+                        operation_id: "op".to_string(),
+                        rejected_tool_calls: vec![],
+                        attempt: 1,
+                    },
+                },
+            };
+            assert!(SubAgentState::try_from(state).is_err());
+        }
+
+        #[test]
+        fn foreground_recovery_is_unchanged() {
+            let ctx = test_context();
+            let recovering = transition(
+                &ConvState::LlmRequesting { attempt: 1 },
+                &ctx,
+                auth_error("Waiting for authentication", true),
+            )
+            .unwrap();
+            assert_eq!(recovering.new_state, awaiting());
+            let resumed = transition(
+                &recovering.new_state,
+                &ctx,
+                Event::CredentialBecameAvailable {
+                    observed_at: phoenix_time::utc_now(),
+                },
+            )
+            .unwrap();
+            assert_eq!(resumed.new_state, ConvState::LlmRequesting { attempt: 1 });
+            let failed = transition(
+                &awaiting(),
+                &ctx,
+                Event::CredentialHelperFailed {
+                    message: "x".to_string(),
+                    cause: CredentialFailureCause::HelperFailed,
+                },
+            )
+            .unwrap();
+            assert!(matches!(failed.new_state, ConvState::Error { .. }));
+            assert!(transition(
+                &awaiting(),
+                &ctx,
+                Event::CredentialRecoveryExpired {
+                    bound: std::time::Duration::from_secs(1)
+                }
+            )
+            .is_err());
+        }
     }
 
     /// Build a sub-agent `ConvContext` (`is_sub_agent: true`).

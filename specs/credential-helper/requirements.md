@@ -224,3 +224,28 @@ AND SHALL NOT rerun the helper automatically
 network or VPN is down fails like any other helper. Naming the network cause
 sends the user to the actual fix, and rerunning the helper before the network
 returns would only repeat the failure.
+
+---
+
+### REQ-CREDHELPER-011: Explicit Sign-In Requirement
+
+THE SYSTEM SHALL let a credential source report that a human must sign in
+before it can supply a credential, as a typed signal separate from any hint
+text
+
+WHEN a source reports that signal AND supplies no credential
+THE SYSTEM SHALL fail the request with an authentication error that names the
+sign-in requirement and is not marked as recovering
+
+THE SYSTEM SHALL report the signal only for conditions that only a sign-in
+repairs (for the ChatGPT credential: missing or wrong-mode credentials, a
+missing refresh token, and a rejected refresh token)
+AND SHALL NOT report it for transient, superseded or I/O failures
+
+THE SYSTEM SHALL NOT report the signal for a credential helper, whose failure
+means only that the command finished without a credential
+
+**Rationale:** A prompt to sign in is only right when sign-in is the fix. A
+helper that exited non-zero may have hit a network error or a bug, so telling
+the user to sign in would misdirect them. Only a source that knows its state
+can say so.

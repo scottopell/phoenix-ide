@@ -644,6 +644,20 @@ async fn wait_for_optional_cancellation(cancellation: Option<CancellationToken>)
 /// Primary enforcement is max turns (REQ-PROJ-008). This catches stuck tool execution.
 const DEFAULT_SUBAGENT_TIMEOUT: Duration = Duration::from_mins(20);
 
+/// How long a sub-agent waits in `AwaitingRecovery` for its credential source to
+/// finish recovering before it fails with a timeout. Shorter than the helper's
+/// own run deadline so the child reports its own bounded wait first.
+const SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS: u32 = 600;
+const _: () = assert!(
+    SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS as u64
+        <= phoenix_llm::credential_helper::HELPER_RUN_DEADLINE.as_secs()
+);
+
+/// Failure text when the helper behind a sub-agent's credential settled
+/// without a credential. A helper failure is not a request to sign in.
+const SUB_AGENT_HELPER_FAILED_MESSAGE: &str =
+    "Credential recovery failed: the credential helper finished without a credential";
+
 /// Backstop deadline forcing `CancellingTool` to a terminal-direction state
 /// even when the tool task never observes its cancellation token and never
 /// returns (REQ-BED-005a, spec `config.cancellation_deadline`). The cooperative
@@ -3183,6 +3197,11 @@ where
     /// Credential helper for recovery settlement (REQ-BED-030).
     /// When the state is `AwaitingRecovery`, the select loop awaits `settled.notified()`.
     credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
+    /// How long a sub-agent stays in `AwaitingRecovery` before it times out.
+    sub_agent_credential_recovery_bound_secs: u32,
+    /// Set while a sub-agent's pending request is re-issued after credential
+    /// recovery: that request already spent its turn when it first dispatched.
+    resumes_credential_recovery: bool,
     /// Probe of the pinned access plan, consulted when the helper fails.
     connectivity_checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
     agent_config: phoenix_agents::AgentConfig,
@@ -3388,6 +3407,8 @@ where
             direct_turn_cancellation_initiated: false,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
+            sub_agent_credential_recovery_bound_secs: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS,
+            resumes_credential_recovery: false,
             connectivity_checker: None,
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
@@ -3500,6 +3521,12 @@ where
         self
     }
 
+    #[cfg(test)]
+    fn with_sub_agent_credential_recovery_bound_secs(mut self, secs: u32) -> Self {
+        self.sub_agent_credential_recovery_bound_secs = secs;
+        self
+    }
+
     pub fn with_connectivity_checker(
         mut self,
         checker: Option<Arc<phoenix_llm::ConnectivityChecker>>,
@@ -3583,6 +3610,21 @@ where
         self
     }
 
+    fn sub_agent_credential_recovery_bound(&self) -> Duration {
+        Duration::from_secs(u64::from(self.sub_agent_credential_recovery_bound_secs))
+    }
+
+    /// The bounded credential wait this child is in, if any.
+    fn sub_agent_reconnect(&self) -> Option<crate::api::wire::SubAgentReconnect> {
+        if !matches!(self.state, ConvState::AwaitingRecovery { .. }) {
+            return None;
+        }
+        let bound = chrono::Duration::from_std(self.sub_agent_credential_recovery_bound()).ok()?;
+        Some(crate::api::wire::SubAgentReconnect {
+            deadline_at: self.state_updated_at + bound,
+        })
+    }
+
     /// Record this child's current phase and show it on the parent's stream.
     async fn publish_sub_agent_activity(&mut self) {
         let Some(sender) = &self.sub_agent_activity else {
@@ -3597,6 +3639,7 @@ where
             &self.state,
             self.state_updated_at,
             self.sub_agent_retry.map(|(_, retry)| retry),
+            self.sub_agent_reconnect(),
         );
         sender.send_replace(Some(activity.clone()));
         if let Some((parent_conversation_id, dispatcher)) = &self.parent_dispatch {
@@ -3988,15 +4031,17 @@ where
         // waiting state — but arming here (not only on transition) is what makes
         // the backstop structural rather than dependent on the entry path.
         let now = phoenix_time::utc_now();
-        let remaining = overload_recovery_deadline_for(&self.state, now).or_else(|| {
-            Self::scheduler_deadline_for(&self.state).map(|duration| {
-                let elapsed = now
-                    .signed_duration_since(self.state_updated_at)
-                    .to_std()
-                    .unwrap_or_default();
-                duration.saturating_sub(elapsed)
-            })
-        });
+        let remaining = overload_recovery_deadline_for(&self.state, now)
+            .or_else(|| self.sub_agent_credential_recovery_remaining(now))
+            .or_else(|| {
+                Self::scheduler_deadline_for(&self.state).map(|duration| {
+                    let elapsed = now
+                        .signed_duration_since(self.state_updated_at)
+                        .to_std()
+                        .unwrap_or_default();
+                    duration.saturating_sub(elapsed)
+                })
+            });
         if let Some(remaining) = remaining {
             self.deadline = Some(phoenix_time::timer::Instant::now() + remaining);
         }
@@ -4460,7 +4505,11 @@ where
             }
         }
         Event::CredentialHelperFailed {
-            message: "Authentication failed — click Retry to try again".to_string(),
+            message: if self.context.is_sub_agent {
+                SUB_AGENT_HELPER_FAILED_MESSAGE.to_string()
+            } else {
+                "Authentication failed — click Retry to try again".to_string()
+            },
             cause: CredentialFailureCause::HelperFailed,
         }
     }
@@ -5620,6 +5669,9 @@ where
             self.proposed_approval_state = Some(result.new_state.clone());
         } else {
             let state_changed = result.new_state != old_state;
+            self.resumes_credential_recovery = self.context.is_sub_agent
+                && matches!(old_state, ConvState::AwaitingRecovery { .. })
+                && matches!(result.new_state, ConvState::LlmRequesting { .. });
             if self.pending_provider_replay_update.is_none()
                 && provider_replay_should_clear(&old_state, &result.new_state)
             {
@@ -7416,6 +7468,22 @@ where
         }
     }
 
+    /// Time a sub-agent has left to wait for its credential source, counted from
+    /// when it entered `AwaitingRecovery`.
+    fn sub_agent_credential_recovery_remaining(&self, now: DateTime<Utc>) -> Option<Duration> {
+        if !self.context.is_sub_agent || !matches!(self.state, ConvState::AwaitingRecovery { .. }) {
+            return None;
+        }
+        let elapsed = now
+            .signed_duration_since(self.state_updated_at)
+            .to_std()
+            .unwrap_or_default();
+        Some(
+            self.sub_agent_credential_recovery_bound()
+                .saturating_sub(elapsed),
+        )
+    }
+
     fn scheduler_deadline_for(state: &ConvState) -> Option<Duration> {
         match state {
             ConvState::ToolExecuting { current_tool, .. } => {
@@ -7509,15 +7577,17 @@ where
             return;
         }
         let now = phoenix_time::utc_now();
-        let remaining = overload_recovery_deadline_for(&self.state, now).or_else(|| {
-            Self::scheduler_deadline_for(&self.state).map(|duration| {
-                let elapsed = now
-                    .signed_duration_since(self.state_updated_at)
-                    .to_std()
-                    .unwrap_or_default();
-                duration.saturating_sub(elapsed)
-            })
-        });
+        let remaining = overload_recovery_deadline_for(&self.state, now)
+            .or_else(|| self.sub_agent_credential_recovery_remaining(now))
+            .or_else(|| {
+                Self::scheduler_deadline_for(&self.state).map(|duration| {
+                    let elapsed = now
+                        .signed_duration_since(self.state_updated_at)
+                        .to_std()
+                        .unwrap_or_default();
+                    duration.saturating_sub(elapsed)
+                })
+            });
         match remaining {
             Some(duration) if entered_waiting_variant || entered_distinct_bash_wait => {
                 self.deadline = Some(phoenix_time::timer::Instant::now() + duration);
@@ -7555,6 +7625,18 @@ where
             ConvState::CancellingTool { .. } => self.handle_cancelling_tool_timeout().await,
             ConvState::CancellingSubAgents { .. } => {
                 self.handle_cancelling_sub_agents_timeout().await;
+            }
+            ConvState::AwaitingRecovery {
+                resume: phoenix_core::domain::sm_state::RecoveryResumeTarget::ConversationTurn,
+                ..
+            } if self.context.is_sub_agent => {
+                let bound = self.sub_agent_credential_recovery_bound();
+                if let Err(error) = self
+                    .process_event(Event::CredentialRecoveryExpired { bound })
+                    .await
+                {
+                    tracing::warn!(%error, "Failed to expire sub-agent credential recovery");
+                }
             }
             ConvState::AwaitingRecovery {
                 resume:
@@ -10476,6 +10558,11 @@ where
             }
             _ => 1,
         };
+        // A request re-issued after credential recovery continues the request
+        // that already spent its turn; like a provider retry, it is not a new one.
+        let resumed_after_recovery = std::mem::take(&mut self.resumes_credential_recovery);
+        let starts_new_turn = retry_attempt == 1 && !resumed_after_recovery;
+        let continues_request = retry_attempt > 1 || resumed_after_recovery;
         if retry_attempt == 1 {
             self.llm_retry_episode = None;
         }
@@ -10516,12 +10603,12 @@ where
         // finite turn budget. Grace turn mechanism gives the model one extra LLM
         // turn to call submit_result or submit_error before hard-stopping.
         if self.context.max_turns > 0 {
-            if retry_attempt == 1 {
+            if starts_new_turn {
                 self.llm_turn_count += 1;
             }
             if self.llm_turn_count > u64::from(self.context.max_turns) {
                 if self.grace_turn_granted {
-                    if retry_attempt == 1 {
+                    if starts_new_turn {
                         // A new LLM cycle after the grace response is the hard stop.
                         // Provider retries of the grace request retain its terminal
                         // surface and do not consume another application turn.
@@ -10605,7 +10692,7 @@ where
             }
         }
 
-        if self.grace_turn_granted && retry_attempt > 1 {
+        if self.grace_turn_granted && continues_request {
             tool_surface = LlmToolSurface::SubAgentTerminal;
         }
 
@@ -35090,6 +35177,509 @@ mod retry_timer_epoch_tests {
         );
         assert_eq!(*keys.lock().unwrap(), vec!["tok-1", "tok-2"]);
         server.abort();
+    }
+
+    /// Attach a parent mailbox and an activity channel to a sub-agent runtime.
+    type ObservedSubAgent<S, L, T> = (
+        ConversationRuntime<S, L, T>,
+        mpsc::Receiver<Event>,
+        watch::Receiver<Option<crate::api::wire::SubAgentActivity>>,
+    );
+
+    fn observe_sub_agent<S, L, T>(mut rt: ConversationRuntime<S, L, T>) -> ObservedSubAgent<S, L, T>
+    where
+        S: Storage + Clone + 'static,
+        L: LlmClient + 'static,
+        T: ToolExecutor + 'static,
+    {
+        let (parent_tx, parent_rx) = mpsc::channel(8);
+        rt.parent_dispatch = Some((
+            "parent".into(),
+            Arc::new(crate::runtime::TestConversationEventDispatcher::new(
+                parent_tx,
+            )),
+        ));
+        let sender = Arc::new(watch::Sender::new(None));
+        let activity = sender.subscribe();
+        (rt.with_sub_agent_activity(sender), parent_rx, activity)
+    }
+
+    fn sub_agent_failure(parent_rx: &mut mpsc::Receiver<Event>) -> (crate::db::ErrorKind, String) {
+        match parent_rx.try_recv() {
+            Ok(Event::SubAgentResult {
+                outcome: SubAgentOutcome::Failure { error, error_kind },
+                ..
+            }) => (error_kind, error),
+            other => panic!("expected a sub-agent failure for the parent, got {other:?}"),
+        }
+    }
+
+    fn recovering_auth_outcome() -> EffectOutcome {
+        EffectOutcome::Llm(LlmOutcome::AuthError {
+            message: "Waiting for authentication".into(),
+            recovery_in_progress: true,
+        })
+    }
+
+    /// A helper that stays `Running` until `gate` exists, then prints `tok`.
+    async fn gated_helper(gate: &std::path::Path) -> Arc<phoenix_llm::CredentialHelper> {
+        use phoenix_llm::CredentialSource;
+        let helper = phoenix_llm::CredentialHelper::new(
+            format!(
+                "while [ ! -e '{0}' ]; do sleep 0.02; done; printf 'tok\\n'",
+                gate.display()
+            ),
+            Duration::from_secs(3600),
+        );
+        assert_eq!(helper.get().await, None);
+        assert!(helper.is_recovering().await);
+        helper
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sub_agent_waits_for_recovery_and_resumes_the_same_request() {
+        use axum::{http::HeaderMap, http::StatusCode, routing::post, Router};
+
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        let keys = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = Arc::clone(&keys);
+        let app = Router::new().route(
+            "/messages",
+            post(move |headers: HeaderMap| {
+                let seen = Arc::clone(&seen);
+                async move {
+                    let key = headers
+                        .get("x-api-key")
+                        .map(|v| v.to_str().unwrap().to_owned())
+                        .unwrap_or_default();
+                    seen.lock().unwrap().push(key.clone());
+                    if key == "tok-1" {
+                        return (
+                            StatusCode::UNAUTHORIZED,
+                            [("content-type", "application/json")],
+                            r#"{"type":"error","error":{"type":"authentication_error","message":"token expired"}}"#.to_string(),
+                        );
+                    }
+                    let events = [
+                        ("message_start", r#"{"type":"message_start","message":{"id":"msg_1","model":"claude-sonnet-5-5","usage":{"input_tokens":3}}}"#),
+                        ("content_block_start", r#"{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}"#),
+                        ("content_block_delta", r#"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"done"}}"#),
+                        ("content_block_stop", r#"{"type":"content_block_stop","index":0}"#),
+                        ("message_delta", r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":1}}"#),
+                        ("message_stop", r#"{"type":"message_stop"}"#),
+                    ];
+                    let body = events.iter().fold(String::new(), |mut body, (event, data)| {
+                        use std::fmt::Write as _;
+                        let _ = write!(body, "event: {event}\ndata: {data}\n\n");
+                        body
+                    });
+                    (StatusCode::OK, [("content-type", "text/event-stream")], body)
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/messages", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let spec = phoenix_llm::all_models()
+            .into_iter()
+            .find(|spec| spec.id == "claude-sonnet-5-5")
+            .unwrap();
+        let service = phoenix_llm::LlmServiceImpl::new(
+            spec,
+            phoenix_llm::LlmAuth::new(
+                Arc::clone(&helper) as Arc<dyn phoenix_llm::CredentialSource>,
+                phoenix_llm::AuthStyle::ApiKey,
+            ),
+            Some(url),
+            None,
+            None,
+            vec![],
+            std::collections::BTreeMap::new(),
+        );
+        let storage = Arc::new(InMemoryStorage::new());
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let rt = ConversationRuntime::new(
+            ConvContext::sub_agent(
+                "conv-sub-recovery",
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                "root-conv",
+                Some("anthropic".into()),
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            storage,
+            Arc::new(ServiceClient(Arc::new(service))),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            mpsc::channel::<Event>(1).0,
+            SseBroadcaster::new(16, 0),
+        )
+        .with_credential_helper(Some(Arc::clone(&helper)));
+        let (mut rt, mut parent_rx, activity) = observe_sub_agent(rt);
+
+        rt.execute_effect(Effect::RequestLlm).await.unwrap();
+        let (generation, outcome) =
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(matches!(
+            outcome,
+            LlmOutcome::AuthError {
+                recovery_in_progress: true,
+                ..
+            }
+        ));
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+        assert!(
+            matches!(rt.state, ConvState::AwaitingRecovery { .. }),
+            "state was {:?}",
+            rt.state
+        );
+        assert!(parent_rx.try_recv().is_err(), "the parent is not told");
+        assert!(rt.deadline.is_some(), "the wait is bounded");
+        let waiting = activity.borrow().clone().expect("activity published");
+        assert_eq!(waiting.child_id, "conv-sub-recovery");
+        assert_eq!(
+            waiting.state,
+            phoenix_core::domain::sm_state::ConvStateKind::AwaitingRecovery
+        );
+        let reconnect = waiting.reconnect.expect("reconnect deadline is exposed");
+        assert!(reconnect.deadline_at > phoenix_time::utc_now());
+
+        phoenix_time::timer::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+            .await
+            .unwrap();
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(matches!(rt.state, ConvState::LlmRequesting { attempt: 1 }));
+        let (generation, outcome) =
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(outcome, LlmOutcome::Response { .. }),
+            "outcome was {outcome:?}"
+        );
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+
+        assert!(
+            matches!(&rt.state, ConvState::Completed { result } if result == "done"),
+            "state was {:?}",
+            rt.state
+        );
+        assert_eq!(*keys.lock().unwrap(), vec!["tok-1", "tok-2"]);
+        let finished = activity.borrow().clone().expect("activity published");
+        assert_eq!(finished.child_id, "conv-sub-recovery");
+        assert_eq!(finished.reconnect, None);
+        assert!(matches!(
+            parent_rx.try_recv(),
+            Ok(Event::SubAgentResult {
+                outcome: SubAgentOutcome::ImplicitCompletion { .. },
+                ..
+            })
+        ));
+        assert!(parent_rx.try_recv().is_err(), "exactly one result");
+        assert!(
+            rt.tool_executor.executions.lock().unwrap().is_empty(),
+            "no tool replayed"
+        );
+        server.abort();
+    }
+
+    /// Resume a budgeted sub-agent after a recovering auth error and return it
+    /// once its pending request has been re-dispatched.
+    async fn resume_budgeted_sub_agent(
+        max_turns: u32,
+        turns_spent: u64,
+        grace: bool,
+    ) -> (TestRuntime, Arc<phoenix_llm::CredentialHelper>) {
+        let dir = tempfile::tempdir().unwrap();
+        let helper = primed_counting_helper(dir.path()).await;
+        let mut rt = runtime_requesting_with_role(true);
+        rt.tool_executor = Arc::new(Arc::new(
+            MockToolExecutor::new()
+                .with_tool("search", crate::tools::ToolOutput::success("found"))
+                .with_tool("submit_result", crate::tools::ToolOutput::success("ok"))
+                .with_tool("submit_error", crate::tools::ToolOutput::success("ok"))
+                .with_tool("submit_partial", crate::tools::ToolOutput::success("ok")),
+        ));
+        let mut rt = rt.with_credential_helper(Some(Arc::clone(&helper)));
+        rt.context.max_turns = max_turns;
+        rt.llm_turn_count = turns_spent;
+        rt.grace_turn_granted = grace;
+        rt.context.sub_agent_grace = grace;
+        rt.process_outcome(recovering_auth_outcome()).await.unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        (rt, helper)
+    }
+
+    #[tokio::test]
+    async fn resuming_after_recovery_does_not_spend_another_turn() {
+        let (mut rt, _helper) = resume_budgeted_sub_agent(5, 2, false).await;
+        assert!(matches!(rt.state, ConvState::LlmRequesting { attempt: 1 }));
+        assert_eq!(rt.llm_turn_count, 2, "the pending request already counted");
+        assert!(!rt.grace_turn_granted);
+        if let Some(task) = rt.llm_task_handle.take() {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn resuming_the_grace_request_after_recovery_keeps_the_terminal_surface() {
+        let (mut rt, _helper) = resume_budgeted_sub_agent(2, 3, true).await;
+        assert!(
+            matches!(rt.state, ConvState::LlmRequesting { .. }),
+            "the grace request is re-issued, not hard-stopped: {:?}",
+            rt.state
+        );
+        assert_eq!(rt.llm_turn_count, 3);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
+        while rt.llm_client.recorded_requests().is_empty() {
+            assert!(
+                phoenix_time::timer::Instant::now() < deadline,
+                "resumed request not recorded"
+            );
+            tokio::task::yield_now().await;
+        }
+        let request = rt.llm_client.recorded_requests().remove(0);
+        let names: Vec<&str> = request
+            .tool_availability
+            .callable_names()
+            .iter()
+            .map(String::as_str)
+            .collect();
+        assert!(
+            names == vec!["submit_error", "submit_partial", "submit_result"],
+            "grace request must keep the terminal tool surface: {names:?}"
+        );
+        if let Some(task) = rt.llm_task_handle.take() {
+            task.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn sub_agent_recovery_that_outlasts_its_bound_times_out() {
+        let gate = tempfile::tempdir().unwrap();
+        let helper = gated_helper(&gate.path().join("open")).await;
+        let (mut rt, mut parent_rx, _activity) = observe_sub_agent(
+            runtime_requesting_with_role(true)
+                .with_credential_helper(Some(Arc::clone(&helper)))
+                .with_sub_agent_credential_recovery_bound_secs(90),
+        );
+
+        rt.process_outcome(recovering_auth_outcome()).await.unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+        let armed = rt.deadline.expect("entering the wait arms the bound");
+        let remaining = armed.saturating_duration_since(phoenix_time::timer::Instant::now());
+        assert!(remaining > Duration::from_secs(60) && remaining <= Duration::from_secs(90));
+
+        rt.handle_deadline_expiry().await;
+
+        let ConvState::Failed { error, error_kind } = &rt.state else {
+            panic!("expected Failed, got {:?}", rt.state);
+        };
+        assert_eq!(*error_kind, crate::db::ErrorKind::TimedOut);
+        assert!(error.contains("90 seconds"), "{error}");
+        assert!(!error.to_lowercase().contains("sign"), "{error}");
+        let (kind, text) = sub_agent_failure(&mut parent_rx);
+        assert_eq!(kind, crate::db::ErrorKind::TimedOut);
+        assert!(text.contains("90 seconds"), "{text}");
+        assert!(
+            phoenix_llm::CredentialSource::is_recovering(&*helper).await,
+            "the helper run is not killed"
+        );
+    }
+
+    #[tokio::test]
+    async fn sub_agent_cancelled_during_recovery_stays_cancelled() {
+        let gate = tempfile::tempdir().unwrap();
+        let open = gate.path().join("open");
+        let helper = gated_helper(&open).await;
+        let (mut rt, mut parent_rx, _activity) = observe_sub_agent(
+            runtime_requesting_with_role(true).with_credential_helper(Some(Arc::clone(&helper))),
+        );
+        rt.process_outcome(recovering_auth_outcome()).await.unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+
+        rt.process_event(Event::UserCancel {
+            reason: None,
+            cause: crate::state_machine::event::CancelCause::UserRequested,
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            rt.state,
+            ConvState::Failed {
+                error_kind: crate::db::ErrorKind::Cancelled,
+                ..
+            }
+        ));
+        let (kind, _) = sub_agent_failure(&mut parent_rx);
+        assert_eq!(kind, crate::db::ErrorKind::Cancelled);
+
+        std::fs::write(&open, "").unwrap();
+        phoenix_time::timer::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+            .await
+            .unwrap();
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+        assert!(
+            matches!(rt.state, ConvState::Failed { .. }),
+            "a late settlement must not resurrect the child: {:?}",
+            rt.state
+        );
+        assert!(parent_rx.try_recv().is_err(), "the parent hears once");
+    }
+
+    #[tokio::test]
+    async fn sub_agent_helper_failure_is_generic_and_not_a_sign_in_request() {
+        let helper =
+            phoenix_llm::CredentialHelper::new("exit 1".to_string(), Duration::from_secs(60));
+        let stream = Arc::clone(&helper).run_and_stream().await;
+        let _events: Vec<_> = tokio_stream::StreamExt::collect(stream).await;
+        helper.wait_for_settlement().await;
+        let (mut rt, mut parent_rx, _activity) = observe_sub_agent(
+            runtime_requesting_with_role(true).with_credential_helper(Some(Arc::clone(&helper))),
+        );
+        rt.process_outcome(recovering_auth_outcome()).await.unwrap();
+        assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
+
+        rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
+            .await
+            .unwrap();
+
+        let ConvState::Failed { error, error_kind } = &rt.state else {
+            panic!("expected Failed, got {:?}", rt.state);
+        };
+        assert_eq!(*error_kind, crate::db::ErrorKind::Auth);
+        assert!(error.contains("credential helper finished without a credential"));
+        assert!(!error.to_lowercase().contains("sign"), "{error}");
+        assert!(
+            !error.contains("Retry"),
+            "a child has no Retry button: {error}"
+        );
+        let (kind, text) = sub_agent_failure(&mut parent_rx);
+        assert_eq!(kind, crate::db::ErrorKind::Auth);
+        assert_eq!(&text, error);
+    }
+
+    #[derive(Debug)]
+    struct SignInSource;
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::CredentialSource for SignInSource {
+        async fn get(&self) -> Option<String> {
+            None
+        }
+        async fn invalidate(&self) -> bool {
+            false
+        }
+        async fn on_rejected(&self, _rejected: &str) -> phoenix_llm::RejectionRecovery {
+            phoenix_llm::RejectionRecovery::Terminal(phoenix_llm::RejectionTerminal::NotRefreshable)
+        }
+        async fn sign_in_required(&self) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    async fn sub_agent_with_explicit_sign_in_requirement_fails_without_waiting() {
+        let spec = phoenix_llm::all_models()
+            .into_iter()
+            .find(|spec| spec.id == "claude-sonnet-5-5")
+            .unwrap();
+        let service = phoenix_llm::LlmServiceImpl::new(
+            spec,
+            phoenix_llm::LlmAuth::new(
+                Arc::new(SignInSource) as Arc<dyn phoenix_llm::CredentialSource>,
+                phoenix_llm::AuthStyle::ApiKey,
+            ),
+            Some("http://127.0.0.1:9/messages".to_string()),
+            None,
+            None,
+            vec![],
+            std::collections::BTreeMap::new(),
+        );
+        let (_event_tx, event_rx) = mpsc::channel(8);
+        let rt = ConversationRuntime::new(
+            ConvContext::sub_agent(
+                "conv-sub-sign-in",
+                PathBuf::from("/tmp"),
+                "test-model",
+                200_000,
+                16_384,
+                "root-conv",
+                Some("anthropic".into()),
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            Arc::new(InMemoryStorage::new()),
+            Arc::new(ServiceClient(Arc::new(service))),
+            Arc::new(MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            mpsc::channel::<Event>(1).0,
+            SseBroadcaster::new(16, 0),
+        );
+        let (mut rt, mut parent_rx, activity) = observe_sub_agent(rt);
+
+        rt.execute_effect(Effect::RequestLlm).await.unwrap();
+        let (generation, outcome) =
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+        assert!(
+            matches!(
+                outcome,
+                LlmOutcome::AuthError {
+                    recovery_in_progress: false,
+                    ..
+                }
+            ),
+            "outcome was {outcome:?}"
+        );
+        rt.process_generation_tagged_llm_outcome(generation, outcome)
+            .await;
+
+        let ConvState::Failed { error, error_kind } = &rt.state else {
+            panic!("expected Failed, got {:?}", rt.state);
+        };
+        assert_eq!(*error_kind, crate::db::ErrorKind::Auth);
+        assert!(error.starts_with("Sign-in required"), "{error}");
+        assert!(rt.deadline.is_none(), "no wait was armed");
+        assert!(
+            activity.borrow().as_ref().is_none_or(|seen| {
+                seen.state != phoenix_core::domain::sm_state::ConvStateKind::AwaitingRecovery
+                    && seen.reconnect.is_none()
+            }),
+            "the child never showed a reconnect"
+        );
+        let (kind, text) = sub_agent_failure(&mut parent_rx);
+        assert_eq!(kind, crate::db::ErrorKind::Auth);
+        assert_eq!(&text, error);
     }
 
     #[tokio::test]

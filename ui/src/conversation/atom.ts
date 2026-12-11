@@ -57,6 +57,8 @@ export interface SubAgentActivityView {
     reason: LlmAttemptReason;
     retryAt: number;
   } | null;
+  /** Set while the child waits for its credential source to recover. */
+  reconnect: { deadlineAt: number } | null;
 }
 
 export function subAgentActivityFromWire(wire: SubAgentActivityData): SubAgentActivityView {
@@ -74,6 +76,7 @@ export function subAgentActivityFromWire(wire: SubAgentActivityData): SubAgentAc
           retryAt: Date.parse(wire.retry.retry_at),
         }
       : null,
+    reconnect: wire.reconnect ? { deadlineAt: Date.parse(wire.reconnect.deadline_at) } : null,
   };
 }
 

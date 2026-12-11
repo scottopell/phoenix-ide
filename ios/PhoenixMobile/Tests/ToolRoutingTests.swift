@@ -9,6 +9,8 @@ final class ToolRoutingTests: XCTestCase {
     /// `fn name(&self)` can return, as a literal, a `match` arm or a constant. A constant is
     /// the one its file defines or imports with `use`: crates define constants of the same
     /// name, so it is never looked up by name alone unless only one crate defines it.
+    /// `scripts/ios_tool_table.py` applies the same rules in the dev.py lane, which a server
+    /// change runs; change both together.
     private func serverToolNames() throws -> Set<String> {
         let repo = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()

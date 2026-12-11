@@ -741,6 +741,11 @@ pub enum Event {
         message: String,
         cause: CredentialFailureCause,
     },
+    /// A sub-agent's bounded credential recovery wait elapsed while the
+    /// credential source was still recovering. Sub-agent only.
+    CredentialRecoveryExpired {
+        bound: std::time::Duration,
+    },
 
     // Task resolution events (REQ-BED-029)
     /// Task completed or abandoned — transitions conversation to Terminal.
@@ -833,6 +838,7 @@ impl Event {
             Event::GraceTurnExhausted { .. } => "GraceTurnExhausted",
             Event::CredentialBecameAvailable { .. } => "CredentialBecameAvailable",
             Event::CredentialHelperFailed { .. } => "CredentialHelperFailed",
+            Event::CredentialRecoveryExpired { .. } => "CredentialRecoveryExpired",
             Event::TaskResolved { .. } => "TaskResolved",
             Event::SteerMessage { .. } => "SteerMessage",
             Event::CancelSteerMessage { .. } => "CancelSteerMessage",
@@ -1015,7 +1021,17 @@ pub enum ParentOnlyEvent {
 #[allow(dead_code)] // Variants used by split transition functions
 pub enum SubAgentOnlyEvent {
     PersistedBootstrap,
-    GraceTurnExhausted { result: Option<String> },
+    GraceTurnExhausted {
+        result: Option<String>,
+    },
+    CredentialBecameAvailable,
+    CredentialHelperFailed {
+        message: String,
+        cause: CredentialFailureCause,
+    },
+    CredentialRecoveryExpired {
+        bound: std::time::Duration,
+    },
 }
 
 /// Combined event type for parent conversations.
@@ -1286,6 +1302,7 @@ impl TryFrom<Event> for ParentEvent {
             // Steering queue notifications and Shutdown are intercepted by
             // the executor before reaching the state-machine conversion.
             Event::GraceTurnExhausted { .. }
+            | Event::CredentialRecoveryExpired { .. }
             | Event::SteerMessage { .. }
             | Event::CancelSteerMessage { .. }
             | Event::SteeringQueueChanged
@@ -1479,6 +1496,15 @@ impl TryFrom<Event> for SubAgentEvent {
             Event::GraceTurnExhausted { result } => Ok(SubAgentEvent::SubAgent(
                 SubAgentOnlyEvent::GraceTurnExhausted { result },
             )),
+            Event::CredentialBecameAvailable { .. } => Ok(SubAgentEvent::SubAgent(
+                SubAgentOnlyEvent::CredentialBecameAvailable,
+            )),
+            Event::CredentialHelperFailed { message, cause } => Ok(SubAgentEvent::SubAgent(
+                SubAgentOnlyEvent::CredentialHelperFailed { message, cause },
+            )),
+            Event::CredentialRecoveryExpired { bound } => Ok(SubAgentEvent::SubAgent(
+                SubAgentOnlyEvent::CredentialRecoveryExpired { bound },
+            )),
             // Parent-only events are invalid for sub-agent;
             // Steering queue notifications and Shutdown are intercepted by
             // the executor before reaching the state-machine conversion.
@@ -1490,8 +1516,6 @@ impl TryFrom<Event> for SubAgentEvent {
             | Event::UserQuestionResponse { .. }
             | Event::UserQuestionDismissed { .. }
             | Event::DismissError
-            | Event::CredentialBecameAvailable { .. }
-            | Event::CredentialHelperFailed { .. }
             | Event::TaskResolved { .. }
             | Event::SteerMessage { .. }
             | Event::CancelSteerMessage { .. }
@@ -1562,6 +1586,9 @@ impl SubAgentEvent {
             SubAgentEvent::SubAgent(e) => match e {
                 SubAgentOnlyEvent::PersistedBootstrap => "PersistedSubAgentBootstrap",
                 SubAgentOnlyEvent::GraceTurnExhausted { .. } => "GraceTurnExhausted",
+                SubAgentOnlyEvent::CredentialBecameAvailable => "CredentialBecameAvailable",
+                SubAgentOnlyEvent::CredentialHelperFailed { .. } => "CredentialHelperFailed",
+                SubAgentOnlyEvent::CredentialRecoveryExpired { .. } => "CredentialRecoveryExpired",
             },
         }
     }

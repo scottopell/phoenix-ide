@@ -3274,10 +3274,11 @@ describe('SubAgentStatus inline activity', () => {
         'run-retry': {
           agentId: 'run-retry', childId: 'run-retry', state: 'llm_requesting' as const, tool: null,
           stateUpdatedAt: t0, retry: { attempt: 2, maxAttempts: 3, reason: 'server_error' as const, retryAt: t0 + 3_000 },
+          reconnect: null,
         },
         'run-done': {
           agentId: 'run-done', childId: 'run-done', state: 'llm_requesting' as const, tool: null,
-          stateUpdatedAt: t0, retry: null,
+          stateUpdatedAt: t0, retry: null, reconnect: null,
         },
       };
       render(<MemoryRouter><SubAgentStatus stateData={state} activity={activity} /></MemoryRouter>);
