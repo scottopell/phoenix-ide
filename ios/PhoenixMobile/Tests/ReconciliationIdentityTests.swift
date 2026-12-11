@@ -274,6 +274,45 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(draft.relation?.source, .lookup)
     }
 
+    /// REQ-IOS-026, REQ-IOS-002: an entry whose message History has loaded for its own row
+    /// is not shown queued; a message of the same id under another row does not count.
+    func testAQueuedEntryDeliveredInHistoryIsNotShown() async throws {
+        let outbox = Outbox(conversationId: "B")
+        let delivered = try XCTUnwrap(await outbox.enqueue(text: "delivered"))
+        let waiting = try XCTUnwrap(await outbox.enqueue(text: "still waiting"))
+        func segment(_ row: String, _ ordinal: Int64, _ ids: [String]) -> ProductConversationSegment {
+            ProductConversationSegment(
+                segment_ordinal: ordinal, transcript_row_id: row, slug: nil, title: nil,
+                messages: ids.enumerated().map { index, id in
+                    Message(message_id: id, conversation_id: row, sequence_id: Int64(index), message_type: "user",
+                            content: .object(["text": .string("x")]), display_data: nil, created_at: "2025-01-02T03:04:05Z")
+                },
+                handoff: nil)
+        }
+        let history = [segment("B", 0, ["B:\(delivered.localId)"]), segment("C", 1, [waiting.localId])]
+        XCTAssertEqual(AppModel.undelivered([delivered, waiting], row: "B", history: history).map(\.text), ["still waiting"])
+        XCTAssertEqual(AppModel.undelivered([delivered, waiting], row: "B", history: []).count, 2, "no history, all shown")
+    }
+
+    /// REQ-IOS-026: an entry made from a draft's submission is shown once, in the draft's
+    /// block, with its state: withheld while the draft holds the submission.
+    func testAnEntryFromASubmissionKeepsItsStateInTheDraftsBlock() async throws {
+        let draft = ComposerDraft.shared(rowId: "B")
+        draft.text = "to send"
+        draft.supply(DraftRelation(product_conversation_id: "product-P", source: .list))
+        await draft.saveNow()
+        _ = await draft.recordSubmission(localId: "l-1")
+        let outbox = Outbox(conversationId: "B")
+        XCTAssertTrue(await outbox.enqueueDurably(localId: "l-1", text: "to send", images: [], fromRecordedDraft: true))
+        let other = try XCTUnwrap(await outbox.enqueue(text: "another"))
+        let queued = AppModel.QueuedRows(rows: [.init(rowId: "B", entries: outbox.visibleEntries)])
+        let items = OtherDrafts.items(drafts: [draft], queued: queued)
+        XCTAssertEqual(items.map(\.id), ["draft:B", "entry:" + other.localId], "the submission's entry once")
+        guard case .draft(_, let entry) = items.first else { return XCTFail("the draft first") }
+        let shown = try XCTUnwrap(entry, "the entry goes with the draft's block")
+        XCTAssertEqual(ReadOnlyDraftBlock.status(shown, draft: draft), "Waiting to finish saving this send")
+    }
+
     /// REQ-IOS-026: the queued sends of a conversation's other rows are found by the rows
     /// its drafts name, read from their stored queues without opening any row; a queue
     /// that cannot be read is named.

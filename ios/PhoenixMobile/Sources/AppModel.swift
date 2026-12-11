@@ -631,9 +631,9 @@ final class AppModel {
     }
 
     func otherQueuedRows(of productConversationId: String, excluding rowId: String?) -> QueuedRows {
+        let history = cachedProductHistory(productConversationId: productConversationId)?.snapshot.segments ?? []
         var rows = Set(listStore.transcriptRowIds(forAggregateId: productConversationId))
-        rows.formUnion(cachedProductHistory(productConversationId: productConversationId)?
-            .snapshot.segments.map(\.transcript_row_id) ?? [])
+        rows.formUnion(history.map(\.transcript_row_id))
         rows.formUnion(ComposerDraft.others(in: productConversationId, excluding: nil).map(\.rowId))
         if let rowId { rows.remove(rowId) }
         var queued = QueuedRows()
@@ -645,10 +645,18 @@ final class AppModel {
             } else {
                 entries = Outbox.storedVisibleEntries(conversationId: row)
             }
-            guard let entries else { queued.unreadable.append(row); continue }
-            if !entries.isEmpty { queued.rows.append(.init(rowId: row, entries: entries)) }
+            guard let stored = entries else { queued.unreadable.append(row); continue }
+            let shown = Self.undelivered(stored, row: row, history: history)
+            if !shown.isEmpty { queued.rows.append(.init(rowId: row, entries: shown)) }
         }
         return queued
+    }
+
+    /// The entries of `row` whose message is not in the row's loaded history: History
+    /// shows those messages, and the row reconciles its queue when it is next opened.
+    static func undelivered(_ entries: [OutboxEntry], row: String, history: [ProductConversationSegment]) -> [OutboxEntry] {
+        let delivered = Set(history.filter { $0.transcript_row_id == row }.flatMap { $0.messages.map(\.message_id) })
+        return delivered.isEmpty ? entries : entries.filter { !$0.isReflected(in: delivered) }
     }
 
     /// Why another row's entry is withheld: from the row's draft, open or not.

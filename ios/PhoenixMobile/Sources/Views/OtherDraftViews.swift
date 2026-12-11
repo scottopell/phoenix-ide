@@ -20,13 +20,14 @@ struct OtherDrafts: View {
 
     /// One thing shown: a draft, a queued send, or rows whose queue cannot be read.
     enum Item: Identifiable {
-        case draft(ComposerDraft)
+        /// A draft, with the queued entry made from its submission, shown in its block.
+        case draft(ComposerDraft, entry: OutboxEntry?)
         case entry(String, OutboxEntry)
         case unreadable(Int)
 
         var id: String {
             switch self {
-            case .draft(let draft): "draft:" + draft.rowId
+            case .draft(let draft, _): "draft:" + draft.rowId
             case .entry(_, let entry): "entry:" + entry.localId
             case .unreadable: "unreadable"
             }
@@ -34,7 +35,7 @@ struct OtherDrafts: View {
 
         var summary: String {
             switch self {
-            case .draft(let draft): ReadOnlyDraftBlock.summary(draft)
+            case .draft(let draft, _): ReadOnlyDraftBlock.summary(draft)
             case .entry(_, let entry): QueuedEntryBlock.summary(entry)
             case .unreadable(let rows): OtherDrafts.unreadable(rows)
             }
@@ -50,12 +51,19 @@ struct OtherDrafts: View {
     static func items(drafts: [ComposerDraft], queued: AppModel.QueuedRows) -> [Item] {
         // A draft whose discard has not been written stays, to say so.
         let shownDrafts = drafts.filter { !$0.stored.isEmpty || $0.durability == .unsaved }
-        // An entry made from a submission the draft's block shows is shown there, once.
-        let submitted = Set(shownDrafts.compactMap { $0.submission?.local_id })
-        let entries = queued.rows.flatMap { row in
-            row.entries.filter { !submitted.contains($0.localId) }.map { Item.entry(row.rowId, $0) }
+        // An entry made from a submission the draft's block shows is shown there, once,
+        // with its state.
+        let queuedEntries = queued.rows.flatMap { row in row.entries.map { (row: row.rowId, entry: $0) } }
+        let drafted = shownDrafts.map { draft in
+            Item.draft(draft, entry: queuedEntries.first {
+                $0.row == draft.rowId && $0.entry.localId == draft.submission?.local_id
+            }?.entry)
         }
-        return shownDrafts.map(Item.draft) + entries + (queued.unreadable.isEmpty ? [] : [.unreadable(queued.unreadable.count)])
+        let submitted = Set(shownDrafts.compactMap { draft in draft.submission.map { draft.rowId + "\u{0}" + $0.local_id } })
+        let entries = queuedEntries
+            .filter { !submitted.contains($0.row + "\u{0}" + $0.entry.localId) }
+            .map { Item.entry($0.row, $0.entry) }
+        return drafted + entries + (queued.unreadable.isEmpty ? [] : [.unreadable(queued.unreadable.count)])
     }
 
     var body: some View {
@@ -95,7 +103,7 @@ struct OtherDrafts: View {
                     .accessibilityIdentifier("otherDraft.summary")
                 } else {
                     switch item {
-                    case .draft(let draft): ReadOnlyDraftBlock(draft: draft)
+                    case .draft(let draft, let entry): ReadOnlyDraftBlock(draft: draft, entry: entry)
                     case .entry(let row, let entry): QueuedEntryBlock(entry: entry, rowId: row)
                     case .unreadable(let rows):
                         Label(Self.unreadable(rows), systemImage: "exclamationmark.triangle")
@@ -184,6 +192,8 @@ struct QueuedEntryBlock: View {
 /// sent, with Copy text and Discard. Nothing here edits it or appends to it.
 struct ReadOnlyDraftBlock: View {
     let draft: ComposerDraft
+    /// The queued entry made from the draft's submission, if its row's queue has one.
+    var entry: OutboxEntry?
     @State private var confirmsDiscard = false
     @State private var shownImage: ShownImage?
 
@@ -192,6 +202,18 @@ struct ReadOnlyDraftBlock: View {
     }
 
     private var summary: String { Self.summary(draft) }
+
+    /// Where the send made from the draft's submission stands, as its queue says it.
+    static func status(_ entry: OutboxEntry, draft: ComposerDraft) -> String {
+        switch entry.status {
+        case .steeringQueued: return "Queued for after current turn"
+        case .failed, .recoverableInconsistency: return entry.lastError.map { "Failed: \($0)" } ?? "Failed to send"
+        default:
+            return entry.acceptedByServer
+                ? "Sent — awaiting confirmation"
+                : ConversationSession.withheldReason(for: entry, draft: draft) ?? "Queued — will send"
+        }
+    }
 
     /// "Unsent draft · 1 image · 1 note".
     static func summary(_ draft: ComposerDraft) -> String {
@@ -233,6 +255,12 @@ struct ReadOnlyDraftBlock: View {
                     Text("Being sent, note \(annotation.number): \(annotation.note)")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                if let entry {
+                    Label(Self.status(entry, draft: draft), systemImage: "clock")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("otherDraft.sendState")
                 }
             }
             let images = draft.images + (draft.submission?.images ?? [])
