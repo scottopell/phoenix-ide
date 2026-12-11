@@ -644,6 +644,9 @@ mod tests {
                 "reason": retry.reason,
                 "retry_at": retry.retry_at,
             })),
+            "reconnect": activity.reconnect.map(|reconnect| json!({
+                "deadline_at": reconnect.deadline_at,
+            })),
         })
     }
 
@@ -1348,6 +1351,7 @@ mod tests {
             &ConvState::LlmRequesting { attempt: 2 },
             ts(),
             retry,
+            None,
         )
     }
 
@@ -1382,6 +1386,34 @@ mod tests {
         assert_parity(&event);
         let wire = typed_sse_event_to_value(&event);
         assert_eq!(wire["activity"]["retry"], Value::Null);
+    }
+
+    #[test]
+    fn parity_sub_agent_activity_reconnecting() {
+        let state = ConvState::AwaitingRecovery {
+            message: "Waiting for authentication".to_string(),
+            error_kind: crate::db::ErrorKind::Auth,
+            recovery_kind: phoenix_core::domain::sm_state::RecoveryKind::Credential,
+            resume: phoenix_core::domain::sm_state::RecoveryResumeTarget::ConversationTurn,
+        };
+        let event = SseEvent::SubAgentActivity {
+            sequence_id: 35,
+            activity: crate::api::wire::SubAgentActivity::of_child(
+                "run-1".to_string(),
+                "child-1".to_string(),
+                &state,
+                ts(),
+                None,
+                Some(crate::api::wire::SubAgentReconnect {
+                    deadline_at: ts() + chrono::Duration::minutes(10),
+                }),
+            ),
+        };
+        assert_parity(&event);
+        let wire = typed_sse_event_to_value(&event);
+        assert_eq!(wire["activity"]["state"], "awaiting_recovery");
+        assert_eq!(wire["activity"]["retry"], Value::Null);
+        assert!(wire["activity"]["reconnect"]["deadline_at"].is_string());
     }
 
     #[test]
@@ -1444,6 +1476,7 @@ mod tests {
             "child-1".to_string(),
             &state,
             ts(),
+            None,
             None,
         );
         assert_eq!(activity.tool.as_deref(), Some("bash"));

@@ -28,6 +28,7 @@ unreachable is reported as a connectivity problem.
 | REQ-CREDHELPER-008 | UI Auth Panel | ✅ Complete | `CredentialHelperPanel.tsx`; `AUTH ✓ / ... / ✗` indicator in `ConversationListPage.tsx`; `CredentialHelperPanel.test.tsx` |
 | REQ-CREDHELPER-009 | Helper Run Deadline | ✅ Complete | `HELPER_RUN_DEADLINE` (15 minutes); `hung_helper_is_killed_at_run_deadline_and_settles_failed`, `run_deadline_does_not_wait_for_grandchild_holding_stderr` |
 | REQ-CREDHELPER-010 | Connectivity Message on Helper Failure | ✅ Complete | Executor `credential_failure_event` → `CredentialFailureCause::ConnectivityUnavailable` (`credential_helper_failure_with_unreachable_probe_is_connectivity_error`); `credential_helper_event_json` adds `connectivity_message` (`credential_helper_error_names_unreachable_plan_probe`); panel: `shows the connectivity message and does not rerun the helper automatically`, `still reruns the helper automatically for an ordinary failure` |
+| REQ-CREDHELPER-011 | Explicit Sign-In Requirement | ✅ Complete | `CredentialSource::sign_in_required` (default `false`; `CredentialHelper` keeps it), `LlmError::sign_in_required` / `requires_sign_in`, `LlmAuth::resolve`, Codex typed `LastFailure` from `CodexAuthError::requires_sign_in`; `explicit_sign_in_is_typed_and_never_waits`, `a_missing_or_recovering_credential_is_not_a_sign_in_request`, `only_failures_that_need_a_human_request_sign_in`, `missing_auth_file_reports_sign_in_required_through_the_source` |
 
 ## Scope
 

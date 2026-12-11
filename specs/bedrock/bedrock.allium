@@ -22,7 +22,8 @@
 --   Parent and sub-agent conversations share a core state space but have
 --   structurally disjoint terminal/recovery states. The sum type (variants)
 --   makes invalid states unrepresentable: parents cannot reach Completed/Failed,
---   sub-agents cannot reach AwaitingRecovery/TaskApproval/Terminal.
+--   sub-agents cannot reach TaskApproval/Terminal; they wait for credential
+--   recovery as running children without a parent-only recovery state.
 --
 --   Events are similarly split: CoreEvent (shared), ParentOnlyEvent,
 --   SubAgentOnlyEvent. The transition function dispatches by conversation kind.
@@ -714,8 +715,9 @@ variant Parent : Conversation {
 }
 
 -- Sub-agent conversations: spawned by a parent, report results back.
--- CANNOT reach AwaitingRecovery, TaskApproval, UserResponse, ContextExhausted,
--- or Terminal (parent-only).
+-- CANNOT reach TaskApproval, UserResponse, ContextExhausted, or Terminal
+-- (parent-only). A child waits for credential recovery through
+-- awaiting_credential_recovery and never carries a parent resume target.
 variant SubAgent : Conversation {
     parent: Conversation
     sub_agent_run_id: String
@@ -726,6 +728,11 @@ variant SubAgent : Conversation {
     failure_error: String when sub_agent_status = failed
     failure_error_class: ErrorClass? when sub_agent_status = failed
     progress_report: String? when sub_agent_status = budget_exhausted
+
+    -- REQ-SA-014: true while the child waits for its credential source to
+    -- finish recovering. The wait always resumes the child's own turn.
+    awaiting_credential_recovery: Boolean = false
+    credential_recovery_message: String? when awaiting_credential_recovery = true
 
     is_terminal: sub_agent_status in { completed, failed, budget_exhausted }
 
@@ -754,6 +761,10 @@ config {
     -- cancellation token or never returns. Short by design: cancellation must
     -- reach a terminal-direction state promptly regardless of tool cooperation.
     cancellation_deadline: Duration = 3.seconds
+    -- REQ-SA-014: how long a sub-agent waits in credential recovery before it
+    -- fails with a timeout. Shorter than the helper's own run deadline
+    -- (REQ-CREDHELPER-009).
+    sub_agent_credential_recovery_bound: Duration = 10.minutes
 }
 
 -- Automatic LLM-error retries use exponential backoff with a fixed schedule,
@@ -3725,10 +3736,84 @@ rule SubAgentForegroundRetirementDuringCancellation {
 rule SubAgentLlmError {
     when: LlmErrors(conversation, message, error_class, attempt)
     requires: conversation.core_status = llm_requesting
+    requires: not (error_kind = auth and CredentialRecoveryPending)
     requires: error_class = non_retryable or attempt >= config.max_retry_attempts
     ensures: conversation.sub_agent_status = failed
     ensures: conversation.failure_error = message
     ensures: conversation.failure_error_class = error_class
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
+}
+
+-- ===========================================================
+-- SUB-AGENT 4b. CREDENTIAL RECOVERY (REQ-SA-014)
+-- ===========================================================
+-- A child whose request meets a credential that is recovering keeps its
+-- conversation, run identity and history, and resumes only the pending request:
+-- no tool is re-run. An auth error with no recovery pending, including a
+-- source that explicitly requires a human sign-in, fails the child through
+-- SubAgentLlmError at once. A helper failure is not a sign-in request.
+
+rule SubAgentAuthErrorWithActiveRecovery {
+    when: LlmErrors(conversation, message, error_class, attempt)
+    requires: conversation.kind = SubAgent
+    requires: conversation.core_status = llm_requesting
+    requires: error_kind = auth
+    requires: CredentialRecoveryPending
+    ensures: conversation.awaiting_credential_recovery = true
+    ensures: conversation.credential_recovery_message = message
+    ensures: conversation.sub_agent_status = running
+    ensures: CredentialRecoveryBoundArmed(conversation, config.sub_agent_credential_recovery_bound)
+}
+
+rule SubAgentCredentialRecoverySucceeded {
+    when: CredentialBecameAvailable(conversation)
+    requires: conversation.kind = SubAgent
+    requires: conversation.awaiting_credential_recovery
+    ensures: conversation.awaiting_credential_recovery = false
+    ensures: conversation.core_status = llm_requesting
+    ensures: conversation.retry_attempt = 1
+    ensures: LlmRequestDispatched(conversation)
+    ensures: not ToolDispatched(conversation)
+
+    @guidance
+        -- The re-issued request is the one that already spent its turn: it
+        -- consumes no turn budget, and a pending grace request stays the
+        -- grace request on the terminal-tools-only surface.
+}
+
+rule SubAgentCredentialRecoveryFailed {
+    when: CredentialHelperFailed(conversation, message, cause)
+    requires: conversation.kind = SubAgent
+    requires: conversation.awaiting_credential_recovery
+    ensures: conversation.awaiting_credential_recovery = false
+    ensures: conversation.sub_agent_status = failed
+    ensures: conversation.failure_error = message
+    ensures: conversation.failure_error_class = non_retryable
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
+}
+
+rule SubAgentCredentialRecoveryExpires {
+    when: CredentialRecoveryBoundElapsed(conversation)
+    requires: conversation.kind = SubAgent
+    requires: conversation.awaiting_credential_recovery
+    ensures: conversation.awaiting_credential_recovery = false
+    ensures: conversation.sub_agent_status = failed
+    ensures: conversation.failure_error_class = non_retryable
+    ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
+
+    @guidance
+        -- The parent receives a Failure with the timed-out error kind. This is
+        -- not the REQ-SA-006 sub-agent deadline, which reports a timed-out
+        -- outcome. The credential helper's run is not stopped.
+}
+
+rule SubAgentCancelledDuringCredentialRecovery {
+    when: UserCancels(conversation)
+    requires: conversation.kind = SubAgent
+    requires: conversation.awaiting_credential_recovery
+    ensures: conversation.awaiting_credential_recovery = false
+    ensures: conversation.sub_agent_status = failed
+    ensures: conversation.failure_error = UserCancels.reason or "Cancelled"
     ensures: SubAgentRunEnded(conversation, conversation.sub_agent_run_id)
 }
 

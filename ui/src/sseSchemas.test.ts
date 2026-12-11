@@ -167,6 +167,7 @@ describe('parseEvent', () => {
         agent_id: 'run-1', child_id: 'child-1', state: 'tool_executing', tool: 'bash',
         state_updated_at: '2026-06-01T12:00:00Z',
         retry: { attempt: 2, max_attempts: 3, reason: 'server_error', retry_at: '2026-06-01T12:00:03Z' },
+        reconnect: { deadline_at: '2026-06-01T12:10:00Z' },
       };
       const present = parseEvent(SseInitDataSchema, makeEvent({ ...validInit, sub_agent_activity: [activity] }), 'init', dispatch);
       expect(present.ok && present.data.sub_agent_activity).toEqual([activity]);
@@ -183,6 +184,7 @@ describe('parseEvent', () => {
               agent_id: 'run-1', child_id: 'child-1', state: 'llm_requesting', tool: null,
               state_updated_at: '2026-06-01T12:00:00Z',
               retry: { attempt: 2, max_attempts: 3, reason: 'cosmic_rays', retry_at: '2026-06-01T12:00:03Z' },
+              reconnect: null,
             },
           }),
           'sub_agent_activity',
@@ -202,7 +204,7 @@ describe('parseEvent', () => {
               sequence_id: 4,
               activity: {
                 agent_id: 'run-1', child_id: 'child-1', state, tool: null,
-                state_updated_at: '2026-06-01T12:00:00Z', retry: null,
+                state_updated_at: '2026-06-01T12:00:00Z', retry: null, reconnect: null,
               },
             }),
             'sub_agent_activity',

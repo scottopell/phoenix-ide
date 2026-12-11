@@ -12,6 +12,7 @@ function activity(overrides: Partial<SubAgentActivityView> = {}): SubAgentActivi
     tool: null,
     stateUpdatedAt: T0,
     retry: null,
+    reconnect: null,
     ...overrides,
   };
 }
@@ -38,6 +39,16 @@ describe('formatSubAgentLiveStatus', () => {
       retry: { attempt: 3, maxAttempts: 5, reason: 'server_overloaded', retryAt: T0 + 61_000 },
     });
     expect(formatSubAgentLiveStatus(a, T0)).toBe('retry 3/5 model overloaded in 1m 1s');
+  });
+
+  it('shows a bounded countdown while reconnecting to the credential source', () => {
+    const a = activity({
+      state: 'awaiting_recovery',
+      reconnect: { deadlineAt: T0 + 600_000 },
+    });
+    expect(formatSubAgentLiveStatus(a, T0)).toBe('reconnecting · gives up in 10m');
+    expect(formatSubAgentLiveStatus(a, T0 + 590_500)).toBe('reconnecting · gives up in 10s');
+    expect(formatSubAgentLiveStatus(a, T0 + 600_000)).toBe('reconnecting · giving up');
   });
 
   it('shows the compact phase and time in phase without a retry', () => {

@@ -574,3 +574,5 @@ The iOS transcript moves from SwiftUI's lazy stack to a UIKit collection view wi
 The Rust runtime uses a shared time boundary, and provider attempts include host suspend in their elapsed-time deadline. See [371](371_phoenix-owns-time-and-provider-deadlines-include-suspend.md), implementing REQ-LLM-011 and amending ADR-048.
 
 A configured MCP loopback callback can be used for dynamic client registration. See [372](372_register-mcp-clients-with-explicit-loopback-callbacks.md), amending ADR-251 and affecting REQ-MCP-010 and REQ-MCP-020.
+
+Sub-agents wait for a recovering credential in `AwaitingRecovery`, resume only their pending request, and fail distinctly on helper failure, a 10-minute bound and cancellation; a typed `sign_in_required` source signal, never a helper failure, produces the sign-in message: [374](374_sub-agents-wait-for-credential-recovery-and-resume-only-the-pending-request.md), implementing REQ-SA-014 and REQ-CREDHELPER-011 and affecting REQ-SA-013 and REQ-BED-006.

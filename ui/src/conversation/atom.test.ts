@@ -688,7 +688,12 @@ describe('conversationReducer', () => {
   // and SseInitReconnectMerge.
   describe('sse_sub_agent_activity', () => {
     const T0 = Date.parse('2026-06-01T12:00:00.000Z');
-    function wireActivity(agentId: string, stateUpdatedAt: string, retry: SubAgentActivityData['retry'] = null) {
+    function wireActivity(
+      agentId: string,
+      stateUpdatedAt: string,
+      retry: SubAgentActivityData['retry'] = null,
+      reconnect: SubAgentActivityData['reconnect'] = null,
+    ) {
       return {
         agent_id: agentId,
         child_id: `child-${agentId}`,
@@ -696,6 +701,7 @@ describe('conversationReducer', () => {
         tool: null,
         state_updated_at: stateUpdatedAt,
         retry,
+        reconnect,
       };
     }
     function view(agentId: string, stateUpdatedAt: number): SubAgentActivityView {
@@ -706,6 +712,7 @@ describe('conversationReducer', () => {
         tool: null,
         stateUpdatedAt,
         retry: null,
+        reconnect: null,
       };
     }
 
@@ -719,7 +726,16 @@ describe('conversationReducer', () => {
         tool: null,
         stateUpdatedAt: T0,
         retry: { attempt: 2, maxAttempts: 3, reason: 'server_error', retryAt: T0 + 3_000 },
+        reconnect: null,
       });
+    });
+
+    it('converts the reconnect deadline at the boundary', () => {
+      const view = subAgentActivityFromWire(wireActivity('run-1', '2026-06-01T12:00:00.000Z', null, {
+        deadline_at: '2026-06-01T12:10:00.000Z',
+      }));
+      expect(view.reconnect).toEqual({ deadlineAt: T0 + 600_000 });
+      expect(view.retry).toBeNull();
     });
 
     it('Init replaces the activity map with its snapshot', () => {
