@@ -464,6 +464,7 @@ async fn a_completed_answer_replays_after_the_worker_moves_to_a_successor_transc
         ) {
             break;
         }
+        // test-timing-allow: poll the destination runtime actor, which persists its settled state asynchronously, under a liveness bound.
         phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
     }
     b.state
@@ -549,6 +550,7 @@ async fn overlapping_exact_retries_answer_once_and_replay() {
     };
     let first = spawn_call();
     let second = spawn_call();
+    // test-timing-allow: both requests must be parked on the held admission before it is released; parking has no observable signal.
     phoenix_time::timer::sleep(std::time::Duration::from_millis(400)).await;
     drop(held);
     let mut outcomes = vec![

@@ -1279,6 +1279,7 @@ mod tests {
             match state.db.continue_conversation(transcript).await {
                 Ok(crate::db::ContinueOutcome::Created(successor)) => return successor.id,
                 Ok(_) | Err(_) => {
+                    // test-timing-allow: poll the runtime actor, which persists its settled state asynchronously, under a liveness bound.
                     phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
                 }
             }
