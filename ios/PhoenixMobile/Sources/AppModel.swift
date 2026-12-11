@@ -436,7 +436,6 @@ final class AppModel {
         }
         sessions[conversationId] = session
         if conversationId == coordinatorConversationId { session.draft.markCoordinator() }
-        lookUpDraftRelations()
         for aggregateId in closeAdmissionFencedProductConversationIds where sessionBelongsToAggregate(
             session,
             transcriptId: conversationId,
