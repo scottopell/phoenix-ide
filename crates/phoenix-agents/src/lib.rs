@@ -41,6 +41,8 @@ struct ConfigFile {
     _access: Option<serde::de::IgnoredAny>,
     #[serde(rename = "routing")]
     _routing: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "mcp_servers")]
+    _mcp_servers: Option<serde::de::IgnoredAny>,
     #[serde(default)]
     agents: BTreeMap<String, AgentEntry>,
     #[serde(default)]
@@ -162,22 +164,7 @@ pub fn config_path() -> Result<PathBuf, String> {
 pub fn config_path_for(
     environment: &phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
 ) -> Result<PathBuf, String> {
-    config_path_from(
-        std::env::var_os("XDG_CONFIG_HOME")
-            .as_deref()
-            .map(Path::new),
-        environment.home(),
-    )
-}
-
-fn config_path_from(xdg: Option<&Path>, home: &Path) -> Result<PathBuf, String> {
-    let root = xdg
-        .filter(|path| !path.as_os_str().is_empty())
-        .map_or_else(|| home.join(".config"), Path::to_path_buf);
-    if !root.is_absolute() {
-        return Err("Phoenix config directory must be absolute".to_string());
-    }
-    Ok(root.join("phoenix-ide/config.toml"))
+    environment.user_config_path()
 }
 
 /// Load the user configuration; no project or legacy agent files are consulted.
@@ -307,6 +294,22 @@ execution = [{model = "gpt-6-luna", connection = "codex"}]
     }
 
     #[test]
+    fn native_mcp_section_coexists_with_workers() {
+        let config = parse_config(
+            r#"
+version = 1
+[agents.reviewer]
+description = "Review"
+instructions = "Review a change."
+[mcp_servers.tools]
+command = "/bin/tools"
+"#,
+        )
+        .unwrap();
+        assert_eq!(config.agents[0].name, "reviewer");
+    }
+
+    #[test]
     fn missing_config_does_not_load_legacy_files() {
         let temp = tempfile::tempdir().unwrap();
         let legacy = temp.path().join(".claude/agents");
@@ -321,23 +324,6 @@ execution = [{model = "gpt-6-luna", connection = "codex"}]
             AgentConfig::default()
         );
         assert!(load_config(temp.path()).is_err());
-    }
-
-    #[test]
-    fn config_location_uses_only_xdg_or_home() {
-        assert_eq!(
-            config_path_from(Some(Path::new("/xdg")), Path::new("/home/u")).unwrap(),
-            Path::new("/xdg/phoenix-ide/config.toml")
-        );
-        assert_eq!(
-            config_path_from(None, Path::new("/home/u")).unwrap(),
-            Path::new("/home/u/.config/phoenix-ide/config.toml")
-        );
-        assert_eq!(
-            config_path_from(Some(Path::new("")), Path::new("/home/u")).unwrap(),
-            Path::new("/home/u/.config/phoenix-ide/config.toml")
-        );
-        assert!(config_path_from(Some(Path::new("relative")), Path::new("/home/u")).is_err());
     }
 
     #[test]

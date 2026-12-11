@@ -577,4 +577,6 @@ A configured MCP loopback callback can be used for dynamic client registration. 
 
 Sub-agents wait for a recovering credential in `AwaitingRecovery`, resume only their pending request, and fail distinctly on helper failure, a 10-minute bound and cancellation; a typed `sign_in_required` source signal, never a helper failure, produces the sign-in message: [374](374_sub-agents-wait-for-credential-recovery-and-resume-only-the-pending-request.md), implementing REQ-SA-014 and REQ-CREDHELPER-011 and affecting REQ-SA-013 and REQ-BED-006.
 
+The native Phoenix user config can define MCP servers with the same fields as the legacy JSON sources. See [375](375_load-mcp-servers-from-native-user-config.md), implementing REQ-MCP-001 and REQ-MCP-015.
+
 A conversation created in a Git checkout works in a Phoenix-managed worktree by default; an explicit per-request `workspace` of `use_this_checkout` instead works in the selected checkout, which Phoenix does not own, with the choice frozen in the durable creation intent and sent to saved peers only when chosen: [376](376_sharing-a-checkout-is-a-per-request-workspace-choice.md), affecting REQ-PROJ-001, REQ-PROJ-002, REQ-PROJ-029, REQ-CCR-001, REQ-CCR-013, REQ-FED-022, REQ-FED-024, and REQ-WL-002b.

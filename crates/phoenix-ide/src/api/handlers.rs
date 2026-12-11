@@ -8616,7 +8616,17 @@ async fn mcp_status(State(state): State<AppState>) -> impl IntoResponse {
 /// Reload MCP server configurations: disconnect removed servers,
 /// connect newly added ones, leave existing ones untouched.
 async fn reload_mcp(State(state): State<AppState>) -> impl IntoResponse {
-    let result = state.mcp_manager.reload().await;
+    let result = match state.mcp_manager.reload().await {
+        Ok(result) => result,
+        Err(error) => {
+            tracing::warn!(%error, "MCP configuration could not be reloaded");
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": error })),
+            )
+                .into_response();
+        }
+    };
     tracing::info!(
         added = ?result.added,
         removed = ?result.removed,
@@ -8625,7 +8635,7 @@ async fn reload_mcp(State(state): State<AppState>) -> impl IntoResponse {
         unchanged = result.unchanged.len(),
         "MCP config reloaded"
     );
-    Json(result)
+    Json(result).into_response()
 }
 
 /// Disable an MCP server: its tools are excluded from conversations.

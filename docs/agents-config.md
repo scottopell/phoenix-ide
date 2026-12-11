@@ -3,7 +3,8 @@
 Phoenix reads `$XDG_CONFIG_HOME/phoenix-ide/config.toml`, or
 `$HOME/.config/phoenix-ide/config.toml` when `XDG_CONFIG_HOME` is unset.
 Workers and tiers are loaded when a parent runtime is created. External models
-are loaded when the Phoenix process starts. The file is not watched for edits.
+are loaded when the Phoenix process starts. MCP is loaded at startup and
+whenever you select **Reload MCP servers**.
 
 ```toml
 version = 1
@@ -31,6 +32,37 @@ access plan: one of your `[access.<name>]` plans (see Access plans below), or
 when `[access]` is absent one of the built-in legacy plans `codex`, `anthropic`,
 `openai_responses`, `openai_chat_completions`, or `mock`. Worker and tier entries
 select plans without storing static API keys.
+
+## MCP servers (`[mcp_servers]`)
+
+Add server tables to the version 1 Phoenix user config. Use the same entry
+fields as a legacy JSON `mcpServers` object. HTTP entries use `type = "http"`
+and `url`. Stdio entries use `command` with optional `args` and `env`.
+Use the same spellings for `timeoutSeconds`, `oauth.clientId`,
+`oauth.callbackPort`, `oauth.callbackUrl`, and `oauth.scopes`.
+HTTP entries can also define `headers` and static `auth`.
+
+```toml
+version = 1
+
+[mcp_servers.workspace]
+type = "http"
+url = "https://mcp.example.com/mcp"
+oauth = { callbackUrl = "http://127.0.0.1:49173/callback", scopes = "read" }
+
+[mcp_servers.local-tools]
+command = "/usr/local/bin/local-tools"
+args = ["--stdio"]
+env = { LOG_LEVEL = "warn" }
+```
+
+Phoenix reads native definitions first, followed by `~/.claude.json`,
+`~/.cursor/mcp.json`, `.mcp.json` in the Phoenix process working directory,
+and `~/.config/mcp/mcp.json`. The first usable definition for each
+server name takes precedence. Keep the same name and settings when moving an
+entry between files to preserve its connection and saved authorization.
+An invalid native configuration causes MCP reload to report an error and
+retain the current configuration.
 
 ## Access plans (`[access]` and `[routing]`)
 
