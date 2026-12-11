@@ -618,10 +618,14 @@ final class AppModel {
     /// is looked up by its row id, never Ember's. A failure or not-found changes nothing,
     /// and a result from an earlier sign-in or cleared cache is ignored.
     /// The queued sends of a ProductConversation's other known rows (REQ-IOS-026): rows of
-    /// its list entry, its cached History, and its drafts. A row with visible entries is
-    /// given by its session, which retries and discards them as its own composer would.
+    /// its list entry, its cached History, and its drafts. Read from each row's open
+    /// session if it has one, else from its stored queue: listing opens no row.
     struct QueuedRows {
-        var sessions: [ConversationSession] = []
+        struct Row {
+            let rowId: String
+            let entries: [OutboxEntry]
+        }
+        var rows: [Row] = []
         /// Rows whose stored queue cannot be read.
         var unreadable: [String] = []
     }
@@ -634,18 +638,33 @@ final class AppModel {
         if let rowId { rows.remove(rowId) }
         var queued = QueuedRows()
         for row in rows.sorted() {
-            if let open = sessions[row] {
-                if !open.outbox.visibleEntries.isEmpty { queued.sessions.append(open) }
-                continue
-            }
-            switch Outbox.storedContents(conversationId: row) {
-            case .hasVisibleEntries: if let session = session(for: row) { queued.sessions.append(session) }
-            case .inaccessible: queued.unreadable.append(row)
-            case .empty: break
-            }
+            let entries = sessions[row]?.outbox.visibleEntries ?? Outbox.storedVisibleEntries(conversationId: row)
+            guard let entries else { queued.unreadable.append(row); continue }
+            if !entries.isEmpty { queued.rows.append(.init(rowId: row, entries: entries)) }
         }
         return queued
     }
+
+    /// Why another row's entry is withheld, as far as an open session of that row knows.
+    func withheldReason(row: String, entry: OutboxEntry) -> String? {
+        sessions[row]?.withheldReason(for: entry)
+    }
+
+    /// Retry on another row's failed entry: the row is opened now, as its own composer
+    /// would retry it, and the drafts and queues shown are read again.
+    func retryQueued(row: String, localId: String) {
+        session(for: row)?.retryEntry(localId)
+        DraftRelations.shared.changed()
+    }
+
+    func discardQueued(row: String, localId: String) async {
+        await session(for: row)?.dismissEntry(localId)
+        DraftRelations.shared.changed()
+    }
+
+    #if DEBUG
+    var sessionCountForTesting: Int { sessions.count }
+    #endif
 
     func lookUpDraftRelations() {
         guard let api, connectivity.isOnline, draftLookupTask == nil else { return }

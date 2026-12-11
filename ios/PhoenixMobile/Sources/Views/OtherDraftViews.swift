@@ -19,7 +19,7 @@ struct OtherDrafts: View {
     /// One thing shown: a draft, a queued send, or rows whose queue cannot be read.
     enum Item: Identifiable {
         case draft(ComposerDraft)
-        case entry(ConversationSession, OutboxEntry)
+        case entry(String, OutboxEntry)
         case unreadable(Int)
 
         var id: String {
@@ -49,8 +49,8 @@ struct OtherDrafts: View {
         let shownDrafts = drafts.filter { !$0.stored.isEmpty }
         // An entry made from a submission the draft's block shows is shown there, once.
         let submitted = Set(shownDrafts.compactMap { $0.submission?.local_id })
-        let entries = queued.sessions.flatMap { session in
-            session.outbox.visibleEntries.filter { !submitted.contains($0.localId) }.map { Item.entry(session, $0) }
+        let entries = queued.rows.flatMap { row in
+            row.entries.filter { !submitted.contains($0.localId) }.map { Item.entry(row.rowId, $0) }
         }
         return shownDrafts.map(Item.draft) + entries + (queued.unreadable.isEmpty ? [] : [.unreadable(queued.unreadable.count)])
     }
@@ -96,7 +96,7 @@ struct OtherDrafts: View {
                 } else {
                     switch item {
                     case .draft(let draft): ReadOnlyDraftBlock(draft: draft)
-                    case .entry(let session, let entry): QueuedEntryBlock(entry: entry, session: session)
+                    case .entry(let row, let entry): QueuedEntryBlock(entry: entry, rowId: row)
                     case .unreadable(let rows):
                         Label(Self.unreadable(rows), systemImage: "exclamationmark.triangle")
                             .font(.caption)
@@ -117,7 +117,8 @@ struct OtherDrafts: View {
 /// Copy text, and Retry and Discard when it failed, as the row's own queue offers them.
 struct QueuedEntryBlock: View {
     let entry: OutboxEntry
-    let session: ConversationSession
+    let rowId: String
+    @Environment(AppModel.self) private var model
     @State private var shownImage: Int?
 
     /// "Queued message · failed".
@@ -137,7 +138,11 @@ struct QueuedEntryBlock: View {
             Text(Self.summary(entry))
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.secondary)
-            OutboxEntryView(entry: entry, session: session)
+            OutboxEntryBody(
+                entry: entry,
+                withheldReason: model.withheldReason(row: rowId, entry: entry),
+                onRetry: { model.retryQueued(row: rowId, localId: entry.localId) },
+                onDiscard: { Task { await model.discardQueued(row: rowId, localId: entry.localId) } })
             if !entry.images.isEmpty {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {

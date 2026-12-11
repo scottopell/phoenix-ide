@@ -275,8 +275,9 @@ final class ReconciliationIdentityTests: XCTestCase {
     }
 
     /// REQ-IOS-026: the queued sends of a conversation's other rows are found by the rows
-    /// its drafts name, with a session for each; a queue that cannot be read is named.
-    func testOtherRowsQueuedSendsAreFound() async throws {
+    /// its drafts name, read from their stored queues without opening any row; a queue
+    /// that cannot be read is named.
+    func testOtherRowsQueuedSendsAreFoundWithoutOpeningThem() async throws {
         let model = makeModel()
         model.installAPIForTesting()
         for row in ["B", "C"] {
@@ -285,17 +286,21 @@ final class ReconciliationIdentityTests: XCTestCase {
             draft.supply(DraftRelation(product_conversation_id: "product-P", source: .list))
             await draft.saveNow()
         }
-        try await queue("waiting on B", in: model, row: "B")
+        let stored = Outbox(conversationId: "B")
+        _ = await stored.enqueue(text: "waiting on B")
         let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("not json".utf8).write(to: folder.appendingPathComponent("outbox-C.json"))
+        let sessionsBefore = model.sessionCountForTesting
         let queued = model.otherQueuedRows(of: "product-P", excluding: "A")
-        XCTAssertEqual(queued.sessions.map(\.conversationId), ["B"])
-        XCTAssertEqual(queued.sessions.first?.outbox.visibleEntries.map(\.text), ["waiting on B"])
+        XCTAssertEqual(queued.rows.map(\.rowId), ["B"])
+        XCTAssertEqual(queued.rows.first?.entries.map(\.text), ["waiting on B"])
         XCTAssertEqual(queued.unreadable, ["C"])
-        XCTAssertTrue(model.otherQueuedRows(of: "product-P", excluding: "B").sessions.isEmpty, "the open row's own queue is its own")
+        // A session is what loads a row's transcript and talks to the server for it.
+        XCTAssertEqual(model.sessionCountForTesting, sessionsBefore, "no row is opened to list its queue")
+        XCTAssertTrue(model.otherQueuedRows(of: "product-P", excluding: "B").rows.isEmpty, "the open row's own queue is its own")
         let items = OtherDrafts.items(drafts: ComposerDraft.others(in: "product-P", excluding: "A"), queued: queued)
-        XCTAssertEqual(items.map(\.id), ["draft:B", "draft:C", "entry:" + (queued.sessions[0].outbox.visibleEntries[0].localId), "unreadable"])
+        XCTAssertEqual(items.map(\.id), ["draft:B", "draft:C", "entry:" + queued.rows[0].entries[0].localId, "unreadable"])
     }
 
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
