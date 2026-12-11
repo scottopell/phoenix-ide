@@ -6,7 +6,9 @@ import XCTest
 /// none falls through to the card marked for tools this app does not know.
 final class ToolRoutingTests: XCTestCase {
     /// The tools the server installs, read from its Rust sources: every string a tool's
-    /// `fn name(&self)` can return, as a literal, a `match` arm or a constant.
+    /// `fn name(&self)` can return, as a literal, a `match` arm or a constant. A constant is
+    /// the one its file defines or imports with `use`: crates define constants of the same
+    /// name, so it is never looked up by name alone unless only one crate defines it.
     private func serverToolNames() throws -> Set<String> {
         let repo = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
@@ -16,15 +18,53 @@ final class ToolRoutingTests: XCTestCase {
         let name = try NSRegularExpression(pattern: #"fn name\(&self\) -> &(?:'static )?str \{"#)
         let literal = try NSRegularExpression(pattern: #""([a-z_]+)""#)
         let identifier = try NSRegularExpression(pattern: #"\b([A-Z][A-Z_]+)\b"#)
-        var constants: [String: String] = [:]
-        var bodies: [String] = []
+        let imports = try NSRegularExpression(pattern: #"use\s+([a-z_][a-z_0-9:]*)::(?:\{([^}]*)\}|([A-Z_]+))"#)
+        func matches(_ pattern: NSRegularExpression, _ text: NSString) -> [NSTextCheckingResult] {
+            pattern.matches(in: text as String, range: NSRange(location: 0, length: text.length))
+        }
+        var texts: [String: NSString] = [:]
         let files = try XCTUnwrap(FileManager.default.enumerator(at: crates, includingPropertiesForKeys: nil))
         for case let file as URL in files where file.pathExtension == "rs" && file.path.contains("/src/") {
-            let text = try String(contentsOf: file, encoding: .utf8) as NSString
-            for match in constant.matches(in: text as String, range: NSRange(location: 0, length: text.length)) {
-                constants[text.substring(with: match.range(at: 1))] = text.substring(with: match.range(at: 2))
+            texts[file.standardizedFileURL.path] = try String(contentsOf: file, encoding: .utf8) as NSString
+        }
+        var constants: [String: [String: String]] = [:]
+        for (path, text) in texts {
+            for match in matches(constant, text) {
+                constants[path, default: [:]][text.substring(with: match.range(at: 1))] = text.substring(with: match.range(at: 2))
             }
-            for match in name.matches(in: text as String, range: NSRange(location: 0, length: text.length)) {
+        }
+        /// The file a module path names, as `phoenix_core::domain::tool_discovery`.
+        func file(_ module: String, from path: String) -> String? {
+            var parts = module.split(separator: ":").filter { !$0.isEmpty }.map(String.init)
+            guard let first = parts.first else { return nil }
+            let source: String
+            if first == "crate" {
+                guard let range = path.range(of: "/src/") else { return nil }
+                source = String(path[..<range.upperBound])
+            } else if first.hasPrefix("phoenix_") {
+                source = crates.appendingPathComponent(first.replacingOccurrences(of: "_", with: "-")).path + "/src/"
+            } else {
+                return nil
+            }
+            parts.removeFirst()
+            return parts.isEmpty ? source + "lib.rs" : source + parts.joined(separator: "/") + ".rs"
+        }
+        func resolve(_ id: String, in path: String) -> String? {
+            if let own = constants[path]?[id] { return own }
+            let text = texts[path] ?? ""
+            for match in matches(imports, text) {
+                let module = text.substring(with: match.range(at: 1))
+                let listed = match.range(at: 2).location != NSNotFound ? text.substring(with: match.range(at: 2)) : text.substring(with: match.range(at: 3))
+                let names = listed.split(whereSeparator: { ", \n".contains($0) }).map(String.init)
+                if names.contains(id), let source = file(module, from: path), let value = constants[source]?[id] { return value }
+            }
+            let everywhere = Set(constants.values.compactMap { $0[id] })
+            if everywhere.count > 1 { XCTFail("\(id) in \(path) is defined more than once, and its import was not found") }
+            return everywhere.count == 1 ? everywhere.first : nil
+        }
+        var names = Set<String>()
+        for (path, text) in texts {
+            for match in matches(name, text) {
                 // The body, to its closing brace.
                 var depth = 1, end = NSMaxRange(match.range)
                 while depth > 0, end < text.length {
@@ -32,18 +72,19 @@ final class ToolRoutingTests: XCTestCase {
                     if unit == 0x7B { depth += 1 } else if unit == 0x7D { depth -= 1 }
                     end += 1
                 }
-                bodies.append(text.substring(with: NSRange(location: NSMaxRange(match.range), length: end - NSMaxRange(match.range))))
-            }
-        }
-        var names = Set<String>()
-        for body in bodies {
-            let range = NSRange(location: 0, length: (body as NSString).length)
-            for match in literal.matches(in: body, range: range) { names.insert((body as NSString).substring(with: match.range(at: 1))) }
-            for match in identifier.matches(in: body, range: range) {
-                if let value = constants[(body as NSString).substring(with: match.range(at: 1))] { names.insert(value) }
+                let body = text.substring(with: NSRange(location: NSMaxRange(match.range), length: end - NSMaxRange(match.range))) as NSString
+                for found in matches(literal, body) { names.insert(body.substring(with: found.range(at: 1))) }
+                for found in matches(identifier, body) {
+                    if let value = resolve(body.substring(with: found.range(at: 1)), in: path) { names.insert(value) }
+                }
             }
         }
         return names
+    }
+
+    func testAConstantIsTheOneItsFileImports() throws {
+        XCTAssertTrue(try serverToolNames().contains("tool_search"))
+        XCTAssertFalse(try serverToolNames().contains("tool_search_tool_regex"), "another crate's constant of the same name")
     }
 
     /// The table is the server's tools, no more and no less: a tool the server adds, renames
