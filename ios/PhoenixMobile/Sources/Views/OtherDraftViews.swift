@@ -15,6 +15,8 @@ struct OtherDrafts: View {
     /// composer keeps the room.
     var collapsed = false
     @State private var opened: Set<String> = []
+    /// The blocks' own height, measured as they lay out.
+    @State private var contentHeight: CGFloat = 0
 
     /// One thing shown: a draft, a queued send, or rows whose queue cannot be read.
     enum Item: Identifiable {
@@ -46,7 +48,8 @@ struct OtherDrafts: View {
     private var items: [Item] { Self.items(drafts: drafts, queued: queued) }
 
     static func items(drafts: [ComposerDraft], queued: AppModel.QueuedRows) -> [Item] {
-        let shownDrafts = drafts.filter { !$0.stored.isEmpty }
+        // A draft whose discard has not been written stays, to say so.
+        let shownDrafts = drafts.filter { !$0.stored.isEmpty || $0.durability == .unsaved }
         // An entry made from a submission the draft's block shows is shown there, once.
         let submitted = Set(shownDrafts.compactMap { $0.submission?.local_id })
         let entries = queued.rows.flatMap { row in
@@ -58,17 +61,14 @@ struct OtherDrafts: View {
     var body: some View {
         let shown = items
         if !shown.isEmpty {
-            if collapsed, opened.isEmpty {
-                // Summary rows only: as tall as they are, never more.
-                blocks(shown)
-                    .background(.bar)
-            } else if let maxHeight {
-                // As tall as the blocks, up to the limit; beyond it they scroll.
-                ViewThatFits(in: .vertical) {
+            if let maxHeight {
+                // As tall as the blocks, summaries or whole, up to the limit; beyond it
+                // they scroll.
+                ScrollView {
                     blocks(shown)
-                    ScrollView { blocks(shown) }
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { contentHeight = $0 }
                 }
-                .frame(maxHeight: maxHeight)
+                .frame(height: min(contentHeight, maxHeight))
                 .background(.bar)
             } else {
                 blocks(shown)
@@ -254,6 +254,18 @@ struct ReadOnlyDraftBlock: View {
                 .fullScreenCover(item: $shownImage) { shown in
                     DraftImageViewer(image: images[shown.id]) { shownImage = nil }
                 }
+            }
+            if draft.stored.isEmpty, draft.durability == .unsaved {
+                // Discarded in memory, but its file could not be removed: it would return.
+                HStack(spacing: 12) {
+                    Label("Not deleted from this device", systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                    Button("Retry") { Task { await draft.saveNow() } }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("otherDraft.retryDiscard")
+                }
+                .frame(minHeight: 44)
             }
             HStack(spacing: 16) {
                 Button("Copy text") { Clipboard.pasteboard.string = draft.copiedText }

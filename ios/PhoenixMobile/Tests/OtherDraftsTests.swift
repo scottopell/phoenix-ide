@@ -101,6 +101,23 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertEqual(draft.submission?.text, "to send")
     }
 
+    /// A Discard whose removal fails is not treated as done: the draft stays shown, as not
+    /// deleted, until a retry removes it.
+    func testAFailedDiscardStaysShownUntilRetried() async throws {
+        let draft = await draft("B", "to drop", in: "P")
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        XCTAssertTrue(draft.discard())
+        await draft.saveNow()
+        XCTAssertEqual(draft.durability, .unsaved, "the file could not be removed")
+        XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["B"], "so it is still shown")
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        await draft.saveNow()
+        XCTAssertEqual(draft.durability, .saved)
+        XCTAssertTrue(ComposerDraft.others(in: "P", excluding: nil).isEmpty, "removed, it is gone")
+    }
+
     /// Drawn above a composer: one block per other draft, its text read by VoiceOver,
     /// with Copy text and Discard; Discard unavailable while a submission is under way.
     func testTheBlocksAreDrawnWithTheirActions() async throws {
