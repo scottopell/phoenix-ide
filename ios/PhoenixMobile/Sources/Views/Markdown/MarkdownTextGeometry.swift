@@ -1,4 +1,3 @@
-import CoreText
 import UIKit
 
 extension NSAttributedString.Key {
@@ -112,21 +111,45 @@ struct MarkdownTextGeometry {
             ?? storage.attribute(.markdownDrawnLink, at: index, effectiveRange: nil)) as? URL
     }
 
-    /// An insertion point's caret, where its line's runs place it in either direction.
+    /// Whether the character at `index` is laid out right to left: its own direction,
+    /// or for a neutral one such as a space, the last strong one before it, or the text's.
+    private func isRightToLeft(_ index: Int) -> Bool {
+        let string = storage.mutableString
+        var at = index
+        while at >= 0 {
+            let character = string.substring(with: string.rangeOfComposedCharacterSequence(at: at))
+            switch MarkdownTextCache.writingDirection(character) {
+            case .rightToLeft: return true
+            case .leftToRight: return false
+            default: at = string.rangeOfComposedCharacterSequence(at: at).location - 1
+            }
+        }
+        return MarkdownTextCache.writingDirection(storage.string) == .rightToLeft
+    }
+
+    /// An insertion point's caret, at the edge of the character it comes before, on the
+    /// side that character's direction leads with; at a line's end, after the last one.
     func caret(at index: Int) -> CGRect {
         guard length > 0 else {
             let height = layout.extraLineFragmentRect.height
             return CGRect(x: origin.x, y: origin.y, width: 2, height: height > 0 ? height : 17)
         }
         let index = min(max(index, 0), length)
+        let string = storage.mutableString
         var lineGlyphs = NSRange()
-        let glyph = layout.glyphIndexForCharacter(at: min(index, length - 1))
-        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &lineGlyphs)
-        let used = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-        let characters = layout.characterRange(forGlyphRange: lineGlyphs, actualGlyphRange: nil)
-        let text = CTLineCreateWithAttributedString(storage.attributedSubstring(from: characters))
-        let offset = CTLineGetOffsetForStringIndex(text, index - characters.location, nil)
-        return CGRect(x: origin.x + used.minX + offset, y: origin.y + line.minY, width: 2, height: line.height)
+        let line = layout.lineFragmentRect(
+            forGlyphAt: layout.glyphIndexForCharacter(at: min(index, length - 1)), effectiveRange: &lineGlyphs)
+        let lineCharacters = layout.characterRange(forGlyphRange: lineGlyphs, actualGlyphRange: nil)
+        let x: CGFloat
+        if index < length, index < NSMaxRange(lineCharacters) {
+            let character = rect(of: string.rangeOfComposedCharacterSequence(at: index))
+            x = isRightToLeft(index) ? character.maxX : character.minX
+        } else {
+            let before = string.rangeOfComposedCharacterSequence(at: index - 1)
+            let character = rect(of: before)
+            x = isRightToLeft(before.location) ? character.minX : character.maxX
+        }
+        return CGRect(x: x, y: origin.y + line.minY, width: 2, height: line.height)
     }
 
     /// Draws the text and its inline code boxes in the current context.

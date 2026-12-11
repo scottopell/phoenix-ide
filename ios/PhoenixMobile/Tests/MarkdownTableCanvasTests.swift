@@ -195,6 +195,9 @@ final class MarkdownTableCanvasTests: XCTestCase {
     }
 
     private func display(_ canvas: MarkdownTableCanvasView) -> [Int] {
+        // A trait change reaches a view in a layout pass.
+        window?.layoutIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         canvas.layoutIfNeeded()
         for row in canvas.rowViewsForTesting { row.layer.displayIfNeeded() }
         return canvas.rowViewsForTesting.map(\.draws)
