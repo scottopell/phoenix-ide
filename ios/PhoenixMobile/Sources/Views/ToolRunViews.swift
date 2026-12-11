@@ -31,16 +31,16 @@ enum TranscriptUnit: Identifiable {
         }
     }
 
-    /// How each of its chips ended. A turn's chips read the last state of the commands they
-    /// started, which a later message can change while its own messages stay the same.
-    var outcomes: [ToolOutcome] {
+    /// The result each of its chips draws. A turn's bash chip draws the last result for the
+    /// command it started, which a later message can change while its own messages stay.
+    var shownResults: [Message?] {
         guard case .agentTurn(let turn) = self else { return [] }
-        return turn.calls.map { turn.outcome($0.id) }
+        return turn.calls.map { turn.shownResult($0.id) }
     }
 
     /// It draws something other than `old` did.
     func differs(from old: TranscriptUnit) -> Bool {
-        old.messages != messages || old.outcomes != outcomes
+        old.messages != messages || old.shownResults != shownResults
     }
 
     func contains(_ messageID: String) -> Bool {
@@ -53,17 +53,17 @@ enum TranscriptUnit: Identifiable {
         }
     }
 
-    /// The last state each bash handle reported, in message order.
-    private static func latestBash(_ messages: [Message]) -> [String: BashOutcome] {
+    /// The last result each bash handle reported, in message order.
+    private static func latestBash(_ messages: [Message]) -> [String: Message] {
         var names: [String: String] = [:]
-        var latest: [String: BashOutcome] = [:]
+        var latest: [String: Message] = [:]
         for message in messages {
             if message.message_type == "tool" {
                 guard let id = message.content["tool_use_id"]?.stringValue, names[id] == "bash",
                       let text = message.content["content"]?.stringValue,
                       let outcome = BashOutcome.of(message.message_id, text), let handle = outcome.handle
                 else { continue }
-                latest[handle] = outcome
+                latest[handle] = message
             } else if let blocks = message.content.arrayValue {
                 for block in blocks where block["type"]?.stringValue == "tool_use" {
                     if let id = block["id"]?.stringValue, let name = block["name"]?.stringValue { names[id] = name }
@@ -156,12 +156,9 @@ enum ToolOutcome: Equatable {
     case done
     case failed
 
-    /// `latest` is the last state reported for each bash handle: a later wait that saw a
-    /// command end settles the call that started it.
-    init(name: String, result: Message?, latest: [String: BashOutcome] = [:]) {
+    init(name: String, result: Message?) {
         guard let result else { self = .underWay; return }
-        let own = name == "bash" ? result.content["content"]?.stringValue.flatMap { BashOutcome.of(result.message_id, $0) } : nil
-        let bash = own?.handle.flatMap { latest[$0] } ?? own
+        let bash = name == "bash" ? result.content["content"]?.stringValue.flatMap { BashOutcome.of(result.message_id, $0) } : nil
         if bash?.inFlight == true { self = .underWay; return }
         let marked = result.content["is_error"]?.boolValue
             ?? (result.content["error"] != nil && result.content["error"] != .null)
@@ -178,8 +175,8 @@ struct AgentTurn {
     var results: [String: Message] = [:]
     /// The results of its `think` calls, in order.
     var asides: [Message] = []
-    /// The last state reported for each bash handle in the transcript.
-    var latest: [String: BashOutcome] = [:]
+    /// The last result reported for each bash handle in the transcript.
+    var latest: [String: Message] = [:]
 
     /// An agent message with text and at least one tool call other than `think`.
     init?(_ message: Message) {
@@ -200,7 +197,18 @@ struct AgentTurn {
     }
 
     func outcome(_ callID: String) -> ToolOutcome {
-        ToolOutcome(name: calls.first { $0.id == callID }?.name ?? "", result: results[callID], latest: latest)
+        ToolOutcome(name: calls.first { $0.id == callID }?.name ?? "", result: shownResult(callID))
+    }
+
+    /// The result a call's chip draws: for a bash command, the last result reported for its
+    /// handle, so a later wait that saw it end gives its exit, time and output.
+    func shownResult(_ callID: String) -> Message? {
+        guard let own = results[callID] else { return nil }
+        guard calls.first(where: { $0.id == callID })?.name == "bash",
+              let text = own.content["content"]?.stringValue,
+              let handle = BashOutcome.of(own.message_id, text)?.handle
+        else { return own }
+        return latest[handle] ?? own
     }
 }
 

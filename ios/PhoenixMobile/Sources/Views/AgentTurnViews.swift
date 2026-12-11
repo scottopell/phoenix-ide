@@ -56,7 +56,7 @@ private struct AgentTurnContent: View {
             }
         }
         if call.name == "bash" {
-            BashChip(block: call.block, result: turn.results[call.id], outcome: turn.outcome(call.id), open: open, action: toggle)
+            BashChip(block: call.block, result: turn.shownResult(call.id), outcome: turn.outcome(call.id), open: open, action: toggle)
         } else {
             ToolChip(name: call.name, summary: ToolChip.summary(call.block["input"]), outcome: turn.outcome(call.id), open: open, action: toggle)
         }
@@ -77,6 +77,11 @@ struct ToolChip: View {
         guard let input else { return "" }
         for key in ["path", "file_path", "cmd", "command", "pattern", "query", "url"] {
             if let value = input[key]?.stringValue, !value.isEmpty { return MachineInput.oneLine(value, max: 40) }
+        }
+        // spawn_agents: the first task, and how many more.
+        if let tasks = SubAgentTask.all(input), let first = tasks.first {
+            let line = MachineInput.oneLine(first.task, max: 40)
+            return tasks.count > 1 ? "\(line) +\(tasks.count - 1)" : line
         }
         if case .object(let fields) = input {
             for key in fields.keys.sorted() {

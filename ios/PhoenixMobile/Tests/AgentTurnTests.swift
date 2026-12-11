@@ -44,6 +44,10 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertEqual(ToolChip.summary(.object(["path": .string("Sources/Store/DraftStore.swift")])), "Sources/Store/DraftStore.swift")
         XCTAssertEqual(ToolChip.summary(.object(["b": .string("second"), "a": .string("first")])), "first")
         XCTAssertEqual(ToolChip.summary(nil), "")
+        let one = JSONValue.object(["tasks": .array([.object(["task": .string("Fix the login flow")])])])
+        XCTAssertEqual(ToolChip.summary(one), "Fix the login flow")
+        let three = JSONValue.object(["tasks": .array(["Audit specs", "Write tests", "Review"].map { .object(["task": .string($0)]) })])
+        XCTAssertEqual(ToolChip.summary(three), "Audit specs +2", "spawn_agents: the first task, and how many more")
     }
 
     func testProseWithoutCallsAndThinkAloneAreNotTurns() throws {
@@ -71,18 +75,21 @@ final class AgentTurnTests: XCTestCase {
             try message(#"{"message_id":"a","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Testing."},{"type":"tool_use","id":"b1","name":"bash","input":{"cmd":"make test"}}]}"#),
             try message(#"{"message_id":"ar","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"b1","content":"{\"status\":\"still_running\",\"handle\":\"h-9\",\"waited_ms\":5000,\"lines\":[]}"}}"#),
             try message(#"{"message_id":"w","sequence_id":3,"message_type":"agent","content":[{"type":"text","text":"Waiting."},{"type":"tool_use","id":"b2","name":"bash","input":{"op":"wait","handle":"h-9"}}]}"#),
-            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":0,\"duration_ms\":9000,\"lines\":[]}"}}"#),
+            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":65,\"duration_ms\":9000,\"lines\":[\"** TEST FAILED **\"]}"}}"#),
         ]
         let turns = TranscriptUnit.build(messages, compact: true).compactMap {
             if case .agentTurn(let turn) = $0 { return turn } else { return nil }
         }
         XCTAssertEqual(turns.count, 2)
-        XCTAssertEqual(turns[0].outcome("b1"), .done, "the wait saw it exit")
-        XCTAssertEqual(turns[1].outcome("b2"), .done)
-        let wait = BashChip(block: turns[1].calls[0].block, result: turns[1].results["b2"], outcome: .done, open: false) {}
+        XCTAssertEqual(turns[0].outcome("b1"), .failed, "the wait saw it exit 65")
+        XCTAssertEqual(turns[1].outcome("b2"), .failed)
+        let wait = BashChip(block: turns[1].calls[0].block, result: turns[1].shownResult("b2"), outcome: .failed, open: false) {}
         XCTAssertEqual(wait.command, "wait h-9")
-        let run = BashChip(block: turns[0].calls[0].block, result: turns[0].results["b1"], outcome: .done, open: false) {}
+        let run = BashChip(block: turns[0].calls[0].block, result: turns[0].shownResult("b1"), outcome: .failed, open: false) {}
         XCTAssertEqual(run.command, "make test")
+        XCTAssertEqual(run.status, "exited 65", "the exit the wait saw")
+        XCTAssertEqual(run.duration, "9.0 s")
+        XCTAssertEqual(run.tail.map(String.init), ["** TEST FAILED **"])
     }
 
     /// A `think` call's result arriving before another call's does not close the turn: the
@@ -276,7 +283,7 @@ final class AgentTurnTests: XCTestCase {
         ]
         let waited = [
             try message(#"{"message_id":"w","sequence_id":3,"message_type":"agent","content":[{"type":"text","text":"Waiting."},{"type":"tool_use","id":"b2","name":"bash","input":{"op":"wait","handle":"h-9"}}]}"#),
-            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":0,\"duration_ms\":9000,\"lines\":[]}"}}"#),
+            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":65,\"duration_ms\":9000,\"lines\":[]}"}}"#),
         ]
         let (controller, window) = try transcript(started)
         defer { window.isHidden = true }
@@ -290,7 +297,7 @@ final class AgentTurnTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         let after = bashChipLabels(window)
         let first = try XCTUnwrap(after.first { $0.contains("make test") }, after.description)
-        XCTAssertFalse(first.contains("running"), "the wait saw it exit: \(first)")
+        XCTAssertTrue(first.contains("exited 65") && !first.contains("running"), "the wait saw it exit: \(first)")
         XCTAssertTrue(after.contains { $0.contains("wait h-9") }, after.description)
     }
 }
