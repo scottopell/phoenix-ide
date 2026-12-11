@@ -1,12 +1,46 @@
 #if DEBUG
 import Foundation
 
+/// How long the main thread has gone without its timer, as the watchdog's wakes see it.
+/// Only time the process was scheduled counts: a wake later than its sleep by more than
+/// `slack` shows the whole process was stopped (a stalled machine), and that time is kept
+/// apart, not held against the main thread.
+struct MainThreadHold: Equatable {
+    /// On-schedule time the main thread has not run its timer.
+    private(set) var held: TimeInterval = 0
+    /// Time within the hold the process was not scheduled.
+    private(set) var unscheduled: TimeInterval = 0
+
+    static let slack: TimeInterval = 0.5
+    /// A hold whose innermost work is XCTest's evaluation of a query ends the app only past this.
+    static let xcTestCap: TimeInterval = 30
+
+    /// One wake of the watchdog, `elapsed` after the one before, for a `sleep` it asked for;
+    /// `ticked` when the main thread ran its timer in between.
+    mutating func wake(elapsed: TimeInterval, sleep: TimeInterval, ticked: Bool) {
+        if ticked {
+            self = MainThreadHold()
+        } else if elapsed - sleep > Self.slack {
+            held += sleep
+            unscheduled += elapsed - sleep
+        } else {
+            held += elapsed
+        }
+    }
+
+    /// Whether the hold ends the app, past `limit` of on-schedule time, or past the cap
+    /// for one held by XCTest.
+    func ends(limit: TimeInterval, heldByXCTest: Bool) -> Bool {
+        held > (heldByXCTest ? max(limit, Self.xcTestCap) : limit)
+    }
+}
+
 /// `-main-thread-watchdog-ms <n>`: UI tests end the app when its main thread has not run a
-/// 100 ms timer for longer than n ms, so a blocked main thread fails the test at once
-/// rather than as a query that times out a minute later. Only the app's own work counts: a
-/// main thread held by XCTest's evaluation of a query is let run. Before it ends the app it
-/// writes a record: how long the main thread was held, what the app last marked it was
-/// doing, and the main thread's frames, innermost first.
+/// 100 ms timer for longer than n ms of the time the process was scheduled, so a blocked
+/// main thread fails the test at once rather than as a query that times out a minute later.
+/// Only the app's own work counts: a main thread held by XCTest's evaluation of a query is
+/// let run. Before it ends the app it writes a record: how long the main thread was held,
+/// what the app last marked it was doing, and the main thread's frames, innermost first.
 final class MainThreadWatchdog: @unchecked Sendable {
     static let flag = "-main-thread-watchdog-ms"
     private static let shared = MainThreadWatchdog()
@@ -100,21 +134,29 @@ final class MainThreadWatchdog: @unchecked Sendable {
         }
         RunLoop.main.add(timer, forMode: .common)
         Thread.detachNewThread {
+            let sleep: TimeInterval = 0.25
+            var hold = MainThreadHold()
+            var lastWake = Date()
+            var seenTick = Date.distantPast
             while true {
-                Thread.sleep(forTimeInterval: 0.25)
+                Thread.sleep(forTimeInterval: sleep)
+                let now = Date()
                 dog.lock.lock()
-                let gap = Date().timeIntervalSince(dog.lastTick)
+                let tick = dog.lastTick
                 let trail = dog.marks.map { "'\($0)'" }.joined(separator: " > ")
                 dog.lock.unlock()
-                guard gap > limit else { continue }
+                hold.wake(elapsed: now.timeIntervalSince(lastWake), sleep: sleep, ticked: tick != seenTick)
+                seenTick = tick
+                lastWake = now
+                guard hold.ends(limit: limit, heldByXCTest: false) else { continue }
                 let frames = stack(of: main, within: bounds).map(name)
                 let owner = frames.first { !plumbing.contains($0.image) }?.image ?? "?"
                 // XCTest evaluating its own query on the main thread (an element at a time,
-                // each logged) is the test's time, not the app's: ended only past a hard cap.
-                if xcTest.contains(owner), gap < 30 { continue }
+                // each logged) is the test's time, not the app's.
+                guard hold.ends(limit: limit, heldByXCTest: xcTest.contains(owner)) else { continue }
                 let shown = frames.prefix(12).map { "\($0.image) \($0.symbol)" }.joined(separator: " < ")
-                let record = String(format: "main thread held %.1f s after %@, in %@: %@ (at %@)",
-                                    gap, trail, owner, shown, ISO8601DateFormatter().string(from: Date()))
+                let record = String(format: "main thread held %.1f s of on-schedule time (plus %.1f s while the process was not scheduled) after %@, in %@: %@ (at %@)",
+                                    hold.held, hold.unscheduled, trail, owner, shown, ISO8601DateFormatter().string(from: Date()))
                 try? record.write(to: recordURL, atomically: true, encoding: .utf8)
                 fatalError(record)
             }
