@@ -442,6 +442,8 @@ impl TaskProposalService {
             .task_proposal_decision_receipt(authority, &request.source)
             .await?
         {
+            // The message alone does not prove completion: it commits before the
+            // state change, so a crash between them leaves the proposal pending.
             if receipt.request_sha256 == request.fingerprint()
                 && self
                     .runtime
@@ -451,6 +453,15 @@ impl TaskProposalService {
                         &decision_message_id(&receipt.source),
                     )
                     .await?
+                && !matches!(
+                    self.runtime
+                        .db()
+                        .get_conversation(&receipt.target_transcript_id)
+                        .await?
+                        .state,
+                    ConvState::AwaitingTaskApproval { reviewed_proposal, .. }
+                        if request.guard.matches(reviewed_proposal.as_ref())
+                )
             {
                 return Ok(replayed(&receipt, request.guard.occurrence));
             }
@@ -1458,5 +1469,54 @@ mod tests {
             panic!("a local Coordinator inspects the plan");
         };
         assert_eq!(local.body, plan);
+    }
+
+    #[tokio::test]
+    async fn a_message_that_committed_before_its_state_change_is_finished_not_replayed() {
+        let state = state().await;
+        let current = reviewed("assistant-1", "tool-1", BODY);
+        let product = awaiting(&state, "torn", Some(current.clone())).await;
+        let decision = request(&product, "torn", &current, changes("Add tests"), "call-1");
+        // The first attempt claimed and committed its feedback message, then the
+        // process stopped before the conversation left the proposal.
+        let claim = TaskDecisionClaim {
+            source: decision.source.clone(),
+            request_sha256: decision.fingerprint(),
+            target_product_conversation_id: product.to_string(),
+            target_transcript_id: "torn".into(),
+            proposal_message_id: current.occurrence.assistant_message_id.clone(),
+            proposal_tool_use_id: current.occurrence.tool_use_id.clone(),
+            body_sha256: current.body_sha256.clone(),
+            decision: DecisionKind::RequestChanges,
+        };
+        state
+            .db
+            .claim_task_proposal_decision(None, &claim)
+            .await
+            .unwrap();
+        state
+            .db
+            .add_message(
+                &decision.decision_message_id(),
+                "torn",
+                &MessageContent::user("Add tests"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let outcome = TaskProposalService::new(state.runtime.clone())
+            .decide(decision, None)
+            .await
+            .unwrap();
+        assert!(
+            matches!(outcome, DecisionOutcome::Applied { .. }),
+            "{outcome:?}"
+        );
+        assert!(!matches!(
+            state.db.get_conversation("torn").await.unwrap().state,
+            ConvState::AwaitingTaskApproval { .. }
+        ));
     }
 }

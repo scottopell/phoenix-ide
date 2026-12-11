@@ -247,11 +247,17 @@ async fn answer_outcome(
         if receipt.request_sha256 != fingerprint {
             return Ok(AnswerOutcome::SourceCallReused);
         }
-        if state
-            .db
-            .transcript_has_message(&receipt.target_transcript_id, &message_id)
-            .await
-            .map_err(native_db_error)?
+        let answers: HashMap<String, String> = request.answers.clone().into_iter().collect();
+        let notes: HashMap<String, String> = request.notes.clone().into_iter().collect();
+        if answer_settled(
+            &state.db,
+            &receipt.target_transcript_id,
+            &message_id,
+            &request.request_id,
+            &answers,
+            &notes,
+        )
+        .await?
         {
             return Ok(AnswerOutcome::Replayed);
         }
@@ -267,6 +273,53 @@ async fn answer_outcome(
         message_id,
     )
     .await
+}
+
+/// Whether the answer this call carried is both recorded and settled. The
+/// message commits before the state change, so a recorded message with the
+/// question still pending is an unfinished answer, not a completed one.
+async fn answer_settled(
+    db: &Database,
+    target_transcript_id: &str,
+    message_id: &str,
+    request_id: &str,
+    answers: &HashMap<String, String>,
+    notes: &HashMap<String, String>,
+) -> Result<bool, NativeActionFailure> {
+    if !db
+        .transcript_has_message(target_transcript_id, message_id)
+        .await
+        .map_err(native_db_error)?
+    {
+        return Ok(false);
+    }
+    let target = db
+        .get_conversation(target_transcript_id)
+        .await
+        .map_err(native_db_error)?;
+    Ok(check_answer(&target.state, request_id, answers, notes).is_err())
+}
+
+/// Claim the call for this request. A claim another request already holds under
+/// the same call identity is a reuse, and nothing may be dispatched.
+async fn claim_or_reuse(
+    db: &Database,
+    authority: &phoenix_db::FederationSendAuthority,
+    claim: &phoenix_db::QuestionAnswerClaim,
+) -> Result<Option<AnswerOutcome>, NativeActionFailure> {
+    Ok(
+        match db
+            .claim_question_answer(authority, claim)
+            .await
+            .map_err(authority_failure)?
+        {
+            phoenix_db::QuestionAnswerClaimOutcome::Claimed
+            | phoenix_db::QuestionAnswerClaimOutcome::Replay(_) => None,
+            phoenix_db::QuestionAnswerClaimOutcome::Conflict(_) => {
+                Some(AnswerOutcome::SourceCallReused)
+            }
+        },
+    )
 }
 
 #[allow(clippy::too_many_lines)]
@@ -323,19 +376,20 @@ async fn apply_answer(
             });
         }
     };
-    state
-        .db
-        .claim_question_answer(
-            &peer.send_authority,
-            &phoenix_db::QuestionAnswerClaim {
-                source: key.clone(),
-                request_sha256: fingerprint,
-                target_transcript_id: conversation.id.clone(),
-                question_request_id: request.request_id.clone(),
-            },
-        )
-        .await
-        .map_err(authority_failure)?;
+    if let Some(outcome) = claim_or_reuse(
+        &state.db,
+        &peer.send_authority,
+        &phoenix_db::QuestionAnswerClaim {
+            source: key.clone(),
+            request_sha256: fingerprint,
+            target_transcript_id: conversation.id.clone(),
+            question_request_id: request.request_id.clone(),
+        },
+    )
+    .await?
+    {
+        return Ok(outcome);
+    }
     let annotations = (!notes.is_empty()).then(|| {
         notes
             .into_iter()
@@ -464,4 +518,117 @@ pub(crate) async fn remote_answer(
         ));
     }
     Ok(response.outcome.mark_peer_text())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state_machine::state::{QuestionRequestAuthority, UserQuestion};
+    use phoenix_core::domain::db_schema::MessageContent;
+    use phoenix_core::domain::instance_identity::{FederationCredentialVerifier, InstanceId};
+
+    const QUESTION: &str = "Which database?";
+
+    #[tokio::test]
+    async fn a_recorded_answer_is_settled_only_once_the_question_is_no_longer_pending() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.create_conversation("asked", "asked", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let authority = QuestionRequestAuthority::new();
+        let request_id = authority.request_id().unwrap().to_string();
+        db.update_conversation_state(
+            "asked",
+            &crate::state_machine::ConvState::AwaitingUserResponse {
+                ask_message_id: None,
+                tool_use_id: "tool".into(),
+                request_authority: authority,
+                questions: vec![UserQuestion {
+                    question: QUESTION.into(),
+                    header: "DB".into(),
+                    options: vec![],
+                    multi_select: false,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+        let answers = HashMap::from([(QUESTION.to_owned(), "SQLite".to_owned())]);
+        let notes = HashMap::new();
+        let settled = |message: &'static str| {
+            let (db, request_id, answers, notes) = (
+                db.clone(),
+                request_id.clone(),
+                answers.clone(),
+                notes.clone(),
+            );
+            async move {
+                answer_settled(&db, "asked", message, &request_id, &answers, &notes)
+                    .await
+                    .unwrap()
+            }
+        };
+        assert!(!settled("question-answer:1").await, "no message yet");
+        db.add_message(
+            "question-answer:1",
+            "asked",
+            &MessageContent::user("SQLite"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        // The message committed but the state change did not: unfinished, not replayed.
+        assert!(!settled("question-answer:1").await);
+        db.update_conversation_state("asked", &crate::state_machine::ConvState::Idle)
+            .await
+            .unwrap();
+        assert!(settled("question-answer:1").await);
+    }
+
+    #[tokio::test]
+    async fn a_call_claimed_by_another_request_is_a_reuse_and_dispatches_nothing() {
+        let db = Database::open_in_memory().await.unwrap();
+        for id in ["first", "second"] {
+            db.create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+        }
+        let caller = InstanceId::new();
+        let verifier = FederationCredentialVerifier::from_bearer(b"peer-credential");
+        db.replace_federation_enrollment(caller, &"remote caller".parse().unwrap(), &verifier)
+            .await
+            .unwrap();
+        let authority = phoenix_db::FederationSendAuthority::new(caller, verifier);
+        let claim = |target: &str, sha: u8| phoenix_db::QuestionAnswerClaim {
+            source: phoenix_db::TaskDecisionSourceKey {
+                instance_id: caller.to_string(),
+                transcript_id: "coordinator".into(),
+                message_id: "assistant".into(),
+                tool_use_id: "call".into(),
+            },
+            request_sha256: [sha; 32],
+            target_transcript_id: target.into(),
+            question_request_id: "request".into(),
+        };
+        assert_eq!(
+            claim_or_reuse(&db, &authority, &claim("first", 1))
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            claim_or_reuse(&db, &authority, &claim("first", 1))
+                .await
+                .unwrap(),
+            None,
+            "the exact request proceeds"
+        );
+        assert_eq!(
+            claim_or_reuse(&db, &authority, &claim("second", 2))
+                .await
+                .unwrap(),
+            Some(AnswerOutcome::SourceCallReused)
+        );
+    }
 }
