@@ -67,6 +67,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private(set) var heightsChanged = 0
     /// Hosting controllers the cells made.
     var hostingsMade = 0
+    /// Snapshots applied (lab).
+    private(set) var applies = 0
     /// The rows a height is kept for.
     var rowsWithHeights: Set<TranscriptRow> { Set(heights.keys) }
     /// Rows sized before their cells were made.
@@ -80,6 +82,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
                       rows.count, view.contentOffset.y, view.contentSize.height, view.bounds.width, view.bounds.height,
                       view.adjustedContentInset.top, view.adjustedContentInset.bottom, keepsEnd ? 1 : 0, view.visibleCells.count,
                       cellsConfigured, rowsConfigured.count)
+            + String(format: " passes %d applies %d heights %d hostings %d draws %d attempts %d",
+                     layout.passes, applies, heightsChanged, hostingsMade, MessageView.drawCount,
+                     ConversationSession.attemptsForTesting)
     }
     #endif
 
@@ -204,6 +209,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         #if DEBUG
         MainThreadWatchdog.mark("snapshot apply")
+        applies += 1
         #endif
         dataSource.apply(snapshot, animatingDifferences: false)
         #if DEBUG

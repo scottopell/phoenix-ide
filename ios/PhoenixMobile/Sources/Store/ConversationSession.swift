@@ -803,7 +803,19 @@ final class ConversationSession {
         }
     }
 
+    #if DEBUG
+    /// Stream attempts (lab).
+    static var attemptsForTesting = 0
+    #endif
+
     private func streamLoop() async {
+        #if DEBUG
+        if ProcessInfo.processInfo.arguments.contains("-lab-quiet-reconnect") {
+            connection = .connecting
+            try? await Task.sleep(for: .seconds(3600))
+            return
+        }
+        #endif
         retryDelay = 1
         var isFirstAttempt = true
         while !Task.isCancelled {
@@ -817,6 +829,9 @@ final class ConversationSession {
             }
 
             connection = .connecting
+            #if DEBUG
+            Self.attemptsForTesting += 1
+            #endif
             let deadline = isFirstAttempt ? firstDeadline : grownDeadline
             do {
                 let (bytes, _) = try await api.openStream(

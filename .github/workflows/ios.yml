@@ -51,7 +51,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [unit, fixture]
+        # Lab, not for merge: the reopen-freeze flow 6 times in each variant.
+        suite: [labA, labB, labB2, labC]
     # The toolchain TestFlight builds ship from (ios-testflight.yml).
     runs-on: macos-26
     # Room for every fixture test: main runs them all, and so does a pull request that
@@ -170,6 +171,24 @@ jobs:
             -resultBundlePath PhoenixMobileFixtures.xcresult \
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY=""
+
+      - name: Lab variant
+        if: startsWith(matrix.suite, 'lab')
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -o pipefail
+          name="testLab${SUITE#lab}"
+          xcodebuild test \
+            -project PhoenixMobile.xcodeproj \
+            -scheme PhoenixMobileFixtures \
+            -only-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name \
+            -test-iterations 6 \
+            -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.device }}" \
+            -resultBundlePath PhoenixMobileLab.xcresult \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGN_IDENTITY="" | tee lab.log | grep -E "LAB |Test Case|error:" || true
+          grep -c "LAB " lab.log
 
       - name: Upload fixture inspection results
         if: always() && matrix.suite == 'fixture'

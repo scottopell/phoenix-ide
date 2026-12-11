@@ -14,12 +14,15 @@ struct MessageView: View {
     #if DEBUG
     /// The messages drawn since the set was emptied: which rows a scroll reached.
     @MainActor static var drawnForTesting: Set<String> = []
+    /// Bodies evaluated (lab).
+    @MainActor static var drawCount = 0
     #endif
 
     var body: some View {
         let _ = ScrollMeter.shared.rowDrawn()
         #if DEBUG
         let _ = Self.drawnForTesting.insert(message.message_id)
+        let _ = { Self.drawCount += 1 }()
         #endif
         // Recovery markers (dismissed errors, answered questions) persist
         // with display_data.hidden — the web renderer skips them; so do we.
