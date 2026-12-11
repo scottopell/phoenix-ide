@@ -42,9 +42,14 @@ struct NewChatDraft: Codable, Equatable, Sendable {
     }
 
     /// How many servers' New forms hold a typed first message: what clearing local data
-    /// would lose.
-    @MainActor static func unsentCount() -> Int {
-        all.values.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+    /// would lose. Nil when the stored forms cannot be read, so may hold one.
+    @MainActor static func unsentCount() -> Int? {
+        switch DiskStore.loadVersionedResult([String: NewChatDraft].self, name: storeName, version: schemaVersion) {
+        case .missing: return 0
+        case .value(let drafts):
+            return drafts.values.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        case .incompatible, .unreadable: return nil
+        }
     }
 
     /// The chat was published, or the user discarded it.

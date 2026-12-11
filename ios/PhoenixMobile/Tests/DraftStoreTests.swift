@@ -341,11 +341,17 @@ final class DraftStoreTests: XCTestCase {
     }
 
     /// A first message typed in New and left there is named: clearing local data deletes it.
-    func testAMessageTypedInNewIsNamed() {
+    func testAMessageTypedInNewIsNamed() throws {
         NewChatDraft.save(NewChatDraft(cwd: "/tmp", text: "first message"), server: "https://a.example")
         XCTAssertEqual(NewChatDraft.unsentCount(), 1)
         XCTAssertTrue(SettingsView.currentLoss().contains("typed in New"), SettingsView.currentLoss())
         NewChatDraft.save(NewChatDraft(cwd: "/tmp", text: ""), server: "https://a.example")
         XCTAssertEqual(NewChatDraft.unsentCount(), 0, "a directory alone is no message")
+        // Forms this app cannot read may hold one: they are named, not taken as empty.
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: folder.appendingPathComponent(NewChatDraft.storeName + ".json"))
+        XCTAssertNil(NewChatDraft.unsentCount())
+        XCTAssertTrue(SettingsView.currentLoss().contains("typed in New this app cannot read"), SettingsView.currentLoss())
     }
 }
