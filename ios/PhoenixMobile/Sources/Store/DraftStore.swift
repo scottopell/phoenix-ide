@@ -232,6 +232,17 @@ final class ComposerDraft {
         }
     }
 
+    /// Rows whose stored or open draft has content, no server relation and no Coordinator
+    /// mark: the rows a lookup by row id places (REQ-IOS-026).
+    static func rowsWithoutRelation() -> [String] {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        return Set(stored + live.values.map(\.rowId)).sorted().filter { rowId in
+            let draft = shared(rowId: rowId)
+            return !draft.stored.isEmpty && draft.stored.relation == nil && draft.stored.coordinator != true
+        }
+    }
+
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
 

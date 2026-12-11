@@ -310,6 +310,8 @@ final class AppModel {
     private(set) var api: PhoenixAPI?
     /// Invalidates responses started with earlier server credentials or URL.
     private var apiGeneration = 0
+    /// Looking up the relations of drafts that have none, at most one pass at a time.
+    private var draftLookupTask: Task<Void, Never>?
     private var aggregateEventTask: Task<Void, Never>?
     private var aggregateEventTaskId: UUID?
     /// The list being applied from the list stream.
@@ -369,6 +371,8 @@ final class AppModel {
 
     private func rebuildAPI() {
         apiGeneration += 1
+        draftLookupTask?.cancel()
+        draftLookupTask = nil
         aggregateEventTask?.cancel()
         aggregateEventTask = nil
         aggregateEventTaskId = nil
@@ -432,6 +436,7 @@ final class AppModel {
         }
         sessions[conversationId] = session
         if conversationId == coordinatorConversationId { session.draft.markCoordinator() }
+        lookUpDraftRelations()
         for aggregateId in closeAdmissionFencedProductConversationIds where sessionBelongsToAggregate(
             session,
             transcriptId: conversationId,
@@ -606,7 +611,29 @@ final class AppModel {
         guard aggregateReconciliationId == id else { return false }
         aggregateReconciliationId = nil
         if reconciled, isFirst { deliveryAwaitsList = false }
+        if reconciled { lookUpDraftRelations() }
         return reconciled
+    }
+
+    /// REQ-IOS-026: while online, each row whose draft has content and no server relation
+    /// is looked up by its row id, never Ember's. A failure or not-found changes nothing,
+    /// and a result from an earlier sign-in or cleared cache is ignored.
+    func lookUpDraftRelations() {
+        guard let api, connectivity.isOnline, draftLookupTask == nil else { return }
+        let coordinator = coordinatorConversationId
+        let rows = ComposerDraft.rowsWithoutRelation().filter { $0 != coordinator }
+        guard !rows.isEmpty else { return }
+        let generation = apiGeneration
+        draftLookupTask = Task { [weak self] in
+            for row in rows {
+                let found = try? await api.getProductConversation(reference: row, messageLimit: 1)
+                guard let self, !Task.isCancelled, self.apiGeneration == generation else { break }
+                if let found {
+                    ComposerDraft.supply([row: found.product_conversation_id], source: .lookup)
+                }
+            }
+            self?.draftLookupTask = nil
+        }
     }
 
     private func handleAggregateHardDeleted(
@@ -2103,6 +2130,8 @@ final class AppModel {
         closeAdmissionFencedTranscriptIds.removeAll()
         closeConfirmationReconciliationProductConversationIds.removeAll()
         // Before the files go: a draft opened earlier must not write them back.
+        draftLookupTask?.cancel()
+        draftLookupTask = nil
         ComposerDraft.retireAll()
         await DiskStore.removeAllAndWait()
         listStore.reset()
