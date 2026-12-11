@@ -35329,7 +35329,7 @@ mod retry_timer_epoch_tests {
 
         rt.execute_effect(Effect::RequestLlm).await.unwrap();
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -35356,9 +35356,9 @@ mod retry_timer_epoch_tests {
             phoenix_core::domain::sm_state::ConvStateKind::AwaitingRecovery
         );
         let reconnect = waiting.reconnect.expect("reconnect deadline is exposed");
-        assert!(reconnect.deadline_at > Utc::now());
+        assert!(reconnect.deadline_at > phoenix_time::utc_now());
 
-        tokio::time::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+        phoenix_time::timer::timeout(Duration::from_secs(5), helper.wait_for_settlement())
             .await
             .unwrap();
         rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
@@ -35366,7 +35366,7 @@ mod retry_timer_epoch_tests {
             .unwrap();
         assert!(matches!(rt.state, ConvState::LlmRequesting { attempt: 1 }));
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -35451,10 +35451,10 @@ mod retry_timer_epoch_tests {
             rt.state
         );
         assert_eq!(rt.llm_turn_count, 3);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
         while rt.llm_client.recorded_requests().is_empty() {
             assert!(
-                tokio::time::Instant::now() < deadline,
+                phoenix_time::timer::Instant::now() < deadline,
                 "resumed request not recorded"
             );
             tokio::task::yield_now().await;
@@ -35488,7 +35488,7 @@ mod retry_timer_epoch_tests {
         rt.process_outcome(recovering_auth_outcome()).await.unwrap();
         assert!(matches!(rt.state, ConvState::AwaitingRecovery { .. }));
         let armed = rt.deadline.expect("entering the wait arms the bound");
-        let remaining = armed.saturating_duration_since(tokio::time::Instant::now());
+        let remaining = armed.saturating_duration_since(phoenix_time::timer::Instant::now());
         assert!(remaining > Duration::from_secs(60) && remaining <= Duration::from_secs(90));
 
         rt.handle_deadline_expiry().await;
@@ -35536,7 +35536,7 @@ mod retry_timer_epoch_tests {
         assert_eq!(kind, crate::db::ErrorKind::Cancelled);
 
         std::fs::write(&open, "").unwrap();
-        tokio::time::timeout(Duration::from_secs(5), helper.wait_for_settlement())
+        phoenix_time::timer::timeout(Duration::from_secs(5), helper.wait_for_settlement())
             .await
             .unwrap();
         rt.handle_credential_settlement(TransitionAuthority::ExistingSettlement)
@@ -35647,7 +35647,7 @@ mod retry_timer_epoch_tests {
 
         rt.execute_effect(Effect::RequestLlm).await.unwrap();
         let (generation, outcome) =
-            tokio::time::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), rt.llm_outcome_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();

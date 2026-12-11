@@ -9519,7 +9519,7 @@ mod tests {
                 error_kind: ErrorKind::Auth,
                 attempt: 1,
                 recovery_in_progress,
-                observed_at: chrono::Utc::now(),
+                observed_at: phoenix_time::utc_now(),
                 resets_at: None,
                 observation: None,
             }
@@ -9580,7 +9580,7 @@ mod tests {
                 &awaiting(),
                 &sub_agent_context(),
                 Event::CredentialBecameAvailable {
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                 },
             )
             .unwrap();
@@ -9714,7 +9714,7 @@ mod tests {
         fn recovery_notifications_outside_the_wait_are_rejected() {
             for event in [
                 Event::CredentialBecameAvailable {
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                 },
                 Event::CredentialRecoveryExpired {
                     bound: std::time::Duration::from_secs(1),
@@ -9760,7 +9760,7 @@ mod tests {
                 &recovering.new_state,
                 &ctx,
                 Event::CredentialBecameAvailable {
-                    observed_at: chrono::Utc::now(),
+                    observed_at: phoenix_time::utc_now(),
                 },
             )
             .unwrap();
