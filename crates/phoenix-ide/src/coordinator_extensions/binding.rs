@@ -2,7 +2,7 @@
 //! extension connection pool.
 
 use super::policy::{EffectiveExtensionPolicy, ExtensionSnapshot};
-use crate::tools::mcp::McpClientManager;
+use crate::tools::mcp::{McpClientManager, McpConnState};
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use serde_json::Value;
 use std::collections::HashSet;
@@ -28,14 +28,48 @@ impl ExtensionRuntime {
         })
     }
 
-    /// Connect the activated servers and wait (bounded) for them to settle.
+    /// Connect the activated servers, wait (bounded) for them to settle, and
+    /// warn about each server that did not become ready.
     pub async fn connect(&self) {
+        for line in self.connect_and_report().await {
+            tracing::warn!("Coordinator extensions: {line}");
+        }
+    }
+
+    /// Connect and settle; returns one sanitized line per server that is not
+    /// ready, so an operator can see why an activated server has no tools.
+    pub async fn connect_and_report(&self) -> Vec<String> {
         let configs = self.snapshot.activated_server_configs();
         if configs.is_empty() {
-            return;
+            return Vec::new();
         }
         self.manager.reload_with_configs(configs).await;
         self.manager.wait_for_servers_settled().await;
+        let mut lines: Vec<String> = self
+            .manager
+            .status()
+            .await
+            .into_iter()
+            .filter(|status| status.state != McpConnState::Ready)
+            .map(|status| {
+                let detail = status
+                    .last_error
+                    .as_deref()
+                    .map(sanitize_error)
+                    .filter(|text| !text.is_empty())
+                    .map_or_else(String::new, |text| format!(": {text}"));
+                format!(
+                    "MCP server '{}' is {}, so its tools are unavailable{detail}",
+                    status.name,
+                    serde_json::to_value(status.state)
+                        .ok()
+                        .and_then(|value| value.as_str().map(str::to_owned))
+                        .unwrap_or_default()
+                )
+            })
+            .collect();
+        lines.sort();
+        lines
     }
 
     /// The binding for `identity`, or `None` when nothing is activated for it.
@@ -74,6 +108,14 @@ impl CoordinatorExtensions {
     #[must_use]
     pub fn policy(&self) -> &EffectiveExtensionPolicy {
         &self.policy
+    }
+
+    /// True when `name` is a tool this policy admits, so a live call to it may
+    /// run alongside others like any ordinary MCP call.
+    #[must_use]
+    pub(crate) fn runs_concurrently(&self, name: &str) -> bool {
+        name.split_once("__")
+            .is_some_and(|(server, tool)| self.policy.admits_mcp(server, tool))
     }
 
     /// The one admission decision, used both to advertise and to dispatch:
@@ -146,6 +188,22 @@ impl CoordinatorExtensions {
         )
         .await
     }
+}
+
+/// One short line with control characters removed, URLs replaced (they can
+/// carry credentials) and a length cap.
+fn sanitize_error(raw: &str) -> String {
+    let line: String = raw
+        .split_whitespace()
+        .map(|word| if word.contains("://") { "<url>" } else { word })
+        .collect::<Vec<_>>()
+        .join(" ");
+    line.chars().filter(|c| !c.is_control()).take(160).collect()
+}
+
+#[cfg(test)]
+pub(super) fn sanitize_error_for_test(raw: &str) -> String {
+    sanitize_error(raw)
 }
 
 fn valid_tool_name(name: &str) -> bool {

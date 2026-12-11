@@ -1148,3 +1148,66 @@ async fn startup_recovery_materializes_a_coordinator_with_the_installed_extensio
     );
     assert!(!observed.iter().any(|(_, bound)| !bound), "{observed:?}");
 }
+
+#[tokio::test]
+async fn admitted_extension_calls_run_concurrently_and_others_stay_serial() {
+    use crate::tools::ForegroundExecution::{Concurrent, Serial};
+    let f = Fixture::new();
+    f.policy_file(&f.user, &f.server_policy("U", &["ember"], Some(&["echo"])));
+    let runtime = runtime_for(f.snapshot());
+    let activated = executor_for(&runtime, "ember");
+    assert_eq!(activated.foreground_execution("mock__echo"), Concurrent);
+    // Not allowlisted, not activated, malformed, and native names stay serial.
+    assert_eq!(activated.foreground_execution("mock__other"), Serial);
+    assert_eq!(activated.foreground_execution("elsewhere__echo"), Serial);
+    assert_eq!(activated.foreground_execution("mock__"), Serial);
+    assert_eq!(activated.foreground_execution("think_hard"), Serial);
+    // An identity with nothing activated, and an ordinary executor, never do.
+    let other = executor_for(&runtime, "someone-else");
+    assert_eq!(other.foreground_execution("mock__echo"), Serial);
+}
+
+#[tokio::test]
+async fn an_activated_server_that_cannot_start_is_reported_without_secrets() {
+    let f = Fixture::new();
+    f.policy_file(
+        &f.user,
+        &format!(
+            "version = 1\n[mcp_servers.ghost]\ncommand = \"{}/does/not/exist\"\nenv = {{ TOKEN = \"{SECRET}\" }}\n[extensions.\"ember\"]\nmcp_servers = [\"ghost\"]\n",
+            f.anchor.display()
+        ),
+    );
+    let runtime = runtime_for(f.snapshot());
+    let report = runtime.connect_and_report().await;
+    let text = report.join("\n");
+    assert!(text.contains("MCP server 'ghost'"), "{text}");
+    assert!(text.contains("tools are unavailable"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
+    assert!(
+        text.lines().all(|line| line.chars().count() < 400),
+        "{text}"
+    );
+
+    // A healthy server is not reported.
+    let f = Fixture::new();
+    f.policy_file(&f.user, &f.server_policy("U", &["ember"], None));
+    let runtime = runtime_for(f.snapshot());
+    assert!(runtime.connect_and_report().await.is_empty());
+}
+
+#[test]
+fn error_text_is_one_short_line_without_urls() {
+    let line =
+        binding::sanitize_error_for_test("failed to reach https://h/x?token=abc\n  \u{7}now");
+    assert!(!line.contains("token=abc"), "{line}");
+    assert!(
+        !line.contains('\n') && !line.chars().any(char::is_control),
+        "{line}"
+    );
+    assert!(
+        binding::sanitize_error_for_test(&"x".repeat(500))
+            .chars()
+            .count()
+            <= 160
+    );
+}

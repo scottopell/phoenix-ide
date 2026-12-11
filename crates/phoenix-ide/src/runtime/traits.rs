@@ -3672,10 +3672,14 @@ impl ToolExecutor for ToolRegistryExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .foreground_execution(name);
         registered.unwrap_or_else(|| {
-            if self.mcp_manager.is_some()
+            if (self.mcp_manager.is_some()
                 && name
                     .split_once("__")
-                    .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+                    .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty()))
+                || self
+                    .coordinator_extensions
+                    .as_ref()
+                    .is_some_and(|extensions| extensions.runs_concurrently(name))
             {
                 crate::tools::ForegroundExecution::Concurrent
             } else {
