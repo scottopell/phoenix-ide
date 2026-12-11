@@ -199,6 +199,36 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["A", "C"], "after a relaunch too")
     }
 
+    /// A draft whose save failed says so in its block, as its composer does: it may not
+    /// survive a restart.
+    func testAnUnsavedDraftsBlockSaysItMayBeLost() async throws {
+        let draft = await draft("B", "kept in memory", in: "P")
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        draft.text = "kept in memory, edited"
+        await draft.saveNow()
+        XCTAssertEqual(draft.durability, .unsaved, "the file could not be written")
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        let host = UIHostingController(rootView: OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"))
+            .environment(TranscriptRowState()))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        var found: [(object: NSObject, label: String, identifier: String)] = []
+        for _ in 0..<30 {
+            found = elements(host.view)
+            if found.contains(where: { $0.label == "kept in memory, edited" }) { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertTrue(found.contains { $0.label == "kept in memory, edited" }, found.map(\.label).description)
+        XCTAssertEqual(found.first { $0.identifier == "otherDraft.notSaved" }?.label,
+                       "This draft could not be saved and may not survive a restart.")
+        XCTAssertFalse(found.contains { $0.identifier == "otherDraft.retryDiscard" }, "it was not discarded")
+    }
+
     private func elements(_ root: NSObject) -> [(object: NSObject, label: String, identifier: String)] {
         var found: [(object: NSObject, label: String, identifier: String)] = []
         func walk(_ object: NSObject) {

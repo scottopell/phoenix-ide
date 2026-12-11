@@ -149,6 +149,11 @@ struct ReadOnlyDraftBlock: View {
                         .accessibilityIdentifier("otherDraft.retryDiscard")
                 }
                 .frame(minHeight: 44)
+            } else if draft.durability == .unsaved {
+                Text("This draft could not be saved and may not survive a restart.")
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+                    .accessibilityIdentifier("otherDraft.notSaved")
             }
             HStack(spacing: 16) {
                 Button("Copy text") { Clipboard.pasteboard.string = draft.copiedText }
