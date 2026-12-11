@@ -4618,7 +4618,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await

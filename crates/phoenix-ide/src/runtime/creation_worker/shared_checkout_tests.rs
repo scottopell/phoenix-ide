@@ -301,7 +301,7 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
     )
     .await;
     assert!(db
-        .cancel_product_creation("shared-cancel-early", chrono::Utc::now())
+        .cancel_product_creation("shared-cancel-early", phoenix_time::utc_now())
         .await
         .unwrap());
     drain_pending_jobs(&manager).await.unwrap();
@@ -322,7 +322,7 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
             "shared-cancel-late",
             "worker",
             "token",
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
         )
         .await
@@ -332,7 +332,7 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
     let staged = job(&db, "shared-cancel-late").await;
     if staged.published_conversation_id.is_some() {
         let _ = db
-            .cancel_product_creation("shared-cancel-late", chrono::Utc::now())
+            .cancel_product_creation("shared-cancel-late", phoenix_time::utc_now())
             .await
             .unwrap();
     }
@@ -363,7 +363,7 @@ async fn failed_shared_creation_on_a_plain_directory_creates_nothing() {
             "shared-plain",
             "worker",
             "token",
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::seconds(30),
         )
         .await
