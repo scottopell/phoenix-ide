@@ -209,6 +209,9 @@ final class OtherDraftsTests: XCTestCase {
         draft.text = "kept in memory, edited"
         await draft.saveNow()
         XCTAssertEqual(draft.durability, .unsaved, "the file could not be written")
+        let previous = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+        defer { Self.automation?.set(previous) }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
