@@ -48,6 +48,8 @@ struct ConversationView: View {
         }
         .onAppear {
             session.start()
+            // REQ-IOS-026: whenever a conversation opens, drafts with no relation are looked up.
+            model.lookUpDraftRelations()
             readCursor.appeared()
             advanceRead()
         }

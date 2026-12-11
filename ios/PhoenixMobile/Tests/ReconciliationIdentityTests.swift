@@ -258,6 +258,22 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(ComposerDraft.rowsWithoutRelation(), ["W"], "left to look up")
     }
 
+    /// A lookup that found nothing is tried again when a conversation opens, as every
+    /// opening of one does, not only the first.
+    func testALookupIsTriedAgainWhenAConversationOpens() async throws {
+        let model = makeModel()
+        let draft = ComposerDraft.shared(rowId: "Z")
+        draft.text = "placed later"
+        await draft.saveNow()
+        await reconcile(model, products: [("product-B", "B", "B")])
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertNil(draft.relation, "not found the first time")
+        server.existing = ["Z"]
+        model.lookUpDraftRelations()
+        for _ in 0..<80 where draft.relation == nil { try? await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(draft.relation?.source, .lookup)
+    }
+
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
         let model = makeModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
