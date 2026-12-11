@@ -4441,7 +4441,7 @@ impl McpClientManager {
         let handles: Vec<SupervisorHandle> = self.servers.read().await.values().cloned().collect();
         let settles =
             futures::future::join_all(handles.iter().map(SupervisorHandle::wait_for_settled));
-        let _ = tokio::time::timeout(CONNECT_TIMEOUT, settles).await;
+        let _ = phoenix_time::timer::timeout(CONNECT_TIMEOUT, settles).await;
     }
 
     /// The configuration the named server's live connection was started from.
