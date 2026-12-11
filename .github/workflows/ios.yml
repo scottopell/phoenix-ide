@@ -134,7 +134,8 @@ jobs:
       # person to look at; they are about a third of this step's time. Main runs them
       # all. A pull request runs the ones in the UI test files it changed, and all of
       # them when it changed what every capture goes through: the shared UI test file,
-      # the fixture harness, the app's root or this workflow.
+      # the fixture harness, the app's root or this workflow. A capture test's file can
+      # name further paths that run its tests when they change.
       - name: Test no-server fixture scheme
         if: matrix.suite == 'fixture'
         env:
@@ -152,8 +153,12 @@ jobs:
               found=0
               while IFS=: read -r file name; do
                 found=1
-                if grep -qxF "ios/PhoenixMobile/$file" <<<"$changed"; then
-                  echo "running $name: $file changed"
+                # A capture test's file may name other paths it watches, one per line, as
+                # "// Runs on a pull request when it changes: <path from the repository root>".
+                watched=$(sed -n 's|^// Runs on a pull request when it changes: ||p' "$file")
+                hit=$(grep -xF -f <(printf 'ios/PhoenixMobile/%s\n' "$file"; printf '%s\n' $watched) <<<"$changed" | head -1)
+                if [[ -n "$hit" ]]; then
+                  echo "running $name: $hit changed"
                 else
                   skip+=("-skip-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name")
                 fi
