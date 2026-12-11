@@ -55,6 +55,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private(set) var heightsChanged = 0
     /// Hosting controllers the cells made.
     var hostingsMade = 0
+    /// Snapshots applied.
+    private(set) var applies = 0
     /// The rows a height is kept for.
     var rowsWithHeights: Set<TranscriptRow> { Set(heights.keys) }
     /// Rows sized before their cells were made.
@@ -165,7 +167,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let opened = dataSource.snapshot().numberOfItems > 0
         let sent = opened && (queuedIds.last.map { !self.queuedIds.contains($0) } ?? false)
         // What is queued changed: the queue's row is sized again.
-        if queuedIds != self.queuedIds { heights[.queue] = nil }
+        let queueChanged = queuedIds != self.queuedIds
+        if queueChanged { heights[.queue] = nil }
         self.queuedIds = queuedIds
         if opened, change.changed {
             send(.changed(arrived: change.arrived, replyBoundary: change.replyBoundary,
@@ -176,13 +179,20 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         // What a row draws changed: its height is measured again when it is drawn.
         for row in changed { heights[row] = nil }
 
+        let shown = dataSource.snapshot().itemIdentifiers
+        layout.rows = rows
+        matchWidth()
+        // Nothing the rows draw from changed (the connection's state, say): no snapshot.
+        guard rows != shown || !changed.isEmpty || queueChanged else {
+            settle()
+            jumpIfNew(jump, compact: compact)
+            return
+        }
         var snapshot = NSDiffableDataSourceSnapshot<Int, TranscriptRow>()
         snapshot.appendSections([0])
         snapshot.appendItems(rows)
-        let current = Set(dataSource.snapshot().itemIdentifiers)
+        let current = Set(shown)
         snapshot.reconfigureItems(changed.filter { current.contains($0) })
-        layout.rows = rows
-        matchWidth()
         if placement.keepsEnd, collectionView.bounds.height > 0 {
             // Applying lays the rows out at once: at the end, and with the end's heights known.
             sizeTheEnd()
@@ -192,16 +202,20 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         #if DEBUG
         MainThreadWatchdog.mark("snapshot apply")
+        applies += 1
         #endif
         dataSource.apply(snapshot, animatingDifferences: false)
         #if DEBUG
         MainThreadWatchdog.mark("transcript settle")
         #endif
         settle()
-        if let jump, jump.token != jumpToken {
-            jumpToken = jump.token
-            show(jump, compact: compact)
-        }
+        jumpIfNew(jump, compact: compact)
+    }
+
+    private func jumpIfNew(_ jump: MarkdownJump?, compact: Bool) {
+        guard let jump, jump.token != jumpToken else { return }
+        jumpToken = jump.token
+        show(jump, compact: compact)
     }
 
     override func viewDidLayoutSubviews() {

@@ -133,6 +133,30 @@ final class TranscriptCollectionCostTests: XCTestCase {
         XCTAssertEqual(controller.heightsChanged, 0, "no row's height corrected after it was placed")
     }
 
+    /// An update in which no row's content changed, as when the connection's state does,
+    /// applies no snapshot and configures no cell; one with a new message applies one.
+    func testAnUpdateThatChangesNoRowAppliesNothing() throws {
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        let environment = TranscriptRowEnvironment(values: EnvironmentValues(), model: nil)
+        controller.update(messages: messages, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
+        controller.view.layoutIfNeeded()
+        let applies = controller.applies
+        let configured = controller.cellsConfigured
+        let offset = controller.collectionView.contentOffset.y
+        for _ in 0..<5 {
+            controller.update(messages: messages, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
+            controller.view.layoutIfNeeded()
+        }
+        XCTAssertEqual(controller.applies, applies, "no snapshot for an update that changes no row")
+        XCTAssertEqual(controller.cellsConfigured, configured, "no cell configured again")
+        XCTAssertEqual(controller.collectionView.contentOffset.y, offset, accuracy: 0.5, "nothing moved")
+        let next = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"cost-new","sequence_id":100000,"message_type":"agent","content":[{"type":"text","text":"A new message."}]}"#.utf8))
+        controller.update(messages: messages + [next], toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
+        XCTAssertEqual(controller.applies, applies + 1, "a new message is applied")
+    }
+
     // MARK: - At the length of a long conversation
 
     private func streamOnTheCollection(_ messages: [Message]) throws -> (Costs, TranscriptCollectionController, configured: Int) {
