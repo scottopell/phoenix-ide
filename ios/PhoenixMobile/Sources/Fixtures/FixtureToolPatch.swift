@@ -3,6 +3,12 @@ import SwiftUI
 
 /// The patch renderer's fixture: each kind of patch call and result.
 extension FixtureScenario {
+    /// The last rows drawn taller: the new file and the failure as tall as their cards
+    /// draw, and a reply of several paragraphs under them.
+    static let patchTallFlag = "-fixture-patch-tall"
+    static let patchTallEnd = "End of the tall reply."
+    private static var patchTall: Bool { ProcessInfo.processInfo.arguments.contains(patchTallFlag) }
+
     static var patchScenario: FixtureScenario {
         FixtureScenario(
             id: .patch,
@@ -48,7 +54,10 @@ extension FixtureScenario {
                        "+    // option \(index) is on by default, and a long comment that runs past the edge of the screen"]
                     : ["     var setting\(index) = \(index)"]
             }).joined(separator: "\n")
-        let newFile = """
+        let newFile = patchTall
+            ? (["--- a/Docs/NOTES.md", "+++ b/Docs/NOTES.md", "@@ -0,0 +1,30 @@"]
+                + (1...30).map { "+Line \($0) of the notes." }).joined(separator: "\n")
+            : """
             --- a/Docs/NOTES.md
             +++ b/Docs/NOTES.md
             @@ -0,0 +1,4 @@
@@ -57,6 +66,8 @@ extension FixtureScenario {
             +First line.
             +Second line.
             """
+        let failure = "oldText not found in Sources/App.swift: no line matches \"func greet() -> String { \"Hi\" }\""
+            + (patchTall ? "\n" + (1...12).map { "  near line \($0 + 8): candidate \($0) differs" }.joined(separator: "\n") : "")
         func input(_ path: String, _ edits: Int) -> JSONValue {
             .object(["path": .string(path), "patches": .array(Array(repeating: .object(["operation": .string("replace")]), count: edits))])
         }
@@ -64,8 +75,7 @@ extension FixtureScenario {
             ("tool-patch-small", input("Sources/App.swift", 1), small, nil),
             ("tool-patch-long", input("Sources/Store/Settings.swift", 8), long, nil),
             ("tool-patch-new", input("Docs/NOTES.md", 1), newFile, nil),
-            ("tool-patch-failed", input("Sources/App.swift", 1), nil,
-             "oldText not found in Sources/App.swift: no line matches \"func greet() -> String { \"Hi\" }\""),
+            ("tool-patch-failed", input("Sources/App.swift", 1), nil, failure),
         ]
     }()
 
@@ -107,6 +117,18 @@ extension FixtureScenario {
                     .object(["path": item.input["path"] ?? .null, "diff": .string(diff)])
                 },
                 created_at: "2025-01-02T03:04:16Z"))
+        }
+        if patchTall {
+            let paragraphs = (1...8).map { "Paragraph \($0) of the summary: what each edit changed, and why the failed one did not apply." }
+            messages.append(.init(
+                message_id: "m-patch-reply",
+                conversation_id: "fixture-conv",
+                sequence_id: Int64(2 + patchCases.count),
+                message_type: "agent",
+                content: .array([.object(["type": .string("text"),
+                                          "text": .string((paragraphs + [patchTallEnd]).joined(separator: "\n\n"))])]),
+                display_data: nil,
+                created_at: "2025-01-02T03:04:17Z"))
         }
         return messages
     }
