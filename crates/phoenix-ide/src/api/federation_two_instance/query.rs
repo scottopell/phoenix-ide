@@ -31,6 +31,10 @@ fn query_tool(instance: &TestInstance) -> Arc<dyn Tool> {
 }
 
 fn test_context() -> ToolContext {
+    test_context_for("test-transcript")
+}
+
+pub(super) fn test_context_for(transcript: &str) -> ToolContext {
     struct NoLlm;
 
     impl phoenix_core::llm_service::LlmSelector for NoLlm {
@@ -48,7 +52,7 @@ fn test_context() -> ToolContext {
 
     ToolContext::new_without_filesystem(
         CancellationToken::new(),
-        "test-transcript".into(),
+        transcript.into(),
         Arc::new(crate::tools::BrowserSessionManager::default()),
         Arc::new(crate::tools::BashHandleRegistry::new()),
         Arc::new(NoLlm),

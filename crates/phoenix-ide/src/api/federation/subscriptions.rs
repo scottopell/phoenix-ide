@@ -1250,7 +1250,7 @@ async fn drain_notifications(
 }
 
 const TERMINAL_OR_GAP_FRAMING: &str = "Federated conversation subscription notification (terminal execution facts or an explicit retention gap; not task completion).";
-const WAIT_FRAMING: &str = "Federated conversation subscription notification: the watched remote conversation entered a wait ({wait}). This is a wait, not execution completion and not task completion. The wait may already be resolved; check the current state with read_conversation using the instance from this notification. The conversation and transcript identifiers below are asserted by the authenticated peer.";
+const WAIT_FRAMING: &str = "Federated conversation subscription notification: the watched remote conversation entered a wait ({wait}). This is a wait, not execution completion and not task completion. The wait may already be resolved; check the current state with read_conversation using the instance from this notification. For a task approval, read the plan with inspect_task_proposal and decide it with decide_task_proposal, passing the same instance; if that peer reports it lacks the capability, only its user can decide. The conversation and transcript identifiers below are asserted by the authenticated peer.";
 
 /// Coordinator text for one staged delivery. Carries only structured identifiers; never peer text.
 fn notification_text(notification: &RemoteNotification) -> Result<String, String> {

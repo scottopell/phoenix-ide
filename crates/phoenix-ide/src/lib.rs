@@ -21,6 +21,8 @@ mod coordinator_home;
 mod coordinator_question_delivery;
 mod coordinator_scanner;
 mod coordinator_tools;
+#[cfg(test)]
+mod coordinator_wait_coverage;
 mod coordinator_watch_delivery;
 mod discovery;
 pub mod drive_turn;
@@ -42,6 +44,7 @@ mod slack_gateway;
 #[cfg(test)]
 mod strict_schema_catalog_tests;
 mod system_prompt;
+mod task_proposal_actions;
 mod title_generator;
 mod tls;
 

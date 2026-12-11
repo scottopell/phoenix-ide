@@ -156,15 +156,30 @@ impl SendChatApplicationService {
         >,
         source: Option<phoenix_core::domain::sm_event::QuestionAnswerSource>,
     ) -> Result<(), crate::api::handlers::AppError> {
-        use crate::api::handlers::AppError;
-        use crate::api::ConflictErrorResponse;
         let admission = self
             .runtime
             .mutation_admission(id)
             .await
             .map_err(crate::api::handlers::map_admission_db_error)?;
         let _admission_guard = admission.lock().await;
+        self.respond_to_question_admitted(id, request_id, answers, annotations, source)
+            .await
+    }
 
+    /// [`Self::respond_to_question`] for a caller that already holds the
+    /// conversation's mutation admission.
+    pub(crate) async fn respond_to_question_admitted(
+        &self,
+        id: &str,
+        request_id: Option<phoenix_core::domain::sm_state::QuestionRequestId>,
+        answers: std::collections::HashMap<String, String>,
+        annotations: Option<
+            std::collections::HashMap<String, phoenix_core::domain::sm_state::QuestionAnnotation>,
+        >,
+        source: Option<phoenix_core::domain::sm_event::QuestionAnswerSource>,
+    ) -> Result<(), crate::api::handlers::AppError> {
+        use crate::api::handlers::AppError;
+        use crate::api::ConflictErrorResponse;
         let conv = self.runtime.db().get_conversation(id).await?;
 
         let ConvState::AwaitingUserResponse {
@@ -221,6 +236,10 @@ impl SendChatApplicationService {
     }
     pub(crate) fn db(&self) -> &crate::db::Database {
         &self.db
+    }
+
+    pub(crate) fn runtime(&self) -> &Arc<RuntimeManager> {
+        &self.runtime
     }
 
     /// Re-runnable Close (ADR-300) requested by the transcript running a tool call.

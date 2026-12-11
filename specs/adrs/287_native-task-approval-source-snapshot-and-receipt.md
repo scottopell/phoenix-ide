@@ -1,6 +1,6 @@
 # ADR-287: Bind native task approval to canonical source, snapshot and receipt
 
-- **Status:** Proposed
+- **Status:** Superseded by ADR-373
 - **Date:** 2026-11-08
 - **Affects:** REQ-TAT-001–008; REQ-PROJ-003; REQ-BED-028/046; REQ-COMP-001/002; REQ-DWF-043
 

@@ -22,9 +22,9 @@ class PhoenixApiGuidanceTests(unittest.TestCase):
             "async fn dismiss_question(", 1
         )[0]
         service = (ROOT / "crates/phoenix-ide/src/send_chat_service.rs").read_text()
-        cls.response_service = service.split("async fn respond_to_question(", 1)[1].split(
-            "\n    pub", 1
-        )[0]
+        # The admission-locked entry point and the body it delegates to.
+        entry_and_body = service.split("async fn respond_to_question(", 1)[1].split("\n    pub")
+        cls.response_service = "\n    pub".join(entry_and_body[:2])
 
     def test_question_json_matches_registered_route_and_payload(self):
         self.assertIn('"/api/conversations/{id}/respond", post(respond_to_question)', self.handlers)

@@ -95,6 +95,9 @@ pub enum Effect {
         /// re-drain). Default `false` for normal write paths to avoid the
         /// extra `message_exists` query.
         idempotent: bool,
+        /// Who caused the message. `SystemGenerated` unless a delegated
+        /// decision records the deciding Coordinator.
+        origin: phoenix_core::domain::db_schema::InputOrigin,
     },
     /// User input accepted by a parent interaction (approval feedback or question response).
     PersistUserInputMessage {
@@ -250,6 +253,8 @@ pub enum Effect {
         priority: phoenix_core::task_source::Priority,
         plan: String,
         reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
+        /// `Some` when a Coordinator, not the user, decided.
+        approved_by: Option<phoenix_core::domain::task_approval::TaskDecisionSource>,
     },
     /// Task completed or abandoned: finalize conversation state, mode, and cwd.
     /// Executor calls `finalize_conversation`, injects system message, broadcasts SSE.
@@ -313,6 +318,7 @@ impl Effect {
             usage_data: None,
             message_id: payload.message_id().to_string(),
             idempotent,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         }
     }
 
@@ -360,6 +366,7 @@ impl Effect {
             usage_data: usage,
             message_id,
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         }
     }
 
@@ -384,6 +391,7 @@ impl Effect {
             usage_data: None,
             message_id,
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         }
     }
 
@@ -412,6 +420,7 @@ impl Effect {
             usage_data: None,
             message_id: uuid::Uuid::new_v4().to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         }
     }
 

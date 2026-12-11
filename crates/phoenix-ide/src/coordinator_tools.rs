@@ -3,11 +3,12 @@ use crate::api::global_read::{
     PreviousTranscriptsRequest,
 };
 
-mod answer_question;
+pub(crate) mod answer_question;
 mod authority;
 pub(crate) mod close_conversation;
 mod goals;
 pub(crate) mod instance;
+mod task_proposal;
 mod tracking;
 mod user_questions;
 
@@ -470,12 +471,30 @@ pub(crate) fn tools(
         db: watch_db,
         peer_db: db.clone(),
     }));
+    tools.push(instance::RouteTool::boxed(
+        task_proposal::InspectTaskProposal {
+            federation,
+            service: close_retry.clone(),
+            peer_db: db.clone(),
+        },
+    ));
+    tools.push(instance::RouteTool::boxed(
+        task_proposal::DecideTaskProposal {
+            federation,
+            service: close_retry.clone(),
+            peer_db: db.clone(),
+        },
+    ));
     tools.push(Arc::new(close_conversation::CloseConversation(Arc::clone(
         &close_retry,
     ))));
-    tools.push(Arc::new(answer_question::AnswerConversationQuestion(
-        close_retry,
-    )));
+    tools.push(instance::RouteTool::boxed(
+        answer_question::AnswerConversationQuestion {
+            federation,
+            service: close_retry,
+            peer_db: db.clone(),
+        },
+    ));
     // REQ-AUQ-010: the Coordinator asks without blocking its own coordination.
     tools.push(Arc::new(user_questions::PostUserQuestion(db.clone())));
     tools.push(Arc::new(user_questions::WithdrawUserQuestion(db.clone())));
@@ -3355,6 +3374,8 @@ mod tests {
                 "watch_conversation",
                 "unwatch_conversation",
                 "list_watched_conversations",
+                "inspect_task_proposal",
+                "decide_task_proposal",
                 "close_conversation",
                 "answer_conversation_question",
                 "post_user_question",
@@ -3486,6 +3507,8 @@ mod tests {
                 "watch_conversation",
                 "unwatch_conversation",
                 "list_watched_conversations",
+                "inspect_task_proposal",
+                "decide_task_proposal",
                 "close_conversation",
                 "answer_conversation_question",
                 "post_user_question",
