@@ -173,7 +173,7 @@ extension SettingsView {
     /// What cannot be read is named as such: it may hold something unsent.
     static func lost(
         drafts: Int, unreadableDrafts: Int = 0, queued: Bool, unreadableQueues: Bool = false, creating: Bool,
-        newChats: Int? = 0
+        newChats: Int? = 0, unreadableCreation: Bool = false
     ) -> String {
         var parts: [String] = []
         if drafts > 0 { parts.append(drafts == 1 ? "1 unsent draft" : "\(drafts) unsent drafts") }
@@ -183,6 +183,7 @@ extension SettingsView {
         if queued { parts.append("unsent queued messages") }
         if unreadableQueues { parts.append("queued messages this app cannot read") }
         if creating { parts.append("a chat that is still being created") }
+        if unreadableCreation { parts.append("a chat being created that this app cannot read") }
         switch newChats {
         case nil: parts.append("messages typed in New this app cannot read")
         case let count? where count > 0: parts.append(count == 1 ? "a message typed in New" : "\(count) messages typed in New")
@@ -203,6 +204,7 @@ extension SettingsView {
         return lost(
             drafts: drafts.drafts, unreadableDrafts: drafts.unreadable,
             queued: queues.contains(.hasVisibleEntries), unreadableQueues: queues.contains(.inaccessible),
-            creating: ConversationCreation.isSaved, newChats: NewChatDraft.unsentCount())
+            creating: ConversationCreation.isSaved, newChats: NewChatDraft.unsentCount(),
+            unreadableCreation: ConversationCreation.isUnreadable)
     }
 }
