@@ -1,0 +1,60 @@
+import XCTest
+
+/// A table's cells are drawn without text views and select as a text view's text does:
+/// a press selects the word under it, a handle moves within the cell, and a press that
+/// moves selects word by word. Each selection is checked by the note it starts.
+extension PhoenixMobileFixtureUITests {
+    private func launchWordsTable() -> XCUIElement {
+        launchFixture(.notes, ["-fixture-notes-table-words"])
+        XCTAssertTrue(element("fixture.ready.notes").appears(within: 10))
+        let cell = app.descendants(matching: .any).matching(
+            NSPredicate(format: "value == 'ready after the migration has run on staging'")).firstMatch
+        XCTAssertTrue(cell.appears(within: 5))
+        return cell
+    }
+
+    /// The point `fraction` of the way across the first line of `cell`'s text.
+    private func onFirstLine(_ cell: XCUIElement, _ fraction: CGFloat) -> XCUICoordinate {
+        let frame = cell.frame
+        return app.coordinate(withNormalizedOffset: .zero)
+            .withOffset(CGVector(dx: frame.minX + frame.width * fraction, dy: frame.minY + 10))
+    }
+
+    private func addNoteQuotes(_ quotation: String) {
+        let add = app.menuItems["Add note"]
+        XCTAssertTrue(add.appears(within: 3), "the edit menu offers Add note")
+        XCTAssertTrue(app.menuItems["Copy"].exists, "and Copy")
+        add.tap()
+        XCTAssertTrue(element("noteDock").appears(within: 5))
+        XCTAssertTrue(app.staticTexts["Note on: \(quotation)"].appears(within: 3), "the note is on \(quotation)")
+    }
+
+    func testAPressInATableCellSelectsTheWordUnderIt() {
+        let cell = launchWordsTable()
+        // "ready" begins the cell.
+        onFirstLine(cell, 0.04).press(forDuration: 0.8)
+        attachScreenshot(named: "table-select-press")
+        addNoteQuotes("ready")
+    }
+
+    func testAPressThatMovesInATableCellSelectsWordByWord() {
+        let cell = launchWordsTable()
+        onFirstLine(cell, 0.04).press(
+            forDuration: 0.8, thenDragTo: onFirstLine(cell, 0.3), withVelocity: 60, thenHoldForDuration: 0.3)
+        attachScreenshot(named: "table-select-press-drag")
+        addNoteQuotes("ready after")
+    }
+
+    func testAHandleDraggedPastTheCellStaysInIt() {
+        let cell = launchWordsTable()
+        // "migration", in the middle of the first line.
+        onFirstLine(cell, 0.7).press(forDuration: 0.8)
+        XCTAssertTrue(app.menuItems["Add note"].appears(within: 3))
+        // Its start handle, dragged far left, into the column before.
+        onFirstLine(cell, 0.535).press(
+            forDuration: 0.1,
+            thenDragTo: app.coordinate(withNormalizedOffset: .zero).withOffset(CGVector(dx: 20, dy: cell.frame.minY + 10)))
+        attachScreenshot(named: "table-select-handle")
+        addNoteQuotes("ready after the migration")
+    }
+}

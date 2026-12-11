@@ -230,10 +230,10 @@ final class MarkdownTableTests: XCTestCase {
             XCTAssertEqual(layout.width, 320, accuracy: 0.5, source)
             XCTAssertLessThan(layout.height, 400, source)
             let views = host(MarkdownTableView(table: table, metrics: metrics, label: nil), width: 320)
-            for text in views.compactMap({ $0 as? MarkdownTextView }) {
-                XCTAssertLessThanOrEqual(text.bounds.width, 320, text.text)
-                let used = text.layoutManager.usedRect(for: text.textContainer)
-                XCTAssertLessThanOrEqual(used.maxX, text.bounds.width + 0.5, text.text)
+            for cell in cells(views) {
+                XCTAssertLessThanOrEqual(cell.frame.width, 320, cell.string)
+                let used = cell.geometry.layout.usedRect(for: cell.geometry.container)
+                XCTAssertLessThanOrEqual(used.maxX, cell.frame.width + 0.5, cell.string)
             }
         }
     }
@@ -249,7 +249,7 @@ final class MarkdownTableTests: XCTestCase {
         XCTAssertEqual(Array(large.rows.prefix(101)), part.rows)
         XCTAssertTrue(large.plainText.contains("r999"))
         let views = host(MarkdownTableView(table: large, metrics: metrics, label: nil), width: 390)
-        XCTAssertEqual(views.compactMap { $0 as? MarkdownTextView }.count, 202)
+        XCTAssertEqual(cells(views).count, 202)
 
         let columns = Array(repeating: "x", count: 100).joined(separator: "|")
         let dashes = Array(repeating: "-", count: 100).joined(separator: "|")
@@ -392,9 +392,10 @@ final class MarkdownTableTests: XCTestCase {
         XCTAssertEqual(table.label(row: 1, column: 1), "Right, /a")
         XCTAssertEqual(table.label(row: 2, column: 1), "Right")
         let views = host(MarkdownTableView(table: table, metrics: metrics, label: nil), width: 320)
-        let read = try XCTUnwrap(views.first { ($0 as? UITextView)?.text == "Read" })
+        let elements = cells(views).flatMap(\.spokenElements)
+        let read = try XCTUnwrap(elements.first { $0.accessibilityValue == "Read" })
         XCTAssertEqual(read.accessibilityLabel, "Right, /a")
-        let header = try XCTUnwrap(views.first { ($0 as? UITextView)?.text == "Right" })
+        let header = try XCTUnwrap(elements.first { $0.accessibilityValue == "Right" })
         // A column's header is no heading, and is not in the Headings rotor.
         XCTAssertFalse(header.accessibilityTraits.contains(.header))
     }
@@ -402,6 +403,11 @@ final class MarkdownTableTests: XCTestCase {
     // MARK: - View
 
     private var windows: [UIWindow] = []
+
+    /// The drawn cells of every table among `views`, in reading order.
+    private func cells(_ views: [UIView]) -> [MarkdownTableCellText] {
+        views.compactMap { $0 as? MarkdownTableCanvasView }.flatMap(\.cells)
+    }
 
     private func host(_ view: some View, width: CGFloat, size: DynamicTypeSize = .large) -> [UIView] {
         let controller = UIHostingController(rootView: view
@@ -431,11 +437,10 @@ final class MarkdownTableTests: XCTestCase {
         for width in [320, 390, 1024] as [CGFloat] {
             for size in [DynamicTypeSize.large, .accessibility5] {
                 let views = host(MarkdownView(content: content), width: width, size: size)
-                let texts = views.compactMap { $0 as? MarkdownTextView }
-                XCTAssertEqual(texts.map(\.text).filter { $0 == "transcript-row" }.count, 1)
+                let texts = cells(views)
+                XCTAssertEqual(texts.map(\.string).filter { $0 == "transcript-row" }.count, 1)
                 XCTAssertEqual(texts.count, 12)
-                let scroll = try XCTUnwrap(
-                    views.compactMap { $0 as? UIScrollView }.first { !($0 is UITextView) })
+                let scroll = try XCTUnwrap(views.compactMap { $0 as? UIScrollView }.first)
                 XCTAssertEqual(scroll.bounds.width, width, accuracy: 0.5)
                 XCTAssertEqual(scroll.contentSize.height, scroll.bounds.height, accuracy: 1)
                 if width < 400 || size == .accessibility5 {
@@ -444,10 +449,11 @@ final class MarkdownTableTests: XCTestCase {
                     XCTAssertEqual(scroll.contentSize.width, width, accuracy: 1)
                 }
                 for text in texts {
-                    text.layoutManager.ensureLayout(for: text.textContainer)
-                    let used = text.layoutManager.usedRect(for: text.textContainer)
-                    XCTAssertEqual(text.bounds.height, used.height, accuracy: 1, text.text)
-                    let frame = text.convert(text.bounds, to: scroll)
+                    let geometry = text.geometry
+                    geometry.layout.ensureLayout(for: geometry.container)
+                    let used = geometry.layout.usedRect(for: geometry.container)
+                    XCTAssertEqual(text.frame.height, used.height, accuracy: 1, text.string)
+                    let frame = try XCTUnwrap(text.canvas).convert(text.frame, to: scroll)
                     XCTAssertLessThanOrEqual(frame.maxX, scroll.contentSize.width + 0.5)
                 }
             }
@@ -522,10 +528,10 @@ final class MarkdownTableTests: XCTestCase {
 
     func testHeadersAreSemiboldAndQuotedCellsMuted() throws {
         let content = MarkdownMessage.contents([(0, "> | H |\n> |---|\n> | x |")])[0]
-        let views = host(MarkdownView(content: content), width: 320).compactMap { $0 as? UITextView }
+        let views = cells(host(MarkdownView(content: content), width: 320))
         func attributes(_ text: String) throws -> (UIFont, UIColor) {
-            let view = try XCTUnwrap(views.first { $0.text == text }, text)
-            let found = view.attributedText.attributes(at: 0, effectiveRange: nil)
+            let view = try XCTUnwrap(views.first { $0.string == text }, text)
+            let found = view.geometry.storage.attributes(at: 0, effectiveRange: nil)
             return (
                 try XCTUnwrap(found[.font] as? UIFont),
                 try XCTUnwrap(found[.foregroundColor] as? UIColor))
@@ -541,8 +547,8 @@ final class MarkdownTableTests: XCTestCase {
             (0, "| L | C | R | N |\n|:--|:-:|--:|---|\n| l | c | r | n |"),
         ])[0]
         let views = host(MarkdownView(content: content), width: 390)
-        let shown = views.compactMap { $0 as? UITextView }.suffix(4).map { view -> NSTextAlignment in
-            let style = view.attributedText.attribute(
+        let shown = cells(views).suffix(4).map { cell -> NSTextAlignment in
+            let style = cell.geometry.storage.attribute(
                 .paragraphStyle, at: 0, effectiveRange: nil) as? NSParagraphStyle
             return style?.alignment ?? .justified
         }
