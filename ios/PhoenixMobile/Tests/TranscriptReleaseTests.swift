@@ -10,7 +10,6 @@ final class TranscriptReleaseTests: XCTestCase {
     private var window: UIWindow?
     private var model: AppModel!
     private var previousDirectory: URL!
-    private var previousContainer: String?
     private var previousAutomation: Int32 = 0
 
     /// Accessibility on, as XCUITest has it: SwiftUI builds its elements only for a client.
@@ -28,8 +27,6 @@ final class TranscriptReleaseTests: XCTestCase {
         previousDirectory = DiskStore.baseDirectory
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-transcript-release-\(UUID().uuidString)")
-        previousContainer = UserDefaults.standard.string(forKey: TranscriptContainer.key)
-        UserDefaults.standard.set(TranscriptContainer.collection, forKey: TranscriptContainer.key)
         previousAutomation = Self.automation?.get() ?? 0
         Self.automation?.set(1)
         FixtureSeededCache.seed(count: 51)
@@ -44,7 +41,6 @@ final class TranscriptReleaseTests: XCTestCase {
         model?.backgrounded()
         model = nil
         DiskStore.baseDirectory = previousDirectory
-        UserDefaults.standard.set(previousContainer, forKey: TranscriptContainer.key)
         Self.automation?.set(previousAutomation)
     }
 
