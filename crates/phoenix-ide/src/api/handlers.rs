@@ -5148,6 +5148,10 @@ async fn get_system_prompt(
             catalog.as_ref(),
             &authority,
         );
+        state.runtime.append_coordinator_extension_prompt(
+            &conversation.product_conversation_id,
+            &mut prompt,
+        );
         crate::coordinator_home::append_context(
             &mut prompt,
             state

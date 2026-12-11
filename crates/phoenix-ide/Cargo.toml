@@ -134,6 +134,9 @@ fs2 = { workspace = true }
 nix = { workspace = true, features = ["signal", "process", "term", "fs"] }
 libc = { workspace = true }
 
+# Operator-owned Coordinator extension policy files.
+toml = { workspace = true }
+
 # Gitignore-aware directory walking (for file search)
 ignore = { workspace = true }
 
