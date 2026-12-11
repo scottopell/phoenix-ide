@@ -232,6 +232,16 @@ AND SHALL run the later request after the earlier one finishes, which returns "a
 
 ---
 
+### REQ-WL-002g: Closing a Shared-Checkout Conversation Releases Nothing Git-Owned
+
+WHEN the conversation was created with `use_this_checkout` under [conversation-creation REQ-PROJ-030](../conversation-creation/requirements.md)
+THE SYSTEM SHALL treat its work scope as owning no worktree
+AND Close SHALL stop the conversation's owned process resources, retire its work scope resources, and move it to History
+AND SHALL NOT rename, delete, reset, clean, or otherwise alter the checkout, its worktrees, refs, index, or files
+AND SHALL leave other conversations that share the directory, and managed conversations of the same repository, open and unaffected.
+
+---
+
 ### REQ-PROJ-028a: A Missing Registered Worktree Stays Open Until Close
 
 WHEN Phoenix restarts and the latest Open row of a Git-backed `ProductConversation` has a registered attached `WorkScope` worktree whose path is missing or inaccessible on disk

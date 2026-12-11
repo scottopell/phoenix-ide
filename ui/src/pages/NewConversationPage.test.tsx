@@ -122,6 +122,7 @@ describe('NewConversationPage', () => {
   });
 
   afterEach(() => {
+    apiMock.validateCwd.mockResolvedValue({ valid: true });
     cleanup();
     const actWarnings = vi.mocked(console.error).mock.calls.filter(([message]) =>
       String(message).includes('not wrapped in act'));
@@ -226,6 +227,29 @@ describe('NewConversationPage', () => {
     await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
       cwd: selectedPath, objective: 'Check the selected directory',
     })));
+  });
+
+  it('offers the workspace choice for a Git checkout and sends it only when "Use this checkout" is chosen', async () => {
+    apiMock.validateCwd.mockResolvedValue({ valid: true, is_git: true });
+    renderPage();
+    await settleInitialPageWork();
+    const managed = await screen.findAllByRole('radio', { name: /Create a managed worktree/ });
+    expect(managed[0]).toBeChecked();
+    expect(screen.getAllByText(/Sharing a checkout does not coordinate simultaneous writes/).length).toBeGreaterThan(0);
+    fireEvent.click(screen.getAllByRole('radio', { name: /Use this checkout/ })[0]!);
+    fireEvent.change(screen.getAllByPlaceholderText('What would you like to work on?')[0]!, { target: { value: 'Work alongside the others' } });
+    await waitFor(() => expect(screen.getAllByRole('button', { name: 'Send' })[0]).toBeEnabled());
+    fireEvent.click(screen.getAllByRole('button', { name: 'Send' })[0]!);
+    await waitFor(() => expect(apiMock.createProductConversation).toHaveBeenCalledWith(expect.objectContaining({
+      cwd: '/home/user/projects', workspace: 'use_this_checkout',
+    })));
+  });
+
+  it('does not offer the workspace choice for a directory that is not a Git checkout', async () => {
+    apiMock.validateCwd.mockResolvedValue({ valid: true, is_git: false });
+    renderPage();
+    await settleInitialPageWork();
+    expect(screen.queryAllByRole('radio', { name: /Use this checkout/ })).toHaveLength(0);
   });
 
   it('renders recovery actions and wires retry/cancel/delete', async () => {

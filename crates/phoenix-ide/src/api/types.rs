@@ -62,6 +62,9 @@ pub struct CreateProductConversationRequest {
     /// Omission selects the model's routing-default access plan.
     #[serde(default)]
     pub access_plan: Option<String>,
+    /// Omission selects `managed_worktree`.
+    #[serde(default)]
+    pub workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
 }
 
 #[derive(Debug, Serialize, TS)]
@@ -159,6 +162,7 @@ pub struct ProductConversationCreationRecoveryRow {
     pub model: Option<String>,
     pub effort: Option<phoenix_core::domain::llm_types::ModelEffort>,
     pub access_plan: Option<String>,
+    pub workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
     #[ts(type = "string | null")]
     pub llm_language: Option<phoenix_core::llm_language::LlmLanguage>,
     #[ts(type = "Array<{ media_type: string; data: string }>")]
@@ -2165,5 +2169,44 @@ mod effort_update_tests {
         let set: UpgradeModelRequest =
             serde_json::from_str(r#"{"model":"gpt-5.4","effort":"high"}"#).unwrap();
         assert!(matches!(set.effort, EffortUpdate::Set(ModelEffort::High)));
+    }
+}
+
+#[cfg(test)]
+mod create_workspace_tests {
+    use super::CreateProductConversationRequest;
+    use phoenix_core::domain::product_creation::ProductCreationWorkspace;
+
+    fn parse(
+        workspace: Option<&str>,
+    ) -> Result<CreateProductConversationRequest, serde_json::Error> {
+        let mut body = serde_json::json!({
+            "request_id": "11111111-1111-4111-8111-111111111111",
+            "cwd": "/repo",
+            "objective": "work",
+        });
+        if let Some(workspace) = workspace {
+            body["workspace"] = serde_json::from_str(workspace).unwrap();
+        }
+        serde_json::from_value(body)
+    }
+
+    #[test]
+    fn omission_is_managed_and_only_the_two_names_are_accepted() {
+        assert_eq!(
+            parse(None).unwrap().workspace,
+            ProductCreationWorkspace::ManagedWorktree
+        );
+        assert_eq!(
+            parse(Some("\"managed_worktree\"")).unwrap().workspace,
+            ProductCreationWorkspace::ManagedWorktree
+        );
+        assert_eq!(
+            parse(Some("\"use_this_checkout\"")).unwrap().workspace,
+            ProductCreationWorkspace::UseThisCheckout
+        );
+        for invalid in ["\"worktree\"", "null", "true", "\"\""] {
+            assert!(parse(Some(invalid)).is_err(), "{invalid}");
+        }
     }
 }

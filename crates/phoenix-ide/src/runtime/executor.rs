@@ -32368,6 +32368,7 @@ mod goal_report_cancellation_checkpoint_tests {
             effort: None,
             images: vec![],
             llm_language: LlmLanguage::Caveman,
+            workspace: crate::db::ProductCreationWorkspace::default(),
         };
         db.accept_product_creation(request_id, &intent)
             .await

@@ -4,7 +4,9 @@ use super::*;
 use crate::FederationConversationAuthority;
 use phoenix_core::domain::instance_identity::InstanceId;
 use phoenix_core::domain::product_conversation::ProductConversationId;
-pub use phoenix_core::domain::product_creation::ProductCreationProvisioningStage;
+pub use phoenix_core::domain::product_creation::{
+    ProductCreationProvisioningStage, ProductCreationWorkspace,
+};
 use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
@@ -350,6 +352,7 @@ pub struct ProductCreationIntent<I = Vec<ProductCreationImage>> {
     pub model: Option<String>,
     pub effort: Option<ModelEffort>,
     pub access_plan: Option<String>,
+    pub workspace: ProductCreationWorkspace,
     pub llm_language: LlmLanguage,
     pub images: I,
 }
@@ -403,6 +406,7 @@ impl ProductCreationIntent<StoredProductCreationImages> {
             && self.model == retry.model
             && self.effort == retry.effort
             && self.access_plan == retry.access_plan
+            && self.workspace == retry.workspace
             && self.llm_language == retry.llm_language
             && match &self.images {
                 StoredProductCreationImages::Live(images) => images == &retry.images,
@@ -429,6 +433,7 @@ impl ProductCreationIntent<StoredProductCreationImages> {
             model: self.model.clone(),
             effort: self.effort,
             access_plan: self.access_plan.clone(),
+            workspace: self.workspace,
             llm_language: self.llm_language,
             images: images.clone(),
         })
@@ -439,6 +444,13 @@ impl PartialEq<ProductCreationIntent> for ProductCreationIntent<StoredProductCre
     fn eq(&self, other: &ProductCreationIntent) -> bool {
         self.origin == other.origin && self.matches_retry(other)
     }
+}
+
+fn workspace_from_row(row: &SqliteRow) -> Result<ProductCreationWorkspace, sqlx::Error> {
+    let value = row.try_get::<String, _>("workspace")?;
+    ProductCreationWorkspace::parse(&value).ok_or_else(|| {
+        sqlx::Error::Decode(format!("invalid product creation workspace: {value}").into())
+    })
 }
 
 fn provisioning_stage_from_row(
@@ -879,6 +891,7 @@ fn parse_product_creation_job_row(row: SqliteRow) -> Result<ProductCreationJobRe
             origin: ProductCreationOrigin::from_row(&row)?,
             model: row.try_get("model")?,
             access_plan: row.try_get("access_plan")?,
+            workspace: workspace_from_row(&row)?,
             effort: row
                 .try_get::<Option<String>, _>("effort")?
                 .map(|value| {
@@ -999,7 +1012,7 @@ impl Database {
         request_id: &str,
     ) -> DbResult<Option<ProductCreationJobRecord>> {
         sqlx::query(
-            "SELECT j.request_id, j.product_conversation_id, j.cwd, j.objective, j.objective_origin, j.objective_slack_request_id, j.objective_source_instance_id, j.objective_source_product_conversation_id, j.objective_source_transcript_id, j.objective_source_message_id, j.objective_source_tool_use_id, j.model, j.effort, j.access_plan, j.llm_language, j.status,
+            "SELECT j.request_id, j.product_conversation_id, j.cwd, j.objective, j.objective_origin, j.objective_slack_request_id, j.objective_source_instance_id, j.objective_source_product_conversation_id, j.objective_source_transcript_id, j.objective_source_message_id, j.objective_source_tool_use_id, j.model, j.effort, j.access_plan, j.workspace, j.llm_language, j.status,
                     j.provisioning_stage, j.stage_updated_at_unix_micros,
                     j.accepted_at_unix_micros, j.updated_at_unix_micros, j.attempt_count,
                     j.claim_generation, j.claim_worker_id, j.claim_token,
@@ -1381,8 +1394,8 @@ impl Database {
                 objective_source_product_conversation_id, objective_source_transcript_id,
                 objective_source_message_id, objective_source_tool_use_id, objective_source_instance_id,
                 model, effort, llm_language, status,
-                accepted_at_unix_micros, updated_at_unix_micros, stage_updated_at_unix_micros, access_plan
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?15, ?10, ?11, ?12, 'accepted', ?13, ?13, ?13, ?16)",
+                accepted_at_unix_micros, updated_at_unix_micros, stage_updated_at_unix_micros, access_plan, workspace
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?14, ?6, ?7, ?8, ?9, ?15, ?10, ?11, ?12, 'accepted', ?13, ?13, ?13, ?16, ?17)",
         )
         .bind(request_id)
         .bind(conversation_id.as_str())
@@ -1424,6 +1437,7 @@ impl Database {
         .bind(intent.origin.input_origin().slack_request_id())
         .bind(creation_source_instance_id(&intent.origin).map(|id| id.to_string()))
         .bind(&intent.access_plan)
+        .bind(intent.workspace.as_str())
         .execute(&mut *connection)
         .await?
         .rows_affected();
@@ -1666,7 +1680,7 @@ impl Database {
                  OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?1)
              ) AND (published_conversation_id IS NULL OR EXISTS (
                  SELECT 1 FROM conversations c WHERE c.id = product_creation_jobs.published_conversation_id
-             )) RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan,
+             )) RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace,
                  llm_language, status, provisioning_stage, stage_updated_at_unix_micros,
                  accepted_at_unix_micros, updated_at_unix_micros,
                  attempt_count, claim_generation, claim_worker_id, claim_token,
@@ -1741,7 +1755,7 @@ impl Database {
                           accepted_at_unix_micros ASC, request_id ASC
                  LIMIT 1
              )
-             RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan,
+             RETURNING request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace,
                  llm_language, status, provisioning_stage, stage_updated_at_unix_micros,
                  accepted_at_unix_micros, updated_at_unix_micros,
                  attempt_count, claim_generation, claim_worker_id, claim_token,
@@ -2175,12 +2189,16 @@ impl Database {
         let git_facts_match_environment = !matches!(
             (&input.environment, &input.git_publication),
             (EnvironmentContext::AllocatedWorktree { .. }, None)
-                | (EnvironmentContext::None, Some(_))
+                | (
+                    EnvironmentContext::None | EnvironmentContext::UnownedCwd { .. },
+                    Some(_)
+                )
         );
         if !git_facts_match_environment {
             tx.rollback().await?;
             return Err(DbError::Serialization(
-                "allocated-worktree publication requires Git publication facts".to_string(),
+                "publication Git facts must match the environment: an allocated worktree requires them and an unowned directory carries none"
+                    .to_string(),
             ));
         }
         let conversation_exists: i64 =
@@ -2423,7 +2441,7 @@ impl Database {
         cursor: Option<(i64, String)>,
     ) -> DbResult<Vec<ProductCreationRecoveryJobRecord>> {
         sqlx::query(
-            "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, llm_language, status,
+            "SELECT request_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     published_product_id, updated_at_unix_micros, last_error,
                     CASE WHEN j.status = 'delivery_failed' AND j.objective_origin <> 'federated_conversation' AND EXISTS (
                       SELECT 1 FROM product_conversations product
@@ -2477,6 +2495,7 @@ impl Database {
                     origin: ProductCreationOrigin::from_row(&row)?,
                     model: row.try_get("model")?,
                     access_plan: row.try_get("access_plan")?,
+            workspace: workspace_from_row(&row)?,
                     effort: row
                         .try_get::<Option<String>, _>("effort")?
                         .map(|value| {
@@ -2902,7 +2921,7 @@ impl Database {
         let lease_until = now + lease_duration;
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, llm_language, status,
+            "SELECT request_id, product_conversation_id, cwd, objective, objective_origin, objective_slack_request_id, objective_source_instance_id, objective_source_product_conversation_id, objective_source_transcript_id, objective_source_message_id, objective_source_tool_use_id, model, effort, access_plan, workspace, llm_language, status,
                     provisioning_stage, stage_updated_at_unix_micros,
                     accepted_at_unix_micros, updated_at_unix_micros, attempt_count,
                     claim_generation, claim_worker_id, claim_token, claim_lease_until_unix_micros,
@@ -4498,6 +4517,7 @@ mod product_creation_tests {
                 access_plan: access_plan.map(String::from),
                 llm_language: live.llm_language,
                 images: StoredProductCreationImages::Live(live.images),
+                workspace: ProductCreationWorkspace::default(),
             }
         };
         let mut retry = intent("/repo", "objective");
@@ -4515,6 +4535,129 @@ mod product_creation_tests {
         );
     }
 
+    #[test]
+    fn retry_identity_includes_workspace() {
+        let stored_with = |workspace: ProductCreationWorkspace| {
+            let live = intent("/repo", "objective");
+            ProductCreationIntent {
+                cwd: live.cwd,
+                objective: live.objective,
+                origin: live.origin,
+                model: live.model,
+                effort: live.effort,
+                access_plan: live.access_plan,
+                llm_language: live.llm_language,
+                images: StoredProductCreationImages::Live(live.images),
+                workspace,
+            }
+        };
+        let mut retry = intent("/repo", "objective");
+        retry.workspace = ProductCreationWorkspace::UseThisCheckout;
+        assert!(stored_with(ProductCreationWorkspace::UseThisCheckout).matches_retry(&retry));
+        assert!(!stored_with(ProductCreationWorkspace::ManagedWorktree).matches_retry(&retry));
+        retry.workspace = ProductCreationWorkspace::default();
+        assert!(!stored_with(ProductCreationWorkspace::UseThisCheckout).matches_retry(&retry));
+        assert_eq!(
+            stored_with(ProductCreationWorkspace::UseThisCheckout)
+                .live_intent()
+                .unwrap()
+                .workspace,
+            ProductCreationWorkspace::UseThisCheckout
+        );
+    }
+
+    #[tokio::test]
+    async fn workspace_round_trips_through_the_job_row() {
+        let db = Database::open_in_memory().await.unwrap();
+        for (request, workspace) in [
+            (
+                "workspace-managed",
+                ProductCreationWorkspace::ManagedWorktree,
+            ),
+            (
+                "workspace-shared",
+                ProductCreationWorkspace::UseThisCheckout,
+            ),
+        ] {
+            let mut requested = intent("/repo", request);
+            requested.workspace = workspace;
+            db.accept_product_creation(request, &requested)
+                .await
+                .unwrap();
+            let stored = db.get_product_creation_job(request).await.unwrap().unwrap();
+            assert_eq!(stored.intent.workspace, workspace);
+            assert!(matches!(
+                db.accept_product_creation(request, &requested)
+                    .await
+                    .unwrap(),
+                ProductCreationAcceptOutcome::Replayed(_)
+            ));
+            let mut changed = requested.clone();
+            changed.workspace = match workspace {
+                ProductCreationWorkspace::ManagedWorktree => {
+                    ProductCreationWorkspace::UseThisCheckout
+                }
+                ProductCreationWorkspace::UseThisCheckout => {
+                    ProductCreationWorkspace::ManagedWorktree
+                }
+            };
+            assert!(matches!(
+                db.accept_product_creation(request, &changed).await.unwrap(),
+                ProductCreationAcceptOutcome::Conflict
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unowned_directory_cannot_publish_with_git_staging_facts() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.accept_product_creation("req-unowned-git", &intent("/repo/a", "unowned"))
+            .await
+            .unwrap();
+        let claim = db
+            .claim_next_product_creation(
+                "worker",
+                "token",
+                phoenix_time::utc_now(),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to_metadata(&db, "req-unowned-git", &claim.claim).await;
+        let conversation = published_conversation(
+            "conv-unowned-git",
+            claim.job.product_conversation_id.clone(),
+            WorkScopeId::new(),
+            "/repo/a",
+        );
+        let result = db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
+                request_id: "req-unowned-git".to_string(),
+                claim: claim.claim,
+                conversation,
+                authority_kind: AuthorityKind::Direct,
+                environment: EnvironmentContext::UnownedCwd {
+                    cwd: "/repo/a".to_string(),
+                },
+                git_publication: Some(ProductCreationGitPublicationFacts {
+                    exact_checkout_oid: "oid".to_string(),
+                    repository_root: "/repo/a".to_string(),
+                }),
+            })
+            .await;
+        assert!(
+            matches!(result, Err(DbError::Serialization(_))),
+            "{result:?}"
+        );
+        let job = db
+            .get_product_creation_job("req-unowned-git")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.staging_path.is_none() && job.staging_repo_root.is_none());
+    }
+
     fn intent(request_cwd: &str, objective: &str) -> ProductCreationIntent {
         ProductCreationIntent {
             access_plan: None,
@@ -4528,6 +4671,7 @@ mod product_creation_tests {
                 data: "abc123".to_string(),
             }],
             llm_language: LlmLanguage::Caveman,
+            workspace: ProductCreationWorkspace::default(),
         }
     }
 
@@ -7276,6 +7420,7 @@ mod product_creation_tests {
                 data: "abc123".to_string(),
             }],
             llm_language: LlmLanguage::Caveman,
+            workspace: ProductCreationWorkspace::default(),
         };
         let accepted = match db
             .accept_product_creation("req-img", &image_only)
@@ -7320,6 +7465,7 @@ mod product_creation_tests {
                     effort: None,
                     images: vec![],
                     llm_language: LlmLanguage::Caveman,
+                    workspace: ProductCreationWorkspace::default(),
                 },
             )
             .await
@@ -7625,8 +7771,11 @@ mod product_creation_tests {
                 claim: publish_claim.claim,
                 conversation,
                 authority_kind: AuthorityKind::Work,
-                environment: EnvironmentContext::UnownedCwd {
+                environment: EnvironmentContext::AllocatedWorktree {
                     cwd: "/repo/a".to_string(),
+                    worktree_path: "/repo/a".to_string(),
+                    branch_name: None,
+                    base_branch: None
                 },
                 git_publication: Some(ProductCreationGitPublicationFacts {
                     exact_checkout_oid: "repo-id".to_string(),
@@ -7734,8 +7883,11 @@ mod product_creation_tests {
             claim: claim.claim.clone(),
             conversation: conv,
             authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
+            environment: EnvironmentContext::AllocatedWorktree {
                 cwd: "/repo/a".to_string(),
+                worktree_path: "/repo/a".to_string(),
+                branch_name: None,
+                base_branch: None,
             },
             git_publication: Some(ProductCreationGitPublicationFacts {
                 exact_checkout_oid: "repo-id".to_string(),
@@ -8369,8 +8521,11 @@ mod product_creation_tests {
             claim: claim.claim,
             conversation: conv,
             authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
+            environment: EnvironmentContext::AllocatedWorktree {
                 cwd: "/repo/a".to_string(),
+                worktree_path: "/repo/a".to_string(),
+                branch_name: None,
+                base_branch: None,
             },
             git_publication: Some(ProductCreationGitPublicationFacts {
                 exact_checkout_oid: "repo-id".to_string(),
@@ -8448,8 +8603,11 @@ mod product_creation_tests {
             claim: claim.claim.clone(),
             conversation: conv,
             authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
+            environment: EnvironmentContext::AllocatedWorktree {
                 cwd: "/repo/a".to_string(),
+                worktree_path: "/repo/a".to_string(),
+                branch_name: None,
+                base_branch: None,
             },
             git_publication: Some(ProductCreationGitPublicationFacts {
                 exact_checkout_oid: "repo-id".to_string(),
@@ -8716,8 +8874,11 @@ mod product_creation_tests {
                 "/repo/a",
             ),
             authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
+            environment: EnvironmentContext::AllocatedWorktree {
                 cwd: "/repo/a".to_string(),
+                worktree_path: "/repo/a".to_string(),
+                branch_name: None,
+                base_branch: None,
             },
             git_publication: Some(ProductCreationGitPublicationFacts {
                 repository_root: "/repo/a".to_string(),
@@ -8842,8 +9003,11 @@ mod product_creation_tests {
                     "/repo/federated",
                 ),
                 authority_kind: AuthorityKind::Work,
-                environment: EnvironmentContext::UnownedCwd {
+                environment: EnvironmentContext::AllocatedWorktree {
                     cwd: "/repo/federated".into(),
+                    worktree_path: "/repo/federated".into(),
+                    branch_name: None,
+                    base_branch: None,
                 },
                 git_publication: Some(ProductCreationGitPublicationFacts {
                     repository_root: "/repo/federated".into(),
@@ -8964,8 +9128,11 @@ mod product_creation_tests {
                                 "/repo/recovery",
                             ),
                             authority_kind: AuthorityKind::Work,
-                            environment: EnvironmentContext::UnownedCwd {
+                            environment: EnvironmentContext::AllocatedWorktree {
                                 cwd: "/repo/recovery".into(),
+                                worktree_path: "/repo/recovery".into(),
+                                branch_name: None,
+                                base_branch: None
                             },
                             git_publication: Some(ProductCreationGitPublicationFacts {
                                 repository_root: "/repo/recovery".into(),
@@ -9129,8 +9296,11 @@ mod product_creation_tests {
                 "/repo/delivery",
             ),
             authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
+            environment: EnvironmentContext::AllocatedWorktree {
                 cwd: "/repo/delivery".to_string(),
+                worktree_path: "/repo/delivery".to_string(),
+                branch_name: None,
+                base_branch: None,
             },
             git_publication: Some(ProductCreationGitPublicationFacts {
                 repository_root: "/repo/delivery".to_string(),
@@ -9204,8 +9374,11 @@ mod product_creation_tests {
                 "/repo/published",
             ),
             authority_kind: AuthorityKind::Work,
-            environment: EnvironmentContext::UnownedCwd {
+            environment: EnvironmentContext::AllocatedWorktree {
                 cwd: "/repo/published".to_string(),
+                worktree_path: "/repo/published".to_string(),
+                branch_name: None,
+                base_branch: None,
             },
             git_publication: Some(ProductCreationGitPublicationFacts {
                 repository_root: "/repo/published".to_string(),
@@ -9854,8 +10027,11 @@ mod product_creation_tests {
                 claim: claim.claim,
                 conversation: conv,
                 authority_kind: AuthorityKind::Work,
-                environment: EnvironmentContext::UnownedCwd {
+                environment: EnvironmentContext::AllocatedWorktree {
                     cwd: cwd.to_string(),
+                    worktree_path: cwd.to_string(),
+                    branch_name: None,
+                    base_branch: None,
                 },
                 git_publication: Some(ProductCreationGitPublicationFacts {
                     exact_checkout_oid: format!("oid-{idx}"),

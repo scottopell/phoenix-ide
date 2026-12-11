@@ -13,7 +13,7 @@ use crate::db::{
     DbError, NormalizedConversationTitle, ProductConversationRenameCommand,
     ProductConversationRenameResult, ProductConversationRenameSource, ProductCreationAcceptOutcome,
     ProductCreationImage, ProductCreationIntent, ProductCreationJobRecord, ProductCreationOrigin,
-    ProductCreationResolution,
+    ProductCreationResolution, ProductCreationWorkspace,
 };
 use crate::runtime::{AdmittedOperation, RuntimeManager};
 
@@ -293,6 +293,7 @@ fn resolve_intent(
                 .access_plan
                 .clone()
                 .or_else(|| existing.intent.access_plan.clone()),
+            workspace: req.workspace,
             cwd,
             objective: req.objective.clone(),
             origin,
@@ -369,6 +370,7 @@ fn resolve_intent(
     let access_plan = creation_access_plan(registry, &model, requested_plan, effort)?;
     Ok(ProductCreationIntent {
         access_plan,
+        workspace: req.workspace,
         cwd,
         objective: req.objective.clone(),
         origin,
@@ -473,6 +475,24 @@ struct CreationCwdPreparation {
     replay: Result<String, String>,
 }
 
+/// "Use this checkout" needs a Git checkout to share; a plain directory is
+/// refused rather than silently created as an ordinary Direct conversation.
+pub(crate) fn require_git_checkout(cwd: &Path) -> Result<(), String> {
+    if !cwd.is_dir() {
+        return Err(format!(
+            "Use this checkout needs an existing directory, but {} is not one",
+            cwd.display()
+        ));
+    }
+    match crate::runtime::creation_worker::discover_product_repository(cwd)? {
+        Some(_) => Ok(()),
+        None => Err(format!(
+            "Use this checkout requires a Git checkout, but {} is not inside one",
+            cwd.display()
+        )),
+    }
+}
+
 fn validate_new_creation_cwd(cwd: &str, home: &Path, internal: bool) -> Result<String, String> {
     if internal {
         crate::conversation_cwd::validate_conversation_cwd(cwd)
@@ -514,6 +534,47 @@ pub(crate) async fn accept_create(
     accept_create_with_cwd_validator(runtime, req, source, validate_new_creation_cwd).await
 }
 
+async fn prepare_new_creation_cwd<F>(
+    runtime: &RuntimeManager,
+    req: &CreateProductConversationRequest,
+    internal: bool,
+    validator: F,
+) -> Result<CreationCwdPreparation, AppError>
+where
+    F: FnOnce(&str, &Path, bool) -> Result<String, String> + Send + 'static,
+{
+    let cwd = req.cwd.clone();
+    let home = runtime.runtime_home().to_path_buf();
+    let workspace = req.workspace;
+    let (prepared, checkout_check) = tokio::task::spawn_blocking(move || {
+        let prepared = validator(&cwd, &home, internal);
+        let checkout_check = match (&prepared, workspace) {
+            (Ok(cwd), ProductCreationWorkspace::UseThisCheckout) => {
+                require_git_checkout(Path::new(cwd))
+            }
+            (_, ProductCreationWorkspace::ManagedWorktree)
+            | (Err(_), ProductCreationWorkspace::UseThisCheckout) => Ok(()),
+        };
+        (prepared, checkout_check)
+    })
+    .await
+    .map_err(|error| {
+        AppError::Internal(format!(
+            "creation directory validation task failed: {error}"
+        ))
+    })?;
+    Ok(CreationCwdPreparation {
+        new: prepared
+            .clone()
+            .and_then(|cwd| checkout_check.map(|()| cwd)),
+        replay: if internal {
+            Ok(req.cwd.clone())
+        } else {
+            prepared
+        },
+    })
+}
+
 async fn accept_create_with_cwd_validator<F>(
     runtime: &RuntimeManager,
     req: CreateProductConversationRequest,
@@ -543,23 +604,7 @@ where
             replay: Ok(req.cwd.clone()),
         }
     } else {
-        let cwd = req.cwd.clone();
-        let home = runtime.runtime_home().to_path_buf();
-        let prepared = tokio::task::spawn_blocking(move || validator(&cwd, &home, internal))
-            .await
-            .map_err(|error| {
-                AppError::Internal(format!(
-                    "creation directory validation task failed: {error}"
-                ))
-            })?;
-        CreationCwdPreparation {
-            new: prepared.clone(),
-            replay: if internal {
-                Ok(req.cwd.clone())
-            } else {
-                prepared
-            },
-        }
+        prepare_new_creation_cwd(runtime, &req, internal, validator).await?
     };
     let local_instance_id = runtime.db().instance_id().await.map_err(db_to_app)?;
     let outcome = match &source {
@@ -749,6 +794,7 @@ mod tests {
             llm_language: None,
             images: Vec::new(),
             access_plan: None,
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }
     }
 
@@ -777,6 +823,111 @@ mod tests {
             resolution,
             &preparation,
         )
+    }
+
+    #[tokio::test]
+    async fn shared_checkout_acceptance_requires_git_and_freezes_the_choice() {
+        use phoenix_core::domain::product_creation::ProductCreationWorkspace as Workspace;
+        let manager = runtime(
+            Database::open_in_memory().await.unwrap(),
+            ModelRegistry::new(&LlmConfig {
+                openai_api_key: Some("test-never-dispatched".into()),
+                ..LlmConfig::default()
+            }),
+        );
+        let checkout = tempfile::tempdir().unwrap();
+        let checkout_path = checkout.path().canonicalize().unwrap();
+        crate::git_ops::run_git(&checkout_path, &["init"]).unwrap();
+        let plain = tempfile::tempdir().unwrap();
+        let plain_path = plain.path().canonicalize().unwrap();
+        let create = |cwd: &Path, workspace: Workspace| {
+            let mut req = request(cwd.to_str().unwrap());
+            req.model = Some("gpt-6.1-terra".into());
+            req.workspace = workspace;
+            req
+        };
+
+        let shared = create(&checkout_path, Workspace::UseThisCheckout);
+        let request_id = shared.request_id.clone();
+        accept_create(&manager, shared, CreateSource::UserApi)
+            .await
+            .unwrap();
+        let stored = manager
+            .db()
+            .get_product_creation_job(&request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored.intent.workspace, Workspace::UseThisCheckout);
+        assert_eq!(stored.intent.cwd, checkout_path.to_string_lossy());
+
+        let mut retry = create(&checkout_path, Workspace::ManagedWorktree);
+        retry.request_id.clone_from(&request_id);
+        assert!(matches!(
+            accept_create(&manager, retry, CreateSource::UserApi).await,
+            Err(AppError::Conflict(_))
+        ));
+
+        let refused = create(&plain_path, Workspace::UseThisCheckout);
+        let refused_id = refused.request_id.clone();
+        let Err(error) = accept_create(&manager, refused, CreateSource::UserApi).await else {
+            panic!("a plain directory cannot be shared");
+        };
+        assert!(
+            format!("{error:?}").contains("requires a Git checkout"),
+            "{error:?}"
+        );
+        assert!(manager
+            .db()
+            .get_product_creation_job(&refused_id)
+            .await
+            .unwrap()
+            .is_none());
+
+        let default_request = create(&plain_path, Workspace::ManagedWorktree);
+        let default_id = default_request.request_id.clone();
+        accept_create(&manager, default_request, CreateSource::UserApi)
+            .await
+            .unwrap();
+        assert_eq!(
+            manager
+                .db()
+                .get_product_creation_job(&default_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .intent
+                .workspace,
+            Workspace::ManagedWorktree
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_intent_carries_workspace_for_new_requests() {
+        use phoenix_core::domain::product_creation::ProductCreationWorkspace as Workspace;
+        let dir = tempfile::tempdir().unwrap();
+        let manager = runtime(
+            Database::open_in_memory().await.unwrap(),
+            ModelRegistry::new(&LlmConfig {
+                openai_api_key: Some("test-never-dispatched".into()),
+                ..LlmConfig::default()
+            }),
+        );
+        let local_instance_id = manager.db().instance_id().await.unwrap();
+        let cwd = dir.path().canonicalize().unwrap();
+        let mut req = request(cwd.to_str().unwrap());
+        req.model = Some("gpt-6.1-terra".into());
+        let new = || ProductCreationResolution::New {
+            default_llm_language: LlmLanguage::default(),
+        };
+        let source = coordinator_source("workspace");
+        let by_default =
+            resolve_test_intent(local_instance_id, &manager, &req, &source, new()).unwrap();
+        assert_eq!(by_default.workspace, Workspace::ManagedWorktree);
+        req.workspace = Workspace::UseThisCheckout;
+        let shared =
+            resolve_test_intent(local_instance_id, &manager, &req, &source, new()).unwrap();
+        assert_eq!(shared.workspace, Workspace::UseThisCheckout);
     }
 
     #[tokio::test]
@@ -1400,6 +1551,7 @@ default = ["alpha", "beta"]
             llm_language: phoenix_core::llm_language::LlmLanguage::Caveman,
             images: Vec::new(),
             origin: source.origin(local_instance_id),
+            workspace: crate::db::ProductCreationWorkspace::default(),
         };
         let ProductCreationAcceptOutcome::Accepted(existing) = db
             .accept_product_creation_resolved(&req.request_id, Some(&coordinator.id), |_| {
@@ -1494,6 +1646,7 @@ default = ["alpha", "beta"]
             effort: None,
             llm_language: LlmLanguage::default(),
             images: Vec::new(),
+            workspace: crate::db::ProductCreationWorkspace::default(),
         };
         db.accept_product_creation(&req.request_id, &frozen)
             .await

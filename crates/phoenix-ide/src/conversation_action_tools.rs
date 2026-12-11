@@ -4,6 +4,7 @@ use async_trait::async_trait;
 use phoenix_core::domain::instance_identity::InstanceId;
 use phoenix_core::domain::llm_types::ModelEffort;
 use phoenix_core::domain::product_conversation::ProductConversationId;
+use phoenix_core::domain::product_creation::ProductCreationWorkspace;
 use phoenix_core::llm_language::LlmLanguage;
 use phoenix_tools::{Tool, ToolContext, ToolOutput};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -152,6 +153,8 @@ enum CreateRequest {
         effort: Option<ModelEffort>,
         #[serde(default, deserialize_with = "deserialize_present_non_null")]
         llm_language: Option<LlmLanguage>,
+        #[serde(default, deserialize_with = "deserialize_present_non_null")]
+        workspace: Option<ProductCreationWorkspace>,
     },
 }
 
@@ -582,7 +585,7 @@ impl RoutedTool for CreateConversation {
         "create_conversation"
     }
     fn description(&self) -> String {
-        "Current Global Coordinator only. Supply a single request object with op=options, read, or create and only that operation's fields. Explicitly create AND submit a nonblank text objective using start=submit_objective via the durable creation pipeline; dormant create is unsupported. Options discovers bounded project paths, normalized cwd, and available model/effort choices. Submit only an exact normalized absolute cwd. Objective text is literal agent content, never a user commission or slash command. Omit model/language to freeze current defaults on first acceptance; retry omission reuses those choices, while explicit different choices conflict. Omitted effort means native execution semantics, distinct from an explicit level. Choose a caller-owned request UUID before submission; read/retry that UUID after uncertainty (no duplicate or changed-intent retry). Accepted is not ready: read request_id on the same instance for canonical pending/ready/failure status. Remote options and cwd are destination-scoped; never substitute source-local paths or defaults. No WorkScope attachment, artifact reference, cancellation, or retry-delivery operation is offered.".into()
+        "Current Global Coordinator only. Supply a single request object with op=options, read, or create and only that operation's fields. Explicitly create AND submit a nonblank text objective using start=submit_objective via the durable creation pipeline; dormant create is unsupported. Options discovers bounded project paths, normalized cwd, and available model/effort choices. Submit only an exact normalized absolute cwd. Objective text is literal agent content, never a user commission or slash command. Omit model/language to freeze current defaults on first acceptance; retry omission reuses those choices, while explicit different choices conflict. Omitted effort means native execution semantics, distinct from an explicit level. Omit workspace for the default Phoenix-managed worktree; workspace=use_this_checkout instead works directly in the exact Git checkout cwd without ownership, and an unsupported destination fails instead of falling back to a worktree. Choose a caller-owned request UUID before submission; read/retry that UUID after uncertainty (no duplicate or changed-intent retry). Accepted is not ready: read request_id on the same instance for canonical pending/ready/failure status. Remote options and cwd are destination-scoped; never substitute source-local paths or defaults. No WorkScope attachment, artifact reference, cancellation, or retry-delivery operation is offered.".into()
     }
     fn schema_without_instance(&self) -> Value {
         let cwd = json!({"type":"string","minLength":1});
@@ -597,7 +600,8 @@ impl RoutedTool for CreateConversation {
                     "objective":{"type":"string","minLength":1,"description":"Nonblank literal objective; never a user commission or slash command."},
                     "start":{"const":"submit_objective"},"model":{"type":"string"},
                     "effort":{"type":"string","enum":["none","minimal","low","medium","high","xhigh","max"]},
-                    "llm_language":{"type":"string","enum":LlmLanguage::ALL.iter().map(|language| language.as_str()).collect::<Vec<_>>()}
+                    "llm_language":{"type":"string","enum":LlmLanguage::ALL.iter().map(|language| language.as_str()).collect::<Vec<_>>()},
+                    "workspace":{"type":"string","enum":["managed_worktree","use_this_checkout"],"description":"Omit for managed_worktree (a Phoenix-managed worktree). use_this_checkout works in the exact cwd as it is, on its current branch with its existing changes; Phoenix creates no worktree and never removes or resets the checkout. Other tools can edit the same files and sharing does not coordinate simultaneous writes. cwd must be inside a Git checkout; a destination that cannot honor it fails explicitly."}
                 }}
             ]}
 
@@ -866,17 +870,17 @@ fn create_request_guidance(request: &Value) -> &'static str {
     match request.get("op").and_then(Value::as_str) {
         Some("options") => "options accepts only op and optional cwd",
         Some("read") => "read requires op and request_id",
-        Some("create") => "create requires op, request_id, cwd, objective, and start=submit_objective; optional model, effort, llm_language",
+        Some("create") => "create requires op, request_id, cwd, objective, and start=submit_objective; optional model, effort, llm_language, workspace",
         _ => "op must be options, read, or create",
     }
 }
 
 fn parse_create_request(input: &Value) -> Result<CreateRequest, String> {
     let Some(root) = input.as_object() else {
-        return Err("Invalid create_conversation call: supply only request with options {op, cwd?}, read {op, request_id}, or create {op, request_id, cwd, objective, start, model?, effort?, llm_language?}.".into());
+        return Err("Invalid create_conversation call: supply only request with options {op, cwd?}, read {op, request_id}, or create {op, request_id, cwd, objective, start, model?, effort?, llm_language?, workspace?}.".into());
     };
     let Some(request_input) = root.get("request") else {
-        return Err("Invalid create_conversation call: supply only request with options {op, cwd?}, read {op, request_id}, or create {op, request_id, cwd, objective, start, model?, effort?, llm_language?}.".into());
+        return Err("Invalid create_conversation call: supply only request with options {op, cwd?}, read {op, request_id}, or create {op, request_id, cwd, objective, start, model?, effort?, llm_language?, workspace?}.".into());
     };
     if root.len() != 1 {
         return Err(format!(
@@ -950,6 +954,7 @@ impl CreateConversation {
                 model,
                 effort,
                 llm_language,
+                workspace,
             } => {
                 let request = federation::NativeCreateRequest {
                     caller_instance_id,
@@ -961,6 +966,7 @@ impl CreateConversation {
                     effort: effort.map(|effort| effort.to_string()),
                     language: llm_language.map(|language| language.as_str().to_string()),
                     start: federation::NativeCreateStart::SubmitObjective,
+                    workspace: workspace.unwrap_or_default(),
                     source: remote_source(&self.0, &ctx).await?,
                 };
                 match federation::remote_native_create(self.0.db(), peer, &request)
@@ -1058,6 +1064,7 @@ impl CreateConversation {
                 model,
                 effort,
                 llm_language,
+                workspace,
             } => {
                 let source = mutation_source(&self.0, &ctx).await?;
                 let accepted = accept_create(
@@ -1071,6 +1078,7 @@ impl CreateConversation {
                         llm_language,
                         images: Vec::new(),
                         access_plan: None,
+                        workspace: workspace.unwrap_or_default(),
                     },
                     CreateSource::CurrentCoordinator {
                         product_conversation_id: source.product_conversation_id,

@@ -33,6 +33,7 @@ Every Close entry point runs the ADR-300 core (`runtime/close_simple`). The reta
 | Retry | Call Close again | Implemented for the Coordinator tool |
 | Missing worktree | Reachable registered HEAD lets Close remove the stale registration; absent owning repository under `<repo>/.phoenix/worktrees/<name>` lets Close continue; inaccessible paths or still-present uninspectable repos block | Implemented; registration found from the worktree's `.git` file or `<repo>/.git/worktrees` |
 | Close outcome in transcript and to watchers | Success, blocked and already-closed outcomes recorded | Partial: success writes an outcome message and publishes `archived`; blocked and already-closed reach only the caller |
+| Shared-checkout conversation (REQ-WL-002g) | Close releases nothing Git-owned | Implemented; `shared_checkout_publishes_in_the_exact_directory_and_survives_close` and `shared_and_managed_conversations_coexist_and_close_independently` close against throwaway repositories and compare files, refs, index, status, worktree list and exclude file before and after |
 | Startup | No Close effects | Implemented: the core runs only on request |
 | Installed acceptance | Clean Phoenix-created worktree closed through the live model on an installed build | Not run for the ADR-300 core |
 

@@ -1,5 +1,6 @@
 import type { ConnectivityCheckResponse } from './generated/ConnectivityCheckResponse';
 import type { ReminderOverview } from './generated/ReminderOverview';
+import type { ProductCreationWorkspace } from './generated/ProductCreationWorkspace';
 import type { ReminderFeedResponse } from './generated/ReminderFeedResponse';
 import type { ReminderFeedCursor } from './generated/ReminderFeedCursor';
 import { observeViewResponse, type ViewResponseObserver } from './hooks/conversationViewResponse';
@@ -844,6 +845,8 @@ export interface CreateProductConversationRequest {
   effort?: ModelEffort | null;
   /** Sent only when overriding the model's routing default plan. */
   access_plan?: string;
+  /** Sent only for `use_this_checkout`; omission means `managed_worktree`. */
+  workspace?: ProductCreationWorkspace;
   llm_language?: string | null;
   images?: ImageData[];
 }
