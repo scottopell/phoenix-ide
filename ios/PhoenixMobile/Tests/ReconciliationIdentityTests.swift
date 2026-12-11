@@ -235,6 +235,45 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(draft.relation, DraftRelation(product_conversation_id: "product-Y", source: .list))
     }
 
+    /// REQ-IOS-026: a draft with no relation is looked up by its row id once a list is
+    /// applied; a row the server does not have, and Ember's draft, are left as they are.
+    func testADraftWithoutARelationIsLookedUpByItsRow() async throws {
+        let model = makeModel()
+        func draft(_ row: String) async -> ComposerDraft {
+            let draft = ComposerDraft.shared(rowId: row)
+            draft.text = "text of \(row)"
+            await draft.saveNow()
+            return draft
+        }
+        let unplaced = await draft("Z")
+        let missing = await draft("W")
+        let ember = await draft("E")
+        ember.markCoordinator()
+        server.existing = ["Z", "E"]
+        await reconcile(model, products: [("product-B", "B", "B")])
+        for _ in 0..<80 where unplaced.relation == nil { try? await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(unplaced.relation, DraftRelation(product_conversation_id: "pc-1", source: .lookup), "the server's answer")
+        XCTAssertNil(missing.relation, "not found: nothing changes")
+        XCTAssertNil(ember.relation, "Ember's draft is never looked up")
+        XCTAssertEqual(ComposerDraft.rowsWithoutRelation(), ["W"], "left to look up")
+    }
+
+    /// A lookup that found nothing is tried again when a conversation opens, as every
+    /// opening of one does, not only the first.
+    func testALookupIsTriedAgainWhenAConversationOpens() async throws {
+        let model = makeModel()
+        let draft = ComposerDraft.shared(rowId: "Z")
+        draft.text = "placed later"
+        await draft.saveNow()
+        await reconcile(model, products: [("product-B", "B", "B")])
+        try? await Task.sleep(for: .milliseconds(500))
+        XCTAssertNil(draft.relation, "not found the first time")
+        server.existing = ["Z"]
+        model.lookUpDraftRelations()
+        for _ in 0..<80 where draft.relation == nil { try? await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertEqual(draft.relation?.source, .lookup)
+    }
+
     func testOrdinaryDeletedConversationIsStillRemoved() async throws {
         let model = makeModel()
         await reconcile(model, products: [("product-A", "A", "A"), ("product-B", "B", "B")])
