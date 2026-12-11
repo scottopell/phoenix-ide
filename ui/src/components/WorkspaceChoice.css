@@ -1,0 +1,35 @@
+.workspace-choice {
+  display: grid;
+  gap: 8px;
+  min-width: 0;
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: 8px;
+  background: var(--bg-secondary);
+}
+
+.workspace-choice__option {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  min-width: 0;
+  cursor: pointer;
+}
+
+.workspace-choice__option input {
+  margin-top: 3px;
+}
+
+.workspace-choice__option > span {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.workspace-choice__label {
+  color: var(--text-primary);
+  font-size: 13px;
+  font-weight: 600;
+}

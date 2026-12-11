@@ -124,6 +124,7 @@ function summarizeToolInput(name: string, input: Record<string, unknown>, displa
       const tasks = Array.isArray(input['tasks']) ? input['tasks'] : [];
       return `${tasks.length} parallel ${tasks.length === 1 ? 'task' : 'tasks'}`;
     }
+    case 'external_skill':
     case 'skill': return truncate(stringInput(input, 'skill_name') || 'skill');
     case 'propose_task': return truncate(stringInput(input, 'task_file') || stringInput(input, 'slug') || firstScalarInput(input));
     case 'browser_navigate':

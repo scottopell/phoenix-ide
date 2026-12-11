@@ -26,6 +26,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     #if DEBUG
     /// What the reader opened in this transcript's rows, for tests.
     var rowStateForTesting: TranscriptRowState { context.rowState }
+    var jumpTargetsForTesting: MarkdownJumpTargets { context.jumpTargets }
     #endif
 
     /// The rows' heights as drawn at `measuredWidth`; a row without one is estimated.
@@ -161,6 +162,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
         if streamingText.isEmpty { heights[.streaming] = nil }
         units = next
+        context.jumpTargets.keepPending { id in next.values.contains { $0.contains(id) } }
         self.outboxSession = outboxSession
         let queued = outboxSession != nil && !queuedIds.isEmpty
         if !queued { heights[.queue] = nil }
@@ -452,6 +454,9 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
         collectionView.layoutIfNeeded()
         collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+        // The row is in: its block centres the passage as the row is laid out.
+        context.jumpTargets.jump(jump)
+        collectionView.layoutIfNeeded()
     }
 
     // MARK: - The reader
@@ -494,7 +499,6 @@ struct TranscriptRowEnvironment {
     let addNote: ((MarkdownSelection) -> Void)?
     let annotationMarks: [MarkdownAnnotationMark]
     let emphasized: Set<Int>
-    let jump: MarkdownJump?
     let sourceServerURL: String
     let model: AppModel?
 
@@ -502,7 +506,6 @@ struct TranscriptRowEnvironment {
         addNote = values.markdownAddNote
         annotationMarks = values.markdownAnnotationMarks
         emphasized = values.markdownEmphasized
-        jump = values.markdownJump
         sourceServerURL = values.sourceServerURL
         self.model = model
     }
@@ -514,19 +517,19 @@ final class TranscriptRowContext {
     private(set) var toolIndex: [String: ToolUseRef] = [:]
     private(set) var annotationMarks: [MarkdownAnnotationMark] = []
     private(set) var emphasized: Set<Int> = []
-    private(set) var jump: MarkdownJump?
     private(set) var sourceServerURL = ""
     private(set) var acceptsNotes = false
     private(set) var model: AppModel?
     /// What the reader opened in the rows, kept while the transcript is shown.
     @ObservationIgnored let rowState = TranscriptRowState()
+    /// The text blocks the rows draw, which the transcript's jumps are handed to.
+    @ObservationIgnored let jumpTargets = MarkdownJumpTargets()
     @ObservationIgnored private var addNote: ((MarkdownSelection) -> Void)?
 
     func take(_ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef]) {
         if self.toolIndex != toolIndex { self.toolIndex = toolIndex }
         if annotationMarks != values.annotationMarks { annotationMarks = values.annotationMarks }
         if emphasized != values.emphasized { emphasized = values.emphasized }
-        if jump != values.jump { jump = values.jump }
         if sourceServerURL != values.sourceServerURL { sourceServerURL = values.sourceServerURL }
         if acceptsNotes != (values.addNote != nil) { acceptsNotes = values.addNote != nil }
         if model !== values.model { model = values.model }
@@ -549,7 +552,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownAddNote, context.addNoteAction)
             .environment(\.markdownAnnotationMarks, context.annotationMarks)
             .environment(\.markdownEmphasized, context.emphasized)
-            .environment(\.markdownJump, context.jump)
+            .environment(\.markdownJumpTargets, context.jumpTargets)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(context.model)
             .environment(context.rowState)

@@ -161,6 +161,134 @@ fn create_decodes_explicit_start_and_omitted_defaults() {
 }
 
 #[test]
+fn create_decodes_the_workspace_choice_and_rejects_unknown_names() {
+    let workspace = |value: Option<Value>| {
+        let mut request = submit();
+        if let Some(value) = value {
+            request["workspace"] = value;
+        }
+        serde_json::from_value::<CreateRequest>(request).map(|request| match request {
+            CreateRequest::Create { workspace, .. } => workspace,
+            CreateRequest::Options { .. } | CreateRequest::Read { .. } => {
+                unreachable!("submit() is a create request")
+            }
+        })
+    };
+    assert_eq!(workspace(None).unwrap(), None);
+    assert_eq!(
+        workspace(Some(json!("managed_worktree"))).unwrap(),
+        Some(ProductCreationWorkspace::ManagedWorktree)
+    );
+    assert_eq!(
+        workspace(Some(json!("use_this_checkout"))).unwrap(),
+        Some(ProductCreationWorkspace::UseThisCheckout)
+    );
+    for invalid in [json!("worktree"), json!(null), json!(true), json!("")] {
+        assert!(workspace(Some(invalid.clone())).is_err(), "{invalid}");
+    }
+    for op in [
+        json!({"op": "options", "workspace": "use_this_checkout"}),
+        json!({"op": "read", "request_id": "01b22123-04de-4b01-88dd-83e74eb2ed51", "workspace": "use_this_checkout"}),
+    ] {
+        assert!(serde_json::from_value::<CreateRequest>(op).is_err());
+    }
+}
+
+#[tokio::test]
+async fn create_schema_and_guidance_advertise_the_workspace_choice_only_on_create() {
+    let (runtime, _, gc) = native_runtime().await;
+    let registry = tools(runtime, &gc).await.unwrap();
+    let tool = registry
+        .iter()
+        .find(|tool| tool.name() == "create_conversation")
+        .unwrap();
+    let branches = tool.input_schema()["properties"]["request"]["oneOf"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        branches[2]["properties"]["workspace"]["enum"],
+        json!(["managed_worktree", "use_this_checkout"])
+    );
+    assert!(branches[2]["required"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|field| field != "workspace"));
+    assert!(branches[0]["properties"].get("workspace").is_none());
+    assert!(branches[1]["properties"].get("workspace").is_none());
+    assert!(tool.description().contains("use_this_checkout"));
+    assert!(create_request_guidance(&json!({"op": "create"})).contains("workspace"));
+}
+
+#[tokio::test]
+async fn native_registered_create_records_the_workspace_and_refuses_a_plain_directory() {
+    let (runtime, db, gc) = native_runtime().await;
+    let registry = tools(runtime, &gc).await.unwrap();
+    let create = registry
+        .iter()
+        .find(|tool| tool.name() == "create_conversation")
+        .unwrap();
+    let checkout = tempfile::tempdir().unwrap();
+    let checkout_path = std::fs::canonicalize(checkout.path()).unwrap();
+    crate::git_ops::run_git(&checkout_path, &["init"]).unwrap();
+    let plain = tempfile::tempdir().unwrap();
+    let plain_path = std::fs::canonicalize(plain.path()).unwrap();
+    let request = |cwd: &std::path::Path, workspace: Option<&str>| {
+        let mut request = json!({"op": "create", "request_id": uuid::Uuid::new_v4().to_string(),
+            "cwd": cwd, "objective": "work in place", "start": "submit_objective", "model": "gpt-6.2-sol"});
+        if let Some(workspace) = workspace {
+            request["workspace"] = json!(workspace);
+        }
+        request
+    };
+
+    for (workspace, expected) in [
+        (
+            Some("use_this_checkout"),
+            ProductCreationWorkspace::UseThisCheckout,
+        ),
+        (
+            Some("managed_worktree"),
+            ProductCreationWorkspace::ManagedWorktree,
+        ),
+        (None, ProductCreationWorkspace::ManagedWorktree),
+    ] {
+        let request = request(&checkout_path, workspace);
+        let accepted = create
+            .run(create_input(request.clone()), native_context(&gc))
+            .await;
+        assert!(
+            !matches!(accepted, ToolOutput::Error { .. }),
+            "{}",
+            accepted.output()
+        );
+        let job = db
+            .get_product_creation_job(request["request_id"].as_str().unwrap())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.intent.workspace, expected);
+    }
+
+    let refused = request(&plain_path, Some("use_this_checkout"));
+    let output = create
+        .run(create_input(refused.clone()), native_context(&gc))
+        .await;
+    assert!(matches!(output, ToolOutput::Error { .. }));
+    assert!(
+        output.output().contains("requires a Git checkout"),
+        "{}",
+        output.output()
+    );
+    assert!(db
+        .get_product_creation_job(refused["request_id"].as_str().unwrap())
+        .await
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn rename_decoder_requires_cas_and_rejects_retargeting_extra_fields() {
     let valid = json!({
         "op": "rename", "operation_id": "01b22123-04de-4b01-88dd-83e74eb2ed51",

@@ -54,7 +54,7 @@ AND the request is not the explicit gateway Direct/no-repository intent defined 
 THE SYSTEM SHALL detect whether the directory is inside a git repository
 AND create the conversation as an Open Git-backed conversation without asking the user to choose Explore, Work, Managed, or Branch lifecycle modes
 AND resolve any existing hidden `GitRepository` into typed pre-scope provisioning evidence
-AND provision one Phoenix-owned disposable worktree using the repository's canonical default-branch starting point
+AND, unless the request explicitly chooses `use_this_checkout` under REQ-PROJ-030, provision one Phoenix-owned disposable worktree using the repository's canonical default-branch starting point
 AND, only after provisioning resolves the starting commit and creates the worktree, create one `WorkScope` attached to that hidden `GitRepository`
 AND derive the ProductConversation's repository context through that attached `WorkScope`
 AND start that worktree at detached `HEAD`
@@ -76,6 +76,7 @@ AND SHALL NOT expose this exception as a new mode picker for ordinary directory-
 
 WHEN the user creates a new conversation for a Git repository
 THE SYSTEM SHALL NOT ask the user to choose Managed, Work, Branch, Explore, or equivalent lifecycle modes
+(the workspace choice in REQ-PROJ-030 selects what the conversation owns, not a lifecycle mode)
 AND SHALL NOT ask the user to choose a starting branch for ordinary conversation creation
 AND SHALL start from the repository's canonical default-branch commit in the detached disposable worktree defined by REQ-PROJ-001
 
@@ -180,6 +181,32 @@ AND SHALL NOT require the user to select a base branch or destination branch bef
 Branch discovery and checkout capabilities MAY still be reused later inside the disposable worktree when the user or agent needs to inspect or switch repository state.
 
 **Rationale:** The unified creation flow optimizes for starting work quickly. Branch choice remains a repository operation available later, not a prerequisite lifecycle decision.
+
+---
+
+### REQ-PROJ-030: A Git Checkout Can Be Used Without Phoenix Owning It
+
+A creation request MAY carry one explicit `workspace` choice: `managed_worktree` or `use_this_checkout`. Omission SHALL mean `managed_worktree`, the behavior of REQ-PROJ-001. The choice is per request: it SHALL NOT be a global, per-user, or per-directory preference, a lifecycle mode, or a stored default.
+
+WHEN a request chooses `use_this_checkout` for a directory inside a Git checkout
+THE SYSTEM SHALL create the conversation with that exact directory as its working directory, on the checkout's current branch with its existing tracked, staged, untracked, and ignored changes
+AND SHALL NOT create a worktree, branch, tag, stash, starting pin, staging path, or resource reservation
+AND SHALL NOT switch branches, reset, clean, restore, or otherwise alter files, the index, refs, or `.git` configuration, including Git's local exclude file
+AND SHALL NOT claim ownership of the checkout, so that creation cancellation, failure, retry, and recovery and the Close operation leave the directory exactly as found
+AND SHALL attach no hidden `GitRepository` to the conversation's work scope, deriving Git-aware features from the working directory
+AND SHALL give the conversation its own work scope, so that several such conversations, and managed conversations of the same repository, coexist and close independently.
+
+WHEN a request chooses `use_this_checkout` for a directory that is not inside a Git checkout
+THE SYSTEM SHALL reject the request explicitly rather than create an ordinary Direct conversation or a worktree.
+
+WHEN the web creation form shows a directory known to be a Git checkout
+THE SYSTEM SHALL offer the two choices labelled "Create a managed worktree" (selected by default) and "Use this checkout"
+AND SHALL state beside "Use this checkout" that other tools can edit these same files and that sharing a checkout does not coordinate simultaneous writes
+AND SHALL NOT offer the choice for a directory that is not a Git checkout or whose Git status is unknown.
+
+The trusted gateway Direct/no-repository intent of REQ-PROJ-001 and ordinary non-Git Direct creation are unchanged by this choice.
+
+**Rationale:** Developers who collaborate with several agents in one checkout need Phoenix to join it without copying changes elsewhere. An explicit, durable, per-request choice keeps the managed default and every earlier request meaning what they did, and ownership stays with whoever created the files.
 
 ---
 
@@ -365,7 +392,7 @@ THE SYSTEM SHALL use the shared durable creation acceptance and reconciliation p
 AND SHALL accept only nonblank objective text, an existing absolute directory, and validated supported model, effort, and language choices
 AND SHALL NOT accept attachments, caller-authored origin metadata, filesystem references, or skill expansion as part of this capability.
 
-THE dedicated creation capability SHALL advertise one required operation request whose branches contain only their own fields: `options` accepts optional `cwd`, `read` requires `request_id`, and `create` requires `request_id`, `cwd`, `objective`, and `start=submit_objective` with optional model, effort, and language selections
+THE dedicated creation capability SHALL advertise one required operation request whose branches contain only their own fields: `options` accepts optional `cwd`, `read` requires `request_id`, and `create` requires `request_id`, `cwd`, `objective`, and `start=submit_objective` with optional model, effort, language, and workspace selections
 AND SHALL reject unknown and cross-operation fields before durable creation admission
 AND SHALL return operation-specific corrective guidance without echoing supplied objective text or filesystem paths when the request shape is malformed.
 
@@ -377,6 +404,8 @@ THE SYSTEM SHALL persist the executing product, transcript, assistant message, a
 AND SHALL deliver Coordinator objective text literally as agent-authored input rather than user-authored input
 AND SHALL retain the first accepted provenance on an identical retry while allowing a fresh source-call locator from the same authorized source
 AND SHALL reject reuse of a request identity for a different intent rather than reserve another conversation.
+
+Creation intent SHALL include the workspace choice of REQ-PROJ-030. Omitted workspace SHALL mean `managed_worktree`, not the choice stored by an earlier request, so a retry that omits or changes the choice SHALL conflict.
 
 Creation intent SHALL identify the accepted effective model and language choices, not whether those request fields were explicit or omitted.
 On first acceptance, omitted model and language SHALL resolve to the acceptance-time defaults.

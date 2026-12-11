@@ -54,3 +54,60 @@ impl ProductCreationProvisioningStage {
         }
     }
 }
+
+/// Where a Git-backed conversation works: in a Phoenix-owned worktree, or in
+/// the selected checkout without Phoenix claiming it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize, TS)]
+#[ts(export, export_to = "../../../ui/src/generated/")]
+#[serde(rename_all = "snake_case")]
+pub enum ProductCreationWorkspace {
+    #[default]
+    ManagedWorktree,
+    UseThisCheckout,
+}
+
+impl ProductCreationWorkspace {
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ManagedWorktree => "managed_worktree",
+            Self::UseThisCheckout => "use_this_checkout",
+        }
+    }
+
+    #[must_use]
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "managed_worktree" => Some(Self::ManagedWorktree),
+            "use_this_checkout" => Some(Self::UseThisCheckout),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod workspace_tests {
+    use super::ProductCreationWorkspace;
+
+    #[test]
+    fn wire_names_round_trip_and_default_is_managed() {
+        for workspace in [
+            ProductCreationWorkspace::ManagedWorktree,
+            ProductCreationWorkspace::UseThisCheckout,
+        ] {
+            assert_eq!(
+                ProductCreationWorkspace::parse(workspace.as_str()),
+                Some(workspace)
+            );
+            assert_eq!(
+                serde_json::to_string(&workspace).unwrap(),
+                format!("\"{}\"", workspace.as_str())
+            );
+        }
+        assert_eq!(ProductCreationWorkspace::parse("worktree"), None);
+        assert_eq!(
+            ProductCreationWorkspace::default(),
+            ProductCreationWorkspace::ManagedWorktree
+        );
+    }
+}

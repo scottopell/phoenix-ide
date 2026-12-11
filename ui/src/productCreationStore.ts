@@ -23,6 +23,7 @@ function isCreateRequest(value: unknown): value is CreateProductConversationRequ
     && typeof request['model'] === 'string' && request['model'].length > 0
     && (request['effort'] == null || efforts.some((effort) => effort === request['effort']))
     && (request['llm_language'] == null || typeof request['llm_language'] === 'string')
+    && (request['workspace'] === undefined || request['workspace'] === 'managed_worktree' || request['workspace'] === 'use_this_checkout')
     && (request['images'] === undefined || (Array.isArray(request['images']) && request['images'].every((image: unknown) =>
       image !== null && typeof image === 'object'
       && 'data' in image && typeof image.data === 'string'

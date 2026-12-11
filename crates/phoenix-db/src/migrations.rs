@@ -1080,6 +1080,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "task_proposal_decisions",
         sql: include_str!("migrations/task_proposal_decisions.sql"),
     },
+    Migration {
+        version: 206,
+        name: "product_creation_workspace",
+        sql: include_str!("migrations/product_creation_workspace.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17293,7 +17298,65 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn migration_206_adds_creation_workspace_defaulting_existing_jobs_to_managed() {
+        let db = crate::Database::open_in_memory_prefix_for_test(205)
+            .await
+            .unwrap();
+        let insert = "INSERT INTO product_creation_jobs (
+                request_id, product_conversation_id, cwd, objective, objective_origin, model,
+                effort, llm_language, status, accepted_at_unix_micros, updated_at_unix_micros,
+                stage_updated_at_unix_micros)
+             VALUES (?1, ?2, '/repo', 'objective', 'user_api', NULL, NULL, 'caveman', 'accepted',
+                     1, 1, 1)";
+        sqlx::query(insert)
+            .bind("old-job")
+            .bind("old-product")
+            .execute(db.pool())
+            .await
+            .unwrap();
+
+        assert_eq!(run_through_for_test(db.pool(), 206).await.unwrap(), 1);
+
+        let workspace: String = sqlx::query_scalar(
+            "SELECT workspace FROM product_creation_jobs WHERE request_id = 'old-job'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(workspace, "managed_worktree");
+        sqlx::query(insert)
+            .bind("new-default")
+            .bind("new-product")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("UPDATE product_creation_jobs SET workspace = 'use_this_checkout' WHERE request_id = 'new-default'")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        for invalid in ["worktree", "", "MANAGED_WORKTREE"] {
+            assert!(
+                sqlx::query(
+                    "UPDATE product_creation_jobs SET workspace = ?1 WHERE request_id = 'old-job'"
+                )
+                .bind(invalid)
+                .execute(db.pool())
+                .await
+                .is_err(),
+                "{invalid:?}"
+            );
+        }
+        assert!(sqlx::query(
+            "UPDATE product_creation_jobs SET workspace = NULL WHERE request_id = 'old-job'"
+        )
+        .execute(db.pool())
+        .await
+        .is_err());
+    }
+
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (206, "product_creation_workspace"),
         (205, "task_proposal_decisions"),
         (204, "mcp_oauth_loopback_registrations"),
         (203, "federated_watch_wait_events"),

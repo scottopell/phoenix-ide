@@ -1,6 +1,7 @@
 import { useState, useEffect, useRef, useCallback } from 'react';
 import { api, ApiResponseError, ExpansionError } from '../api';
 import { subscribeModels } from '../modelsPoller';
+import type { ProductCreationWorkspace } from '../generated/ProductCreationWorkspace';
 import type { CreateProductConversationRequest, ImageData, ModelEffort, ModelsResponse, ProductConversationCreationObservation, RecentManagementRootSuggestion } from '../api';
 import type { DirStatus } from '../components/SettingsFields';
 import {
@@ -70,6 +71,7 @@ function immutableCreationIntent(request: Omit<CreateProductConversationRequest,
     llm_language: request.llm_language,
     images: request.images ?? [],
     ...(request.access_plan ? { access_plan: request.access_plan } : {}),
+    ...(request.workspace === 'use_this_checkout' ? { workspace: request.workspace } : {}),
   });
 }
 
@@ -91,6 +93,9 @@ export function useCreateConversation(navigate: (path: string) => void) {
     localStorage.getItem(LAST_CWD_KEY) ? 'exists' : 'checking'
   );
   const [isGitDir, setIsGitDir] = useState<boolean | null>(null);
+  const [selectedWorkspace, setSelectedWorkspace] = useState<ProductCreationWorkspace>('managed_worktree');
+  // Sharing a checkout only means something for a directory known to be one.
+  const workspace: ProductCreationWorkspace = isGitDir === true ? selectedWorkspace : 'managed_worktree';
   const [models, setModels] = useState<ModelsResponse | null>(null);
   const [selectedModel, setSelectedModel] = useState<string | null>(() => localStorage.getItem(LAST_MODEL_KEY));
   const [selectedEffort, setSelectedEffort] = useState<ModelEffort | null>(null);
@@ -155,6 +160,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         activeRequestRef.current = pending;
         if (pending.kind === 'uncertain') {
           setSelectedLlmLanguage(pending.request.llm_language ?? 'phoenix-native');
+          setSelectedWorkspace(pending.request.workspace ?? 'managed_worktree');
           replayIntentRef.current = immutableCreationIntent(pending.request);
         }
         setObservedRequest(pending);
@@ -295,6 +301,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
           setImages([]);
           setFiles([]);
           setSelectedLlmLanguage('phoenix-native');
+          setSelectedWorkspace('managed_worktree');
           clearNewConversationDraft();
           try {
             localStorage.removeItem(DRAFT_LLM_LANGUAGE_KEY);
@@ -445,6 +452,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         model: selectedModel,
         effort: selectedEffort,
         ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
+        workspace,
         llm_language: selectedLlmLanguage,
         images,
       });
@@ -461,6 +469,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         model: selectedModel,
         effort: selectedEffort,
         ...(accessPlanOverride ? { access_plan: accessPlanOverride } : {}),
+        ...(workspace === 'use_this_checkout' ? { workspace } : {}),
         llm_language: selectedLlmLanguage,
         ...(images.length > 0 ? { images: images.map((image) => ({ ...image })) } : {}),
       };
@@ -489,6 +498,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
     model: string | null;
     effort: ModelEffort | null;
     access_plan?: string | null;
+    workspace?: ProductCreationWorkspace;
     images: ImageData[];
     llm_language: string | null;
   }) => {
@@ -504,6 +514,7 @@ export function useCreateConversation(navigate: (path: string) => void) {
         setRequestId(generateUUID());
         replayIntentRef.current = null;
         setCwd(creation.cwd);
+        setSelectedWorkspace(creation.workspace ?? 'managed_worktree');
         setDraft(creation.objective);
         setImages(creation.images ?? []);
         setFiles([]);
@@ -539,6 +550,8 @@ export function useCreateConversation(navigate: (path: string) => void) {
     setDirStatus,
     isGitDir,
     setIsGitDir,
+    workspace,
+    setWorkspace: setSelectedWorkspace,
     models,
     selectedModel,
     setSelectedModel: selectModel,

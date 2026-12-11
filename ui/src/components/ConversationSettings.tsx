@@ -3,6 +3,8 @@ import { SettingsFields } from './SettingsFields';
 import type { DirStatus } from './SettingsFields';
 import type { LlmLanguageCatalogEntry, ModelEffort, ModelsResponse } from '../api';
 import { defaultAccessPlan, findModel } from '../accessPlans';
+import type { ProductCreationWorkspace } from '../generated/ProductCreationWorkspace';
+import { WorkspaceChoice } from './WorkspaceChoice';
 
 interface ConversationSettingsProps {
   languages: LlmLanguageCatalogEntry[];
@@ -27,6 +29,11 @@ interface ConversationSettingsProps {
   error?: string | null;
   recentPaths?: readonly string[];
   rootFreshness?: 'fresh' | 'stale_cached' | 'unresolved' | null;
+  /** The choice is offered only for a directory known to be a Git checkout. */
+  isGitDir?: boolean | null;
+  workspace?: ProductCreationWorkspace;
+  setWorkspace?: (workspace: ProductCreationWorkspace) => void;
+  workspaceDisabled?: boolean;
 }
 
 export function ConversationSettings({
@@ -47,6 +54,10 @@ export function ConversationSettings({
   error,
   recentPaths = [],
   rootFreshness = null,
+  isGitDir = null,
+  workspace = 'managed_worktree',
+  setWorkspace,
+  workspaceDisabled = false,
 }: ConversationSettingsProps) {
   if (models && !models.llm_configured) {
     return <LlmStatusBanner models={models} />;
@@ -76,6 +87,9 @@ export function ConversationSettings({
         setShowAllModels={setShowAllModels}
         recentPaths={recentPaths}
       />
+      {isGitDir === true && setWorkspace && (
+        <WorkspaceChoice workspace={workspace} setWorkspace={setWorkspace} disabled={workspaceDisabled} />
+      )}
       <label className="settings-field">
         <span className="settings-field-label">Language</span>
         <select className="settings-select" aria-label="Language" value={selectedLanguage} onChange={(event) => setSelectedLanguage(event.target.value)}

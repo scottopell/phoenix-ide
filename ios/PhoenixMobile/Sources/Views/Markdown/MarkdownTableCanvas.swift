@@ -22,6 +22,7 @@ struct MarkdownTableCanvas: UIViewRepresentable {
     @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.markdownEmphasized) private var emphasized
     @Environment(\.markdownJump) private var jump
+    @Environment(\.markdownJumpTargets) private var jumpTargets
     @Environment(\.markdownAddNote) private var addNote
 
     func makeUIView(context: Context) -> MarkdownTableCanvasView { MarkdownTableCanvasView() }
@@ -33,7 +34,11 @@ struct MarkdownTableCanvas: UIViewRepresentable {
         view.open = { openURL($0) }
         view.update(rows: rows, cells: cells, line: 1 / max(displayScale, 1))
         view.mark(marks, emphasized: emphasized)
-        view.jump(jump)
+        if let jumpTargets {
+            for index in view.blockIndices { jumpTargets.register(view, messageID: messageID, blockIndex: index) }
+        } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump, claim: { true }) {
+            MarkdownJump.handled(jump)
+        }
     }
 
     func sizeThatFits(_ proposal: ProposedViewSize, uiView: MarkdownTableCanvasView, context: Context) -> CGSize? {
@@ -255,7 +260,7 @@ final class MarkdownTableRowView: UIView {
 
 /// A table's cells as one text, which the system selects as it does a text view's.
 /// A selection stays within the cell it begins in.
-final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDelegate,
+final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UITextInteractionDelegate,
     UIGestureRecognizerDelegate, UIEditMenuInteractionDelegate, UIContextMenuInteractionDelegate
 {
     struct Row: Equatable {
@@ -403,23 +408,27 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         }
     }
 
-    /// Brings a passage in one of the cells into view, once.
-    func jump(_ jump: MarkdownJump?) {
-        guard let jump, !MarkdownJump.isHandled(jump), jump.messageID == messageID,
-              let cell = cells.first(where: { $0.text.blockIndex.map(Int.init) == jump.blockIndex })
-        else { return }
-        MarkdownJump.handled(jump)
+    /// The blocks its cells draw.
+    var blockIndices: [Int] { cells.compactMap { $0.text.blockIndex.map(Int.init) } }
+
+    /// A passage of a cell to bring into view at the next layout in a window.
+    private var revealing: (jump: MarkdownJump, range: NSRange, claim: () -> Bool)?
+
+    private func cell(drawing jump: MarkdownJump) -> MarkdownTableCellText? {
+        guard jump.messageID == messageID else { return nil }
+        return cells.first { $0.text.blockIndex.map(Int.init) == jump.blockIndex }
+    }
+
+    func accept(_ jump: MarkdownJump, claim: @escaping () -> Bool) -> Bool {
+        guard let cell = cell(drawing: jump) else { return false }
         if cell.whole != nil, NSMaxRange(jump.range) > cell.length {
             // Past what the transcript draws of the cell: its Show all sheet has it.
-            MarkdownShowAllRequest.shared.jump = jump
-            return
+            if claim() { MarkdownShowAllRequest.shared.jump = jump }
+        } else {
+            revealing = (jump, NSIntersectionRange(jump.range, NSRange(location: 0, length: cell.length)), claim)
+            setNeedsLayout()
         }
-        let range = NSIntersectionRange(jump.range, NSRange(location: 0, length: cell.length))
-        // After the transcript has brought the message's row in.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak self, weak cell] in
-            guard let self, let cell else { return }
-            MarkdownDecoration.reveal(cell.geometry.rect(of: range), of: self)
-        }
+        return true
     }
 
     override func layoutSubviews() {
@@ -427,6 +436,13 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         MarkdownDecoration.layoutBadges(
             cells.flatMap { cell in cell.badges.map { ($0, cell.geometry) } },
             emphasized: emphasizedNumbers, labels: &badgeLabels, in: self)
+        if let pending = revealing, window != nil, bounds.width > 0 {
+            revealing = nil
+            // Drawn since for another table, as a reused cell is: not this one's to reveal.
+            if let cell = cell(drawing: pending.jump), NSMaxRange(pending.range) <= cell.length {
+                if pending.claim() { MarkdownDecoration.reveal(cell.geometry.rect(of: pending.range), of: self) }
+            }
+        }
     }
 
     /// How many views draw the rows, for tests.

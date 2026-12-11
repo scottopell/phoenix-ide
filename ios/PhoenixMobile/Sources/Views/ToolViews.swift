@@ -60,6 +60,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "continue_subagent": .continueSubagent,
         "create_conversation": .plain,
         "decide_task_proposal": .plain,
+        "external_skill": .plain,
         "inspect_task_proposal": .plain,
         "keyword_search": .plain,
         "list_user_questions": .plain,

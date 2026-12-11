@@ -12374,6 +12374,10 @@ where
             )
         };
         if is_coordinator {
+            if let Some(block) = tool_executor.coordinator_extension_prompt() {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&block);
+            }
             let home = self.storage.coordinator_home_scope().await;
             let capture = || {
                 crate::coordinator_home::PlaybookSnapshot::capture(
@@ -32368,6 +32372,7 @@ mod goal_report_cancellation_checkpoint_tests {
             effort: None,
             images: vec![],
             llm_language: LlmLanguage::Caveman,
+            workspace: crate::db::ProductCreationWorkspace::default(),
         };
         db.accept_product_creation(request_id, &intent)
             .await

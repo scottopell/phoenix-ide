@@ -46,9 +46,19 @@ from one that is merely waiting on me.
 ### REQ-MCP-001: Transport-Tagged Config Discovery
 
 THE SYSTEM SHALL read MCP server definitions from the known config files in a
-fixed priority order, merging by server name (first-seen wins).
+fixed priority order, merging by server name (first usable definition wins):
 
-For each `mcpServers` entry THE SYSTEM SHALL select a transport:
+1. `[mcp_servers]` in the version 1 Phoenix user `config.toml`
+2. `mcpServers` in `~/.claude.json`
+3. `mcpServers` in `~/.cursor/mcp.json`
+4. `mcpServers` in `.mcp.json` in the Phoenix process working directory
+5. `mcpServers` in `~/.config/mcp/mcp.json`
+
+The native TOML table SHALL accept the same server fields and values as the
+JSON object, including transport, environment, headers, static authentication,
+OAuth settings, and timeouts.
+
+For each server entry THE SYSTEM SHALL select a transport:
 
 - an entry with a `command` field is a **stdio** server
 - an entry with `"type": "http"` and a `url` field is an **HTTP** server
@@ -58,7 +68,14 @@ five-minute `tools/call` deadline for that server. A changed timeout SHALL take
 effect through config reload reconciliation like any other server config change.
 
 WHERE an entry declares neither a usable `command` nor an HTTP `url`
-THE SYSTEM SHALL skip it and record the reason at `debug` level.
+THE SYSTEM SHALL skip it and record the reason at `debug` level in a JSON source.
+An unusable native entry SHALL reject the MCP configuration load.
+
+WHEN validating the user config file without starting Phoenix
+THE SYSTEM SHALL apply the same native MCP validation as startup and reload.
+
+Coordinator extension servers use the same entry validation but come only from
+operator-owned roots; see [`../coordinator-extensions/requirements.md`](../coordinator-extensions/requirements.md).
 
 **Rationale:** The config schema already distinguishes transports via `type`
 and `command`/`url`. Discovery is the single place transport selection happens,
@@ -533,6 +550,13 @@ THE SYSTEM SHALL reconcile the running set against the new config: connect added
 servers, disconnect removed servers, restart servers whose config changed, and
 leave unchanged servers untouched
 AND report the per-server outcome (added / removed / restarted / unchanged / failed).
+
+WHEN the native configuration cannot be read, parsed, or classified
+THE SYSTEM SHALL report the error and retain the current MCP connections,
+configuration, and credentials.
+
+WHEN an equivalent server definition moves between config sources
+THE SYSTEM SHALL treat it as unchanged.
 Local credential-removal failures SHALL remain visible and retryable without
 starting remote cleanup authorization. Changed configurations SHALL supersede
 obsolete retries; unchanged configurations in automatic recovery SHALL retain

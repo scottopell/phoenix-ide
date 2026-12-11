@@ -33,6 +33,7 @@ httpdate = { workspace = true }
 # Serialization (JSON-RPC messages, server configs, OAuth records).
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }
+toml = { workspace = true }
 
 # Timestamps on OAuth token/registration records.
 chrono = { workspace = true, features = ["serde"] }

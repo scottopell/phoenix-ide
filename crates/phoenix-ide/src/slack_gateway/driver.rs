@@ -875,6 +875,7 @@ async fn admit(state: &AppState, c: &Config, request: &SlackRequest) -> Result<(
                 effort: None,
                 llm_language: state.db.get_default_llm_language().await.map_err(err)?,
                 images: vec![],
+                workspace: crate::db::ProductCreationWorkspace::default(),
             };
             match state
                 .db

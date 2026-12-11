@@ -73,6 +73,22 @@ describe('McpStatusPanel', () => {
     await waitFor(() => expect(reloadMcp).toHaveBeenCalledOnce());
   });
 
+  it('shows a config error and restores the current sign-in link after a rejected reload', async () => {
+    const pending = 'https://example.com/authorize';
+    getMcpStatus.mockResolvedValue([{ ...healthy, state: 'unauthorized', pending_oauth_url: pending }]);
+    const error = 'Invalid Phoenix TOML or mcp_servers table at config.toml:5';
+    reloadMcp.mockRejectedValue(new Error(error));
+    const showError = vi.fn();
+    render(<McpStatusPanel showToast={vi.fn()} showError={showError} />);
+
+    fireEvent.click(screen.getByRole('button', { name: /^MCP/ }));
+    await screen.findByRole('link', { name: /Sign in/ });
+    fireEvent.click(screen.getByRole('button', { name: 'Reload MCP servers' }));
+
+    await waitFor(() => expect(showError).toHaveBeenCalledWith(error, 5000));
+    expect(await screen.findByRole('link', { name: /Sign in/ })).toHaveAttribute('href', pending);
+  });
+
   it('does not expose reload in read-only mode', async () => {
     render(<McpStatusPanel showToast={vi.fn()} showError={vi.fn()} readOnly />);
 
