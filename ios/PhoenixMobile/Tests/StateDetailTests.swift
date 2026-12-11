@@ -436,7 +436,7 @@ final class StateDetailTests: XCTestCase {
     func testStateCardsShowTheirWholeText() {
         let long = String(repeating: "A long line of text from the server that wraps. ", count: 12)
         func height(_ view: some View) -> CGFloat {
-            UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 390, height: .greatestFiniteMagnitude)).height
+            UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 390, height: CGFloat.greatestFiniteMagnitude)).height
         }
         let text = height(Text(long).font(.callout).padding(.horizontal, 22))
         XCTAssertGreaterThan(text, 200, "the text runs to many lines")
