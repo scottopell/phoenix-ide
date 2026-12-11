@@ -106,6 +106,8 @@ final class UserMessageParagraphTests: XCTestCase {
     func testAMessageIsSplitAtBlankLinesOnly() {
         XCTAssertEqual(UserMessageView.paragraphs("One.\n\nTwo,\nstill two.\n\nThree."), ["One.", "Two,\nstill two.", "Three."])
         XCTAssertEqual(UserMessageView.paragraphs("Pasted with no blank line\nat all."), ["Pasted with no blank line\nat all."])
+        XCTAssertEqual(UserMessageView.paragraphs("First.\r\n\r\nSecond,\r\nstill second."), ["First.", "Second,\nstill second."], "CRLF line ends")
+        XCTAssertEqual(UserMessageView.paragraphs("One.\n \nStill one."), ["One.\n \nStill one."], "a line of spaces is not a blank line")
     }
 
     /// VoiceOver finds the sender, then each paragraph in order; the message's identifier
@@ -145,6 +147,8 @@ final class UserMessageParagraphTests: XCTestCase {
     /// all, at sizes whose font leading is positive, zero and negative, and in bold.
     func testTheBubbleIsAsTallAsOneTextOfTheMessage() {
         let text = Self.message(words: 420, paragraphs: 6, salt: 7)
+        let crlf = text.replacingOccurrences(of: "\n", with: "\r\n")
+        XCTAssertEqual(height(bubble(crlf)), height(AnyView(OneText(text: crlf))), accuracy: 1, "CRLF line ends")
         for size in [DynamicTypeSize.xSmall, .large, .xxxLarge, .accessibility3, .accessibility5] {
             for weight in [LegibilityWeight.regular, .bold] {
                 let sized = { (view: AnyView) in

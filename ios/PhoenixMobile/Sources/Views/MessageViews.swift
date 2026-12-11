@@ -227,10 +227,10 @@ struct UserMessageView: View {
         .accessibilityElement(children: .contain)
     }
 
-    /// The message's paragraphs, split at blank lines: each is its own text, so VoiceOver
-    /// moves through a long message a paragraph at a time.
+    /// The message's paragraphs, split at blank lines, a CRLF line end read as a newline:
+    /// each is its own text, so VoiceOver moves through a long message a paragraph at a time.
     static func paragraphs(_ text: String) -> [String] {
-        text.components(separatedBy: "\n\n")
+        text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n")
     }
 }
 
