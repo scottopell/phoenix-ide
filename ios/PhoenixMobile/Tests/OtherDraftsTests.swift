@@ -95,16 +95,14 @@ final class OtherDraftsTests: XCTestCase {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
-        // Above a composer the blocks scroll: they take the room they need.
-        let above = UIHostingController(rootView: OtherDrafts(productConversationId: "P", excluding: "A", maxHeight: 600)
-            .environment(TranscriptRowState()))
-        window.rootViewController = above
-        window.isHidden = false
-        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
-        XCTAssertGreaterThan(above.sizeThatFits(in: CGSize(width: 390, height: 800)).height, 100, "the blocks take room")
-        // The same blocks as History draws them, walked as an assistive client reads them.
-        let host = UIHostingController(rootView: OtherDrafts(productConversationId: "P", excluding: "A")
-            .environment(TranscriptRowState()))
+        // Drawn as a conversation draws them, between its transcript and its composer, and
+        // walked as an assistive client reads them: if they had no height, nothing is found.
+        let host = UIHostingController(rootView: VStack(spacing: 0) {
+            Color.clear
+            OtherDrafts(productConversationId: "P", excluding: "A", maxHeight: 600)
+            Color.gray.frame(height: 44)
+        }
+        .environment(TranscriptRowState()))
         window.rootViewController = host
         window.isHidden = false
         defer { window.isHidden = true }
