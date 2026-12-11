@@ -607,8 +607,8 @@ rule OAuthClientPreconfigured {
         -- configured HTTP URI on localhost, 127.0.0.1, or [::1], with a nonzero
         -- resolved port and no credentials, query, fragment, whitespace, controls,
         -- or backslashes.
-        -- Both settings together, an invalid URL, or a URL without clientId
-        -- makes the server config unusable. The selected URI is used in both
+        -- Both settings together or an invalid URL makes the server config
+        -- unusable. The selected URI is used in both
         -- authorization and code exchange. A listener on its port (bound before
         -- the URL is surfaced, on both IP families for localhost or the specified IP
         -- literal's family, accepting until the flow resolves)
@@ -650,6 +650,11 @@ rule OAuthClientRegistered {
         -- (the client first verifies code_challenge_methods_supported), the RFC
         -- 8707 resource indicator, and requested_scopes(srv); the verifier is
         -- held for the token exchange (REQ-MCP-011).
+        -- With oauth.callbackUrl, DCR registers that exact validated HTTP
+        -- loopback URI (REQ-MCP-020). A cached registration qualifies only
+        -- when its recorded URI matches exactly. If registration is required
+        -- and fails, there is no pending authorization URL. The loopback
+        -- listener and callback rules also apply to the dynamically registered client.
 }
 
 -- The operator completed the browser authorization; exchange the code for
@@ -1099,7 +1104,7 @@ invariant OneTokenPerServer {
 --
 -- has_preconfigured_client(srv): Bool
 --   True iff srv's config is OAuth carrying a pre-configured public client
---   (an OAuthConfig carrying a PreconfiguredClient -- the oauth.clientId shape).
+--   (an OAuthConfig carrying the configured oauth.clientId).
 --
 -- preconfigured_client_id(srv): String
 --   The clientId from srv's config. Seeded into the OAuthRegistration (with no
@@ -1157,9 +1162,9 @@ invariant OneTokenPerServer {
 --   registration is stored and reused.
 --
 -- has_registration(srv): Bool
---   True iff a persisted OAuthRegistration exists for auth_server_of(srv) --
---   i.e. a client identity is already available for srv's authorization
---   server (pre-configured or previously registered).
+--   True iff a persisted registration for auth_server_of(srv) can be reused.
+--   When a client is dynamically registered with oauth.callbackUrl, its
+--   recorded redirect URI must match the configured URI exactly.
 --
 -- registered_client_id(srv): String
 -- registered_client_secret(srv): String?

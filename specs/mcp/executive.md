@@ -38,13 +38,15 @@ natively, without the `mcp-remote` subprocess bridge.
 | REQ-MCP-020 | OAuth Redirect Origin Resolution | Complete | The redirect base is the canonical external origin: `PHOENIX_EXTERNAL_URL` override, else derived from the TLS host config (`ConfigSource::external_host`, first non-loopback host in order) + scheme + bind port (`resolve_external_origin`). Derived from trusted config, not request headers. A cached DCR client registered with a different `redirect_uri` is re-registered (`acquire_client_registration`; registrations carry the redirect_uri, phoenix-db migration 23). An all-interfaces bind that still resolves to loopback warns at startup and on every `unauthorized` status entry (`auth_redirect_warning`). A pre-configured client pinning a loopback `callbackPort` (its app allowlist Phoenix can't edit) uses an `http://localhost:<port>/callback` redirect and a loopback listener (`bind_loopback_listeners`/`run_loopback_redirect`, `OAuthRuntime::loopback_listeners`) — bound synchronously before the URL is surfaced (bind failure fails the flow), on both IP families, accepting until the flow resolves or 25 minutes expire — that 302-bounces the callback to the real route. An accepted callback with exactly one matching nonce retains thirty seconds for redirect completion without accepting new connections (`oauth_callback_near_deadline_retains_only_a_bounded_nonce_matched_grace`). |
 | REQ-MCP-021 | Explicit Environment for Stdio Servers | Implemented; local focused tests | `StdioTransport::spawn` builds its command with `env_clear`, the shared `phoenix_core::child_env::child_env` passthrough set, then the server's configured `env`. A spawn test asserts no test-process variable outside that set reaches the child and that configured entries do. Not yet deployed. ADR-310. |
 
-Explicit loopback callbacks support `oauth.callbackUrl` for a preconfigured public
-client, including Snowflake's `http://127.0.0.1:<port>/` shape. The setting is
+Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
+dynamically registered public clients, including a root path. Dynamic
+registration and cached-client selection use the exact configured URI. The setting is
 mutually exclusive with `callbackPort`, whose `http://localhost:<port>/callback`
 shape remains supported. Both use the same listener and code exchange; literal
-IP callbacks require that address family to bind. ADR-251 records the decision.
-Validation covers malformed and nonlocal URLs, root and custom paths, exact URI
-matching at code exchange, the Slack port shape, and occupied-port failure.
+IP callbacks require that address family to bind. ADRs 251 and 372 record the
+decisions. Validation covers malformed and nonlocal URLs, root and custom paths,
+exact URI matching at registration and code exchange, the Slack port shape, and
+occupied-port failure.
 Live Snowflake sign-in and token renewal remain unverified.
 
 ## Automatic HTTP recovery implementation

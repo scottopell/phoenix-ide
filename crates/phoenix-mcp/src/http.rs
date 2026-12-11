@@ -6531,7 +6531,8 @@ mod tests {
             &manager,
             &server,
             HttpAuth::OAuth(crate::OAuthConfig {
-                client: None,
+                client_id: None,
+                callback: None,
                 scopes: vec!["configured".to_string()],
             }),
         )
@@ -6722,10 +6723,8 @@ mod tests {
         // The authorization server is discovered from the resource metadata;
         // the pre-configured client is seeded under that issuer post-discovery.
         let auth = HttpAuth::OAuth(crate::OAuthConfig {
-            client: Some(crate::PreconfiguredClient {
-                client_id: "pre-1".to_string(),
-                callback: None,
-            }),
+            client_id: Some("pre-1".to_string()),
+            callback: None,
             scopes: vec![
                 "configured.read".to_string(),
                 "configured.write".to_string(),
@@ -6752,12 +6751,18 @@ mod tests {
 
     #[tokio::test]
     async fn loopback_callback_preserves_uri_through_browser_and_code_exchange() {
-        // REQ-MCP-020: exercise config discovery, the real listener, and the
-        // token endpoint for both Slack's port shape and explicit callbacks.
-        for shape in ["slack", "snowflake", "root-slash", "custom-path"] {
+        // REQ-MCP-020: exercise discovery, registration, the listener, and code exchange.
+        for shape in ["slack", "snowflake", "root-slash", "custom-path", "dynamic"] {
+            let dynamic = shape == "dynamic";
             let server = TestServer::start(vec![]).await;
             server.push_responses(vec![unauthorized(&server)]);
-            install_oauth_discovery(&server, false);
+            install_oauth_discovery(&server, dynamic);
+            if dynamic {
+                server.route(
+                    "/register",
+                    json_doc(&serde_json::json!({"client_id": "loopback-client"})),
+                );
+            }
             server.route("/token", token_response("at-1", Some("rt-1"), None));
             let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = reservation.local_addr().unwrap().port();
@@ -6767,7 +6772,11 @@ mod tests {
                 "root-slash" => format!("http://127.0.0.1:{port}/"),
                 _ => format!("http://127.0.0.1:{port}/custom/callback"),
             };
-            let mut oauth = serde_json::json!({"clientId": "LOCAL_APPLICATION"});
+            let mut oauth = if dynamic {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"clientId": "LOCAL_APPLICATION"})
+            };
             if shape == "slack" {
                 oauth["callbackPort"] = port.into();
             } else {
@@ -6782,13 +6791,45 @@ mod tests {
             drop(reservation);
             let manager = Arc::new(McpClientManager::new());
             manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+            if dynamic {
+                let mut previous = none_registration(&server.base());
+                previous.redirect_uri = Some(CALLBACK.to_string());
+                manager
+                    .oauth
+                    .store()
+                    .upsert_registration(&previous)
+                    .await
+                    .unwrap();
+            }
             connect_http_managed(&manager, &server, auth)
                 .await
                 .unwrap_err();
             let params = query_params(&pending_auth_url(&manager).await.unwrap());
             assert_eq!(params["redirect_uri"], uri);
-            assert_eq!(params["client_id"], "LOCAL_APPLICATION");
-            assert!(server.recorded_for_path("/register").is_empty());
+            let client_id = if dynamic {
+                "loopback-client"
+            } else {
+                "LOCAL_APPLICATION"
+            };
+            assert_eq!(params["client_id"], client_id);
+            let registration_requests = server.recorded_for_path("/register");
+            if dynamic {
+                assert_eq!(registration_requests.len(), 1);
+                let body: Value = serde_json::from_str(&registration_requests[0].1).unwrap();
+                assert_eq!(body["redirect_uris"], serde_json::json!([uri]));
+                assert_eq!(body["token_endpoint_auth_method"], "none");
+                let cached = manager
+                    .oauth
+                    .store()
+                    .registration(&server.base())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(cached.client_id, client_id);
+                assert_eq!(cached.redirect_uri.as_deref(), Some(uri.as_str()));
+            } else {
+                assert!(registration_requests.is_empty());
+            }
 
             let mut browser_url = reqwest::Url::parse(&uri).unwrap();
             browser_url
@@ -6827,13 +6868,50 @@ mod tests {
             let requests = server.recorded_for_path("/token");
             let form = parse_form(&requests[0].1);
             assert_eq!(form["redirect_uri"], uri);
-            assert_eq!(form["client_id"], "LOCAL_APPLICATION");
+            assert_eq!(form["client_id"], client_id);
             assert_eq!(form["code"], "code+1");
             assert!(!form.contains_key("client_secret"));
             assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
             server.push_responses(vec![delete_ack()]);
             manager.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn dynamic_loopback_requires_a_matching_registration_when_dcr_is_unavailable() {
+        let server = TestServer::start(vec![]).await;
+        server.push_responses(vec![unauthorized(&server), unauthorized(&server)]);
+        install_oauth_discovery(&server, false);
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/callback", reservation.local_addr().unwrap());
+        let auth = HttpAuth::OAuth(crate::OAuthConfig {
+            callback: crate::LoopbackCallback::parse(&uri),
+            ..crate::OAuthConfig::default()
+        });
+        drop(reservation);
+        let manager = Arc::new(McpClientManager::new());
+        manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+        let mut registration = none_registration(&server.base());
+        let store = manager.oauth.store();
+        store.upsert_registration(&registration).await.unwrap();
+
+        let error = connect_http_managed(&manager, &server, auth.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("no matching client registration"), "{error}");
+        assert!(pending_auth_url(&manager).await.is_none());
+        assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
+
+        registration.redirect_uri = Some(uri.clone());
+        store.upsert_registration(&registration).await.unwrap();
+        connect_http_managed(&manager, &server, auth)
+            .await
+            .unwrap_err();
+        let params = query_params(&pending_auth_url(&manager).await.unwrap());
+        assert_eq!(params["redirect_uri"], uri);
+        assert_eq!(params["client_id"], registration.client_id);
+        assert!(server.recorded_for_path("/register").is_empty());
+        manager.shutdown().await;
     }
 
     #[tokio::test]
@@ -6845,13 +6923,11 @@ mod tests {
         let manager = Arc::new(McpClientManager::new());
         manager.set_oauth_redirect_base(REDIRECT_BASE.into());
         let auth = HttpAuth::OAuth(crate::OAuthConfig {
-            client: Some(crate::PreconfiguredClient {
-                client_id: "LOCAL_APPLICATION".into(),
-                callback: crate::LoopbackCallback::parse(&format!(
-                    "http://127.0.0.1:{}/",
-                    occupied.local_addr().unwrap().port()
-                )),
-            }),
+            client_id: Some("LOCAL_APPLICATION".into()),
+            callback: crate::LoopbackCallback::parse(&format!(
+                "http://127.0.0.1:{}/",
+                occupied.local_addr().unwrap().port()
+            )),
             scopes: vec![],
         });
         // The IPv6 listener can bind even though this callback's IPv4 address
@@ -7048,10 +7124,8 @@ mod tests {
             url: server.url.clone(),
             headers: HashMap::new(),
             auth: HttpAuth::OAuth(crate::OAuthConfig {
-                client: Some(crate::PreconfiguredClient {
-                    client_id: client_id.to_string(),
-                    callback: None,
-                }),
+                client_id: Some(client_id.to_string()),
+                callback: None,
                 scopes: Vec::new(),
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
@@ -7121,7 +7195,8 @@ mod tests {
             url: server.url.clone(),
             headers: HashMap::new(),
             auth: HttpAuth::OAuth(crate::OAuthConfig {
-                client: None,
+                client_id: None,
+                callback: None,
                 scopes: vec![scope.to_string()],
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
