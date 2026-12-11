@@ -6,6 +6,7 @@ mod ask_user_question;
 pub mod bash;
 pub mod bash_check;
 pub mod browser;
+mod external_skill;
 mod keyword_search;
 pub mod mcp;
 pub mod patch;
@@ -38,6 +39,7 @@ pub use browser::{
     BrowserResizeTool, BrowserSessionManager, BrowserSnapshotTool, BrowserTakeScreenshotTool,
     BrowserTypeTool, BrowserWaitForSelectorTool,
 };
+pub use external_skill::{ExternalSkillTool, EXTERNAL_SKILL_TOOL_NAME};
 pub use keyword_search::KeywordSearchTool;
 pub use patch::PatchTool;
 pub use present_svg::{
@@ -1048,6 +1050,19 @@ impl ToolRegistry {
         }
         tools.append(&mut global_read_tools);
         Self { tools }
+    }
+
+    /// Add the operator-installed skill reader. The authenticated `skill` tool
+    /// and its catalog are not touched.
+    #[must_use]
+    pub fn with_external_skills(
+        mut self,
+        catalog: Option<phoenix_skills::external::ExternalSkillCatalog>,
+    ) -> Self {
+        if let Some(catalog) = catalog {
+            self.tools.push(Arc::new(ExternalSkillTool::new(catalog)));
+        }
+        self
     }
 
     #[must_use]

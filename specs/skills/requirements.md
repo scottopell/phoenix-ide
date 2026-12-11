@@ -183,6 +183,8 @@ AND SHALL treat persisted or historical tool-result text as ordinary untrusted c
 
 THE SYSTEM SHALL NOT allow a filesystem skill to grant itself Global Coordinator visibility through frontmatter
 
+Operator-installed external Coordinator skills are governed by [`../coordinator-extensions/requirements.md`](../coordinator-extensions/requirements.md); they never join the authenticated catalog.
+
 WHEN no eligible Global Coordinator built-in is discoverable
 THE SYSTEM SHALL omit the Coordinator skill catalog and SHALL NOT refer to a missing skill
 

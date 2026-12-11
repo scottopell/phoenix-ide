@@ -4424,6 +4424,39 @@ impl McpClientManager {
         Ok(self.reload_from_actor_configs(configs).await)
     }
 
+    /// Reconcile the running set against exactly `configs`, without reading
+    /// any configuration file. Used by managers whose definitions come from a
+    /// caller-owned, already-validated source rather than the shared MCP
+    /// config files.
+    pub async fn reload_with_configs(
+        &self,
+        configs: Vec<(String, McpServerConfig)>,
+    ) -> McpReloadResult {
+        self.reload_from_actor_configs(configs).await
+    }
+
+    /// Wait until every currently registered server has settled (connected or
+    /// failed), bounded by the connection timeout.
+    pub async fn wait_for_servers_settled(&self) {
+        let handles: Vec<SupervisorHandle> = self.servers.read().await.values().cloned().collect();
+        let settles =
+            futures::future::join_all(handles.iter().map(SupervisorHandle::wait_for_settled));
+        let _ = phoenix_time::timer::timeout(CONNECT_TIMEOUT, settles).await;
+    }
+
+    /// The configuration the named server's live connection was started from.
+    pub async fn connected_config(&self, server_name: &str) -> Option<McpServerConfig> {
+        let handle = self.servers.read().await.get(server_name).cloned()?;
+        Some(handle.snapshot().config)
+    }
+
+    /// Classify one `mcpServers`-shaped entry into a transport-tagged config
+    /// (REQ-MCP-001). `None` means the entry is unusable.
+    #[must_use]
+    pub fn parse_server_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        Self::classify_config_entry(name, entry)
+    }
+
     #[allow(clippy::too_many_lines)]
     async fn reload_from_actor_configs(
         &self,

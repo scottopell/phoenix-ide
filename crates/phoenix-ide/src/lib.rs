@@ -17,6 +17,7 @@ mod conversation_action_tools;
 mod conversation_actions;
 mod conversation_cwd;
 mod coordinator_delivery;
+pub mod coordinator_extensions;
 mod coordinator_home;
 mod coordinator_question_delivery;
 mod coordinator_scanner;
@@ -941,6 +942,13 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     let auth_enabled = password.is_some();
 
+    // Operator extensions exist before any runtime can be materialized,
+    // including startup continuation recovery inside `AppState::new`.
+    startup.enter("coordinator_extensions");
+    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::new(
+        coordinator_extensions::ExtensionSnapshot::load_production(),
+    );
+
     // Create application state
     let state = AppState::new(
         db,
@@ -952,9 +960,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         deployment,
         runtime_env,
         federation_tls_trust,
+        Arc::clone(&coordinator_extensions),
         &mut startup,
     )
     .await?;
+    tokio::spawn(async move { coordinator_extensions.connect().await });
 
     startup.enter("start_background_services");
     if let Some(recorder) = resource_recorder {

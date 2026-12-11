@@ -1,0 +1,94 @@
+# Coordinator Extensions — Executive Summary
+
+## Requirements Summary
+
+The Global Coordinator (Ember) can use MCP servers and reference skills that
+the operator installs in a system root (`/etc/phoenix-ide/`) or a user root
+(`~/.config/phoenix-ide/`). Nothing is exposed until an entry in the same file
+activates it for a specific Coordinator product conversation id. Project
+files, worktree files and ordinary-conversation MCP/skills are never read.
+External content stays untrusted and separate from authenticated built-in
+skills.
+
+## Technical Summary
+
+At startup Phoenix reads both roots through a trusted-path walk (owner and mode
+checked on every directory, symlink and target; the opened handle is validated)
+into an immutable snapshot. `EffectiveExtensionPolicy` is resolved per product
+conversation id and is the single decision both for the advertised tool list and
+for dispatch, including the live MCP fallback. A separate connection pool serves
+the union of activated servers and refuses to expose a server whose connected
+definition differs from the resolved one. External skills are read with a
+separate `external_skill` tool. ADR-377 records the decision.
+
+## Status Summary
+
+| Requirement | Status | Notes |
+| --- | --- | --- |
+| **REQ-CEXT-001:** Operator-Owned Sources Only | ✅ Complete | Fixed roots; leakage test places project, home and ordinary-config sources and shows none reach Ember. |
+| **REQ-CEXT-002:** Trusted Path Chain | ✅ Complete | Writable-parent, symlink-target, symlink-location, leaf, size, UTF-8 and owner cases tested at unit and snapshot level. Production anchor `/` is not exercised by tests (they anchor in a private temp directory). |
+| **REQ-CEXT-003:** Explicit, Source-Bound Activation | ✅ Complete | Same-name, cross-scope and no-activation cases tested for servers and skills. |
+| **REQ-CEXT-004:** One Effective Policy | ✅ Complete | Two identities share one pool: one lists and calls the mock tool, the other neither lists nor calls it (schema-bound and unbound). Live executor binds by product id. |
+| **REQ-CEXT-005:** Native Names And Built-In Skills Win | ✅ Complete | Name grammar, native-name precedence, built-in skill names and frontmatter audience tested. |
+| **REQ-CEXT-006:** External Content Is Untrusted And Separate | ✅ Complete | Spoofed markup stays an ordinary result; `skill` tool definition identical with and without extensions. |
+| **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth definitions are dropped. |
+| **REQ-CEXT-008:** Absent Configuration Changes Nothing | ✅ Complete | Definitions and prompt hook identical without a policy; ordinary executors see no extension tools. |
+
+**Progress:** 8 of 8 implemented; not deployed; no live service or credential used.
+
+## Operator Configuration
+
+Find the Coordinator's product conversation id (the `product_conversation_id`
+of the Coordinator conversation in the API). Create `coordinator-extensions.toml`
+in `/etc/phoenix-ide/` or `~/.config/phoenix-ide/`, owned by you or root, mode
+`0600`/`0644`, in directories that are not group- or world-writable:
+
+```toml
+version = 1
+
+[mcp_servers.tracker]           # inert until activated below
+command = "/usr/local/bin/tracker-mcp"
+args = ["--stdio"]
+env = { TRACKER_TOKEN = "..." }   # stdio servers get only the env you list
+# HTTP servers: type = "http", url = "...", auth = { bearer = "..." }
+
+[extensions."<coordinator product id>"]
+mcp_servers = ["tracker"]
+skills = ["release-notes"]
+mcp_tools = { tracker = ["search"] }   # optional allowlist
+```
+
+Skills live in `<root>/coordinator-skills/<name>/SKILL.md` with `description:`
+frontmatter (body only; no companion files or arguments). Restart Phoenix to
+apply changes. Names are lowercase letters, digits and hyphens. A name defined
+in both roots keeps the system one. Startup logs list ignored scopes and entries.
+
+## Verification Summary
+
+Focused tests drive a real stdio mock MCP server (a short Python script on
+`PATH`) through the production executor for both scopes and two synthetic
+identities, and cover each negative case above. Path-trust tests build real
+directory trees with chosen modes and symlinks. Tests run unprivileged, so the
+owner check is exercised by trusting a different uid set rather than by
+creating files owned by another user.
+
+## Scope Boundaries
+
+No reload endpoint, no hot reload, no database storage, no OAuth flow for
+extension servers, no companion skill files, no second named Coordinator and no
+UI. Authority text, not this feature, decides whether Ember should act through a
+state-changing external tool; no code gate enforces that.
+
+The trusted-owner set is root plus the Phoenix user. A process running as the
+Phoenix user (including an ordinary conversation's shell) can therefore edit
+user-scope files, which take effect at the next restart. The system root is
+writable only by root and is the hardened choice. A skills directory holds at
+most 64 entries; stray files and empty directories are skipped, while any
+untrusted entry drops the scope. External MCP tool schemas over 32 KiB are not
+advertised. Parse diagnostics keep only the parser's message before its first
+quote or backtick and a line number. The runtime manager receives the extension
+snapshot at construction on the server path; the ordinary-only `drive_turn`
+runtime and test constructors default to an empty one and never serve a
+Coordinator. Extension servers connect shortly after startup; until then a
+recovered Coordinator lists no extension tools, as with a late-connecting MCP
+server, and gains them on a later request.
