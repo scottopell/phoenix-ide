@@ -11,6 +11,7 @@
 //! to produce identical output.
 
 pub mod builtin;
+pub mod external;
 
 use std::collections::HashSet;
 use std::fmt::Write;

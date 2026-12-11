@@ -14,7 +14,8 @@ use std::sync::Arc;
 
 use phoenix_mcp::McpToolCallError;
 pub use phoenix_mcp::{
-    oauth, McpClientManager, McpConnState, McpConnectionBinding, McpOneShotError,
+    oauth, HttpAuth, McpClientManager, McpConnState, McpConnectionBinding, McpOneShotError,
+    McpServerConfig,
 };
 
 /// Wraps a single MCP tool as a Phoenix Tool.

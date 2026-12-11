@@ -154,6 +154,7 @@ impl AppState {
         deployment: Arc<DeploymentConfig>,
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
+        coordinator_extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
         startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Keep startup's state machine off every caller's future, not just the server entry point.
@@ -167,6 +168,7 @@ impl AppState {
             deployment,
             runtime_env,
             federation_tls_trust,
+            coordinator_extensions,
             startup,
         ))
         .await
@@ -183,6 +185,7 @@ impl AppState {
         deployment: Arc<DeploymentConfig>,
         runtime_env: Arc<PhoenixRuntimeEnvironment>,
         federation_tls_trust: phoenix_core::domain::instance_identity::PeerTlsTrust,
+        coordinator_extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
         startup: &mut StartupTimeline,
     ) -> Result<Self, Box<dyn std::error::Error>> {
         // Conversation-retrieval index: bring it in line with `messages` once
@@ -190,7 +193,7 @@ impl AppState {
         startup.enter("build_runtime");
         let retriever = Arc::new(db.fts_retriever());
         let message_retriever: Arc<dyn MessageRetriever> = retriever.clone();
-        let runtime = Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
+        let runtime = Arc::new(RuntimeManager::new_with_coordinator_extensions(
             db.clone(),
             llm_registry.clone(),
             message_retriever.clone(),
@@ -198,6 +201,7 @@ impl AppState {
             mcp_manager.clone(),
             credential_helper,
             &runtime_env,
+            coordinator_extensions,
         ));
         if let Some(federation) = federation::FederationEnabled::from_configured(password.as_ref())
         {
