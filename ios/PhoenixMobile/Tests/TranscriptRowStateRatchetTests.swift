@@ -15,6 +15,7 @@ final class TranscriptRowStateRatchetTests: XCTestCase {
         "SetupView.swift", "StateDetail.swift", "StateViews.swift", "ThirdPartyNoticesView.swift",
         "Transcript/TranscriptRowState.swift", "Transcript/TranscriptScroll.swift",
         "Transcript/CollectionTranscript.swift",
+        "OtherDraftViews.swift", // drawn above the composer and in History, never in a transcript cell
     ]
 
     static let allowed = 0
