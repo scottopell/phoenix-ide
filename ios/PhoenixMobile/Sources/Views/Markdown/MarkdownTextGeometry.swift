@@ -1,3 +1,4 @@
+import CoreText
 import UIKit
 
 /// Where a laid-out text is drawn: its TextKit 1 stack and the origin of its text
@@ -100,18 +101,21 @@ struct MarkdownTextGeometry {
         return storage.attribute(.link, at: index, effectiveRange: nil) as? URL
     }
 
-    /// An insertion point's caret.
+    /// An insertion point's caret, where its line's runs place it in either direction.
     func caret(at index: Int) -> CGRect {
         guard length > 0 else {
             let height = layout.extraLineFragmentRect.height
             return CGRect(x: origin.x, y: origin.y, width: 2, height: height > 0 ? height : 17)
         }
+        let index = min(max(index, 0), length)
+        var lineGlyphs = NSRange()
         let glyph = layout.glyphIndexForCharacter(at: min(index, length - 1))
-        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: nil)
-        let x = index >= length
-            ? layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil).maxX
-            : line.minX + layout.location(forGlyphAt: glyph).x
-        return CGRect(x: origin.x + x, y: origin.y + line.minY, width: 2, height: line.height)
+        let line = layout.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &lineGlyphs)
+        let used = layout.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
+        let characters = layout.characterRange(forGlyphRange: lineGlyphs, actualGlyphRange: nil)
+        let text = CTLineCreateWithAttributedString(storage.attributedSubstring(from: characters))
+        let offset = CTLineGetOffsetForStringIndex(text, index - characters.location, nil)
+        return CGRect(x: origin.x + used.minX + offset, y: origin.y + line.minY, width: 2, height: line.height)
     }
 
     /// Draws the text and its inline code boxes in the current context.

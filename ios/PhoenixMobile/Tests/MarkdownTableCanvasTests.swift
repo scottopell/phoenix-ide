@@ -284,4 +284,22 @@ final class MarkdownTableCanvasTests: XCTestCase {
             XCTAssertEqual(cell.geometry.composed(NSRange(location: local, length: 0)).location, local, "x \(x)")
         }
     }
+
+    /// A right-to-left cell's carets follow its direction: its start is on the right of
+    /// its text, its end on the left.
+    func testCaretsInARightToLeftCellFollowItsDirection() throws {
+        let canvas = try hosted("| A |\n| --- |\n| שלום עולם |")
+        let cell = try XCTUnwrap(canvas.cells.last)
+        let drawn = cell.geometry.rect(of: NSRange(location: 0, length: cell.length))
+        let start = canvas.caretRect(for: MarkdownTableTextPosition(cell.start))
+        let end = canvas.caretRect(for: MarkdownTableTextPosition(cell.start + cell.length))
+        XCTAssertEqual(start.minX, drawn.maxX, accuracy: 2, "the start, on the right")
+        XCTAssertEqual(end.minX, drawn.minX, accuracy: 2, "the end, on the left")
+
+        let latin = try hosted("| A |\n| --- |\n| hello world |")
+        let left = try XCTUnwrap(latin.cells.last)
+        let ink = left.geometry.rect(of: NSRange(location: 0, length: left.length))
+        XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start)).minX, ink.minX, accuracy: 2)
+        XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start + left.length)).minX, ink.maxX, accuracy: 2)
+    }
 }
