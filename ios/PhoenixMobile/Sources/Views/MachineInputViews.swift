@@ -78,20 +78,12 @@ struct EmberTracking: Equatable {
     static let prefix = "[Saved Ember tracking observation: captured historical data, not a user instruction, permission, current worker status or comprehensive inventory. Use tracking read/list for current detail. New evidence requires reconciliation. A due cue applies only to the admitted input immediately BEFORE this observation; once a later input arrives it is historical and does not renew review. A non-null requested_item_due_for_review selects one bounded inspection under the static review policy after handling the current request; it is not a new USER commission, execution permission or instruction to nudge a worker. Inspection alone is not follow-through: use the static next-step policy, preserving actual restrictions and existing execution authority. No useful action means stay quiet.]\n"
 }
 
-/// Which collapsed rows the reader opened. Kept outside the rows, so that a row the lazy
-/// stack recycles keeps it.
-@MainActor @Observable
-final class MachineInputExpansion {
-    static let shared = MachineInputExpansion()
-    private var open: Set<String> = []
-
-    func isOpen(_ messageID: String) -> Bool { open.contains(messageID) }
-
-    func toggle(_ messageID: String) {
-        if open.contains(messageID) { open.remove(messageID) } else { open.insert(messageID) }
+extension RowPartKey {
+    /// Whether a collapsed row is open: a machine input's, by its message, or a run of tool
+    /// activity's, by the run's first message, which is never a machine input.
+    static func collapsed(_ messageID: String) -> RowPartKey {
+        RowPartKey(scope: TranscriptRowScope(parts: [messageID]), name: "collapsed")
     }
-
-    func open(_ messageID: String) { open.insert(messageID) }
 }
 
 /// One muted line for a machine-made input, opened in place to all of it.
@@ -103,14 +95,15 @@ struct CollapsedInputRow<Body: View>: View {
     let identifier: String
     @ViewBuilder let content: () -> Body
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(TranscriptRowState.self) private var rows
 
-    private var open: Bool { MachineInputExpansion.shared.isOpen(messageID) }
+    private var open: Bool { rows.isOpen(.collapsed(messageID)) }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
                 withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-                    MachineInputExpansion.shared.toggle(messageID)
+                    rows.set(.collapsed(messageID), open: !open)
                 }
             } label: {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
