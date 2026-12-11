@@ -278,8 +278,10 @@ final class ReconciliationIdentityTests: XCTestCase {
     /// is not shown queued; a message of the same id under another row does not count.
     func testAQueuedEntryDeliveredInHistoryIsNotShown() async throws {
         let outbox = Outbox(conversationId: "B")
-        let delivered = try XCTUnwrap(await outbox.enqueue(text: "delivered"))
-        let waiting = try XCTUnwrap(await outbox.enqueue(text: "still waiting"))
+        let first = await outbox.enqueue(text: "delivered")
+        let second = await outbox.enqueue(text: "still waiting")
+        let delivered = try XCTUnwrap(first)
+        let waiting = try XCTUnwrap(second)
         func segment(_ row: String, _ ordinal: Int64, _ ids: [String]) -> ProductConversationSegment {
             ProductConversationSegment(
                 segment_ordinal: ordinal, transcript_row_id: row, slug: nil, title: nil,
@@ -303,8 +305,10 @@ final class ReconciliationIdentityTests: XCTestCase {
         await draft.saveNow()
         _ = await draft.recordSubmission(localId: "l-1")
         let outbox = Outbox(conversationId: "B")
-        XCTAssertTrue(await outbox.enqueueDurably(localId: "l-1", text: "to send", images: [], fromRecordedDraft: true))
-        let other = try XCTUnwrap(await outbox.enqueue(text: "another"))
+        let queuedDurably = await outbox.enqueueDurably(localId: "l-1", text: "to send", images: [], fromRecordedDraft: true)
+        XCTAssertTrue(queuedDurably)
+        let another = await outbox.enqueue(text: "another")
+        let other = try XCTUnwrap(another)
         let queued = AppModel.QueuedRows(rows: [.init(rowId: "B", entries: outbox.visibleEntries)])
         let items = OtherDrafts.items(drafts: [draft], queued: queued)
         XCTAssertEqual(items.map(\.id), ["draft:B", "entry:" + other.localId], "the submission's entry once")
