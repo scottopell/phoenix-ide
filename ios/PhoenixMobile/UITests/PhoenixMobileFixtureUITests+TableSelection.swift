@@ -69,4 +69,38 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertFalse(app.menuItems["Add note"].appears(within: 1.5), "no selection began")
         attachScreenshot(named: "table-drag-rests")
     }
+
+    /// The items of the menu showing now, top to bottom, among a link menu's.
+    private func linkMenuTitles() -> [String] {
+        let titles = ["Open Link", "Add to Reading List", "Copy Link", "Share…", "Copy", "Look Up", "Translate"]
+        XCTAssertTrue(app.buttons["Copy Link"].appears(within: 5), "a link menu is showing")
+        return titles.compactMap { title -> (String, CGFloat)? in
+            let item = app.buttons[title]
+            return item.exists ? (title, item.frame.minY) : nil
+        }.sorted { $0.1 < $1.1 }.map(\.0)
+    }
+
+    /// A link in a table cell has the menu a link in a paragraph has, item for item.
+    func testALinkInATableCellHasTheParagraphsLinkMenu() {
+        launchFixture(.markdown)
+        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
+        let links = app.descendants(matching: .any).matching(NSPredicate(
+            format: "(label == 'link' OR value == 'link') AND (elementType == %d OR elementType == %d)",
+            XCUIElement.ElementType.link.rawValue, XCUIElement.ElementType.staticText.rawValue))
+        let paragraph = links.element(boundBy: 0)
+        XCTAssertTrue(paragraph.appears(within: 5))
+        paragraph.press(forDuration: 1.2)
+        let inParagraph = linkMenuTitles()
+        attachScreenshot(named: "link-menu-paragraph")
+        app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.05)).tap()
+        XCTAssertTrue(app.buttons["Copy Link"].vanishes(within: 5))
+
+        let cell = links.element(boundBy: 1)
+        for _ in 0..<6 where !(cell.exists && cell.isHittable) { app.swipeUp(velocity: .slow) }
+        cell.press(forDuration: 1.2)
+        let inCell = linkMenuTitles()
+        attachScreenshot(named: "link-menu-cell")
+        XCTAssertEqual(inCell, inParagraph)
+        XCTAssertEqual(inParagraph, ["Open Link", "Add to Reading List", "Copy Link", "Share…"])
+    }
 }

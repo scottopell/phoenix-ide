@@ -1,4 +1,5 @@
 import Accessibility
+import SafariServices
 import SwiftUI
 import UIKit
 
@@ -414,18 +415,8 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
     ) -> UIContextMenuConfiguration? {
         guard let (url, cell) = link(at: location) else { return nil }
         // No preview: a preview would load the page without being asked to.
-        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in
-            UIMenu(children: [
-                UIAction(title: "Open Link", image: UIImage(systemName: "safari")) { [weak self] _ in
-                    self?.follow(url, in: cell)
-                },
-                UIAction(title: "Copy Link", image: UIImage(systemName: "doc.on.doc")) { _ in
-                    Clipboard.pasteboard.url = url
-                },
-                UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { [weak self] _ in
-                    self?.share(url)
-                },
-            ])
+        return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+            MarkdownLinkMenu.menu(for: url, open: { self?.follow(url, in: cell) }, share: { self?.share(url) })
         }
     }
 
@@ -759,4 +750,23 @@ final class MarkdownTableSelectionRect: UITextSelectionRect {
     override var containsStart: Bool { isStart }
     override var containsEnd: Bool { isEnd }
     override var isVertical: Bool { false }
+}
+
+/// A link's menu, item for item the one the system shows for a link in a text view:
+/// for text drawn without one.
+@MainActor
+enum MarkdownLinkMenu {
+    static func menu(for url: URL, open: @escaping () -> Void, share: @escaping () -> Void) -> UIMenu {
+        var items = [UIAction(title: "Open Link", image: UIImage(systemName: "safari")) { _ in open() }]
+        if SSReadingList.supportsURL(url) {
+            items.append(UIAction(title: "Add to Reading List", image: UIImage(systemName: "eyeglasses")) { _ in
+                try? SSReadingList.default()?.addItem(with: url, title: nil, previewText: nil)
+            })
+        }
+        items.append(UIAction(title: "Copy Link", image: UIImage(systemName: "link")) { _ in
+            Clipboard.pasteboard.url = url
+        })
+        items.append(UIAction(title: "Share…", image: UIImage(systemName: "square.and.arrow.up")) { _ in share() })
+        return UIMenu(children: items)
+    }
 }
