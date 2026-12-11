@@ -405,9 +405,23 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let pair = try hosted("| A |\n| --- |\n| שלום |")
         let header = try XCTUnwrap(pair.cells.first)
         let hebrewCell = try XCTUnwrap(pair.cells.last)
-        let end = header.start + header.length
-        XCTAssertEqual(moved(pair, from: end, .right), end, "the header's end stays")
-        XCTAssertEqual(moved(pair, from: hebrewCell.start + hebrewCell.length, .left), hebrewCell.start + hebrewCell.length)
+        let wide = try hosted("| Ahead | שלום עולם |\n| --- | --- |\n| x | y |")
+        for cell in [try XCTUnwrap(wide.cells.first), try XCTUnwrap(wide.cells.dropFirst().first)] {
+            let edges = cell.start...(cell.start + cell.length)
+            for key in [UITextLayoutDirection.left, .right] {
+                var at = cell.start + cell.length / 2
+                var last = at
+                for _ in 0...(cell.length + 3) {
+                    let next = try XCTUnwrap(moved(wide, from: at, key))
+                    XCTAssertTrue(edges.contains(next), "\(cell.string) \(key.rawValue): \(next) outside the cell")
+                    last = at
+                    at = next
+                }
+                XCTAssertTrue(at == edges.lowerBound || at == edges.upperBound, "\(cell.string): at an edge, \(at)")
+                XCTAssertEqual(at, last, "\(cell.string): and stays there")
+            }
+        }
+        XCTAssertEqual(moved(pair, from: header.start + header.length, .right), header.start + header.length, "the header's end stays")
         XCTAssertEqual(moved(pair, from: hebrewCell.start, .right), hebrewCell.start, "the Hebrew cell's start stays")
     }
 }
