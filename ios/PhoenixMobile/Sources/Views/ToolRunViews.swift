@@ -4,10 +4,7 @@ import SwiftUI
 /// the whole app, in Settings.
 enum CompactToolActivity {
     static let key = "transcript.compactToolActivity"
-    /// The default until the reader chooses: off while the transcript is the lazy stack, on
-    /// which closing an opened run can block the main thread under an assistive client
-    /// (task 42040).
-    static let defaultOn = false
+    static let defaultOn = true
 }
 
 /// What the transcript draws as one row: a message, or a run of tool calls and their results.

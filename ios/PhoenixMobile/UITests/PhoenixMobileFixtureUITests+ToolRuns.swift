@@ -57,14 +57,10 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertEqual(rows.count, 0, "no runs with the switch off")
     }
 
-    /// An opened run closes again. On the lazy-stack transcript, a tall row that shrinks
-    /// under the bottom anchor while an assistive client queries the tree can hold the main
-    /// thread in SwiftUI's placement loop (task 42040), so this runs on the collection
-    /// transcript only, with the main-thread watchdog on.
+    /// An opened run closes again, with the main-thread watchdog on: a tall row that
+    /// shrinks while an assistive client queries the tree keeps the main thread running
+    /// (task 42040).
     func testAnOpenedRunClosesAgain() throws {
-        guard ProcessInfo.processInfo.environment["PHOENIX_TRANSCRIPT_CONTAINER"] == "collection" else {
-            throw XCTSkip("task 42040: collapsing a tall row can block the lazy-stack transcript under an accessibility client")
-        }
         let rows = app.buttons.matching(identifier: "transcript.toolRun")
         let start = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.25))
         let end = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.4))
