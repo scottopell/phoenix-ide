@@ -82,3 +82,20 @@ The gesture branch already refuses moves made while the layout changed
 
 Instrumentation patch and probe tests are kept outside the repo
 (scratchpad `probe26007-instrumentation.patch`).
+
+## Resolution (2026-12-11, main afd5bde2d, iPhone 17 Pro simulator)
+
+Fault 1 was fixed by #1461: a move to the top without a gesture is the reader's only
+once the transcript has shown its end, and not when the layout changed with it. The
+transcript is now the collection transcript (ADR-370), which sizes the rows at the end
+before it places the view there. Fault 2, the hang on reopening, is task 42040.
+
+Neither repro opens short on main:
+
+- `-fixture patch -fixture-patch-tall` (a 30-line new file, a 13-line failure and an
+  8-paragraph reply under the cards) opens with the reply's last line above the composer.
+- The 484-message seeded conversation opens with its last tool result above the
+  composer, no "New messages" control, and the view at the end of its content.
+
+`testTallLastRowsOpenAtTheEnd` and `testTheHeavyConversationOpensAtTheEnd`
+(`PhoenixMobileFixtureUITests+OpensAtEnd.swift`) keep both.
