@@ -335,9 +335,10 @@ preferring in order:
 - Dynamic Client Registration (RFC 7591) as the fallback, where the
   authorization server advertises a registration endpoint
 
-A newly obtained registration is persisted, keyed by the authorization server,
-and reused across sessions and across MCP servers that share that authorization
-server.
+A newly obtained registration is persisted and reused across sessions. The
+system shares an issuer-wide registration among MCP servers using that issuer.
+For dynamic registration with an explicit loopback URL, it shares registrations
+only among MCP servers using the same issuer and exact callback URL.
 
 **Rationale:** The MCP authorization model prefers pre-registered or
 metadata-document client identity and treats DCR as the fallback. Keying the
@@ -617,16 +618,26 @@ to an attacker-chosen destination.
 WHERE a pre-configured public client supplies `oauth.callbackPort`, THE SYSTEM
 SHALL use `http://localhost:<port>/callback` as its loopback redirect URI.
 
-WHERE a pre-configured public client supplies `oauth.callbackUrl`, THE SYSTEM
+WHERE an OAuth server config supplies `oauth.callbackUrl`, THE SYSTEM
 SHALL use that exact URI as its loopback redirect URI. The URI SHALL use HTTP,
 name `localhost`, `127.0.0.1`, or `[::1]`, and resolve to a nonzero port. It SHALL
 contain no credentials, query, fragment, whitespace, control characters, or
 backslashes.
 The path MAY be `/` or an application-specific callback path.
 
-THE SYSTEM SHALL reject a server entry that supplies both callback settings,
-an invalid callback URL, or a callback URL without a nonempty public client ID.
-It SHALL NOT silently substitute another callback for an invalid setting.
+THE SYSTEM SHALL reject a server entry that supplies both callback settings
+or an invalid callback URL. It SHALL NOT silently substitute another callback
+for an invalid setting.
+
+WHERE the config supplies `oauth.callbackUrl` without a client ID, THE SYSTEM
+SHALL use that exact URI for dynamic client registration. THE SYSTEM SHALL
+reuse a cached registration only if its recorded redirect URI exactly matches
+and SHALL surface registration failure if no matching client can be acquired.
+THE SYSTEM SHALL retain that registration for the resulting token grant and use
+it for later refreshes without replacing registrations used by other grants.
+Upgrade SHALL preserve existing OAuth registrations and token grants.
+If the registration response reports redirect URIs, the list SHALL include
+the exact configured URI before Phoenix offers sign-in.
 
 WHERE a client supplies a loopback callback, THE SYSTEM SHALL use that exact
 redirect URI in both authorization and code exchange and bind a listener on
@@ -666,9 +677,10 @@ An authorization server whose registered redirect allowlist Phoenix cannot edit
 list -- a loopback host, port, and path -- which Phoenix cannot
 serve from its own bound port; the ephemeral loopback listener receives that
 callback on the same machine and bounces it to the real route, so the flow
-completes without a second token store or a proxy process. Loopback binding
-keeps it same-machine only, matching where a browser-on-the-same-host operator
-already is.
+completes through the existing Phoenix token store. A configured loopback URL
+also supports servers that require a loopback redirect for dynamically
+registered clients. The browser must run on the same host as Phoenix to reach
+the loopback listener.
 </content>
 
 ---

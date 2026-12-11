@@ -15,7 +15,12 @@ enum FixtureSeededCache {
     static func seedIfRequested() {
         guard ProcessInfo.processInfo.arguments.contains(flag) else { return }
         let args = ProcessInfo.processInfo.arguments
-        let count = args.firstIndex(of: countFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? 51
+        seed(count: args.firstIndex(of: countFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? 51)
+    }
+
+    /// Seeds the cache with the last `count` of the 484 messages.
+    @MainActor
+    static func seed(count: Int) {
         let messages = FixtureScenario.heavyMessages().suffix(count).map { message -> Message in
             var copy = message
             copy.conversation_id = conversationId
