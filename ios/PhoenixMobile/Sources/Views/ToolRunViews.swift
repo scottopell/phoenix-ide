@@ -333,16 +333,20 @@ struct BashTail: Equatable, Sendable {
 
     init(lines: [Line]) { self.lines = lines }
 
-    /// This window over what was seen before. A read without `since` returns the output's
-    /// last lines, which replace them. An incremental read's lines take their places by
-    /// offset: they replace those at the same offsets and after, and earlier lines stay.
-    /// Without offsets an incremental read can only follow what was seen.
+    /// This window over what was seen before. Every read returns a window, not all of
+    /// the output: an empty one changes nothing. With offsets, the window's lines take
+    /// their places, replacing those at the same offsets and after, while earlier lines
+    /// stay; if the window starts past the line after the last seen, lines between went
+    /// unseen and only the window is shown. Without offsets, an incremental read follows
+    /// what was seen and a tail read replaces it.
     func merged(onto seen: BashTail, incremental: Bool) -> BashTail {
-        guard incremental else { return self }
+        guard !lines.isEmpty else { return seen }
         guard let start = lines.first?.offset else {
-            return lines.isEmpty ? seen : BashTail(lines: Array((seen.lines + lines).suffix(BashOutcome.tailLines)))
+            return incremental ? BashTail(lines: Array((seen.lines + lines).suffix(BashOutcome.tailLines))) : self
         }
-        let kept = seen.lines.filter { line in line.offset.map { $0 < start } ?? false }
+        let seenOffsets = seen.lines.compactMap(\.offset)
+        guard seenOffsets.count == seen.lines.count, let last = seenOffsets.last, start <= last + 1 else { return self }
+        let kept = seen.lines.filter { $0.offset! < start }
         return BashTail(lines: Array((kept + lines).suffix(BashOutcome.tailLines)))
     }
 }

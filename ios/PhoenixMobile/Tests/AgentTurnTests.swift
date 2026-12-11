@@ -159,6 +159,24 @@ final class AgentTurnTests: XCTestCase {
             try result("f2", 4, #"{"status":"exited","handle":"h-5","exit_code":0,"duration_ms":7000,"start_offset":3,"end_offset":4,"lines":["d"]}"#),
         ])
         XCTAssertEqual(following[0].tail("f1"), ["b", "c", "d"])
+
+        // A smaller tail read of output already seen keeps the lines before it.
+        let narrowed = turnsOf([
+            try call("g1", 1, #"{"cmd":"make build"}"#),
+            try result("g1", 2, #"{"status":"still_running","handle":"h-6","waited_ms":5000,"start_offset":0,"end_offset":3,"lines":["a","b","c"]}"#),
+            try call("g2", 3, #"{"op":"peek","handle":"h-6","lines":1}"#),
+            try result("g2", 4, #"{"status":"still_running","handle":"h-6","waited_ms":6000,"start_offset":2,"end_offset":3,"lines":["c"]}"#),
+        ])
+        XCTAssertEqual(narrowed[0].tail("g1"), ["a", "b", "c"], "not just c")
+
+        // A tail read past unseen lines shows only itself: nothing between is invented.
+        let skipped = turnsOf([
+            try call("k1", 1, #"{"cmd":"make build"}"#),
+            try result("k1", 2, #"{"status":"still_running","handle":"h-7","waited_ms":5000,"start_offset":0,"end_offset":3,"lines":["a","b","c"]}"#),
+            try call("k2", 3, #"{"op":"peek","handle":"h-7"}"#),
+            try result("k2", 4, #"{"status":"still_running","handle":"h-7","waited_ms":9000,"start_offset":5,"end_offset":7,"lines":["x","y"]}"#),
+        ])
+        XCTAssertEqual(skipped[0].tail("k1"), ["x", "y"])
     }
 
     /// A `think` call's result arriving before another call's does not close the turn: the
