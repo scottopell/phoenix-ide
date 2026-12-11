@@ -405,6 +405,9 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let pair = try hosted("| A |\n| --- |\n| שלום |")
         let header = try XCTUnwrap(pair.cells.first)
         let hebrewCell = try XCTUnwrap(pair.cells.last)
+        // Checked while this table is shown: hosting the next one replaces it.
+        XCTAssertEqual(moved(pair, from: header.start + header.length, .right), header.start + header.length, "the header's end stays")
+        XCTAssertEqual(moved(pair, from: hebrewCell.start, .right), hebrewCell.start, "the Hebrew cell's start stays")
         let wide = try hosted("| Ahead | שלום עולם |\n| --- | --- |\n| x | y |")
         for cell in [try XCTUnwrap(wide.cells.first), try XCTUnwrap(wide.cells.dropFirst().first)] {
             let edges = cell.start...(cell.start + cell.length)
@@ -421,7 +424,5 @@ final class MarkdownTableCanvasTests: XCTestCase {
                 XCTAssertEqual(at, last, "\(cell.string): and stays there")
             }
         }
-        XCTAssertEqual(moved(pair, from: header.start + header.length, .right), header.start + header.length, "the header's end stays")
-        XCTAssertEqual(moved(pair, from: hebrewCell.start, .right), hebrewCell.start, "the Hebrew cell's start stays")
     }
 }
