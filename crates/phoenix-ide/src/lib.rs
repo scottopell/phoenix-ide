@@ -588,7 +588,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
             .with_target(false)
             .try_init();
         let env_models = std::env::var("PHOENIX_LLM_MODELS").ok();
-        match phoenix_llm::validate_user_config_file(&config_path, env_models.as_deref()) {
+        let validation =
+            phoenix_llm::validate_user_config_file(&config_path, env_models.as_deref()).and_then(
+                |()| crate::tools::mcp::McpClientManager::validate_native_config(&config_path),
+            );
+        match validation {
             Ok(()) => return Ok(()),
             Err(error) => {
                 eprintln!("{error}");

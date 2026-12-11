@@ -5061,6 +5061,15 @@ impl McpClientManager {
         Ok(seen.into_iter().collect())
     }
 
+    /// Validate the native MCP section without connecting to any servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic if the native user configuration is unreadable or invalid.
+    pub fn validate_native_config(path: &Path) -> Result<(), String> {
+        Self::read_native_mcp_config(path).map(|_| ())
+    }
+
     fn read_native_mcp_config(path: &Path) -> Result<HashMap<String, McpServerConfig>, String> {
         let content = match std::fs::read_to_string(path) {
             Ok(content) => content,
@@ -5084,18 +5093,47 @@ impl McpClientManager {
                     path.display()
                 )
             })?;
-        let Some(servers) = file.mcp_servers else {
-            return Ok(HashMap::new());
-        };
-        if file.version != Some(1) {
-            return Err("Phoenix mcp_servers requires config version = 1".to_string());
+        if file.version != 1 {
+            return Err(format!(
+                "Phoenix MCP configuration at {} requires version = 1",
+                path.display()
+            ));
         }
-        servers.into_iter().map(|(name, entry)| {
-            let config = Self::classify_config_entry(&name, &entry)
+        file.mcp_servers.unwrap_or_default().into_iter().map(|(name, entry)| {
+            let config = Self::classify_native_config_entry(&name, &entry)
                 .ok_or_else(|| format!("Invalid Phoenix MCP server {name:?} in {}", path.display()))?;
             tracing::debug!(server = %name, path = %path.display(), "Found native MCP server config");
             Ok((name, config))
         }).collect()
+    }
+
+    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        let config = Self::classify_config_entry(name, entry)?;
+        let valid_string_map = |key| {
+            entry.get(key).is_none_or(|raw| {
+                raw.as_object()
+                    .is_some_and(|map| map.values().all(Value::is_string))
+            })
+        };
+        let valid = match &config {
+            McpServerConfig::Http {
+                url, headers, auth, ..
+            } => {
+                reqwest::Url::parse(url)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                    && valid_string_map("headers")
+                    && http::build_request_headers(name, headers, auth).is_ok()
+            }
+            McpServerConfig::Stdio { command, .. } => {
+                !command.trim().is_empty()
+                    && valid_string_map("env")
+                    && entry.get("args").is_none_or(|args| {
+                        args.as_array()
+                            .is_some_and(|items| items.iter().all(Value::is_string))
+                    })
+            }
+        };
+        valid.then_some(config)
     }
 
     /// Classify one `mcpServers` entry into a transport-tagged config
@@ -5288,7 +5326,7 @@ impl McpClientManager {
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct NativeMcpConfig {
-    version: Option<u32>,
+    version: u32,
     #[serde(rename = "agents")]
     _agents: Option<serde::de::IgnoredAny>,
     #[serde(rename = "tiers")]
@@ -5607,14 +5645,22 @@ auth.headers = { "X-Api-Key" = "test-credential" }
         let legacy = dir.path().join("mcp.json");
         std::fs::write(&legacy, r#"{"mcpServers":{"remote":{"command":"legacy"}}}"#).unwrap();
         for invalid in [
+            "",
+            "version = 2",
             "version = 1\n[mcp_servers",
             "version = 1\nmcp_servers = 'not a table'",
             "version = 1\n[mcp_server.remote]\ncommand = 'typo'",
             "version = 2\n[mcp_servers.remote]\ncommand = 'valid'",
             "version = 1\n[mcp_servers.remote]\ntype = 'http'",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'invalid'",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'https://example.com/mcp'\nheaders = { X = 1 }",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'https://example.com/mcp'\nheaders = { Authorization = 'bad placement' }",
+            "version = 1\n[mcp_servers.remote]\ncommand = ' '",
+            "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\nargs = [1]",
             "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\ntimeoutSeconds = 0",
         ] {
             std::fs::write(&native, invalid).unwrap();
+            assert!(McpClientManager::validate_native_config(&native).is_err());
             assert!(
                 McpClientManager::read_config_sources(&native, std::slice::from_ref(&legacy))
                     .is_err()

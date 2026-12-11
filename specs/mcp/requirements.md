@@ -71,6 +71,9 @@ WHERE an entry declares neither a usable `command` nor an HTTP `url`
 THE SYSTEM SHALL skip it and record the reason at `debug` level in a JSON source.
 An unusable native entry SHALL reject the MCP configuration load.
 
+WHEN validating the user config file without starting Phoenix
+THE SYSTEM SHALL apply the same native MCP validation as startup and reload.
+
 **Rationale:** The config schema already distinguishes transports via `type`
 and `command`/`url`. Discovery is the single place transport selection happens,
 so the rest of the system is transport-agnostic above the JSON-RPC layer.

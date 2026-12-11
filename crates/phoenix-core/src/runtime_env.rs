@@ -146,7 +146,7 @@ impl PhoenixRuntimeEnvironment {
         &self.home
     }
 
-    /// Resolve the native user config under absolute XDG_CONFIG_HOME or home.
+    /// Resolve the native user config under an absolute `XDG_CONFIG_HOME` or under home.
     ///
     /// # Errors
     ///

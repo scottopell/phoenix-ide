@@ -62,7 +62,8 @@ and `~/.config/mcp/mcp.json`. The first usable definition for each
 server name takes precedence. Keep the same name and settings when moving an
 entry between files to preserve its connection and saved authorization.
 An invalid native configuration causes MCP reload to report an error and
-retain the current configuration.
+retain the current configuration. The bundled `--validate-user-config`
+command validates the MCP tables without connecting to the servers.
 
 ## Access plans (`[access]` and `[routing]`)
 

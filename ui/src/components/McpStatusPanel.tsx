@@ -139,13 +139,12 @@ export function McpStatusPanel({ showToast, showError, readOnly = false }: McpSt
       }
       // Keep reloading=true until the next poll shows fresh OAuth content
       // (effect below) or the safety timeout fires.
-    } catch {
-      showError('MCP reload failed', 3000);
+    } catch (error) {
+      showError(error instanceof Error ? error.message : 'MCP reload failed', 5000);
       setReloading(false);
-      // The reload never landed; close the retry window so polling settles
-      // normally instead of running for the full timeout.
       reloadUntilRef.current = 0;
       awaitingRef.current = null;
+      await fetchStatus();
     }
   }, [readOnly, reloading, fetchStatus, showToast, showError]);
 

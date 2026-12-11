@@ -77,39 +77,7 @@ impl HttpTransport {
         oauth_bearer: SharedBearer,
         sink: Arc<dyn ServerMessageSink>,
     ) -> Result<Self, String> {
-        let mut base_headers = HeaderMap::new();
-        for (key, value) in headers {
-            // An Authorization header is a credential, and credentials are
-            // classified through `auth` (REQ-MCP-008). Smuggled in as a
-            // generic header it would both dodge the StaticAuthRejected
-            // semantics and ride alongside an OAuth bearer as a second
-            // Authorization value once a flow completes. Reject loudly
-            // rather than silently misclassify.
-            if key.eq_ignore_ascii_case("authorization") {
-                return Err(format!(
-                    "MCP server '{name}': 'Authorization' is a credential and cannot be a \
-                     generic header; configure it as auth.bearer or auth.headers"
-                ));
-            }
-            insert_header(&mut base_headers, name, key, value)?;
-        }
-        match auth {
-            // OAuth credentials come from the authorization flow, not config;
-            // until a token exists the handshake goes out unauthenticated and
-            // the server's 401 drives the flow.
-            HttpAuth::None | HttpAuth::OAuth(_) => {}
-            HttpAuth::Static(StaticCred::Bearer(token)) => {
-                let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
-                    format!("MCP server '{name}': bearer token is not a valid header value")
-                })?;
-                base_headers.insert(AUTHORIZATION, value);
-            }
-            HttpAuth::Static(StaticCred::Headers(auth_headers)) => {
-                for (key, value) in auth_headers {
-                    insert_header(&mut base_headers, name, key, value)?;
-                }
-            }
-        }
+        let base_headers = build_request_headers(name, headers, auth)?;
 
         let client = reqwest::Client::builder()
             .build()
@@ -359,6 +327,47 @@ fn is_event_stream(response: &reqwest::Response) -> bool {
                 .to_ascii_lowercase()
                 .starts_with("text/event-stream")
         })
+}
+
+pub(super) fn build_request_headers(
+    name: &str,
+    headers: &HashMap<String, String>,
+    auth: &HttpAuth,
+) -> Result<HeaderMap, String> {
+    let mut base_headers = HeaderMap::new();
+    for (key, value) in headers {
+        // An Authorization header is a credential, and credentials are
+        // classified through `auth` (REQ-MCP-008). Smuggled in as a
+        // generic header it would both dodge the StaticAuthRejected
+        // semantics and ride alongside an OAuth bearer as a second
+        // Authorization value once a flow completes. Reject loudly
+        // rather than silently misclassify.
+        if key.eq_ignore_ascii_case("authorization") {
+            return Err(format!(
+                "MCP server '{name}': 'Authorization' is a credential and cannot be a \
+                 generic header; configure it as auth.bearer or auth.headers"
+            ));
+        }
+        insert_header(&mut base_headers, name, key, value)?;
+    }
+    match auth {
+        // OAuth credentials come from the authorization flow, not config;
+        // until a token exists the handshake goes out unauthenticated and
+        // the server's 401 drives the flow.
+        HttpAuth::None | HttpAuth::OAuth(_) => {}
+        HttpAuth::Static(StaticCred::Bearer(token)) => {
+            let value = HeaderValue::from_str(&format!("Bearer {token}")).map_err(|_| {
+                format!("MCP server '{name}': bearer token is not a valid header value")
+            })?;
+            base_headers.insert(AUTHORIZATION, value);
+        }
+        HttpAuth::Static(StaticCred::Headers(auth_headers)) => {
+            for (key, value) in auth_headers {
+                insert_header(&mut base_headers, name, key, value)?;
+            }
+        }
+    }
+    Ok(base_headers)
 }
 
 fn insert_header(map: &mut HeaderMap, server: &str, key: &str, value: &str) -> Result<(), String> {
