@@ -19,7 +19,7 @@ conversation id and is the single decision both for the advertised tool list and
 for dispatch, including the live MCP fallback. A separate connection pool serves
 the union of activated servers and refuses to expose a server whose connected
 definition differs from the resolved one. External skills are read with a
-separate `external_skill` tool. ADR-375 records the decision.
+separate `external_skill` tool. ADR-377 records the decision.
 
 ## Status Summary
 

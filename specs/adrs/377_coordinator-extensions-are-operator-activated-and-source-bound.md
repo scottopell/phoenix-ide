@@ -1,4 +1,4 @@
-# ADR-375: Coordinator extensions are operator-activated, source-bound and policy-gated
+# ADR-377: Coordinator extensions are operator-activated, source-bound and policy-gated
 
 - **Status:** Accepted
 - **Date:** 2026-12-10

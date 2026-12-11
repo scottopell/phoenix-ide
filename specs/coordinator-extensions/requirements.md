@@ -24,7 +24,8 @@ Each root MAY contain `coordinator-extensions.toml` and
 THE SYSTEM SHALL NOT read project, worktree, working-directory or
 ordinary-conversation sources for a Coordinator extension, including
 `.mcp.json`, `.claude/`, `.agents/`, `~/.claude.json`, `~/.cursor/`,
-`~/.config/mcp/`, and any path supplied by a conversation or configuration text.
+`~/.config/mcp/`, the `[mcp_servers]` table of the user `config.toml` that
+ordinary conversations use, and any path supplied by a conversation or configuration text.
 
 ### REQ-CEXT-002: Trusted Path Chain
 

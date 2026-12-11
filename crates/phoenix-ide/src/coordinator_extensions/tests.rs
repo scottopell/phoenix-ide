@@ -1218,3 +1218,26 @@ fn error_text_is_one_short_line_without_urls() {
             <= 160
     );
 }
+
+#[tokio::test]
+async fn the_native_user_config_mcp_table_never_reaches_the_coordinator() {
+    // Ordinary conversations load `[mcp_servers]` from the Phoenix user
+    // `config.toml`; that file is a different source from the Coordinator's.
+    let f = Fixture::new();
+    f.write(
+        &f.user,
+        "config.toml",
+        &format!(
+            "version = 1\n[mcp_servers.mock]\ncommand = {:?}\nargs = [{:?}, \"NATIVE\"]\n",
+            python(),
+            f.script.display().to_string()
+        ),
+    );
+    f.policy_file(
+        &f.user,
+        "version = 1\n[extensions.\"ember\"]\nmcp_servers = [\"mock\"]\n",
+    );
+    let snapshot = f.snapshot();
+    assert!(snapshot.policy_for(&id("ember")).is_none());
+    assert!(snapshot.activated_server_configs().is_empty());
+}
