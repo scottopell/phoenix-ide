@@ -159,7 +159,13 @@ final class OtherDraftsTests: XCTestCase {
             children.forEach(walk)
             if children.isEmpty { (object as? UIView)?.subviews.forEach(walk) }
         }
-        walk(host.view)
+        // The blocks take their height once measured: a few layout passes after showing.
+        for _ in 0..<30 {
+            found = []
+            walk(host.view)
+            if found.contains(where: { $0.label == "an earlier transcript's draft" }) { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
         let labels = found.map(\.label)
         XCTAssertTrue(labels.contains("an earlier transcript's draft"), labels.description)
         XCTAssertTrue(labels.contains("Being sent: being sent now"), labels.description)
