@@ -299,6 +299,8 @@ final class DraftStoreTests: XCTestCase {
                        "2 unsent drafts, unsent queued messages and a chat that is still being created will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: true, creating: false), "Unsent queued messages will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false), "Nothing unsent will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, newChats: 1),
+                       "A message typed in New will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, unreadableDrafts: 1, queued: false, unreadableQueues: true, creating: false),
                        "1 draft this app cannot read and queued messages this app cannot read will be lost.")
     }
@@ -336,5 +338,14 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(unsent.drafts, 0)
         XCTAssertEqual(unsent.unreadable, 1)
         XCTAssertNotEqual(SettingsView.currentLoss(), "Nothing unsent will be lost.")
+    }
+
+    /// A first message typed in New and left there is named: clearing local data deletes it.
+    func testAMessageTypedInNewIsNamed() {
+        NewChatDraft.save(NewChatDraft(cwd: "/tmp", text: "first message"), server: "https://a.example")
+        XCTAssertEqual(NewChatDraft.unsentCount(), 1)
+        XCTAssertTrue(SettingsView.currentLoss().contains("typed in New"), SettingsView.currentLoss())
+        NewChatDraft.save(NewChatDraft(cwd: "/tmp", text: ""), server: "https://a.example")
+        XCTAssertEqual(NewChatDraft.unsentCount(), 0, "a directory alone is no message")
     }
 }

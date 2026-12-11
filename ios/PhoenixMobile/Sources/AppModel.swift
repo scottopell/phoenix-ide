@@ -459,7 +459,9 @@ final class AppModel {
             existing.projecting(conversation))
     }
 
-    private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
+    private func handleHardDeleted(_ conversationId: String, aggregateIdentity listIdentity: String?) {
+        // A list refresh may have forgotten the conversation: its draft's relation still names it.
+        let aggregateIdentity = listIdentity ?? ComposerDraft.shared(rowId: conversationId).relation?.product_conversation_id
         // The rows' drafts go with the conversation: resolved before the list forgets it.
         let rows = Set([conversationId] + (aggregateIdentity.map { listStore.transcriptRowIds(forAggregateId: $0) } ?? []))
         ComposerDraft.fenceDeleted(rowIds: rows, productConversationId: aggregateIdentity)
@@ -1584,6 +1586,10 @@ final class AppModel {
     }
 
     var apiGenerationForTesting: Int { apiGeneration }
+
+    func handleHardDeletedForTesting(_ conversationId: String, aggregateIdentity: String?) {
+        handleHardDeleted(conversationId, aggregateIdentity: aggregateIdentity)
+    }
 
     func prepareAggregateReconciliationForTesting() -> UUID {
         cancelAggregateReconciliation()
