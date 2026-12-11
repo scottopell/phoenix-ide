@@ -34,6 +34,7 @@ extension PhoenixMobileFixtureUITests {
         // "ready" begins the cell.
         onFirstLine(cell, 0.04).press(forDuration: 0.8)
         attachScreenshot(named: "table-select-press")
+        XCTAssertTrue(app.menuItems["Look Up"].appears(within: 3), "the system's own items too")
         addNoteQuotes("ready")
     }
 

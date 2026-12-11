@@ -20,6 +20,7 @@ final class MarkdownTableCanvasTests: XCTestCase {
     override func tearDown() async throws {
         window?.isHidden = true
         window = nil
+        controller = nil
         if let previousPasteboard { Clipboard.pasteboard = previousPasteboard }
         if let pasteboard { UIPasteboard.remove(withName: pasteboard.name) }
     }
@@ -161,5 +162,111 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertEqual(noted, [MarkdownSelection(
             messageID: "m-1", blockIndex: try XCTUnwrap(cell.text.blockIndex),
             range: NSRange(location: 14, length: 11), text: "west region")])
+    }
+
+    // MARK: - Settings and updates
+
+    private var controller: UIHostingController<AnyView>?
+
+    /// A table whose source and settings can change in the same hosting controller.
+    private func hosted(
+        _ source: String, size: DynamicTypeSize = .large, weight: LegibilityWeight = .regular
+    ) throws -> MarkdownTableCanvasView {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string(source)])])
+        let view = AnyView(AgentMessageView(messageID: "m-1", content: content)
+            .environment(\.dynamicTypeSize, size)
+            .environment(\.legibilityWeight, weight)
+            .environment(TranscriptRowState())
+            .frame(width: 360))
+        if let controller {
+            controller.rootView = view
+        } else {
+            let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+            let window = UIWindow(windowScene: scene)
+            window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+            let controller = UIHostingController(rootView: view)
+            window.rootViewController = controller
+            window.isHidden = false
+            self.window = window
+            self.controller = controller
+        }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        return try XCTUnwrap(window.flatMap { canvases($0).first })
+    }
+
+    private func display(_ canvas: MarkdownTableCanvasView) -> [Int] {
+        canvas.layoutIfNeeded()
+        for row in canvas.rowViewsForTesting { row.layer.displayIfNeeded() }
+        return canvas.rowViewsForTesting.map(\.draws)
+    }
+
+    private static let small = "| Host | State |\n| --- | --- |\n| one | ready after the migration |"
+
+    private func font(_ canvas: MarkdownTableCanvasView, _ text: String) throws -> UIFont {
+        let cell = try XCTUnwrap(canvas.cells.first { $0.string == text })
+        return try XCTUnwrap(cell.geometry.storage.attribute(.font, at: 0, effectiveRange: nil) as? UIFont)
+    }
+
+    func testALargerTextSizeLaysTheTableOutAgainAndRedrawsIt() throws {
+        let canvas = try hosted(Self.small)
+        let before = display(canvas)
+        let height = try XCTUnwrap(canvas.cells.last).frame.height
+        let size = try font(canvas, "one").pointSize
+        XCTAssertTrue(try hosted(Self.small, size: .accessibility3) === canvas, "the same view")
+        XCTAssertGreaterThan(try font(canvas, "one").pointSize, size)
+        XCTAssertGreaterThan(try XCTUnwrap(canvas.cells.last).frame.height, height)
+        XCTAssertTrue(zip(display(canvas), before).allSatisfy { $0 > $1 }, "every row is drawn again")
+    }
+
+    func testBoldTextLaysTheTableOutAgainAndRedrawsIt() throws {
+        let canvas = try hosted(Self.small)
+        let before = display(canvas)
+        XCTAssertFalse(try font(canvas, "one").fontDescriptor.symbolicTraits.contains(.traitBold))
+        _ = try hosted(Self.small, weight: .bold)
+        XCTAssertTrue(try font(canvas, "one").fontDescriptor.symbolicTraits.contains(.traitBold))
+        XCTAssertTrue(zip(display(canvas), before).allSatisfy { $0 > $1 }, "every row is drawn again")
+    }
+
+    func testIncreasedContrastAndDarkModeRedrawTheRows() throws {
+        let canvas = try hosted(Self.small)
+        let window = try XCTUnwrap(self.window)
+        var before = display(canvas)
+        window.traitOverrides.accessibilityContrast = .high
+        XCTAssertTrue(zip(display(canvas), before).allSatisfy { $0 > $1 }, "drawn again for contrast")
+        before = display(canvas)
+        window.traitOverrides.userInterfaceStyle = .dark
+        XCTAssertTrue(zip(display(canvas), before).allSatisfy { $0 > $1 }, "drawn again for dark mode")
+    }
+
+    /// A selection is of the text it was made in: a new table in the same view, or new
+    /// text in the same table, leaves nothing selected.
+    func testASelectionDoesNotOutliveItsText() throws {
+        let canvas = try hosted(Self.small)
+        let cell = try XCTUnwrap(canvas.cells.last)
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start, length: 5))
+        XCTAssertEqual(canvas.selectedText, "ready")
+        let grown = Self.small + "\n| two | waiting |"
+        XCTAssertTrue(try hosted(grown) === canvas)
+        XCTAssertEqual(canvas.selectedText, "", "an update of the same table")
+
+        let next = try XCTUnwrap(canvas.cells.last)
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: next.start, length: 7))
+        XCTAssertEqual(canvas.selectedText, "waiting")
+        XCTAssertTrue(try hosted("| Other | Table |\n| --- | --- |\n| x | waiting too |") === canvas)
+        XCTAssertEqual(canvas.selectedText, "", "another table in the same view")
+    }
+
+    /// Select All is not offered: it would cross cells. Look Up and Translate read the
+    /// selection through the text input, which gives the selected text.
+    func testSelectAllIsNotOfferedAndTheSelectionIsTheTextLookedUp() throws {
+        let canvas = try hosted(Self.small)
+        let cell = try XCTUnwrap(canvas.cells.last)
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: cell.start + 6, length: 5))
+        XCTAssertFalse(canvas.canPerformAction(#selector(UIResponderStandardEditActions.selectAll(_:)), withSender: nil))
+        XCTAssertTrue(canvas.canPerformAction(#selector(UIResponderStandardEditActions.copy(_:)), withSender: nil))
+        let range = try XCTUnwrap(canvas.selectedTextRange)
+        XCTAssertEqual(canvas.text(in: range), "after")
+        XCTAssertEqual(canvas.firstRect(for: range).width, try XCTUnwrap(cell.geometry.lineRects(
+            of: NSRange(location: 6, length: 5)).first).width, accuracy: 0.01)
     }
 }

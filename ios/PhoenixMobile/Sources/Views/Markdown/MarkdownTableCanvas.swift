@@ -157,12 +157,19 @@ final class MarkdownTableRowView: UIView {
         backgroundColor = .clear
         isUserInteractionEnabled = false
         contentMode = .redraw
-        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (view: Self, _) in view.setNeedsDisplay() }
+        // Colors are resolved as the row is drawn.
+        registerForTraitChanges([UITraitUserInterfaceStyle.self, UITraitAccessibilityContrast.self]) {
+            (view: Self, _) in view.setNeedsDisplay()
+        }
     }
+
+    /// How many times the row has been drawn, for tests.
+    private(set) var draws = 0
 
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
     override func draw(_ rect: CGRect) {
+        draws += 1
         guard let row, let context = UIGraphicsGetCurrentContext() else { return }
         if let fill = row.fill {
             fill.setFill()
@@ -265,7 +272,12 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
             return MarkdownTableCellText(cell, start: start, canvas: self)
         }
         document = self.cells.map(\.string).joined(separator: "\n") as NSString
-        if NSMaxRange(selection) > document.length { selection = NSRange(location: 0, length: 0) }
+        // A selection is of the text it was made in.
+        if selection.length > 0 || selection.location > 0 {
+            inputDelegate?.selectionWillChange(self)
+            selection = NSRange(location: 0, length: 0)
+            inputDelegate?.selectionDidChange(self)
+        }
         while rowViews.count < rows.count {
             let view = MarkdownTableRowView()
             insertSubview(view, at: rowViews.count)
@@ -335,6 +347,8 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
 
     /// How many views draw the rows, for tests.
     var rowViewCount: Int { rowViews.count }
+    /// The views that draw the rows, for tests.
+    var rowViewsForTesting: [MarkdownTableRowView] { rowViews }
     /// Where each badge is drawn, for tests.
     var badgeFrames: [CGRect] { badgeLabels.filter { !$0.isHidden }.map(\.frame) }
 
