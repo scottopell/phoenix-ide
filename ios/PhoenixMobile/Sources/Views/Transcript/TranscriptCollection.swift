@@ -265,6 +265,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
                 return AnyView(MeasuredRow(report: report) {
                     ContextualRow(context: context) { ToolRunRow(run: run, toolIndex: $0.toolIndex) }
                 })
+            case .agentTurn(let turn):
+                return AnyView(MeasuredRow(report: report) {
+                    ContextualRow(context: context) { AgentTurnRow(turn: turn, toolIndex: $0.toolIndex) }
+                })
             case nil:
                 return nil
             }

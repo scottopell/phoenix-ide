@@ -30,6 +30,7 @@ enum TranscriptUnit: Identifiable {
         switch self {
         case .message(let message): [message]
         case .toolRun(let run): run.messages
+        case .agentTurn(let turn): [turn.agent] + turn.calls.compactMap { turn.results[$0.id] }
         }
     }
 
