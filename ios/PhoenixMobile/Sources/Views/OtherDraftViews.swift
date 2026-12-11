@@ -1,11 +1,14 @@
 import SwiftUI
 
-/// The other unsent drafts of a ProductConversation, read-only (REQ-IOS-026): above a
-/// row's composer, and in Product History where no composer is shown.
+/// The other unsent drafts of a ProductConversation, read-only, and the queued sends of
+/// its other rows (REQ-IOS-026): above a row's composer, and in Product History where no
+/// composer is shown.
 struct OtherDrafts: View {
     /// `ComposerDraft.others`, read by the view that shows them when it appears: which
     /// rows hold drafts changes only by this app's own actions.
     let drafts: [ComposerDraft]
+    /// `AppModel.otherQueuedRows`, read with the drafts.
+    var queued = AppModel.QueuedRows()
     /// Above a composer the blocks scroll within this height; in History they do not.
     var maxHeight: CGFloat?
     /// While the keyboard is up each block is its one-line summary, opened by a tap: the
@@ -13,8 +16,47 @@ struct OtherDrafts: View {
     var collapsed = false
     @State private var opened: Set<String> = []
 
+    /// One thing shown: a draft, a queued send, or rows whose queue cannot be read.
+    enum Item: Identifiable {
+        case draft(ComposerDraft)
+        case entry(ConversationSession, OutboxEntry)
+        case unreadable(Int)
+
+        var id: String {
+            switch self {
+            case .draft(let draft): "draft:" + draft.rowId
+            case .entry(_, let entry): "entry:" + entry.localId
+            case .unreadable: "unreadable"
+            }
+        }
+
+        var summary: String {
+            switch self {
+            case .draft(let draft): ReadOnlyDraftBlock.summary(draft)
+            case .entry(_, let entry): QueuedEntryBlock.summary(entry)
+            case .unreadable(let rows): OtherDrafts.unreadable(rows)
+            }
+        }
+    }
+
+    static func unreadable(_ rows: Int) -> String {
+        rows == 1 ? "The queue of another transcript cannot be read" : "The queues of \(rows) other transcripts cannot be read"
+    }
+
+    private var items: [Item] { Self.items(drafts: drafts, queued: queued) }
+
+    static func items(drafts: [ComposerDraft], queued: AppModel.QueuedRows) -> [Item] {
+        let shownDrafts = drafts.filter { !$0.stored.isEmpty }
+        // An entry made from a submission the draft's block shows is shown there, once.
+        let submitted = Set(shownDrafts.compactMap { $0.submission?.local_id })
+        let entries = queued.sessions.flatMap { session in
+            session.outbox.visibleEntries.filter { !submitted.contains($0.localId) }.map { Item.entry(session, $0) }
+        }
+        return shownDrafts.map(Item.draft) + entries + (queued.unreadable.isEmpty ? [] : [.unreadable(queued.unreadable.count)])
+    }
+
     var body: some View {
-        let shown = drafts.filter { !$0.stored.isEmpty }
+        let shown = items
         if !shown.isEmpty {
             if collapsed, opened.isEmpty {
                 // Summary rows only: as tall as they are, never more.
@@ -34,14 +76,14 @@ struct OtherDrafts: View {
         }
     }
 
-    private func blocks(_ shown: [ComposerDraft]) -> some View {
+    private func blocks(_ shown: [Item]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            ForEach(shown, id: \.rowId) { draft in
-                if collapsed, !opened.contains(draft.rowId) {
-                    Button { opened.insert(draft.rowId) } label: {
+            ForEach(shown) { item in
+                if collapsed, !opened.contains(item.id) {
+                    Button { opened.insert(item.id) } label: {
                         HStack(spacing: 6) {
                             Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                            Text(ReadOnlyDraftBlock.summary(draft)).font(.caption.weight(.semibold)).lineLimit(1)
+                            Text(item.summary).font(.caption.weight(.semibold)).lineLimit(1)
                             Spacer(minLength: 0)
                         }
                         .foregroundStyle(.secondary)
@@ -49,10 +91,18 @@ struct OtherDrafts: View {
                         .contentShape(Rectangle())
                     }
                     .buttonStyle(.plain)
-                    .accessibilityHint("Shows the draft")
+                    .accessibilityHint("Shows it")
                     .accessibilityIdentifier("otherDraft.summary")
                 } else {
-                    ReadOnlyDraftBlock(draft: draft)
+                    switch item {
+                    case .draft(let draft): ReadOnlyDraftBlock(draft: draft)
+                    case .entry(let session, let entry): QueuedEntryBlock(entry: entry, session: session)
+                    case .unreadable(let rows):
+                        Label(Self.unreadable(rows), systemImage: "exclamationmark.triangle")
+                            .font(.caption)
+                            .foregroundStyle(.orange)
+                            .accessibilityIdentifier("otherDraft.unreadable")
+                    }
                 }
             }
         }
@@ -61,6 +111,68 @@ struct OtherDrafts: View {
         // Each time the keyboard comes up, every block is its summary again.
         .onChange(of: collapsed) { _, collapsed in if collapsed { opened = [] } }
     }
+}
+
+/// A send queued on another row of the conversation: its text, images and state, with
+/// Copy text, and Retry and Discard when it failed, as the row's own queue offers them.
+struct QueuedEntryBlock: View {
+    let entry: OutboxEntry
+    let session: ConversationSession
+    @State private var shownImage: Int?
+
+    /// "Queued message · failed".
+    static func summary(_ entry: OutboxEntry) -> String {
+        var parts = ["Queued message"]
+        if !entry.images.isEmpty { parts.append(entry.images.count == 1 ? "1 image" : "\(entry.images.count) images") }
+        switch entry.status {
+        case .failed, .recoverableInconsistency: parts.append("failed")
+        case .steeringQueued: parts.append("after the current turn")
+        default: parts.append(entry.acceptedByServer ? "sent" : "waiting")
+        }
+        return parts.joined(separator: " · ")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Text(Self.summary(entry))
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.secondary)
+            OutboxEntryView(entry: entry, session: session)
+            if !entry.images.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 6) {
+                        ForEach(Array(entry.images.enumerated()), id: \.offset) { index, image in
+                            Button { shownImage = index } label: {
+                                Base64ImageView(base64: image.data)
+                                    .frame(height: 56)
+                                    .clipShape(RoundedRectangle(cornerRadius: 6))
+                            }
+                            .buttonStyle(.plain)
+                            .accessibilityLabel(entry.images.count > 1 ? "Image \(index + 1) of \(entry.images.count)" : "Image")
+                            .accessibilityHint("Opens it full screen, to view or share")
+                        }
+                    }
+                }
+                .fullScreenCover(item: Binding(
+                    get: { shownImage.map { ShownIndex(id: $0) } }, set: { shownImage = $0?.id })) { shown in
+                    DraftImageViewer(image: entry.images[shown.id]) { shownImage = nil }
+                }
+            }
+            Button("Copy text") { Clipboard.pasteboard.string = entry.text }
+                .font(.caption)
+                .buttonStyle(.borderless)
+                .frame(minHeight: 44)
+                .disabled(entry.text.isEmpty)
+                .accessibilityIdentifier("otherDraft.entryCopy")
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("otherDraft.entry")
+    }
+
+    private struct ShownIndex: Identifiable { let id: Int }
 }
 
 /// One unsent draft of another row: its text, notes, images and a submission being
@@ -165,7 +277,7 @@ struct ReadOnlyDraftBlock: View {
 }
 
 /// A draft's image filling the screen, with Share and Done.
-private struct DraftImageViewer: View {
+struct DraftImageViewer: View {
     let image: ImagePayload
     let close: () -> Void
     /// Decoded away from the main thread, for Share.

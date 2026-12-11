@@ -617,6 +617,36 @@ final class AppModel {
     /// REQ-IOS-026: while online, each row whose draft has content and no server relation
     /// is looked up by its row id, never Ember's. A failure or not-found changes nothing,
     /// and a result from an earlier sign-in or cleared cache is ignored.
+    /// The queued sends of a ProductConversation's other known rows (REQ-IOS-026): rows of
+    /// its list entry, its cached History, and its drafts. A row with visible entries is
+    /// given by its session, which retries and discards them as its own composer would.
+    struct QueuedRows {
+        var sessions: [ConversationSession] = []
+        /// Rows whose stored queue cannot be read.
+        var unreadable: [String] = []
+    }
+
+    func otherQueuedRows(of productConversationId: String, excluding rowId: String?) -> QueuedRows {
+        var rows = Set(listStore.transcriptRowIds(forAggregateId: productConversationId))
+        rows.formUnion(cachedProductHistory(productConversationId: productConversationId)?
+            .snapshot.segments.map(\.transcript_row_id) ?? [])
+        rows.formUnion(ComposerDraft.others(in: productConversationId, excluding: nil).map(\.rowId))
+        if let rowId { rows.remove(rowId) }
+        var queued = QueuedRows()
+        for row in rows.sorted() {
+            if let open = sessions[row] {
+                if !open.outbox.visibleEntries.isEmpty { queued.sessions.append(open) }
+                continue
+            }
+            switch Outbox.storedContents(conversationId: row) {
+            case .hasVisibleEntries: if let session = session(for: row) { queued.sessions.append(session) }
+            case .inaccessible: queued.unreadable.append(row)
+            case .empty: break
+            }
+        }
+        return queued
+    }
+
     func lookUpDraftRelations() {
         guard let api, connectivity.isOnline, draftLookupTask == nil else { return }
         let coordinator = coordinatorConversationId

@@ -21,6 +21,7 @@ struct ConversationView: View {
     /// The ProductConversation's other unsent drafts, read when the conversation opens and
     /// when its draft's relation becomes known.
     @State private var otherDrafts: [ComposerDraft] = []
+    @State private var otherQueued = AppModel.QueuedRows()
     @State private var keyboardShown = false
     @AccessibilityFocusState private var chipFocused: Bool
 
@@ -198,16 +199,16 @@ struct ConversationView: View {
                     .padding(.horizontal, 12)
                     .background(.bar)
                 }
-                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
+                OtherDrafts(drafts: otherDrafts, queued: otherQueued, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
                 ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
             }
         }
     }
 
     private func readOtherDrafts() {
-        otherDrafts = session.draft.relation.map {
-            ComposerDraft.others(in: $0.product_conversation_id, excluding: session.conversationId)
-        } ?? []
+        let product = session.draft.relation?.product_conversation_id
+        otherDrafts = product.map { ComposerDraft.others(in: $0, excluding: session.conversationId) } ?? []
+        otherQueued = product.map { model.otherQueuedRows(of: $0, excluding: session.conversationId) } ?? AppModel.QueuedRows()
     }
 
     private func advanceRead() {
