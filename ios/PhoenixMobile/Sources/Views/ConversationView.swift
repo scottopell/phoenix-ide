@@ -18,6 +18,9 @@ struct ConversationView: View {
     /// has focus.
     @State private var emphasized: Set<Int> = []
     @State private var composerFocus = false
+    /// The ProductConversation's other unsent drafts, read when the conversation opens and
+    /// when its draft's relation becomes known.
+    @State private var otherDrafts: [ComposerDraft] = []
     @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
@@ -47,12 +50,14 @@ struct ConversationView: View {
             Text(session.lastErrorToast ?? "")
         }
         .onAppear {
+            readOtherDrafts()
             session.start()
             // REQ-IOS-026: whenever a conversation opens, drafts with no relation are looked up.
             model.lookUpDraftRelations()
             readCursor.appeared()
             advanceRead()
         }
+        .onChange(of: session.draft.relation) { readOtherDrafts() }
         .onDisappear {
             readCursor.disappeared()
             session.closeView()
@@ -184,13 +189,16 @@ struct ConversationView: View {
                     .padding(.horizontal, 12)
                     .background(.bar)
                 }
-                if let productConversationId = session.draft.relation?.product_conversation_id {
-                    OtherDrafts(productConversationId: productConversationId, excluding: session.conversationId,
-                                maxHeight: availableHeight * 0.3)
-                }
+                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3)
                 ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
             }
         }
+    }
+
+    private func readOtherDrafts() {
+        otherDrafts = session.draft.relation.map {
+            ComposerDraft.others(in: $0.product_conversation_id, excluding: session.conversationId)
+        } ?? []
     }
 
     private func advanceRead() {

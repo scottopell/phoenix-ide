@@ -3,33 +3,27 @@ import SwiftUI
 /// The other unsent drafts of a ProductConversation, read-only (REQ-IOS-026): above a
 /// row's composer, and in Product History where no composer is shown.
 struct OtherDrafts: View {
-    let productConversationId: String
-    /// The row whose own composer is shown, which is not repeated here.
-    var excluding: String?
+    /// `ComposerDraft.others`, read by the view that shows them when it appears: which
+    /// rows hold drafts changes only by this app's own actions.
+    let drafts: [ComposerDraft]
     /// Above a composer the blocks scroll within this height; in History they do not.
     var maxHeight: CGFloat?
 
-    /// Read when shown: which rows hold drafts changes only by this app's own actions.
-    @State private var drafts: [ComposerDraft] = []
-
     var body: some View {
         let shown = drafts.filter { !$0.stored.isEmpty }
-        Group {
-            if !shown.isEmpty {
-                if let maxHeight {
-                    // As tall as the blocks, up to the limit; beyond it they scroll.
-                    ViewThatFits(in: .vertical) {
-                        blocks(shown)
-                        ScrollView { blocks(shown) }
-                    }
-                    .frame(maxHeight: maxHeight)
-                    .background(.bar)
-                } else {
+        if !shown.isEmpty {
+            if let maxHeight {
+                // As tall as the blocks, up to the limit; beyond it they scroll.
+                ViewThatFits(in: .vertical) {
                     blocks(shown)
+                    ScrollView { blocks(shown) }
                 }
+                .frame(maxHeight: maxHeight)
+                .background(.bar)
+            } else {
+                blocks(shown)
             }
         }
-        .onAppear { drafts = ComposerDraft.others(in: productConversationId, excluding: excluding) }
     }
 
     private func blocks(_ shown: [ComposerDraft]) -> some View {

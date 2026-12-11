@@ -546,6 +546,8 @@ private struct ProductHistoryView: View {
     @State private var onlineRefreshSucceeded = false
     /// What the reader opened in the history's rows.
     @State private var rowState = TranscriptRowState()
+    /// The conversation's unsent drafts, read when the history is shown.
+    @State private var otherDrafts: [ComposerDraft] = []
 
     var body: some View {
         VStack(spacing: 0) {
@@ -570,7 +572,7 @@ private struct ProductHistoryView: View {
             }
             Group {
                 if let cached {
-                    OtherDrafts(productConversationId: productConversationId, maxHeight: 240)
+                    OtherDrafts(drafts: otherDrafts, maxHeight: 240)
                     List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in
@@ -604,6 +606,7 @@ private struct ProductHistoryView: View {
             if cached == nil {
                 cached = model.shownCachedProductHistory(productConversationId: productConversationId)
             }
+            otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
             error = nil
             if !model.connectivity.isOnline {
                 onlineRefreshSucceeded = false

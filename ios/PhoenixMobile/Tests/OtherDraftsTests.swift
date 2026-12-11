@@ -99,7 +99,7 @@ final class OtherDraftsTests: XCTestCase {
         // walked as an assistive client reads them: if they had no height, nothing is found.
         let host = UIHostingController(rootView: VStack(spacing: 0) {
             Color.clear
-            OtherDrafts(productConversationId: "P", excluding: "A", maxHeight: 600)
+            OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"), maxHeight: 600)
             Color.gray.frame(height: 44)
         }
         .environment(TranscriptRowState()))
