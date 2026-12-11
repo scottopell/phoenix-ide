@@ -16,7 +16,11 @@ struct OtherDrafts: View {
     var body: some View {
         let shown = drafts.filter { !$0.stored.isEmpty }
         if !shown.isEmpty {
-            if let maxHeight {
+            if collapsed, opened.isEmpty {
+                // Summary rows only: as tall as they are, never more.
+                blocks(shown)
+                    .background(.bar)
+            } else if let maxHeight {
                 // As tall as the blocks, up to the limit; beyond it they scroll.
                 ViewThatFits(in: .vertical) {
                     blocks(shown)

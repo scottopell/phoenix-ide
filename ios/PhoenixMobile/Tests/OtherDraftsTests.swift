@@ -182,7 +182,7 @@ final class OtherDraftsTests: XCTestCase {
         let host = UIHostingController(rootView: VStack(spacing: 0) {
             Color.clear
             OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"), maxHeight: 600, collapsed: true)
-            Color.gray.frame(height: 44)
+            Text("composer").frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("composer")
         }
         .environment(TranscriptRowState()))
         window.rootViewController = host
@@ -193,6 +193,11 @@ final class OtherDraftsTests: XCTestCase {
         let summary = try XCTUnwrap(found.first { $0.identifier == "otherDraft.summary" }, found.map(\.label).description)
         XCTAssertEqual(summary.label, "Unsent draft · 1 image")
         XCTAssertFalse(found.map(\.label).contains("an earlier transcript's draft"), "only the summary")
+        // It takes its summary row's height and no more: the composer follows it at once.
+        let composer = try XCTUnwrap(found.first { $0.identifier == "composer" })
+        let gap = composer.object.accessibilityFrame.minY - summary.object.accessibilityFrame.minY
+        XCTAssertGreaterThan(gap, 30, "the summary has height")
+        XCTAssertLessThan(gap, 70, "a summary row and its padding, not the draft's height: \(gap)")
         XCTAssertTrue(summary.object.accessibilityActivate())
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         found = elements(host.view)
