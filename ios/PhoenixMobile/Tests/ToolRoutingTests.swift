@@ -5,55 +5,59 @@ import XCTest
 /// Every tool the server installs reaches its renderer or a known family's card, so
 /// none falls through to the card marked for tools this app does not know.
 final class ToolRoutingTests: XCTestCase {
-    /// The catalog of task 04007: each tool the server installs, by family.
-    private let catalog: [String] = [
-        "bash", "think", "patch", "read_file",
-        "tmux", "tmux_run", "terminal_last_command", "terminal_command_history",
-        "search", "keyword_search", "tool_search",
-        "read_image", "browser_take_screenshot",
-        "browser_navigate", "browser_click", "browser_type", "browser_key_press", "browser_resize",
-        "browser_wait_for_selector", "browser_eval", "browser_recent_console_logs",
-        "browser_clear_console_logs", "browser_snapshot",
-        "browser_profile",
-        "spawn_agents", "continue_subagent", "submit_result", "submit_partial", "submit_error",
-        "ask_user_question", "post_user_question", "list_user_questions", "withdraw_user_question",
-        "answer_conversation_question",
-        "present_svg",
-        "propose_task", "skill",
-        "create_conversation", "read_conversation", "continue_conversation", "close_conversation",
-        "rename_conversation", "send_conversation_message", "search_conversations", "watch_conversation",
-        "unwatch_conversation", "list_watched_conversations", "read_event_evidence", "resolve_reference",
-        "read_authority", "previous_transcripts", "query_database", "work_scope_load", "prepare_goal",
-        "read_goal", "reminders", "tracking", "read_automatic_continuation", "slack_gateway_reply",
-    ]
-
-    func testEveryCataloguedToolHasItsLine() {
-        for name in catalog {
-            XCTAssertNotEqual(ToolRenderer(toolName: name), .generic, "\(name) is drawn as a tool this app does not know")
-        }
-        XCTAssertEqual(Set(catalog).count, catalog.count, "each tool once")
-    }
-
-    /// The tools the server names in its source, as `fn name(&self) -> &str { "..." }`,
-    /// are each in the table: a tool added there fails this test until it has its line.
-    /// Names given by a constant or a match are in the catalog above.
-    func testEveryToolTheServerNamesHasItsLine() throws {
+    /// The tools the server installs, read from its Rust sources: every string a tool's
+    /// `fn name(&self)` can return, as a literal, a `match` arm or a constant.
+    private func serverToolNames() throws -> Set<String> {
         let repo = URL(fileURLWithPath: #filePath)
             .deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().deletingLastPathComponent()
         let crates = repo.appendingPathComponent("crates")
-        let pattern = try NSRegularExpression(pattern: #"fn name\(&self\) -> &(?:'static )?str \{\s*"([a-z_]+)""#)
-        var names = Set<String>()
+        let constant = try NSRegularExpression(pattern: #"const\s+([A-Z_]+)\s*:\s*&(?:'static\s+)?str\s*=\s*"([a-z_]+)""#)
+        let name = try NSRegularExpression(pattern: #"fn name\(&self\) -> &(?:'static )?str \{"#)
+        let literal = try NSRegularExpression(pattern: #""([a-z_]+)""#)
+        let identifier = try NSRegularExpression(pattern: #"\b([A-Z][A-Z_]+)\b"#)
+        var constants: [String: String] = [:]
+        var bodies: [String] = []
         let files = try XCTUnwrap(FileManager.default.enumerator(at: crates, includingPropertiesForKeys: nil))
         for case let file as URL in files where file.pathExtension == "rs" && file.path.contains("/src/") {
-            let text = try String(contentsOf: file, encoding: .utf8)
-            for match in pattern.matches(in: text, range: NSRange(text.startIndex..., in: text)) {
-                if let range = Range(match.range(at: 1), in: text) { names.insert(String(text[range])) }
+            let text = try String(contentsOf: file, encoding: .utf8) as NSString
+            for match in constant.matches(in: text as String, range: NSRange(location: 0, length: text.length)) {
+                constants[text.substring(with: match.range(at: 1))] = text.substring(with: match.range(at: 2))
+            }
+            for match in name.matches(in: text as String, range: NSRange(location: 0, length: text.length)) {
+                // The body, to its closing brace.
+                var depth = 1, end = NSMaxRange(match.range)
+                while depth > 0, end < text.length {
+                    let unit = text.character(at: end)
+                    if unit == 0x7B { depth += 1 } else if unit == 0x7D { depth -= 1 }
+                    end += 1
+                }
+                bodies.append(text.substring(with: NSRange(location: NSMaxRange(match.range), length: end - NSMaxRange(match.range))))
             }
         }
-        XCTAssertGreaterThan(names.count, 40, "the server's source was read")
+        var names = Set<String>()
+        for body in bodies {
+            let range = NSRange(location: 0, length: (body as NSString).length)
+            for match in literal.matches(in: body, range: range) { names.insert((body as NSString).substring(with: match.range(at: 1))) }
+            for match in identifier.matches(in: body, range: range) {
+                if let value = constants[(body as NSString).substring(with: match.range(at: 1))] { names.insert(value) }
+            }
+        }
+        return names
+    }
+
+    /// The table is the server's tools, no more and no less: a tool the server adds, renames
+    /// or drops fails this test until the table follows. An MCP tool's name is its server's
+    /// and is not in the source; it is drawn as a tool this app does not know.
+    func testTheTableIsTheServersTools() throws {
+        let names = try serverToolNames()
+        XCTAssertGreaterThan(names.count, 50, "the server's source was read")
         let listed = Set(ToolRenderer.table.map(\.key))
-        XCTAssertEqual(names.subtracting(listed).sorted(), [], "tools the server names without a line in ToolRenderer.table")
+        XCTAssertEqual(names.subtracting(listed).sorted(), [], "tools the server installs without a line in ToolRenderer.table")
+        XCTAssertEqual(listed.subtracting(names).sorted(), [], "lines in ToolRenderer.table for tools the server does not install")
+        for tool in names {
+            XCTAssertNotEqual(ToolRenderer(toolName: tool), .generic, "\(tool) is drawn as a tool this app does not know")
+        }
     }
 
     func testAToolThisAppDoesNotKnowIsMarked() {
