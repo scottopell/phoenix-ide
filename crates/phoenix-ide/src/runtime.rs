@@ -729,6 +729,12 @@ pub struct RuntimeManager {
     /// Set once at startup when an owner password is configured; outbound
     /// federation refuses while it is empty.
     federation: std::sync::OnceLock<crate::api::federation::FederationEnabled>,
+    /// Operator-activated Coordinator extensions, fixed at construction so no
+    /// runtime can be materialized before they are in place.
+    coordinator_extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
+    /// Test observation of each Coordinator executor build: (transcript id, extensions bound).
+    #[cfg(test)]
+    pub(crate) coordinator_extension_bindings: std::sync::Mutex<Vec<(String, bool)>>,
     llm_registry: Arc<ModelRegistry>,
     message_retriever: Arc<dyn crate::db::MessageRetriever>,
     platform: PlatformCapability,
@@ -2617,6 +2623,27 @@ impl RuntimeManager {
         self.federation.get().copied()
     }
 
+    /// The prompt section for a Coordinator identity's active extensions.
+    pub(crate) fn append_coordinator_extension_prompt(
+        &self,
+        identity: &phoenix_core::domain::product_conversation::ProductConversationId,
+        prompt: &mut String,
+    ) {
+        if let Some(extensions) = self.coordinator_extensions_for(identity) {
+            prompt.push_str("\n\n");
+            prompt.push_str(&extensions.policy().prompt_block());
+        }
+    }
+
+    /// The extension binding for a Coordinator product identity, if the
+    /// operator activated anything for it.
+    pub(crate) fn coordinator_extensions_for(
+        &self,
+        identity: &phoenix_core::domain::product_conversation::ProductConversationId,
+    ) -> Option<crate::coordinator_extensions::CoordinatorExtensions> {
+        self.coordinator_extensions.bind(identity)
+    }
+
     pub(crate) fn live_materialized_handle_count(&self) -> Option<u64> {
         self.runtimes
             .try_read()
@@ -2661,7 +2688,6 @@ impl RuntimeManager {
         )
     }
 
-    #[allow(clippy::too_many_lines)]
     pub fn new_with_message_retriever_and_runtime_env(
         db: Database,
         llm_registry: Arc<ModelRegistry>,
@@ -2670,6 +2696,32 @@ impl RuntimeManager {
         mcp_manager: Arc<crate::tools::mcp::McpClientManager>,
         credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
         runtime_env: &phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
+    ) -> Self {
+        Self::new_with_coordinator_extensions(
+            db,
+            llm_registry,
+            message_retriever,
+            platform,
+            mcp_manager,
+            credential_helper,
+            runtime_env,
+            crate::coordinator_extensions::ExtensionRuntime::new(
+                crate::coordinator_extensions::ExtensionSnapshot::empty(),
+            ),
+        )
+    }
+
+    /// Construct with the operator's Coordinator extensions already in place.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn new_with_coordinator_extensions(
+        db: Database,
+        llm_registry: Arc<ModelRegistry>,
+        message_retriever: Arc<dyn crate::db::MessageRetriever>,
+        platform: PlatformCapability,
+        mcp_manager: Arc<crate::tools::mcp::McpClientManager>,
+        credential_helper: Option<Arc<phoenix_llm::CredentialHelper>>,
+        runtime_env: &phoenix_core::runtime_env::PhoenixRuntimeEnvironment,
+        coordinator_extensions: Arc<crate::coordinator_extensions::ExtensionRuntime>,
     ) -> Self {
         let (spawn_tx, spawn_rx) = mpsc::channel(32);
         let (cancel_tx, cancel_rx) = mpsc::channel(32);
@@ -2707,6 +2759,9 @@ impl RuntimeManager {
         Self {
             db,
             federation: std::sync::OnceLock::new(),
+            coordinator_extensions,
+            #[cfg(test)]
+            coordinator_extension_bindings: std::sync::Mutex::new(Vec::new()),
             llm_registry,
             message_retriever,
             platform,
@@ -5761,6 +5816,36 @@ impl RuntimeManager {
         }
     }
 
+    /// The Coordinator's tool executor: the native registry, its authenticated
+    /// skill catalog, and any extensions the operator activated for this
+    /// Coordinator's stable product identity.
+    pub(crate) async fn coordinator_tool_executor(
+        self: &Arc<Self>,
+        conv: &crate::db::Conversation,
+        agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
+    ) -> Result<ToolRegistryExecutor, String> {
+        let coordinator_catalog = crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
+            crate::skills::builtin::default_extract_dir().as_deref(),
+        );
+        let coordinator_extensions = self.coordinator_extensions_for(&conv.product_conversation_id);
+        #[cfg(test)]
+        self.coordinator_extension_bindings
+            .lock()
+            .unwrap()
+            .push((conv.id.clone(), coordinator_extensions.is_some()));
+        let registry = self
+            .coordinator_tool_registry(&conv.id, coordinator_catalog.clone())
+            .await?
+            .with_external_skills(
+                coordinator_extensions
+                    .as_ref()
+                    .and_then(|ext| ext.policy().skills().cloned()),
+            );
+        Ok(ToolRegistryExecutor::builtin_only(registry, agent_catalog)
+            .with_coordinator_skill_catalog(coordinator_catalog)
+            .with_coordinator_extensions(coordinator_extensions))
+    }
+
     pub(crate) async fn coordinator_tool_registry(
         self: &Arc<Self>,
         conversation_id: &str,
@@ -6800,16 +6885,8 @@ impl RuntimeManager {
             }
         } else {
             if is_coordinator {
-                let coordinator_catalog =
-                    crate::skills::AuthenticatedCoordinatorSkillCatalog::discover(
-                        crate::skills::builtin::default_extract_dir().as_deref(),
-                    );
-                ToolRegistryExecutor::builtin_only(
-                    self.coordinator_tool_registry(conversation_id, coordinator_catalog.clone())
-                        .await?,
-                    agent_catalog.clone(),
-                )
-                .with_coordinator_skill_catalog(coordinator_catalog)
+                self.coordinator_tool_executor(&conv, agent_catalog.clone())
+                    .await?
             } else {
                 let global_read = crate::api::global_read::GlobalReadService::new(
                     self.db.clone(),

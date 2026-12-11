@@ -134,6 +134,7 @@ final class ComposerDraft {
     static func retireAll() {
         for draft in live.values { draft.retire() }
         live = [:]
+        supplied = [:]
         standIns = []
     }
 
@@ -153,15 +154,20 @@ final class ComposerDraft {
         if let draft = live[key] { return draft }
         let draft = ComposerDraft(rowId: rowId)
         live[key] = draft
-        // A draft starts with the relation already known for its row (ios_draft.allium).
-        // Not a change to which drafts belong where: the row had no draft until now.
-        if draft.stored.relation == nil, let known = knownRelation(rowId) { draft.change { $0.relation = known } }
+        // A draft starts with the relation already known for its row (ios_draft.allium):
+        // the newest a response supplied in this process, else the list's. Not a change to
+        // which drafts belong where: the row had no draft until now.
+        if draft.stored.relation == nil, let known = supplied[key] ?? knownRelation(rowId) { draft.change { $0.relation = known } }
         return draft
     }
 
     /// The relation the server has supplied for a row, as far as the app knows it: set
     /// by the app model from its list.
     static var knownRelation: (String) -> DraftRelation? = { _ in nil }
+
+    /// The newest relation each response supplied, by row, whether or not the row had a
+    /// draft then: a draft made later starts with it. Kept in memory only.
+    private static var supplied: [String: DraftRelation] = [:]
 
     /// Rows whose stored draft an in-memory one stands in for, for the rest of the process.
     private static var standIns: Set<String> = []
@@ -221,6 +227,12 @@ final class ComposerDraft {
         _ placed: [String: String], source: DraftRelation.Source, onlyWhereMissing: Bool = false
     ) {
         guard !placed.isEmpty else { return }
+        for (rowId, identity) in placed {
+            let key = DiskStore.baseDirectory.path + "\n" + rowId
+            // A cached response fills what is missing, and replaces nothing newer.
+            if onlyWhereMissing, supplied[key] != nil { continue }
+            supplied[key] = DraftRelation(product_conversation_id: identity, source: source)
+        }
         let prefix = fileName(rowId: "")
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
         // An open draft keeps it in memory while it is empty, and so has it once it is not.

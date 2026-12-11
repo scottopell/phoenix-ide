@@ -311,9 +311,31 @@ extension EnvironmentValues {
 }
 
 /// A text view that only shows, selects and copies plain text.
-final class MarkdownTextView: UITextView {
+final class MarkdownTextView: UITextView, MarkdownJumpTarget {
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
+
+    /// The block it draws: its message, its index, and whether it draws only the start.
+    var block: (messageID: String, index: Int, isStart: Bool)?
+    /// A passage to bring into view at the next layout in a window.
+    private var revealing: (jump: MarkdownJump, range: NSRange, claim: () -> Bool)?
+
+    private func draws(_ jump: MarkdownJump) -> Bool {
+        block?.messageID == jump.messageID && block?.index == jump.blockIndex
+    }
+
+    func accept(_ jump: MarkdownJump, claim: @escaping () -> Bool) -> Bool {
+        guard let block, draws(jump) else { return false }
+        let length = textStorage.length
+        if block.isStart, NSMaxRange(jump.range) > length {
+            // Past what the transcript draws of the block: its Show all sheet has it.
+            if claim() { MarkdownShowAllRequest.shared.jump = jump }
+        } else {
+            revealing = (jump, NSIntersectionRange(jump.range, NSRange(location: 0, length: length)), claim)
+            setNeedsLayout()
+        }
+        return true
+    }
 
     /// Annotated passages, drawn highlighted behind the text; the text and a held
     /// selection stay as they are.
@@ -351,6 +373,13 @@ final class MarkdownTextView: UITextView {
         super.layoutSubviews()
         drawHighlights()
         drawBadges()
+        if let pending = revealing, window != nil, bounds.width > 0 {
+            revealing = nil
+            // Drawn since for another block, as a reused cell is: not this one's to reveal.
+            if draws(pending.jump) {
+                if pending.claim() { reveal(pending.range) }
+            }
+        }
     }
 
     private func drawHighlights() {
@@ -517,6 +546,7 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.markdownEmphasized) private var emphasized
     @Environment(\.markdownJump) private var jump
+    @Environment(\.markdownJumpTargets) private var jumpTargets
     @Environment(\.markdownAddNote) private var addNote
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
@@ -577,17 +607,11 @@ struct SelectableTextBlock: UIViewRepresentable {
         view.highlighted = shown(drawn)
         view.emphasized = shown(drawn.filter { emphasized.contains($0.number) })
         view.emphasizedNumbers = emphasized
-        if let jump, !MarkdownJump.isHandled(jump), jump.messageID == messageID,
-           let index = text.blockIndex, jump.blockIndex == Int(index) {
+        view.block = text.blockIndex.map { (messageID, Int($0), whole != nil) }
+        if let jumpTargets, let block = view.block {
+            jumpTargets.register(view, messageID: block.messageID, blockIndex: block.index)
+        } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump, claim: { true }) {
             MarkdownJump.handled(jump)
-            if whole != nil, NSMaxRange(jump.range) > length {
-                // Past what the transcript draws of the block: its Show all sheet has it.
-                MarkdownShowAllRequest.shared.jump = jump
-            } else {
-                let range = NSIntersectionRange(jump.range, NSRange(location: 0, length: length))
-                // After the transcript has brought the message's row in.
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) { [weak view] in view?.reveal(range) }
-            }
         }
         if assigns { view.setNeedsLayout() }
         let isHeading: Bool

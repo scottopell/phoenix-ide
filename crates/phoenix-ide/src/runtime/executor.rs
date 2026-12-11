@@ -12374,6 +12374,10 @@ where
             )
         };
         if is_coordinator {
+            if let Some(block) = tool_executor.coordinator_extension_prompt() {
+                system_prompt.push_str("\n\n");
+                system_prompt.push_str(&block);
+            }
             let home = self.storage.coordinator_home_scope().await;
             let capture = || {
                 crate::coordinator_home::PlaybookSnapshot::capture(

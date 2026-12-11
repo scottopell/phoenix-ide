@@ -178,6 +178,7 @@ struct MarkdownShowAllButton: View {
                 NavigationStack {
                     SelectableTextBlock(text: text, role: role, sizing: .scrolls)
                         .environment(\.markdownJump, jump)
+                        .environment(\.markdownJumpTargets, nil)
                         // A note is written in the dock, below this sheet.
                         .environment(\.markdownAddNote, addNote.map { add in
                             { selection in

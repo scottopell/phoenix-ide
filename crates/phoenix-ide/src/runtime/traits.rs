@@ -871,6 +871,12 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    /// The prompt section describing operator-activated Coordinator
+    /// extensions; `None` when none are active.
+    fn coordinator_extension_prompt(&self) -> Option<String> {
+        None
+    }
+
     /// Replace the tool set (e.g., Explore -> Work mode transition).
     /// Default is a no-op for test doubles that don't need dynamic swapping.
     fn upgrade_to_work_mode(&self) {
@@ -1833,6 +1839,10 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
         &self,
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         (**self).coordinator_skill_catalog()
+    }
+
+    fn coordinator_extension_prompt(&self) -> Option<String> {
+        (**self).coordinator_extension_prompt()
     }
 }
 
@@ -3564,6 +3574,10 @@ pub struct ToolRegistryExecutor {
     writing_tools: Option<WritingConversationTools>,
     host_bound_tools: Vec<Arc<dyn crate::tools::Tool>>,
     coordinator_skill_catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
+    /// Operator-activated extensions for the Coordinator identity this
+    /// executor serves. Distinct from `mcp_manager` so it cannot be confused
+    /// with the ordinary conversation connection pool.
+    coordinator_extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
 }
 
 impl ToolRegistryExecutor {
@@ -3581,6 +3595,7 @@ impl ToolRegistryExecutor {
             writing_tools: None,
             host_bound_tools: Vec::new(),
             coordinator_skill_catalog: None,
+            coordinator_extensions: None,
         }
     }
 
@@ -3599,6 +3614,7 @@ impl ToolRegistryExecutor {
             writing_tools: None,
             host_bound_tools: Vec::new(),
             coordinator_skill_catalog: None,
+            coordinator_extensions: None,
         }
     }
 
@@ -3608,6 +3624,15 @@ impl ToolRegistryExecutor {
         catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
     ) -> Self {
         self.coordinator_skill_catalog = catalog;
+        self
+    }
+
+    #[must_use]
+    pub fn with_coordinator_extensions(
+        mut self,
+        extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
+    ) -> Self {
+        self.coordinator_extensions = extensions;
         self
     }
 
@@ -3647,10 +3672,14 @@ impl ToolExecutor for ToolRegistryExecutor {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .foreground_execution(name);
         registered.unwrap_or_else(|| {
-            if self.mcp_manager.is_some()
+            if (self.mcp_manager.is_some()
                 && name
                     .split_once("__")
-                    .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+                    .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty()))
+                || self
+                    .coordinator_extensions
+                    .as_ref()
+                    .is_some_and(|extensions| extensions.runs_concurrently(name))
             {
                 crate::tools::ForegroundExecution::Concurrent
             } else {
@@ -3695,6 +3724,14 @@ impl ToolExecutor for ToolRegistryExecutor {
             }
         }
 
+        // Coordinator extensions resolve under the same admission that
+        // governs `definitions_for_language`.
+        if let Some(ref extensions) = self.coordinator_extensions {
+            if let Some(tool) = extensions.resolve(&name, expected_schema.as_ref()).await {
+                return Some(tool.run(input, ctx).await);
+            }
+        }
+
         expected_schema.map(|_| {
             ToolOutput::error(
                 "EUNAVAIL: tool is unavailable or its input schema changed before execution",
@@ -3706,6 +3743,12 @@ impl ToolExecutor for ToolRegistryExecutor {
         &self,
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         self.coordinator_skill_catalog.clone()
+    }
+
+    fn coordinator_extension_prompt(&self) -> Option<String> {
+        self.coordinator_extensions
+            .as_ref()
+            .map(|extensions| extensions.policy().prompt_block())
     }
 
     async fn definitions(&self) -> Vec<phoenix_llm::ToolDefinition> {
@@ -3756,6 +3799,12 @@ impl ToolExecutor for ToolRegistryExecutor {
                     defer_loading: true,
                 });
             }
+        }
+
+        if let Some(ref extensions) = self.coordinator_extensions {
+            let taken: std::collections::HashSet<String> =
+                defs.iter().map(|d| d.name.clone()).collect();
+            defs.extend(extensions.definitions(&taken).await);
         }
 
         if defs.len() > 50 {
