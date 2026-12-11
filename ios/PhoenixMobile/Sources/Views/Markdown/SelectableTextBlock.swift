@@ -312,7 +312,8 @@ extension EnvironmentValues {
 
 /// A text view that only shows, selects and copies plain text.
 final class MarkdownTextView: UITextView {
-    var follow: (URL) -> Void = { _ in }
+    var opensLink: (URL) -> Void = { _ in }
+    func follow(_ url: URL) { opensLink(url) }
 
     /// Annotated passages, drawn highlighted behind the text; the text and a held
     /// selection stay as they are.
@@ -335,9 +336,16 @@ final class MarkdownTextView: UITextView {
 
     private let emphasisLayer: CAShapeLayer = {
         let layer = CAShapeLayer()
-        layer.fillColor = UIColor.systemBlue.withAlphaComponent(0.35).cgColor
+        layer.fillColor = MarkdownDecoration.emphasis.cgColor
         return layer
     }()
+
+    /// Where the text is drawn in this view.
+    var geometry: MarkdownTextGeometry {
+        MarkdownTextGeometry(
+            storage: textStorage, layout: layoutManager, container: textContainer,
+            origin: CGPoint(x: textContainerInset.left, y: textContainerInset.top))
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -346,59 +354,31 @@ final class MarkdownTextView: UITextView {
     }
 
     private func drawHighlights() {
-        draw(highlighted.filter { !emphasized.contains($0) }, in: highlightLayer)
-        draw(emphasized, in: emphasisLayer)
-    }
-
-    private func draw(_ ranges: [NSRange], in shape: CAShapeLayer) {
-        guard !ranges.isEmpty else {
-            shape.path = nil
-            return
-        }
-        if shape.superlayer == nil { layer.insertSublayer(shape, at: 0) }
-        let path = UIBezierPath()
-        let none = NSRange(location: NSNotFound, length: 0)
-        for range in ranges {
-            let glyphs = layoutManager.glyphRange(forCharacterRange: range, actualCharacterRange: nil)
-            layoutManager.enumerateEnclosingRects(
-                forGlyphRange: glyphs, withinSelectedGlyphRange: none, in: textContainer
-            ) { rect, _ in
-                let drawn = rect.offsetBy(dx: self.textContainerInset.left, dy: self.textContainerInset.top)
-                path.append(UIBezierPath(roundedRect: drawn, cornerRadius: 2))
+        let paths = MarkdownDecoration.highlights(highlighted, emphasized: emphasized, in: geometry)
+        for (shape, path) in [(highlightLayer, paths.plain), (emphasisLayer, paths.emphasized)] {
+            guard let path else {
+                shape.path = nil
+                continue
             }
+            if shape.superlayer == nil { layer.insertSublayer(shape, at: 0) }
+            shape.frame = CGRect(origin: .zero, size: CGSize(
+                width: max(bounds.width, contentSize.width), height: max(bounds.height, contentSize.height)))
+            shape.path = path.cgPath
         }
-        shape.frame = CGRect(origin: .zero, size: CGSize(width: max(bounds.width, contentSize.width), height: max(bounds.height, contentSize.height)))
-        shape.path = path.cgPath
     }
 
     /// Where the annotated passages are drawn, for tests.
     var highlightBounds: CGRect? { highlightLayer.path?.boundingBoxOfPath }
     var emphasisBounds: CGRect? { emphasisLayer.path?.boundingBoxOfPath }
 
-    /// Brings a passage into view: in this text, when it scrolls; across any wide block
-    /// it is drawn in, such as a code block or a table; and to the middle of the
-    /// outermost scroll view, the transcript.
+    /// Brings a passage into view: in this text, when it scrolls, and otherwise as
+    /// `MarkdownDecoration.reveal` does.
     func reveal(_ range: NSRange) {
         if isScrollEnabled {
             scrollRangeToVisible(range)
             return
         }
-        var scrolls: [UIScrollView] = []
-        var view = superview
-        while let current = view {
-            if let scroll = current as? UIScrollView { scrolls.append(scroll) }
-            view = current.superview
-        }
-        func isWide(_ scroll: UIScrollView) -> Bool { scroll.contentSize.width > scroll.bounds.width + 0.5 }
-        for wide in scrolls where isWide(wide) {
-            wide.scrollRectToVisible(convert(rect(of: range), to: wide).insetBy(dx: -12, dy: 0), animated: false)
-        }
-        guard let scroll = scrolls.last(where: { !isWide($0) }) else { return }
-        let passage = convert(rect(of: range), to: scroll)
-        let top = -scroll.adjustedContentInset.top
-        let bottom = max(top, scroll.contentSize.height + scroll.adjustedContentInset.bottom - scroll.bounds.height)
-        let y = min(max(passage.midY - scroll.bounds.height / 2, top), bottom)
-        scroll.setContentOffset(CGPoint(x: scroll.contentOffset.x, y: y), animated: true)
+        MarkdownDecoration.reveal(rect(of: range), of: self)
     }
 
     /// The numbers of annotated passages, in room made for them in the line after the
@@ -416,60 +396,9 @@ final class MarkdownTextView: UITextView {
     var badgeFrames: [CGRect] { badgeLabels.prefix(badges.count).map(\.frame) }
 
     private func drawBadges() {
-        while badgeLabels.count < badges.count {
-            let label = UILabel()
-            label.textAlignment = .center
-            label.textColor = .label
-            label.backgroundColor = UIColor(red: 220 / 255, green: 167 / 255, blue: 43 / 255, alpha: 0.45)
-            label.layer.cornerRadius = 4
-            label.layer.masksToBounds = true
-            label.isAccessibilityElement = false
-            addSubview(label)
-            badgeLabels.append(label)
-        }
-        for (index, label) in badgeLabels.enumerated() {
-            guard index < badges.count, let line = lineRect(
-                ofCharacterAt: badges[index].end, room: badges[index].width,
-                isRightToLeft: badges[index].isRightToLeft) else {
-                label.isHidden = true
-                continue
-            }
-            let badge = badges[index]
-            let size = badge.size
-            label.isHidden = false
-            label.font = MarkdownAnnotationBadge.font
-            label.text = badge.label
-            let isEmphasized = !emphasizedNumbers.isDisjoint(with: badge.numbers)
-            label.backgroundColor = isEmphasized
-                ? .systemBlue : UIColor(red: 220 / 255, green: 167 / 255, blue: 43 / 255, alpha: 0.45)
-            label.textColor = isEmphasized ? .white : .label
-            label.frame = CGRect(
-                origin: CGPoint(x: line.roomX + MarkdownAnnotationBadge.spacing, y: line.rect.midY - size.height / 2),
-                size: size)
-        }
-    }
-
-    /// The line a character is drawn on, and where the room made after it begins:
-    /// on its right, up to the glyph drawn there, which is the next character in a
-    /// left-to-right run and the one before it in a right-to-left one.
-    private func lineRect(
-        ofCharacterAt index: Int, room: CGFloat, isRightToLeft: Bool
-    ) -> (rect: CGRect, roomX: CGFloat)? {
-        guard index < textStorage.length else { return nil }
-        let glyph = layoutManager.glyphIndexForCharacter(at: index)
-        guard glyph < layoutManager.numberOfGlyphs else { return nil }
-        var lineGlyphs = NSRange()
-        let line = layoutManager.lineFragmentRect(forGlyphAt: glyph, effectiveRange: &lineGlyphs)
-        let used = layoutManager.lineFragmentUsedRect(forGlyphAt: glyph, effectiveRange: nil)
-        let glyphs = layoutManager.glyphRange(
-            forCharacterRange: textStorage.mutableString.rangeOfComposedCharacterSequence(at: index),
-            actualCharacterRange: nil)
-        let neighbor = isRightToLeft ? glyphs.location - 1 : NSMaxRange(glyphs)
-        let edge = NSLocationInRange(neighbor, lineGlyphs)
-            ? line.minX + layoutManager.location(forGlyphAt: neighbor).x
-            : used.maxX
-        let inset = CGPoint(x: textContainerInset.left, y: textContainerInset.top)
-        return (used.offsetBy(dx: inset.x, dy: inset.y), edge - room + inset.x)
+        let geometry = self.geometry
+        MarkdownDecoration.layoutBadges(
+            badges.map { ($0, geometry) }, emphasized: emphasizedNumbers, labels: &badgeLabels, in: self)
     }
 
     var spoken: MarkdownSpoken? {
@@ -487,7 +416,7 @@ final class MarkdownTextView: UITextView {
     /// Made when asked for, and kept while the text grows: VoiceOver holds on to them.
     var spokenElements: [MarkdownSpokenElement] {
         if !areElementsCurrent {
-            elements = spoken.map { MarkdownSpokenElement.elements($0, in: self, reusing: elements) } ?? []
+            elements = spoken.map { MarkdownSpokenElement.elements($0, of: self, in: self, reusing: elements) } ?? []
             areElementsCurrent = true
         }
         for element in elements { element.accessibilityCustomActions = blockActions }
@@ -535,13 +464,7 @@ final class MarkdownTextView: UITextView {
     }
 
     /// Where `range` is drawn, in this view's coordinates.
-    func rect(of range: NSRange) -> CGRect {
-        let whole = NSRange(location: 0, length: textStorage.length)
-        let glyphs = layoutManager.glyphRange(
-            forCharacterRange: NSIntersectionRange(range, whole), actualCharacterRange: nil)
-        return layoutManager.boundingRect(forGlyphRange: glyphs, in: textContainer)
-            .offsetBy(dx: textContainerInset.left, dy: textContainerInset.top)
-    }
+    func rect(of range: NSRange) -> CGRect { geometry.rect(of: range) }
 
     override func copy(_ sender: Any?) {
         guard selectedRange.length > 0 else { return }
@@ -671,7 +594,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         if case .heading = role.kind { isHeading = true } else { isHeading = false }
         view.spoken = MarkdownSpoken(
             label: label, text: text, isHeading: isHeading, linksOnly: speaksOnlyLinks)
-        view.follow = { [weak coordinator] url in coordinator?.follow(url) }
+        view.opensLink = { [weak coordinator] url in coordinator?.follow(url) }
     }
 
     private var badges: [MarkdownAnnotationBadge] {
