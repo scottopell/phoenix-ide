@@ -658,7 +658,11 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
             if pressWord != nil, !extending { return }
             inputDelegate?.selectionWillChange(self)
             if let range = (newValue as? MarkdownTableTextRange)?.range, !cells.isEmpty {
-                let anchor = selection.length > 0 ? cellIndex(of: selection.location) : cellIndex(of: range.location)
+                // A handle drag keeps one end of the selection where it was, and stays in its
+                // cell; any other range is a new selection, in the cell it begins in.
+                let dragsAHandle = selection.length > 0
+                    && (range.location == selection.location || NSMaxRange(range) == NSMaxRange(selection))
+                let anchor = dragsAHandle ? cellIndex(of: selection.location) : cellIndex(of: range.location)
                 selection = clamp(range, to: anchor)
             } else {
                 selection = NSRange(location: min(selection.location, document.length), length: 0)

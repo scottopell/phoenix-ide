@@ -152,6 +152,9 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let start = cell.start + ("Host 1 in the " as NSString).length
         canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 40))
         XCTAssertEqual(canvas.selectedText, "west region")
+        // A handle dragged past the cell's end keeps the selection in its cell.
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 60))
+        XCTAssertEqual(canvas.selectedText, "west region", "a handle drag stays in its cell")
         canvas.copy(nil)
         XCTAssertEqual(Clipboard.pasteboard.string, "west region")
         let menu = try XCTUnwrap(canvas.editMenu(
