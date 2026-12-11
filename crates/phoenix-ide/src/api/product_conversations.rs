@@ -664,6 +664,7 @@ pub async fn list_product_conversation_creations(
             model: job.intent.model,
             effort: job.intent.effort,
             access_plan: job.intent.access_plan,
+            workspace: job.intent.workspace,
             llm_language: Some(job.intent.llm_language),
             images: job.intent.images,
             updated_at: job.updated_at.to_rfc3339(),
@@ -2249,6 +2250,7 @@ mod tests {
                     effort: Some(phoenix_core::domain::llm_types::ModelEffort::High),
                     llm_language: phoenix_core::llm_language::LlmLanguage::default(),
                     images: Vec::new(),
+                    workspace: crate::db::ProductCreationWorkspace::default(),
                 },
             )
             .await
@@ -2266,6 +2268,7 @@ mod tests {
                     effort: None,
                     llm_language: phoenix_core::llm_language::LlmLanguage::default(),
                     images: Vec::new(),
+                    workspace: crate::db::ProductCreationWorkspace::default(),
                 },
             )
             .await

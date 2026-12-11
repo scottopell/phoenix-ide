@@ -1,4 +1,5 @@
 use super::*;
+use phoenix_core::domain::product_creation::ProductCreationWorkspace;
 
 fn envelope() -> serde_json::Value {
     serde_json::json!({
@@ -21,6 +22,39 @@ fn create_options_requires_exact_variant_shape() {
     assert!(serde_json::from_value::<NativeCreateOptionsRequest>(request.clone()).is_err());
     request["cwd"] = serde_json::Value::Null;
     assert!(serde_json::from_value::<NativeCreateOptionsRequest>(request).is_err());
+}
+
+#[test]
+fn create_request_workspace_is_sent_only_when_shared_and_omission_means_managed() {
+    let mut request = envelope();
+    request.as_object_mut().unwrap().extend(
+        serde_json::json!({
+            "request_id": uuid::Uuid::new_v4().to_string(), "cwd": "/tmp", "objective": "test",
+            "model": null, "effort": null, "language": null, "start": "submit_objective",
+            "source": {"source_product_conversation_id": ProductConversationId::new(),
+                "source_transcript_id": uuid::Uuid::new_v4().to_string(),
+                "source_assistant_message_id": uuid::Uuid::new_v4().to_string(),
+                "source_tool_use_id": "tool"}
+        })
+        .as_object()
+        .unwrap()
+        .clone(),
+    );
+    let managed: NativeCreateRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(managed.workspace, ProductCreationWorkspace::ManagedWorktree);
+    assert_eq!(
+        serde_json::to_value(&managed).unwrap(),
+        request,
+        "managed requests stay byte-identical for destinations that predate the field"
+    );
+    request["workspace"] = "use_this_checkout".into();
+    let shared: NativeCreateRequest = serde_json::from_value(request.clone()).unwrap();
+    assert_eq!(shared.workspace, ProductCreationWorkspace::UseThisCheckout);
+    assert_eq!(serde_json::to_value(&shared).unwrap(), request);
+    request["workspace"] = "worktree".into();
+    assert!(serde_json::from_value::<NativeCreateRequest>(request.clone()).is_err());
+    request["workspace"] = serde_json::Value::Null;
+    assert!(serde_json::from_value::<NativeCreateRequest>(request).is_err());
 }
 
 #[test]
@@ -385,6 +419,7 @@ fn constructed_native_intents_are_validated_before_transport() {
         language: None,
         start: NativeCreateStart::SubmitObjective,
         source: source_call(),
+        workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
     };
     assert!(native_create_intent_valid(&create));
     create.objective = " \n ".into();
@@ -1057,6 +1092,10 @@ fn native_create_case_responses(
             receipt["product_conversation_id"] = "   ".into();
             serde_json::to_vec(&receipt).unwrap()
         }
+        "shared_checkout_unsupported" => {
+            status = "422 Unprocessable Entity";
+            br#"{"error_type":"invalid_request","error":"unknown field `workspace`"}"#.to_vec()
+        }
         "domain_rejection" => {
             status = "409 Conflict";
             br#"{"error_type":"conflict","error":"conflict"}"#.to_vec()
@@ -1243,6 +1282,11 @@ fn assert_native_create_case_outcome(
             outcome,
             Err(FederationClientError::NativeDomainRejected(_))
         )),
+        "shared_checkout_unsupported" => assert!(matches!(
+            outcome,
+            Err(FederationClientError::NativeDomainRejected(message))
+                if message.contains("Use this checkout") && message.contains("created nothing")
+        )),
         "unsupported" => assert!(matches!(
             outcome,
             Err(FederationClientError::NativeEndpointUnsupported)
@@ -1308,6 +1352,11 @@ async fn run_native_create_case(
         effort: None,
         language: None,
         start: NativeCreateStart::SubmitObjective,
+        workspace: if case == "shared_checkout_unsupported" {
+            ProductCreationWorkspace::UseThisCheckout
+        } else {
+            ProductCreationWorkspace::ManagedWorktree
+        },
         source: NativeActionSourceCall {
             source_transcript_id: fixture.coordinator_id.clone(),
             ..source_call()
@@ -1413,6 +1462,7 @@ async fn native_create_reconciles_only_uncertain_dispatch_failures_without_retry
         "missing_receipt",
         "invalid_product",
         "domain_rejection",
+        "shared_checkout_unsupported",
         "remote_failure",
         "unsupported",
         "disconnect",

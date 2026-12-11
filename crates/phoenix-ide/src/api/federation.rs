@@ -3510,7 +3510,17 @@ pub(crate) struct NativeCreateRequest {
     #[serde(deserialize_with = "deserialize_present_option")]
     pub(crate) language: Option<String>,
     pub(crate) start: NativeCreateStart,
+    /// Sent only for `use_this_checkout`, so managed requests stay
+    /// byte-identical for destinations that predate the field.
+    #[serde(default, skip_serializing_if = "native_workspace_is_managed")]
+    pub(crate) workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
     pub(crate) source: NativeActionSourceCall,
+}
+
+fn native_workspace_is_managed(
+    workspace: &phoenix_core::domain::product_creation::ProductCreationWorkspace,
+) -> bool {
+    *workspace == phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -4340,6 +4350,7 @@ async fn native_create_inner(
             llm_language: language,
             images: Vec::new(),
             access_plan: None,
+            workspace: request.workspace,
         },
         request.source.product_conversation,
         request.source.source_transcript_id,
@@ -5261,6 +5272,15 @@ pub(crate) async fn remote_native_create(
                     ),
                 }),
             }
+        }
+        Err(FederationClientError::NativeDomainRejected(detail))
+            if request.workspace
+                == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout =>
+        {
+            Err(FederationClientError::NativeDomainRejected(format!(
+                "destination rejected a Use this checkout creation and created nothing \
+                 (a destination that predates the choice rejects the field): {detail}"
+            )))
         }
         Err(error) => Err(error),
     }
@@ -8187,6 +8207,7 @@ mod tests {
                 source_assistant_message_id: "message".to_string(),
                 source_tool_use_id: "tool".to_string(),
             },
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }
     }
 

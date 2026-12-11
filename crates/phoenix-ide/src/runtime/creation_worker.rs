@@ -102,13 +102,19 @@ async fn process_claimed_product_creation(
     let mut current_stage = job.provisioning_stage;
     checkpoint_product_creation_stage(manager, claimed, &mut current_stage, Stage::ValidateIntent)
         .await?;
+    let shared_checkout =
+        job.intent.workspace == crate::db::ProductCreationWorkspace::UseThisCheckout;
     let cwd = tokio::task::spawn_blocking({
         let cwd = job.intent.cwd.clone();
         let home = manager.runtime_home().to_path_buf();
         move || {
-            crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
-                .map(crate::conversation_cwd::ValidConversationCwd::into_raw)
-                .map_err(|error| error.to_string())
+            if shared_checkout {
+                crate::conversation_cwd::validate_conversation_cwd(&cwd)
+            } else {
+                crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
+            }
+            .map(crate::conversation_cwd::ValidConversationCwd::into_raw)
+            .map_err(|error| error.to_string())
         }
     })
     .await
@@ -135,6 +141,12 @@ async fn process_claimed_product_creation(
         .map_err(|error| format!("repository discovery join failed: {error}"))??
     };
 
+    if shared_checkout && repo_root.is_none() {
+        return Err(format!(
+            "Use this checkout requires a Git checkout, but {cwd} is not inside one"
+        ));
+    }
+
     let (
         effective_cwd,
         conv_mode,
@@ -143,7 +155,7 @@ async fn process_claimed_product_creation(
         logical_base,
         staging_repo,
         staging_oid,
-    ) = if let Some(repo_root) = repo_root {
+    ) = if let Some(repo_root) = repo_root.filter(|_| !shared_checkout) {
         let repo_root = repo_root.trim().to_string();
         checkpoint_product_creation_stage(
             manager,
@@ -1154,7 +1166,7 @@ fn run_git_with_timeout(
     crate::git_ops::run_git_bounded(repo_root, args, timeout)
 }
 
-fn discover_product_repository(cwd: &Path) -> Result<Option<String>, String> {
+pub(crate) fn discover_product_repository(cwd: &Path) -> Result<Option<String>, String> {
     match crate::git_ops::run_git_with_env(
         cwd,
         &["rev-parse", "--show-toplevel"],
@@ -2629,6 +2641,7 @@ mod product_creation_delivery_replay_tests {
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
                 images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
             },
         )
         .await
@@ -2721,6 +2734,7 @@ mod product_creation_delivery_replay_tests {
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
                 images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
             },
         )
         .await
@@ -3057,6 +3071,7 @@ mod product_creation_delivery_replay_tests {
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
                 images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
             },
         )
         .await
@@ -3127,6 +3142,7 @@ mod product_creation_delivery_replay_tests {
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
                 images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
             },
         )
         .await
@@ -3172,6 +3188,7 @@ mod product_creation_delivery_replay_tests {
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
                 images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
             },
         )
         .await
@@ -3229,6 +3246,7 @@ mod product_creation_delivery_replay_tests {
             effort: None,
             images: Vec::new(),
             llm_language: LlmLanguage::Caveman,
+            workspace: crate::db::ProductCreationWorkspace::default(),
         };
         db.accept_product_creation(request_id, &intent)
             .await
@@ -4157,6 +4175,7 @@ mod product_creation_delivery_replay_tests {
                 effort: None,
                 images: Vec::new(),
                 llm_language: LlmLanguage::Caveman,
+                workspace: crate::db::ProductCreationWorkspace::default(),
             },
         )
         .await
@@ -4258,6 +4277,7 @@ mod product_creation_delivery_replay_tests {
             effort: None,
             images: Vec::new(),
             llm_language: LlmLanguage::Caveman,
+            workspace: crate::db::ProductCreationWorkspace::default(),
         };
         db.accept_product_creation("req-stale-delivery", &intent)
             .await
@@ -5533,3 +5553,6 @@ mod model_resolution_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod shared_checkout_tests;

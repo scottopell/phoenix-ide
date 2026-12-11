@@ -1,0 +1,52 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { cleanup, fireEvent, render, screen } from '@testing-library/react';
+import { ConversationSettings } from './ConversationSettings';
+import { SHARED_CHECKOUT_WARNING, WorkspaceChoice } from './WorkspaceChoice';
+
+vi.mock('./SettingsFields', () => ({ SettingsFields: () => <div data-testid="settings-fields" /> }));
+vi.mock('./LlmStatusBanner', () => ({ LlmStatusBanner: () => null }));
+
+afterEach(() => { cleanup(); });
+
+describe('WorkspaceChoice', () => {
+  it('names both choices, defaults to the managed worktree, and warns about sharing', () => {
+    const setWorkspace = vi.fn();
+    render(<WorkspaceChoice workspace="managed_worktree" setWorkspace={setWorkspace} />);
+    expect(screen.getByRole('radio', { name: /Create a managed worktree/ })).toBeChecked();
+    const shared = screen.getByRole('radio', { name: /Use this checkout/ });
+    expect(shared).not.toBeChecked();
+    expect(screen.getByRole('note')).toHaveTextContent(SHARED_CHECKOUT_WARNING);
+    expect(SHARED_CHECKOUT_WARNING).toBe(
+      'Other tools can edit these same files. Sharing a checkout does not coordinate simultaneous writes.',
+    );
+    fireEvent.click(shared);
+    expect(setWorkspace).toHaveBeenCalledWith('use_this_checkout');
+  });
+
+  it('reflects a shared selection and can switch back', () => {
+    const setWorkspace = vi.fn();
+    render(<WorkspaceChoice workspace="use_this_checkout" setWorkspace={setWorkspace} />);
+    expect(screen.getByRole('radio', { name: /Use this checkout/ })).toBeChecked();
+    fireEvent.click(screen.getByRole('radio', { name: /Create a managed worktree/ }));
+    expect(setWorkspace).toHaveBeenCalledWith('managed_worktree');
+  });
+
+  it('disables the group while a request is in flight', () => {
+    render(<WorkspaceChoice workspace="managed_worktree" setWorkspace={vi.fn()} disabled />);
+    expect(screen.getByRole('radio', { name: /Use this checkout/ })).toBeDisabled();
+  });
+});
+
+describe('ConversationSettings workspace choice', () => {
+  const props = {
+    languages: [], selectedLanguage: 'phoenix-native', setSelectedLanguage: vi.fn(), languageError: null, languageDisabled: false,
+    cwd: '/repo', setCwd: vi.fn(), dirStatus: 'exists' as const, onDirStatusChange: vi.fn(),
+    selectedModel: null, setSelectedModel: vi.fn(), selectedEffort: null, setSelectedEffort: vi.fn(),
+    models: null, showAllModels: false, setShowAllModels: vi.fn(), setWorkspace: vi.fn(),
+  };
+
+  it.each([[true, 1], [false, 0], [null, 0]])('offers the choice only for a known Git directory (isGitDir=%s)', (isGitDir, count) => {
+    render(<ConversationSettings {...props} isGitDir={isGitDir} />);
+    expect(screen.queryAllByRole('radio')).toHaveLength(count * 2);
+  });
+});

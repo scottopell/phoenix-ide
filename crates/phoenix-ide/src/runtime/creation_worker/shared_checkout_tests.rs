@@ -1,0 +1,525 @@
+//! "Use this checkout" creation: the selected directory is used as it is and
+//! Phoenix owns nothing in it. Every fixture is a throwaway temporary
+//! repository.
+
+use super::*;
+use crate::db::{
+    Database, ProductCreationAcceptOutcome, ProductCreationIntent, ProductCreationOrigin,
+    ProductCreationWorkspace,
+};
+use crate::platform::PlatformCapability;
+use crate::runtime::close_simple::CloseResult;
+use crate::runtime::RuntimeManager;
+use crate::tools::mcp::McpClientManager;
+use phoenix_core::llm_language::LlmLanguage;
+use phoenix_llm::ModelRegistry;
+use std::collections::BTreeMap;
+
+fn manager(db: Database) -> Arc<RuntimeManager> {
+    Arc::new(RuntimeManager::new(
+        db,
+        Arc::new(ModelRegistry::new_empty()),
+        PlatformCapability::None {
+            details: "test".to_string(),
+        },
+        Arc::new(McpClientManager::new()),
+        None,
+    ))
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    crate::git_ops::run_git(repo, args).unwrap_or_else(|error| panic!("git {args:?}: {error}"))
+}
+
+struct Fixture {
+    _directory: tempfile::TempDir,
+    repo: PathBuf,
+    /// A subdirectory of the checkout: the conversation must keep exactly this path.
+    cwd: PathBuf,
+}
+
+/// A repository on a non-default branch with a staged change, an unstaged
+/// change, an untracked file and an ignored file.
+fn dirty_checkout() -> Fixture {
+    let directory = tempfile::tempdir().unwrap();
+    let repo = directory.path().canonicalize().unwrap();
+    for args in [
+        vec!["init", "--initial-branch=main"],
+        vec!["config", "user.name", "Shared Checkout Test"],
+        vec!["config", "user.email", "shared-checkout@example.invalid"],
+    ] {
+        git(&repo, &args);
+    }
+    std::fs::create_dir_all(repo.join("pkg/sub")).unwrap();
+    std::fs::write(repo.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(repo.join("tracked.txt"), "original\n").unwrap();
+    std::fs::write(repo.join("staged.txt"), "original\n").unwrap();
+    std::fs::write(repo.join("pkg/sub/lib.rs"), "fn lib() {}\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(
+        &repo,
+        &["-c", "commit.gpgSign=false", "commit", "-m", "base"],
+    );
+    git(&repo, &["tag", "protected-tag"]);
+    git(&repo, &["checkout", "-b", "feature-x"]);
+    std::fs::write(repo.join("tracked.txt"), "edited by another agent\n").unwrap();
+    std::fs::write(repo.join("staged.txt"), "staged edit\n").unwrap();
+    git(&repo, &["add", "staged.txt"]);
+    std::fs::write(repo.join("pkg/sub/untracked.md"), "in progress\n").unwrap();
+    std::fs::write(repo.join("debug.log"), "ignored\n").unwrap();
+    let cwd = repo.join("pkg/sub");
+    Fixture {
+        _directory: directory,
+        repo,
+        cwd,
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CheckoutSnapshot {
+    files: BTreeMap<String, Vec<u8>>,
+    git_state: Vec<String>,
+}
+
+fn walk(root: &Path, dir: &Path, files: &mut BTreeMap<String, Vec<u8>>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.file_name().is_some_and(|name| name == ".git") {
+            continue;
+        }
+        if path.is_dir() {
+            walk(root, &path, files);
+        } else {
+            files.insert(
+                path.strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+                std::fs::read(&path).unwrap(),
+            );
+        }
+    }
+}
+
+fn snapshot(repo: &Path) -> CheckoutSnapshot {
+    let mut files = BTreeMap::new();
+    walk(repo, repo, &mut files);
+    let git_state = [
+        vec!["symbolic-ref", "HEAD"],
+        vec!["rev-parse", "HEAD"],
+        vec![
+            "for-each-ref",
+            "--format=%(refname) %(objectname)",
+            "refs/heads",
+            "refs/tags",
+        ],
+        vec![
+            "status",
+            "--porcelain=v2",
+            "--branch",
+            "--untracked-files=all",
+            "--ignored",
+        ],
+        vec!["ls-files", "-s"],
+        vec!["diff"],
+        vec!["diff", "--cached"],
+        vec!["stash", "list"],
+        vec!["worktree", "list", "--porcelain"],
+    ]
+    .iter()
+    .map(|args| format!("{args:?}\n{}", git(repo, args)))
+    .chain([std::fs::read_to_string(repo.join(".git/info/exclude")).unwrap_or_default()])
+    .collect();
+    CheckoutSnapshot { files, git_state }
+}
+
+fn intent(cwd: &Path, workspace: ProductCreationWorkspace) -> ProductCreationIntent {
+    ProductCreationIntent {
+        access_plan: None,
+        origin: ProductCreationOrigin::UserApi,
+        cwd: cwd.to_string_lossy().into_owned(),
+        objective: "work alongside the other agents".to_string(),
+        model: None,
+        effort: None,
+        llm_language: LlmLanguage::Caveman,
+        images: Vec::new(),
+        workspace,
+    }
+}
+
+async fn accept(db: &Database, request_id: &str, intent: &ProductCreationIntent) {
+    assert!(matches!(
+        db.accept_product_creation(request_id, intent)
+            .await
+            .unwrap(),
+        ProductCreationAcceptOutcome::Accepted(_)
+    ));
+}
+
+async fn job(db: &Database, request_id: &str) -> crate::db::ProductCreationJobRecord {
+    db.get_product_creation_job(request_id)
+        .await
+        .unwrap()
+        .unwrap()
+}
+
+async fn environment_kind(db: &Database, conversation_id: &str) -> String {
+    sqlx::query_scalar(
+        "SELECT e.environment_kind FROM work_scope_environments e
+         JOIN conversations c ON c.work_scope_id = e.work_scope_id WHERE c.id = ?1",
+    )
+    .bind(conversation_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap()
+}
+
+async fn assert_no_git_ownership(db: &Database, request_id: &str) {
+    let job = job(db, request_id).await;
+    assert!(job.pin_exact_checkout_oid.is_none());
+    assert!(job.staging_repo_root.is_none());
+    assert!(job.staging_exact_oid.is_none());
+    assert!(db
+        .get_product_creation_resource_reservations(request_id)
+        .await
+        .unwrap()
+        .is_empty());
+}
+
+#[tokio::test]
+async fn shared_checkout_publishes_in_the_exact_directory_and_survives_close() {
+    let fixture = dirty_checkout();
+    let before = snapshot(&fixture.repo);
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+
+    accept(
+        &db,
+        "shared-1",
+        &intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout),
+    )
+    .await;
+    // Recovery path: nothing claims the job until the scheduler drains it.
+    drain_pending_jobs(&manager).await.unwrap();
+
+    let published = job(&db, "shared-1").await;
+    let conversation_id = published.published_conversation_id.clone().unwrap();
+    let conversation = db.get_conversation(&conversation_id).await.unwrap();
+    assert_eq!(conversation.cwd, fixture.cwd.to_string_lossy());
+    assert_eq!(conversation.conv_mode, ConvMode::Direct);
+    assert_eq!(environment_kind(&db, &conversation_id).await, "unowned_cwd");
+    assert_no_git_ownership(&db, "shared-1").await;
+    assert_eq!(
+        snapshot(&fixture.repo),
+        before,
+        "creation changed the checkout"
+    );
+    assert!(!fixture.repo.join(".phoenix").exists());
+
+    let closed = manager
+        .close_product_conversation(&conversation_id, &published.product_conversation_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            closed,
+            CloseResult::Closed {
+                deleted_worktrees: 0
+            }
+        ),
+        "{closed:?}"
+    );
+    assert!(
+        db.get_conversation(&conversation_id)
+            .await
+            .unwrap()
+            .archived
+    );
+    assert_eq!(
+        snapshot(&fixture.repo),
+        before,
+        "close changed the checkout"
+    );
+}
+
+#[tokio::test]
+async fn retrying_a_shared_request_replays_without_a_second_effect() {
+    let fixture = dirty_checkout();
+    let before = snapshot(&fixture.repo);
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+    let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "shared-retry", &shared).await;
+    drain_pending_jobs(&manager).await.unwrap();
+    let first = job(&db, "shared-retry").await;
+
+    assert!(matches!(
+        db.accept_product_creation("shared-retry", &shared)
+            .await
+            .unwrap(),
+        ProductCreationAcceptOutcome::Replayed(_)
+    ));
+    drain_pending_jobs(&manager).await.unwrap();
+    assert_eq!(
+        job(&db, "shared-retry").await.published_conversation_id,
+        first.published_conversation_id
+    );
+    let published: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM conversations WHERE product_conversation_id = ?1")
+            .bind(first.product_conversation_id.as_str())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    assert_eq!(published, 1);
+
+    for changed in [
+        ProductCreationWorkspace::ManagedWorktree,
+        ProductCreationWorkspace::default(),
+    ] {
+        assert!(matches!(
+            db.accept_product_creation("shared-retry", &intent(&fixture.cwd, changed))
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+    }
+    assert_eq!(snapshot(&fixture.repo), before);
+}
+
+#[tokio::test]
+async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
+    let fixture = dirty_checkout();
+    let before = snapshot(&fixture.repo);
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+
+    // Cancelled before any worker touched it.
+    accept(
+        &db,
+        "shared-cancel-early",
+        &intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout),
+    )
+    .await;
+    assert!(db
+        .cancel_product_creation("shared-cancel-early", chrono::Utc::now())
+        .await
+        .unwrap());
+    drain_pending_jobs(&manager).await.unwrap();
+    assert!(job(&db, "shared-cancel-early")
+        .await
+        .published_conversation_id
+        .is_none());
+
+    // Cancelled after the aggregate was staged but before objective acceptance.
+    accept(
+        &db,
+        "shared-cancel-late",
+        &intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout),
+    )
+    .await;
+    let claimed = db
+        .claim_product_creation(
+            "shared-cancel-late",
+            "worker",
+            "token",
+            chrono::Utc::now(),
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let _ = process_claimed_product_creation(&manager, &claimed).await;
+    let staged = job(&db, "shared-cancel-late").await;
+    if staged.published_conversation_id.is_some() {
+        let _ = db
+            .cancel_product_creation("shared-cancel-late", chrono::Utc::now())
+            .await
+            .unwrap();
+    }
+    drain_pending_jobs(&manager).await.unwrap();
+    assert_eq!(
+        snapshot(&fixture.repo),
+        before,
+        "cancellation changed the checkout"
+    );
+    assert!(fixture.cwd.is_dir());
+}
+
+#[tokio::test]
+async fn failed_shared_creation_on_a_plain_directory_creates_nothing() {
+    let directory = tempfile::tempdir().unwrap();
+    let plain = directory.path().canonicalize().unwrap();
+    std::fs::write(plain.join("keep.txt"), "mine\n").unwrap();
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+    accept(
+        &db,
+        "shared-plain",
+        &intent(&plain, ProductCreationWorkspace::UseThisCheckout),
+    )
+    .await;
+    let claimed = db
+        .claim_product_creation(
+            "shared-plain",
+            "worker",
+            "token",
+            chrono::Utc::now(),
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+
+    let error = process_claimed_product_creation(&manager, &claimed)
+        .await
+        .unwrap_err();
+    assert!(error.contains("requires a Git checkout"), "{error}");
+    let failed = job(&db, "shared-plain").await;
+    assert!(failed.published_conversation_id.is_none());
+    assert_no_git_ownership(&db, "shared-plain").await;
+    assert_eq!(
+        std::fs::read_dir(&plain).unwrap().count(),
+        1,
+        "nothing was created in the directory"
+    );
+}
+
+#[tokio::test]
+async fn shared_and_managed_conversations_coexist_and_close_independently() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+    let shared = intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout);
+    accept(&db, "shared-a", &shared).await;
+    accept(&db, "shared-b", &shared).await;
+    accept(
+        &db,
+        "managed",
+        &intent(&fixture.repo, ProductCreationWorkspace::ManagedWorktree),
+    )
+    .await;
+    let before_close = snapshot(&fixture.repo);
+    drain_pending_jobs(&manager).await.unwrap();
+
+    let mut published = Vec::new();
+    for request in ["shared-a", "shared-b", "managed"] {
+        let job = job(&db, request).await;
+        let conversation = db
+            .get_conversation(job.published_conversation_id.as_ref().unwrap())
+            .await
+            .unwrap();
+        published.push((job, conversation));
+    }
+    let scopes: std::collections::BTreeSet<_> = published
+        .iter()
+        .map(|(_, conversation)| conversation.attached_work_scope_id.clone().unwrap())
+        .collect();
+    assert_eq!(scopes.len(), 3, "each conversation has its own work scope");
+    let (managed_job, managed_conversation) = &published[2];
+    assert_eq!(managed_conversation.conv_mode.label(), "Product");
+    let managed_worktree = PathBuf::from(&managed_conversation.cwd);
+    assert!(managed_worktree.starts_with(fixture.repo.join(".phoenix/worktrees")));
+    assert!(managed_worktree.is_dir());
+    assert_eq!(published[0].1.cwd, published[1].1.cwd);
+    assert_eq!(published[0].1.cwd, fixture.cwd.to_string_lossy());
+
+    let closed = manager
+        .close_product_conversation(&published[0].1.id, &published[0].0.product_conversation_id)
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            closed,
+            CloseResult::Closed {
+                deleted_worktrees: 0
+            }
+        ),
+        "{closed:?}"
+    );
+    assert!(
+        !db.get_conversation(&published[1].1.id)
+            .await
+            .unwrap()
+            .archived
+    );
+    assert!(
+        managed_worktree.is_dir(),
+        "closing a shared conversation kept the worktree"
+    );
+
+    let closed = manager
+        .close_product_conversation(
+            &managed_conversation.id,
+            &managed_job.product_conversation_id,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(
+            closed,
+            CloseResult::Closed {
+                deleted_worktrees: 1
+            }
+        ),
+        "{closed:?}"
+    );
+    assert!(!managed_worktree.exists());
+    assert!(fixture.cwd.is_dir());
+    let after = snapshot(&fixture.repo);
+    assert_eq!(after.files, before_close.files);
+    assert_eq!(
+        git(
+            &fixture.repo,
+            &[
+                "status",
+                "--porcelain=v2",
+                "--branch",
+                "--untracked-files=all"
+            ]
+        ),
+        git_status_of(&before_close),
+    );
+}
+
+fn git_status_of(snapshot: &CheckoutSnapshot) -> String {
+    let marker = "[\"status\", \"--porcelain=v2\", \"--branch\", \"--untracked-files=all\", \"--ignored\"]\n";
+    let entry = snapshot
+        .git_state
+        .iter()
+        .find(|entry| entry.starts_with(marker))
+        .unwrap();
+    entry[marker.len()..]
+        .lines()
+        .filter(|line| !line.starts_with("! "))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+#[tokio::test]
+async fn default_workspace_still_allocates_a_managed_worktree() {
+    let fixture = dirty_checkout();
+    let db = Database::open_in_memory().await.unwrap();
+    let manager = manager(db.clone());
+    accept(
+        &db,
+        "managed-default",
+        &intent(&fixture.repo, ProductCreationWorkspace::default()),
+    )
+    .await;
+    drain_pending_jobs(&manager).await.unwrap();
+    let published = job(&db, "managed-default").await;
+    assert_eq!(
+        published.intent.workspace,
+        ProductCreationWorkspace::ManagedWorktree
+    );
+    let conversation = db
+        .get_conversation(published.published_conversation_id.as_ref().unwrap())
+        .await
+        .unwrap();
+    assert_eq!(conversation.conv_mode.label(), "Product");
+    assert!(Path::new(&conversation.cwd).starts_with(fixture.repo.join(".phoenix/worktrees")));
+    assert_eq!(
+        environment_kind(&db, &conversation.id).await,
+        "allocated_worktree"
+    );
+}

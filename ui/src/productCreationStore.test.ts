@@ -125,8 +125,21 @@ describe('product creation recovery records', () => {
     { version: 3, kind: 'accepted', requestId: '', productConversationId: 'product-1' },
     { version: 3, kind: 'uncertain', request: { request_id: 'request-1' } },
     { version: 3, kind: 'uncertain', request: { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm', images: [{}] } },
+    { version: 3, kind: 'uncertain', request: { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm', workspace: 'worktree' } },
+    { version: 3, kind: 'uncertain', request: { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm', workspace: null } },
   ])('rejects an invalid recovery record: %j', (stored) => {
     expect(parsePendingCreationRequest(stored)).toBeNull();
+  });
+
+  it.each([
+    [undefined, 'managed_worktree'],
+    ['managed_worktree', 'managed_worktree'],
+    ['use_this_checkout', 'use_this_checkout'],
+  ])('replays the recorded workspace choice (%s) and reads an old record as managed', (workspace, expected) => {
+    const request = { request_id: 'request-1', cwd: '/repo', objective: 'x', model: 'm', ...(workspace ? { workspace } : {}) };
+    const parsed = parsePendingCreationRequest({ version: 3, kind: 'uncertain', request });
+    expect(parsed).toEqual({ version: 3, kind: 'uncertain', request });
+    expect(parsed?.kind === 'uncertain' ? parsed.request.workspace ?? 'managed_worktree' : null).toBe(expected);
   });
 
   it('does not clear a newer request pointer when an older request completes', () => {
