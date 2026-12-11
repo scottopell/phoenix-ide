@@ -696,12 +696,18 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
         return (0...document.length).contains(target) ? MarkdownTableTextPosition(target) : nil
     }
 
+    /// Left is backward in left-to-right text and forward in right-to-left text, by the
+    /// direction of the character after the position (at a cell's end, the one before it).
     func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
-        switch direction {
-        case .left: self.position(from: position, offset: -offset)
-        case .right: self.position(from: position, offset: offset)
-        default: nil
+        guard direction == .left || direction == .right else { return nil }
+        var backward = direction == .left
+        if let at = (position as? MarkdownTableTextPosition)?.offset, !cells.isEmpty {
+            let cell = cells[cellIndex(of: at)]
+            if cell.length > 0, cell.geometry.isRightToLeft(min(max(at - cell.start, 0), cell.length - 1)) {
+                backward.toggle()
+            }
         }
+        return self.position(from: position, offset: backward ? -offset : offset)
     }
 
     func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {

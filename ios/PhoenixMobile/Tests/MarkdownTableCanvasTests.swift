@@ -366,4 +366,23 @@ final class MarkdownTableCanvasTests: XCTestCase {
         XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start)).minX, ink.minX, accuracy: 2)
         XCTAssertEqual(latin.caretRect(for: MarkdownTableTextPosition(left.start + left.length)).minX, ink.maxX, accuracy: 2)
     }
+
+    /// An arrow key moves the way the cell's text runs: in a right-to-left cell, left is
+    /// forward; in a left-to-right one, backward.
+    func testArrowKeysFollowTheCellsDirection() throws {
+        func moved(_ canvas: MarkdownTableCanvasView, from offset: Int, _ direction: UITextLayoutDirection) -> Int? {
+            (canvas.position(from: MarkdownTableTextPosition(offset), in: direction, offset: 1) as? MarkdownTableTextPosition)?.offset
+        }
+        let hebrew = try hosted("| A |\n| --- |\n| שלום עולם |")
+        let rtl = try XCTUnwrap(hebrew.cells.last)
+        XCTAssertEqual(moved(hebrew, from: rtl.start + 2, .left), rtl.start + 3, "left is forward")
+        XCTAssertEqual(moved(hebrew, from: rtl.start + 2, .right), rtl.start + 1, "right is backward")
+        XCTAssertEqual(moved(hebrew, from: rtl.start + rtl.length, .right), rtl.start + rtl.length - 1, "from the end, by the last character")
+
+        let latin = try hosted("| A |\n| --- |\n| hello world |")
+        let ltr = try XCTUnwrap(latin.cells.last)
+        XCTAssertEqual(moved(latin, from: ltr.start + 2, .left), ltr.start + 1)
+        XCTAssertEqual(moved(latin, from: ltr.start + 2, .right), ltr.start + 3)
+        XCTAssertNil(moved(latin, from: ltr.start + 2, .up))
+    }
 }

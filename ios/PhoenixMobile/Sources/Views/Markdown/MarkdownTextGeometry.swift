@@ -113,7 +113,7 @@ struct MarkdownTextGeometry {
 
     /// Whether the character at `index` is laid out right to left: its own direction,
     /// or for a neutral one such as a space, the last strong one before it, or the text's.
-    private func isRightToLeft(_ index: Int) -> Bool {
+    func isRightToLeft(_ index: Int) -> Bool {
         let string = storage.mutableString
         var at = index
         while at >= 0 {
