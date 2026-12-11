@@ -301,6 +301,8 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false), "Nothing unsent will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, newChats: 1),
                        "A message typed in New will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, newChats: nil),
+                       "Messages typed in New this app cannot read will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, unreadableDrafts: 1, queued: false, unreadableQueues: true, creating: false),
                        "1 draft this app cannot read and queued messages this app cannot read will be lost.")
     }
@@ -351,6 +353,12 @@ final class DraftStoreTests: XCTestCase {
         let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
         try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
         try Data("not json".utf8).write(to: folder.appendingPathComponent(NewChatDraft.storeName + ".json"))
+        XCTAssertNil(NewChatDraft.unsentCount())
+        XCTAssertTrue(SettingsView.currentLoss().contains("typed in New this app cannot read"), SettingsView.currentLoss())
+        // So are forms a newer version of the app wrote.
+        XCTAssertTrue(DiskStore.saveVersioned(
+            ["s": NewChatDraft(cwd: "/tmp", text: "from a newer app")], name: NewChatDraft.storeName,
+            version: NewChatDraft.schemaVersion + 1))
         XCTAssertNil(NewChatDraft.unsentCount())
         XCTAssertTrue(SettingsView.currentLoss().contains("typed in New this app cannot read"), SettingsView.currentLoss())
     }
