@@ -44,29 +44,40 @@ struct MarkdownSpoken: Equatable {
     }
 }
 
+/// A text that speaks through `MarkdownSpokenElement`s: a text view, or a table's drawn cell.
+@MainActor
+protocol MarkdownSpokenHost: AnyObject {
+    /// The view the text is drawn in, which contains the elements.
+    var spokenView: UIView? { get }
+    /// Where `range` is drawn, in `spokenView`'s coordinates.
+    func spokenRect(of range: NSRange) -> CGRect
+    func follow(_ url: URL)
+    func spokenNotes(in range: NSRange) -> [AXCustomContent]
+}
+
 /// A text with links, or one link in it.
 final class MarkdownSpokenElement: UIAccessibilityElement {
-    private weak var view: MarkdownTextView?
-    private var range: NSRange
+    private weak var host: MarkdownSpokenHost?
+    private(set) var range: NSRange
     private var url: URL?
 
-    private init(_ view: MarkdownTextView) {
-        self.view = view
+    private init(_ host: MarkdownSpokenHost, in container: UIView) {
+        self.host = host
         range = NSRange(location: 0, length: 0)
-        super.init(accessibilityContainer: view)
+        super.init(accessibilityContainer: container)
     }
 
     override var accessibilityFrame: CGRect {
         get {
-            guard let view else { return .zero }
-            return UIAccessibility.convertToScreenCoordinates(view.rect(of: range), in: view)
+            guard let host, let view = host.spokenView else { return .zero }
+            return UIAccessibility.convertToScreenCoordinates(host.spokenRect(of: range), in: view)
         }
         set {}
     }
 
     override func accessibilityActivate() -> Bool {
         // Otherwise a double tap is a touch at the text's center, where a link may be.
-        if let url { view?.follow(url) }
+        if let url { host?.follow(url) }
         return true
     }
 
@@ -78,10 +89,16 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
         var url: URL?
     }
 
-    private static func stops(_ spoken: MarkdownSpoken) -> [Stop] {
-        guard !spoken.links.isEmpty else { return [] }
+    /// With `whole`, a text without links is one stop of its own; otherwise it has none,
+    /// and its view is the element.
+    private static func stops(_ spoken: MarkdownSpoken, whole: Bool) -> [Stop] {
         let header: UIAccessibilityTraits = spoken.isHeading ? .header : []
         let text = spoken.text as NSString
+        guard !spoken.links.isEmpty else {
+            return whole ? [Stop(
+                label: spoken.label, value: spoken.text, traits: header.union(.staticText),
+                range: NSRange(location: 0, length: text.length), url: nil)] : []
+        }
         let links = spoken.links.map { link in
             Stop(
                 label: text.substring(with: link.range), value: nil, traits: .link,
@@ -103,10 +120,11 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
     /// `old` elements stay the same stops, as far as there are any.
     @MainActor
     static func elements(
-        _ spoken: MarkdownSpoken, in view: MarkdownTextView, reusing old: [MarkdownSpokenElement]
+        _ spoken: MarkdownSpoken, of host: MarkdownSpokenHost, in container: UIView, whole: Bool = false,
+        reusing old: [MarkdownSpokenElement]
     ) -> [MarkdownSpokenElement] {
-        stops(spoken).enumerated().map { index, stop in
-            let element = index < old.count ? old[index] : MarkdownSpokenElement(view)
+        stops(spoken, whole: whole).enumerated().map { index, stop in
+            let element = index < old.count ? old[index] : MarkdownSpokenElement(host, in: container)
             element.range = stop.range
             element.url = stop.url
             element.accessibilityLabel = stop.label
@@ -120,22 +138,31 @@ final class MarkdownSpokenElement: UIAccessibilityElement {
 /// The notes on annotated passages are spoken with the text they are on.
 extension MarkdownSpokenElement: AXCustomContentProvider {
     var accessibilityCustomContent: [AXCustomContent]! {
-        get { view?.spokenNotes(in: range) ?? [] }
+        get { host?.spokenNotes(in: range) ?? [] }
         set {}
     }
 }
 
-extension MarkdownTextView: AXCustomContentProvider {
+extension MarkdownTextView: AXCustomContentProvider, MarkdownSpokenHost {
     var accessibilityCustomContent: [AXCustomContent]! {
         get { spokenNotes(in: NSRange(location: 0, length: textStorage.length)) }
         set {}
     }
 
-    /// "Note 2", with its note, for each passage that ends within `range`.
+    var spokenView: UIView? { self }
+    func spokenRect(of range: NSRange) -> CGRect { rect(of: range) }
+
     func spokenNotes(in range: NSRange) -> [AXCustomContent] {
         // A control beside the text speaks it, and its notes with it.
         if spoken?.linksOnly == true { return [] }
-        return badges.filter { NSLocationInRange($0.end, range) }.flatMap { badge in
+        return MarkdownAnnotationBadge.spokenNotes(badges, in: range)
+    }
+}
+
+extension MarkdownAnnotationBadge {
+    /// "Note 2", with its note, for each passage that ends within `range`.
+    static func spokenNotes(_ badges: [MarkdownAnnotationBadge], in range: NSRange) -> [AXCustomContent] {
+        badges.filter { NSLocationInRange($0.end, range) }.flatMap { badge in
             zip(badge.numbers, badge.notes).map { number, note in
                 let content = AXCustomContent(label: "Note \(number)", value: note)
                 content.importance = .high

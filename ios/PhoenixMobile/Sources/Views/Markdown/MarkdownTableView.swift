@@ -48,7 +48,6 @@ struct MarkdownTableView: View {
     @Environment(\.markdownViewport) private var viewport
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.markdownAnnotationMarks) private var marks
-    @Environment(\.displayScale) private var displayScale
 
     var body: some View {
         let part = table.bounded(metrics)
@@ -97,62 +96,14 @@ struct MarkdownTableView: View {
             .first?.windows.first?.bounds.width
     }
 
-    private func scroller(_ table: MarkdownTable, _ layout: MarkdownTableLayout) -> some View {
-        let line = 1 / max(displayScale, 1)
-        let color = Color(uiColor: .separator)
-        return ScrollView(.horizontal) {
-            VStack(alignment: .leading, spacing: 0) {
-                ForEach(table.rows.indices, id: \.self) { row in
-                    HStack(alignment: .top, spacing: 0) {
-                        ForEach(table.alignments.indices, id: \.self) { column in
-                            cell(table, row, column, layout)
-                                .overlay(alignment: .trailing) { color.frame(width: line) }
-                        }
-                    }
-                    .overlay(alignment: .leading) { color.frame(width: line) }
-                    .overlay(alignment: .bottom) { color.frame(height: line) }
-                    .overlay(alignment: .top) { if row == 0 { color.frame(height: line) } }
-                    // By row, so that no layer is as large as the table.
-                    .background(MarkdownTableLayout.fill(row: row).map { Color(uiColor: $0) } ?? .clear)
-                }
-            }
+    private func scroller(_ shown: MarkdownTable, _ layout: MarkdownTableLayout) -> some View {
+        ScrollView(.horizontal) {
+            MarkdownTableCanvas(
+                table: shown, whole: table, layout: layout, metrics: metrics, label: label, muted: muted,
+                badges: badges(shown))
+                .frame(width: layout.widths.reduce(0, +), height: layout.heights.reduce(0, +))
         }
         .scrollBounceBehavior(.basedOnSize, axes: .horizontal)
-    }
-
-    private func cell(
-        _ table: MarkdownTable, _ row: Int, _ column: Int, _ layout: MarkdownTableLayout
-    ) -> some View {
-        let padding = MarkdownTableLayout.padding(metrics)
-        let width = layout.widths[column] - 2 * padding.width
-        let text = table.rows[row][column]
-        let role = MarkdownTableLayout.role(row: row)
-        var shown = role
-        shown.muted = muted && row > 0
-        let cellBadges = badges(table)
-        let height = MarkdownAnnotationBadge.size(
-            text, role, metrics, width: width,
-            badges: cellBadges.indices.contains(row) ? cellBadges[row][column] : []).height
-        // `table` may be the bounded one, whose cells are the start of this table's.
-        let whole = self.table.rows[row][column]
-        return SelectableTextBlock(
-            text: text,
-            role: shown,
-            whole: whole.string == text.string ? nil : whole,
-            sizing: .fixed(CGSize(width: width, height: height)),
-            alignment: alignment(table.alignments[column]),
-            // A container's label is no stop, so the first cell speaks the item's marker.
-            label: row == 0 && column == 0 ? label : table.label(row: row, column: column))
-            .frame(width: layout.widths[column], height: layout.heights[row])
-    }
-
-    private func alignment(_ alignment: MarkdownAlignment) -> NSTextAlignment {
-        switch alignment {
-        case .unspecified: .natural
-        case .left: .left
-        case .center: .center
-        case .right: .right
-        }
     }
 }
 

@@ -15,6 +15,8 @@ struct FixtureNotesScreen: View {
     static let disclosureFlag = "-fixture-notes-disclosure"
     /// A table too long to be drawn whole in the reply, with a note on a row it leaves out.
     static let tableFlag = "-fixture-notes-table"
+    /// A short table whose cells are several words, for selecting within a cell.
+    static let wordsTableFlag = "-fixture-notes-table-words"
 
     @State private var model = AppModel()
     @State private var session: ConversationSession = Self.makeSession()
@@ -56,6 +58,12 @@ struct FixtureNotesScreen: View {
         let table = ProcessInfo.processInfo.arguments.contains(Self.tableFlag)
         if table {
             let rows = (1...150).map { "| Host \($0) | ready |" }
+            messages[1].content = .array([.object(["type": .string("text"), "text": .string(
+                (["Ship the release on Friday at noon.", "", "| Host | State |", "|---|---|"] + rows)
+                    .joined(separator: "\n"))])])
+        }
+        if ProcessInfo.processInfo.arguments.contains(Self.wordsTableFlag) {
+            let rows = (1...3).map { "| Host \($0) in the west region | ready after the migration has run on staging |" }
             messages[1].content = .array([.object(["type": .string("text"), "text": .string(
                 (["Ship the release on Friday at noon.", "", "| Host | State |", "|---|---|"] + rows)
                     .joined(separator: "\n"))])])
