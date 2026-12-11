@@ -137,6 +137,7 @@ final class ComposerDraft {
         live = [:]
         // Every draft file goes with the rest of local data.
         pendingRemovals = []
+        deleted = []
         supplied = [:]
         standIns = []
     }
@@ -151,12 +152,26 @@ final class ComposerDraft {
         pendingSave = nil
     }
 
+    /// Retired, and empty: what a permanently deleted row's draft holds.
+    private func fence() {
+        retire()
+        stored = StoredDraft()
+    }
+
+    /// Rows permanently deleted in this process: their drafts stay fenced, whoever asks.
+    private static var deleted: Set<String> = []
+
     static func shared(rowId: String) -> ComposerDraft {
         // By store as well as row: tests point the store at a fresh folder.
         let key = DiskStore.baseDirectory.path + "\n" + rowId
         if let draft = live[key] { return draft }
         let draft = ComposerDraft(rowId: rowId)
         live[key] = draft
+        // A permanently deleted row's draft is empty and never writes (RowDeletionFencesDraft).
+        if deleted.contains(key) || pendingRemovals.contains(rowId) {
+            draft.fence()
+            return draft
+        }
         // A draft starts with the relation already known for its row (ios_draft.allium):
         // the newest a response supplied in this process, else the list's.
         if draft.stored.relation == nil, let known = supplied[key] ?? knownRelation(rowId) { draft.supply(known) }
@@ -251,22 +266,37 @@ final class ComposerDraft {
     /// placed in `productConversationId`, stop writing and their files are removed. A later
     /// save of such a draft writes nothing. True when every removal was written.
     static func removeDeleted(rowIds: Set<String>, productConversationId: String?) async -> Bool {
+        fenceDeleted(rowIds: rowIds, productConversationId: productConversationId)
+        return await removeFenced()
+    }
+
+    /// The first step of permanent deletion, before anything else of the conversation is
+    /// removed: the rows are recorded for removal, kept across a relaunch, and their
+    /// drafts fenced, so no draft of them writes again.
+    static func fenceDeleted(rowIds: Set<String>, productConversationId: String?) {
         let prefix = fileName(rowId: "")
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
-        // Rows whose removal failed before are tried again with these.
-        var rows = rowIds.union(pendingRemovals)
+        var rows = rowIds
         if let productConversationId {
             for row in Set(stored + live.values.map(\.rowId))
             where shared(rowId: row).relation?.product_conversation_id == productConversationId {
                 rows.insert(row)
             }
         }
-        var removed = true
-        for row in rows.sorted() {
+        pendingRemovals.formUnion(rows)
+        for row in rows {
             let key = DiskStore.baseDirectory.path + "\n" + row
-            let draft = live.removeValue(forKey: key) ?? ComposerDraft(rowId: row)
+            deleted.insert(key)
             supplied[key] = nil
-            draft.retire()
+            shared(rowId: row).fence()
+        }
+    }
+
+    /// Removes the files of the rows recorded for removal; a failure keeps the record.
+    static func removeFenced() async -> Bool {
+        var removed = true
+        for row in pendingRemovals.sorted() {
+            let draft = shared(rowId: row)
             // An unreadable or newer file is never written by its stand-in, but deletion
             // removes it: the conversation is gone.
             let receipt = await draft.writes.run { [writer = draft.writer] in
@@ -274,7 +304,6 @@ final class ComposerDraft {
             }
             if receipt == .failed {
                 removed = false
-                pendingRemovals.insert(row)
                 logger.error("a deleted conversation's draft could not be removed; tried again at launch")
             } else {
                 pendingRemovals.remove(row)
@@ -287,7 +316,7 @@ final class ComposerDraft {
     @discardableResult
     static func retryPendingRemovals() async -> Bool {
         guard !pendingRemovals.isEmpty else { return true }
-        return await removeDeleted(rowIds: [], productConversationId: nil)
+        return await removeFenced()
     }
 
     private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PhoenixMobile", category: "drafts")
@@ -312,12 +341,14 @@ final class ComposerDraft {
     static var pendingRemovalsForTesting: Set<String> { pendingRemovals }
     #endif
 
-    /// How many drafts hold anything not sent, stored or open: what clearing local data
-    /// would lose.
-    static func unsentCount() -> Int {
+    /// The drafts that hold anything not sent, stored or open, and those whose file this
+    /// app cannot read: what clearing local data would lose.
+    static func unsent() -> (drafts: Int, unreadable: Int) {
         let prefix = fileName(rowId: "")
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
-        return Set(stored + live.values.map(\.rowId)).filter { !shared(rowId: $0).stored.isEmpty }.count
+        // A deleted row's draft is gone, whatever it was given since.
+        let drafts = Set(stored + live.values.map(\.rowId)).map { shared(rowId: $0) }.filter { !$0.retired }
+        return (drafts.filter { !$0.stored.isEmpty }.count, drafts.filter { $0.durability == .standIn }.count)
     }
 
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
@@ -535,5 +566,8 @@ final class ComposerDraft {
     func standInForTesting() { Self.standIns.insert(rowId) }
     static func forgetStandInsForTesting() { standIns = [] }
     /// A relaunch, for tests: every row's draft is loaded again.
-    static func forgetLiveDraftsForTesting() { live = [:] }
+    static func forgetLiveDraftsForTesting() {
+        live = [:]
+        deleted = []
+    }
 }

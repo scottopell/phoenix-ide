@@ -170,10 +170,17 @@ struct SettingsView: View {
 
 extension SettingsView {
     /// What clearing local data loses, naming only what there is.
-    static func lost(drafts: Int, queued: Bool, creating: Bool) -> String {
+    /// What cannot be read is named as such: it may hold something unsent.
+    static func lost(
+        drafts: Int, unreadableDrafts: Int = 0, queued: Bool, unreadableQueues: Bool = false, creating: Bool
+    ) -> String {
         var parts: [String] = []
         if drafts > 0 { parts.append(drafts == 1 ? "1 unsent draft" : "\(drafts) unsent drafts") }
+        if unreadableDrafts > 0 {
+            parts.append(unreadableDrafts == 1 ? "1 draft this app cannot read" : "\(unreadableDrafts) drafts this app cannot read")
+        }
         if queued { parts.append("unsent queued messages") }
+        if unreadableQueues { parts.append("queued messages this app cannot read") }
         if creating { parts.append("a chat that is still being created") }
         guard let last = parts.last else { return "Nothing unsent will be lost." }
         let list = parts.count == 1 ? last : parts.dropLast().joined(separator: ", ") + " and " + last
@@ -183,9 +190,13 @@ extension SettingsView {
     /// What this device holds that is not yet sent.
     static func currentLoss() -> String {
         let prefix = "outbox-"
-        let queued = DiskStore.names(withPrefix: prefix).contains {
-            Outbox.storedContents(conversationId: String($0.dropFirst(prefix.count))) == .hasVisibleEntries
+        let queues = DiskStore.names(withPrefix: prefix).map {
+            Outbox.storedContents(conversationId: String($0.dropFirst(prefix.count)))
         }
-        return lost(drafts: ComposerDraft.unsentCount(), queued: queued, creating: ConversationCreation.isSaved)
+        let drafts = ComposerDraft.unsent()
+        return lost(
+            drafts: drafts.drafts, unreadableDrafts: drafts.unreadable,
+            queued: queues.contains(.hasVisibleEntries), unreadableQueues: queues.contains(.inaccessible),
+            creating: ConversationCreation.isSaved)
     }
 }

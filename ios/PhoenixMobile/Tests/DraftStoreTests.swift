@@ -280,7 +280,16 @@ final class DraftStoreTests: XCTestCase {
         open.text = "typed after deletion"
         await open.saveNow()
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path), "a late save writes nothing")
-        XCTAssertEqual(ComposerDraft.unsentCount(), 1)
+        // Asked for again, as a late relation update would, a deleted row's draft is fenced.
+        let again = ComposerDraft.shared(rowId: "b")
+        XCTAssertTrue(again.stored.isEmpty)
+        again.text = "written after deletion"
+        again.supply(DraftRelation(product_conversation_id: "pc-gone", source: .list))
+        await again.saveNow()
+        ComposerDraft.supply(["b": "pc-gone"], source: .list)
+        await ComposerDraft.savePending()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("b").path), "the row stays deleted")
+        XCTAssertEqual(ComposerDraft.unsent().drafts, 1)
     }
 
     /// Settings names the drafts that clearing local data would lose.
@@ -290,6 +299,8 @@ final class DraftStoreTests: XCTestCase {
                        "2 unsent drafts, unsent queued messages and a chat that is still being created will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: true, creating: false), "Unsent queued messages will be lost.")
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false), "Nothing unsent will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, unreadableDrafts: 1, queued: false, unreadableQueues: true, creating: false),
+                       "1 draft this app cannot read and queued messages this app cannot read will be lost.")
     }
 
     /// A removal that fails is recorded and tried again at launch, so a deleted
@@ -306,10 +317,24 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: file("gone").path))
         XCTAssertEqual(ComposerDraft.pendingRemovalsForTesting, ["gone"])
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
-        // A launch: no draft is open, and the recorded removals run.
+        // A launch: no draft is open, and the recorded removals run. Until they have, the
+        // row's draft is fenced: its file is not read back.
         ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertTrue(ComposerDraft.shared(rowId: "gone").stored.isEmpty, "fenced across a relaunch")
         await ComposerDraft.retryPendingRemovals()
         XCTAssertFalse(FileManager.default.fileExists(atPath: file("gone").path), "removed this time")
         XCTAssertTrue(ComposerDraft.pendingRemovalsForTesting.isEmpty)
+    }
+
+    /// A draft whose file this app cannot read is counted as such, not as empty: clearing
+    /// local data would delete it.
+    func testAnUnreadableDraftIsNamedNotTakenAsEmpty() throws {
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file("unreadable"))
+        let unsent = ComposerDraft.unsent()
+        XCTAssertEqual(unsent.drafts, 0)
+        XCTAssertEqual(unsent.unreadable, 1)
+        XCTAssertNotEqual(SettingsView.currentLoss(), "Nothing unsent will be lost.")
     }
 }

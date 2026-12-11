@@ -462,7 +462,8 @@ final class AppModel {
     private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
         // The rows' drafts go with the conversation: resolved before the list forgets it.
         let rows = Set([conversationId] + (aggregateIdentity.map { listStore.transcriptRowIds(forAggregateId: $0) } ?? []))
-        Task { _ = await ComposerDraft.removeDeleted(rowIds: rows, productConversationId: aggregateIdentity) }
+        ComposerDraft.fenceDeleted(rowIds: rows, productConversationId: aggregateIdentity)
+        Task { _ = await ComposerDraft.removeFenced() }
         let notificationId: String
         if let aggregateIdentity {
             listStore.remove(aggregateId: aggregateIdentity)
@@ -1521,6 +1522,10 @@ final class AppModel {
         deletedProductHistoryIds.insert(productConversationId)
         deletedProductHistoryIds.formUnion(allTranscriptIds)
         tombstonesInstalled?()
+        // The drafts first: recorded for removal and removed before the history and the
+        // conversation that would find them again are.
+        _ = await ComposerDraft.removeDeleted(rowIds: allTranscriptIds, productConversationId: productConversationId)
+        guard apiGeneration == startedGeneration else { return false }
 
         _ = productHistoryGenerations.begin(productConversationId: productConversationId)
         let historyWriter = ProductHistorySnapshotStore.writer(
@@ -1547,10 +1552,6 @@ final class AppModel {
             DiskStore.remove(name: "outbox-\(transcriptId)")
         }
 
-        guard apiGeneration == startedGeneration else { return false }
-        // Before the list forgets the conversation: its rows' drafts, and any the server
-        // placed in it, are removed.
-        _ = await ComposerDraft.removeDeleted(rowIds: allTranscriptIds, productConversationId: productConversationId)
         guard apiGeneration == startedGeneration else { return false }
         listStore.remove(aggregateId: productConversationId)
         if pendingProductCloseConfirmation?.productConversationId == productConversationId {
