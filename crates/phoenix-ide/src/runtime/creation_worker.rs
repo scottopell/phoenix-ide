@@ -4306,8 +4306,11 @@ mod product_creation_delivery_replay_tests {
                 claim: provisioning.claim.clone(),
                 conversation,
                 authority_kind: AuthorityKind::Work,
-                environment: EnvironmentContext::UnownedCwd {
+                environment: EnvironmentContext::AllocatedWorktree {
                     cwd: intent.cwd.clone(),
+                    worktree_path: intent.cwd.clone(),
+                    branch_name: None,
+                    base_branch: None
                 },
                 git_publication: Some(ProductCreationGitPublicationFacts {
                     exact_checkout_oid: "repo-id".to_string(),

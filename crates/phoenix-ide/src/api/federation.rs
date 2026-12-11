@@ -3517,6 +3517,10 @@ pub(crate) struct NativeCreateRequest {
     pub(crate) source: NativeActionSourceCall,
 }
 
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes the field by reference"
+)]
 fn native_workspace_is_managed(
     workspace: &phoenix_core::domain::product_creation::ProductCreationWorkspace,
 ) -> bool {
@@ -8251,6 +8255,68 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         assert_response_remains_pending_after_authority_closes(&state.runtime, response).await;
+    }
+
+    #[tokio::test]
+    async fn native_create_destination_freezes_a_shared_checkout_and_refuses_a_plain_directory() {
+        use phoenix_core::domain::product_creation::ProductCreationWorkspace as Workspace;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let caller = InstanceId::new();
+        let local = state.db.instance_id().await.unwrap();
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"peer".parse().unwrap(),
+                &phoenix_core::domain::instance_identity::FederationCredentialVerifier::from_bearer(
+                    b"peer-test",
+                ),
+            )
+            .await
+            .unwrap();
+        let checkout = tempfile::tempdir_in(state.runtime.runtime_home()).unwrap();
+        crate::git_ops::run_git(checkout.path(), &["init"]).unwrap();
+        let plain = tempfile::tempdir_in(state.runtime.runtime_home()).unwrap();
+        let send = |cwd: &std::path::Path, workspace: Workspace| {
+            let mut request =
+                test_native_create_request(caller, local, cwd.to_string_lossy().into_owned());
+            request.workspace = workspace;
+            (request.request_id.clone(), request)
+        };
+
+        let (shared_id, shared) = send(checkout.path(), Workspace::UseThisCheckout);
+        let response = native_create_inner(
+            state.clone(),
+            test_native_create_peer(caller),
+            Ok(Json(shared)),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let job = state
+            .db
+            .get_product_creation_job(&shared_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.intent.workspace, Workspace::UseThisCheckout);
+
+        let (plain_id, refused) = send(plain.path(), Workspace::UseThisCheckout);
+        let response = native_create_inner(
+            state.clone(),
+            test_native_create_peer(caller),
+            Ok(Json(refused)),
+        )
+        .await
+        .into_response();
+        assert!(response.status().is_client_error(), "{}", response.status());
+        assert!(state
+            .db
+            .get_product_creation_job(&plain_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

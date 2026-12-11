@@ -528,6 +528,47 @@ pub(crate) async fn accept_create(
     accept_create_with_cwd_validator(runtime, req, source, validate_new_creation_cwd).await
 }
 
+async fn prepare_new_creation_cwd<F>(
+    runtime: &RuntimeManager,
+    req: &CreateProductConversationRequest,
+    internal: bool,
+    validator: F,
+) -> Result<CreationCwdPreparation, AppError>
+where
+    F: FnOnce(&str, &Path, bool) -> Result<String, String> + Send + 'static,
+{
+    let cwd = req.cwd.clone();
+    let home = runtime.runtime_home().to_path_buf();
+    let workspace = req.workspace;
+    let (prepared, checkout_check) = tokio::task::spawn_blocking(move || {
+        let prepared = validator(&cwd, &home, internal);
+        let checkout_check = match (&prepared, workspace) {
+            (Ok(cwd), ProductCreationWorkspace::UseThisCheckout) => {
+                require_git_checkout(Path::new(cwd))
+            }
+            (_, ProductCreationWorkspace::ManagedWorktree)
+            | (Err(_), ProductCreationWorkspace::UseThisCheckout) => Ok(()),
+        };
+        (prepared, checkout_check)
+    })
+    .await
+    .map_err(|error| {
+        AppError::Internal(format!(
+            "creation directory validation task failed: {error}"
+        ))
+    })?;
+    Ok(CreationCwdPreparation {
+        new: prepared
+            .clone()
+            .and_then(|cwd| checkout_check.map(|()| cwd)),
+        replay: if internal {
+            Ok(req.cwd.clone())
+        } else {
+            prepared
+        },
+    })
+}
+
 async fn accept_create_with_cwd_validator<F>(
     runtime: &RuntimeManager,
     req: CreateProductConversationRequest,
@@ -557,35 +598,7 @@ where
             replay: Ok(req.cwd.clone()),
         }
     } else {
-        let cwd = req.cwd.clone();
-        let home = runtime.runtime_home().to_path_buf();
-        let workspace = req.workspace;
-        let (prepared, checkout_check) = tokio::task::spawn_blocking(move || {
-            let prepared = validator(&cwd, &home, internal);
-            let checkout_check = match (&prepared, workspace) {
-                (Ok(cwd), ProductCreationWorkspace::UseThisCheckout) => {
-                    require_git_checkout(Path::new(cwd))
-                }
-                _ => Ok(()),
-            };
-            (prepared, checkout_check)
-        })
-        .await
-        .map_err(|error| {
-            AppError::Internal(format!(
-                "creation directory validation task failed: {error}"
-            ))
-        })?;
-        CreationCwdPreparation {
-            new: prepared
-                .clone()
-                .and_then(|cwd| checkout_check.map(|()| cwd)),
-            replay: if internal {
-                Ok(req.cwd.clone())
-            } else {
-                prepared
-            },
-        }
+        prepare_new_creation_cwd(runtime, &req, internal, validator).await?
     };
     let local_instance_id = runtime.db().instance_id().await.map_err(db_to_app)?;
     let outcome = match &source {
@@ -865,15 +878,15 @@ mod tests {
             .unwrap()
             .is_none());
 
-        let managed = create(&plain_path, Workspace::ManagedWorktree);
-        let managed_id = managed.request_id.clone();
-        accept_create(&manager, managed, CreateSource::UserApi)
+        let default_request = create(&plain_path, Workspace::ManagedWorktree);
+        let default_id = default_request.request_id.clone();
+        accept_create(&manager, default_request, CreateSource::UserApi)
             .await
             .unwrap();
         assert_eq!(
             manager
                 .db()
-                .get_product_creation_job(&managed_id)
+                .get_product_creation_job(&default_id)
                 .await
                 .unwrap()
                 .unwrap()
@@ -902,9 +915,9 @@ mod tests {
             default_llm_language: LlmLanguage::default(),
         };
         let source = coordinator_source("workspace");
-        let managed =
+        let by_default =
             resolve_test_intent(local_instance_id, &manager, &req, &source, new()).unwrap();
-        assert_eq!(managed.workspace, Workspace::ManagedWorktree);
+        assert_eq!(by_default.workspace, Workspace::ManagedWorktree);
         req.workspace = Workspace::UseThisCheckout;
         let shared =
             resolve_test_intent(local_instance_id, &manager, &req, &source, new()).unwrap();

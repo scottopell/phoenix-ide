@@ -169,7 +169,9 @@ fn create_decodes_the_workspace_choice_and_rejects_unknown_names() {
         }
         serde_json::from_value::<CreateRequest>(request).map(|request| match request {
             CreateRequest::Create { workspace, .. } => workspace,
-            _ => unreachable!("submit() is a create request"),
+            CreateRequest::Options { .. } | CreateRequest::Read { .. } => {
+                unreachable!("submit() is a create request")
+            }
         })
     };
     assert_eq!(workspace(None).unwrap(), None);

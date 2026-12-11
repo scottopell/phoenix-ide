@@ -1337,6 +1337,14 @@ async fn native_create_test_fixture() -> NativeCreateTestFixture {
     }
 }
 
+fn native_case_workspace(case: &str) -> ProductCreationWorkspace {
+    if case == "shared_checkout_unsupported" {
+        ProductCreationWorkspace::UseThisCheckout
+    } else {
+        ProductCreationWorkspace::ManagedWorktree
+    }
+}
+
 async fn run_native_create_case(
     fixture: &NativeCreateTestFixture,
     case: &'static str,
@@ -1352,11 +1360,7 @@ async fn run_native_create_case(
         effort: None,
         language: None,
         start: NativeCreateStart::SubmitObjective,
-        workspace: if case == "shared_checkout_unsupported" {
-            ProductCreationWorkspace::UseThisCheckout
-        } else {
-            ProductCreationWorkspace::ManagedWorktree
-        },
+        workspace: native_case_workspace(case),
         source: NativeActionSourceCall {
             source_transcript_id: fixture.coordinator_id.clone(),
             ..source_call()

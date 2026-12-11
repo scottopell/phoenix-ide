@@ -488,7 +488,9 @@ fn git_status_of(snapshot: &CheckoutSnapshot) -> String {
         .iter()
         .find(|entry| entry.starts_with(marker))
         .unwrap();
-    entry[marker.len()..]
+    entry
+        .strip_prefix(marker)
+        .unwrap()
         .lines()
         .filter(|line| !line.starts_with("! "))
         .collect::<Vec<_>>()
