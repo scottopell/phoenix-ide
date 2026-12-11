@@ -30,7 +30,7 @@ enum TranscriptUnit: Identifiable {
         switch self {
         case .message(let message): [message]
         case .toolRun(let run): run.messages
-        case .agentTurn(let turn): [turn.agent] + turn.calls.compactMap { turn.results[$0.id] }
+        case .agentTurn(let turn): [turn.agent] + turn.asides + turn.calls.compactMap { turn.results[$0.id] }
         }
     }
 
@@ -38,7 +38,9 @@ enum TranscriptUnit: Identifiable {
         switch self {
         case .message(let message): message.message_id == messageID
         case .toolRun(let run): run.messages.contains { $0.message_id == messageID }
-        case .agentTurn(let turn): turn.agent.message_id == messageID || turn.results.values.contains { $0.message_id == messageID }
+        case .agentTurn(let turn):
+            turn.agent.message_id == messageID || turn.asides.contains { $0.message_id == messageID }
+                || turn.results.values.contains { $0.message_id == messageID }
         }
     }
 
@@ -74,6 +76,9 @@ enum TranscriptUnit: Identifiable {
             let resultID = message.message_type == "tool" ? message.content["tool_use_id"]?.stringValue : nil
             if let id = resultID, turn?.calls.contains(where: { $0.id == id }) == true {
                 turn?.results[id] = message
+            } else if let id = resultID, turn?.thinkIDs.contains(id) == true {
+                // A `think` call's result stays with its turn, drawn after its prose.
+                turn?.asides.append(message)
             } else if let uses = toolOnlyCalls(message) {
                 closeTurn()
                 pending.append(message)
@@ -134,7 +139,11 @@ enum ToolOutcome: Equatable {
 struct AgentTurn {
     let agent: Message
     let calls: [(id: String, name: String, block: JSONValue)]
+    /// Its `think` calls, which its prose draws, not its chips.
+    let thinkIDs: Set<String>
     var results: [String: Message] = [:]
+    /// The results of its `think` calls, in order.
+    var asides: [Message] = []
 
     /// An agent message with text and at least one tool call other than `think`.
     init?(_ message: Message) {
@@ -147,6 +156,9 @@ struct AgentTurn {
             return (id, name, block)
         }
         guard !calls.isEmpty else { return nil }
+        thinkIDs = Set(blocks.compactMap { block in
+            block["type"]?.stringValue == "tool_use" && block["name"]?.stringValue == "think" ? block["id"]?.stringValue : nil
+        })
         agent = message
         self.calls = calls
     }

@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import PhoenixMobile
@@ -56,5 +57,58 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertTrue(TranscriptUnit.build(FixtureScenario.agentTurnMessages, compact: false).allSatisfy {
             if case .message = $0 { return true } else { return false }
         })
+    }
+
+    private func message(_ json: String) throws -> Message {
+        try JSONDecoder().decode(Message.self, from: Data(json.utf8))
+    }
+
+    /// A `think` call's result arriving before another call's does not close the turn: the
+    /// later result still reaches its chip, and the thought stays with the turn.
+    func testAThinkResultKeepsItsTurnOpen() throws {
+        let messages = [
+            try message(#"{"message_id":"a","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Reading it."},{"type":"tool_use","id":"t1","name":"think","input":{"thoughts":"x"}},{"type":"tool_use","id":"r1","name":"read_file","input":{"path":"a.swift"}}]}"#),
+            try message(#"{"message_id":"tr","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"t1","content":"ok"}}"#),
+            try message(#"{"message_id":"rr","sequence_id":3,"message_type":"tool","content":{"tool_use_id":"r1","content":"let a = 1"}}"#),
+        ]
+        let units = TranscriptUnit.build(messages, compact: true)
+        XCTAssertEqual(units.count, 1, "one turn, with both results")
+        guard case .agentTurn(let turn) = units.first else { return XCTFail("a turn") }
+        XCTAssertEqual(turn.outcome("r1"), .done, "the read's result reached its chip")
+        XCTAssertEqual(turn.asides.map(\.message_id), ["tr"])
+        XCTAssertTrue(units[0].contains("tr") && units[0].contains("rr"))
+        XCTAssertEqual(units[0].messages.map(\.message_id), ["a", "tr", "rr"])
+    }
+
+    /// Two turns that reuse a call id keep apart what the reader opened in each: every part
+    /// of a turn is scoped by its message, as a message row's are.
+    @MainActor
+    func testTwoTurnsReusingACallIDKeepTheirOwnDisclosure() throws {
+        func turn(_ id: String) throws -> AgentTurn {
+            try XCTUnwrap(AgentTurn(try message(#"{"message_id":"\#(id)","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Run it."},{"type":"tool_use","id":"x","name":"read_file","input":{"path":"a.swift"}}]}"#)))
+        }
+        var first = try turn("turn-a"), second = try turn("turn-b")
+        let result = try message(#"{"message_id":"rx","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"x","content":"let a = 1"}}"#)
+        first.results["x"] = result
+        second.results["x"] = result
+        for turn in [first, second] where ToolChipSelection.shared.selected(in: turn.agent.message_id) != "x" {
+            ToolChipSelection.shared.toggle("x", in: turn.agent.message_id)
+        }
+        let state = TranscriptRowState()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 1200)
+        window.rootViewController = UIHostingController(rootView: VStack {
+            AgentTurnRow(turn: first, toolIndex: [:])
+            AgentTurnRow(turn: second, toolIndex: [:])
+        }.environment(state).frame(width: 360))
+        window.isHidden = false
+        defer { window.isHidden = true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.3))
+        let byName = Dictionary(grouping: state.keysForTesting, by: \.name)
+        XCTAssertFalse(byName.isEmpty, "the opened calls read their disclosure state")
+        for (name, keys) in byName {
+            XCTAssertEqual(Set(keys.compactMap(\.scope.parts.first)), ["turn-a", "turn-b"], "\(name) is kept per turn")
+        }
     }
 }

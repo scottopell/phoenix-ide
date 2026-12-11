@@ -37,6 +37,11 @@ final class TranscriptRowState {
 
     func isOpen(_ key: RowPartKey) -> Bool { part(key).open }
 
+    #if DEBUG
+    /// The parts asked for so far, for tests.
+    var keysForTesting: Set<RowPartKey> { Set(parts.keys) }
+    #endif
+
     func set(_ key: RowPartKey, open: Bool) { part(key).open = open }
 }
 

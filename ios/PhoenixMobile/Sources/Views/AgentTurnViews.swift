@@ -26,6 +26,12 @@ struct AgentTurnRow: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             AgentMessageView(messageID: turn.agent.message_id, content: turn.agent.content, hidesToolCalls: true)
+            ForEach(turn.asides, id: \.message_id) { aside in
+                ToolResultMessageView(
+                    content: aside.content, toolUse: aside.content["tool_use_id"]?.stringValue.flatMap { toolIndex[$0] },
+                    displayData: aside.display_data)
+                    .rowScope(aside.message_id)
+            }
             ChipFlow(spacing: 6) {
                 ForEach(turn.calls, id: \.id) { call in
                     chip(call)
@@ -42,6 +48,9 @@ struct AgentTurnRow: View {
                 .accessibilityIdentifier("transcript.toolChip.opened")
             }
         }
+        // As `MessageView` scopes a message's rows: a call id reused in another turn keeps its
+        // own disclosure state.
+        .rowScope(turn.agent.message_id)
     }
 
     @ViewBuilder
