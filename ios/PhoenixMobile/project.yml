@@ -56,8 +56,6 @@ targets:
         # Export compliance: HTTPS comes from iOS, and CryptoKit only hashes (SHA-256 of
         # the server certificate). See ios/README.md before adding any encryption.
         ITSAppUsesNonExemptEncryption: false
-        # The scroll meter samples every frame a ProMotion display draws (120 Hz).
-        CADisableMinimumFrameDurationOnPhone: true
         UILaunchScreen: {}
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true

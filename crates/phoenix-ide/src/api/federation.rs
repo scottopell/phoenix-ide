@@ -1,6 +1,8 @@
 pub(crate) mod gate;
 pub(crate) mod peer_text;
+pub(crate) mod question_answers;
 pub(crate) mod subscriptions;
+pub(crate) mod task_proposals;
 
 pub use gate::FederationEnabled;
 

@@ -2571,6 +2571,8 @@ pub enum TaskApprovalOutcome {
     FeedbackProvided {
         annotations: String,
     },
+    /// A Coordinator's decision, guarded by the proposal occurrence it inspected.
+    Delegated(crate::domain::task_approval::DelegatedTaskDecision),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]

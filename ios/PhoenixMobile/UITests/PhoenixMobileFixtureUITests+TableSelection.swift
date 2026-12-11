@@ -69,47 +69,4 @@ extension PhoenixMobileFixtureUITests {
         XCTAssertFalse(app.menuItems["Add note"].appears(within: 1.5), "no selection began")
         attachScreenshot(named: "table-drag-rests")
     }
-
-    /// The items of the link menu showing now, top to bottom, read once it is shown. A
-    /// context menu can take many seconds to finish appearing on a slow machine.
-    private func linkMenuTitles(_ which: String) -> [String] {
-        let titles = ["Open Link", "Add to Reading List", "Copy Link", "Share…", "Copy", "Look Up", "Translate"]
-        XCTAssertTrue(app.buttons["Copy Link"].appears(within: 30), "the \(which) link's menu is showing")
-        return titles.compactMap { title -> (String, CGFloat)? in
-            let item = app.buttons[title]
-            return item.exists ? (title, item.frame.minY) : nil
-        }.sorted { $0.1 < $1.1 }.map(\.0)
-    }
-
-    /// Closes the link menu by one of its items, which closes it wherever it is drawn.
-    private func closeLinkMenu(_ which: String) {
-        app.buttons["Copy Link"].tap()
-        XCTAssertTrue(app.buttons["Copy Link"].vanishes(within: 30), "the \(which) link's menu closed")
-    }
-
-    /// A link in a table cell has the menu a link in a paragraph has, item for item, as the
-    /// system shows them on this machine.
-    func testALinkInATableCellHasTheParagraphsLinkMenu() {
-        launchFixture(.markdown)
-        XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10), "the markdown fixture is ready")
-        let links = app.descendants(matching: .any).matching(NSPredicate(
-            format: "(label == 'link' OR value == 'link') AND (elementType == %d OR elementType == %d)",
-            XCUIElement.ElementType.link.rawValue, XCUIElement.ElementType.staticText.rawValue))
-        let paragraph = links.element(boundBy: 0)
-        XCTAssertTrue(paragraph.appears(within: 5), "the paragraph's link is shown")
-        paragraph.press(forDuration: 1.2)
-        let inParagraph = linkMenuTitles("paragraph")
-        attachScreenshot(named: "link-menu-paragraph")
-        closeLinkMenu("paragraph")
-
-        let cell = links.element(boundBy: 1)
-        for _ in 0..<6 where !(cell.exists && cell.isHittable) { app.swipeUp(velocity: .slow) }
-        XCTAssertTrue(cell.isHittable, "the cell's link is on screen")
-        cell.press(forDuration: 1.2)
-        let inCell = linkMenuTitles("cell")
-        attachScreenshot(named: "link-menu-cell")
-        closeLinkMenu("cell")
-        XCTAssertFalse(inParagraph.isEmpty, "the paragraph's menu has items")
-        XCTAssertEqual(inCell, inParagraph, "the cell's link menu is the paragraph's, item for item")
-    }
 }

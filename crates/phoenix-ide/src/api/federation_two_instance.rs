@@ -14,7 +14,9 @@ use tokio_util::sync::CancellationToken;
 use super::handlers::{create_router, hard_delete_cascade_tests::make_test_state};
 
 mod query;
+mod question_answers;
 mod subscriptions;
+mod task_proposals;
 
 struct TestInstance {
     tempdir: tempfile::TempDir,

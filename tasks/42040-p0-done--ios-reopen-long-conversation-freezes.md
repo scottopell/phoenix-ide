@@ -142,3 +142,12 @@ with tool calls) for both runs. About five minutes.
   to the view's structure or heights moves SwiftUI off the configuration that doesn't
   converge. Nothing relies on it, and the block is not kept on the flag-off path for a
   control's sake.
+
+## Slice (c): the collection is the only transcript
+
+The lazy stack, the container switch and the Settings preview are deleted, so the
+loop this task measured has no container left to run in. Compact tool activity is on
+by default, the Settings footer's warning is gone, and `testAnOpenedRunClosesAgain`
+runs without its skip. What is left before merge is the device check: VoiceOver
+(the checklist above) and the scroll-hitch comparison, which runs against the last
+TestFlight build that still had both containers.

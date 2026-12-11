@@ -33,6 +33,7 @@ use phoenix_core::domain::retry_policy::{
     AutoRetryPolicy, LlmFailureObservation, GENERIC_MAX_ATTEMPTS, OVERLOAD_MAX_ATTEMPTS,
 };
 use phoenix_core::domain::sub_agent_result::{continued_child_result, continued_child_run_id};
+use phoenix_core::domain::task_approval::DelegatedChoice;
 use phoenix_core::domain::tool_round::{
     result_for_invocation, validate_response_tool_calls, ToolRoundAssembly, ToolRoundError,
 };
@@ -2780,6 +2781,81 @@ fn creation_provisioned_transition(
     Ok(result)
 }
 
+fn task_rejected_result(
+    source: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
+) -> ParentTransitionResult {
+    let (text, message_id, origin, idempotent) = source.map_or_else(
+        || {
+            (
+                "Task rejected.",
+                uuid::Uuid::new_v4().to_string(),
+                phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                false,
+            )
+        },
+        |source| {
+            (
+                "Task rejected by a Coordinator.",
+                source.message_id().to_owned(),
+                source.origin().clone(),
+                // A retried decision names the same message; persisting it again is a no-op.
+                true,
+            )
+        },
+    );
+    ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
+        .with_effect(Effect::PersistMessage {
+            content: phoenix_core::domain::db_schema::MessageContent::system(text),
+            display_data: None,
+            usage_data: None,
+            message_id,
+            idempotent,
+            origin,
+        })
+        .with_effect(Effect::PersistState)
+        .with_effect(Effect::notify_state_change())
+        .with_effect(Effect::notify_agent_done())
+}
+
+fn task_feedback_result(
+    annotations: &str,
+    source: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
+) -> ParentTransitionResult {
+    let (notice, origin, feedback_id) = match source {
+        None => (
+            "Plan not approved. The user provided feedback below. \
+             You must call propose_task again with a revised plan \
+             that addresses their feedback.",
+            phoenix_core::domain::db_schema::InputOrigin::UserApi,
+            uuid::Uuid::new_v4().to_string(),
+        ),
+        Some(source) => (
+            "Plan not approved. A Coordinator, not the user, provided feedback below. \
+             You must call propose_task again with a revised plan \
+             that addresses their feedback.",
+            source.origin().clone(),
+            source.message_id().to_owned(),
+        ),
+    };
+    ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting { attempt: 1 }))
+        .with_effect(Effect::PersistMessage {
+            content: phoenix_core::domain::db_schema::MessageContent::system(notice),
+            display_data: None,
+            usage_data: None,
+            message_id: uuid::Uuid::new_v4().to_string(),
+            idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+        })
+        .with_effect(Effect::PersistUserInputMessage {
+            origin,
+            content: phoenix_core::domain::db_schema::MessageContent::user(annotations),
+            message_id: feedback_id,
+        })
+        .with_effect(Effect::PersistState)
+        .with_effect(Effect::notify_state_change())
+        .with_effect(Effect::RequestLlm)
+}
+
 /// Parent transition function. Handles parent-only states and events, delegates
 /// core state + core event combinations to `transition_core`.
 ///
@@ -2835,6 +2911,7 @@ pub fn transition_parent(
                     priority: *priority,
                     plan: plan.clone(),
                     reviewed_proposal: reviewed_proposal.clone(),
+                    approved_by: None,
                 })
                 .with_effect(Effect::notify_state_change())
                 .with_effect(Effect::RequestLlm),
@@ -2869,6 +2946,7 @@ pub fn transition_parent(
                     priority: *priority,
                     plan: plan.clone(),
                     reviewed_proposal: reviewed_proposal.clone(),
+                    approved_by: None,
                 })
                 .with_effect(Effect::notify_state_change())
                 .with_effect(Effect::RequestContinuation { request }),
@@ -2880,28 +2958,7 @@ pub fn transition_parent(
             ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
                 outcome: TaskApprovalOutcome::FeedbackProvided { annotations },
             }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting { attempt: 1 }))
-                .with_effect(Effect::PersistMessage {
-                    content: phoenix_core::domain::db_schema::MessageContent::system(
-                        "Plan not approved. The user provided feedback below. \
-                         You must call propose_task again with a revised plan \
-                         that addresses their feedback.",
-                    ),
-                    display_data: None,
-                    usage_data: None,
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    idempotent: false,
-                })
-                .with_effect(Effect::PersistUserInputMessage {
-                    origin: phoenix_core::domain::db_schema::InputOrigin::UserApi,
-                    content: phoenix_core::domain::db_schema::MessageContent::user(annotations),
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                })
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::notify_state_change())
-                .with_effect(Effect::RequestLlm),
-        ),
+        ) => Ok(task_feedback_result(&annotations, None)),
 
         (
             ParentState::AwaitingTaskApproval { .. },
@@ -2909,21 +2966,48 @@ pub fn transition_parent(
                 outcome: TaskApprovalOutcome::Rejected,
             })
             | ParentEvent::Core(CoreEvent::UserCancel { .. }),
-        ) => Ok(
-            ParentTransitionResult::new(ParentState::Core(CoreState::Idle))
-                .with_effect(Effect::PersistMessage {
-                    content: phoenix_core::domain::db_schema::MessageContent::system(
-                        "Task rejected.",
-                    ),
-                    display_data: None,
-                    usage_data: None,
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    idempotent: false,
-                })
-                .with_effect(Effect::PersistState)
-                .with_effect(Effect::notify_state_change())
-                .with_effect(Effect::notify_agent_done()),
-        ),
+        ) => Ok(task_rejected_result(None)),
+
+        (
+            ParentState::AwaitingTaskApproval {
+                task_file,
+                title,
+                priority,
+                plan,
+                reviewed_proposal,
+            },
+            ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Delegated(decision),
+            }),
+        ) => {
+            if !decision.guard.matches(reviewed_proposal.as_ref()) {
+                return Err(TransitionError::InvalidTransition {
+                    state: "AwaitingTaskApproval",
+                    event: "stale task proposal occurrence",
+                });
+            }
+            Ok(match &decision.choice {
+                DelegatedChoice::Approve => {
+                    ParentTransitionResult::new(ParentState::Core(CoreState::LlmRequesting {
+                        attempt: 1,
+                    }))
+                    .with_effect(Effect::ApproveTask {
+                        task_file: task_file.clone(),
+                        title: title.clone(),
+                        priority: *priority,
+                        plan: plan.clone(),
+                        reviewed_proposal: reviewed_proposal.clone(),
+                        approved_by: Some(decision.source.clone()),
+                    })
+                    .with_effect(Effect::notify_state_change())
+                    .with_effect(Effect::RequestLlm)
+                }
+                DelegatedChoice::Reject => task_rejected_result(Some(&decision.source)),
+                DelegatedChoice::RequestChanges { feedback } => {
+                    task_feedback_result(feedback, Some(&decision.source))
+                }
+            })
+        }
 
         (
             ParentState::AwaitingUserResponse { .. },
@@ -3971,6 +4055,17 @@ pub fn transition_parent(
                 | CoreEvent::ContinuationFailed { .. },
             ),
         ) => Ok(ParentTransitionResult::new(state.clone())),
+
+        // A delegated decision names an occurrence; it is never silently absorbed.
+        (
+            state,
+            ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Delegated(_),
+            }),
+        ) => Err(TransitionError::InvalidTransition {
+            state: state.variant_name(),
+            event: "task proposal is no longer pending",
+        }),
 
         // Stale TaskApprovalDecided
         (state, ParentEvent::Parent(ParentOnlyEvent::TaskApprovalDecided { .. })) => {
@@ -6793,6 +6888,213 @@ mod tests {
                 Effect::RequestContinuation { request },
             ] if request.operation_id == "op-1" && request.attempt == 2
         ));
+    }
+
+    fn delegated_fixture() -> (
+        ConvState,
+        phoenix_core::domain::task_approval::ProposalGuard,
+        phoenix_core::domain::task_approval::TaskDecisionSource,
+    ) {
+        use phoenix_core::domain::task_approval::{
+            ProposalGuard, ProposalOccurrence, ReviewedProposal, TaskDecisionSource,
+        };
+        let task_source = phoenix_core::task_source::TaskSource::detect("plan.md").unwrap();
+        let reviewed = ReviewedProposal::capture(
+            ProposalOccurrence::capture("assistant-1", "tool-1").unwrap(),
+            &task_source,
+            "Check the result",
+        );
+        let guard = ProposalGuard {
+            occurrence: reviewed.occurrence.clone(),
+            body_sha256: reviewed.body_sha256.clone(),
+        };
+        let state = ConvState::AwaitingTaskApproval {
+            task_file: "plan.md".to_string(),
+            title: "Review".to_string(),
+            priority: phoenix_core::task_source::Priority::P1,
+            plan: "Check the result".to_string(),
+            reviewed_proposal: Some(reviewed),
+        };
+        let source = TaskDecisionSource::new(
+            "decision-1".to_string(),
+            phoenix_core::domain::db_schema::InputOrigin::InternalConversation {
+                product_conversation_id:
+                    phoenix_core::domain::product_conversation::ProductConversationId::new(),
+                transcript_id: "coordinator".to_string(),
+                source_call: None,
+            },
+        )
+        .unwrap();
+        (state, guard, source)
+    }
+
+    fn delegated(
+        state: &ConvState,
+        guard: &phoenix_core::domain::task_approval::ProposalGuard,
+        source: &phoenix_core::domain::task_approval::TaskDecisionSource,
+        choice: phoenix_core::domain::task_approval::DelegatedChoice,
+    ) -> Result<TransitionResult, TransitionError> {
+        transition(
+            state,
+            &test_context(),
+            Event::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Delegated(
+                    phoenix_core::domain::task_approval::DelegatedTaskDecision {
+                        guard: guard.clone(),
+                        source: source.clone(),
+                        choice,
+                    },
+                ),
+            },
+        )
+    }
+
+    #[test]
+    fn delegated_request_changes_is_attributed_to_the_coordinator_not_the_user() {
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let (state, guard, source) = delegated_fixture();
+        let result = delegated(
+            &state,
+            &guard,
+            &source,
+            DelegatedChoice::RequestChanges {
+                feedback: "Add tests".to_string(),
+            },
+        )
+        .expect("matching guard transitions");
+        assert!(matches!(
+            result.new_state,
+            ConvState::LlmRequesting { attempt: 1 }
+        ));
+        let input = result
+            .effects
+            .iter()
+            .find_map(|effect| {
+                if let Effect::PersistUserInputMessage {
+                    origin, message_id, ..
+                } = effect
+                {
+                    Some((origin, message_id))
+                } else {
+                    None
+                }
+            })
+            .expect("feedback is persisted as an input message");
+        assert_eq!(input.0, source.origin());
+        assert_ne!(
+            *input.0,
+            phoenix_core::domain::db_schema::InputOrigin::UserApi
+        );
+        assert_eq!(input.1, "decision-1");
+        assert!(result.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PersistMessage { content, .. }
+                if format!("{content:?}").contains("not the user")
+        )));
+    }
+
+    #[test]
+    fn delegated_reject_and_approve_carry_the_decision_identity() {
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let (state, guard, source) = delegated_fixture();
+        let rejected = delegated(&state, &guard, &source, DelegatedChoice::Reject)
+            .expect("matching guard rejects");
+        assert!(matches!(rejected.new_state, ConvState::Idle));
+        assert!(rejected.effects.iter().any(|effect| matches!(
+            effect,
+            Effect::PersistMessage { message_id, content, .. }
+                if message_id == "decision-1" && format!("{content:?}").contains("by a Coordinator")
+        )));
+        let approved = delegated(&state, &guard, &source, DelegatedChoice::Approve)
+            .expect("matching guard approves");
+        assert!(matches!(
+            approved.new_state,
+            ConvState::LlmRequesting { attempt: 1 }
+        ));
+        assert!(matches!(
+            approved.effects.first(),
+            Some(Effect::ApproveTask { approved_by: Some(by), .. }) if by == &source
+        ));
+    }
+
+    #[test]
+    fn rejection_origin_is_the_coordinator_when_delegated_and_the_system_when_human() {
+        use phoenix_core::domain::db_schema::InputOrigin;
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let origin_of = |result: &TransitionResult| {
+            result
+                .effects
+                .iter()
+                .find_map(|effect| {
+                    if let Effect::PersistMessage {
+                        origin, idempotent, ..
+                    } = effect
+                    {
+                        Some((origin.clone(), *idempotent))
+                    } else {
+                        None
+                    }
+                })
+                .expect("a rejection persists its notice")
+        };
+        let (state, guard, source) = delegated_fixture();
+        let delegated_result = delegated(&state, &guard, &source, DelegatedChoice::Reject)
+            .expect("matching guard rejects");
+        assert_eq!(
+            origin_of(&delegated_result),
+            (source.origin().clone(), true),
+            "a delegated rejection keeps the Coordinator's origin and replays idempotently"
+        );
+        let human = transition(
+            &state,
+            &test_context(),
+            Event::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Rejected,
+            },
+        )
+        .expect("a human rejection transitions");
+        assert_eq!(origin_of(&human), (InputOrigin::SystemGenerated, false));
+    }
+
+    #[test]
+    fn delegated_decision_with_the_wrong_occurrence_or_digest_changes_nothing() {
+        use phoenix_core::domain::task_approval::{DelegatedChoice, ProposalOccurrence};
+        let (state, guard, source) = delegated_fixture();
+        let mut other_occurrence = guard.clone();
+        other_occurrence.occurrence = ProposalOccurrence::capture("assistant-2", "tool-1").unwrap();
+        let mut other_digest = guard.clone();
+        other_digest.body_sha256 = "0".repeat(64);
+        for wrong in [other_occurrence, other_digest] {
+            for choice in [
+                DelegatedChoice::Approve,
+                DelegatedChoice::Reject,
+                DelegatedChoice::RequestChanges {
+                    feedback: "x".to_string(),
+                },
+            ] {
+                assert!(matches!(
+                    delegated(&state, &wrong, &source, choice),
+                    Err(TransitionError::InvalidTransition { .. })
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn delegated_decision_is_refused_for_legacy_pending_and_other_states() {
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let (_, guard, source) = delegated_fixture();
+        let legacy = ConvState::AwaitingTaskApproval {
+            task_file: "plan.md".to_string(),
+            title: "Review".to_string(),
+            priority: phoenix_core::task_source::Priority::P1,
+            plan: "Check the result".to_string(),
+            reviewed_proposal: None,
+        };
+        assert!(delegated(&legacy, &guard, &source, DelegatedChoice::Reject).is_err());
+        // A human decision against a stale state is absorbed; a delegated one
+        // is an error, because the caller must learn it did not apply.
+        assert!(delegated(&ConvState::Idle, &guard, &source, DelegatedChoice::Reject).is_err());
     }
 
     #[test]

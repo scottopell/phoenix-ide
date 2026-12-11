@@ -66,12 +66,12 @@ fn ensure_terminal_action_legal(conv: &Conversation, action: &str) -> Result<(),
 // Task Approval (REQ-BED-028)
 // ============================================================
 
-async fn ensure_task_approval_authorized(
-    state: &AppState,
+pub(crate) async fn ensure_task_approval_authorized(
+    runtime: &crate::runtime::RuntimeManager,
     conversation: &crate::db::Conversation,
 ) -> Result<(), AppError> {
     let approval_authority =
-        crate::resource_authority::resolve_resource_authority(state.runtime.db(), conversation)
+        crate::resource_authority::resolve_resource_authority(runtime.db(), conversation)
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
             .task_approval_authority();
@@ -84,8 +84,8 @@ async fn ensure_task_approval_authorized(
     }
 }
 
-async fn require_task_lifecycle_admission(
-    state: &AppState,
+pub(crate) async fn require_task_lifecycle_admission(
+    runtime: &crate::runtime::RuntimeManager,
     conversation: &crate::db::Conversation,
 ) -> Result<(), AppError> {
     if conversation.runtime_role == crate::work_scope::RuntimeRole::SubAgent {
@@ -93,8 +93,7 @@ async fn require_task_lifecycle_admission(
             "Sub-agents cannot own task lifecycle decisions".to_string(),
         ));
     }
-    match state
-        .runtime
+    match runtime
         .db()
         .message_target_admission(&conversation.id)
         .await
@@ -136,8 +135,8 @@ pub(crate) async fn approve_task(
         ));
     }
 
-    ensure_task_approval_authorized(&state, &conv).await?;
-    require_task_lifecycle_admission(&state, &conv).await?;
+    ensure_task_approval_authorized(&state.runtime, &conv).await?;
+    require_task_lifecycle_admission(&state.runtime, &conv).await?;
 
     let handoff = body.map(|Json(req)| req.handoff).unwrap_or_default();
     // 3. Dispatch approval event to state machine
@@ -177,7 +176,7 @@ pub(crate) async fn reject_task(
         ));
     }
 
-    require_task_lifecycle_admission(&state, &conv).await?;
+    require_task_lifecycle_admission(&state.runtime, &conv).await?;
 
     state
         .runtime
@@ -213,7 +212,7 @@ pub(crate) async fn task_feedback(
         ));
     }
 
-    require_task_lifecycle_admission(&state, &conv).await?;
+    require_task_lifecycle_admission(&state.runtime, &conv).await?;
 
     state
         .runtime
@@ -349,7 +348,7 @@ mod tests {
         let conversation = state.db.get_conversation(id).await.expect("conversation");
         assert!(conversation.project_id.is_none());
 
-        ensure_task_approval_authorized(&state, &conversation)
+        ensure_task_approval_authorized(&state.runtime, &conversation)
             .await
             .expect("active allocated WorkScope authorizes approval");
     }
@@ -398,10 +397,10 @@ mod tests {
             )
             .await
             .unwrap();
-        ensure_task_approval_authorized(&state, &parent)
+        ensure_task_approval_authorized(&state.runtime, &parent)
             .await
             .unwrap();
-        require_task_lifecycle_admission(&state, &parent)
+        require_task_lifecycle_admission(&state.runtime, &parent)
             .await
             .unwrap();
         let authority = crate::resource_authority::resolve_resource_authority(&state.db, &child)
@@ -415,11 +414,11 @@ mod tests {
             authority.task_approval_authority(),
             crate::resource_authority::TaskApprovalAuthority::SubAgent
         );
-        assert!(ensure_task_approval_authorized(&state, &child)
+        assert!(ensure_task_approval_authorized(&state.runtime, &child)
             .await
             .is_err());
         assert!(matches!(
-            require_task_lifecycle_admission(&state, &child).await,
+            require_task_lifecycle_admission(&state.runtime, &child).await,
             Err(AppError::BadRequest(message)) if message == "Sub-agents cannot own task lifecycle decisions"
         ));
         assert!(abandon_task(State(state.clone()), Path(child.id.clone()))
@@ -446,7 +445,7 @@ mod tests {
             .await
             .expect("conversation");
         let conversation = state.db.get_conversation(id).await.expect("conversation");
-        ensure_task_approval_authorized(&state, &conversation)
+        ensure_task_approval_authorized(&state.runtime, &conversation)
             .await
             .expect("a direct workspace can be approved without a repository");
     }

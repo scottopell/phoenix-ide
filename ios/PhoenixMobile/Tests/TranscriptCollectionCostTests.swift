@@ -3,25 +3,10 @@ import XCTest
 
 @testable import PhoenixMobile
 
-/// What a streaming reply costs the main thread, on the collection transcript (ADR-370)
-/// and on the lazy stack it replaces, driven the same way: a token every 20 ms.
+/// What a streaming reply costs the main thread, on the collection transcript (ADR-370),
+/// driven a token every 20 ms.
 @MainActor
 final class TranscriptCollectionCostTests: XCTestCase {
-    @Observable
-    final class Model {
-        var text = "The reply starts here."
-    }
-
-    private struct Stack: View {
-        let model: Model
-        let messages: [Message]
-        var body: some View {
-            ConversationTranscriptView(
-                messages: messages, toolIndex: [:], streamingText: model.text,
-                streamingRequestId: "cost")
-        }
-    }
-
     private var window: UIWindow?
     private let messages = Array(FixtureScenario.heavyMessages().suffix(51))
 
@@ -95,14 +80,6 @@ final class TranscriptCollectionCostTests: XCTestCase {
         XCTAssertEqual(view.contentOffset.y, end(), accuracy: 1, "the end is in view as the reply grows")
     }
 
-    func testAStreamedTokenOnTheLazyStack() throws {
-        let model = Model()
-        let controller = UIHostingController(rootView: Stack(model: model, messages: messages))
-        try host(controller)
-        let costs = stream(update: { model.text = $0 }, layout: { controller.view.layoutIfNeeded() })
-        print("streamed token cost, lazy stack: \(costs)")
-    }
-
     /// The longest the main thread goes without its run loop over the second after a
     /// transcript of all 484 messages first appears, with the open itself counted.
     private func largestGap(opening open: () -> Void) -> (open: Double, gap: Double) {
@@ -120,7 +97,7 @@ final class TranscriptCollectionCostTests: XCTestCase {
     }
 
     /// What the first row of its kind costs once per process (fonts, the Markdown caches)
-    /// is paid before either container is timed, so neither pays it for the other.
+    /// is paid before the transcript is timed.
     private func warmUp(_ messages: [Message]) {
         let host = UIHostingController(rootView: VStack {
             ForEach(messages.suffix(6), id: \.message_id) { MessageView(message: $0, toolIndex: [:]) }
@@ -156,22 +133,28 @@ final class TranscriptCollectionCostTests: XCTestCase {
         XCTAssertEqual(controller.heightsChanged, 0, "no row's height corrected after it was placed")
     }
 
-    func testAllOfALongConversationOpensOnTheLazyStack() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let model = Model()
-        model.text = ""
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        window.isHidden = false
-        self.window = window
-        let (opened, gap) = largestGap {
-            let controller = UIHostingController(rootView: Stack(model: model, messages: all))
-            window.rootViewController = controller
+    /// An update in which no row's content changed, as when the connection's state does,
+    /// applies no snapshot and configures no cell; one with a new message applies one.
+    func testAnUpdateThatChangesNoRowAppliesNothing() throws {
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        let environment = TranscriptRowEnvironment(values: EnvironmentValues(), model: nil)
+        controller.update(messages: messages, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
+        controller.view.layoutIfNeeded()
+        let applies = controller.applies
+        let configured = controller.cellsConfigured
+        let offset = controller.collectionView.contentOffset.y
+        for _ in 0..<5 {
+            controller.update(messages: messages, toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
             controller.view.layoutIfNeeded()
         }
-        print(String(format: "open of %d messages, lazy stack: %.1f ms, largest gap %.1f ms", all.count, opened, gap))
+        XCTAssertEqual(controller.applies, applies, "no snapshot for an update that changes no row")
+        XCTAssertEqual(controller.cellsConfigured, configured, "no cell configured again")
+        XCTAssertEqual(controller.collectionView.contentOffset.y, offset, accuracy: 0.5, "nothing moved")
+        let next = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"cost-new","sequence_id":100000,"message_type":"agent","content":[{"type":"text","text":"A new message."}]}"#.utf8))
+        controller.update(messages: messages + [next], toolIndex: [:], streamingText: "", streamingRequestId: nil, environment: environment)
+        XCTAssertEqual(controller.applies, applies + 1, "a new message is applied")
     }
 
     // MARK: - At the length of a long conversation
@@ -281,52 +264,5 @@ final class TranscriptCollectionCostTests: XCTestCase {
         let rows = MessageView.drawnForTesting.count
         print(String(format: "flick, collection: %d rows drawn, %d hosting controllers made, %d of %d frames dropped (%.2f a row), worst gap %.1f ms",
                      rows, controller.hostingsMade - madeBefore, dropped, gaps.count, Double(dropped) / Double(max(rows, 1)), (gaps.max() ?? 0) * 1000))
-    }
-
-    /// ADR-370's slice (c) gate (1): a row costs the collection no more than the lazy stack.
-    /// The structural part is asserted: the same row draws the same text views in either
-    /// container, in one hosting graph. Each container's first layout of it is printed.
-    func testARowDrawsTheSameTextViewsOnBothContainers() throws {
-        let all = FixtureScenario.heavyMessages()
-        warmUp(all)
-        let row = try XCTUnwrap(all.first {
-            $0.message_type == "agent" && ($0.content.arrayValue?.first?["text"]?.stringValue?.contains("| sample-3 |") ?? false)
-        }, "an agent row with a table, a paragraph and code")
-        func textViews(_ view: UIView) -> Int {
-            (view is UITextView && !view.isHidden ? 1 : 0) + view.subviews.reduce(0) { $0 + textViews($1) }
-        }
-
-        let collection = TranscriptCollectionController()
-        try host(collection)
-        let madeBefore = collection.hostingsMade
-        var start = CACurrentMediaTime()
-        collection.update(messages: [row], toolIndex: [:], streamingText: "", streamingRequestId: nil,
-                          environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil))
-        collection.view.layoutIfNeeded()
-        let collectionMs = (CACurrentMediaTime() - start) * 1000
-        turnMainRunLoop { textViews(collection.collectionView) > 0 }
-        let inCollection = textViews(collection.collectionView)
-        let graphs = collection.hostingsMade - madeBefore
-
-        let model = Model()
-        model.text = ""
-        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
-        let window = UIWindow(windowScene: scene)
-        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
-        window.isHidden = false
-        self.window = window
-        start = CACurrentMediaTime()
-        let stack = UIHostingController(rootView: Stack(model: model, messages: [row]))
-        window.rootViewController = stack
-        stack.view.layoutIfNeeded()
-        let stackMs = (CACurrentMediaTime() - start) * 1000
-        turnMainRunLoop { textViews(stack.view) >= textViews(collection.collectionView) }
-        let inStack = textViews(stack.view)
-
-        print(String(format: "one row's first layout: collection %.1f ms, lazy stack %.1f ms; text views %d and %d",
-                     collectionMs, stackMs, inCollection, inStack))
-        XCTAssertGreaterThan(inStack, 0, "the row draws its text")
-        XCTAssertEqual(inCollection, inStack, "the same text views in either container")
-        XCTAssertEqual(graphs, 1, "one hosting graph for the row")
     }
 }

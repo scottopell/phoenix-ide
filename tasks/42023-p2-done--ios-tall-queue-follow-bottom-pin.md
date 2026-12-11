@@ -70,3 +70,12 @@ Not yet checked on a device or with a live server.
 - `testWithATallQueueAReplyEndingAtTheEdgeIsFollowedAndNotPassed`: the bottom-anchor
   jump described above, seen only in Mac Catalyst full-class runs so far; it did not
   fail in 8 simulator full-class runs. What remains of this task is that case.
+
+## Closed with the lazy stack (ADR-370 slice c)
+
+The mechanism is `.defaultScrollAnchor(.bottom)` undoing a UIKit offset correction.
+The collection transcript has no bottom anchor: one owner places the offset after a
+layout pass. The tall-queue reply's-end cases run there in
+`testWithATallQueueAReplyEndingAtTheEdgeIsFollowedAndNotPassed`,
+`testWithATallQueueTheReplysEndIsFollowedAndNotPassed` and
+`testDraggingDownIntoATallQueueReadsIt`.

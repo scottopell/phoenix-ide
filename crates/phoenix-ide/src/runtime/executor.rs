@@ -186,6 +186,7 @@ enum AuthoritativeEffect {
         priority: crate::task_source::Priority,
         plan: String,
         reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
+        approved_by: Option<phoenix_core::domain::task_approval::TaskDecisionSource>,
     },
     ResolveTask {
         system_message: String,
@@ -255,13 +256,14 @@ impl ClassifiedEffect {
                 usage_data,
                 message_id,
                 idempotent,
+                origin,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::PersistMessage {
                 content,
                 display_data,
                 usage_data,
                 message_id,
                 idempotent,
-                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                origin,
             })),
             Effect::PersistUserInputMessage {
                 origin,
@@ -272,7 +274,8 @@ impl ClassifiedEffect {
                 display_data: None,
                 usage_data: None,
                 message_id,
-                idempotent: false,
+                // A retried decision names the same message; persisting it again is a no-op.
+                idempotent: true,
                 origin,
             })),
             Effect::PersistAuthoritativeUserMessage {
@@ -390,12 +393,14 @@ impl ClassifiedEffect {
                 priority,
                 plan,
                 reviewed_proposal,
+                approved_by,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::ApproveTask {
                 task_file,
                 title,
                 priority,
                 plan,
                 reviewed_proposal,
+                approved_by,
             })),
             Effect::ResolveTask {
                 system_message,
@@ -671,7 +676,7 @@ const DIRECT_TURN_TERMINAL_SETTLEMENT_RETRIES: u8 = 3;
 /// This is the final backstop applied to ALL tools at the persist choke point,
 /// on top of (not instead of) the per-tool line caps. 100 KB keeps a generous
 /// amount of legitimate output while making the pathological case impossible.
-const MAX_TOOL_OUTPUT_BYTES: usize = 100 * 1024;
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 100 * 1024;
 const _: () =
     assert!(phoenix_db::coordinator_tracking::TRACKING_DETAIL_BYTES < MAX_TOOL_OUTPUT_BYTES);
 
@@ -9830,6 +9835,7 @@ where
                 priority,
                 plan,
                 reviewed_proposal,
+                approved_by,
             } => {
                 let approved_state = self
                     .proposed_approval_state
@@ -9842,6 +9848,7 @@ where
                         priority,
                         plan,
                         reviewed_proposal,
+                        approved_by,
                     },
                     approved_state,
                     admitted,
@@ -13728,9 +13735,10 @@ where
             title,
             priority,
             plan,
+            approved_by,
             ..
         } = approval;
-        let message = self.approved_plan_message(&title, priority, &plan);
+        let message = self.approved_plan_message(&title, priority, &plan, approved_by.as_ref());
         let state_updated_at = phoenix_time::utc_now();
         let establishment = match self
             .storage
@@ -13791,16 +13799,28 @@ where
         title: &str,
         priority: crate::task_source::Priority,
         plan: &str,
+        approved_by: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
     ) -> crate::db::Message {
+        let approver = if approved_by.is_some() {
+            " by a Coordinator, not the user,"
+        } else {
+            ""
+        };
         let approval_msg = format!(
-            "Task approved in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
+            "Task approved{approver} in the current environment at {}.\n\n## Approved plan: {title}\n\nPriority: {priority}\n\n{plan}",
             self.context.filesystem_root().display(),
         );
-        let msg_id = uuid::Uuid::new_v4().to_string();
+        let msg_id = approved_by.map_or_else(
+            || uuid::Uuid::new_v4().to_string(),
+            |source| source.message_id().to_owned(),
+        );
         let content = MessageContent::User(crate::db::UserContent::meta(&approval_msg));
         let seq = self.broadcast_tx.next_seq();
         crate::db::Message {
-            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+            origin: approved_by.map_or(
+                phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                |source| source.origin().clone(),
+            ),
             message_id: msg_id,
             conversation_id: self.context.conversation_id.clone(),
             sequence_id: seq,
@@ -13934,6 +13954,7 @@ where
             priority,
             plan,
             reviewed_proposal,
+            approved_by: _,
         } = approval;
         self.install_live_state(
             ConvState::AwaitingTaskApproval {
@@ -13971,6 +13992,7 @@ struct TaskApprovalInput {
     priority: crate::task_source::Priority,
     plan: String,
     reviewed_proposal: Option<phoenix_core::domain::task_approval::ReviewedProposal>,
+    approved_by: Option<phoenix_core::domain::task_approval::TaskDecisionSource>,
 }
 
 #[derive(Debug)]
@@ -20746,6 +20768,7 @@ mod authoritative_user_message_effect_tests {
                 usage_data: None,
                 message_id: "exhausted-retry-message".to_string(),
                 idempotent: false,
+                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
             })
             .with_effect(Effect::PersistState);
 
@@ -22262,6 +22285,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Detached checkpoint".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22281,6 +22305,66 @@ mod approved_explore_follow_up_tests {
             .expect("detached checkpoint objective");
         assert_eq!(objective.task_id, "72005");
         assert_eq!(objective.task_file, task_file);
+    }
+
+    #[tokio::test]
+    async fn coordinator_approval_message_names_the_coordinator_and_its_decision_id() {
+        let (_tmp, repo_root) = init_repo();
+        let worktree = PathBuf::from(add_worktree(
+            &repo_root,
+            "coordinator-approved",
+            "coordinator-approved-branch",
+        ));
+        std::fs::create_dir(worktree.join("tasks")).unwrap();
+        let task_file = "tasks/72006-p1-ready--coordinator-approved.md";
+        let plan = "# Coordinator approved\n\nContinue in this worktree.\n";
+        std::fs::write(worktree.join(task_file), plan).unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let broadcast_tx = SseBroadcaster::new(16, 0);
+        let worktree_path = worktree.display().to_string();
+        let mut runtime =
+            approved_explore_runtime(worktree, task_file, plan, storage.clone(), broadcast_tx);
+        runtime.context.mode_context = Some(ModeContext::DetachedApprovedTask {
+            base_branch: "main".to_string(),
+            worktree_path,
+            task_id: "72006".to_string(),
+            task_title: "Coordinator approved".to_string(),
+        });
+        let authority_fence = crate::runtime::FatalLocalAuthorityFence::new();
+        let mut admitted = authority_fence.try_acquire().expect("open authority fence");
+        let origin = phoenix_core::domain::db_schema::InputOrigin::InternalConversation {
+            product_conversation_id:
+                phoenix_core::domain::product_conversation::ProductConversationId::new(),
+            transcript_id: "coordinator".to_string(),
+            source_call: None,
+        };
+        let source = phoenix_core::domain::task_approval::TaskDecisionSource::new(
+            "task-decision:abc".to_string(),
+            origin.clone(),
+        )
+        .unwrap();
+
+        runtime
+            .execute_approve_task(
+                TaskApprovalInput {
+                    approved_by: Some(source),
+                    task_file: task_file.to_string(),
+                    title: "Coordinator approved".to_string(),
+                    priority: crate::task_source::Priority::P1,
+                    plan: plan.to_string(),
+                    reviewed_proposal: None,
+                },
+                ConvState::LlmRequesting { attempt: 1 },
+                &mut admitted,
+            )
+            .await
+            .expect("coordinator approval");
+
+        let messages = storage.recorded_messages();
+        assert_eq!(messages.len(), 1);
+        assert_eq!(messages[0].origin, origin);
+        assert_eq!(messages[0].message_id, "task-decision:abc");
+        assert!(format!("{:?}", messages[0].content).contains("by a Coordinator, not the user"));
     }
 
     #[test]
@@ -22333,6 +22417,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22441,6 +22526,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22493,6 +22579,7 @@ mod approved_explore_follow_up_tests {
         let error = runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22547,6 +22634,7 @@ mod approved_explore_follow_up_tests {
         let error = runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22577,6 +22665,7 @@ mod approved_explore_follow_up_tests {
         recovered
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22626,6 +22715,7 @@ mod approved_explore_follow_up_tests {
         let error = runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -22682,6 +22772,7 @@ mod approved_explore_follow_up_tests {
         runtime
             .execute_approve_task(
                 TaskApprovalInput {
+                    approved_by: None,
                     task_file: task_file.to_string(),
                     title: "Follow up".to_string(),
                     priority: crate::task_source::Priority::P1,
@@ -28646,6 +28737,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: "terminal-message".to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .with_effect(Effect::PersistState);
 
@@ -29067,6 +29159,7 @@ mod steer_drain_detector_tests {
                 usage_data: None,
                 message_id: "terminal-before-drain".to_string(),
                 idempotent: false,
+                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
             })
             .with_effect(Effect::PersistState);
 
@@ -30946,6 +31039,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: "generated-1".to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .await
         .unwrap();
@@ -30991,6 +31085,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: dup_id.clone(),
             idempotent: true,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .await
         .expect("PersistMessage on duplicate must succeed");
@@ -31075,6 +31170,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: "new-1".to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .await
         .expect("non-idempotent PersistMessage must succeed");
@@ -31155,6 +31251,7 @@ mod steer_drain_detector_tests {
                     usage_data: None,
                     message_id: "admitted-nonterminal".to_string(),
                     idempotent: false,
+                    origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
                 })
                 .await;
             (rt, result)

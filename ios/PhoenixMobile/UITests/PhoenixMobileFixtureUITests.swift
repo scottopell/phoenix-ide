@@ -540,62 +540,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertEqual(replyEndAbove() ?? .infinity, atTail, accuracy: 10, "followed again")
     }
 
-    /// REQ-IOS-028: the scroll indicator dragged is the reader's gesture as a drag of the
-    /// content is. Dragged up from the tail, the reader reads and is not followed.
-    func testDraggingTheScrollIndicatorReads() {
-        launchFixture(.follow)
-        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let grow = element("fixture.follow.grow")
-        let transcript = transcriptView
-        let reply = element("message.streaming")
-        XCTAssertTrue(reply.appears(within: 5))
-        func growAndWait(_ times: Int) {
-            for _ in 0..<times {
-                grow.tap()
-                pause(0.4)
-            }
-        }
-        growAndWait(3)
-        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "followed at the start")
-
-        // A short push past the end shows the indicator, at the right edge near the
-        // bottom; held there it takes hold, and dragged up it moves the content toward its
-        // start, where a drag of the content up would move it toward its end.
-        //
-        // The indicator fades soon after the push, and the time between two gestures here
-        // is not bounded: on a slow machine the press can come after it, take the content
-        // instead, and leave it at its end. Nothing in that try is the reader's (it stays
-        // past the end), and nothing moves the transcript to its end again until the reply
-        // grows, so a try that leaves the content at its end missed the indicator, and is
-        // made again.
-        let middle = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.6))
-        let edge = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.97, dy: 0.9))
-        var tries = 0
-        func leftTheEnd() -> Bool { !(reply.exists && reply.frame.maxY < transcript.frame.maxY + 200) }
-        repeat {
-            tries += 1
-            middle.press(forDuration: 0.05, thenDragTo: middle.withOffset(CGVector(dx: 0, dy: -30)),
-                         withVelocity: .fast, thenHoldForDuration: 0)
-            edge.press(forDuration: 0.5, thenDragTo: edge.withOffset(CGVector(dx: 0, dy: -150)),
-                       withVelocity: .slow, thenHoldForDuration: 0.2)
-            pause(1.5)
-        } while !leftTheEnd() && tries < 3
-        XCTAssertTrue(leftTheEnd(), "moved toward the start, in \(tries) tries")
-        let messages = app.descendants(matching: .any).matching(NSPredicate(format: "value BEGINSWITH 'Message '"))
-        let read = messages.allElementsBoundByIndex.first { $0.isHittable }
-        XCTAssertNotNil(read, "a message is on screen")
-        let name = read?.value as? String ?? ""
-        let place = read?.frame.minY ?? 0
-        growAndWait(3)
-        let again = app.descendants(matching: .any).matching(NSPredicate(format: "value == %@", name)).firstMatch
-        XCTAssertTrue(again.exists, "the message read is still drawn")
-        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "not followed while reading")
-        // A message that arrives is offered to a reader, and shown to a follower.
-        element("fixture.follow.arrive").tap()
-        XCTAssertTrue(element("transcript.newMessages").appears(within: 10), "offered")
-        XCTAssertEqual(again.frame.minY, place, accuracy: 2, "nothing moved")
-    }
-
     /// A conversation that opens with a tall queue, kept on disk, shows the reply and
     /// the queue below it at once, in each appearance.
     func testATallQueueAtLoadIsDrawn() throws {
@@ -745,46 +689,6 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         let followed = eventually(within: 6) { abs(transcript.frame.maxY - reply.frame.maxY - atTail) <= 40 }
         if !followed { attachScreenshot(named: "not-followed-after-keyboard") }
         XCTAssertTrue(followed, "still followed: \(transcript.frame.maxY - reply.frame.maxY) vs \(atTail)")
-    }
-
-    /// With a queue taller than half the view, the reply's end is followed above it. A
-    /// reader who drags down into the queue reads it, and is not pulled back. (The queue
-    /// itself drifts down as the reply grows above it: tasks/42014.)
-    func testDraggingIntoATallQueueReadsIt() {
-        launchFixture(.follow, ["-fixture-follow-queue"])
-        XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = transcriptView
-        let grow = element("fixture.follow.grow")
-        let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
-        XCTAssertTrue(queued.firstMatch.appears(within: 10), "the queue is drawn")
-        // Opened at the queue's end: back to the reply's end, which is then followed. Only
-        // rows in or near the view are elements, so drag back until the reply is one.
-        let reply = element("message.streaming")
-        for _ in 0..<6 where !reply.exists { dragBack(transcript, by: 250) }
-        XCTAssertTrue(reply.exists, "the reply is drawn")
-        // The reply's frame is estimated until it is drawn: aim again until its end is
-        // near the edge, where letting go follows it.
-        for _ in 0..<4 {
-            let distance = transcript.frame.maxY - reply.frame.maxY - 40
-            guard abs(distance) > 30 else { break }
-            dragBack(transcript, by: distance)
-        }
-        for _ in 0..<3 {
-            grow.tap()
-            pause(0.4)
-        }
-        XCTAssertLessThan(abs(transcript.frame.maxY - reply.frame.maxY), 80, "the reply's end is followed")
-        dragBack(transcript, by: -250)
-        XCTAssertTrue(queued.allElementsBoundByIndex.contains { $0.isHittable }, "the queue is on screen")
-        for _ in 0..<2 {
-            grow.tap()
-            pause(0.4)
-        }
-        // Not pulled back: the reply's end stays well above the edge, the queue below it.
-        XCTAssertGreaterThan(transcript.frame.maxY - reply.frame.maxY, 150, "not pulled back to the reply")
-        // Reading, not following: what arrives is offered, not shown.
-        element("fixture.follow.arrive").tap()
-        XCTAssertTrue(element("transcript.newMessages").appears(within: 10), "reading: offered")
     }
 
     /// Opened at the end of a queue taller than half the view, the reply's end above the
@@ -1038,24 +942,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
 
     static let compactToolActivityKey = "transcript.compactToolActivity"
 
-    /// The transcript, on either container (ADR-370): its collection view, else the first
-    /// scroll view, as the lazy stack's is found.
+    /// The transcript's collection view (ADR-370).
     var transcriptView: XCUIElement {
-        let collection = app.collectionViews["conversation.transcript"]
-        return collection.exists ? collection : app.scrollViews.firstMatch
-    }
-
-    /// The transcript container the fixtures run on (ADR-370): the runner's
-    /// `PHOENIX_TRANSCRIPT_CONTAINER` (`TEST_RUNNER_PHOENIX_TRANSCRIPT_CONTAINER` to
-    /// xcodebuild), else the app's default.
-    static var containerArguments: [String] {
-        ProcessInfo.processInfo.environment["PHOENIX_TRANSCRIPT_CONTAINER"].map { ["-transcript.container", $0] } ?? []
+        app.collectionViews["conversation.transcript"]
     }
 
     func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
-        app.launchArguments = ["-fixture", fixture.rawValue] + arguments + Self.containerArguments
+        app.launchArguments = ["-fixture", fixture.rawValue] + arguments
         // Each tool card's own test sees it drawn on its own; compact runs have their own test.
         if !arguments.contains("-" + Self.compactToolActivityKey) {
             app.launchArguments += ["-" + Self.compactToolActivityKey, "NO"]
@@ -1208,6 +1103,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case subAgents = "subagents"
         case terminal
         case machineInputs = "machine-inputs"
+        case unknownTool = "unknown-tool"
         case toolRuns = "tool-runs"
         case agentTurns = "agent-turns"
     }

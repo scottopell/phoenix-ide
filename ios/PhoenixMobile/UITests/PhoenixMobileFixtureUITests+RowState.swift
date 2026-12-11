@@ -7,7 +7,7 @@ extension PhoenixMobileFixtureUITests {
         app.launchArguments = [
             "-ui-testing-reset", "-seed-heavy-cache", "-seed-heavy-count", "484",
             "-phoenix.serverURL", "https://127.0.0.1:1", "-phoenix.trustSelfSigned", "YES",
-        ] + Self.containerArguments
+        ]
         app.launch()
         let row = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "Seeded heavy conversation")).firstMatch
         XCTAssertTrue(row.appears(within: 20))
