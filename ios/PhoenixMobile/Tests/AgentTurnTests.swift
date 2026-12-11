@@ -37,6 +37,7 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertEqual(chip.tail.last.map(String.init), "** TEST FAILED **")
         let running = BashChip(block: turns[1].calls[1].block, result: turns[1].results["c5"], outcome: .underWay, open: false) {}
         XCTAssertEqual(running.status, "running")
+        XCTAssertEqual(running.duration, "12.0 s", "a running command's time is how long it was waited on")
     }
 
     func testAChipNamesWhatTheCallWasGiven() {

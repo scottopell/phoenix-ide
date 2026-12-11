@@ -140,7 +140,8 @@ struct BashChip: View {
     }
 
     var duration: String? {
-        guard let ms = bash?.durationMs else { return nil }
+        // A command still running reports how long it was waited on, as the server sends it.
+        guard let ms = bash?.durationMs ?? bash?.waitedMs else { return nil }
         return ms < 1_000 ? "\(Int(ms)) ms" : String(format: "%.1f s", ms / 1_000)
     }
 

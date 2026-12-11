@@ -59,7 +59,7 @@ extension FixtureScenario {
             use("c5", "bash", .object(["cmd": .string("xcodebuild test -scheme App")])),
         ]))
         result("c4", "Applied 1 patch to Sources/Store/DraftStore.swift")
-        result("c5", #"{"status":"still_running","handle":"h-5","duration_ms":12000,"lines":["Test Suite 'All tests' started.","Test Case 'DraftStoreTests.testOfflineEditSurvivesSync' passed (0.004 seconds)."]}"#)
+        result("c5", #"{"status":"still_running","handle":"h-5","waited_ms":12000,"lines":["Test Suite 'All tests' started.","Test Case 'DraftStoreTests.testOfflineEditSurvivesSync' passed (0.004 seconds)."]}"#)
         return messages
     }
 }
