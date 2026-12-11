@@ -48,6 +48,9 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertEqual(ToolChip.summary(one), "Fix the login flow")
         let three = JSONValue.object(["tasks": .array(["Audit specs", "Write tests", "Review"].map { .object(["task": .string($0)]) })])
         XCTAssertEqual(ToolChip.summary(three), "Audit specs +2", "spawn_agents: the first task, and how many more")
+        let nested = JSONValue.object(["options": .object(["depth": .number(2), "target": .string("api")]), "count": .number(3)])
+        XCTAssertEqual(ToolChip.summary(nested), "api", "the first string, depth first")
+        XCTAssertEqual(ToolChip.summary(.object(["a": .number(1), "b": .bool(true)])), "2 fields", "no string at all")
     }
 
     func testProseWithoutCallsAndThinkAloneAreNotTurns() throws {
@@ -297,7 +300,7 @@ final class AgentTurnTests: XCTestCase {
         RunLoop.main.run(until: Date().addingTimeInterval(0.8))
         let after = bashChipLabels(window)
         let first = try XCTUnwrap(after.first { $0.contains("make test") }, after.description)
-        XCTAssertTrue(first.contains("exited 65") && !first.contains("running"), "the wait saw it exit: \(first)")
+        XCTAssertTrue(first.contains("exited 65") && first.contains("9.0 s") && !first.contains("running"), "the wait saw it exit: \(first)")
         XCTAssertTrue(after.contains { $0.contains("wait h-9") }, after.description)
     }
 }

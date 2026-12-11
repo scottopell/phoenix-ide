@@ -83,12 +83,21 @@ struct ToolChip: View {
             let line = MachineInput.oneLine(first.task, max: 40)
             return tasks.count > 1 ? "\(line) +\(tasks.count - 1)" : line
         }
-        if case .object(let fields) = input {
-            for key in fields.keys.sorted() {
-                if let value = fields[key]?.stringValue, !value.isEmpty { return MachineInput.oneLine(value, max: 40) }
-            }
+        if let value = firstString(input) { return MachineInput.oneLine(value, max: 40) }
+        if case .object(let fields) = input, !fields.isEmpty {
+            return fields.count == 1 ? "1 field" : "\(fields.count) fields"
         }
         return ""
+    }
+
+    /// The first non-empty string, depth first, an object's fields by name.
+    private static func firstString(_ value: JSONValue) -> String? {
+        switch value {
+        case .string(let text): return text.isEmpty ? nil : text
+        case .array(let items): return items.lazy.compactMap(firstString).first
+        case .object(let fields): return fields.keys.sorted().lazy.compactMap { fields[$0].flatMap(firstString) }.first
+        default: return nil
+        }
     }
 
     var body: some View {
