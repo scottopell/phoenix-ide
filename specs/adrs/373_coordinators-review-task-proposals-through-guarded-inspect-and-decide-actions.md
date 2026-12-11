@@ -1,4 +1,4 @@
-# ADR-372: Coordinators review task proposals through guarded inspect and decide actions
+# ADR-373: Coordinators review task proposals through guarded inspect and decide actions
 
 - **Status:** Accepted
 - **Date:** 2026-12-10
