@@ -154,7 +154,8 @@ final class ComposerDraft {
         let draft = ComposerDraft(rowId: rowId)
         live[key] = draft
         // A draft starts with the relation already known for its row (ios_draft.allium).
-        if draft.stored.relation == nil, let known = knownRelation(rowId) { draft.supply(known) }
+        // Not a change to which drafts belong where: the row had no draft until now.
+        if draft.stored.relation == nil, let known = knownRelation(rowId) { draft.change { $0.relation = known } }
         return draft
     }
 
@@ -206,6 +207,7 @@ final class ComposerDraft {
     func supply(_ relation: DraftRelation) {
         guard stored.relation != relation else { return }
         change { $0.relation = relation }
+        DraftRelations.shared.changed()
     }
 
     func markCoordinator() {
@@ -264,8 +266,11 @@ final class ComposerDraft {
         if let unfinished = stored.unfinished_note {
             parts.append("Unfinished note on \u{201C}\(unfinished.anchor.quotation)\u{201D}: \(unfinished.note)")
         }
-        if let submission = stored.submission, !submission.text.isEmpty {
-            parts.append("Being sent: \(submission.text)")
+        if let submission = stored.submission {
+            if !submission.text.isEmpty { parts.append("Being sent: \(submission.text)") }
+            for annotation in submission.annotations.sorted(by: { $0.number < $1.number }) {
+                parts.append("Being sent, note \(annotation.number) on \u{201C}\(annotation.anchor.quotation)\u{201D}: \(annotation.note)")
+            }
         }
         return parts.joined(separator: "\n\n")
     }
@@ -500,4 +505,13 @@ final class ComposerDraft {
     static func forgetStandInsForTesting() { standIns = [] }
     /// A relaunch, for tests: every row's draft is loaded again.
     static func forgetLiveDraftsForTesting() { live = [:] }
+}
+
+/// Which drafts belong to which ProductConversation changed: a view that shows a
+/// conversation's other drafts reads them again.
+@MainActor @Observable
+final class DraftRelations {
+    static let shared = DraftRelations()
+    private(set) var version = 0
+    func changed() { version &+= 1 }
 }

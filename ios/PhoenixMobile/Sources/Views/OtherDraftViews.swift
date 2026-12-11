@@ -82,6 +82,7 @@ struct ReadOnlyDraftBlock: View {
         let images = draft.images.count + (draft.submission?.images.count ?? 0)
         if images > 0 { parts.append(images == 1 ? "1 image" : "\(images) images") }
         let notes = draft.annotations.count + (draft.unfinishedNote == nil ? 0 : 1)
+            + (draft.submission?.annotations.count ?? 0)
         if notes > 0 { parts.append(notes == 1 ? "1 note" : "\(notes) notes") }
         if draft.submission != nil { parts.append("being sent") }
         return parts.joined(separator: " · ")
@@ -105,10 +106,17 @@ struct ReadOnlyDraftBlock: View {
                 Text("Unfinished note: \(unfinished.note)")
                     .font(.caption)
             }
-            if let submission = draft.submission, !submission.text.isEmpty {
-                Text("Being sent: \(submission.text)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            if let submission = draft.submission {
+                if !submission.text.isEmpty {
+                    Text("Being sent: \(submission.text)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                ForEach(submission.annotations.sorted { $0.number < $1.number }, id: \.number) { annotation in
+                    Text("Being sent, note \(annotation.number): \(annotation.note)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
             let images = draft.images + (draft.submission?.images ?? [])
             if !images.isEmpty {

@@ -59,6 +59,8 @@ struct ConversationView: View {
             advanceRead()
         }
         .onChange(of: session.draft.relation) { readOtherDrafts() }
+        // Another row's draft learned its relation, by a lookup or a list.
+        .onChange(of: DraftRelations.shared.version) { readOtherDrafts() }
         .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
             keyboardShown = true
         }

@@ -68,6 +68,25 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertTrue(copied.hasPrefix("Please check this."), copied)
         XCTAssertTrue(copied.contains("Note 1 on \u{201C}Hello\u{201D}: first note"), copied)
         XCTAssertTrue(copied.contains("Unfinished note on \u{201C}Hello\u{201D}: still writing"), copied)
+
+        // A submission's notes are its contents too, shown and copied.
+        draft.discardUnfinishedNote()
+        let recorded = await draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(recorded, .recorded)
+        XCTAssertTrue(draft.copiedText.contains("Being sent, note 1 on \u{201C}Hello\u{201D}: first note"), draft.copiedText)
+        XCTAssertTrue(ReadOnlyDraftBlock.summary(draft).contains("1 note"), ReadOnlyDraftBlock.summary(draft))
+    }
+
+    /// A draft that learns its relation tells the views showing other drafts to read them
+    /// again, so it appears during the visit, not only on the next.
+    func testALearnedRelationIsAnnounced() async {
+        let draft = await draft("B", "placed later", in: nil)
+        XCTAssertTrue(ComposerDraft.others(in: "P", excluding: "A").isEmpty)
+        let before = DraftRelations.shared.version
+        ComposerDraft.supply(["B": "P"], source: .lookup)
+        XCTAssertGreaterThan(DraftRelations.shared.version, before)
+        XCTAssertEqual(ComposerDraft.others(in: "P", excluding: "A").map(\.rowId), ["B"])
+        _ = draft
     }
 
     /// Discard empties the draft, and is refused while a submission is being handed on.

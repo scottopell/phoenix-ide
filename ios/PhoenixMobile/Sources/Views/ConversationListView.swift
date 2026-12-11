@@ -570,9 +570,10 @@ private struct ProductHistoryView: View {
                     .padding(.vertical, 3)
                     .background(.thinMaterial)
             }
+            // The drafts are this device's own: shown whether or not the history loads.
+            OtherDrafts(drafts: otherDrafts, maxHeight: 240)
             Group {
                 if let cached {
-                    OtherDrafts(drafts: otherDrafts, maxHeight: 240)
                     List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in
@@ -599,6 +600,9 @@ private struct ProductHistoryView: View {
                 }
             }
         }
+        .onChange(of: DraftRelations.shared.version) {
+            otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
+        }
         .task(id: ProductHistoryLoadKey(
             productConversationId: productConversationId,
             isOnline: model.connectivity.isOnline)
@@ -613,6 +617,7 @@ private struct ProductHistoryView: View {
             }
             do {
                 cached = try await model.loadProductHistory(productConversationId: productConversationId)
+                otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
                 onlineRefreshSucceeded = model.connectivity.isOnline
             } catch is CancellationError {
                 return
