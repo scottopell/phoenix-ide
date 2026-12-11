@@ -1,27 +1,24 @@
 import SwiftUI
 
-/// Which call of a turn the reader opened: one at a time per turn, kept outside the rows so a
-/// recycled row keeps it.
-@MainActor @Observable
-final class ToolChipSelection {
-    static let shared = ToolChipSelection()
-    private var selected: [String: String] = [:]
-
-    func selected(in turn: String) -> String? { selected[turn] }
-
-    func toggle(_ call: String, in turn: String) {
-        selected[turn] = selected[turn] == call ? nil : call
-    }
-}
-
 /// An agent message with prose and tool calls (REQ-IOS-030): its prose, then a chip for each
 /// call; a chip opens that call's card and result in place.
 struct AgentTurnRow: View {
     let turn: AgentTurn
     let toolIndex: [String: ToolUseRef]
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var selection: String? { ToolChipSelection.shared.selected(in: turn.agent.message_id) }
+    // As `MessageView` scopes a message's rows: a call id reused in another turn keeps its
+    // own disclosure state, and the open chip is the turn's own.
+    var body: some View {
+        AgentTurnContent(turn: turn, toolIndex: toolIndex).rowScope(turn.agent.message_id)
+    }
+}
+
+private struct AgentTurnContent: View {
+    let turn: AgentTurn
+    let toolIndex: [String: ToolUseRef]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    /// The call whose card and result are open: one per turn at most.
+    @RowSelection("toolChip") private var selection: String?
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -48,9 +45,6 @@ struct AgentTurnRow: View {
                 .accessibilityIdentifier("transcript.toolChip.opened")
             }
         }
-        // As `MessageView` scopes a message's rows: a call id reused in another turn keeps its
-        // own disclosure state.
-        .rowScope(turn.agent.message_id)
     }
 
     @ViewBuilder
@@ -58,7 +52,7 @@ struct AgentTurnRow: View {
         let open = selection == call.id
         let toggle = {
             withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.15)) {
-                ToolChipSelection.shared.toggle(call.id, in: turn.agent.message_id)
+                selection = open ? nil : call.id
             }
         }
         if call.name == "bash" {

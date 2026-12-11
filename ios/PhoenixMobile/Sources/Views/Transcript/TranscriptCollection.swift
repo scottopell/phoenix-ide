@@ -35,6 +35,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private let streaming = StreamingReply()
     /// What every row reads besides its message, observed by the rows.
     private let context = TranscriptRowContext()
+    #if DEBUG
+    /// What the reader opened in this transcript's rows, for tests.
+    var rowStateForTesting: TranscriptRowState { context.rowState }
+    #endif
 
     /// The rows' heights as drawn at `measuredWidth`; a row without one is estimated.
     private var heights: [TranscriptRow: CGFloat] = [:]

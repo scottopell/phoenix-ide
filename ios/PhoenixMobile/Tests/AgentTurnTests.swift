@@ -91,10 +91,8 @@ final class AgentTurnTests: XCTestCase {
         let result = try message(#"{"message_id":"rx","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"x","content":"let a = 1"}}"#)
         first.results["x"] = result
         second.results["x"] = result
-        for turn in [first, second] where ToolChipSelection.shared.selected(in: turn.agent.message_id) != "x" {
-            ToolChipSelection.shared.toggle("x", in: turn.agent.message_id)
-        }
         let state = TranscriptRowState()
+        for turn in [first, second] { state.selection(Self.chipKey(turn.agent.message_id)).selected = "x" }
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
         window.frame = CGRect(x: 0, y: 0, width: 390, height: 1200)
@@ -110,5 +108,93 @@ final class AgentTurnTests: XCTestCase {
         for (name, keys) in byName {
             XCTAssertEqual(Set(keys.compactMap(\.scope.parts.first)), ["turn-a", "turn-b"], "\(name) is kept per turn")
         }
+    }
+
+    // MARK: - The open chip, kept by the transcript
+
+    private static func chipKey(_ turn: String) -> RowPartKey {
+        RowPartKey(scope: TranscriptRowScope(parts: [turn]), name: "toolChip")
+    }
+
+    private static let automation: (get: @convention(c) () -> Int32, set: @convention(c) (Int32) -> Void)? = {
+        guard let library = dlopen("/usr/lib/libAccessibility.dylib", RTLD_NOW),
+              let get = dlsym(library, "_AXSAutomationEnabled"),
+              let set = dlsym(library, "_AXSSetAutomationEnabled") else { return nil }
+        return (unsafeBitCast(get, to: (@convention(c) () -> Int32).self),
+                unsafeBitCast(set, to: (@convention(c) (Int32) -> Void).self))
+    }()
+
+    /// How many opened chips a window shows, by their accessibility containers.
+    @MainActor
+    private func openedChips(_ window: UIWindow) -> Int {
+        func walk(_ object: NSObject) -> Int {
+            let own = (object as? UIAccessibilityIdentification)?.accessibilityIdentifier == "transcript.toolChip.opened" ? 1 : 0
+            let elements = (object.accessibilityElements as? [NSObject]) ?? []
+            if !elements.isEmpty { return own + elements.reduce(0) { $0 + walk($1) } }
+            return own + ((object as? UIView)?.subviews.filter { !$0.isHidden }.reduce(0) { $0 + walk($1) } ?? 0)
+        }
+        return walk(window)
+    }
+
+    @MainActor
+    private func transcript(_ messages: [Message]) throws -> (TranscriptCollectionController, UIWindow) {
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        let controller = TranscriptCollectionController()
+        window.rootViewController = controller
+        window.isHidden = false
+        controller.update(
+            messages: messages, toolIndex: [:], streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        return (controller, window)
+    }
+
+    private static func filler(_ index: Int) -> Message {
+        try! JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"f\#(index)","sequence_id":\#(100 + index),"message_type":"agent","content":[{"type":"text","text":"Filler \#(index), long enough to take more than one line of the screen when drawn."}]}"#.utf8))
+    }
+
+    /// The open chip is the transcript's: a turn scrolled out of the cells' reuse and back
+    /// shows it open still; opening another chip of the turn closes the first; another
+    /// conversation's transcript does not see it.
+    @MainActor
+    func testTheOpenChipIsKeptByItsTranscript() throws {
+        let previous = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+        defer { Self.automation?.set(previous) }
+        let messages = FixtureScenario.agentTurnMessages + (0..<80).map(Self.filler)
+        let (controller, window) = try transcript(messages)
+        defer { window.isHidden = true }
+        let first = try XCTUnwrap(turns.first).agent.message_id
+        let view = try XCTUnwrap(controller.collectionView)
+        controller.scrollViewWillBeginDragging(view)
+        view.contentOffset.y = -view.adjustedContentInset.top
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        let state = controller.rowStateForTesting
+        state.selection(Self.chipKey(first)).selected = "c1"
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        XCTAssertEqual(openedChips(window), 1, "the chip is open")
+
+        // Down past the filler, where the turn's cell is reused, and back up.
+        for _ in 0..<15 {
+            view.contentOffset.y += 600
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        XCTAssertEqual(openedChips(window), 0, "the turn is out of view")
+        view.contentOffset.y = -view.adjustedContentInset.top
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        XCTAssertEqual(state.selection(Self.chipKey(first)).selected, "c1")
+        XCTAssertEqual(openedChips(window), 1, "drawn again, the chip is open still")
+
+        state.selection(Self.chipKey(first)).selected = "c2"
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        XCTAssertEqual(openedChips(window), 1, "one call open per turn")
+
+        let (other, otherWindow) = try transcript(FixtureScenario.agentTurnMessages)
+        defer { otherWindow.isHidden = true }
+        XCTAssertNil(other.rowStateForTesting.selection(Self.chipKey(first)).selected, "another transcript's own state")
+        XCTAssertEqual(openedChips(otherWindow), 0, "another conversation does not see it")
     }
 }
