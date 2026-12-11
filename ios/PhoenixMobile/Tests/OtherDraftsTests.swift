@@ -86,7 +86,7 @@ final class OtherDraftsTests: XCTestCase {
     /// with Copy text and Discard; Discard unavailable while a submission is under way.
     func testTheBlocksAreDrawnWithTheirActions() async throws {
         _ = await draft("A", "the row's own", in: "P")
-        _ = await draft("B", "an earlier transcript's draft", in: "P")
+        let earlier = await draft("B", "an earlier transcript's draft", in: "P")
         let sending = await draft("C", "being sent now", in: "P")
         _ = await sending.recordSubmission(localId: "l1")
         let previous = Self.automation?.get() ?? 0
@@ -132,5 +132,17 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertEqual(discards.count, 2)
         XCTAssertEqual(discards.filter(\.enabled).count, 1, "unavailable with a submission")
         XCTAssertEqual(found.filter { $0.identifier == "otherDraft.copy" }.count, 2)
+
+        // Discarded, its block goes at once, and History, reading the drafts anew, has none.
+        XCTAssertTrue(earlier.discard())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        found = []
+        walk(host.view)
+        XCTAssertFalse(found.map(\.label).contains("an earlier transcript's draft"), "gone from the conversation")
+        XCTAssertEqual(found.filter { $0.identifier == "otherDraft.discard" }.count, 1)
+        XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["A", "C"], "and from History")
+        await earlier.saveNow()
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["A", "C"], "after a relaunch too")
     }
 }
