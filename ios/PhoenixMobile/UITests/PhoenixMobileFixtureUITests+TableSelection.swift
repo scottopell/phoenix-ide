@@ -58,4 +58,15 @@ extension PhoenixMobileFixtureUITests {
         attachScreenshot(named: "table-select-handle")
         addNoteQuotes("ready after the migration")
     }
+
+    /// A drag that begins on a cell scrolls the transcript, and resting at its end
+    /// selects nothing.
+    func testADragThatScrollsAndRestsOnATableSelectsNothing() {
+        let cell = launchWordsTable()
+        onFirstLine(cell, 0.3).press(
+            forDuration: 0.05, thenDragTo: onFirstLine(cell, 0.3).withOffset(CGVector(dx: 0, dy: -120)),
+            withVelocity: 300, thenHoldForDuration: 1.2)
+        XCTAssertFalse(app.menuItems["Add note"].appears(within: 1.5), "no selection began")
+        attachScreenshot(named: "table-drag-rests")
+    }
 }
