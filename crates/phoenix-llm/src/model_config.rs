@@ -63,6 +63,8 @@ struct ModelConfigFile {
     _agents: Option<serde::de::IgnoredAny>,
     #[serde(rename = "tiers")]
     _tiers: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "mcp_servers")]
+    _mcp_servers: Option<serde::de::IgnoredAny>,
 }
 
 fn validate_optional_nonblank(

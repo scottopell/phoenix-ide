@@ -119,7 +119,7 @@ enum UserConfigTomlError: LocalizedError, Equatable {
         case .staticAPIKeyNotAllowed(let key):
             "'\(key)' is not stored in config.toml. Enter static API keys in the API Keys tab so they stay in macOS Keychain."
         case .unsupportedSectionInSnippet(let section):
-            "'\(section)' is not edited here — paste only the [llm] section. Any existing models, agents, tiers, access plans, and routing in config.toml are preserved automatically."
+            "'\(section)' is not edited here — paste only the [llm] section. Any existing models, agents, tiers, access plans, routing, and MCP servers in config.toml are preserved automatically."
         case .unknownField(let section, let key, let line):
             "Unknown field '\(key)' in [\(section)] on line \(line)."
         case .invalidSyntax(let line, let detail):
@@ -425,7 +425,7 @@ enum UserConfigTomlParser {
                     }
                     return
                 }
-                if let first = keySegments.first, ["models", "agents", "tiers", "access", "routing"].contains(first) {
+                if let first = keySegments.first, ["models", "agents", "tiers", "access", "routing", "mcp_servers"].contains(first) {
                     if allowSharedConfigSections {
                         return
                     }

@@ -286,10 +286,13 @@ fn toml_cannot_override_a_builtin_model() {
 }
 
 #[test]
-fn toml_llm_section_parses_all_fields_and_coexists_with_agents_tiers_and_models() {
+fn toml_llm_section_parses_all_fields_and_coexists_with_other_config_sections() {
     let content = format!(
         r#"
 version = 1
+
+[mcp_servers.fixture]
+command = "/bin/mcp"
 
 [llm]
 api_key_helper = "ddtool auth token"
