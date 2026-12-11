@@ -257,4 +257,35 @@ final class DraftStoreTests: XCTestCase {
         let stored = try String(contentsOf: file("a"))
         XCTAssertTrue(stored.contains("pc-1"), "written before the second the save waits")
     }
+
+    /// Permanent deletion removes the rows' drafts and every draft the server placed in the
+    /// conversation; a later save of such a draft writes nothing; another conversation's
+    /// draft is kept.
+    func testPermanentDeletionRemovesTheConversationsDrafts() async {
+        func draft(_ row: String, _ product: String?) async -> ComposerDraft {
+            let draft = ComposerDraft.shared(rowId: row)
+            draft.text = "text of \(row)"
+            if let product { draft.supply(DraftRelation(product_conversation_id: product, source: .list)) }
+            await draft.saveNow()
+            return draft
+        }
+        let open = await draft("a", nil)
+        _ = await draft("b", "pc-gone")
+        _ = await draft("c", "pc-kept")
+        let removed = await ComposerDraft.removeDeleted(rowIds: ["a"], productConversationId: "pc-gone")
+        XCTAssertTrue(removed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("b").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file("c").path), "another conversation's draft")
+        open.text = "typed after deletion"
+        await open.saveNow()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path), "a late save writes nothing")
+        XCTAssertEqual(ComposerDraft.unsentCount(), 1)
+    }
+
+    /// Settings names the drafts that clearing local data would lose.
+    func testClearingDataNamesUnsentDrafts() {
+        XCTAssertEqual(SettingsView.lost(0), "Unsent queued messages, and a chat that is still being created, will be lost.")
+        XCTAssertTrue(SettingsView.lost(2).hasPrefix("2 unsent drafts, unsent queued messages"))
+    }
 }

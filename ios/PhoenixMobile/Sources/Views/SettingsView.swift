@@ -5,6 +5,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var confirmClearCache = false
+    /// Unsent drafts that clearing data would lose, counted when it is asked for.
+    @State private var unsentDrafts = 0
     @State private var confirmSignOut = false
     @State private var confirmForgetPin = false
     /// Bumped after forgetting the pin so the static CertPinStore values
@@ -104,6 +106,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Clear offline cache", role: .destructive) {
+                        unsentDrafts = ComposerDraft.unsentCount()
                         confirmClearCache = true
                     }
                 } header: {
@@ -120,6 +123,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Sign out", role: .destructive) {
+                        unsentDrafts = ComposerDraft.unsentCount()
                         confirmSignOut = true
                     }
                 }
@@ -132,7 +136,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Clear cached data? Unsent queued messages, and a chat that is still being created, will be lost.",
+                "Clear cached data? " + SettingsView.lost(unsentDrafts),
                 isPresented: $confirmClearCache, titleVisibility: .visible
             ) {
                 Button("Clear cache", role: .destructive) {
@@ -140,7 +144,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Sign out and forget this server? Unsent queued messages, and a chat that is still being created, will be lost.",
+                "Sign out and forget this server? " + SettingsView.lost(unsentDrafts),
                 isPresented: $confirmSignOut, titleVisibility: .visible
             ) {
                 Button("Sign out", role: .destructive) {
@@ -160,6 +164,18 @@ struct SettingsView: View {
                     pinRefresh += 1
                 }
             }
+        }
+    }
+}
+
+extension SettingsView {
+    /// What clearing local data loses, naming unsent drafts when there are any.
+    static func lost(_ unsentDrafts: Int) -> String {
+        let rest = "queued messages, and a chat that is still being created, will be lost."
+        switch unsentDrafts {
+        case 0: return "Unsent " + rest
+        case 1: return "1 unsent draft, unsent " + rest
+        default: return "\(unsentDrafts) unsent drafts, unsent " + rest
         }
     }
 }

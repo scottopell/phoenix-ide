@@ -458,6 +458,9 @@ final class AppModel {
     }
 
     private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
+        // The rows' drafts go with the conversation: resolved before the list forgets it.
+        let rows = Set([conversationId] + (aggregateIdentity.map { listStore.transcriptRowIds(forAggregateId: $0) } ?? []))
+        Task { _ = await ComposerDraft.removeDeleted(rowIds: rows, productConversationId: aggregateIdentity) }
         let notificationId: String
         if let aggregateIdentity {
             listStore.remove(aggregateId: aggregateIdentity)
@@ -1138,6 +1141,11 @@ final class AppModel {
             lastActionError = "This conversation has queued or unconfirmed messages. Retry or discard them before closing."
             return false
         }
+        // A send being handed from a draft to its queue is a queued message too.
+        guard !transcriptIds.contains(where: { ComposerDraft.shared(rowId: $0).submission != nil }) else {
+            lastActionError = "A message is still being queued. Wait for it to finish before closing."
+            return false
+        }
         for transcriptId in transcriptIds {
             if let session = sessions[transcriptId] {
                 _ = await session.outbox.flushPersistence()
@@ -1537,6 +1545,10 @@ final class AppModel {
             DiskStore.remove(name: "outbox-\(transcriptId)")
         }
 
+        guard apiGeneration == startedGeneration else { return false }
+        // Before the list forgets the conversation: its rows' drafts, and any the server
+        // placed in it, are removed.
+        _ = await ComposerDraft.removeDeleted(rowIds: allTranscriptIds, productConversationId: productConversationId)
         guard apiGeneration == startedGeneration else { return false }
         listStore.remove(aggregateId: productConversationId)
         if pendingProductCloseConfirmation?.productConversationId == productConversationId {

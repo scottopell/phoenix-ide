@@ -244,6 +244,43 @@ final class ComposerDraft {
         }
     }
 
+    /// Permanent deletion (REQ-IOS-026): the drafts of `rowIds`, and every draft the server
+    /// placed in `productConversationId`, stop writing and their files are removed. A later
+    /// save of such a draft writes nothing. True when every removal was written.
+    static func removeDeleted(rowIds: Set<String>, productConversationId: String?) async -> Bool {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        var rows = rowIds
+        if let productConversationId {
+            for row in Set(stored + live.values.map(\.rowId))
+            where shared(rowId: row).relation?.product_conversation_id == productConversationId {
+                rows.insert(row)
+            }
+        }
+        var removed = true
+        for row in rows.sorted() {
+            let key = DiskStore.baseDirectory.path + "\n" + row
+            let draft = live.removeValue(forKey: key) ?? ComposerDraft(rowId: row)
+            supplied[key] = nil
+            draft.retire()
+            // An unreadable or newer file is never written by its stand-in, but deletion
+            // removes it: the conversation is gone.
+            let receipt = await draft.writes.run { [writer = draft.writer] in
+                await writer.removeReceipt(revision: writer.reserveRevision())
+            }
+            if receipt == .failed { removed = false }
+        }
+        return removed
+    }
+
+    /// How many drafts hold anything not sent, stored or open: what clearing local data
+    /// would lose.
+    static func unsentCount() -> Int {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        return Set(stored + live.values.map(\.rowId)).filter { !shared(rowId: $0).stored.isEmpty }.count
+    }
+
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
 
