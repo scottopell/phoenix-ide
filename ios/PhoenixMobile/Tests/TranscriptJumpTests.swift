@@ -93,13 +93,24 @@ final class TranscriptJumpTests: XCTestCase {
         XCTAssertLessThan(abs(off), 2, "the passage is \(off) pt from the middle")
     }
 
+    /// A block that reveals at its next layout in a window, as the transcript's do.
     private final class Block: UIView, MarkdownJumpTarget {
         var messageID = "m-1"
+        var inWindow = true
+        private var claim: (() -> Bool)?
+        /// The passages it brought into view.
         var accepted = 0
-        func accept(_ jump: MarkdownJump) -> Bool {
+
+        func accept(_ jump: MarkdownJump, claim: @escaping () -> Bool) -> Bool {
             guard jump.messageID == messageID else { return false }
-            accepted += 1
+            self.claim = claim
+            if inWindow { layOut() }
             return true
+        }
+
+        func layOut() {
+            if let claim, claim() { accepted += 1 }
+            claim = nil
         }
     }
 
@@ -118,6 +129,25 @@ final class TranscriptJumpTests: XCTestCase {
         targets.register(reused, messageID: "m-1", blockIndex: 2)
         XCTAssertEqual(block.accepted + reused.accepted, 1, "drawn again, or reused: not again")
         XCTAssertNil(targets.pendingForTesting)
+    }
+
+    /// A jump handed to a block's old view, which is out of the window and never laid out
+    /// there, waits for the view that draws the block next; the old view, laid out later,
+    /// does not reveal it again.
+    func testAJumpHandedToADetachedViewReachesTheNextView() {
+        let targets = MarkdownJumpTargets()
+        let old = Block()
+        old.inWindow = false
+        targets.register(old, messageID: "m-1", blockIndex: 2)
+        targets.jump(MarkdownJump(messageID: "m-1", blockIndex: 2, range: NSRange(location: 0, length: 3)))
+        XCTAssertEqual(old.accepted, 0)
+        XCTAssertNotNil(targets.pendingForTesting, "not revealed, so still waiting")
+        let current = Block()
+        targets.register(current, messageID: "m-1", blockIndex: 2)
+        XCTAssertEqual(current.accepted, 1, "the view that draws the row now")
+        XCTAssertNil(targets.pendingForTesting)
+        old.layOut()
+        XCTAssertEqual(old.accepted, 0, "revealed once")
     }
 
     /// A jump whose message is no longer drawn is dropped: a block drawn later does not

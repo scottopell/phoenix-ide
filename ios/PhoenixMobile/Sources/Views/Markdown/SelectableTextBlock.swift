@@ -318,16 +318,20 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget {
     /// The block it draws: its message, its index, and whether it draws only the start.
     var block: (messageID: String, index: Int, isStart: Bool)?
     /// A passage to bring into view at the next layout in a window.
-    private var revealing: NSRange?
+    private var revealing: (jump: MarkdownJump, range: NSRange, claim: () -> Bool)?
 
-    func accept(_ jump: MarkdownJump) -> Bool {
-        guard let block, block.messageID == jump.messageID, block.index == jump.blockIndex else { return false }
+    private func draws(_ jump: MarkdownJump) -> Bool {
+        block?.messageID == jump.messageID && block?.index == jump.blockIndex
+    }
+
+    func accept(_ jump: MarkdownJump, claim: @escaping () -> Bool) -> Bool {
+        guard let block, draws(jump) else { return false }
         let length = textStorage.length
         if block.isStart, NSMaxRange(jump.range) > length {
             // Past what the transcript draws of the block: its Show all sheet has it.
-            MarkdownShowAllRequest.shared.jump = jump
+            if claim() { MarkdownShowAllRequest.shared.jump = jump }
         } else {
-            revealing = NSIntersectionRange(jump.range, NSRange(location: 0, length: length))
+            revealing = (jump, NSIntersectionRange(jump.range, NSRange(location: 0, length: length)), claim)
             setNeedsLayout()
         }
         return true
@@ -369,9 +373,12 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget {
         super.layoutSubviews()
         drawHighlights()
         drawBadges()
-        if let range = revealing, window != nil, bounds.width > 0 {
+        if let pending = revealing, window != nil, bounds.width > 0 {
             revealing = nil
-            reveal(range)
+            // Drawn since for another block, as a reused cell is: not this one's to reveal.
+            if draws(pending.jump) {
+                if pending.claim() { reveal(pending.range) }
+            }
         }
     }
 
@@ -603,7 +610,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         view.block = text.blockIndex.map { (messageID, Int($0), whole != nil) }
         if let jumpTargets, let block = view.block {
             jumpTargets.register(view, messageID: block.messageID, blockIndex: block.index)
-        } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump) {
+        } else if let jump, !MarkdownJump.isHandled(jump), view.accept(jump, claim: { true }) {
             MarkdownJump.handled(jump)
         }
         if assigns { view.setNeedsLayout() }
