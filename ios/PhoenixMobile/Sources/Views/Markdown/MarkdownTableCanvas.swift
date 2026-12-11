@@ -698,15 +698,17 @@ final class MarkdownTableCanvasView: UIView, UITextInput, UITextInteractionDeleg
 
     /// Left is backward in a cell whose paragraph runs left to right and forward in one
     /// that runs right to left. The cell's base direction decides, not the character at the
-    /// position, so repeated presses move one way through mixed-direction text.
+    /// position, so repeated presses move one way through mixed-direction text. A move
+    /// stops at the cell's edges, as a selection stays in the cell it begins in.
     func position(from position: UITextPosition, in direction: UITextLayoutDirection, offset: Int) -> UITextPosition? {
         guard direction == .left || direction == .right else { return nil }
-        var backward = direction == .left
-        if let at = (position as? MarkdownTableTextPosition)?.offset, !cells.isEmpty,
-           cells[cellIndex(of: at)].geometry.isBaseRightToLeft {
-            backward.toggle()
+        guard let at = (position as? MarkdownTableTextPosition)?.offset, !cells.isEmpty else {
+            return self.position(from: position, offset: direction == .left ? -offset : offset)
         }
-        return self.position(from: position, offset: backward ? -offset : offset)
+        let cell = cells[cellIndex(of: at)]
+        let backward = (direction == .left) != cell.geometry.isBaseRightToLeft
+        let target = at + (backward ? -offset : offset)
+        return MarkdownTableTextPosition(min(max(target, cell.start), cell.start + cell.length))
     }
 
     func compare(_ position: UITextPosition, to other: UITextPosition) -> ComparisonResult {

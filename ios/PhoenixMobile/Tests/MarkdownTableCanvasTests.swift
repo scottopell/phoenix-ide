@@ -399,5 +399,15 @@ final class MarkdownTableCanvasTests: XCTestCase {
                 at = next
             }
         }
+
+        // Cells of opposite directions side by side: a move stops at the cell's edge and
+        // does not cross into the next cell and back.
+        let pair = try hosted("| A |\n| --- |\n| שלום |")
+        let header = try XCTUnwrap(pair.cells.first)
+        let hebrewCell = try XCTUnwrap(pair.cells.last)
+        let end = header.start + header.length
+        XCTAssertEqual(moved(pair, from: end, .right), end, "the header's end stays")
+        XCTAssertEqual(moved(pair, from: hebrewCell.start + hebrewCell.length, .left), hebrewCell.start + hebrewCell.length)
+        XCTAssertEqual(moved(pair, from: hebrewCell.start, .right), hebrewCell.start, "the Hebrew cell's start stays")
     }
 }
