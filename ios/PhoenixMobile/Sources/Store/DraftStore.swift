@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Observation
 
 /// Where an annotation points in a message (REQ-IOS-025).
@@ -134,6 +135,8 @@ final class ComposerDraft {
     static func retireAll() {
         for draft in live.values { draft.retire() }
         live = [:]
+        // Every draft file goes with the rest of local data.
+        pendingRemovals = []
         supplied = [:]
         standIns = []
     }
@@ -250,7 +253,8 @@ final class ComposerDraft {
     static func removeDeleted(rowIds: Set<String>, productConversationId: String?) async -> Bool {
         let prefix = fileName(rowId: "")
         let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
-        var rows = rowIds
+        // Rows whose removal failed before are tried again with these.
+        var rows = rowIds.union(pendingRemovals)
         if let productConversationId {
             for row in Set(stored + live.values.map(\.rowId))
             where shared(rowId: row).relation?.product_conversation_id == productConversationId {
@@ -268,10 +272,45 @@ final class ComposerDraft {
             let receipt = await draft.writes.run { [writer = draft.writer] in
                 await writer.removeReceipt(revision: writer.reserveRevision())
             }
-            if receipt == .failed { removed = false }
+            if receipt == .failed {
+                removed = false
+                pendingRemovals.insert(row)
+                logger.error("a deleted conversation's draft could not be removed; tried again at launch")
+            } else {
+                pendingRemovals.remove(row)
+            }
         }
         return removed
     }
+
+    /// At launch: the removals that failed before are tried again.
+    @discardableResult
+    static func retryPendingRemovals() async -> Bool {
+        guard !pendingRemovals.isEmpty else { return true }
+        return await removeDeleted(rowIds: [], productConversationId: nil)
+    }
+
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PhoenixMobile", category: "drafts")
+
+    /// Rows of permanently deleted conversations whose draft file could not be removed.
+    /// Kept in user defaults, apart from the draft files, so that a store that cannot be
+    /// written still records them; one list per store.
+    private static var pendingRemovals: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: pendingRemovalsKey) ?? []) }
+        set {
+            if newValue.isEmpty {
+                UserDefaults.standard.removeObject(forKey: pendingRemovalsKey)
+            } else {
+                UserDefaults.standard.set(newValue.sorted(), forKey: pendingRemovalsKey)
+            }
+        }
+    }
+
+    private static var pendingRemovalsKey: String { "phoenix.pendingDraftRemovals\n" + DiskStore.baseDirectory.path }
+
+    #if DEBUG
+    static var pendingRemovalsForTesting: Set<String> { pendingRemovals }
+    #endif
 
     /// How many drafts hold anything not sent, stored or open: what clearing local data
     /// would lose.

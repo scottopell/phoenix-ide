@@ -360,6 +360,8 @@ final class AppModel {
             self?.restartAggregateEventStreamAfterConnectivityRestore()
         }
         notificationRouter.model = self
+        // Drafts of deleted conversations whose removal failed are removed now.
+        Task { await ComposerDraft.retryPendingRemovals() }
         UNUserNotificationCenter.current().delegate = notificationRouter
         ComposerDraft.knownRelation = { [weak self] rowId in
             self?.listStore.serverAggregateId(forTranscriptRowId: rowId)

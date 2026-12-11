@@ -288,4 +288,25 @@ final class DraftStoreTests: XCTestCase {
         XCTAssertEqual(SettingsView.lost(0), "Unsent queued messages, and a chat that is still being created, will be lost.")
         XCTAssertTrue(SettingsView.lost(2).hasPrefix("2 unsent drafts, unsent queued messages"))
     }
+
+    /// A removal that fails is recorded and tried again at launch, so a deleted
+    /// conversation's draft does not come back.
+    func testAFailedRemovalIsTriedAgainAtLaunch() async throws {
+        let draft = ComposerDraft.shared(rowId: "gone")
+        draft.text = "of a conversation since deleted"
+        await draft.saveNow()
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        let removed = await ComposerDraft.removeDeleted(rowIds: ["gone"], productConversationId: nil)
+        XCTAssertFalse(removed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file("gone").path))
+        XCTAssertEqual(ComposerDraft.pendingRemovalsForTesting, ["gone"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        // A launch: no draft is open, and the recorded removals run.
+        ComposerDraft.forgetLiveDraftsForTesting()
+        await ComposerDraft.retryPendingRemovals()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("gone").path), "removed this time")
+        XCTAssertTrue(ComposerDraft.pendingRemovalsForTesting.isEmpty)
+    }
 }
