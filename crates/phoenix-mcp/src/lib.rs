@@ -19,7 +19,7 @@ pub use http::HttpTransport;
 pub use stdio::StdioTransport;
 
 use async_trait::async_trait;
-use oauth::{OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord};
+use oauth::{LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -1327,7 +1327,7 @@ struct PendingAuthFlow {
     /// `authorization_response_iss_parameter_supported`, so a callback
     /// without a matching `iss` is rejected (REQ-MCP-011).
     iss_required: bool,
-    registration: OAuthRegistrationRecord,
+    registration: Registration,
     resource: String,
     scopes: Vec<String>,
 }
@@ -1342,7 +1342,7 @@ struct FlowSnapshot {
     token_endpoint: String,
     issuer: String,
     iss_required: bool,
-    registration: OAuthRegistrationRecord,
+    registration: Registration,
     resource: String,
     scopes: Vec<String>,
 }
@@ -1485,6 +1485,34 @@ impl RefreshFailure {
     }
 }
 
+#[derive(Debug, Clone)]
+enum Registration {
+    Shared(OAuthRegistrationRecord),
+    Loopback(LoopbackRegistration),
+}
+
+impl Registration {
+    fn credentials(&self) -> &OAuthRegistrationRecord {
+        match self {
+            Self::Shared(record) => record,
+            Self::Loopback(record) => &record.credentials,
+        }
+    }
+
+    fn loopback_id(&self) -> Option<i64> {
+        match self {
+            Self::Shared(_) => None,
+            Self::Loopback(record) => Some(record.id),
+        }
+    }
+}
+
+enum RegistrationLookup<'a> {
+    Shared,
+    Loopback(&'a str),
+    Bound(&'a LoopbackRegistration),
+}
+
 /// Resolve a usable authorization server from the resource's advertised list
 /// (REQ-MCP-009, REQ-MCP-010): the first issuer with both valid metadata and
 /// an existing client registration wins; otherwise the first with valid
@@ -1495,8 +1523,9 @@ async fn resolve_authorization_server(
     oauth_rt: &OAuthRuntime,
     client: &reqwest::Client,
     prm: &oauth::ProtectedResourceMetadata,
-) -> Result<(oauth::AuthServerMetadata, Option<OAuthRegistrationRecord>), oauth::OAuthRequestError>
-{
+    lookup: RegistrationLookup<'_>,
+) -> Result<(oauth::AuthServerMetadata, Option<Registration>), oauth::OAuthRequestError> {
+    let store = oauth_rt.store();
     let mut fallback: Option<oauth::AuthServerMetadata> = None;
     let mut errors = Vec::new();
     for issuer in &prm.authorization_servers {
@@ -1513,19 +1542,40 @@ async fn resolve_authorization_server(
                 continue;
             }
         };
-        match oauth_rt
-            .store()
-            .registration(&metadata.issuer)
-            .await
-            .map_err(oauth::OAuthRequestError::Transport)?
-        {
-            Some(registration) => return Ok((metadata, Some(registration))),
-            None => {
-                if fallback.is_none() {
-                    fallback = Some(metadata);
-                }
+        let registration = match lookup {
+            RegistrationLookup::Shared => store
+                .registration(&metadata.issuer)
+                .await
+                .map_err(oauth::OAuthRequestError::Transport)?
+                .map(Registration::Shared),
+            RegistrationLookup::Loopback(uri) => store
+                .loopback_registration(&metadata.issuer, uri)
+                .await
+                .map_err(oauth::OAuthRequestError::Transport)?
+                .map(Registration::Loopback),
+            RegistrationLookup::Bound(record)
+                if record.credentials.auth_server == metadata.issuer =>
+            {
+                Some(Registration::Loopback(record.clone()))
             }
+            RegistrationLookup::Bound(_) => continue,
+        };
+        if registration.is_some() {
+            return Ok((metadata, registration));
         }
+        if fallback.as_ref().is_none_or(|prior| {
+            matches!(lookup, RegistrationLookup::Loopback(_))
+                && prior.registration_endpoint.is_none()
+                && metadata.registration_endpoint.is_some()
+        }) {
+            fallback = Some(metadata);
+        }
+    }
+    if matches!(lookup, RegistrationLookup::Bound(_)) && errors.is_empty() {
+        return Err(oauth::OAuthRequestError::Rejected(
+            "the authorization server registered for this refresh grant is no longer advertised"
+                .into(),
+        ));
     }
     match fallback {
         Some(metadata) => Ok((metadata, None)),
@@ -1568,9 +1618,25 @@ async fn oauth_refresh(
     let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge)
         .await
         .map_err(RefreshFailure::metadata)?;
-    let (metadata, registration) = resolve_authorization_server(oauth_rt, &client, &prm)
+    let bound = match token.loopback_registration_id {
+        Some(id) => Some(
+            oauth_rt
+                .store()
+                .loopback_registration_by_id(id)
+                .await
+                .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?,
+        ),
+        None => None,
+    };
+    let lookup = bound
+        .as_ref()
+        .map_or(RegistrationLookup::Shared, RegistrationLookup::Bound);
+    let (metadata, registration) = resolve_authorization_server(oauth_rt, &client, &prm, lookup)
         .await
-        .map_err(RefreshFailure::metadata)?;
+        .map_err(|error| match error {
+            oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
+            error => RefreshFailure::metadata(error),
+        })?;
     let registration = registration.ok_or_else(|| {
         // Without a client identity the grant can never succeed; treat as
         // a rejection so the dead token is discarded and a fresh flow
@@ -1583,7 +1649,7 @@ async fn oauth_refresh(
     let response = oauth::refresh_grant(
         &client,
         &metadata.token_endpoint,
-        &registration,
+        registration.credentials(),
         &refresh_token,
         &token.resource,
     )
@@ -1601,6 +1667,7 @@ async fn oauth_refresh(
 
     let record = OAuthTokenRecord {
         server_name: name.to_string(),
+        loopback_registration_id: token.loopback_registration_id,
         resource: token.resource.clone(),
         scopes: response
             .scopes
@@ -1630,10 +1697,15 @@ async fn acquire_client_registration(
     client: &reqwest::Client,
     name: &str,
     metadata: &oauth::AuthServerMetadata,
-    cached: Option<OAuthRegistrationRecord>,
+    cached: Option<Registration>,
     config: Option<&OAuthConfig>,
     redirect_uri: &str,
-) -> Result<OAuthRegistrationRecord, String> {
+) -> Result<Registration, String> {
+    let cached = match cached {
+        Some(Registration::Shared(record)) => Some(record),
+        Some(loopback @ Registration::Loopback(_)) => return Ok(loopback),
+        None => None,
+    };
     let client_id = config.and_then(|oauth| oauth.client_id.as_deref());
     let dynamic_loopback =
         client_id.is_none() && config.is_some_and(|oauth| oauth.callback.is_some());
@@ -1644,12 +1716,12 @@ async fn acquire_client_registration(
         // against the old app forever (the registration is keyed by issuer, so
         // the client_id is not in the key).
         let client_matches = client_id.is_none_or(|id| id == cached.client_id);
-        let redirect_matches = match cached.redirect_uri.as_deref() {
-            Some(registered) => registered == redirect_uri,
-            None => !dynamic_loopback,
-        };
+        let redirect_matches = cached
+            .redirect_uri
+            .as_deref()
+            .is_none_or(|registered| registered == redirect_uri);
         if client_matches && redirect_matches {
-            return Ok(cached.clone());
+            return Ok(Registration::Shared(cached.clone()));
         }
     }
 
@@ -1675,7 +1747,7 @@ async fn acquire_client_registration(
             client_id = %registration.client_id,
             "Seeded pre-configured OAuth client (authorization server disables DCR)"
         );
-        return Ok(registration);
+        return Ok(Registration::Shared(registration));
     }
 
     let Some(endpoint) = metadata.registration_endpoint.clone() else {
@@ -1688,7 +1760,7 @@ async fn acquire_client_registration(
                      registration endpoint; reusing the existing client (its registered \
                      redirect_uri may no longer match)"
                 );
-                Ok(cached)
+                Ok(Registration::Shared(cached))
             }
             _ => Err(format!(
                 "authorization server '{}' has no matching client registration for Phoenix and does not \
@@ -1699,7 +1771,15 @@ async fn acquire_client_registration(
         };
     };
 
-    let registration = oauth::register_client(client, metadata, &endpoint, redirect_uri).await?;
+    let registration =
+        oauth::register_client(client, metadata, &endpoint, redirect_uri, dynamic_loopback).await?;
+    if dynamic_loopback {
+        let record = oauth_rt
+            .store()
+            .retain_loopback_registration(&registration, redirect_uri)
+            .await?;
+        return Ok(Registration::Loopback(record));
+    }
     oauth_rt.store().upsert_registration(&registration).await?;
     if cached.is_some() {
         tracing::info!(
@@ -1715,7 +1795,7 @@ async fn acquire_client_registration(
             "Registered OAuth client via dynamic client registration"
         );
     }
-    Ok(registration)
+    Ok(Registration::Shared(registration))
 }
 
 /// Run discovery → client identity → PKCE for an HTTP server that needs the
@@ -1914,8 +1994,14 @@ async fn begin_oauth_flow(
         .unwrap_or_default();
 
     let prm = oauth::fetch_protected_resource_metadata(&client, url, &challenge).await?;
+    let lookup = match configured_oauth {
+        Some(config) if config.client_id.is_none() && config.callback.is_some() => {
+            RegistrationLookup::Loopback(&redirect_uri)
+        }
+        _ => RegistrationLookup::Shared,
+    };
     let (metadata, cached_registration) =
-        resolve_authorization_server(oauth_rt, &client, &prm).await?;
+        resolve_authorization_server(oauth_rt, &client, &prm, lookup).await?;
 
     let registration = acquire_client_registration(
         oauth_rt,
@@ -1951,7 +2037,7 @@ async fn begin_oauth_flow(
     let resource = oauth::canonical_resource(url);
     let auth_url = oauth::build_authorization_url(
         &metadata,
-        &registration,
+        registration.credentials(),
         &redirect_uri,
         &state_nonce,
         &pkce.challenge,
@@ -2365,7 +2451,7 @@ impl McpClientManager {
         let response = oauth::exchange_code(
             &client,
             &flow.token_endpoint,
-            &flow.registration,
+            flow.registration.credentials(),
             &flow.redirect_uri,
             code,
             &flow.pkce_verifier,
@@ -2396,6 +2482,7 @@ impl McpClientManager {
         };
 
         let record = OAuthTokenRecord {
+            loopback_registration_id: flow.registration.loopback_id(),
             server_name: name.clone(),
             resource: flow.resource.clone(),
             scopes: response
@@ -6445,13 +6532,13 @@ mod tests {
                 token_endpoint: "https://auth.example/token".into(),
                 issuer: "https://auth.example".into(),
                 iss_required: false,
-                registration: OAuthRegistrationRecord {
+                registration: Registration::Shared(OAuthRegistrationRecord {
                     auth_server: "https://auth.example".into(),
                     client_id: "fixture".into(),
                     client_secret: None,
                     token_endpoint_auth_method: "none".into(),
                     redirect_uri: None,
-                },
+                }),
                 resource: "https://mcp.example".into(),
                 scopes: vec!["mcp.read".into()],
             },

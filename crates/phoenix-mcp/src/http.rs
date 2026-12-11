@@ -3813,6 +3813,7 @@ mod tests {
         expires_at: i64,
     ) -> OAuthTokenRecord {
         OAuthTokenRecord {
+            loopback_registration_id: None,
             server_name: "remote".to_string(),
             resource: oauth::canonical_resource(&server.url),
             scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
@@ -5486,6 +5487,33 @@ mod tests {
         ) -> Result<(), String> {
             self.inner.upsert_registration(record).await
         }
+        async fn loopback_registration(
+            &self,
+            auth_server: &str,
+            redirect_uri: &str,
+        ) -> Result<Option<oauth::LoopbackRegistration>, String> {
+            self.inner
+                .loopback_registration(auth_server, redirect_uri)
+                .await
+        }
+
+        async fn loopback_registration_by_id(
+            &self,
+            id: i64,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner.loopback_registration_by_id(id).await
+        }
+
+        async fn retain_loopback_registration(
+            &self,
+            record: &OAuthRegistrationRecord,
+            redirect_uri: &str,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner
+                .retain_loopback_registration(record, redirect_uri)
+                .await
+        }
+
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
             self.inner.token(name).await
         }
@@ -5532,6 +5560,33 @@ mod tests {
         ) -> Result<(), String> {
             self.inner.upsert_registration(record).await
         }
+        async fn loopback_registration(
+            &self,
+            auth_server: &str,
+            redirect_uri: &str,
+        ) -> Result<Option<oauth::LoopbackRegistration>, String> {
+            self.inner
+                .loopback_registration(auth_server, redirect_uri)
+                .await
+        }
+
+        async fn loopback_registration_by_id(
+            &self,
+            id: i64,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner.loopback_registration_by_id(id).await
+        }
+
+        async fn retain_loopback_registration(
+            &self,
+            record: &OAuthRegistrationRecord,
+            redirect_uri: &str,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner
+                .retain_loopback_registration(record, redirect_uri)
+                .await
+        }
+
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
             if self.fail_lookup.load(Ordering::SeqCst) {
                 return Err("injected token lookup failure".into());
@@ -6821,12 +6876,15 @@ mod tests {
                 let cached = manager
                     .oauth
                     .store()
-                    .registration(&server.base())
+                    .loopback_registration(&server.base(), &uri)
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(cached.client_id, client_id);
-                assert_eq!(cached.redirect_uri.as_deref(), Some(uri.as_str()));
+                assert_eq!(cached.credentials.client_id, client_id);
+                assert_eq!(
+                    cached.credentials.redirect_uri.as_deref(),
+                    Some(uri.as_str())
+                );
             } else {
                 assert!(registration_requests.is_empty());
             }
@@ -6871,6 +6929,27 @@ mod tests {
             assert_eq!(form["client_id"], client_id);
             assert_eq!(form["code"], "code+1");
             assert!(!form.contains_key("client_secret"));
+            if dynamic {
+                let store = manager.oauth.store();
+                let shared = store.registration(&server.base()).await.unwrap().unwrap();
+                assert_eq!(shared.client_id, "cid-1");
+                let token = store.token("remote").await.unwrap().unwrap();
+                let cached = store
+                    .loopback_registration(&server.base(), &uri)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(token.loopback_registration_id, Some(cached.id));
+                crate::oauth_refresh(&manager.oauth, "remote", &server.url, None, &token)
+                    .await
+                    .unwrap_or_else(|_| panic!("bound token refresh should succeed"));
+                let refreshed = store.token("remote").await.unwrap().unwrap();
+                assert_eq!(refreshed.loopback_registration_id, Some(cached.id));
+                let requests = server.recorded_for_path("/token");
+                let refresh_form = parse_form(&requests[1].1);
+                assert_eq!(refresh_form["client_id"], client_id);
+                assert_eq!(refresh_form["grant_type"], "refresh_token");
+            }
             assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
             server.push_responses(vec![delete_ack()]);
             manager.shutdown().await;
@@ -6882,6 +6961,23 @@ mod tests {
         let server = TestServer::start(vec![]).await;
         server.push_responses(vec![unauthorized(&server), unauthorized(&server)]);
         install_oauth_discovery(&server, false);
+        let base = server.base();
+        let alternate_issuer = format!("{base}/tenant");
+        server.route(
+            "/.well-known/oauth-protected-resource/mcp",
+            json_doc(&serde_json::json!({
+                "authorization_servers": [base, alternate_issuer],
+            })),
+        );
+        server.route(
+            "/.well-known/oauth-authorization-server/tenant",
+            json_doc(&serde_json::json!({
+                "issuer": alternate_issuer,
+                "authorization_endpoint": format!("{alternate_issuer}/authorize"),
+                "token_endpoint": format!("{alternate_issuer}/token"),
+                "code_challenge_methods_supported": ["S256"],
+            })),
+        );
         let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let uri = format!("http://{}/callback", reservation.local_addr().unwrap());
         let auth = HttpAuth::OAuth(crate::OAuthConfig {
@@ -6902,16 +6998,55 @@ mod tests {
         assert!(pending_auth_url(&manager).await.is_none());
         assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
 
+        registration.auth_server = alternate_issuer.clone();
         registration.redirect_uri = Some(uri.clone());
-        store.upsert_registration(&registration).await.unwrap();
+        store
+            .retain_loopback_registration(&registration, &uri)
+            .await
+            .unwrap();
         connect_http_managed(&manager, &server, auth)
             .await
             .unwrap_err();
-        let params = query_params(&pending_auth_url(&manager).await.unwrap());
+        let url = pending_auth_url(&manager).await.unwrap();
+        assert!(url.starts_with(&format!("{alternate_issuer}/authorize")));
+        let params = query_params(&url);
         assert_eq!(params["redirect_uri"], uri);
         assert_eq!(params["client_id"], registration.client_id);
         assert!(server.recorded_for_path("/register").is_empty());
         manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_loopback_rejects_a_substituted_callback() {
+        let server = TestServer::start(vec![]).await;
+        server.push_responses(vec![unauthorized(&server)]);
+        install_oauth_discovery(&server, true);
+        server.route(
+            "/register",
+            json_doc(&serde_json::json!({
+                "client_id": "changed-callback",
+                "redirect_uris": [CALLBACK],
+            })),
+        );
+        let manager = McpClientManager::new();
+        manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+        let uri = "http://127.0.0.1:49173/callback";
+        let auth = HttpAuth::OAuth(crate::OAuthConfig {
+            callback: crate::LoopbackCallback::parse(uri),
+            ..crate::OAuthConfig::default()
+        });
+        let error = connect_http_managed(&manager, &server, auth)
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not accept the configured OAuth callback URI"));
+        assert!(pending_auth_url(&manager).await.is_none());
+        assert!(manager
+            .oauth
+            .store()
+            .loopback_registration(&server.base(), uri)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

@@ -335,9 +335,10 @@ preferring in order:
 - Dynamic Client Registration (RFC 7591) as the fallback, where the
   authorization server advertises a registration endpoint
 
-A newly obtained registration is persisted, keyed by the authorization server,
-and reused across sessions and across MCP servers that share that authorization
-server.
+A newly obtained registration is persisted and reused across sessions. The
+system shares an issuer-wide registration among MCP servers using that issuer.
+For dynamic registration with an explicit loopback URL, it shares registrations
+only among MCP servers using the same issuer and exact callback URL.
 
 **Rationale:** The MCP authorization model prefers pre-registered or
 metadata-document client identity and treats DCR as the fallback. Keying the
@@ -632,6 +633,10 @@ WHERE the config supplies `oauth.callbackUrl` without a client ID, THE SYSTEM
 SHALL use that exact URI for dynamic client registration. THE SYSTEM SHALL
 reuse a cached registration only if its recorded redirect URI exactly matches
 and SHALL surface registration failure if no matching client can be acquired.
+THE SYSTEM SHALL retain that registration for the resulting token grant and use
+it for later refreshes without replacing registrations used by other grants.
+If the registration response reports redirect URIs, the list SHALL include
+the exact configured URI before Phoenix offers sign-in.
 
 WHERE a client supplies a loopback callback, THE SYSTEM SHALL use that exact
 redirect URI in both authorization and code exchange and bind a listener on

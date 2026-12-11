@@ -1070,6 +1070,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "federated_watch_wait_events",
         sql: include_str!("migrations/federated_watch_wait_events.sql"),
     },
+    Migration {
+        version: 204,
+        name: "mcp_oauth_loopback_registrations",
+        sql: include_str!("migrations/mcp_oauth_loopback_registrations.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"

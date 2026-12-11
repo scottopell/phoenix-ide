@@ -40,7 +40,8 @@ natively, without the `mcp-remote` subprocess bridge.
 
 Explicit loopback callbacks support `oauth.callbackUrl` for preconfigured and
 dynamically registered public clients, including a root path. Dynamic
-registration and cached-client selection use the exact configured URI. The setting is
+registration and cached-client selection use the exact configured URI. Persisted
+grants use that same client for refresh. The setting is
 mutually exclusive with `callbackPort`, whose `http://localhost:<port>/callback`
 shape remains supported. Both use the same listener and code exchange; literal
 IP callbacks require that address family to bind. ADRs 251 and 372 record the

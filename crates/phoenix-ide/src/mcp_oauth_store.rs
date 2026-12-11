@@ -4,8 +4,12 @@
 //! `phoenix-db`; this adapter bridges the manager's `OAuthStore` trait onto
 //! the `mcp_oauth_registrations` / `mcp_oauth_tokens` tables.
 
-use crate::db::{Database, McpOAuthRegistrationRow, McpOAuthTokenRow};
-use crate::tools::mcp::oauth::{OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord};
+use crate::db::{
+    Database, McpOAuthLoopbackRegistrationRow, McpOAuthRegistrationRow, McpOAuthTokenRow,
+};
+use crate::tools::mcp::oauth::{
+    LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord,
+};
 use async_trait::async_trait;
 
 pub struct DbOAuthStore {
@@ -15,6 +19,29 @@ pub struct DbOAuthStore {
 impl DbOAuthStore {
     pub fn new(db: Database) -> Self {
         Self { db }
+    }
+}
+
+fn loopback_registration(row: McpOAuthLoopbackRegistrationRow) -> LoopbackRegistration {
+    LoopbackRegistration {
+        id: row.id,
+        credentials: OAuthRegistrationRecord {
+            auth_server: row.auth_server,
+            redirect_uri: Some(row.redirect_uri),
+            client_id: row.client_id,
+            client_secret: row.client_secret,
+            token_endpoint_auth_method: row.token_endpoint_auth_method,
+        },
+    }
+}
+
+fn registration_row(record: &OAuthRegistrationRecord) -> McpOAuthRegistrationRow {
+    McpOAuthRegistrationRow {
+        auth_server: record.auth_server.clone(),
+        client_id: record.client_id.clone(),
+        client_secret: record.client_secret.clone(),
+        token_endpoint_auth_method: record.token_endpoint_auth_method.clone(),
+        redirect_uri: record.redirect_uri.clone(),
     }
 }
 
@@ -40,14 +67,40 @@ impl OAuthStore for DbOAuthStore {
 
     async fn upsert_registration(&self, record: &OAuthRegistrationRecord) -> Result<(), String> {
         self.db
-            .upsert_mcp_oauth_registration(&McpOAuthRegistrationRow {
-                auth_server: record.auth_server.clone(),
-                client_id: record.client_id.clone(),
-                client_secret: record.client_secret.clone(),
-                token_endpoint_auth_method: record.token_endpoint_auth_method.clone(),
-                redirect_uri: record.redirect_uri.clone(),
-            })
+            .upsert_mcp_oauth_registration(&registration_row(record))
             .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn loopback_registration(
+        &self,
+        auth_server: &str,
+        redirect_uri: &str,
+    ) -> Result<Option<LoopbackRegistration>, String> {
+        self.db
+            .get_mcp_oauth_loopback_registration(auth_server, redirect_uri)
+            .await
+            .map(|row| row.map(loopback_registration))
+            .map_err(|e| e.to_string())
+    }
+
+    async fn loopback_registration_by_id(&self, id: i64) -> Result<LoopbackRegistration, String> {
+        self.db
+            .get_mcp_oauth_loopback_registration_by_id(id)
+            .await
+            .map(loopback_registration)
+            .map_err(|e| e.to_string())
+    }
+
+    async fn retain_loopback_registration(
+        &self,
+        record: &OAuthRegistrationRecord,
+        redirect_uri: &str,
+    ) -> Result<LoopbackRegistration, String> {
+        self.db
+            .retain_mcp_oauth_loopback_registration(&registration_row(record), redirect_uri)
+            .await
+            .map(loopback_registration)
             .map_err(|e| e.to_string())
     }
 
@@ -59,6 +112,7 @@ impl OAuthStore for DbOAuthStore {
             .map_err(|e| e.to_string())?;
         Ok(row.map(|row| OAuthTokenRecord {
             server_name: row.server_name,
+            loopback_registration_id: row.loopback_registration_id,
             resource: row.resource_uri,
             scopes: row.scopes.split_whitespace().map(str::to_string).collect(),
             access_token: row.access_token,
@@ -71,6 +125,7 @@ impl OAuthStore for DbOAuthStore {
         self.db
             .upsert_mcp_oauth_token(&McpOAuthTokenRow {
                 server_name: record.server_name.clone(),
+                loopback_registration_id: record.loopback_registration_id,
                 resource_uri: record.resource.clone(),
                 scopes: record.scopes.join(" "),
                 access_token: record.access_token.clone(),
