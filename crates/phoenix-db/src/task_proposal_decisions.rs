@@ -147,7 +147,7 @@ impl Database {
         .bind(&claim.proposal_tool_use_id)
         .bind(&claim.body_sha256)
         .bind(claim.decision.as_str())
-        .bind(chrono::Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
