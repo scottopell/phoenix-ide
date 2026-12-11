@@ -49,11 +49,18 @@ pub struct OAuthRegistrationRecord {
     pub redirect_uri: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoopbackRegistration {
+    pub id: i64,
+    pub credentials: OAuthRegistrationRecord,
+}
+
 /// A persisted OAuth token for one MCP server, audience-bound to `resource`
 /// (REQ-MCP-012). `expires_at` is unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthTokenRecord {
     pub server_name: String,
+    pub loopback_registration_id: Option<i64>,
     pub resource: String,
     pub scopes: Vec<String>,
     pub access_token: String,
@@ -79,6 +86,16 @@ pub trait OAuthStore: Send + Sync {
         auth_server: &str,
     ) -> Result<Option<OAuthRegistrationRecord>, String>;
     async fn upsert_registration(&self, record: &OAuthRegistrationRecord) -> Result<(), String>;
+    async fn loopback_registration(
+        &self,
+        auth_server: &str,
+        redirect_uri: &str,
+    ) -> Result<Option<LoopbackRegistration>, String>;
+    async fn loopback_registration_by_id(&self, id: i64) -> Result<LoopbackRegistration, String>;
+    async fn retain_loopback_registration(
+        &self,
+        record: &OAuthRegistrationRecord,
+    ) -> Result<LoopbackRegistration, String>;
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String>;
     async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String>;
     async fn delete_token(&self, server_name: &str) -> Result<(), String>;
@@ -93,6 +110,7 @@ pub trait OAuthStore: Send + Sync {
 #[derive(Default)]
 pub struct MemoryOAuthStore {
     registrations: std::sync::Mutex<HashMap<String, OAuthRegistrationRecord>>,
+    loopback: std::sync::Mutex<HashMap<(String, String), LoopbackRegistration>>,
     tokens: std::sync::Mutex<HashMap<String, OAuthTokenRecord>>,
     removals: std::sync::Mutex<std::collections::HashSet<String>>,
 }
@@ -112,6 +130,48 @@ impl OAuthStore for MemoryOAuthStore {
             .unwrap()
             .insert(record.auth_server.clone(), record.clone());
         Ok(())
+    }
+
+    async fn loopback_registration(
+        &self,
+        auth_server: &str,
+        redirect_uri: &str,
+    ) -> Result<Option<LoopbackRegistration>, String> {
+        Ok(self
+            .loopback
+            .lock()
+            .unwrap()
+            .get(&(auth_server.to_string(), redirect_uri.to_string()))
+            .cloned())
+    }
+
+    async fn loopback_registration_by_id(&self, id: i64) -> Result<LoopbackRegistration, String> {
+        self.loopback
+            .lock()
+            .unwrap()
+            .values()
+            .find(|record| record.id == id)
+            .cloned()
+            .ok_or_else(|| "OAuth loopback registration missing".to_string())
+    }
+
+    async fn retain_loopback_registration(
+        &self,
+        record: &OAuthRegistrationRecord,
+    ) -> Result<LoopbackRegistration, String> {
+        let redirect_uri = record
+            .redirect_uri
+            .as_deref()
+            .ok_or_else(|| "OAuth loopback registration needs a callback URI".to_string())?;
+        let mut registrations = self.loopback.lock().unwrap();
+        let id = i64::try_from(registrations.len()).map_err(|e| e.to_string())? + 1;
+        Ok(registrations
+            .entry((record.auth_server.clone(), redirect_uri.to_string()))
+            .or_insert_with(|| LoopbackRegistration {
+                id,
+                credentials: record.clone(),
+            })
+            .clone())
     }
 
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String> {
@@ -710,6 +770,7 @@ pub async fn register_client(
     metadata: &AuthServerMetadata,
     registration_endpoint: &str,
     redirect_uri: &str,
+    strict_loopback: bool,
 ) -> Result<OAuthRegistrationRecord, String> {
     let body = serde_json::json!({
         "client_name": "Phoenix IDE",
@@ -736,6 +797,17 @@ pub async fn register_client(
                 .and_then(Value::as_str)
                 .unwrap_or("unknown error")
         ));
+    }
+    if strict_loopback
+        && doc.get("redirect_uris").is_some_and(|uris| {
+            !uris
+                .as_array()
+                .is_some_and(|uris| uris.iter().any(|uri| uri.as_str() == Some(redirect_uri)))
+        })
+    {
+        return Err(
+            "dynamic client registration did not accept the configured OAuth callback URI".into(),
+        );
     }
     let client_id = doc
         .get("client_id")

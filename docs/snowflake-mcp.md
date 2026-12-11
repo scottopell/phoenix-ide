@@ -33,8 +33,8 @@ before it offers a sign-in URL. No public endpoint or tunnel is needed.
 Do not combine `callbackUrl` with `callbackPort`. A `callbackPort` entry uses
 `http://localhost:<port>/callback`, including the Slack configuration with port
 3118. Omitting both settings uses Phoenix's normal callback route. An explicit
-URL requires a nonempty `clientId`; no client secret is required for this public
-client flow.
+URL uses dynamic client registration when `clientId` is omitted. Keep
+`LOCAL_APPLICATION` for Snowflake's built-in public client.
 
 To verify the connection, request your current identity and a small table read:
 

@@ -973,17 +973,55 @@ pub struct McpOAuthRegistrationRow {
     pub redirect_uri: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpOAuthLoopbackRegistrationRow {
+    pub id: i64,
+    pub auth_server: String,
+    pub redirect_uri: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub token_endpoint_auth_method: String,
+}
+
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistrationRow {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            auth_server: row.try_get("auth_server")?,
+            redirect_uri: row.try_get("redirect_uri")?,
+            client_id: row.try_get("client_id")?,
+            client_secret: row.try_get("client_secret")?,
+            token_endpoint_auth_method: row.try_get("token_endpoint_auth_method")?,
+        })
+    }
+}
+
 /// One `mcp_oauth_tokens` row: the OAuth token for an MCP server,
 /// audience-bound to `resource_uri` (REQ-MCP-012). `scopes` is the
 /// space-separated granted scope set; `expires_at` is unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpOAuthTokenRow {
     pub server_name: String,
+    pub loopback_registration_id: Option<i64>,
     pub resource_uri: String,
     pub scopes: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: i64,
+}
+
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            server_name: row.try_get("server_name")?,
+            loopback_registration_id: row.try_get("loopback_registration_id")?,
+            resource_uri: row.try_get("resource_uri")?,
+            scopes: row.try_get("scopes")?,
+            access_token: row.try_get("access_token")?,
+            refresh_token: row.try_get("refresh_token")?,
+            expires_at: row.try_get("expires_at")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4086,6 +4124,73 @@ impl Database {
         Ok(())
     }
 
+    /// Look up a dynamically registered client for an explicit loopback URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the read fails.
+    pub async fn get_mcp_oauth_loopback_registration(
+        &self,
+        auth_server: &str,
+        redirect_uri: &str,
+    ) -> DbResult<Option<McpOAuthLoopbackRegistrationRow>> {
+        Ok(sqlx::query_as(
+            "SELECT id, auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method
+             FROM mcp_oauth_loopback_registrations WHERE auth_server = ?1 AND redirect_uri = ?2",
+        )
+        .bind(auth_server)
+        .bind(redirect_uri)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Load the exact loopback client used by a persisted OAuth grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the registration is missing or the read fails.
+    pub async fn get_mcp_oauth_loopback_registration_by_id(
+        &self,
+        id: i64,
+    ) -> DbResult<McpOAuthLoopbackRegistrationRow> {
+        Ok(sqlx::query_as(
+            "SELECT id, auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method
+             FROM mcp_oauth_loopback_registrations WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Keep the first loopback registration for an issuer and callback URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the insert or subsequent read fails.
+    pub async fn retain_mcp_oauth_loopback_registration(
+        &self,
+        registration: &McpOAuthRegistrationRow,
+    ) -> DbResult<McpOAuthLoopbackRegistrationRow> {
+        let redirect_uri = registration.redirect_uri.as_deref().ok_or_else(|| {
+            sqlx::Error::Protocol("OAuth loopback registration needs a callback URI".into())
+        })?;
+        sqlx::query(
+            "INSERT INTO mcp_oauth_loopback_registrations
+             (auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (auth_server, redirect_uri) DO NOTHING",
+        )
+        .bind(&registration.auth_server)
+        .bind(redirect_uri)
+        .bind(&registration.client_id)
+        .bind(&registration.client_secret)
+        .bind(&registration.token_endpoint_auth_method)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_loopback_registration(&registration.auth_server, redirect_uri)
+            .await?
+            .ok_or_else(|| sqlx::Error::RowNotFound.into())
+    }
+
     /// Fetch the persisted OAuth token for an MCP server, if one exists.
     ///
     /// # Errors
@@ -4095,23 +4200,13 @@ impl Database {
         &self,
         server_name: &str,
     ) -> DbResult<Option<McpOAuthTokenRow>> {
-        let row: Option<(String, String, String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT resource_uri, scopes, access_token, refresh_token, expires_at \
-             FROM mcp_oauth_tokens WHERE server_name = ?1",
+        Ok(sqlx::query_as(
+            "SELECT server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
+                    loopback_registration_id FROM mcp_oauth_tokens WHERE server_name = ?1",
         )
         .bind(server_name)
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(resource_uri, scopes, access_token, refresh_token, expires_at)| McpOAuthTokenRow {
-                server_name: server_name.to_string(),
-                resource_uri,
-                scopes,
-                access_token,
-                refresh_token,
-                expires_at,
-            },
-        ))
+        .await?)
     }
 
     /// Insert or replace the OAuth token for an MCP server. The primary key on
@@ -4123,8 +4218,8 @@ impl Database {
     pub async fn upsert_mcp_oauth_token(&self, token: &McpOAuthTokenRow) -> DbResult<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO mcp_oauth_tokens \
-             (server_name, resource_uri, scopes, access_token, refresh_token, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (server_name, resource_uri, scopes, access_token, refresh_token, expires_at, loopback_registration_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4132,6 +4227,7 @@ impl Database {
         .bind(&token.access_token)
         .bind(&token.refresh_token)
         .bind(token.expires_at)
+        .bind(token.loopback_registration_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -19484,6 +19580,7 @@ mod tests {
             .await
             .unwrap();
         let token = McpOAuthTokenRow {
+            loopback_registration_id: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             scopes: "read".into(),
@@ -19531,12 +19628,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_oauth_loopback_registration_stays_bound_to_its_token() {
+        let db = Database::open_in_memory().await.unwrap();
+        let issuer = "https://auth.example";
+        let uri = "http://127.0.0.1:49173/callback";
+        let mut registration = McpOAuthRegistrationRow {
+            auth_server: issuer.into(),
+            client_id: "shared".into(),
+            client_secret: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uri: Some("https://phoenix.example/callback".into()),
+        };
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+
+        registration.client_id = "loopback".into();
+        registration.redirect_uri = Some(uri.into());
+        let original = db
+            .retain_mcp_oauth_loopback_registration(&registration)
+            .await
+            .unwrap();
+        let token = McpOAuthTokenRow {
+            server_name: "remote".into(),
+            resource_uri: "https://mcp.example/mcp".into(),
+            scopes: "read".into(),
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: 1_900_000_000,
+            loopback_registration_id: Some(original.id),
+        };
+        db.upsert_mcp_oauth_token(&token).await.unwrap();
+
+        registration.client_id = "concurrent".into();
+        let retained = db
+            .retain_mcp_oauth_loopback_registration(&registration)
+            .await
+            .unwrap();
+        assert_eq!(retained, original);
+        let persisted = db.get_mcp_oauth_token("remote").await.unwrap().unwrap();
+        assert_eq!(persisted, token);
+        assert_eq!(
+            db.get_mcp_oauth_loopback_registration_by_id(
+                persisted.loopback_registration_id.unwrap()
+            )
+            .await
+            .unwrap(),
+            original
+        );
+        assert_eq!(
+            db.get_mcp_oauth_registration(issuer)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_id,
+            "shared"
+        );
+    }
+
+    #[tokio::test]
     async fn mcp_oauth_token_roundtrips_and_deletes() {
         let db = Database::open_in_memory().await.unwrap();
 
         assert!(db.get_mcp_oauth_token("linear").await.unwrap().is_none());
 
         let token = McpOAuthTokenRow {
+            loopback_registration_id: None,
             server_name: "linear".to_string(),
             resource_uri: "https://mcp.linear.app/mcp".to_string(),
             scopes: "read write".to_string(),
