@@ -170,7 +170,7 @@ struct ConversationView: View {
                 }
                 .frame(maxHeight: .infinity)
                 // The other rows' drafts are on this device, whether or not this transcript is.
-                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
+                OtherDrafts(drafts: otherDrafts, queued: otherQueued, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
             } else {
                 ConversationTranscriptView(
                     messages: session.messages,
