@@ -26,7 +26,9 @@ extension PhoenixMobileFixtureUITests {
             settings.tap()
             pause(1)
             let clear = app.buttons["Clear offline cache"]
-            XCTAssertTrue(clear.appears(within: 5))
+            // Below the fold of the Settings list.
+            for _ in 0..<6 where !clear.isHittable { app.swipeUp(); pause(0.4) }
+            XCTAssertTrue(clear.isHittable)
             clear.tap()
             pause(1)
             XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 unsent draft")).firstMatch.exists)
