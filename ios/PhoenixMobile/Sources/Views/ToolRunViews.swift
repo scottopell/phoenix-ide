@@ -54,9 +54,9 @@ enum TranscriptUnit: Identifiable {
     }
 
     /// The last result each bash handle reported, in message order.
-    /// Each bash handle's last result and the last lines of its output. A read with `since`
-    /// returns only output after that offset, so its lines follow those seen before; any
-    /// other observation returns a whole window, which replaces them.
+    /// Each bash handle's last result and the last lines of its output. Reads return
+    /// windows of output, not all of it: each window's lines take their places by offset
+    /// among those seen before.
     private static func latestBash(_ messages: [Message]) -> [String: BashObservation] {
         var calls: [String: (name: String, incremental: Bool)] = [:]
         var latest: [String: BashObservation] = [:]
@@ -66,8 +66,8 @@ enum TranscriptUnit: Identifiable {
                       let text = message.content["content"]?.stringValue,
                       let outcome = BashOutcome.of(message.message_id, text), let handle = outcome.handle
                 else { continue }
-                let lines = call.incremental ? (latest[handle]?.lines ?? []) + outcome.lines : outcome.lines
-                latest[handle] = BashObservation(result: message, lines: Array(lines.suffix(BashOutcome.tailLines)))
+                let seen = latest[handle]?.tail ?? BashTail(lines: [])
+                latest[handle] = BashObservation(result: message, tail: outcome.tail.merged(onto: seen, incremental: call.incremental))
             } else if let blocks = message.content.arrayValue {
                 for block in blocks where block["type"]?.stringValue == "tool_use" {
                     guard let id = block["id"]?.stringValue, let name = block["name"]?.stringValue else { continue }
@@ -227,7 +227,7 @@ struct AgentTurn {
               let text = own.content["content"]?.stringValue,
               let handle = BashOutcome.of(own.message_id, text)?.handle
         else { return nil }
-        return latest[handle]?.lines
+        return latest[handle]?.tail.lines.map(\.text)
     }
 }
 
@@ -310,7 +310,41 @@ struct ToolRun {
 /// A bash handle as last observed: its latest result, and its output's last lines.
 struct BashObservation: Equatable {
     let result: Message
-    let lines: [String]
+    let tail: BashTail
+}
+
+/// The last lines of a command's output, each with its offset when the result gave one.
+struct BashTail: Equatable, Sendable {
+    struct Line: Equatable, Sendable {
+        let offset: Int?
+        let text: String
+    }
+
+    var lines: [Line] = []
+
+    /// A result's window: its lines numbered from `startOffset`, the live line after them,
+    /// trailing blank lines dropped, the last few kept.
+    init(startOffset: Int?, window: [String], partial: String?) {
+        var numbered = window.enumerated().map { index, text in Line(offset: startOffset.map { $0 + index }, text: text) }
+        if let partial { numbered.append(Line(offset: startOffset.map { $0 + window.count }, text: partial)) }
+        while let last = numbered.last, last.text.allSatisfy(\.isWhitespace) { numbered.removeLast() }
+        lines = Array(numbered.suffix(BashOutcome.tailLines))
+    }
+
+    init(lines: [Line]) { self.lines = lines }
+
+    /// This window over what was seen before. A read without `since` returns the output's
+    /// last lines, which replace them. An incremental read's lines take their places by
+    /// offset: they replace those at the same offsets and after, and earlier lines stay.
+    /// Without offsets an incremental read can only follow what was seen.
+    func merged(onto seen: BashTail, incremental: Bool) -> BashTail {
+        guard incremental else { return self }
+        guard let start = lines.first?.offset else {
+            return lines.isEmpty ? seen : BashTail(lines: Array((seen.lines + lines).suffix(BashOutcome.tailLines)))
+        }
+        let kept = seen.lines.filter { line in line.offset.map { $0 < start } ?? false }
+        return BashTail(lines: Array((kept + lines).suffix(BashOutcome.tailLines)))
+    }
 }
 
 struct BashOutcome: Sendable {
@@ -318,7 +352,7 @@ struct BashOutcome: Sendable {
     let inFlight: Bool
     let failure: Bool
     /// The result's own output, its last lines.
-    let lines: [String]
+    let tail: BashTail
 
     static let tailLines = 3
 
@@ -367,7 +401,8 @@ struct BashOutcome: Sendable {
             let key = "\(id)#\(text.utf8.count)" as NSString
             if let entry = entries.object(forKey: key) { return entry.outcome }
             let outcome = BashResult(resultText: text).map {
-                BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure, lines: BashOutcome.lastLines($0.outputText))
+                BashOutcome(handle: $0.handle, inFlight: $0.isInFlight, failure: $0.isFailure,
+                            tail: BashTail(startOffset: $0.startOffset, window: $0.windowLines, partial: $0.partial))
             }
             entries.setObject(Entry(outcome), forKey: key)
             lock.lock()

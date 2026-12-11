@@ -141,6 +141,24 @@ final class AgentTurnTests: XCTestCase {
             try result("d2", 4, #"{"status":"still_running","handle":"h-3","waited_ms":6000,"lines":["x","y"]}"#),
         ])
         XCTAssertEqual(peeked[0].tail("d1"), ["x", "y"])
+
+        // With offsets, a window that overlaps what was seen takes its lines' places.
+        let overlapping = turnsOf([
+            try call("e1", 1, #"{"cmd":"make build"}"#),
+            try result("e1", 2, #"{"status":"still_running","handle":"h-4","waited_ms":5000,"start_offset":0,"end_offset":3,"lines":["a","b","c"]}"#),
+            try call("e2", 3, #"{"op":"peek","handle":"h-4","since":1}"#),
+            try result("e2", 4, #"{"status":"still_running","handle":"h-4","waited_ms":6000,"start_offset":1,"end_offset":3,"lines":["b","c"]}"#),
+        ])
+        XCTAssertEqual(overlapping[0].tail("e1"), ["a", "b", "c"], "not c, b, c")
+
+        // A window starting past what was seen follows it.
+        let following = turnsOf([
+            try call("f1", 1, #"{"cmd":"make build"}"#),
+            try result("f1", 2, #"{"status":"still_running","handle":"h-5","waited_ms":5000,"start_offset":0,"end_offset":3,"lines":["a","b","c"]}"#),
+            try call("f2", 3, #"{"op":"wait","handle":"h-5","since":3}"#),
+            try result("f2", 4, #"{"status":"exited","handle":"h-5","exit_code":0,"duration_ms":7000,"start_offset":3,"end_offset":4,"lines":["d"]}"#),
+        ])
+        XCTAssertEqual(following[0].tail("f1"), ["b", "c", "d"])
     }
 
     /// A `think` call's result arriving before another call's does not close the turn: the

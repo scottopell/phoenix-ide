@@ -435,6 +435,12 @@ struct BashResult {
     var waitedMs: Double?
     var truncatedBefore: Bool
     var outputText: String
+    /// The offset of the window's first line, when the result names it (REQ-BASH-004):
+    /// its lines are numbered on from there.
+    var startOffset: Int?
+    /// The window's own lines, and the live un-newlined line after them.
+    var windowLines: [String]
+    var partial: String?
 
     /// nil when the text is not a JSON object (legacy plain-text output).
     init?(resultText: String) {
@@ -460,10 +466,11 @@ struct BashResult {
         // renders as silent.
         // Lines are strings in model-facing results (REQ-BASH-004); results
         // stored before that carry `{ offset, bytes }` objects.
-        var text = (json["lines"]?.arrayValue ?? [])
-            .compactMap { $0.stringValue ?? $0["bytes"]?.stringValue }
-            .joined(separator: "\n")
-        if let partial = json["partial"]?.stringValue, !partial.isEmpty {
+        windowLines = (json["lines"]?.arrayValue ?? []).compactMap { $0.stringValue ?? $0["bytes"]?.stringValue }
+        startOffset = json["start_offset"]?.intValue
+        partial = json["partial"]?.stringValue.flatMap { $0.isEmpty ? nil : $0 }
+        var text = windowLines.joined(separator: "\n")
+        if let partial {
             text = text.isEmpty ? partial : text + "\n" + partial
         }
         outputText = text
