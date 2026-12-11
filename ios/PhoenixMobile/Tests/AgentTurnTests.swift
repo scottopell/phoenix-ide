@@ -237,4 +237,60 @@ final class AgentTurnTests: XCTestCase {
         XCTAssertNil(other.rowStateForTesting.selection(Self.chipKey(first)).selected, "another transcript's own state")
         XCTAssertEqual(openedChips(otherWindow), 0, "another conversation does not see it")
     }
+
+    /// The bash chips' spoken labels in the window, as an assistive client reads them.
+    @MainActor
+    private func bashChipLabels(_ window: UIWindow) -> [String] {
+        func walk(_ object: NSObject) -> [String] {
+            if let view = object as? UIView, view.isHidden { return [] }
+            if object.responds(to: NSSelectorFromString("accessibilityIdentifier")),
+               object.value(forKey: "accessibilityIdentifier") as? String == "transcript.bashChip" {
+                return [object.accessibilityLabel ?? ""]
+            }
+            var children = (object.accessibilityElements as? [NSObject]) ?? []
+            let count = object.accessibilityElementCount()
+            if children.isEmpty, count != NSNotFound, count > 0 {
+                children = (0..<count).compactMap { object.accessibilityElement(at: $0) as? NSObject }
+            }
+            return children.flatMap(walk) + ((object as? UIView)?.subviews.flatMap(walk) ?? [])
+        }
+        var found: [String] = []
+        for _ in 0..<10 {
+            found = walk(window)
+            if !found.isEmpty { break }
+            RunLoop.main.run(until: Date().addingTimeInterval(0.1))
+        }
+        return found
+    }
+
+    /// A wait that arrives in a later turn settles the chip of the turn that started the
+    /// command: the transcript draws that turn again, though none of its messages changed.
+    @MainActor
+    func testALaterWaitRedrawsTheTurnWhoseCommandItSettled() throws {
+        let previous = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+        defer { Self.automation?.set(previous) }
+        let started = [
+            try message(#"{"message_id":"a","sequence_id":1,"message_type":"agent","content":[{"type":"text","text":"Testing."},{"type":"tool_use","id":"b1","name":"bash","input":{"cmd":"make test"}}]}"#),
+            try message(#"{"message_id":"ar","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"b1","content":"{\"status\":\"still_running\",\"handle\":\"h-9\",\"waited_ms\":5000,\"lines\":[]}"}}"#),
+        ]
+        let waited = [
+            try message(#"{"message_id":"w","sequence_id":3,"message_type":"agent","content":[{"type":"text","text":"Waiting."},{"type":"tool_use","id":"b2","name":"bash","input":{"op":"wait","handle":"h-9"}}]}"#),
+            try message(#"{"message_id":"wr","sequence_id":4,"message_type":"tool","content":{"tool_use_id":"b2","content":"{\"status\":\"exited\",\"handle\":\"h-9\",\"exit_code\":0,\"duration_ms\":9000,\"lines\":[]}"}}"#),
+        ]
+        let (controller, window) = try transcript(started)
+        defer { window.isHidden = true }
+        let before = bashChipLabels(window)
+        XCTAssertEqual(before.count, 1)
+        XCTAssertTrue(before.first?.contains("running") == true, before.description)
+
+        controller.update(
+            messages: started + waited, toolIndex: [:], streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: true)
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        let after = bashChipLabels(window)
+        let first = try XCTUnwrap(after.first { $0.contains("make test") }, after.description)
+        XCTAssertFalse(first.contains("running"), "the wait saw it exit: \(first)")
+        XCTAssertTrue(after.contains { $0.contains("wait h-9") }, after.description)
+    }
 }
