@@ -19,8 +19,12 @@ WHEN the pending proposal predates occurrence capture and has no guard
 THE SYSTEM SHALL return it as inspectable and report native decisions unavailable with the reason
 AND SHALL NOT infer a guard from a matching message, an equal plan, or the file on disk.
 
-WHEN the reviewed body exceeds the inspection bound
-THE SYSTEM SHALL refuse the inspection rather than truncate it.
+WHEN the complete serialized inspection, including JSON escaping and metadata, would exceed the bound below the tool-output truncation limit
+THE SYSTEM SHALL withhold the proposal in the result, stating why, with no body and no guard
+AND SHALL NOT return a truncated plan.
+
+WHEN the caller is remote and the plan, title or path carries text shaped like a peer bearer credential
+THE SYSTEM SHALL withhold the proposal in the result rather than send or alter the reviewed body (REQ-FED-028).
 
 ## REQ-TAT-002 — Decisions bind the inspected occurrence
 
@@ -46,7 +50,7 @@ THE SYSTEM SHALL report the decision as refused and leave the proposal decidable
 
 ## REQ-TAT-004 — Decisions are attributed to the Coordinator
 
-THE SYSTEM SHALL record every Coordinator decision with an origin that names the deciding Coordinator conversation and tool call, locally or from a remote instance
+THE SYSTEM SHALL record every Coordinator decision, including a rejection, with an origin that names the deciding Coordinator conversation and tool call, locally or from a remote instance, while a user's rejection keeps its own origin
 AND SHALL word the notice the agent sees so that it states a Coordinator, not the user, decided
 AND SHALL derive the recorded message's identity from the deciding tool call.
 
@@ -55,7 +59,7 @@ THE SYSTEM SHALL NOT record a Coordinator decision with the user's origin.
 ## REQ-TAT-005 — Idempotent, conflict-detecting retries
 
 THE SYSTEM SHALL claim each decision durably against its deciding tool call and the proposal occurrence before dispatch
-AND SHALL return the original result for an exact retry of the same call without redoing it, treating a claim whose decision message never landed as never having taken effect
+AND SHALL return the original result for an exact retry of the same call without redoing it, answered from the call's own receipt before the current-transcript gate so a retry still replays after the conversation moved to a successor transcript, and treating a claim whose decision message never landed as never having taken effect
 AND SHALL report a different request under the same call as a conflict
 AND SHALL report a second call on an occurrence an earlier call already decided as a conflict, unless the occurrence is still pending, in which case the earlier claim never took effect and is released.
 
@@ -65,7 +69,7 @@ THE SYSTEM SHALL release its claim so the occurrence stays decidable.
 ## REQ-TAT-006 — Authority and federation
 
 WHEN the caller is a remote Coordinator
-THE SYSTEM SHALL verify the caller's active enrollment in the transaction that claims the decision, and in the same read as the inspection
+THE SYSTEM SHALL verify the caller's active enrollment in the transaction that claims the decision, and in the same transaction that reads the proposal for inspection
 AND SHALL attribute the decision to the authenticated caller instance
 AND SHALL apply the same destination-owned service a local Coordinator uses.
 

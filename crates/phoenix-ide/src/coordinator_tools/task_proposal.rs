@@ -98,6 +98,15 @@ fn success(value: &impl serde::Serialize) -> ToolOutput {
     }
 }
 
+/// The inspection as the Coordinator receives it, refused when its complete
+/// serialized form (JSON escaping and peer labels included) would be truncated.
+fn bounded_success(inspection: crate::task_proposal_actions::Inspection) -> ToolOutput {
+    match crate::task_proposal_actions::bound_inspection(inspection) {
+        Ok(inspection) => success(&inspection),
+        Err(error) => proposal_error(&error),
+    }
+}
+
 #[async_trait]
 impl instance::RoutedTool for InspectTaskProposal {
     fn foreground_execution(&self) -> phoenix_tools::ForegroundExecution {
@@ -160,16 +169,16 @@ impl instance::RoutedTool for InspectTaskProposal {
         match route {
             instance::Route::Local => {
                 match TaskProposalService::new(self.service.runtime().clone())
-                    .inspect(&input.product_conversation_id)
+                    .inspect(&input.product_conversation_id, None)
                     .await
                 {
-                    Ok(inspection) => success(&inspection),
+                    Ok(inspection) => bounded_success(inspection),
                     Err(error) => proposal_error(&error),
                 }
             }
             instance::Route::Remote(peer) => {
                 match remote_inspect(&self.peer_db, &peer, input.product_conversation_id).await {
-                    Ok(inspection) => success(&inspection),
+                    Ok(inspection) => bounded_success(inspection),
                     Err(error) => capability_absent(&error)
                         .unwrap_or_else(|| ToolOutput::error(error.to_string())),
                 }

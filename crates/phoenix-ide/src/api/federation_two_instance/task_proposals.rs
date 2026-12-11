@@ -536,3 +536,70 @@ async fn local_tools_review_decide_and_refuse_non_coordinator_callers() {
     ));
     a.stop().await;
 }
+
+#[tokio::test]
+async fn remote_inspection_withholds_credentials_and_refuses_oversize_plans() {
+    let a = TestInstance::start().await;
+    let b = TestInstance::start().await;
+    a.connect_to(&b).await;
+    let b_id = b.state.db.instance_id().await.unwrap().to_string();
+    let coordinator = coordinator_transcript(&a).await;
+
+    let credential = format!("phx_peer_{}", "a".repeat(43));
+    let leaky_plan = format!("# Plan\n\nUse {credential}\n");
+    let leaky = conversation(&b, "leaky-plan").await;
+    let large = conversation(&b, "large-plan").await;
+    for (transcript, plan) in [
+        ("leaky-plan", leaky_plan.clone()),
+        // Every quote doubles in JSON, so the serialized form passes the cap.
+        ("large-plan", "\"".repeat(60 * 1024)),
+    ] {
+        b.state
+            .db
+            .update_conversation_state(
+                transcript,
+                &ConvState::AwaitingTaskApproval {
+                    task_file: "plan.md".into(),
+                    title: "Plan".into(),
+                    priority: Priority::P1,
+                    plan: plan.clone(),
+                    reviewed_proposal: Some(ReviewedProposal::capture(
+                        ProposalOccurrence::capture("assistant-1", "tool-1").unwrap(),
+                        &TaskSource::detect("plan.md").unwrap(),
+                        &plan,
+                    )),
+                },
+            )
+            .await
+            .unwrap();
+    }
+
+    let withheld = inspect(&a, &coordinator, &leaky, Some(&b_id)).await;
+    assert!(withheld.is_success(), "{}", withheld.output());
+    assert_eq!(parsed(&withheld)["state"], "withheld");
+    assert!(!withheld.output().contains(&credential));
+    assert!(parsed(&withheld).get("body").is_none());
+
+    let refused = inspect(&a, &coordinator, &large, Some(&b_id)).await;
+    assert_eq!(
+        parsed(&refused)["state"],
+        "withheld",
+        "{}",
+        refused.output()
+    );
+    assert!(
+        refused.output().contains("too large"),
+        "{}",
+        refused.output()
+    );
+    assert!(refused.output().len() < crate::runtime::executor::MAX_TOOL_OUTPUT_BYTES);
+    let local = inspect(&b, &coordinator_transcript(&b).await, &large, None).await;
+    assert_eq!(
+        parsed(&local)["state"],
+        "withheld",
+        "a local Coordinator is bounded the same way"
+    );
+
+    b.stop().await;
+    a.stop().await;
+}

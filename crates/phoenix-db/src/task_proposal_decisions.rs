@@ -35,6 +35,7 @@ pub struct TaskDecisionClaim {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TaskDecisionReceipt {
     pub source: TaskDecisionSourceKey,
+    pub request_sha256: [u8; 32],
     pub target_product_conversation_id: String,
     pub target_transcript_id: String,
     pub proposal_message_id: String,
@@ -57,10 +58,15 @@ pub enum TaskDecisionClaimOutcome {
 }
 
 fn receipt_from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<TaskDecisionReceipt> {
+    let stored: Vec<u8> = row.try_get("request_sha256")?;
+    let request_sha256: [u8; 32] = stored
+        .try_into()
+        .map_err(|_| DbError::Serialization("request fingerprint is not 32 bytes".into()))?;
     let label: String = row.try_get("decision")?;
     let decision = DecisionKind::parse(&label)
         .ok_or_else(|| DbError::Serialization(format!("unknown task decision {label}")))?;
     Ok(TaskDecisionReceipt {
+        request_sha256,
         source: TaskDecisionSourceKey {
             instance_id: row.try_get("source_instance_id")?,
             transcript_id: row.try_get("source_transcript_id")?,
@@ -95,7 +101,7 @@ impl Database {
                 .await?;
         }
         let prior = sqlx::query(
-            "SELECT *, request_sha256 AS stored_sha256 FROM task_proposal_decisions
+            "SELECT * FROM task_proposal_decisions
              WHERE source_instance_id = ?1 AND source_transcript_id = ?2
                AND source_message_id = ?3 AND source_tool_use_id = ?4",
         )
@@ -106,9 +112,8 @@ impl Database {
         .fetch_optional(&mut *tx)
         .await?;
         if let Some(row) = prior {
-            let stored: Vec<u8> = row.try_get("stored_sha256")?;
             let receipt = receipt_from_row(&row)?;
-            return Ok(if stored == claim.request_sha256 {
+            return Ok(if receipt.request_sha256 == claim.request_sha256 {
                 TaskDecisionClaimOutcome::Replay(receipt)
             } else {
                 TaskDecisionClaimOutcome::Conflict(receipt)
@@ -152,6 +157,36 @@ impl Database {
         .await?;
         tx.commit().await?;
         Ok(TaskDecisionClaimOutcome::Claimed)
+    }
+
+    /// The receipt this tool call left, if any. `authority` is `Some` for a remote
+    /// caller and is checked in the same transaction.
+    ///
+    /// # Errors
+    /// Returns `FederationSendAuthorityInactive` for an inactive caller, or a
+    /// database error.
+    pub async fn task_proposal_decision_receipt(
+        &self,
+        authority: Option<&FederationSendAuthority>,
+        source: &TaskDecisionSourceKey,
+    ) -> DbResult<Option<TaskDecisionReceipt>> {
+        let mut tx = self.pool().begin().await?;
+        if let Some(authority) = authority {
+            crate::federation_enrollment::require_federation_send_authority_tx(&mut tx, authority)
+                .await?;
+        }
+        let row = sqlx::query(
+            "SELECT * FROM task_proposal_decisions
+             WHERE source_instance_id = ?1 AND source_transcript_id = ?2
+               AND source_message_id = ?3 AND source_tool_use_id = ?4",
+        )
+        .bind(&source.instance_id)
+        .bind(&source.transcript_id)
+        .bind(&source.message_id)
+        .bind(&source.tool_use_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        row.as_ref().map(receipt_from_row).transpose()
     }
 
     /// Drop a claim whose decision the runtime refused, so the occurrence stays

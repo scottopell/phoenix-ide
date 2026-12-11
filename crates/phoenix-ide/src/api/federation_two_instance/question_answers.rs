@@ -324,3 +324,250 @@ async fn revoked_older_and_unknown_peers_never_answer_or_fall_back() {
     b.stop().await;
     a.stop().await;
 }
+
+async fn answer_text(
+    a: &TestInstance,
+    coordinator: &str,
+    call: &str,
+    peer: &str,
+    transcript: &str,
+    request_id: &str,
+    text: &str,
+) -> serde_json::Value {
+    parsed(&answer(a, coordinator, call, peer, transcript, request_id, text).await)
+}
+
+#[tokio::test]
+async fn a_reused_call_with_different_content_is_never_replayed() {
+    let a = TestInstance::start().await;
+    let b = TestInstance::start().await;
+    let peer = a.connect_to(&b).await;
+    let b_id = b.state.db.instance_id().await.unwrap().to_string();
+    let coordinator = coordinator_transcript(&a).await;
+    let product = conversation(&b, "bound-target").await;
+    watch(&a, &peer, &product).await;
+    let authority = QuestionRequestAuthority::new();
+    let request_id = authority.request_id().unwrap().to_string();
+    waiting(&b, "bound-target", authority).await;
+
+    assert_eq!(
+        answer_text(
+            &a,
+            &coordinator,
+            "call-1",
+            &b_id,
+            "bound-target",
+            &request_id,
+            "SQLite"
+        )
+        .await["outcome"],
+        "answered"
+    );
+    let messages = b.state.db.get_messages("bound-target").await.unwrap().len();
+    // Another answer under the same call is not the same request.
+    assert_eq!(
+        answer_text(
+            &a,
+            &coordinator,
+            "call-1",
+            &b_id,
+            "bound-target",
+            &request_id,
+            "Postgres"
+        )
+        .await["outcome"],
+        "source_call_reused"
+    );
+    // Nor is a different question request.
+    assert_eq!(
+        answer_text(
+            &a,
+            &coordinator,
+            "call-1",
+            &b_id,
+            "bound-target",
+            "another-request",
+            "SQLite"
+        )
+        .await["outcome"],
+        "source_call_reused"
+    );
+    // Notes are part of the request.
+    let with_notes = tool(&a, "answer_conversation_question")
+        .run(
+            json!({
+                "instance": b_id,
+                "transcript_id": "bound-target",
+                "request_id": request_id,
+                "answers": {QUESTION: "SQLite"},
+                "notes": {QUESTION: "from the user"},
+            }),
+            context(&coordinator, "call-1"),
+        )
+        .await;
+    assert_eq!(parsed(&with_notes)["outcome"], "source_call_reused");
+    // The exact request still replays, and nothing was written by the others.
+    assert_eq!(
+        answer_text(
+            &a,
+            &coordinator,
+            "call-1",
+            &b_id,
+            "bound-target",
+            &request_id,
+            "SQLite"
+        )
+        .await["outcome"],
+        "replayed"
+    );
+    assert_eq!(
+        b.state.db.get_messages("bound-target").await.unwrap().len(),
+        messages
+    );
+}
+
+#[tokio::test]
+async fn a_completed_answer_replays_after_the_worker_moves_to_a_successor_transcript() {
+    let a = TestInstance::start().await;
+    let b = TestInstance::start().await;
+    let peer = a.connect_to(&b).await;
+    let b_id = b.state.db.instance_id().await.unwrap().to_string();
+    let coordinator = coordinator_transcript(&a).await;
+    let product = conversation(&b, "moving-target").await;
+    watch(&a, &peer, &product).await;
+    let authority = QuestionRequestAuthority::new();
+    let request_id = authority.request_id().unwrap().to_string();
+    waiting(&b, "moving-target", authority).await;
+    assert_eq!(
+        answer_text(
+            &a,
+            &coordinator,
+            "call-1",
+            &b_id,
+            "moving-target",
+            &request_id,
+            "SQLite"
+        )
+        .await["outcome"],
+        "answered"
+    );
+    // The answered conversation runs a turn; let it finish before forcing the state.
+    for _ in 0..100 {
+        if matches!(
+            b.state
+                .db
+                .get_conversation("moving-target")
+                .await
+                .unwrap()
+                .state,
+            ConvState::Idle
+        ) {
+            break;
+        }
+        phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    b.state
+        .db
+        .update_conversation_state(
+            "moving-target",
+            &ConvState::ContextExhausted {
+                summary: "continue".into(),
+            },
+        )
+        .await
+        .unwrap();
+    let crate::db::ContinueOutcome::Created(successor) = b
+        .state
+        .db
+        .continue_conversation("moving-target")
+        .await
+        .unwrap()
+    else {
+        panic!("expected a successor transcript");
+    };
+
+    assert_eq!(
+        answer_text(
+            &a,
+            &coordinator,
+            "call-1",
+            &b_id,
+            "moving-target",
+            &request_id,
+            "SQLite"
+        )
+        .await["outcome"],
+        "replayed",
+        "the exact retry is answered from its own receipt"
+    );
+    let fresh = answer_text(
+        &a,
+        &coordinator,
+        "call-2",
+        &b_id,
+        "moving-target",
+        &request_id,
+        "SQLite",
+    )
+    .await;
+    assert_eq!(fresh["outcome"], "stale_transcript");
+    assert_eq!(fresh["current_transcript_id"], successor.id);
+}
+
+#[tokio::test]
+async fn overlapping_exact_retries_answer_once_and_replay() {
+    let a = TestInstance::start().await;
+    let b = TestInstance::start().await;
+    let peer = a.connect_to(&b).await;
+    let b_id = b.state.db.instance_id().await.unwrap().to_string();
+    let coordinator = coordinator_transcript(&a).await;
+    let product = conversation(&b, "racing-target").await;
+    watch(&a, &peer, &product).await;
+    let authority = QuestionRequestAuthority::new();
+    let request_id = authority.request_id().unwrap().to_string();
+    waiting(&b, "racing-target", authority).await;
+
+    // Hold the destination's admission so both identical requests are in flight
+    // before either settles the question.
+    let admission = b
+        .state
+        .runtime
+        .mutation_admission("racing-target")
+        .await
+        .unwrap();
+    let held = admission.lock().await;
+    let spawn_call = || {
+        let tool = tool(&a, "answer_conversation_question");
+        let input = json!({
+            "instance": b_id,
+            "transcript_id": "racing-target",
+            "request_id": request_id,
+            "answers": {QUESTION: "SQLite"},
+        });
+        let ctx = context(&coordinator, "call-1");
+        tokio::spawn(async move { parsed(&tool.run(input, ctx).await) })
+    };
+    let first = spawn_call();
+    let second = spawn_call();
+    phoenix_time::timer::sleep(std::time::Duration::from_millis(400)).await;
+    drop(held);
+    let mut outcomes = vec![
+        first.await.unwrap()["outcome"].as_str().unwrap().to_owned(),
+        second.await.unwrap()["outcome"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    ];
+    outcomes.sort();
+    assert_eq!(outcomes, ["answered", "replayed"]);
+    let answers = b
+        .state
+        .db
+        .get_messages("racing-target")
+        .await
+        .unwrap()
+        .iter()
+        .filter(|message| message.message_id.starts_with("question-answer:"))
+        .count();
+    assert_eq!(answers, 1);
+}

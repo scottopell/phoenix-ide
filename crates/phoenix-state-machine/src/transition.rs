@@ -2784,12 +2784,22 @@ fn creation_provisioned_transition(
 fn task_rejected_result(
     source: Option<&phoenix_core::domain::task_approval::TaskDecisionSource>,
 ) -> ParentTransitionResult {
-    let (text, message_id) = source.map_or_else(
-        || ("Task rejected.", uuid::Uuid::new_v4().to_string()),
+    let (text, message_id, origin, idempotent) = source.map_or_else(
+        || {
+            (
+                "Task rejected.",
+                uuid::Uuid::new_v4().to_string(),
+                phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                false,
+            )
+        },
         |source| {
             (
                 "Task rejected by a Coordinator.",
                 source.message_id().to_owned(),
+                source.origin().clone(),
+                // A retried decision names the same message; persisting it again is a no-op.
+                true,
             )
         },
     );
@@ -2799,8 +2809,8 @@ fn task_rejected_result(
             display_data: None,
             usage_data: None,
             message_id,
-            // A retried decision names the same message; persisting it again is a no-op.
-            idempotent: source.is_some(),
+            idempotent,
+            origin,
         })
         .with_effect(Effect::PersistState)
         .with_effect(Effect::notify_state_change())
@@ -2834,6 +2844,7 @@ fn task_feedback_result(
             usage_data: None,
             message_id: uuid::Uuid::new_v4().to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .with_effect(Effect::PersistUserInputMessage {
             origin,
@@ -7004,6 +7015,45 @@ mod tests {
             approved.effects.first(),
             Some(Effect::ApproveTask { approved_by: Some(by), .. }) if by == &source
         ));
+    }
+
+    #[test]
+    fn rejection_origin_is_the_coordinator_when_delegated_and_the_system_when_human() {
+        use phoenix_core::domain::db_schema::InputOrigin;
+        use phoenix_core::domain::task_approval::DelegatedChoice;
+        let origin_of = |result: &TransitionResult| {
+            result
+                .effects
+                .iter()
+                .find_map(|effect| {
+                    if let Effect::PersistMessage {
+                        origin, idempotent, ..
+                    } = effect
+                    {
+                        Some((origin.clone(), *idempotent))
+                    } else {
+                        None
+                    }
+                })
+                .expect("a rejection persists its notice")
+        };
+        let (state, guard, source) = delegated_fixture();
+        let delegated_result = delegated(&state, &guard, &source, DelegatedChoice::Reject)
+            .expect("matching guard rejects");
+        assert_eq!(
+            origin_of(&delegated_result),
+            (source.origin().clone(), true),
+            "a delegated rejection keeps the Coordinator's origin and replays idempotently"
+        );
+        let human = transition(
+            &state,
+            &test_context(),
+            Event::TaskApprovalDecided {
+                outcome: TaskApprovalOutcome::Rejected,
+            },
+        )
+        .expect("a human rejection transitions");
+        assert_eq!(origin_of(&human), (InputOrigin::SystemGenerated, false));
     }
 
     #[test]

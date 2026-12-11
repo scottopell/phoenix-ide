@@ -14,7 +14,8 @@ pub(crate) const INSPECT_ROUTE: &str = "/api/federation/peer/task-proposal-inspe
 pub(crate) const DECIDE_ROUTE: &str = "/api/federation/peer/task-proposal-decide";
 pub(crate) const INSPECT_REQUEST_BYTES: usize = 4096;
 pub(crate) const DECIDE_REQUEST_BYTES: usize = 64 * 1024;
-pub(crate) const INSPECT_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
+pub(crate) const INSPECT_RESPONSE_BYTES: usize =
+    crate::task_proposal_actions::MAX_INSPECTION_OUTPUT_BYTES + 4 * 1024;
 pub(crate) const DECIDE_RESPONSE_BYTES: usize = 16 * 1024;
 /// Bound on requested-changes text, enforced on the wire and in the tool.
 pub(crate) const MAX_FEEDBACK_BYTES: usize = 32 * 1024;
@@ -107,13 +108,8 @@ async fn inspect_result(
         request.destination_instance_id,
         local,
     )?;
-    state
-        .db
-        .require_active_federation_send_authority(&peer.send_authority)
-        .await
-        .map_err(|_| NativeActionFailure::from(StatusCode::FORBIDDEN))?;
     let inspection = TaskProposalService::new(state.runtime.clone())
-        .inspect(&request.product_conversation_id)
+        .inspect(&request.product_conversation_id, Some(&peer.send_authority))
         .await
         .map_err(proposal_failure)?;
     native_json(
@@ -207,9 +203,7 @@ async fn decide_result(
 fn proposal_failure(error: ProposalError) -> NativeActionFailure {
     match error {
         ProposalError::NotFound => StatusCode::NOT_FOUND.into(),
-        ProposalError::NotEligibleTarget | ProposalError::BodyTooLarge => {
-            StatusCode::CONFLICT.into()
-        }
+        ProposalError::NotEligibleTarget => StatusCode::CONFLICT.into(),
         ProposalError::AuthorityInactive => StatusCode::FORBIDDEN.into(),
         ProposalError::Internal(message) => native_error(message),
     }
@@ -255,10 +249,14 @@ pub(crate) async fn remote_inspect(
         Inspection::NotPending {
             product_conversation_id,
             ..
+        }
+        | Inspection::Withheld {
+            product_conversation_id,
+            ..
         } if *product_conversation_id != request.product_conversation_id => {
             Err(native_protocol("inspection names a different conversation"))
         }
-        Inspection::Pending(_) | Inspection::NotPending { .. } => {
+        Inspection::Pending(_) | Inspection::NotPending { .. } | Inspection::Withheld { .. } => {
             Ok(response.inspection.mark_peer_text())
         }
     }

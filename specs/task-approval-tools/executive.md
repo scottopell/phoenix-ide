@@ -21,3 +21,5 @@ Verified at source level. Deployment is a separate step: an instance runs the to
 The user's HTTP approve, reject and feedback routes are unchanged and remain unguarded by occurrence.
 
 The earlier unused `native_task_approval_*` tables are replaced by `task_proposal_decisions`.
+
+Remote question answers are receipted in `remote_question_answers` (migration 204).

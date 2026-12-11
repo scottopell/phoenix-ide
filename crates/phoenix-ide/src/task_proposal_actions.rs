@@ -22,9 +22,15 @@ use crate::runtime::RuntimeManager;
 use crate::state_machine::state::TaskApprovalOutcome;
 use crate::state_machine::{ConvState, Event};
 
-/// Largest reviewed body an inspection returns. A larger body is refused
-/// rather than truncated, because a truncated review is not a review.
-pub(crate) const MAX_REVIEWED_BODY_BYTES: usize = 512 * 1024;
+/// Largest serialized inspection a Coordinator receives. The executor truncates
+/// any tool result above its own cap while keeping it a success, so a larger
+/// inspection is refused here instead: a truncated review is not a review. The
+/// margin below the executor cap covers the tool layer's own framing.
+pub(crate) const MAX_INSPECTION_OUTPUT_BYTES: usize = 96 * 1024;
+
+const _: () = assert!(
+    MAX_INSPECTION_OUTPUT_BYTES + 2 * 1024 <= crate::runtime::executor::MAX_TOOL_OUTPUT_BYTES
+);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "availability", rename_all = "snake_case")]
@@ -66,6 +72,13 @@ pub(crate) enum Inspection {
         product_conversation_id: ProductConversationId,
         transcript_id: String,
         conversation_state: String,
+    },
+    /// A pending proposal exists but is not sent to this caller. Only a remote
+    /// caller is refused, and only for text shaped like a peer credential.
+    Withheld {
+        product_conversation_id: ProductConversationId,
+        transcript_id: String,
+        reason: String,
     },
 }
 
@@ -118,8 +131,6 @@ pub(crate) enum ProposalError {
     NotFound,
     #[error("target is not an ordinary conversation that can hold a task proposal")]
     NotEligibleTarget,
-    #[error("reviewed body exceeds {MAX_REVIEWED_BODY_BYTES} bytes; open it in the UI")]
-    BodyTooLarge,
     #[error("federation send authority is inactive")]
     AuthorityInactive,
     #[error("{0}")]
@@ -202,6 +213,35 @@ fn decision_message_id(source: &TaskDecisionSourceKey) -> String {
     format!("task-decision:{hex}")
 }
 
+fn holds_peer_credential(text: &str) -> bool {
+    matches!(
+        phoenix_core::domain::instance_identity::redact_peer_bearer_credentials(text),
+        std::borrow::Cow::Owned(_)
+    )
+}
+
+/// Withhold a pending proposal whose serialized form would be truncated
+/// downstream, saying so in-band: no body and no guard are returned, so an
+/// incomplete plan can be neither read as complete nor decided.
+pub(crate) fn bound_inspection(inspection: Inspection) -> Result<Inspection, ProposalError> {
+    let size = serde_json::to_string(&inspection)
+        .map_err(|error| ProposalError::Internal(error.to_string()))?
+        .len();
+    if size <= MAX_INSPECTION_OUTPUT_BYTES {
+        return Ok(inspection);
+    }
+    Ok(match inspection {
+        Inspection::Pending(pending) => Inspection::Withheld {
+            product_conversation_id: pending.product_conversation_id,
+            transcript_id: pending.transcript_id,
+            reason: format!(
+                "The plan is too large to inspect in full ({size} serialized bytes; limit {MAX_INSPECTION_OUTPUT_BYTES}). Review it in this instance's UI."
+            ),
+        },
+        other @ (Inspection::NotPending { .. } | Inspection::Withheld { .. }) => other,
+    })
+}
+
 impl DecisionOutcome {
     /// A destination's free text, bounded and marked as the peer's.
     pub(crate) fn mark_peer_text(self) -> Self {
@@ -235,6 +275,15 @@ impl Inspection {
                 transcript_id,
                 conversation_state: PeerSuppliedText::from_peer(&conversation_state).to_string(),
             },
+            Self::Withheld {
+                product_conversation_id,
+                transcript_id,
+                reason,
+            } => Self::Withheld {
+                product_conversation_id,
+                transcript_id,
+                reason: PeerSuppliedText::from_peer(&reason).to_string(),
+            },
             Self::Pending(mut pending) => {
                 if let DecisionAvailability::Unavailable { reason } = &mut pending.decisions {
                     *reason = PeerSuppliedText::from_peer(reason).to_string();
@@ -267,17 +316,25 @@ impl TaskProposalService {
     async fn current_transcript(
         &self,
         product_conversation_id: &ProductConversationId,
+        authority: Option<&FederationSendAuthority>,
     ) -> Result<CurrentTranscript, ProposalError> {
-        let aggregate = self
-            .runtime
-            .db()
-            .get_ordinary_product_conversation(product_conversation_id)
-            .await?;
-        let conversation = self
-            .runtime
-            .db()
-            .get_conversation(&aggregate.latest_transcript_row_id)
-            .await?;
+        let conversation = if let Some(authority) = authority {
+            // One transaction proves the enrollment and reads the transcript.
+            self.runtime
+                .db()
+                .federated_current_transcript(authority, product_conversation_id)
+                .await?
+        } else {
+            let aggregate = self
+                .runtime
+                .db()
+                .get_ordinary_product_conversation(product_conversation_id)
+                .await?;
+            self.runtime
+                .db()
+                .get_conversation(&aggregate.latest_transcript_row_id)
+                .await?
+        };
         if conversation.product_conversation_id != *product_conversation_id
             || conversation.runtime_role != crate::work_scope::RuntimeRole::User
         {
@@ -286,12 +343,18 @@ impl TaskProposalService {
         Ok(CurrentTranscript { conversation })
     }
 
+    /// `authority` is `Some` when the caller is a remote Coordinator: its
+    /// enrollment is then proved in the transaction that reads the proposal, and
+    /// a plan carrying peer-credential-shaped text is withheld rather than sent
+    /// or altered.
     pub(crate) async fn inspect(
         &self,
         product_conversation_id: &ProductConversationId,
+        authority: Option<&FederationSendAuthority>,
     ) -> Result<Inspection, ProposalError> {
-        let CurrentTranscript { conversation } =
-            self.current_transcript(product_conversation_id).await?;
+        let CurrentTranscript { conversation } = self
+            .current_transcript(product_conversation_id, authority)
+            .await?;
         let ConvState::AwaitingTaskApproval {
             task_file,
             title,
@@ -306,8 +369,16 @@ impl TaskProposalService {
                 conversation_state: conversation.state.variant_name().to_owned(),
             });
         };
-        if plan.len() > MAX_REVIEWED_BODY_BYTES {
-            return Err(ProposalError::BodyTooLarge);
+        if authority.is_some()
+            && [plan, title, task_file]
+                .into_iter()
+                .any(|text| holds_peer_credential(text))
+        {
+            return Ok(Inspection::Withheld {
+                product_conversation_id: product_conversation_id.clone(),
+                transcript_id: conversation.id.clone(),
+                reason: "The plan contains text shaped like a peer credential, so it is not sent to a remote caller. Review it in this instance's UI, or ask the agent to propose it again without the credential.".into(),
+            });
         }
         let decisions = if reviewed_proposal.is_none() {
             DecisionAvailability::Unavailable {
@@ -337,7 +408,7 @@ impl TaskProposalService {
                 },
             }
         };
-        Ok(Inspection::Pending(Box::new(PendingProposal {
+        let inspection = Inspection::Pending(Box::new(PendingProposal {
             product_conversation_id: product_conversation_id.clone(),
             transcript_id: conversation.id.clone(),
             task_file: task_file.clone(),
@@ -350,7 +421,8 @@ impl TaskProposalService {
                 body_sha256: reviewed.body_sha256.clone(),
             }),
             decisions,
-        })))
+        }));
+        bound_inspection(inspection)
     }
 
     /// Decide the exact inspected occurrence. Every gate is re-evaluated under
@@ -361,8 +433,30 @@ impl TaskProposalService {
         request: DecisionRequest,
         authority: Option<&FederationSendAuthority>,
     ) -> Result<DecisionOutcome, ProposalError> {
+        // A retry of a decision that already landed is answered from its own
+        // receipt, before the current-transcript gate: the worker may have
+        // moved to a successor transcript since.
+        if let Some(receipt) = self
+            .runtime
+            .db()
+            .task_proposal_decision_receipt(authority, &request.source)
+            .await?
+        {
+            if receipt.request_sha256 == request.fingerprint()
+                && self
+                    .runtime
+                    .db()
+                    .transcript_has_message(
+                        &receipt.target_transcript_id,
+                        &decision_message_id(&receipt.source),
+                    )
+                    .await?
+            {
+                return Ok(replayed(&receipt, request.guard.occurrence));
+            }
+        }
         let CurrentTranscript { conversation } = self
-            .current_transcript(&request.product_conversation_id)
+            .current_transcript(&request.product_conversation_id, None)
             .await?;
         if conversation.id != request.transcript_id {
             return Ok(DecisionOutcome::Stale(StaleReason::TranscriptChanged {
@@ -670,7 +764,7 @@ mod tests {
         let reviewed = reviewed("assistant-1", "tool-1", BODY);
         let product = awaiting(&state, "inspect", Some(reviewed.clone())).await;
         let service = TaskProposalService::new(state.runtime.clone());
-        let Inspection::Pending(pending) = service.inspect(&product).await.unwrap() else {
+        let Inspection::Pending(pending) = service.inspect(&product, None).await.unwrap() else {
             panic!("expected a pending proposal");
         };
         assert_eq!(pending.body, BODY);
@@ -689,7 +783,7 @@ mod tests {
         let state = state().await;
         let product = awaiting(&state, "legacy", None).await;
         let service = TaskProposalService::new(state.runtime.clone());
-        let Inspection::Pending(pending) = service.inspect(&product).await.unwrap() else {
+        let Inspection::Pending(pending) = service.inspect(&product, None).await.unwrap() else {
             panic!("expected a pending proposal");
         };
         assert!(pending.guard.is_none());
@@ -731,7 +825,7 @@ mod tests {
         let service = TaskProposalService::new(state.runtime.clone());
         assert!(matches!(
             service
-                .inspect(&conversation.product_conversation_id)
+                .inspect(&conversation.product_conversation_id, None)
                 .await
                 .unwrap(),
             Inspection::NotPending { .. }
@@ -870,6 +964,7 @@ mod tests {
             "call",
         );
         let message_id = decision.decision_message_id();
+        let coordinator_origin = decision.origin.clone();
         assert!(matches!(
             service.decide(decision, None).await.unwrap(),
             DecisionOutcome::Applied {
@@ -880,9 +975,14 @@ mod tests {
         let after = state.db.get_conversation("reject").await.unwrap();
         assert!(matches!(after.state, ConvState::Idle));
         let messages = state.db.get_messages("reject").await.unwrap();
-        assert!(messages
+        let recorded = messages
             .iter()
-            .any(|message| message.message_id == message_id));
+            .find(|message| message.message_id == message_id)
+            .expect("the rejection is recorded under the call-derived id");
+        assert_eq!(
+            recorded.origin, coordinator_origin,
+            "a delegated rejection names the deciding Coordinator, not the system"
+        );
         let again = service
             .decide(
                 request(
@@ -1159,5 +1259,203 @@ mod tests {
         };
         assert!(reason.starts_with("[peer-supplied text] "));
         assert!(!reason.contains('\n'));
+    }
+
+    /// Move a conversation to a successor transcript the way the worker does.
+    /// The runtime actor may still be persisting the state a decision just
+    /// produced, so the forced state is reapplied until the worker accepts it.
+    async fn continue_into_successor(state: &AppState, transcript: &str) -> String {
+        for _ in 0..100 {
+            state
+                .db
+                .update_conversation_state(
+                    transcript,
+                    &ConvState::ContextExhausted {
+                        summary: "continue".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            match state.db.continue_conversation(transcript).await {
+                Ok(crate::db::ContinueOutcome::Created(successor)) => return successor.id,
+                Ok(_) | Err(_) => {
+                    phoenix_time::timer::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+        panic!("the conversation never accepted a continuation");
+    }
+
+    #[tokio::test]
+    async fn a_completed_retry_replays_from_its_receipt_after_the_worker_moves_on() {
+        let state = state().await;
+        let current = reviewed("assistant-1", "tool-1", BODY);
+        let product = awaiting(&state, "moved", Some(current.clone())).await;
+        let service = TaskProposalService::new(state.runtime.clone());
+        let decision = || {
+            request(
+                &product,
+                "moved",
+                &current,
+                DelegatedChoice::Reject,
+                "call-1",
+            )
+        };
+        assert!(matches!(
+            service.decide(decision(), None).await.unwrap(),
+            DecisionOutcome::Applied { .. }
+        ));
+        let successor = continue_into_successor(&state, "moved").await;
+        assert_ne!(successor, "moved");
+
+        // The response was lost; the exact retry still reports the original result.
+        let retried = service.decide(decision(), None).await.unwrap();
+        assert!(
+            matches!(
+                retried,
+                DecisionOutcome::Replayed {
+                    decision: DecisionKind::Reject,
+                    ..
+                }
+            ),
+            "{retried:?}"
+        );
+        // A different request under the same call is not a retry: the old
+        // transcript is stale and nothing is replayed.
+        let changed = request(&product, "moved", &current, changes("Other"), "call-1");
+        assert!(matches!(
+            service.decide(changed, None).await.unwrap(),
+            DecisionOutcome::Stale(StaleReason::TranscriptChanged { .. })
+        ));
+        // A new call naming the old transcript is stale, never replayed.
+        let fresh = request(
+            &product,
+            "moved",
+            &current,
+            DelegatedChoice::Reject,
+            "call-2",
+        );
+        assert!(matches!(
+            service.decide(fresh, None).await.unwrap(),
+            DecisionOutcome::Stale(StaleReason::TranscriptChanged { current_transcript_id })
+                if current_transcript_id == successor
+        ));
+    }
+
+    #[tokio::test]
+    async fn inspection_larger_than_the_executor_cap_is_refused_not_truncated() {
+        let state = state().await;
+        let service = TaskProposalService::new(state.runtime.clone());
+        // Raw size is under the bound, but every quote doubles when serialized.
+        let escaping = "\"".repeat(MAX_INSPECTION_OUTPUT_BYTES * 3 / 4);
+        assert!(escaping.len() < MAX_INSPECTION_OUTPUT_BYTES);
+        let product = conversation_with_plan(&state, "escaping", &escaping).await;
+        let withheld = service.inspect(&product, None).await.unwrap();
+        let Inspection::Withheld { reason, .. } = &withheld else {
+            panic!("an oversized plan is withheld, not truncated: {withheld:?}");
+        };
+        assert!(reason.contains("too large"), "{reason}");
+        assert!(!serde_json::to_string(&withheld).unwrap().contains("guard"));
+        let plain = "x".repeat(MAX_INSPECTION_OUTPUT_BYTES / 2);
+        let product = conversation_with_plan(&state, "plain", &plain).await;
+        let Ok(Inspection::Pending(pending)) = service.inspect(&product, None).await else {
+            panic!("a modest plan is inspectable");
+        };
+        assert_eq!(pending.body, plain);
+        let serialized = serde_json::to_string(&Inspection::Pending(pending)).unwrap();
+        assert!(serialized.len() < crate::runtime::executor::MAX_TOOL_OUTPUT_BYTES);
+    }
+
+    async fn conversation_with_plan(
+        state: &AppState,
+        id: &str,
+        plan: &str,
+    ) -> ProductConversationId {
+        let conversation = state
+            .db
+            .create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        state
+            .db
+            .update_conversation_state(
+                id,
+                &ConvState::AwaitingTaskApproval {
+                    task_file: "plan.md".into(),
+                    title: "Plan".into(),
+                    priority: Priority::P1,
+                    plan: plan.into(),
+                    reviewed_proposal: Some(reviewed("assistant-1", "tool-1", plan)),
+                },
+            )
+            .await
+            .unwrap();
+        conversation.product_conversation_id
+    }
+
+    #[tokio::test]
+    async fn a_revoked_remote_caller_cannot_inspect() {
+        let state = state().await;
+        let product = awaiting(
+            &state,
+            "revoked-inspect",
+            Some(reviewed("assistant-1", "tool-1", BODY)),
+        )
+        .await;
+        let caller = phoenix_core::domain::instance_identity::InstanceId::new();
+        let verifier =
+            phoenix_core::domain::instance_identity::FederationCredentialVerifier::from_bearer(
+                b"peer-credential",
+            );
+        state
+            .db
+            .replace_federation_enrollment(caller, &"remote caller".parse().unwrap(), &verifier)
+            .await
+            .unwrap();
+        let authority = FederationSendAuthority::new(caller, verifier);
+        let service = TaskProposalService::new(state.runtime.clone());
+        assert!(matches!(
+            service.inspect(&product, Some(&authority)).await,
+            Ok(Inspection::Pending(_))
+        ));
+        state.db.revoke_federation_enrollment(caller).await.unwrap();
+        assert!(matches!(
+            service.inspect(&product, Some(&authority)).await,
+            Err(ProposalError::AuthorityInactive)
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_remote_inspection_withholds_a_plan_that_carries_a_peer_credential() {
+        let state = state().await;
+        let credential = format!("phx_peer_{}", "a".repeat(43));
+        let plan = format!("# Plan\n\nUse {credential} to call the peer.\n");
+        let product = conversation_with_plan(&state, "leaky", &plan).await;
+        let caller = phoenix_core::domain::instance_identity::InstanceId::new();
+        let verifier =
+            phoenix_core::domain::instance_identity::FederationCredentialVerifier::from_bearer(
+                b"peer-credential",
+            );
+        state
+            .db
+            .replace_federation_enrollment(caller, &"remote caller".parse().unwrap(), &verifier)
+            .await
+            .unwrap();
+        let authority = FederationSendAuthority::new(caller, verifier);
+        let service = TaskProposalService::new(state.runtime.clone());
+
+        let withheld = service.inspect(&product, Some(&authority)).await.unwrap();
+        assert!(
+            matches!(withheld, Inspection::Withheld { .. }),
+            "{withheld:?}"
+        );
+        assert!(!serde_json::to_string(&withheld)
+            .unwrap()
+            .contains(&credential));
+        // The reviewed body is never altered: a local Coordinator still reads it exactly.
+        let Inspection::Pending(local) = service.inspect(&product, None).await.unwrap() else {
+            panic!("a local Coordinator inspects the plan");
+        };
+        assert_eq!(local.body, plan);
     }
 }

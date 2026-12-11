@@ -23,7 +23,7 @@ Option 3. `inspect_task_proposal` is read-only. `decide_task_proposal` accepts a
 
 Approval keeps every existing gate and continues in the current conversation. Compact-and-continue stays with the user.
 
-The same pattern answers questions on saved peers: the destination answers only a question it reported to the caller's active wait-profile subscription, and an exact retry is recognized by the answer message's derived id.
+The same pattern answers questions on saved peers: the destination answers only a question it reported to the caller's active wait-profile subscription, and an exact retry is recognized by a per-call receipt in `remote_question_answers` that binds the call to its exact transcript, request and answers; replay detection and settlement run under the conversation's one mutation admission.
 
 ## Consequences
 

@@ -256,13 +256,14 @@ impl ClassifiedEffect {
                 usage_data,
                 message_id,
                 idempotent,
+                origin,
             } => Self::Authoritative(Box::new(AuthoritativeEffect::PersistMessage {
                 content,
                 display_data,
                 usage_data,
                 message_id,
                 idempotent,
-                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
+                origin,
             })),
             Effect::PersistUserInputMessage {
                 origin,
@@ -675,7 +676,7 @@ const DIRECT_TURN_TERMINAL_SETTLEMENT_RETRIES: u8 = 3;
 /// This is the final backstop applied to ALL tools at the persist choke point,
 /// on top of (not instead of) the per-tool line caps. 100 KB keeps a generous
 /// amount of legitimate output while making the pathological case impossible.
-const MAX_TOOL_OUTPUT_BYTES: usize = 100 * 1024;
+pub(crate) const MAX_TOOL_OUTPUT_BYTES: usize = 100 * 1024;
 const _: () =
     assert!(phoenix_db::coordinator_tracking::TRACKING_DETAIL_BYTES < MAX_TOOL_OUTPUT_BYTES);
 
@@ -20767,6 +20768,7 @@ mod authoritative_user_message_effect_tests {
                 usage_data: None,
                 message_id: "exhausted-retry-message".to_string(),
                 idempotent: false,
+                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
             })
             .with_effect(Effect::PersistState);
 
@@ -28735,6 +28737,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: "terminal-message".to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .with_effect(Effect::PersistState);
 
@@ -29156,6 +29159,7 @@ mod steer_drain_detector_tests {
                 usage_data: None,
                 message_id: "terminal-before-drain".to_string(),
                 idempotent: false,
+                origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
             })
             .with_effect(Effect::PersistState);
 
@@ -31035,6 +31039,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: "generated-1".to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .await
         .unwrap();
@@ -31080,6 +31085,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: dup_id.clone(),
             idempotent: true,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .await
         .expect("PersistMessage on duplicate must succeed");
@@ -31164,6 +31170,7 @@ mod steer_drain_detector_tests {
             usage_data: None,
             message_id: "new-1".to_string(),
             idempotent: false,
+            origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
         })
         .await
         .expect("non-idempotent PersistMessage must succeed");
@@ -31244,6 +31251,7 @@ mod steer_drain_detector_tests {
                     usage_data: None,
                     message_id: "admitted-nonterminal".to_string(),
                     idempotent: false,
+                    origin: phoenix_core::domain::db_schema::InputOrigin::SystemGenerated,
                 })
                 .await;
             (rt, result)

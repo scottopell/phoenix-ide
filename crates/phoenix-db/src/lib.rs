@@ -63,6 +63,11 @@ mod provider_replay;
 mod question_resolutions;
 pub use question_resolutions::{QuestionSettlementInput, QuestionSettlementOutcome};
 
+mod remote_question_answers;
+pub use remote_question_answers::{
+    QuestionAnswerClaim, QuestionAnswerClaimOutcome, QuestionAnswerReceipt,
+};
+
 mod task_proposal_decisions;
 pub use task_proposal_decisions::{
     TaskDecisionClaim, TaskDecisionClaimOutcome, TaskDecisionReceipt, TaskDecisionSourceKey,

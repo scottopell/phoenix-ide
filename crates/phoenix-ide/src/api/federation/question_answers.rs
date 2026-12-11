@@ -37,6 +37,8 @@ pub(crate) enum AnswerOutcome {
     Answered,
     /// The same call already answered this request; nothing was redone.
     Replayed,
+    /// The same call earlier carried a different request; nothing was done.
+    SourceCallReused,
     /// The question was never reported to this caller's subscription.
     NotHandedOver,
     NotWaiting {
@@ -67,6 +69,7 @@ impl AnswerOutcome {
             },
             other @ (Self::Answered
             | Self::Replayed
+            | Self::SourceCallReused
             | Self::NotHandedOver
             | Self::StaleRequest { .. }
             | Self::AnswersMismatch
@@ -91,6 +94,47 @@ fn request_valid(request: &QuestionAnswerRequest) -> bool {
         && !request.answers.is_empty()
         && request.answers.len() <= MAX_ANSWER_ENTRIES
         && request.notes.len() <= MAX_ANSWER_ENTRIES
+}
+
+impl QuestionAnswerRequest {
+    /// Binds a tool call to the exact transcript, question request and answers
+    /// it carried, so a reused call identity with other content is not a retry.
+    fn fingerprint(&self) -> [u8; 32] {
+        let mut digest = sha2::Sha256::new();
+        digest.update(b"phoenix-remote-question-answer-request-v1");
+        let mut part = |text: &str| {
+            digest.update((text.len() as u64).to_be_bytes());
+            digest.update(text.as_bytes());
+        };
+        part(&self.transcript_id);
+        part(&self.request_id);
+        for (label, entries) in [("answers", &self.answers), ("notes", &self.notes)] {
+            part(label);
+            part(&entries.len().to_string());
+            for (question, text) in entries {
+                part(question);
+                part(text);
+            }
+        }
+        digest.finalize().into()
+    }
+
+    fn source_key(&self) -> phoenix_db::TaskDecisionSourceKey {
+        phoenix_db::TaskDecisionSourceKey {
+            instance_id: self.caller_instance_id.to_string(),
+            transcript_id: self.source.transcript_id.to_string(),
+            message_id: self.source.source_call.message_id.0.clone(),
+            tool_use_id: self.source.source_call.tool_use_id.0.clone(),
+        }
+    }
+}
+
+fn authority_failure(error: phoenix_db::DbError) -> NativeActionFailure {
+    if matches!(error, phoenix_db::DbError::FederationSendAuthorityInactive) {
+        NativeActionFailure::from(StatusCode::FORBIDDEN)
+    } else {
+        native_db_error(error)
+    }
 }
 
 /// The message that records this answer, derived from the source call so an
@@ -162,7 +206,6 @@ async fn answer_result(
     )
 }
 
-#[allow(clippy::too_many_lines)]
 async fn answer_outcome(
     state: &AppState,
     peer: &PeerAuthenticated,
@@ -176,6 +219,66 @@ async fn answer_outcome(
     if conversation.runtime_role != crate::work_scope::RuntimeRole::User {
         return Err(StatusCode::CONFLICT.into());
     }
+    // Replay detection, the answer and its receipt all happen under the
+    // admission that settles the question, so an overlapping exact retry waits
+    // for the first call and then finds its receipt.
+    let admission = state
+        .runtime
+        .mutation_admission(&conversation.id)
+        .await
+        .map_err(native_db_error)?;
+    let _admission_guard = admission.lock().await;
+    let conversation = state
+        .db
+        .get_conversation(&conversation.id)
+        .await
+        .map_err(native_db_error)?;
+    let key = request.source_key();
+    let fingerprint = request.fingerprint();
+    let message_id = answer_message_id(request.caller_instance_id, &request.source.source_call);
+    // A completed retry is answered from its own receipt, before the
+    // current-transcript gate: the worker may have moved to a successor since.
+    if let Some(receipt) = state
+        .db
+        .question_answer_receipt(&peer.send_authority, &key)
+        .await
+        .map_err(authority_failure)?
+    {
+        if receipt.request_sha256 != fingerprint {
+            return Ok(AnswerOutcome::SourceCallReused);
+        }
+        if state
+            .db
+            .transcript_has_message(&receipt.target_transcript_id, &message_id)
+            .await
+            .map_err(native_db_error)?
+        {
+            return Ok(AnswerOutcome::Replayed);
+        }
+        // The earlier attempt claimed but never answered; this call finishes it.
+    }
+    apply_answer(
+        state,
+        peer,
+        request,
+        &conversation,
+        &key,
+        fingerprint,
+        message_id,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn apply_answer(
+    state: &AppState,
+    peer: &PeerAuthenticated,
+    request: &QuestionAnswerRequest,
+    conversation: &crate::db::Conversation,
+    key: &phoenix_db::TaskDecisionSourceKey,
+    fingerprint: [u8; 32],
+    message_id: String,
+) -> Result<AnswerOutcome, NativeActionFailure> {
     let handed = state
         .db
         .caller_was_handed_question(
@@ -184,13 +287,7 @@ async fn answer_outcome(
             &request.request_id,
         )
         .await
-        .map_err(|error| {
-            if matches!(error, phoenix_db::DbError::FederationSendAuthorityInactive) {
-                NativeActionFailure::from(StatusCode::FORBIDDEN)
-            } else {
-                native_db_error(error)
-            }
-        })?;
+        .map_err(authority_failure)?;
     if !handed {
         return Ok(AnswerOutcome::NotHandedOver);
     }
@@ -203,17 +300,6 @@ async fn answer_outcome(
         return Ok(AnswerOutcome::StaleTranscript {
             current_transcript_id: aggregate.latest_transcript_row_id,
         });
-    }
-    let source_call = &request.source.source_call;
-    let message_id = answer_message_id(request.caller_instance_id, source_call);
-    let message_id_for_replay = message_id.clone();
-    if state
-        .db
-        .transcript_has_message(&conversation.id, &message_id)
-        .await
-        .map_err(native_db_error)?
-    {
-        return Ok(AnswerOutcome::Replayed);
     }
     let answers: HashMap<String, String> = request.answers.clone().into_iter().collect();
     let notes: HashMap<String, String> = request.notes.clone().into_iter().collect();
@@ -237,6 +323,19 @@ async fn answer_outcome(
             });
         }
     };
+    state
+        .db
+        .claim_question_answer(
+            &peer.send_authority,
+            &phoenix_db::QuestionAnswerClaim {
+                source: key.clone(),
+                request_sha256: fingerprint,
+                target_transcript_id: conversation.id.clone(),
+                question_request_id: request.request_id.clone(),
+            },
+        )
+        .await
+        .map_err(authority_failure)?;
     let annotations = (!notes.is_empty()).then(|| {
         notes
             .into_iter()
@@ -251,6 +350,7 @@ async fn answer_outcome(
             })
             .collect()
     });
+    let source_call = &request.source.source_call;
     let origin = InputOrigin::RemoteCoordinator {
         instance_id: request.caller_instance_id,
         product_conversation_id: request.source.product_conversation_id.clone(),
@@ -264,36 +364,37 @@ async fn answer_outcome(
         state.db.clone(),
         state.runtime.clone(),
     );
-    Ok(
-        match service
-            .respond_to_question(
-                &conversation.id,
-                Some(request_id),
-                answers,
-                annotations,
-                Some(QuestionAnswerSource { message_id, origin }),
-            )
-            .await
-        {
-            Ok(()) => AnswerOutcome::Answered,
-            Err(error) => {
-                // A concurrent retry of the same call can lose the race for the
-                // conversation lock after the first call already answered.
-                if state
-                    .db
-                    .transcript_has_message(&conversation.id, &message_id_for_replay)
-                    .await
-                    .map_err(native_db_error)?
-                {
-                    AnswerOutcome::Replayed
-                } else {
-                    AnswerOutcome::Refused {
-                        reason: crate::task_proposal_actions::app_error_text(error),
-                    }
-                }
+    let result = service
+        .respond_to_question_admitted(
+            &conversation.id,
+            Some(request_id),
+            answers,
+            annotations,
+            Some(QuestionAnswerSource {
+                message_id: message_id.clone(),
+                origin,
+            }),
+        )
+        .await;
+    let landed = state
+        .db
+        .transcript_has_message(&conversation.id, &message_id)
+        .await
+        .map_err(native_db_error)?;
+    Ok(match result {
+        Ok(()) => AnswerOutcome::Answered,
+        Err(_) if landed => AnswerOutcome::Answered,
+        Err(error) => {
+            state
+                .db
+                .release_question_answer(key)
+                .await
+                .map_err(native_db_error)?;
+            AnswerOutcome::Refused {
+                reason: crate::task_proposal_actions::app_error_text(error),
             }
-        },
-    )
+        }
+    })
 }
 
 pub(crate) struct RemoteAnswer {

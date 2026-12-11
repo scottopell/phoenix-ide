@@ -356,21 +356,26 @@ impl Database {
 }
 
 impl crate::Database {
-    /// Read-only proof that the caller's enrollment is still active.
+    /// The current transcript of an ordinary product, read in the same
+    /// transaction that proves the caller's enrollment is active, so the
+    /// authorization and the data returned share one snapshot.
     ///
     /// # Errors
     /// Returns `FederationSendAuthorityInactive` when the enrollment is absent
-    /// or revoked, or a database error.
-    pub async fn require_active_federation_send_authority(
+    /// or revoked, `ConversationNotFound` for an unknown product, or a database
+    /// error.
+    pub async fn federated_current_transcript(
         &self,
         authority: &FederationSendAuthority,
-    ) -> DbResult<()> {
+        product_conversation_id: &phoenix_core::domain::product_conversation::ProductConversationId,
+    ) -> DbResult<crate::Conversation> {
         let mut tx = self.pool().begin().await?;
-        require_federation_send_authority_tx(&mut tx, authority).await
+        require_federation_send_authority_tx(&mut tx, authority).await?;
+        let aggregate =
+            Self::get_ordinary_product_conversation_on(&mut tx, product_conversation_id).await?;
+        Self::get_conversation_on(&mut *tx, &aggregate.latest_transcript_row_id).await
     }
-}
 
-impl crate::Database {
     /// Whether this caller's active wait-profile subscription on the product was
     /// handed the question request, proved in the same read as the caller's
     /// active enrollment. A question is the Coordinator's to answer only after
