@@ -3510,7 +3510,21 @@ pub(crate) struct NativeCreateRequest {
     #[serde(deserialize_with = "deserialize_present_option")]
     pub(crate) language: Option<String>,
     pub(crate) start: NativeCreateStart,
+    /// Sent only for `use_this_checkout`, so managed requests stay
+    /// byte-identical for destinations that predate the field.
+    #[serde(default, skip_serializing_if = "native_workspace_is_managed")]
+    pub(crate) workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace,
     pub(crate) source: NativeActionSourceCall,
+}
+
+#[allow(
+    clippy::trivially_copy_pass_by_ref,
+    reason = "serde skip_serializing_if passes the field by reference"
+)]
+fn native_workspace_is_managed(
+    workspace: &phoenix_core::domain::product_creation::ProductCreationWorkspace,
+) -> bool {
+    *workspace == phoenix_core::domain::product_creation::ProductCreationWorkspace::ManagedWorktree
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -3917,10 +3931,12 @@ pub(crate) struct NativeActionFailure {
     body: NativeActionErrorBody,
 }
 
+const NATIVE_INVALID_REQUEST_TEXT: &str = "invalid native action request";
+
 impl NativeActionFailure {
     fn new(status: StatusCode, code: NativeActionErrorCode) -> Self {
         let error = match code {
-            NativeActionErrorCode::InvalidRequest => "invalid native action request",
+            NativeActionErrorCode::InvalidRequest => NATIVE_INVALID_REQUEST_TEXT,
             NativeActionErrorCode::Unauthorized => "native action authentication required",
             NativeActionErrorCode::Forbidden => "native action is not authorized",
             NativeActionErrorCode::NotFound => "native action target was not found",
@@ -4340,6 +4356,7 @@ async fn native_create_inner(
             llm_language: language,
             images: Vec::new(),
             access_plan: None,
+            workspace: request.workspace,
         },
         request.source.product_conversation,
         request.source.source_transcript_id,
@@ -5261,6 +5278,17 @@ pub(crate) async fn remote_native_create(
                     ),
                 }),
             }
+        }
+        Err(FederationClientError::NativeDomainRejected(detail))
+            if request.workspace
+                == phoenix_core::domain::product_creation::ProductCreationWorkspace::UseThisCheckout
+                && detail.contains(NATIVE_INVALID_REQUEST_TEXT) =>
+        {
+            Err(FederationClientError::NativeDomainRejected(format!(
+                "destination rejected the Use this checkout request as invalid and created nothing; \
+                 it may predate the choice, or the directory may not be a Git checkout there \
+                 ({detail})"
+            )))
         }
         Err(error) => Err(error),
     }
@@ -8187,6 +8215,7 @@ mod tests {
                 source_assistant_message_id: "message".to_string(),
                 source_tool_use_id: "tool".to_string(),
             },
+            workspace: phoenix_core::domain::product_creation::ProductCreationWorkspace::default(),
         }
     }
 
@@ -8230,6 +8259,68 @@ mod tests {
         assert_eq!(response.status(), StatusCode::OK);
 
         assert_response_remains_pending_after_authority_closes(&state.runtime, response).await;
+    }
+
+    #[tokio::test]
+    async fn native_create_destination_freezes_a_shared_checkout_and_refuses_a_plain_directory() {
+        use phoenix_core::domain::product_creation::ProductCreationWorkspace as Workspace;
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let caller = InstanceId::new();
+        let local = state.db.instance_id().await.unwrap();
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"peer".parse().unwrap(),
+                &phoenix_core::domain::instance_identity::FederationCredentialVerifier::from_bearer(
+                    b"peer-test",
+                ),
+            )
+            .await
+            .unwrap();
+        let checkout = tempfile::tempdir_in(state.runtime.runtime_home()).unwrap();
+        crate::git_ops::run_git(checkout.path(), &["init"]).unwrap();
+        let plain = tempfile::tempdir_in(state.runtime.runtime_home()).unwrap();
+        let send = |cwd: &std::path::Path, workspace: Workspace| {
+            let mut request =
+                test_native_create_request(caller, local, cwd.to_string_lossy().into_owned());
+            request.workspace = workspace;
+            (request.request_id.clone(), request)
+        };
+
+        let (shared_id, shared) = send(checkout.path(), Workspace::UseThisCheckout);
+        let response = native_create_inner(
+            state.clone(),
+            test_native_create_peer(caller),
+            Ok(Json(shared)),
+        )
+        .await
+        .into_response();
+        assert_eq!(response.status(), StatusCode::OK);
+        let job = state
+            .db
+            .get_product_creation_job(&shared_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(job.intent.workspace, Workspace::UseThisCheckout);
+
+        let (plain_id, refused) = send(plain.path(), Workspace::UseThisCheckout);
+        let response = native_create_inner(
+            state.clone(),
+            test_native_create_peer(caller),
+            Ok(Json(refused)),
+        )
+        .await
+        .into_response();
+        assert!(response.status().is_client_error(), "{}", response.status());
+        assert!(state
+            .db
+            .get_product_creation_job(&plain_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

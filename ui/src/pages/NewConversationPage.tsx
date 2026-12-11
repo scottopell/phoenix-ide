@@ -412,6 +412,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         model: row.model ?? null,
         effort: row.effort ?? null,
         access_plan: row.access_plan ?? null,
+        workspace: row.workspace,
         images: row.images,
         llm_language: row.llm_language,
       });
@@ -535,6 +536,10 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             dirStatus={conv.dirStatus}
             onDirStatusChange={conv.setDirStatus}
             onGitStatusChange={conv.setIsGitDir}
+            isGitDir={conv.isGitDir}
+            workspace={conv.workspace}
+            setWorkspace={conv.setWorkspace}
+            workspaceDisabled={conv.creating}
             selectedModel={conv.selectedModel}
             setSelectedModel={conv.setSelectedModel}
             selectedEffort={conv.selectedEffort}
@@ -623,6 +628,10 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             dirStatus={conv.dirStatus}
             onDirStatusChange={conv.setDirStatus}
             onGitStatusChange={conv.setIsGitDir}
+            isGitDir={conv.isGitDir}
+            workspace={conv.workspace}
+            setWorkspace={conv.setWorkspace}
+            workspaceDisabled={conv.creating}
             selectedModel={conv.selectedModel}
             setSelectedModel={conv.setSelectedModel}
             selectedEffort={conv.selectedEffort}

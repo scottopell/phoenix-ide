@@ -22,7 +22,7 @@ use async_trait::async_trait;
 use oauth::{LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord};
 use serde_json::Value;
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -3417,9 +3417,10 @@ impl McpClientManager {
     pub fn start_background_discovery(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let manager = Arc::clone(self);
         tokio::spawn(async move {
-            let _ = manager
-                .reload_from_actor_configs(Self::read_all_configs())
-                .await;
+            if let Err(error) = manager.reload().await {
+                tracing::warn!(%error, "MCP configuration could not be loaded");
+                return;
+            }
             let handles: Vec<SupervisorHandle> =
                 manager.servers.read().await.values().cloned().collect();
             let settles =
@@ -4413,9 +4414,47 @@ impl McpClientManager {
         Ok(())
     }
 
-    pub async fn reload(&self) -> McpReloadResult {
-        self.reload_from_actor_configs(Self::read_all_configs())
-            .await
+    /// Reload all configured MCP sources.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic if the native user configuration cannot be loaded.
+    pub async fn reload(&self) -> Result<McpReloadResult, String> {
+        let configs = Self::read_all_configs()?;
+        Ok(self.reload_from_actor_configs(configs).await)
+    }
+
+    /// Reconcile the running set against exactly `configs`, without reading
+    /// any configuration file. Used by managers whose definitions come from a
+    /// caller-owned, already-validated source rather than the shared MCP
+    /// config files.
+    pub async fn reload_with_configs(
+        &self,
+        configs: Vec<(String, McpServerConfig)>,
+    ) -> McpReloadResult {
+        self.reload_from_actor_configs(configs).await
+    }
+
+    /// Wait until every currently registered server has settled (connected or
+    /// failed), bounded by the connection timeout.
+    pub async fn wait_for_servers_settled(&self) {
+        let handles: Vec<SupervisorHandle> = self.servers.read().await.values().cloned().collect();
+        let settles =
+            futures::future::join_all(handles.iter().map(SupervisorHandle::wait_for_settled));
+        let _ = phoenix_time::timer::timeout(CONNECT_TIMEOUT, settles).await;
+    }
+
+    /// The configuration the named server's live connection was started from.
+    pub async fn connected_config(&self, server_name: &str) -> Option<McpServerConfig> {
+        let handle = self.servers.read().await.get(server_name).cloned()?;
+        Some(handle.snapshot().config)
+    }
+
+    /// Classify one `mcpServers`-shaped entry into a transport-tagged config
+    /// (REQ-MCP-001). `None` means the entry is unusable.
+    #[must_use]
+    pub fn parse_server_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        Self::classify_config_entry(name, entry)
     }
 
     #[allow(clippy::too_many_lines)]
@@ -4979,22 +5018,27 @@ impl McpClientManager {
 
     /// Read all MCP config files in priority order, merging by server name
     /// (first-seen wins).
-    fn read_all_configs() -> Vec<(String, McpServerConfig)> {
-        let home = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect()
-            .home()
-            .to_path_buf();
+    fn read_all_configs() -> Result<Vec<(String, McpServerConfig)>, String> {
+        let environment = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::detect();
+        let home = environment.home();
         let cwd = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        Self::read_config_sources(
+            &environment.user_config_path()?,
+            &[
+                home.join(".claude.json"),
+                home.join(".cursor/mcp.json"),
+                cwd.join(".mcp.json"),
+                home.join(".config/mcp/mcp.json"),
+            ],
+        )
+    }
 
-        let config_paths = [
-            home.join(".claude.json"),
-            home.join(".cursor/mcp.json"),
-            cwd.join(".mcp.json"),
-            home.join(".config/mcp/mcp.json"),
-        ];
-
-        let mut seen: HashMap<String, McpServerConfig> = HashMap::new();
-
-        for path in &config_paths {
+    fn read_config_sources(
+        native_path: &Path,
+        json_paths: &[PathBuf],
+    ) -> Result<Vec<(String, McpServerConfig)>, String> {
+        let mut seen = Self::read_native_mcp_config(native_path)?;
+        for path in json_paths {
             if !path.exists() {
                 continue;
             }
@@ -5047,7 +5091,94 @@ impl McpClientManager {
             }
         }
 
-        seen.into_iter().collect()
+        Ok(seen.into_iter().collect())
+    }
+
+    /// Validate the native MCP section without connecting to any servers.
+    ///
+    /// # Errors
+    ///
+    /// Returns a diagnostic if the native user configuration is unreadable or invalid.
+    pub fn validate_native_config(path: &Path) -> Result<(), String> {
+        Self::read_native_mcp_config(path).map(|_| ())
+    }
+
+    fn read_native_mcp_config(path: &Path) -> Result<HashMap<String, McpServerConfig>, String> {
+        let content = match std::fs::read_to_string(path) {
+            Ok(content) => content,
+            Err(error)
+                if error.kind() == std::io::ErrorKind::NotFound
+                    && native_config_is_absent(path) =>
+            {
+                return Ok(HashMap::new());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "Cannot read Phoenix config at {}: {}",
+                    path.display(),
+                    error.kind()
+                ));
+            }
+        };
+        let file: NativeMcpConfig =
+            toml::from_str(&content).map_err(|error: toml::de::Error| {
+                let line = error
+                    .span()
+                    .and_then(|span| content.as_bytes().get(..span.start))
+                    .map_or(1, |prefix| prefix.split(|byte| *byte == b'\n').count());
+                format!(
+                    "Invalid Phoenix TOML or mcp_servers table at {}:{line}",
+                    path.display()
+                )
+            })?;
+        if file.version != 1 {
+            return Err(format!(
+                "Phoenix MCP configuration at {} requires version = 1",
+                path.display()
+            ));
+        }
+        file.mcp_servers.unwrap_or_default().into_iter().map(|(name, entry)| {
+            let config = Self::classify_native_config_entry(&name, &entry)
+                .ok_or_else(|| format!("Invalid Phoenix MCP server {name:?} in {}", path.display()))?;
+            tracing::debug!(server = %name, path = %path.display(), "Found native MCP server config");
+            Ok((name, config))
+        }).collect()
+    }
+
+    fn classify_native_config_entry(name: &str, entry: &Value) -> Option<McpServerConfig> {
+        let config = Self::classify_config_entry(name, entry)?;
+        let valid_string_map = |key| {
+            entry.get(key).is_none_or(|raw| {
+                raw.as_object()
+                    .is_some_and(|map| map.values().all(Value::is_string))
+            })
+        };
+        let valid = match &config {
+            McpServerConfig::Http {
+                url, headers, auth, ..
+            } => {
+                reqwest::Url::parse(url)
+                    .is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
+                    && valid_string_map("headers")
+                    && http::build_request_headers(name, headers, auth).is_ok()
+            }
+            McpServerConfig::Stdio {
+                command, args, env, ..
+            } => {
+                !command.trim().is_empty()
+                    && !command.contains('\0')
+                    && args.iter().all(|arg| !arg.contains('\0'))
+                    && env.iter().all(|(key, value)| {
+                        !key.is_empty() && !key.contains(['=', '\0']) && !value.contains('\0')
+                    })
+                    && valid_string_map("env")
+                    && entry.get("args").is_none_or(|args| {
+                        args.as_array()
+                            .is_some_and(|items| items.iter().all(Value::is_string))
+                    })
+            }
+        };
+        valid.then_some(config)
     }
 
     /// Classify one `mcpServers` entry into a transport-tagged config
@@ -5237,6 +5368,39 @@ impl McpClientManager {
     }
 }
 
+fn native_config_is_absent(path: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        match std::fs::symlink_metadata(ancestor) {
+            Ok(metadata) => {
+                return ancestor != path
+                    && (!metadata.is_symlink() || std::fs::metadata(ancestor).is_ok());
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return false,
+        }
+    }
+    false
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct NativeMcpConfig {
+    version: u32,
+    #[serde(rename = "agents")]
+    _agents: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "tiers")]
+    _tiers: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "llm")]
+    _llm: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "models")]
+    _models: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "access")]
+    _access: Option<serde::de::IgnoredAny>,
+    #[serde(rename = "routing")]
+    _routing: Option<serde::de::IgnoredAny>,
+    mcp_servers: Option<std::collections::BTreeMap<String, Value>>,
+}
+
 /// Result of an MCP config reload.
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct McpReloadResult {
@@ -5415,16 +5579,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_read_all_configs_does_not_panic() {
-        // Verify that read_all_configs works with no config files present
-        // (it should return empty, not error).
-        let configs = McpClientManager::read_all_configs();
-        // We can't assert anything about count since the dev machine may have configs,
-        // but the call should not panic.
-        let _ = configs;
-    }
-
-    #[test]
     fn classify_entry_selects_stdio_for_command() {
         let cfg = serde_json::json!({
             "command": "uvx",
@@ -5469,6 +5623,148 @@ mod tests {
                 "invalid timeout must skip server: {cfg}"
             );
         }
+    }
+
+    #[test]
+    fn native_mcp_entries_match_legacy_json_and_take_precedence() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("config.toml");
+        let legacy = dir.path().join("mcp.json");
+        std::fs::write(
+            &native,
+            r#"
+version = 1
+[agents.reviewer]
+description = "Reviews changes"
+
+[mcp_servers.remote]
+type = "http"
+url = "https://mcp.example/mcp"
+headers = { "X-Org" = "engineering" }
+timeoutSeconds = 9
+oauth = { callbackUrl = "http://127.0.0.1:49173/callback", scopes = "read write" }
+
+[mcp_servers.local]
+command = "/bin/tool-server"
+args = ["--stdio"]
+env = { "MCP_LOG_LEVEL" = "warn" }
+
+[mcp_servers.static]
+type = "http"
+url = "https://mcp.example/static"
+auth.headers = { "X-Api-Key" = "test-credential" }
+"#,
+        )
+        .unwrap();
+        let expected_json = serde_json::json!({
+            "mcpServers": {
+                "remote": {
+                    "type": "http",
+                    "url": "https://mcp.example/mcp",
+                    "headers": {"X-Org": "engineering"},
+                    "timeoutSeconds": 9,
+                    "oauth": {"callbackUrl": "http://127.0.0.1:49173/callback", "scopes": "read write"},
+                },
+                "local": {"command": "/bin/tool-server", "args": ["--stdio"],
+                          "env": {"MCP_LOG_LEVEL": "warn"}},
+                "static": {"type": "http", "url": "https://mcp.example/static",
+                           "auth": {"headers": {"X-Api-Key": "test-credential"}}},
+            }
+        });
+        std::fs::write(&legacy, expected_json.to_string()).unwrap();
+        let native_only = McpClientManager::read_native_mcp_config(&native).unwrap();
+        let legacy_only: HashMap<_, _> = McpClientManager::read_config_sources(
+            &dir.path().join("missing.toml"),
+            std::slice::from_ref(&legacy),
+        )
+        .unwrap()
+        .into_iter()
+        .collect();
+        assert_eq!(native_only, legacy_only);
+        assert_eq!(native_only.len(), 3);
+
+        std::fs::write(
+            &legacy,
+            r#"{"mcpServers":{"remote":{"command":"other"},"fallback":{"command":"fallback"}}}"#,
+        )
+        .unwrap();
+        let merged: HashMap<_, _> = McpClientManager::read_config_sources(&native, &[legacy])
+            .unwrap()
+            .into_iter()
+            .collect();
+        assert_eq!(merged.len(), 4);
+        assert_eq!(merged["remote"], native_only["remote"]);
+        assert!(matches!(merged["fallback"], McpServerConfig::Stdio { .. }));
+    }
+
+    #[test]
+    fn invalid_native_mcp_config_prevents_reconciliation() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("config.toml");
+        let legacy = dir.path().join("mcp.json");
+        std::fs::write(&legacy, r#"{"mcpServers":{"remote":{"command":"legacy"}}}"#).unwrap();
+        for invalid in [
+            "",
+            "version = 2",
+            "version = 1\n[mcp_servers",
+            "version = 1\nmcp_servers = 'not a table'",
+            "version = 1\n[mcp_server.remote]\ncommand = 'typo'",
+            "version = 2\n[mcp_servers.remote]\ncommand = 'valid'",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'invalid'",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'https://example.com/mcp'\nheaders = { X = 1 }",
+            "version = 1\n[mcp_servers.remote]\ntype = 'http'\nurl = 'https://example.com/mcp'\nheaders = { Authorization = 'bad placement' }",
+            "version = 1\n[mcp_servers.remote]\ncommand = ' '",
+            "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\nargs = [1]",
+            r#"version = 1
+[mcp_servers.remote]
+command = "ok"
+args = ["\u0000"]
+"#,
+            "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\nenv = { 'X=Y' = 'value' }",
+            "version = 1\n[mcp_servers.remote]\ncommand = 'ok'\ntimeoutSeconds = 0",
+        ] {
+            std::fs::write(&native, invalid).unwrap();
+            assert!(McpClientManager::validate_native_config(&native).is_err());
+            assert!(
+                McpClientManager::read_config_sources(&native, std::slice::from_ref(&legacy))
+                    .is_err()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dangling_native_config_symlink_is_a_read_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let native = dir.path().join("config.toml");
+        let target = dir.path().join("shared.toml");
+        assert!(McpClientManager::read_config_sources(&native, &[])
+            .unwrap()
+            .is_empty());
+        std::os::unix::fs::symlink(&target, &native).unwrap();
+        assert!(McpClientManager::read_config_sources(&native, &[]).is_err());
+        std::fs::write(
+            target,
+            "version = 1\n[mcp_servers.local]\ncommand = '/bin/tools'",
+        )
+        .unwrap();
+        assert_eq!(
+            McpClientManager::read_config_sources(&native, &[])
+                .unwrap()
+                .len(),
+            1
+        );
+
+        let parent = dir.path().join("phoenix-ide");
+        let target_dir = dir.path().join("settings");
+        let nested_config = parent.join("config.toml");
+        std::os::unix::fs::symlink(&target_dir, &parent).unwrap();
+        assert!(McpClientManager::read_config_sources(&nested_config, &[]).is_err());
+        std::fs::create_dir(&target_dir).unwrap();
+        assert!(McpClientManager::read_config_sources(&nested_config, &[])
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

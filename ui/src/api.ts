@@ -1,5 +1,6 @@
 import type { ConnectivityCheckResponse } from './generated/ConnectivityCheckResponse';
 import type { ReminderOverview } from './generated/ReminderOverview';
+import type { ProductCreationWorkspace } from './generated/ProductCreationWorkspace';
 import type { ReminderFeedResponse } from './generated/ReminderFeedResponse';
 import type { ReminderFeedCursor } from './generated/ReminderFeedCursor';
 import { observeViewResponse, type ViewResponseObserver } from './hooks/conversationViewResponse';
@@ -844,6 +845,8 @@ export interface CreateProductConversationRequest {
   effort?: ModelEffort | null;
   /** Sent only when overriding the model's routing default plan. */
   access_plan?: string;
+  /** Sent only for `use_this_checkout`; omission means `managed_worktree`. */
+  workspace?: ProductCreationWorkspace;
   llm_language?: string | null;
   images?: ImageData[];
 }
@@ -2906,7 +2909,10 @@ export const api = {
 
   async reloadMcp(): Promise<McpReloadResult> {
     const resp = await fetch('/api/mcp/reload', { method: 'POST' });
-    if (!resp.ok) throw new Error('Failed to reload MCP servers');
+    if (!resp.ok) {
+      const body = await resp.json().catch(() => null);
+      throw new Error(body?.error || 'Failed to reload MCP servers');
+    }
     return resp.json();
   },
 

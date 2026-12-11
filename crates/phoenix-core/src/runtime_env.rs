@@ -146,6 +146,20 @@ impl PhoenixRuntimeEnvironment {
         &self.home
     }
 
+    /// Resolve the native user config under an absolute `XDG_CONFIG_HOME` or under home.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error when the configured directory is not absolute.
+    pub fn user_config_path(&self) -> Result<PathBuf, String> {
+        user_config_path_from(
+            std::env::var_os("XDG_CONFIG_HOME")
+                .as_deref()
+                .map(Path::new),
+            self.home(),
+        )
+    }
+
     /// `$PHOENIX_STATE_DIR` (or `home/.phoenix-ide`) — root of Phoenix-owned on-disk state.
     #[must_use]
     pub fn phoenix_home(&self) -> PathBuf {
@@ -317,9 +331,36 @@ fn is_single_path_component(s: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
+fn user_config_path_from(xdg: Option<&Path>, home: &Path) -> Result<PathBuf, String> {
+    let root = xdg
+        .filter(|path| !path.as_os_str().is_empty())
+        .map_or_else(|| home.join(".config"), Path::to_path_buf);
+    if !root.is_absolute() {
+        return Err("Phoenix config directory must be absolute".to_string());
+    }
+    Ok(root.join("phoenix-ide/config.toml"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn config_location_uses_only_xdg_or_home() {
+        assert_eq!(
+            user_config_path_from(Some(Path::new("/xdg")), Path::new("/home/u")).unwrap(),
+            Path::new("/xdg/phoenix-ide/config.toml")
+        );
+        assert_eq!(
+            user_config_path_from(None, Path::new("/home/u")).unwrap(),
+            Path::new("/home/u/.config/phoenix-ide/config.toml")
+        );
+        assert_eq!(
+            user_config_path_from(Some(Path::new("")), Path::new("/home/u")).unwrap(),
+            Path::new("/home/u/.config/phoenix-ide/config.toml")
+        );
+        assert!(user_config_path_from(Some(Path::new("relative")), Path::new("/home/u")).is_err());
+    }
 
     #[test]
     fn with_root_derives_sub_paths() {

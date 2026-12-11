@@ -39,6 +39,10 @@ enum CreationStage {
     | commit_metadata | bootstrap_initial_turn | finalize_publication
 }
 
+-- use_this_checkout works in the selected checkout and owns none of it: no starting pin,
+-- worktree, branch, or reservation exists for the job.
+enum CreationWorkspace { managed_worktree | use_this_checkout }
+
 enum StartingPinSource { authoritative_origin_default | local_main_without_origin }
 
 ------------------------------------------------------------
@@ -60,6 +64,7 @@ entity CreationJob {
     attempt: Integer
     generation: Integer
     creation_intent: String
+    workspace: CreationWorkspace
     accepted_handle: String
 
     claim_owner: CreationWorker?
@@ -143,6 +148,10 @@ entity StartingPin {
     commit_id: String
     branch_name: String
     source: StartingPinSource
+
+    invariant SharedCheckoutHasNoStartingPin {
+        job.workspace = managed_worktree
+    }
 }
 
 ------------------------------------------------------------
@@ -254,6 +263,7 @@ rule OriginDefaultStartingPinSelected {
 
     requires: job.status = claimed
     requires: job.stage = resolve_starting_pin
+    requires: job.workspace = managed_worktree
     requires: not StartingPin.exists(job: job)
 
     ensures: StartingPin.created(
@@ -270,6 +280,7 @@ rule LocalMainStartingPinSelectedWithoutOrigin {
     requires: job.status = claimed
     requires: job.stage = resolve_starting_pin
     requires: not repository_has_remote_named_origin(job)
+    requires: job.workspace = managed_worktree
     requires: not StartingPin.exists(job: job)
 
     ensures: StartingPin.created(
