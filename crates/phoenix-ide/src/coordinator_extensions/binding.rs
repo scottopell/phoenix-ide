@@ -114,8 +114,9 @@ impl CoordinatorExtensions {
     /// run alongside others like any ordinary MCP call.
     #[must_use]
     pub(crate) fn runs_concurrently(&self, name: &str) -> bool {
-        name.split_once("__")
-            .is_some_and(|(server, tool)| self.policy.admits_mcp(server, tool))
+        name.split_once("__").is_some_and(|(server, tool)| {
+            valid_tool_name(tool) && self.policy.admits_mcp(server, tool)
+        })
     }
 
     /// The one admission decision, used both to advertise and to dispatch:
@@ -190,12 +191,20 @@ impl CoordinatorExtensions {
     }
 }
 
-/// One short line with control characters removed, URLs replaced (they can
-/// carry credentials) and a length cap.
+/// One short line with control characters removed, URLs and long token-like
+/// words replaced (either can carry credentials) and a length cap.
 fn sanitize_error(raw: &str) -> String {
     let line: String = raw
         .split_whitespace()
-        .map(|word| if word.contains("://") { "<url>" } else { word })
+        .map(|word| {
+            if word.contains("://") {
+                "<url>"
+            } else if word.chars().count() >= 24 && word.chars().any(|c| c.is_ascii_digit()) {
+                "<redacted>"
+            } else {
+                word
+            }
+        })
         .collect::<Vec<_>>()
         .join(" ");
     line.chars().filter(|c| !c.is_control()).take(160).collect()

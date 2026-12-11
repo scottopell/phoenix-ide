@@ -1162,6 +1162,13 @@ async fn admitted_extension_calls_run_concurrently_and_others_stay_serial() {
     assert_eq!(activated.foreground_execution("elsewhere__echo"), Serial);
     assert_eq!(activated.foreground_execution("mock__"), Serial);
     assert_eq!(activated.foreground_execution("think_hard"), Serial);
+    // Without an allowlist the tool name must still be one dispatch accepts.
+    let f = Fixture::new();
+    f.policy_file(&f.user, &f.server_policy("U", &["ember"], None));
+    let open = executor_for(&runtime_for(f.snapshot()), "ember");
+    assert_eq!(open.foreground_execution("mock__echo"), Concurrent);
+    assert_eq!(open.foreground_execution("mock__"), Serial);
+    assert_eq!(open.foreground_execution("mock__bad name"), Serial);
     // An identity with nothing activated, and an ordinary executor, never do.
     let other = executor_for(&runtime, "someone-else");
     assert_eq!(other.foreground_execution("mock__echo"), Serial);
