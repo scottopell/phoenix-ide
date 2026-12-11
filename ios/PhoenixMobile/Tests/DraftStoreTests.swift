@@ -285,8 +285,11 @@ final class DraftStoreTests: XCTestCase {
 
     /// Settings names the drafts that clearing local data would lose.
     func testClearingDataNamesUnsentDrafts() {
-        XCTAssertEqual(SettingsView.lost(0), "Unsent queued messages, and a chat that is still being created, will be lost.")
-        XCTAssertTrue(SettingsView.lost(2).hasPrefix("2 unsent drafts, unsent queued messages"))
+        XCTAssertEqual(SettingsView.lost(drafts: 1, queued: false, creating: false), "1 unsent draft will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 2, queued: true, creating: true),
+                       "2 unsent drafts, unsent queued messages and a chat that is still being created will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: true, creating: false), "Unsent queued messages will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false), "Nothing unsent will be lost.")
     }
 
     /// A removal that fails is recorded and tried again at launch, so a deleted

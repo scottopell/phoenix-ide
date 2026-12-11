@@ -5,8 +5,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var confirmClearCache = false
-    /// Unsent drafts that clearing data would lose, counted when it is asked for.
-    @State private var unsentDrafts = 0
+    /// What clearing local data would lose, read when it is asked for.
+    @State private var loss = ""
     @State private var confirmSignOut = false
     @State private var confirmForgetPin = false
     /// Bumped after forgetting the pin so the static CertPinStore values
@@ -106,7 +106,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Clear offline cache", role: .destructive) {
-                        unsentDrafts = ComposerDraft.unsentCount()
+                        loss = SettingsView.currentLoss()
                         confirmClearCache = true
                     }
                 } header: {
@@ -114,7 +114,7 @@ struct SettingsView: View {
                 } footer: {
                     Text(
                         "Removes cached conversations and message history from this "
-                        + "device. Queued unsent messages are also removed.")
+                        + "device. Unsent drafts and queued messages are also removed.")
                 }
 
                 Section("About") {
@@ -123,7 +123,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Sign out", role: .destructive) {
-                        unsentDrafts = ComposerDraft.unsentCount()
+                        loss = SettingsView.currentLoss()
                         confirmSignOut = true
                     }
                 }
@@ -136,7 +136,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Clear cached data? " + SettingsView.lost(unsentDrafts),
+                "Clear cached data? " + loss,
                 isPresented: $confirmClearCache, titleVisibility: .visible
             ) {
                 Button("Clear cache", role: .destructive) {
@@ -144,7 +144,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Sign out and forget this server? " + SettingsView.lost(unsentDrafts),
+                "Sign out and forget this server? " + loss,
                 isPresented: $confirmSignOut, titleVisibility: .visible
             ) {
                 Button("Sign out", role: .destructive) {
@@ -169,13 +169,23 @@ struct SettingsView: View {
 }
 
 extension SettingsView {
-    /// What clearing local data loses, naming unsent drafts when there are any.
-    static func lost(_ unsentDrafts: Int) -> String {
-        let rest = "queued messages, and a chat that is still being created, will be lost."
-        switch unsentDrafts {
-        case 0: return "Unsent " + rest
-        case 1: return "1 unsent draft, unsent " + rest
-        default: return "\(unsentDrafts) unsent drafts, unsent " + rest
+    /// What clearing local data loses, naming only what there is.
+    static func lost(drafts: Int, queued: Bool, creating: Bool) -> String {
+        var parts: [String] = []
+        if drafts > 0 { parts.append(drafts == 1 ? "1 unsent draft" : "\(drafts) unsent drafts") }
+        if queued { parts.append("unsent queued messages") }
+        if creating { parts.append("a chat that is still being created") }
+        guard let last = parts.last else { return "Nothing unsent will be lost." }
+        let list = parts.count == 1 ? last : parts.dropLast().joined(separator: ", ") + " and " + last
+        return list.prefix(1).uppercased() + list.dropFirst() + " will be lost."
+    }
+
+    /// What this device holds that is not yet sent.
+    static func currentLoss() -> String {
+        let prefix = "outbox-"
+        let queued = DiskStore.names(withPrefix: prefix).contains {
+            Outbox.storedContents(conversationId: String($0.dropFirst(prefix.count))) == .hasVisibleEntries
         }
+        return lost(drafts: ComposerDraft.unsentCount(), queued: queued, creating: ConversationCreation.isSaved)
     }
 }

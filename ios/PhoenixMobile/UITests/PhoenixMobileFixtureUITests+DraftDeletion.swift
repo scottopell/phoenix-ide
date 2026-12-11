@@ -31,7 +31,7 @@ extension PhoenixMobileFixtureUITests {
             XCTAssertTrue(clear.isHittable)
             clear.tap()
             pause(1)
-            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 unsent draft")).firstMatch.exists)
+            XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@", "1 unsent draft will be lost")).firstMatch.exists)
             try? XCUIScreen.main.screenshot().pngRepresentation.write(to: URL(fileURLWithPath: "\(out)/\(device)-\(name)-clear.png"))
         }
     }
