@@ -92,6 +92,11 @@ final class MarkdownLayoutTests: XCTestCase {
 
         var textViews: [MarkdownTextView] { views(controller.view).compactMap { $0 as? MarkdownTextView } }
 
+        /// The drawn cells of every table.
+        var tableCells: [MarkdownTableCellText] {
+            views(controller.view).compactMap { $0 as? MarkdownTableCanvasView }.flatMap(\.cells)
+        }
+
         var scrollViews: [UIScrollView] {
             views(controller.view).compactMap { $0 as? UIScrollView }
                 .filter { !($0 is UITextView) }
@@ -260,6 +265,14 @@ final class MarkdownLayoutTests: XCTestCase {
             if view.bounds.width - rect.width > 40 {
                 XCTAssertGreaterThan(rightToLeft ? fromLeft : fromRight, 20, "\(view.text) not against the other")
             }
+        }
+        for cell in host.tableCells {
+            let rect = cell.geometry.rect(of: NSRange(location: 0, length: cell.length))
+            let fromLeft = rect.minX - cell.frame.minX
+            let fromRight = cell.frame.maxX - rect.maxX
+            let rightToLeft = MarkdownTextCache.writingDirection(cell.string) == .rightToLeft
+            seen[cell.string] = rightToLeft ? fromRight : fromLeft
+            XCTAssertLessThan(rightToLeft ? fromRight : fromLeft, 6, "\(cell.string) against its edge")
         }
         for text in ["שלום עולם", "Hello world", "כותרת", "פריט ברשימה", "שלום and some English",
                      "English and then שלום", "שלום", "hello"] {
