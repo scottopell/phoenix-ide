@@ -635,6 +635,7 @@ reuse a cached registration only if its recorded redirect URI exactly matches
 and SHALL surface registration failure if no matching client can be acquired.
 THE SYSTEM SHALL retain that registration for the resulting token grant and use
 it for later refreshes without replacing registrations used by other grants.
+Upgrade SHALL preserve existing OAuth registrations and token grants.
 If the registration response reports redirect URIs, the list SHALL include
 the exact configured URI before Phoenix offers sign-in.
 

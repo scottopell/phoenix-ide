@@ -17289,6 +17289,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (204, "mcp_oauth_loopback_registrations"),
         (203, "federated_watch_wait_events"),
         (202, "subagent_successor_parent_access"),
         (201, "conversation_access_plan"),

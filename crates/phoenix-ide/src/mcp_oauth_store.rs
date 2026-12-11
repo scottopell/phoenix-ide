@@ -95,10 +95,9 @@ impl OAuthStore for DbOAuthStore {
     async fn retain_loopback_registration(
         &self,
         record: &OAuthRegistrationRecord,
-        redirect_uri: &str,
     ) -> Result<LoopbackRegistration, String> {
         self.db
-            .retain_mcp_oauth_loopback_registration(&registration_row(record), redirect_uri)
+            .retain_mcp_oauth_loopback_registration(&registration_row(record))
             .await
             .map(loopback_registration)
             .map_err(|e| e.to_string())

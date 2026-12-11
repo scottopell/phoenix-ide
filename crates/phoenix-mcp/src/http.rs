@@ -5507,11 +5507,8 @@ mod tests {
         async fn retain_loopback_registration(
             &self,
             record: &OAuthRegistrationRecord,
-            redirect_uri: &str,
         ) -> Result<oauth::LoopbackRegistration, String> {
-            self.inner
-                .retain_loopback_registration(record, redirect_uri)
-                .await
+            self.inner.retain_loopback_registration(record).await
         }
 
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
@@ -5580,11 +5577,8 @@ mod tests {
         async fn retain_loopback_registration(
             &self,
             record: &OAuthRegistrationRecord,
-            redirect_uri: &str,
         ) -> Result<oauth::LoopbackRegistration, String> {
-            self.inner
-                .retain_loopback_registration(record, redirect_uri)
-                .await
+            self.inner.retain_loopback_registration(record).await
         }
 
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
@@ -6805,6 +6799,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Covers each redirect shape through registration and token exchange.
     async fn loopback_callback_preserves_uri_through_browser_and_code_exchange() {
         // REQ-MCP-020: exercise discovery, registration, the listener, and code exchange.
         for shape in ["slack", "snowflake", "root-slash", "custom-path", "dynamic"] {
@@ -7001,7 +6996,7 @@ mod tests {
         registration.auth_server = alternate_issuer.clone();
         registration.redirect_uri = Some(uri.clone());
         store
-            .retain_loopback_registration(&registration, &uri)
+            .retain_loopback_registration(&registration)
             .await
             .unwrap();
         connect_http_managed(&manager, &server, auth)

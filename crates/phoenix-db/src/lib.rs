@@ -4170,8 +4170,10 @@ impl Database {
     pub async fn retain_mcp_oauth_loopback_registration(
         &self,
         registration: &McpOAuthRegistrationRow,
-        redirect_uri: &str,
     ) -> DbResult<McpOAuthLoopbackRegistrationRow> {
+        let redirect_uri = registration.redirect_uri.as_deref().ok_or_else(|| {
+            sqlx::Error::Protocol("OAuth loopback registration needs a callback URI".into())
+        })?;
         sqlx::query(
             "INSERT INTO mcp_oauth_loopback_registrations
              (auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method)
@@ -19644,7 +19646,7 @@ mod tests {
         registration.client_id = "loopback".into();
         registration.redirect_uri = Some(uri.into());
         let original = db
-            .retain_mcp_oauth_loopback_registration(&registration, uri)
+            .retain_mcp_oauth_loopback_registration(&registration)
             .await
             .unwrap();
         let token = McpOAuthTokenRow {
@@ -19660,7 +19662,7 @@ mod tests {
 
         registration.client_id = "concurrent".into();
         let retained = db
-            .retain_mcp_oauth_loopback_registration(&registration, uri)
+            .retain_mcp_oauth_loopback_registration(&registration)
             .await
             .unwrap();
         assert_eq!(retained, original);

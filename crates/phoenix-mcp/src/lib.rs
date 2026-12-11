@@ -1635,7 +1635,9 @@ async fn oauth_refresh(
         .await
         .map_err(|error| match error {
             oauth::OAuthRequestError::Rejected(detail) => RefreshFailure::Rejected(detail),
-            error => RefreshFailure::metadata(error),
+            error @ (oauth::OAuthRequestError::Transport(_)
+            | oauth::OAuthRequestError::Permanent(_)
+            | oauth::OAuthRequestError::Retryable { .. }) => RefreshFailure::metadata(error),
         })?;
     let registration = registration.ok_or_else(|| {
         // Without a client identity the grant can never succeed; treat as
@@ -1776,7 +1778,7 @@ async fn acquire_client_registration(
     if dynamic_loopback {
         let record = oauth_rt
             .store()
-            .retain_loopback_registration(&registration, redirect_uri)
+            .retain_loopback_registration(&registration)
             .await?;
         return Ok(Registration::Loopback(record));
     }

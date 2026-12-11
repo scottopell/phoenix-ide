@@ -95,7 +95,6 @@ pub trait OAuthStore: Send + Sync {
     async fn retain_loopback_registration(
         &self,
         record: &OAuthRegistrationRecord,
-        redirect_uri: &str,
     ) -> Result<LoopbackRegistration, String>;
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String>;
     async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String>;
@@ -159,8 +158,11 @@ impl OAuthStore for MemoryOAuthStore {
     async fn retain_loopback_registration(
         &self,
         record: &OAuthRegistrationRecord,
-        redirect_uri: &str,
     ) -> Result<LoopbackRegistration, String> {
+        let redirect_uri = record
+            .redirect_uri
+            .as_deref()
+            .ok_or_else(|| "OAuth loopback registration needs a callback URI".to_string())?;
         let mut registrations = self.loopback.lock().unwrap();
         let id = i64::try_from(registrations.len()).map_err(|e| e.to_string())? + 1;
         Ok(registrations
