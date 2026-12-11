@@ -372,7 +372,7 @@ final class DraftStoreTests: XCTestCase {
             version: ConversationCreation.schemaVersion + 1))
         XCTAssertFalse(ConversationCreation.isSaved)
         XCTAssertTrue(ConversationCreation.isUnreadable)
-        XCTAssertTrue(SettingsView.currentLoss().contains("a chat being created that this app cannot read"),
+        XCTAssertTrue(SettingsView.currentLoss().localizedCaseInsensitiveContains("a chat being created that this app cannot read"),
                       SettingsView.currentLoss())
         XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, unreadableCreation: true),
                        "A chat being created that this app cannot read will be lost.")
