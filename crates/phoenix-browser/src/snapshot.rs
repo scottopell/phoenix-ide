@@ -882,8 +882,8 @@ mod tests {
                     .event_listener::<chromiumoxide::cdp::browser_protocol::page::EventLoadEventFired>()
                     .await
                     .unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(5), session.click_reference(&reference)).await.expect("native navigation completes").expect("native navigation receipt survives document replacement");
-                tokio::time::timeout(std::time::Duration::from_secs(5), loaded.next())
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(5), session.click_reference(&reference)).await.expect("native navigation completes").expect("native navigation receipt survives document replacement");
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(5), loaded.next())
                     .await
                     .expect("clicked document finishes loading")
                     .expect("load event stream remains available");
@@ -908,7 +908,7 @@ mod tests {
             guard.active = true;
             call(&session.page, &object.id, &format!("function() {{ globalThis.__phoenixReferenceInputGuard.arm(this, {}); return true; }}", quoted(&guard.token))).await.unwrap();
             drop(guard);
-            let _input = tokio::time::timeout(
+            let _input = phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(5),
                 session.lock_native_input(),
             )
@@ -1039,7 +1039,7 @@ mod tests {
                     .split(']')
                     .next()
                     .unwrap();
-                let outcome = tokio::time::timeout(
+                let outcome = phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(5),
                     session.click_reference(reference),
                 )
@@ -1110,7 +1110,7 @@ mod tests {
                     .split(']')
                     .next()
                     .unwrap();
-                let outcome = tokio::time::timeout(
+                let outcome = phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(5),
                     session.click_reference(reference),
                 )
@@ -1171,7 +1171,7 @@ mod tests {
                 .split(']')
                 .next()
                 .unwrap();
-            let result = tokio::time::timeout(
+            let result = phoenix_time::timer::timeout(
                 std::time::Duration::from_secs(2),
                 session.click_reference(reference),
             )
@@ -1233,9 +1233,12 @@ mod tests {
                     .await
                     .unwrap();
                 if listening {
-                    tokio::time::timeout(std::time::Duration::from_secs(5), retirement.notified())
-                        .await
-                        .unwrap();
+                    phoenix_time::timer::timeout(
+                        std::time::Duration::from_secs(5),
+                        retirement.notified(),
+                    )
+                    .await
+                    .unwrap();
                 }
                 let output = session.accessibility_snapshot(false).await.unwrap();
                 assert!(output.len() > 4096);
@@ -1250,7 +1253,7 @@ mod tests {
                     .evaluate("location.hash='same-document'")
                     .await
                     .unwrap();
-                tokio::time::timeout(std::time::Duration::from_secs(5), fragments.next())
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(5), fragments.next())
                     .await
                     .expect("same-document hash navigation event")
                     .unwrap();
@@ -1271,9 +1274,12 @@ mod tests {
                         .await
                         .unwrap();
                 }
-                tokio::time::timeout(std::time::Duration::from_secs(5), retirement.notified())
-                    .await
-                    .expect("main-frame retirement event");
+                phoenix_time::timer::timeout(
+                    std::time::Duration::from_secs(5),
+                    retirement.notified(),
+                )
+                .await
+                .expect("main-frame retirement event");
                 assert!(
                     !path.exists(),
                     "full navigation retires artifact while session write lock is held"

@@ -1104,8 +1104,8 @@ mod tests {
 
         #[test]
         fn rotation_reopen_after_truncate_partial_and_complete_first_frame() {
+            use phoenix_time::{Duration, SystemTime};
             use std::fs::FileTimes;
-            use std::time::{Duration, SystemTime};
 
             for cut in 0..3 {
                 let (root, paths, _) = fixture();
@@ -1169,12 +1169,12 @@ mod tests {
     /// lock, until that child runs `exec`.
     #[cfg(unix)]
     fn reopen(data_directory: &std::path::Path) -> (Storage, u64) {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             match Storage::open(data_directory) {
                 Err(error)
                     if error.kind() == std::io::ErrorKind::WouldBlock
-                        && std::time::Instant::now() < deadline =>
+                        && phoenix_time::Instant::now() < deadline =>
                 {
                     std::thread::yield_now();
                 }

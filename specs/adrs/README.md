@@ -564,3 +564,9 @@ A helper plan refreshes a rejected credential once through awaiting-recovery, bo
 A streaming LLM attempt that fails with no provider events for at least 120 seconds is never retried automatically, retry-ended failure text carries attempt telemetry, every retryable attempt failure logs one executor WARN, and pending sub-agents push their live phase and retry to the parent's stream: [368](368_silent-stalls-skip-automatic-retry-and-children-push-live-activity.md), implementing REQ-LRV-004/009/010, REQ-LLM-006, REQ-BED-006, REQ-SA-004, and REQ-SA-013.
 
 Streaming built-in Gemini requests on non-Google Chat endpoints send `extra_body.google.thinking_config` with `include_thoughts` instead of `reasoning_effort`, and flagged thought deltas count only as progress, never as content or replay: [369](369_stream-gemini-thought-summaries-as-progress-only.md), implementing REQ-LLM-009b and affecting REQ-LLM-004e/005/009/011.
+
+The iOS transcript moves from SwiftUI's lazy stack to a UIKit collection view with one owner of its offset, behind a flag in three slices; cells host rows in child hosting controllers, heights are measured once per key and cached, and an accessibility query builds cells for the rows in view only: [370](370_ios-transcript-on-a-collection-view.md), implementing REQ-IOS-031 and affecting REQ-IOS-028 and REQ-IOS-010.
+
+The Rust runtime uses a shared time boundary, and provider attempts include host suspend in their elapsed-time deadline. See [371](371_phoenix-owns-time-and-provider-deadlines-include-suspend.md), implementing REQ-LLM-011 and amending ADR-048.
+
+A configured MCP loopback callback can be used for dynamic client registration. See [372](372_register-mcp-clients-with-explicit-loopback-callbacks.md), amending ADR-251 and affecting REQ-MCP-010 and REQ-MCP-020.

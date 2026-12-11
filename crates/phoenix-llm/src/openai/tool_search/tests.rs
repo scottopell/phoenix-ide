@@ -804,7 +804,7 @@ async fn codex_websocket_native_search_continues_with_only_authenticated_result_
             let outputs = outputs.clone();
             async move { upgrade.on_upgrade(move |mut socket| async move {
                 for (response_id, output) in outputs {
-                    let Some(Ok(Message::Text(text))) = tokio::time::timeout(Duration::from_secs(30), socket.recv()).await.unwrap() else {
+                    let Some(Ok(Message::Text(text))) = phoenix_time::timer::timeout(Duration::from_secs(30), socket.recv()).await.unwrap() else {
                         panic!("native WebSocket fixture receives each create request");
                     };
                     captured.lock().await.push(serde_json::from_str(&text).unwrap());
@@ -835,7 +835,7 @@ async fn codex_websocket_native_search_continues_with_only_authenticated_result_
         content: vec![ContentBlock::text("Find issue 42.")],
     });
     for round in 0..3 {
-        let response = tokio::time::timeout(
+        let response = phoenix_time::timer::timeout(
             Duration::from_secs(30),
             super::super::complete_streaming(
                 &spec,
@@ -953,7 +953,7 @@ async fn codex_websocket_native_search_continues_with_only_authenticated_result_
 async fn streamed_client_search_is_an_executable_tool_call_with_private_replay() {
     let request = request(ToolDiscoveryMode::OpenAiClient);
     let mut acc =
-        super::super::ResponsesStreamAccumulator::new(std::time::Instant::now(), &request);
+        super::super::ResponsesStreamAccumulator::new(phoenix_time::Instant::now(), &request);
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     let item = json!({"type":"tool_search_call","execution":"client","call_id":"client-search","arguments":{"query":"issues"},"encrypted_content":"opaque","status":"completed"});
     acc.process_event(
@@ -1025,7 +1025,7 @@ fn failed_native_search_keeps_error_evidence_with_an_empty_native_result() {
 async fn hosted_search_items_survive_sparse_streaming_and_private_replay() {
     let request = request(ToolDiscoveryMode::OpenAiHosted);
     let mut acc =
-        super::super::ResponsesStreamAccumulator::new(std::time::Instant::now(), &request);
+        super::super::ResponsesStreamAccumulator::new(phoenix_time::Instant::now(), &request);
     let (tx, _rx) = tokio::sync::mpsc::channel(8);
     let output = json!([
         {"type":"tool_search_call","execution":"server","call_id":null,"status":"completed","arguments":{"paths":["lookup_issue"]},"provider_extension":null},

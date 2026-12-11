@@ -47,6 +47,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         let view = root
             .environment(\.markdownAddNote, addNote)
             .environment(\.markdownAnnotationMarks, marks)
+            .environment(TranscriptRowState())
             .frame(width: 360)
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
@@ -122,7 +123,7 @@ final class MarkdownAddNoteTests: XCTestCase {
 
     /// Text that still streams is not yet a message.
     func testStreamingTextOffersNoNote() throws {
-        let views = try drawn(StreamingBubble(text: "Hello **world**, still coming.", requestID: "r-1")) { _ in }
+        let views = try drawn(StreamingBubble(text: "Hello **world**, still coming.", requestID: "r-1", stream: MarkdownStream())) { _ in }
         let view = try XCTUnwrap(views.first)
         XCTAssertTrue(view.accessibilityCustomActions?.isEmpty ?? true)
         XCTAssertNil(view.delegate?.textView?(view, editMenuForTextIn: NSRange(location: 0, length: 5), suggestedActions: []))
@@ -145,10 +146,11 @@ final class MarkdownAddNoteTests: XCTestCase {
     func testTheNoteOfALongTableCellIsOnAllOfIt() throws {
         let cell = (0..<600).map { "Word\($0)" }.joined(separator: " ")
         var chosen: [MarkdownSelection] = []
-        let views = try textViews("| Head |\n| --- |\n| \(cell) |") { chosen.append($0) }
-        let view = try XCTUnwrap(views.first { $0.text.hasPrefix("Word0") })
-        XCTAssertLessThan(view.text.utf16.count, cell.utf16.count, "only a part is drawn")
-        let action = try XCTUnwrap(view.accessibilityCustomActions?.first { $0.name == "Add note" })
+        _ = try textViews("| Head |\n| --- |\n| \(cell) |") { chosen.append($0) }
+        let view = try XCTUnwrap(tableCells().first { $0.string.hasPrefix("Word0") })
+        XCTAssertLessThan(view.string.utf16.count, cell.utf16.count, "only a part is drawn")
+        let element = try XCTUnwrap(view.spokenElements.first)
+        let action = try XCTUnwrap(element.accessibilityCustomActions?.first { $0.name == "Add note" })
         XCTAssertTrue(action.actionHandler?(action) ?? false)
         XCTAssertEqual(chosen.map(\.text), [cell])
     }
@@ -186,25 +188,33 @@ final class MarkdownAddNoteTests: XCTestCase {
     }
 
     /// Every glyph's drawn rect in a text view.
-    private func glyphRects(_ view: MarkdownTextView) -> [CGRect] {
-        let layout = view.layoutManager
+    private func glyphRects(_ view: MarkdownTextView) -> [CGRect] { glyphRects(view.geometry) }
+
+    /// Every glyph's drawn rect in a laid-out text.
+    private func glyphRects(_ geometry: MarkdownTextGeometry) -> [CGRect] {
+        let layout = geometry.layout
         return (0..<layout.numberOfGlyphs).compactMap { glyph in
             let character = layout.characterIndexForGlyph(at: glyph)
-            let scalar = (view.text as NSString).character(at: character)
+            let scalar = (geometry.storage.string as NSString).character(at: character)
             guard let unicode = UnicodeScalar(scalar), !CharacterSet.whitespacesAndNewlines.contains(unicode) else { return nil }
-            return inked(view, character)
+            return inked(geometry, character)
         }
     }
 
     /// A character's rect without the room made after it.
-    private func inked(_ view: MarkdownTextView, _ character: Int) -> CGRect {
-        let layout = view.layoutManager
-        let glyphs = layout.glyphRange(forCharacterRange: NSRange(location: character, length: 1), actualCharacterRange: nil)
-        var rect = layout.boundingRect(forGlyphRange: glyphs, in: view.textContainer)
-            .offsetBy(dx: view.textContainerInset.left, dy: view.textContainerInset.top)
+    private func inked(_ view: MarkdownTextView, _ character: Int) -> CGRect { inked(view.geometry, character) }
+
+    private func inked(_ geometry: MarkdownTextGeometry, _ character: Int) -> CGRect {
+        var rect = geometry.rect(of: NSRange(location: character, length: 1))
         // The room is on the glyph's right, in either direction.
-        rect.size.width -= view.textStorage.attribute(.kern, at: character, effectiveRange: nil) as? CGFloat ?? 0
+        rect.size.width -= geometry.storage.attribute(.kern, at: character, effectiveRange: nil) as? CGFloat ?? 0
         return rect
+    }
+
+    /// The drawn cells of the tables in the window.
+    private func tableCells() -> [MarkdownTableCellText] {
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        return window.map { all($0).compactMap { $0 as? MarkdownTableCanvasView }.flatMap(\.cells) } ?? []
     }
 
     /// REQ-IOS-025: each passage's number is drawn after it, in room made in the line,
@@ -306,18 +316,20 @@ final class MarkdownAddNoteTests: XCTestCase {
         let marks = words.enumerated().map { index, word in
             MarkdownAnnotationMark(messageID: "m-1", blockIndex: 1, range: text.range(of: word), number: index + 1, note: word, quotation: word)
         }
-        let views = try drawn(AgentMessageView(
+        _ = try drawn(AgentMessageView(
             messageID: "m-1", content: .array([.object(["type": .string("text"), "text": .string("| When |\n| --- |\n| \(cell) |")])])),
             nil, marks: marks)
-        let view = try XCTUnwrap(views.first { $0.text == cell })
-        view.layoutIfNeeded()
+        let view = try XCTUnwrap(tableCells().first { $0.string == cell })
+        let canvas = try XCTUnwrap(view.canvas)
+        canvas.layoutIfNeeded()
         // Repeated words share their first occurrence's badge.
         XCTAssertEqual(view.badges.count, Set(marks.map(\.range.location)).count)
-        let used = view.layoutManager.usedRect(for: view.textContainer)
-        XCTAssertLessThanOrEqual(used.maxY + view.textContainerInset.top, view.bounds.height + 0.5, "no line is cut off")
-        let glyphs = glyphRects(view)
-        for frame in view.badgeFrames {
-            XCTAssertTrue(view.bounds.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.bounds)")
+        XCTAssertEqual(canvas.badgeFrames.count, view.badges.count)
+        let used = view.geometry.layout.usedRect(for: view.geometry.container)
+        XCTAssertLessThanOrEqual(used.maxY, view.frame.height + 0.5, "no line is cut off")
+        let glyphs = glyphRects(view.geometry)
+        for frame in canvas.badgeFrames {
+            XCTAssertTrue(view.frame.insetBy(dx: -0.5, dy: -0.5).contains(frame), "\(frame) inside \(view.frame)")
             for glyph in glyphs where frame.insetBy(dx: 0.5, dy: 0.5).intersects(glyph) { XCTFail("\(frame) covers \(glyph)") }
         }
     }

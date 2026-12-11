@@ -153,7 +153,7 @@ async fn detached_exit_cleans_both_publication_paths_without_retiring_live_idle_
             assert!(registry.reserve_spawn(&dead_scope).is_ok());
             registry.release_spawn(&dead_scope);
 
-            tokio::time::advance(std::time::Duration::from_secs(86_400)).await;
+            phoenix_time::timer::advance(std::time::Duration::from_secs(86_400)).await;
             assert!(Arc::ptr_eq(
                 &registry.get_for_attach(&live_scope).unwrap(),
                 &live
@@ -198,7 +198,7 @@ async fn attached_exit_preserves_relay_until_existing_authority_is_released() {
 
             exit.send(Ok(TerminalExit::Exited(0))).unwrap();
             dead.child_lifecycle.receipt().wait().await.unwrap();
-            tokio::time::advance(std::time::Duration::from_secs(1)).await;
+            phoenix_time::timer::advance(std::time::Duration::from_secs(1)).await;
             assert_eq!(
                 *dead_stop.borrow(),
                 StopReason::Running,
@@ -286,7 +286,7 @@ async fn exited_child_rejects_reconnect_and_natural_cleanup_preserves_close_fenc
     // Identity lookup is deliberately unobservable: the retained receipt is proof.
     assert_eq!(
         registry
-            .complete_retirement_by_observing(&close, tokio::time::Instant::now(), |_| None,)
+            .complete_retirement_by_observing(&close, phoenix_time::timer::Instant::now(), |_| None,)
             .await,
         TerminalRetirementOutcome::AbsenceVerified
     );
@@ -330,7 +330,7 @@ async fn close_and_monitor_share_one_observer_and_repeated_completion_uses_recei
     assert_eq!(outcome, TerminalRetirementOutcome::Retired);
     assert_eq!(
         registry
-            .complete_retirement_by_observing(&close, tokio::time::Instant::now(), |_| None,)
+            .complete_retirement_by_observing(&close, phoenix_time::timer::Instant::now(), |_| None,)
             .await,
         TerminalRetirementOutcome::AbsenceVerified
     );
@@ -799,10 +799,10 @@ async fn try_enter_expiry_has_no_first_effect() {
         .unwrap();
     let permit = registry.begin_retirement_by(
         &scope,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(1),
     );
     let prepared = registry.prepare_retirement(&permit).unwrap();
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(1)).await;
     let Err((prepared, error)) = prepared.try_enter() else {
         panic!("expired retirement unexpectedly entered");
     };
@@ -915,7 +915,7 @@ async fn prepared_retirement_uses_exact_handle_and_shared_original_deadline() {
     let handle = registry.try_insert_exact(scope.clone(), child).unwrap();
     let permit = registry.begin_retirement_by(
         &scope,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(4),
+        phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(4),
     );
     let prepared = registry.prepare_retirement(&permit).unwrap();
     let held = handle.attach_permit.clone().acquire_owned().await.unwrap();
@@ -929,7 +929,7 @@ async fn prepared_retirement_uses_exact_handle_and_shared_original_deadline() {
         handle.master_fd_raw().is_some(),
         "relay still holds attach authority"
     );
-    tokio::time::advance(std::time::Duration::from_secs(3)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(3)).await;
     drop(held);
     assert!(futures::poll!(completion.as_mut()).is_pending());
     assert!(
@@ -937,7 +937,7 @@ async fn prepared_retirement_uses_exact_handle_and_shared_original_deadline() {
         "completion reached original receipt wait"
     );
     assert!(handle.child_lifecycle.take_observer().is_none());
-    tokio::time::advance(std::time::Duration::from_secs(2)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(2)).await;
     assert!(matches!(
         completion.await,
         TerminalRetirementOutcome::Residual { .. }
@@ -969,10 +969,10 @@ async fn prepared_retirement_rejects_absent_target_and_original_deadline_expiry(
         .unwrap();
     let permit = registry.begin_retirement_by(
         &scope,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+        phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(1),
     );
     let prepared = registry.prepare_retirement(&permit).unwrap();
-    tokio::time::advance(std::time::Duration::from_secs(1)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(1)).await;
     assert_eq!(
         registry.prepare_retirement(&permit).unwrap_err(),
         PrepareTerminalRetirementError::DeadlineExpired
@@ -1133,7 +1133,7 @@ async fn complete_retirement_requires_exact_instance_and_reopen_for_admission() 
         registry
             .complete_retirement_by_observing(
                 &second_permit,
-                tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(1),
                 |_| None,
             )
             .await,
@@ -1171,7 +1171,7 @@ async fn retirement_waits_for_attach_release_without_consuming_a_second_budget()
         .expect("insert terminal");
     let relay_authority = handle.attach_permit.clone().acquire_owned().await.unwrap();
     let permit = registry.begin_retirement(&scope);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(10);
     let completing = {
         let registry = registry.clone();
         tokio::spawn(async move {
@@ -1183,7 +1183,7 @@ async fn retirement_waits_for_attach_release_without_consuming_a_second_budget()
 
     tokio::task::yield_now().await;
     assert!(!completing.is_finished());
-    tokio::time::advance(std::time::Duration::from_secs(9)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(9)).await;
     assert!(!completing.is_finished());
 
     handle
@@ -1207,14 +1207,14 @@ async fn retirement_attach_wait_uses_declared_outer_deadline() {
         .expect("insert terminal");
     let _relay_authority = handle.attach_permit.clone().acquire_owned().await.unwrap();
     let permit = registry.begin_retirement(&scope);
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(10);
     let completing = {
         let registry = registry.clone();
         tokio::spawn(async move { registry.complete_retirement_by(&permit, deadline).await })
     };
 
     tokio::task::yield_now().await;
-    tokio::time::advance(std::time::Duration::from_secs(10)).await;
+    phoenix_time::timer::advance(std::time::Duration::from_secs(10)).await;
     tokio::task::yield_now().await;
     assert_eq!(
         completing.await.unwrap(),
@@ -1247,7 +1247,7 @@ async fn attached_relay_close_transfers_authority_and_completes_exact_teardown()
     let mut stop_rx = handle.stop_tx.subscribe();
     let permit = registry.begin_retirement_by(
         &scope,
-        tokio::time::Instant::now() + std::time::Duration::from_secs(2),
+        phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(2),
     );
     let close = {
         let registry = registry.clone();
@@ -1344,7 +1344,7 @@ async fn sighup_resistant_attached_child_times_out_bounded_with_retry_authority(
         .expect("publish resistant child");
     let relay_permit = handle.attach_permit.clone().acquire_owned().await.unwrap();
     let mut stop_rx = handle.stop_tx.subscribe();
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_millis(100);
+    let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_millis(100);
     let permit = registry.begin_retirement_by(&scope, deadline);
     let completing = {
         let registry = registry.clone();
@@ -1353,7 +1353,7 @@ async fn sighup_resistant_attached_child_times_out_bounded_with_retry_authority(
             (outcome, permit)
         })
     };
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
 
     stop_rx.changed().await.unwrap();
     assert_eq!(*stop_rx.borrow(), StopReason::TearDown);
@@ -1384,7 +1384,7 @@ async fn sighup_resistant_attached_child_times_out_bounded_with_retry_authority(
     );
 
     nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGKILL).unwrap();
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(2),
         handle.child_lifecycle.receipt().wait(),
     )
@@ -1406,7 +1406,7 @@ async fn deadline_with_unobservable_identity_retains_exact_handle_for_retry() {
     let permit = registry.begin_retirement(&scope);
 
     let outcome = registry
-        .complete_retirement_by_observing(&permit, tokio::time::Instant::now(), |_| None)
+        .complete_retirement_by_observing(&permit, phoenix_time::timer::Instant::now(), |_| None)
         .await;
 
     assert_eq!(
@@ -1447,7 +1447,7 @@ async fn failed_wait_with_reused_pid_retires_exact_handle() {
     let outcome = registry
         .complete_retirement_by_observing(
             &permit,
-            tokio::time::Instant::now() + std::time::Duration::from_secs(1),
+            phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(1),
             |_| Some(reused),
         )
         .await;
@@ -1539,7 +1539,7 @@ async fn detached_direct_shell_exit_is_reaped_without_reconnect_or_close() {
     // The echoed command does not contain the contiguous execution marker.
     let command = b"printf '%s%s\\n' 'phoenix-detached-' 'shell-executed'; exit 23\n";
     let cleanup_receipt = handle.child_lifecycle.cleanup_receipt();
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     let output_bytes = std::cell::Cell::new(0_u64);
     let ready_at = std::cell::Cell::new(None);
     let marker_at = std::cell::Cell::new(None);
@@ -1598,7 +1598,8 @@ async fn detached_direct_shell_exit_is_reaped_without_reconnect_or_close() {
         );
     });
     // This is a deadlock guard, not a shell-startup or cleanup latency assertion.
-    let completed = tokio::time::timeout(std::time::Duration::from_secs(30), phases.as_mut()).await;
+    let completed =
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), phases.as_mut()).await;
     // Snapshot before dropping the pending drainer and its duplicate master.
     let diagnostic = format!(
         "detached shell: elapsed={:?} timeout={} output_bytes={} ready_at={:?} \

@@ -145,7 +145,7 @@ async fn configure_mcp_manager(db: &Database) -> Arc<crate::tools::mcp::McpClien
 }
 
 async fn shutdown_browser_sessions(manager: &Arc<RuntimeManager>) -> Result<(), DriveTurnError> {
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         std::time::Duration::from_secs(95),
         manager.browser_sessions().shutdown_all(),
     )
@@ -169,7 +169,7 @@ pub async fn run(request: DriveTurnRequest) -> Result<DriveTurnResult, DriveTurn
     install_crypto_provider();
     crate::tools::bash::install_reaper();
 
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     let runtime_env = Arc::new(PhoenixRuntimeEnvironment::detect());
     extract_builtin_skills(&runtime_env);
     let (db, database_result) = open_database(&request.database, &runtime_env).await?;
@@ -290,7 +290,7 @@ async fn drive_conversation(
     database_result: &DatabaseResult,
     manager: &Arc<RuntimeManager>,
     conversation_id: &str,
-    started: std::time::Instant,
+    started: phoenix_time::Instant,
 ) -> Result<DriveTurnResult, DriveTurnError> {
     let _ = expand_prompt(&request.prompt, cwd)?;
 
@@ -322,7 +322,7 @@ async fn drive_conversation(
         .await
         .map_err(DriveTurnError::Runtime)?;
 
-    let outcome = if let Ok(result) = tokio::time::timeout(
+    let outcome = if let Ok(result) = phoenix_time::timer::timeout(
         request.timeout,
         wait_for_stable_turn(db, conversation_id, &mut state_rx),
     )
@@ -371,7 +371,7 @@ async fn cancel_timed_out_turn(
             DriveTurnError::Runtime(format!("timeout cancellation failed: {error}"))
         })?;
 
-    tokio::time::timeout(
+    phoenix_time::timer::timeout(
         Duration::from_secs(10),
         wait_for_post_cancel_stable_state(db, conversation_id, state_rx),
     )
@@ -459,7 +459,7 @@ async fn wait_for_stable_turn(
             changed = state_rx.changed() => changed.map_err(|_| {
                 DriveTurnError::Runtime("runtime state channel closed".into())
             })?,
-            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            () = phoenix_time::timer::sleep(Duration::from_millis(10)) => {}
         }
     }
 }
@@ -488,7 +488,7 @@ async fn wait_for_post_cancel_stable_state(
             changed = state_rx.changed() => changed.map_err(|_| {
                 DriveTurnError::Runtime("runtime state channel closed".into())
             })?,
-            () = tokio::time::sleep(Duration::from_millis(10)) => {}
+            () = phoenix_time::timer::sleep(Duration::from_millis(10)) => {}
         }
     }
 }
@@ -574,7 +574,7 @@ mod tests {
             ),
             display_data: None,
             usage_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         assert!(turn_has_persisted_input(&[message]));
     }
@@ -598,7 +598,7 @@ mod tests {
         let db = Database::open_migrated_for_test(db_path.to_str().unwrap())
             .await
             .unwrap();
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query(
             "INSERT INTO work_scopes (
                  id, authority_kind, lifecycle, environment_kind, cwd, worktree_path,
@@ -664,7 +664,7 @@ mod tests {
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
         tx.send(ConvState::Terminal).unwrap();
-        tokio::time::sleep(Duration::from_millis(20)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
         db.update_conversation_state(conversation_id, &ConvState::Terminal)
             .await

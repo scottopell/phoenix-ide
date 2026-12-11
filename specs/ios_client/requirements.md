@@ -1508,3 +1508,51 @@ date. Unlike the web's narrow layout, which lets the summary wrap beneath the or
 ([ADR-303](../adrs/303_compact-system-input-summary-may-wrap.md)), the row stays one
 line: on a phone the point of the row is that it takes one line. Which inputs collapse is decided only by the typed origin, never by the text;
 the text decides only the summary.
+
+---
+
+### REQ-IOS-030: Compact Tool Activity
+
+Long conversations are mostly tool calls; the reader's prompts and the agent's prose
+are what they skim for. The web's compact density collapses an agent turn's tool calls
+([REQ-CONV-022](../conversation-ui/requirements.md)); on a phone the same need is met by
+collapsing each run of tool activity.
+
+THE SYSTEM SHALL offer one setting, "Compact tool activity", that applies to every
+conversation and is kept across launches
+
+WHILE compact tool activity is on
+THE SYSTEM SHALL render each run of consecutive agent messages that consist only of tool
+calls (other than `think`), together with those calls' results, as one row once the run
+has at least two calls and every call has its result
+AND name in the row the number of calls, each tool with its count in order of first use,
+and the number of results that failed
+AND make the row a touch target at least 44 points tall on one line
+
+WHEN the reader taps a run's row
+THE SYSTEM SHALL show every call and result of the run in place, as without the setting,
+and keep them shown while the conversation is shown
+
+WHILE a run has a call without its result
+THE SYSTEM SHALL render the run's calls and results one by one, so that work under way
+stays in view
+
+WHEN the reader is taken to a passage inside a collapsed run
+THE SYSTEM SHALL open the run
+
+THE SYSTEM SHALL NOT collapse agent prose, user messages, or machine-made inputs as part
+of a run, and SHALL NOT discard any call or result
+
+### REQ-IOS-031: The Transcript Stays Responsive to Assistive Technology
+
+WHEN an assistive client, such as VoiceOver, Voice Control or a UI test, asks for the
+transcript's elements
+THE SYSTEM SHALL build elements for the rows in or near the view only, as many for a
+conversation of hundreds of messages as for one of a page
+AND keep the main thread responding while it answers
+
+WHEN a conversation opens from what the device keeps
+THE SYSTEM SHALL show its end without a pause of the main thread longer than 100 ms
+once the rows' text has been drawn once in the app
+
+Each row's text SHALL reach assistive clients as text, as it is drawn.

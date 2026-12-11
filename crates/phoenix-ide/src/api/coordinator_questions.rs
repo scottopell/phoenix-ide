@@ -117,7 +117,7 @@ pub(super) async fn answer(
         .settle_coordinator_question(
             &request_id,
             CoordinatorQuestionClose::Answered { reply: &reply },
-            chrono::Utc::now().timestamp_micros(),
+            phoenix_time::utc_now().timestamp_micros(),
         )
         .await
         .map_err(internal)?;
@@ -136,7 +136,7 @@ pub(super) async fn dismiss(
         .settle_coordinator_question(
             &request_id,
             CoordinatorQuestionClose::Dismissed { reply: &reply },
-            chrono::Utc::now().timestamp_micros(),
+            phoenix_time::utc_now().timestamp_micros(),
         )
         .await
         .map_err(internal)?;

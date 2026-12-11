@@ -54,7 +54,7 @@ impl DailyRotatingFile {
             .and_then(|metadata| metadata.modified())
             .map(DateTime::<Local>::from)
             .map(|modified| modified.date_naive())
-            .unwrap_or_else(|_| Local::now().date_naive());
+            .unwrap_or_else(|_| phoenix_time::local_now().date_naive());
         Self::open_with_date(path, active_date)
     }
 
@@ -192,7 +192,7 @@ impl DailyRotatingFile {
 
 impl Write for DailyRotatingFile {
     fn write(&mut self, buffer: &[u8]) -> io::Result<usize> {
-        self.write_on_date(buffer, Local::now().date_naive())
+        self.write_on_date(buffer, phoenix_time::local_now().date_naive())
     }
 
     fn flush(&mut self) -> io::Result<()> {

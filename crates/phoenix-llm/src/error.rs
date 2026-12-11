@@ -24,6 +24,25 @@ pub struct LlmError {
     pub quota: Option<Box<QuotaDetails>>,
     retry_after: Option<RetryAfter>,
     credential_rejected: bool,
+    input_context_overflow: Option<InputContextOverflow>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct InputContextOverflow {
+    input_tokens: u32,
+    limit_tokens: u32,
+}
+
+impl InputContextOverflow {
+    #[must_use]
+    pub fn input_tokens(self) -> u32 {
+        self.input_tokens
+    }
+
+    #[must_use]
+    pub fn limit_tokens(self) -> u32 {
+        self.limit_tokens
+    }
 }
 
 impl LlmError {
@@ -35,6 +54,7 @@ impl LlmError {
             quota: None,
             retry_after: None,
             credential_rejected: false,
+            input_context_overflow: None,
         }
     }
 
@@ -69,6 +89,7 @@ impl LlmError {
             quota: None,
             retry_after,
             credential_rejected: false,
+            input_context_overflow: None,
         }
     }
 
@@ -87,6 +108,7 @@ impl LlmError {
             quota: Some(Box::new(quota)),
             retry_after: None,
             credential_rejected: false,
+            input_context_overflow: None,
         }
     }
 
@@ -123,6 +145,11 @@ impl LlmError {
         Self::new(LlmErrorKind::ContextWindowExceeded, message)
     }
 
+    #[must_use]
+    pub fn input_context_overflow(&self) -> Option<InputContextOverflow> {
+        self.input_context_overflow
+    }
+
     /// The model stopped at the request's output-token budget (Chat
     /// `finish_reason=length`, Responses `incomplete/max_output_tokens`,
     /// Anthropic `stop_reason=max_tokens`). Terminal for auto-retry,
@@ -150,6 +177,14 @@ impl LlmError {
 
     #[must_use]
     pub fn from_http_status(status: u16, body: &str) -> Self {
+        if status == 400 {
+            if let Some(overflow) = gateway_input_context_overflow(body) {
+                return Self {
+                    input_context_overflow: Some(overflow),
+                    ..Self::context_window_exceeded(format!("Bad request ({status}): {body}"))
+                };
+            }
+        }
         match status {
             401 | 403 => Self::auth(format!("Authentication failed: {body}")),
             429 => Self::rate_limit(format!("Rate limited: {body}")),
@@ -158,6 +193,45 @@ impl LlmError {
             _ => Self::server_error(format!("Unexpected HTTP {status}: {body}")),
         }
     }
+}
+
+fn gateway_input_context_overflow(body: &str) -> Option<InputContextOverflow> {
+    let envelope: serde_json::Value = serde_json::from_str(body).ok()?;
+    envelope
+        .get("errors")?
+        .as_array()?
+        .iter()
+        .find_map(|error| {
+            let detail = error.get("detail")?.as_str()?;
+            let (route, payload) = detail.split_once(" returned 400 for model ")?;
+            let (_, payload) = payload.split_once(": ")?;
+            let provider: serde_json::Value = serde_json::from_str(payload).ok()?;
+            let (input, limit) = match route {
+                "Provider 'gemini'" => {
+                    let message = provider.pointer("/0/error/message")?.as_str()?;
+                    let (limit, input) = message
+                        .strip_prefix(
+                            "The input token count exceeds the maximum number of tokens allowed (",
+                        )?
+                        .split_once("); input token count: ")?;
+                    (input.strip_suffix('.')?, limit)
+                }
+                "Provider 'bedrock-anthropic'" => {
+                    let message = provider.get("message")?.as_str()?;
+                    message
+                        .strip_prefix("prompt is too long: ")?
+                        .strip_suffix(" maximum")?
+                        .split_once(" tokens > ")?
+                }
+                _ => return None,
+            };
+            let input_tokens = input.parse().ok()?;
+            let limit_tokens = limit.parse().ok()?;
+            (input_tokens > limit_tokens && limit_tokens > 0).then_some(InputContextOverflow {
+                input_tokens,
+                limit_tokens,
+            })
+        })
 }
 
 /// Render a plan-aware "usage limit reached" message for the codex backend.
@@ -297,7 +371,7 @@ fn now_for_retry() -> DateTime<Utc> {
             return now;
         }
     }
-    Utc::now()
+    phoenix_time::utc_now()
 }
 
 #[cfg(test)]

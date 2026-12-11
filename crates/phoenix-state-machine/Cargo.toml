@@ -9,6 +9,7 @@ description = "Pure conversation state machine for Phoenix IDE: Elm-architecture
 path = "src/lib.rs"
 
 [dependencies]
+phoenix-time = { workspace = true }
 # Shared domain vocabulary (ConvState, Event, ContentBlock, db schema types,
 # BashToolInput, QuotaDetails, LlmLanguage, Priority, …) — the reducer depends
 # *down* onto this base crate.

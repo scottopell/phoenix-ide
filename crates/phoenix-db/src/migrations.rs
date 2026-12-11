@@ -1070,6 +1070,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "federated_watch_wait_events",
         sql: include_str!("migrations/federated_watch_wait_events.sql"),
     },
+    Migration {
+        version: 204,
+        name: "mcp_oauth_loopback_registrations",
+        sql: include_str!("migrations/mcp_oauth_loopback_registrations.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17284,6 +17289,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (204, "mcp_oauth_loopback_registrations"),
         (203, "federated_watch_wait_events"),
         (202, "subagent_successor_parent_access"),
         (201, "conversation_access_plan"),
@@ -21871,7 +21877,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             sqlx::raw_sql(MIGRATION_064).execute(&pool),
         )

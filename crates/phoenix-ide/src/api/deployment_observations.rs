@@ -87,7 +87,7 @@ pub async fn deployment_observations(
     .await
     .expect("disk observation worker panicked");
     Json(DeploymentObservations {
-        observed_at: Utc::now(),
+        observed_at: phoenix_time::utc_now(),
         low_space_warning_bytes: LOW_SPACE_BYTES,
         filesystems,
         measurement_errors,
@@ -216,7 +216,7 @@ fn sample_space(
                                 locations: Vec::new(),
                                 available_bytes,
                                 low_space: available_bytes < LOW_SPACE_BYTES,
-                                sampled_at: Utc::now(),
+                                sampled_at: phoenix_time::utc_now(),
                             }),
                             Err(error) => {
                                 errors.push(DiskSpaceMeasurementError {

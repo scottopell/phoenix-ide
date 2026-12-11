@@ -549,7 +549,7 @@ mod live {
                 skill_invocation: None,
             },
         );
-        let now = u64::try_from(Utc::now().timestamp()).unwrap();
+        let now = u64::try_from(phoenix_time::utc_now().timestamp()).unwrap();
         let repo = db.workflow_repository();
         let accepted = repo
             .accept_authoritative_turn(&phoenix_db::workflow::AcceptAuthoritativeTurn {
@@ -696,7 +696,7 @@ mod live {
                 )))
                 .await
                 .unwrap();
-            let result = tokio::time::timeout(std::time::Duration::from_secs(120), async {
+            let result = phoenix_time::timer::timeout(std::time::Duration::from_secs(120), async {
                 assert_eq!(acknowledged.await.expect("runtime owns admission response").expect("authoritative input dispatch succeeds"), crate::runtime::AcknowledgedEventOutcome::Settled);
                 drop(retired);
                 let accepted = self.db.workflow_repository().load_authoritative_turn(turn_id).await.unwrap().unwrap();
@@ -912,7 +912,7 @@ mod live {
             prompt_hash: [2; 32],
             instruction_bytes: 64,
         };
-        let now = Utc::now().timestamp_micros();
+        let now = phoenix_time::utc_now().timestamp_micros();
         let ScanPreparation::Ready(batch) = db
             .prepare_coordinator_scan(Some(&profile), now)
             .await
@@ -1050,7 +1050,7 @@ mod live {
                 "Pause Cobalt. Do not proceed until I explicitly resume.",
             )
             .await;
-        let pause_now = Utc::now().timestamp_micros();
+        let pause_now = phoenix_time::utc_now().timestamp_micros();
         let ScanPreparation::Ready(batch) = db
             .prepare_coordinator_scan(Some(&profile), pause_now)
             .await
@@ -1282,7 +1282,7 @@ mod live {
             "UPDATE coordinator_tracking_items SET reviewed_at_us=?1 WHERE kind='requested_work'",
         )
         .bind(
-            Utc::now().timestamp_micros()
+            phoenix_time::utc_now().timestamp_micros()
                 - 2 * phoenix_db::coordinator_tracking::TRACKING_REVIEW_INTERVAL_US,
         )
         .execute(db.pool())

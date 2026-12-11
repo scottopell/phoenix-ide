@@ -112,9 +112,9 @@ async fn with_exhausted_pool<T>(state: &AppState, work: impl std::future::Future
     for _ in 0..pool.options().get_max_connections() {
         held.push(pool.acquire().await.unwrap());
     }
-    tokio::time::pause();
+    phoenix_time::timer::pause();
     let result = work.await;
-    tokio::time::resume();
+    phoenix_time::timer::resume();
     drop(held);
     result
 }

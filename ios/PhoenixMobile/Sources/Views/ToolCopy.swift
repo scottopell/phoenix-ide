@@ -6,7 +6,7 @@ struct ToolCopyButton: View {
     let label: String
     let text: String
     /// Copies made: each one bounces the icon, which says it was done.
-    @State private var copies = 0
+    @RowLocal private var copies = 0
 
     static func copy(_ text: String) {
         Clipboard.pasteboard.string = text
@@ -147,7 +147,7 @@ enum ToolDrawing<Card> {
 struct ToolRawMenu<Card: View>: View {
     let raw: ToolRaw
     @ViewBuilder let card: () -> Card
-    @State private var showing = false
+    @RowLocal private var showing = false
 
     var body: some View {
         let menu = ToolRawMenuActions(raw: raw, show: { showing = true })

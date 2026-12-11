@@ -8,7 +8,7 @@ const HELPER: &str = "--phoenix-tmux-close-gate-v1";
 async fn helper_probe_emits_exact_protocol_marker_and_exits_before_startup() {
     let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_phoenix_ide"));
     command.args([HELPER, "--probe"]).kill_on_drop(true);
-    let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
+    let output = phoenix_time::timer::timeout(std::time::Duration::from_secs(10), command.output())
         .await
         .expect("helper probe deadline")
         .unwrap();
@@ -45,10 +45,11 @@ async fn malformed_recognized_helper_arguments_exit_125_without_falling_through(
             .env("PHOENIX_INTERNAL_CHROME_EXEC", "%%%")
             .args(args)
             .kill_on_drop(true);
-        let output = tokio::time::timeout(std::time::Duration::from_secs(10), command.output())
-            .await
-            .expect("malformed helper deadline")
-            .unwrap();
+        let output =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(10), command.output())
+                .await
+                .expect("malformed helper deadline")
+                .unwrap();
         assert_eq!(output.status.code(), Some(125));
         assert!(output.stdout.is_empty());
         assert!(String::from_utf8_lossy(&output.stderr).contains("tmux close gate rejected"));
@@ -76,7 +77,7 @@ mod disposable {
             .env_remove("TMUX")
             .stdin(std::process::Stdio::null())
             .kill_on_drop(true);
-        let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+        let output = phoenix_time::timer::timeout(Duration::from_secs(10), command.output())
             .await
             .expect("disposable tmux command deadline")
             .expect("hosted tmux must be installed");
@@ -154,7 +155,7 @@ mod disposable {
                 &self.config,
                 token,
                 expected,
-                tokio::time::Instant::now() + Duration::from_secs(10),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(10),
                 helper,
             )
             .await
@@ -180,7 +181,7 @@ mod disposable {
                 TokenBoundKill::Killed,
                 "explicit fixture cleanup outcome"
             );
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 while current_process_identity(self.process.pid) == Some(self.process) {
                     tokio::task::yield_now().await;
                 }
@@ -214,7 +215,7 @@ mod disposable {
                     &config,
                     &token,
                     process,
-                    tokio::time::Instant::now() + Duration::from_secs(3),
+                    phoenix_time::timer::Instant::now() + Duration::from_secs(3),
                     Path::new(env!("CARGO_BIN_EXE_phoenix_ide")),
                 ));
                 if outcome == TokenBoundKill::Killed {
@@ -274,7 +275,7 @@ mod disposable {
         }
 
         async fn wait_ready(&self) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 while !self.ready.exists() {
                     tokio::task::yield_now().await;
                 }
@@ -284,7 +285,7 @@ mod disposable {
         }
 
         async fn wait_exit(&self, expected: i32) {
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 loop {
                     if let Ok(value) = std::fs::read_to_string(&self.status) {
                         assert_eq!(value.trim().parse::<i32>().unwrap(), expected);
@@ -302,7 +303,7 @@ mod disposable {
         async fn release(&self) {
             use std::io::Write;
             use std::os::unix::fs::OpenOptionsExt;
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 loop {
                     match std::fs::OpenOptions::new()
                         .write(true)
@@ -338,7 +339,7 @@ mod disposable {
             &original.config,
             &original.token,
             original.process,
-            tokio::time::Instant::now() + Duration::from_secs(10),
+            phoenix_time::timer::Instant::now() + Duration::from_secs(10),
             &helper.executable,
         );
         let witness = async {
@@ -350,7 +351,7 @@ mod disposable {
         let (outcome, ()) = tokio::join!(operation, witness);
         assert_eq!(outcome, TokenBoundKill::Killed);
         helper.wait_exit(0).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while current_process_identity(original.process.pid) == Some(original.process) {
                 tokio::task::yield_now().await;
             }
@@ -379,7 +380,7 @@ mod disposable {
                 &operation_config,
                 &expected_token,
                 operation_process,
-                tokio::time::Instant::now() + Duration::from_secs(10),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(10),
                 &operation_helper,
             )
             .await
@@ -446,7 +447,7 @@ mod disposable {
             )
             .await;
         assert_eq!(outcome, TokenBoundKill::Killed);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while current_process_identity(fixture.process.pid) == Some(fixture.process) {
                 tokio::task::yield_now().await;
             }

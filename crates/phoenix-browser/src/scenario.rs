@@ -295,9 +295,10 @@ mod tests {
         active.await.unwrap();
         assert!(session.try_write().is_err());
         owner.close();
-        let _guard = tokio::time::timeout(std::time::Duration::from_secs(5), session.write())
-            .await
-            .unwrap();
+        let _guard =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(5), session.write())
+                .await
+                .unwrap();
         // Acquiring the lock is downstream of cleanup, not a timing guess.
         cleanup_done.await.unwrap();
         assert!(owner.start(|_| async {}).is_err());

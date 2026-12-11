@@ -69,6 +69,46 @@ impl SuccessorCapacity {
 }
 
 use super::{LlmClient, LlmRequest};
+use crate::runtime::HandoffCapacityStatus;
+
+#[derive(Debug, Clone, Copy)]
+pub(super) enum EstimateShape {
+    Ordinary,
+    Compaction,
+}
+
+impl EstimateShape {
+    const LINEAR_START: usize = 8_192;
+
+    // (Local fallback, remote-count threshold), in percent above the base estimate.
+    const fn margins(self) -> (usize, usize) {
+        match self {
+            Self::Ordinary => (0, 50),
+            Self::Compaction => (60, 105),
+        }
+    }
+
+    fn add_margin(raw: usize, margin: usize) -> usize {
+        raw.saturating_add(
+            raw.saturating_sub(Self::LINEAR_START)
+                .saturating_mul(margin)
+                .div_ceil(100),
+        )
+    }
+
+    pub(super) fn estimate(self, raw: usize) -> usize {
+        Self::add_margin(raw, self.margins().0)
+    }
+
+    fn upper_estimate(self, raw: usize) -> usize {
+        Self::add_margin(raw, self.margins().1)
+    }
+
+    pub(super) fn raw_budget(self, available: usize) -> usize {
+        let fixed = available.min(Self::LINEAR_START);
+        fixed + (available - fixed).saturating_mul(100) / (100 + self.margins().0)
+    }
+}
 
 /// One affine budget for every candidate in a logical planning operation.
 pub(super) struct CountingBudget {
@@ -142,6 +182,24 @@ impl CountingBudget {
             .await
     }
 
+    pub(super) async fn account_compaction(
+        &mut self,
+        client: &dyn LlmClient,
+        request: LlmRequest,
+        raw_input: usize,
+        input_limit: usize,
+    ) -> InputAccounting {
+        self.account_estimate(
+            client,
+            request,
+            raw_input,
+            input_limit,
+            false,
+            EstimateShape::Compaction,
+        )
+        .await
+    }
+
     pub(super) async fn account_before_reduction(
         &mut self,
         client: &dyn LlmClient,
@@ -150,6 +208,27 @@ impl CountingBudget {
         input_limit: usize,
         proposed_reduction: bool,
     ) -> InputAccounting {
+        self.account_estimate(
+            client,
+            request,
+            local_prediction,
+            input_limit,
+            proposed_reduction,
+            EstimateShape::Ordinary,
+        )
+        .await
+    }
+
+    async fn account_estimate(
+        &mut self,
+        client: &dyn LlmClient,
+        request: LlmRequest,
+        raw_input: usize,
+        input_limit: usize,
+        proposed_reduction: bool,
+        shape: EstimateShape,
+    ) -> InputAccounting {
+        let local_prediction = shape.estimate(raw_input);
         let mut accounting = InputAccounting {
             request,
             plan_id: uuid::Uuid::new_v4().to_string(),
@@ -158,7 +237,7 @@ impl CountingBudget {
             provider: None,
             fallback: None,
         };
-        if local_prediction <= input_limit && !proposed_reduction {
+        if shape.upper_estimate(raw_input) <= input_limit && !proposed_reduction {
             accounting.fallback = Some(phoenix_llm::InputCountFallback::LocalReady);
             return accounting;
         }
@@ -167,8 +246,10 @@ impl CountingBudget {
             return accounting;
         }
         self.attempted = true;
-        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
-        match tokio::time::timeout_at(deadline, client.count_input(&accounting.request)).await {
+        let deadline = phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(2);
+        match phoenix_time::timer::timeout_at(deadline, client.count_input(&accounting.request))
+            .await
+        {
             Ok(Ok(Some(count))) => {
                 tracing::debug!(local_prediction, provider_tokens = count.tokens(), evidence = ?count, "capacity input counted");
                 accounting.provider = Some(count);
@@ -233,10 +314,16 @@ pub(super) async fn account_handoff(
         review.provider_input_tokens = Some(count.tokens());
         review.counting_method = count_method(Some(count));
         if count.tokens() <= input_limit {
-            review.status = crate::runtime::HandoffCapacityStatus::Ready {
+            review.status = HandoffCapacityStatus::Ready {
                 target_tokens: review
                     .handoff_tokens
                     .saturating_add(input_limit - count.tokens()),
+            };
+        } else if !matches!(review.status, HandoffCapacityStatus::RequiredOverhead) {
+            review.status = HandoffCapacityStatus::HandoffTooLarge {
+                target_tokens: review
+                    .handoff_tokens
+                    .saturating_sub(count.tokens() - input_limit),
             };
         }
     }
@@ -460,7 +547,7 @@ mod tests {
             100,
             InputReductionAction::None,
             RequestPlanOutcome::Ready,
-            std::time::Instant::now(),
+            phoenix_time::Instant::now(),
         );
         let mut switched_tracker = PrefixTracker::after_model_switch(true);
         switched_tracker.observe(&request, "new route", &mut plan, false, false, false);
@@ -594,7 +681,7 @@ impl InputAccounting {
         initial_local: usize,
         reduction_action: InputReductionAction,
         outcome: RequestPlanOutcome,
-        started: std::time::Instant,
+        started: phoenix_time::Instant,
     ) -> RequestCapacityPlan {
         let (route_class, connection_id) = client.diagnostic_route();
         RequestCapacityPlan {
@@ -755,7 +842,7 @@ impl InputAccounting {
         client: &dyn LlmClient,
         context_window: usize,
         fits: bool,
-        started: std::time::Instant,
+        started: phoenix_time::Instant,
     ) -> RequestCapacityPlan {
         self.plan(
             &phoenix_llm::LlmRequestTelemetry {

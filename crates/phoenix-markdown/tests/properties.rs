@@ -1,6 +1,6 @@
+use phoenix_time::Instant;
 use std::collections::HashSet;
 use std::fmt::Write;
-use std::time::Instant;
 
 use phoenix_markdown::{
     allowed_link, parse, Block, Document, SpanTarget, Text, MAX_DEPTH, MAX_LINE_DEPTH,

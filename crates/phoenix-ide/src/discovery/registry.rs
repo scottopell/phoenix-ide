@@ -1,6 +1,5 @@
 use super::{DiscoveredService, DiscoveredServiceId, ServiceStatus};
 use crate::discovery::config::DiscoveryConfig;
-use chrono::Utc;
 use std::collections::BTreeMap;
 use std::sync::RwLock;
 
@@ -59,7 +58,7 @@ impl DiscoveryRegistry {
     }
 
     pub fn refresh_lifecycle(&self) {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut services = self.services.write().expect("discovery registry poisoned");
         services.retain(|_, service| {
             let Ok(age) = (now - service.last_seen_at).to_std() else {

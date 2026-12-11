@@ -131,7 +131,6 @@ mod tests {
         SystemContent, ToolContent, UserContent,
     };
     use crate::domain::llm_types::ContentBlock;
-    use chrono::Utc;
 
     fn msg(content: MessageContent) -> Message {
         Message {
@@ -143,7 +142,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 

@@ -178,7 +178,7 @@ impl McpTransport for StdioTransport {
             )));
         }
 
-        let deadline = tokio::time::Instant::now() + timeout;
+        let deadline = phoenix_time::timer::Instant::now() + timeout;
 
         // Write request.
         let write_fut = async {
@@ -192,7 +192,7 @@ impl McpTransport for StdioTransport {
                 .map_err(|e| TransportError::Disconnected(format!("stdin flush failed: {e}")))
         };
 
-        tokio::time::timeout_at(deadline, write_fut)
+        phoenix_time::timer::timeout_at(deadline, write_fut)
             .await
             .map_err(|_| {
                 TransportError::Timeout(format!("timed out writing request for '{method}'"))
@@ -259,7 +259,7 @@ impl McpTransport for StdioTransport {
             }
         };
 
-        tokio::time::timeout_at(deadline, read_fut)
+        phoenix_time::timer::timeout_at(deadline, read_fut)
             .await
             .map_err(|_| {
                 TransportError::Timeout(format!("timed out reading response for '{method}'"))
@@ -335,7 +335,7 @@ impl McpTransport for StdioTransport {
             })?;
         }
 
-        tokio::time::timeout(SHUTDOWN_TIMEOUT, child.wait())
+        phoenix_time::timer::timeout(SHUTDOWN_TIMEOUT, child.wait())
             .await
             .map_err(|_| {
                 TransportError::Timeout(format!(

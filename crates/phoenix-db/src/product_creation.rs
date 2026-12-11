@@ -39,7 +39,7 @@ enum ProjectOptionAuthority<'a> {
 }
 
 fn unix_micros_now() -> i64 {
-    Utc::now().timestamp_micros()
+    phoenix_time::utc_now().timestamp_micros()
 }
 
 fn datetime_to_unix_micros(value: DateTime<Utc>) -> i64 {
@@ -3968,7 +3968,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "history-worker",
                 "history-token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -4050,7 +4050,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "history-replay-worker",
                 "history-replay-token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -4103,7 +4103,7 @@ mod product_creation_tests {
             .renew_product_creation_claim(
                 &delivery.job.request_id,
                 &delivery.claim,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(1),
             )
             .await
@@ -4125,7 +4125,7 @@ mod product_creation_tests {
                 &delivery.job.request_id,
                 &delivery.claim,
                 "target deleted",
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap());
@@ -4133,7 +4133,7 @@ mod product_creation_tests {
             .claim_next_product_creation_delivery(
                 "history-recovery",
                 "history-token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(1),
             )
             .await
@@ -4422,13 +4422,13 @@ mod product_creation_tests {
                         content,
                         display_data: None,
                         usage_data: None,
-                        created_at: Utc::now(),
+                        created_at: phoenix_time::utc_now(),
                     };
                     db.commit_steering_drain(
                         &conversation_id,
                         &[message],
                         &ConvState::LlmRequesting { attempt: 0 },
-                        Utc::now(),
+                        phoenix_time::utc_now(),
                     )
                     .await
                     .unwrap();
@@ -4546,9 +4546,9 @@ mod product_creation_tests {
             parent_conversation_id: None,
             user_initiated: true,
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
-            created_at: Utc::now(),
-            updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
+            created_at: phoenix_time::utc_now(),
+            updated_at: phoenix_time::utc_now(),
             archived: false,
             model: Some("gpt-5".to_string()),
             effort: Some(ModelEffort::High),
@@ -4644,7 +4644,7 @@ mod product_creation_tests {
                 request_id,
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -4735,13 +4735,13 @@ mod product_creation_tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         db.commit_steering_drain(
             &conversation_id,
             &[initial_message],
             &ConvState::LlmRequesting { attempt: 0 },
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap();
@@ -5203,7 +5203,7 @@ mod product_creation_tests {
                         error_kind: phoenix_core::domain::db_schema::ErrorKind::InvalidRequest,
                         resets_at: None,
                     },
-                    state_updated_at: Utc::now(),
+                    state_updated_at: phoenix_time::utc_now(),
                 }),
                 provider_replay_settlement:
                     phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -5816,7 +5816,7 @@ mod product_creation_tests {
             Err(DbError::ProductCreationClaimLost)
         ));
         sqlx::query("UPDATE product_creation_jobs SET claim_lease_until_unix_micros = ?1 WHERE request_id = ?2")
-            .bind(Utc::now().timestamp_micros()).bind(&delivery.job.request_id)
+            .bind(phoenix_time::utc_now().timestamp_micros()).bind(&delivery.job.request_id)
             .execute(db.pool()).await.unwrap();
         assert!(matches!(
             db.append_product_creation_steering_entry(&delivery, &entry, "fp")
@@ -5850,7 +5850,7 @@ mod product_creation_tests {
         seed_staged_dependents(&db, conversation_id).await;
         assert_staged_dependents(&db, conversation_id, 1).await;
         assert!(db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         let cancelling = db
@@ -5911,7 +5911,7 @@ mod product_creation_tests {
             .renew_product_creation_claim(
                 &delivery.job.request_id,
                 &delivery.claim,
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30)
             )
             .await
@@ -5930,14 +5930,14 @@ mod product_creation_tests {
             .claim_next_product_creation_cleanup(
                 "cleaner",
                 "cleanup-token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
             .unwrap()
             .unwrap();
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, Utc::now())
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
             .await
             .unwrap());
         let job = db
@@ -5978,18 +5978,18 @@ mod product_creation_tests {
             .unwrap();
         seed_staged_dependents(&db, conversation_id).await;
         assert!(db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         assert!(db
-            .request_product_creation_deletion(&delivery.job.request_id, Utc::now())
+            .request_product_creation_deletion(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -5997,7 +5997,7 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(cleanup.job.status, "deletion_pending");
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, Utc::now())
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
             .await
             .unwrap());
         assert!(db
@@ -6031,7 +6031,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(!db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
@@ -6057,7 +6057,7 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert!(!db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         sqlx::query(
@@ -6072,7 +6072,7 @@ mod product_creation_tests {
             VALUES (?1, 'not-the-creation-request', 'fp')")
             .bind(conversation_id).execute(db.pool()).await.unwrap();
         assert!(!db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         let unchanged = db
@@ -6109,7 +6109,7 @@ mod product_creation_tests {
                 &delivery.job.request_id,
                 &delivery.claim,
                 "injected delivery failure",
-                Utc::now()
+                phoenix_time::utc_now()
             )
             .await
             .unwrap());
@@ -6138,14 +6138,14 @@ mod product_creation_tests {
         let delivery = staged_delivery(&db, "staged-ambiguity").await;
         let conversation_id = delivery.job.published_conversation_id.as_deref().unwrap();
         assert!(db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -6155,7 +6155,7 @@ mod product_creation_tests {
             .mark_claimed_product_creation_cleanup_ambiguous(
                 &cleanup,
                 "ownership conflict",
-                Utc::now()
+                phoenix_time::utc_now()
             )
             .await
             .unwrap());
@@ -6205,7 +6205,7 @@ mod product_creation_tests {
             .unwrap()
             .is_none());
         assert!(db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         assert_eq!(
@@ -6234,7 +6234,7 @@ mod product_creation_tests {
             .await
             .unwrap());
         assert!(!db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         assert_eq!(
@@ -6262,7 +6262,7 @@ mod product_creation_tests {
             let delivery = staged_delivery(&db, &request_id).await;
             let entry = delivery_entry(&delivery);
             let (cancelled, enqueued) = tokio::join!(
-                peer.cancel_product_creation(&request_id, Utc::now()),
+                peer.cancel_product_creation(&request_id, phoenix_time::utc_now()),
                 db.append_product_creation_steering_entry(&delivery, &entry, "fp"),
             );
             let cancelled = cancelled.unwrap();
@@ -6379,14 +6379,14 @@ mod product_creation_tests {
         let conversation_id = delivery.job.published_conversation_id.as_deref().unwrap();
         seed_staged_dependents(&db, conversation_id).await;
         assert!(db
-            .cancel_product_creation(&delivery.job.request_id, Utc::now())
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
             .await
             .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -6395,13 +6395,13 @@ mod product_creation_tests {
         let mut mismatched = cleanup.clone();
         mismatched.job.published_conversation_id = Some("another-conversation".to_string());
         assert!(db
-            .finish_product_creation_cleanup(&mismatched, Utc::now())
+            .finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
             .await
             .is_err());
         mismatched = cleanup.clone();
         mismatched.job.product_conversation_id = ProductConversationId::new();
         assert!(db
-            .finish_product_creation_cleanup(&mismatched, Utc::now())
+            .finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
             .await
             .is_err());
         sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
@@ -6410,7 +6410,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, Utc::now())
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
             .await
             .is_err());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
@@ -6422,7 +6422,7 @@ mod product_creation_tests {
             VALUES (?1, ?2, 'fp')").bind(conversation_id).bind(&delivery.job.request_id)
             .execute(db.pool()).await.unwrap();
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, Utc::now())
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
             .await
             .is_err());
         sqlx::query("DELETE FROM steering_acceptance_receipts WHERE conversation_id = ?1")
@@ -6438,7 +6438,7 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, Utc::now())
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
             .await
             .is_err());
         let pending = db
@@ -6456,7 +6456,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, Utc::now())
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
             .await
             .unwrap());
         assert_staged_dependents(&db, conversation_id, 0).await;
@@ -6478,8 +6478,9 @@ mod product_creation_tests {
             db.next_product_creation_deadline().await.unwrap(),
             Some(accepted.accepted_at)
         );
-        let expired_at = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap()
-            - chrono::Duration::seconds(1);
+        let expired_at =
+            DateTime::from_timestamp_micros(phoenix_time::utc_now().timestamp_micros()).unwrap()
+                - chrono::Duration::seconds(1);
         let old = db
             .claim_product_creation(
                 "deadline-request",
@@ -6499,7 +6500,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "recovery-worker",
                 "recovery-token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -6531,7 +6532,8 @@ mod product_creation_tests {
             ProductCreationProvisioningStage::ValidateIntent
         );
         assert_eq!(accepted.stage_updated_at, accepted.accepted_at);
-        let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+        let now =
+            DateTime::from_timestamp_micros(phoenix_time::utc_now().timestamp_micros()).unwrap();
         let claimed = db
             .claim_product_creation(
                 "stage-request",
@@ -6633,7 +6635,7 @@ mod product_creation_tests {
         db.accept_product_creation("stage-clock", &intent("/repo/stage", "inspect"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_product_creation(
                 "stage-clock",
@@ -6716,7 +6718,7 @@ mod product_creation_tests {
                     request,
                     "worker",
                     "token",
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                     chrono::Duration::minutes(5),
                 )
                 .await
@@ -6787,7 +6789,7 @@ mod product_creation_tests {
                 "reserved-route",
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -6869,7 +6871,7 @@ mod product_creation_tests {
                 "stage-publish",
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -6919,7 +6921,7 @@ mod product_creation_tests {
             "UPDATE product_creation_jobs SET stage_updated_at_unix_micros = ?1
              WHERE request_id = 'stage-publish'",
         )
-        .bind((Utc::now() + chrono::Duration::minutes(1)).timestamp_micros())
+        .bind((phoenix_time::utc_now() + chrono::Duration::minutes(1)).timestamp_micros())
         .execute(db.pool())
         .await
         .unwrap();
@@ -6971,7 +6973,8 @@ mod product_creation_tests {
             db.accept_product_creation(request_id, &intent("/repo/late", "inspect"))
                 .await
                 .unwrap();
-            let now = DateTime::from_timestamp_micros(Utc::now().timestamp_micros()).unwrap();
+            let now = DateTime::from_timestamp_micros(phoenix_time::utc_now().timestamp_micros())
+                .unwrap();
             let old = db
                 .claim_product_creation(
                     request_id,
@@ -7378,7 +7381,7 @@ mod product_creation_tests {
         db.accept_product_creation("req-retry", &intent("/repo/a", "retry"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut claim = db
             .claim_next_product_creation("worker", "token-1", now, chrono::Duration::minutes(5))
             .await
@@ -7440,7 +7443,7 @@ mod product_creation_tests {
         db.accept_product_creation("req-attempts", &intent("/repo/a", "retry"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claim = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await
@@ -7488,7 +7491,7 @@ mod product_creation_tests {
         db.accept_product_creation("req-cleanup-lease", &intent("/repo/a", "cleanup"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_product_creation(
                 "req-cleanup-lease",
@@ -7567,7 +7570,7 @@ mod product_creation_tests {
             .expect("accepted job");
         assert_eq!(stored.intent.llm_language, LlmLanguage::Caveman);
 
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_product_creation(
                 "req-language",
@@ -7648,7 +7651,7 @@ mod product_creation_tests {
         db.accept_product_creation("req-renew", &intent("/repo/a", "renew"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claim = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await
@@ -7708,7 +7711,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -7745,13 +7748,13 @@ mod product_creation_tests {
             .claim_next_product_creation_delivery(
                 "delivery-worker-early",
                 "delivery-token-early",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
             .unwrap()
             .is_none());
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut delivery_claim = claim.claim;
         assert!(db
             .schedule_product_creation_delivery_retry(
@@ -7778,7 +7781,7 @@ mod product_creation_tests {
             .claim_next_product_creation_delivery(
                 "delivery-worker-mid",
                 "delivery-token-mid",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -7865,7 +7868,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn persisted_resource_ownership_revalidation_is_fenced_by_live_claim() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-owner-fence", &intent("/repo/a", "owner fence"))
             .await
             .unwrap();
@@ -7963,7 +7966,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn product_creation_cancellation_revokes_claim_and_finishes_cancelled() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-cancel", &intent("/repo/a", "cancel"))
             .await
             .unwrap();
@@ -8018,7 +8021,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn conflicted_cleanup_can_be_released_after_occupant_becomes_absent() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-resolved", &intent("/repo/a", "resolved"))
             .await
             .unwrap();
@@ -8091,7 +8094,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn product_creation_cleanup_conflict_is_durable_and_blocks_finalization() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-conflict", &intent("/repo/a", "conflict"))
             .await
             .unwrap();
@@ -8186,7 +8189,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn persisted_cleanup_conflict_is_idempotent_and_requeued_for_deletion() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-requeue", &intent("/repo/a", "requeue"))
             .await
             .unwrap();
@@ -8286,7 +8289,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn product_creation_deletion_tombstone_is_physically_removed_after_cleanup() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-delete", &intent("/repo/a", "delete"))
             .await
             .unwrap();
@@ -8342,7 +8345,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -8420,7 +8423,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -8591,7 +8594,7 @@ mod product_creation_tests {
             ),
             (
                 "bootstrap_initial_turn",
-                (Utc::now() + chrono::Duration::minutes(1)).timestamp_micros(),
+                (phoenix_time::utc_now() + chrono::Duration::minutes(1)).timestamp_micros(),
             ),
         ] {
             sqlx::query(
@@ -8687,7 +8690,7 @@ mod product_creation_tests {
     #[tokio::test]
     async fn published_product_creation_rejects_cancel_and_pending_delete() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.accept_product_creation("req-published-lifecycle", &intent("/repo/a", "published"))
             .await
             .unwrap();
@@ -8761,7 +8764,7 @@ mod product_creation_tests {
         use phoenix_core::domain::db_schema::SourceToolCall;
 
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let caller = InstanceId::new();
         let authority = enroll_test_peer(&db, caller, b"lifecycle-peer").await;
 
@@ -8943,7 +8946,7 @@ mod product_creation_tests {
                             request_id,
                             "worker",
                             "token",
-                            Utc::now(),
+                            phoenix_time::utc_now(),
                             chrono::Duration::minutes(5),
                         )
                         .await
@@ -8985,7 +8988,7 @@ mod product_creation_tests {
                 )
                 .bind(request_id)
                 .bind(status)
-                .bind(Utc::now().timestamp_micros())
+                .bind(phoenix_time::utc_now().timestamp_micros())
                 .execute(&db.pool)
                 .await
                 .unwrap();
@@ -9012,7 +9015,7 @@ mod product_creation_tests {
     #[allow(clippy::too_many_lines)]
     async fn list_product_creation_recovery_jobs_filters_and_orders_user_visible_rows() {
         let db = Database::open_in_memory().await.unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
 
         db.accept_product_creation("req-accepted", &intent("/repo/accepted", "accepted"))
             .await
@@ -9267,7 +9270,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -9299,7 +9302,7 @@ mod product_creation_tests {
         db.accept_product_creation("req-pin-live", &intent("/repo/a", "pin"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claim = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await
@@ -9335,7 +9338,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9387,7 +9390,7 @@ mod product_creation_tests {
         db.accept_product_creation("req-live-publish", &intent("/repo/a", "publish"))
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claim = db
             .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
             .await
@@ -9443,7 +9446,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9503,7 +9506,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker",
                 "token",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9608,7 +9611,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker-replay",
                 "token-replay",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9640,7 +9643,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker-a",
                 "token-a",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9666,7 +9669,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker-b",
                 "token-b",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9750,7 +9753,7 @@ mod product_creation_tests {
             .claim_next_product_creation(
                 "worker-current-root",
                 "token-current-root",
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(5),
             )
             .await
@@ -9832,7 +9835,7 @@ mod product_creation_tests {
                 .claim_next_product_creation(
                     &format!("worker-{idx}"),
                     &format!("token-{idx}"),
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                     chrono::Duration::minutes(5),
                 )
                 .await
@@ -9872,7 +9875,7 @@ mod product_creation_tests {
             .await
             .unwrap();
             // test-timing-allow: recency ordering is the behavior under test and SQLite stores the publication wall clock.
-            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+            phoenix_time::timer::sleep(std::time::Duration::from_millis(2)).await;
         }
         let cwds = db.recent_distinct_management_roots(5).await.unwrap();
         assert_eq!(cwds, vec!["/repo/a".to_string(), "/repo/b".to_string()]);

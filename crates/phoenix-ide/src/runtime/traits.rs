@@ -255,11 +255,11 @@ pub trait MessageStore: Send + Sync {
     ) -> TerminalEvidenceEstablishment;
 
     /// Like `add_message_with_seq`, but writes a caller-supplied
-    /// `created_at` instead of `Utc::now()`. Used by `persist_checkpoint`
+    /// `created_at` instead of `phoenix_time::utc_now()`. Used by `persist_checkpoint`
     /// to align the durable DB row's timestamp with the eager-broadcast
     /// `AssistantMessage` timestamp atomically (single INSERT), so there
     /// is no window where a concurrent reconnect's init read could see
-    /// a transient `Utc::now()` value before the alignment write lands.
+    /// a transient `phoenix_time::utc_now()` value before the alignment write lands.
     #[allow(dead_code)]
     #[allow(clippy::too_many_arguments)]
     async fn add_message_with_seq_at(
@@ -4006,7 +4006,7 @@ mod registry_llm_client_tests {
         db.update_state_and_replay(
             "frozen",
             &ConvState::LlmRequesting { attempt: 1 },
-            Utc::now(),
+            phoenix_time::utc_now(),
             &ProviderReplayUpdate::Responses(replay.clone()),
         )
         .await
@@ -4041,7 +4041,7 @@ mod registry_llm_client_tests {
         assert_ne!(second.continuation_route_key().unwrap(), first_route);
         assert_eq!(frozen.continuation_route_key().unwrap(), first_route);
         let (chunk_tx, _chunk_rx) = tokio::sync::mpsc::channel(1);
-        let error = tokio::time::timeout(
+        let error = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(2),
             frozen.complete_streaming(&request, &chunk_tx),
         )

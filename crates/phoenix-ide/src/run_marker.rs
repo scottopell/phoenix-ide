@@ -8,6 +8,7 @@
 //! both, as it does for every other file they use.
 
 use chrono::{DateTime, Utc};
+use phoenix_time::SystemTime;
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
@@ -16,7 +17,6 @@ use std::os::unix::io::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU8, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::SystemTime;
 
 const NAME: &str = "run-marker.json";
 const MAX_BYTES: u64 = 4 * 1024;

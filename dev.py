@@ -4393,7 +4393,7 @@ def _categorize_changed_paths(paths) -> set:
             cats.add("SELF")
         if (
             p.startswith("crates/")
-            or p in ("Cargo.toml", "Cargo.lock", "deny.toml")
+            or p in ("Cargo.toml", "Cargo.lock", "clippy.toml", "deny.toml")
             or p.startswith(".cargo/")
             or p.startswith("rust-toolchain")
         ):
@@ -4699,7 +4699,7 @@ def cmd_check_plan(gate: bool = True, lanes: str | None = None, fmt: str = "json
 # Rust changes that are NOT confined to a single crate's source — these force a
 # full-workspace rust lane because their blast radius isn't a crate subtree.
 _RUST_NONCRATE_PREFIXES = (".cargo/", "rust-toolchain", "ui/src/generated/")
-_RUST_NONCRATE_FILES = ("Cargo.toml", "Cargo.lock")
+_RUST_NONCRATE_FILES = ("Cargo.toml", "Cargo.lock", "clippy.toml")
 
 
 # Single-slot memo for `cargo metadata --no-deps`: rust crate-scoping and

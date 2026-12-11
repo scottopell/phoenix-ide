@@ -1206,7 +1206,7 @@ class PreparationTests(unittest.TestCase):
             + seconds("crates/phoenix-tools/src/bash/reaper.rs",
                       r"pub const SHUTDOWN_KILL_GRACE_SECONDS: u64 = (\d+);")
             + seconds("crates/phoenix-ide/src/lib.rs",
-                      r"tokio::time::timeout\(\s*std::time::Duration::from_secs\((\d+)\),\s*"
+                      r"phoenix_time::timer::timeout\(\s*std::time::Duration::from_secs\((\d+)\),\s*"
                       r"runtime_for_fatal\.browser_sessions\(\)\.shutdown_all\(\)")
             + seconds("crates/phoenix-ide/src/logging.rs",
                       r"provider\.shutdown_with_timeout\(Duration::from_secs\((\d+)\)\)")

@@ -11,13 +11,22 @@ struct MessageView: View {
     let message: Message
     var toolIndex: [String: ToolUseRef] = [:]
 
+    #if DEBUG
+    /// The messages drawn since the set was emptied: which rows a scroll reached.
+    @MainActor static var drawnForTesting: Set<String> = []
+    #endif
+
     var body: some View {
+        let _ = ScrollMeter.shared.rowDrawn()
+        #if DEBUG
+        let _ = Self.drawnForTesting.insert(message.message_id)
+        #endif
         // Recovery markers (dismissed errors, answered questions) persist
         // with display_data.hidden — the web renderer skips them; so do we.
         if message.display_data?["hidden"]?.boolValue == true {
             EmptyView()
         } else {
-            typedBody
+            typedBody.rowScope(message.message_id)
         }
     }
 
@@ -287,7 +296,7 @@ struct GenericToolUseCard: View {
     let block: JSONValue
     /// A tool the app does not know: badged, so it is not taken for one drawn on purpose.
     var unknown: ToolIdentity?
-    @State private var expanded = false
+    @RowOpen("genericUse") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -353,7 +362,7 @@ struct GenericToolResultCard: View {
     let content: JSONValue
     /// The result of a tool the app does not know: badged as its call is.
     var unknown: ToolIdentity?
-    @State private var expanded = false
+    @RowOpen("genericResult") private var expanded: Bool
 
     /// At most this much of a result is laid out: the whole is copied.
     /// As much as the raw view lays out (`ToolRaw.shownCharacters`).
@@ -385,6 +394,7 @@ struct GenericToolResultCard: View {
                 }
             }
             .buttonStyle(.plain)
+            .accessibilityValue(expanded ? "Expanded" : "Collapsed")
             // Typed image payloads (screenshots, read_image) render even
             // while collapsed — the image usually IS the result.
             if let images = content["images"]?.arrayValue, !images.isEmpty {

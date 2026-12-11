@@ -20,7 +20,7 @@ async fn database(directory: &std::path::Path) -> crate::db::Database {
 async fn assert_pool_is_clean(db: &crate::db::Database) {
     let mut held = Vec::new();
     for _ in 0..db.pool().options().get_max_connections() {
-        let mut connection = tokio::time::timeout(BOUND, db.pool().acquire())
+        let mut connection = phoenix_time::timer::timeout(BOUND, db.pool().acquire())
             .await
             .expect("every connection returns to the pool")
             .unwrap();
@@ -85,7 +85,7 @@ async fn a_panicking_read_reaches_its_owner_and_leaves_the_pool_clean() {
         },
     ));
     let finished = std::panic::AssertUnwindSafe(read.finish()).catch_unwind();
-    let panic = tokio::time::timeout(BOUND, finished)
+    let panic = phoenix_time::timer::timeout(BOUND, finished)
         .await
         .expect("a panicked read must not leave its owner waiting")
         .expect_err("a preparation panic stays a panic of its owner");
@@ -110,7 +110,10 @@ async fn a_dropped_read_runs_nothing_after_its_owner() {
     reached.await.unwrap();
     drop(read);
     let _ = release.send(());
-    assert!(tokio::time::timeout(BOUND, dropped).await.unwrap().is_err());
+    assert!(phoenix_time::timer::timeout(BOUND, dropped)
+        .await
+        .unwrap()
+        .is_err());
     assert_eq!(after.load(Ordering::SeqCst), 0);
 }
 
@@ -129,7 +132,10 @@ async fn a_read_dropped_while_queued_never_starts_and_leaves_no_permit_behind() 
         }));
     tokio::task::yield_now().await;
     drop(read);
-    assert!(tokio::time::timeout(BOUND, dropped).await.unwrap().is_err());
+    assert!(phoenix_time::timer::timeout(BOUND, dropped)
+        .await
+        .unwrap()
+        .is_err());
     drop(busy);
     assert_eq!(started.load(Ordering::SeqCst), 0);
     assert_eq!(admission.available_permits(), 1);
@@ -155,7 +161,7 @@ async fn parked_reads_queue_at_the_bound_and_leave_connections_for_everyone_else
             ))
         })
         .collect();
-    tokio::time::timeout(BOUND, async {
+    phoenix_time::timer::timeout(BOUND, async {
         while holding.load(Ordering::SeqCst) < phoenix_db::TOOL_PREPARATION_READS {
             tokio::task::yield_now().await;
         }
@@ -166,7 +172,7 @@ async fn parked_reads_queue_at_the_bound_and_leave_connections_for_everyone_else
     let mut others = Vec::new();
     for _ in 0..limit - phoenix_db::TOOL_PREPARATION_READS {
         others.push(
-            tokio::time::timeout(BOUND, db.pool().acquire())
+            phoenix_time::timer::timeout(BOUND, db.pool().acquire())
                 .await
                 .expect("queued preparations must not occupy the rest of the pool")
                 .unwrap(),
@@ -179,7 +185,7 @@ async fn parked_reads_queue_at_the_bound_and_leave_connections_for_everyone_else
     drop(others);
     gate.add_permits(24);
     for read in &mut reads {
-        let concurrent = tokio::time::timeout(BOUND, read.finish())
+        let concurrent = phoenix_time::timer::timeout(BOUND, read.finish())
             .await
             .expect("every queued read is eventually admitted")
             .unwrap();

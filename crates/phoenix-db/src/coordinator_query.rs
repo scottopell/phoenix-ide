@@ -1,9 +1,9 @@
 use libsqlite3_sys as ffi;
+use phoenix_time::{Duration, Instant};
 use serde::Serialize;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
-use std::time::{Duration, Instant};
 
 const MAX_ROWS: usize = 200;
 const MAX_BYTES: usize = 64 * 1024;
@@ -416,7 +416,10 @@ fn read_allowed(table: &str, column: &str) -> bool {
             (table.as_str(), column.as_str()),
             ("auth_sessions", "token" | "password_fingerprint")
                 | ("share_tokens", "token")
-                | ("mcp_oauth_registrations", "client_secret")
+                | (
+                    "mcp_oauth_registrations" | "mcp_oauth_loopback_registrations",
+                    "client_secret"
+                )
                 | ("mcp_oauth_tokens", "access_token" | "refresh_token")
                 | ("federation_enrollments", "credential_verifier")
                 | ("federation_peer_connections", "bearer_credential")
@@ -821,6 +824,7 @@ mod tests {
             ("auth_sessions", "password_fingerprint"),
             ("share_tokens", "token"),
             ("mcp_oauth_registrations", "client_secret"),
+            ("mcp_oauth_loopback_registrations", "client_secret"),
             ("mcp_oauth_tokens", "access_token"),
             ("mcp_oauth_tokens", "refresh_token"),
             ("federation_enrollments", "credential_verifier"),

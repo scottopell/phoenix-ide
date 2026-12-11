@@ -1,4 +1,3 @@
-use chrono::Utc;
 use phoenix_core::domain::db_schema::{InputOrigin, MessageContent};
 use phoenix_core::domain::sm_state::{ContinuationSummaryRequest, ConvState};
 
@@ -214,7 +213,7 @@ async fn continuation_succeeds_over_a_sealed_attempt_with_a_captured_scope() {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
             origin: InputOrigin::SystemGenerated,
         };
         assert_eq!(

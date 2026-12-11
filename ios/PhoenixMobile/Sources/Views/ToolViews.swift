@@ -121,8 +121,12 @@ struct ToolUseBlockView: View {
     var body: some View {
         switch Self.drawing(block) {
         case .hidden: EmptyView()
-        case .generic: GenericToolUseCard(block: block, unknown: ToolIdentity.unknown(block["name"]?.stringValue))
-        case .own(let card, let raw): ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
+        case .generic:
+            GenericToolUseCard(block: block, unknown: ToolIdentity.unknown(block["name"]?.stringValue))
+                .rowScope("use:\(block["id"]?.stringValue ?? "")")
+        case .own(let card, let raw):
+            ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
+                .rowScope("use:\(block["id"]?.stringValue ?? "")")
         }
     }
 }
@@ -196,8 +200,12 @@ struct ToolResultMessageView: View {
         switch Self.drawing(content: content, toolUse: toolUse, displayData: displayData) {
         case .hidden: EmptyView()
         // Without the call, nothing is known of the tool to badge.
-        case .generic: GenericToolResultCard(content: content, unknown: ToolIdentity.unknown(toolUse?.name))
-        case .own(let card, let raw): ToolRawMenu(raw: raw) { NativeToolResult(card: card) }
+        case .generic:
+            GenericToolResultCard(content: content, unknown: ToolIdentity.unknown(toolUse?.name))
+                .rowScope("result:\(content["tool_use_id"]?.stringValue ?? "")")
+        case .own(let card, let raw):
+            ToolRawMenu(raw: raw) { NativeToolResult(card: card) }
+                .rowScope("result:\(content["tool_use_id"]?.stringValue ?? "")")
         }
     }
 }
@@ -310,7 +318,7 @@ private struct NativeToolResult: View {
 /// quote block, clipped when long.
 struct ThinkCard: View {
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("think") private var expanded: Bool
 
     private var thoughts: String {
         block["input"]?["thoughts"]?.stringValue ?? ""
@@ -349,7 +357,7 @@ struct ThinkCard: View {
 /// into the block. Non-run ops (peek/wait/kill) render as `op handle`.
 struct BashUseCard: View {
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("bashUse") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -513,7 +521,7 @@ struct BashResult {
 struct BashResultCard: View {
     let result: BashResult
     let isError: Bool
-    @State private var expanded = false
+    @RowOpen("bashResult") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {

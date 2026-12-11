@@ -29,6 +29,8 @@ use std::sync::{Arc, Mutex};
 pub struct MockLlmClient {
     responses: Mutex<VecDeque<Result<LlmResponse, LlmError>>>,
     freeze_failure: Mutex<Option<LlmError>>,
+    input_counts: Mutex<VecDeque<phoenix_llm::ProviderInputCount>>,
+    counted_requests: Mutex<Vec<LlmRequest>>,
     model_id: String,
     /// Record of all requests made
     pub requests: Mutex<Vec<LlmRequest>>,
@@ -42,6 +44,8 @@ impl MockLlmClient {
         Self {
             responses: Mutex::new(VecDeque::new()),
             freeze_failure: Mutex::new(None),
+            input_counts: Mutex::new(VecDeque::new()),
+            counted_requests: Mutex::new(Vec::new()),
             model_id: model_id.into(),
             requests: Mutex::new(Vec::new()),
             request_count_tx,
@@ -56,6 +60,14 @@ impl MockLlmClient {
     /// Queue an error response
     pub fn queue_error(&self, error: LlmError) {
         self.responses.lock().unwrap().push_back(Err(error));
+    }
+
+    pub fn queue_input_count(&self, count: phoenix_llm::ProviderInputCount) {
+        self.input_counts.lock().unwrap().push_back(count);
+    }
+
+    pub fn recorded_counts(&self) -> Vec<LlmRequest> {
+        self.counted_requests.lock().unwrap().clone()
     }
 
     pub fn fail_freeze_once(&self, error: LlmError) {
@@ -80,6 +92,14 @@ impl LlmClient for MockLlmClient {
             return Err(error);
         }
         Ok(self)
+    }
+
+    async fn count_input(
+        &self,
+        request: &LlmRequest,
+    ) -> Result<Option<phoenix_llm::ProviderInputCount>, LlmError> {
+        self.counted_requests.lock().unwrap().push(request.clone());
+        Ok(self.input_counts.lock().unwrap().pop_front())
     }
 
     async fn complete(&self, request: &LlmRequest) -> Result<LlmResponse, LlmError> {
@@ -458,7 +478,7 @@ impl LlmClient for DelayedMockLlmClient {
         self.inner.requests.lock().unwrap().push(request.clone());
         self.request_started.notify_waiters();
         // test-timing-allow: configurable LLM latency is the behavior exercised by cancellation tests
-        tokio::time::sleep(self.delay).await;
+        phoenix_time::timer::sleep(self.delay).await;
         self.inner
             .responses
             .lock()
@@ -516,7 +536,7 @@ impl ToolExecutor for DelayedMockToolExecutor {
 
         // Race between delay and cancellation
         tokio::select! {
-            () = tokio::time::sleep(self.delay) => {
+            () = phoenix_time::timer::sleep(self.delay) => {
                 self.inner.outputs.get(&name).cloned()
             }
             () = ctx.cancel.cancelled() => {
@@ -598,7 +618,8 @@ impl ToolExecutor for UncooperativeMockToolExecutor {
 
         // Block until explicitly released, with a long backstop so a forgotten
         // release can't hang the suite indefinitely.
-        let _ = tokio::time::timeout(Duration::from_secs(3600), self.release.notified()).await;
+        let _ =
+            phoenix_time::timer::timeout(Duration::from_secs(3600), self.release.notified()).await;
         self.inner.outputs.get(&name).cloned()
     }
 
@@ -673,7 +694,7 @@ impl ToolExecutor for FirstCallUncooperativeToolExecutor {
             // long backstop so a forgotten test can't hang the suite.
             let _ignored_cancel = &ctx.cancel;
             // test-timing-allow: first-call latency models a wedged tool task that must be aborted
-            tokio::time::sleep(Duration::from_secs(3600)).await;
+            phoenix_time::timer::sleep(Duration::from_secs(3600)).await;
             self.inner.outputs.get(&name).cloned()
         } else {
             // Subsequent calls: cooperative and immediate.
@@ -1237,7 +1258,7 @@ impl InMemoryStorage {
     }
 
     pub async fn wait_for_metrics_write(&self) {
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(5),
             self.metrics_written.notified(),
         )
@@ -1775,7 +1796,7 @@ impl MessageStore for InMemoryStorage {
             content: content.clone(),
             display_data: display_data.cloned(),
             usage_data: usage_data.cloned(),
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         self.messages
@@ -1851,7 +1872,7 @@ impl MessageStore for InMemoryStorage {
             content: content.clone(),
             display_data: display_data.cloned(),
             usage_data: usage_data.cloned(),
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         self.messages
@@ -2094,7 +2115,7 @@ impl MessageStore for InMemoryStorage {
             content: content.clone(),
             display_data: display_data.cloned(),
             usage_data: usage_data.cloned(),
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         self.messages
             .lock()
@@ -2694,7 +2715,7 @@ impl StateStore for InMemoryStorage {
                 .unwrap()
                 .get(conv_id)
                 .copied()
-                .unwrap_or_else(chrono::Utc::now),
+                .unwrap_or_else(phoenix_time::utc_now),
         })
     }
 
@@ -3343,10 +3364,11 @@ impl<L: LlmClient + 'static, T: ToolExecutor + 'static> TestRuntime<L, T> {
 
     /// Wait for `AgentDone` event with timeout
     pub async fn wait_for_done(&mut self, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + timeout;
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), self.broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), self.broadcast_rx.recv())
+                    .await
             {
                 return true;
             }
@@ -3356,10 +3378,11 @@ impl<L: LlmClient + 'static, T: ToolExecutor + 'static> TestRuntime<L, T> {
 
     /// Wait for a specific state type with timeout
     pub async fn wait_for_state(&mut self, expected_type: &str, timeout: Duration) -> bool {
-        let deadline = tokio::time::Instant::now() + timeout;
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + timeout;
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::StateChange { state, .. })) =
-                tokio::time::timeout(Duration::from_millis(50), self.broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), self.broadcast_rx.recv())
+                    .await
             {
                 if let Ok(val) = serde_json::to_value(&state) {
                     if let Some(state_type) = val.get("type").and_then(|v| v.as_str()) {
@@ -3611,7 +3634,7 @@ mod tests {
             Some(ConvState::Idle)
         ));
         assert_eq!(runtime.llm.recorded_requests().len(), 1);
-        tokio::time::timeout(Duration::from_secs(1), async {
+        phoenix_time::timer::timeout(Duration::from_secs(1), async {
             while runtime.turn_usages().is_empty() {
                 tokio::task::yield_now().await;
             }
@@ -3790,7 +3813,7 @@ mod tests {
 
         tokio::spawn(async move { runtime.run().await });
 
-        let start = tokio::time::Instant::now();
+        let start = phoenix_time::timer::Instant::now();
 
         // Send user message
         event_tx
@@ -3807,7 +3830,7 @@ mod tests {
             .unwrap();
 
         // Wait for LLM request to start
-        tokio::time::timeout(Duration::from_secs(1), request_started.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), request_started.notified())
             .await
             .expect("LLM request should start");
 
@@ -3822,9 +3845,10 @@ mod tests {
 
         // Wait for idle state (cancellation complete)
         let mut done = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
-            match tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await {
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(2);
+        while phoenix_time::timer::Instant::now() < deadline {
+            match phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+            {
                 Ok(Ok(SseEvent::AgentDone { .. })) => {
                     done = true;
                     break;
@@ -3925,7 +3949,7 @@ mod tests {
 
         tokio::spawn(async move { runtime.run().await });
 
-        let start = tokio::time::Instant::now();
+        let start = phoenix_time::timer::Instant::now();
 
         // Send user message
         event_tx
@@ -3942,7 +3966,7 @@ mod tests {
             .unwrap();
 
         // Wait for tool execution to start
-        tokio::time::timeout(Duration::from_secs(2), execution_started.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(2), execution_started.notified())
             .await
             .expect("Tool execution should start");
 
@@ -3957,10 +3981,10 @@ mod tests {
 
         // Wait for AgentDone
         let mut done = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(2);
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 done = true;
                 break;
@@ -4055,12 +4079,12 @@ mod tests {
             .unwrap();
 
         // Wait for tool execution to start
-        tokio::time::timeout(Duration::from_secs(2), execution_started.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(2), execution_started.notified())
             .await
             .expect("Tool execution should start");
 
         // Record time before cancel
-        let cancel_start = tokio::time::Instant::now();
+        let cancel_start = phoenix_time::timer::Instant::now();
 
         // Send cancel
         event_tx
@@ -4072,11 +4096,11 @@ mod tests {
             .unwrap();
 
         // Wait for AgentDone event
-        let deadline = tokio::time::Instant::now() + Duration::from_millis(500);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_millis(500);
         let mut agent_done = false;
-        while tokio::time::Instant::now() < deadline {
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(10), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(10), broadcast_rx.recv()).await
             {
                 agent_done = true;
                 break;
@@ -4102,7 +4126,7 @@ mod tests {
     /// flips the cooperative token and the spawned tool task checks
     /// `is_cancelled()` *after* `execute().await` returns — which it never does.
     ///
-    /// Timing approach: a REAL bounded `tokio::time::timeout(3s)`, not a paused
+    /// Timing approach: a REAL bounded `phoenix_time::timer::timeout(3s)`, not a paused
     /// clock. The runtime runs on a spawned background task and the mock parks
     /// on a 3600s backstop sleep; a paused clock would require the test to
     /// drive `advance` deterministically across that spawned task, which does
@@ -4179,7 +4203,7 @@ mod tests {
             .unwrap();
 
         // Wait for the uncooperative tool to start executing.
-        tokio::time::timeout(Duration::from_secs(2), execution_started.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(2), execution_started.notified())
             .await
             .expect("Tool execution should start");
 
@@ -4197,10 +4221,10 @@ mod tests {
         // window is deliberately longer so the backstop fires strictly before the
         // test gives up — the backstop deadline is the spec'd 3s, not this wait.
         let mut agent_done = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 agent_done = true;
                 break;
@@ -4323,10 +4347,10 @@ mod tests {
         // is CANCELLING_SUBAGENTS_DEADLINE (6s); this window is longer so it
         // fires first.
         let mut agent_done = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(8);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(8);
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 agent_done = true;
                 break;
@@ -4955,11 +4979,11 @@ mod tests {
             .unwrap();
 
         // Wait for completion with timeout
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(2);
         let mut agent_done = false;
-        while tokio::time::Instant::now() < deadline {
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 agent_done = true;
                 break;
@@ -5074,11 +5098,11 @@ mod tests {
             .unwrap();
 
         // Wait for AgentDone, which fires when the runtime halts back to Idle.
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
         let mut agent_done = false;
-        while tokio::time::Instant::now() < deadline {
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 agent_done = true;
                 break;
@@ -5224,11 +5248,12 @@ mod tests {
             let mut first_agent_msg_idx: Option<usize> = None;
             let mut seen_agent_done = false;
 
-            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
             let mut idx = 0usize;
-            while tokio::time::Instant::now() < deadline && !seen_agent_done {
+            while phoenix_time::timer::Instant::now() < deadline && !seen_agent_done {
                 if let Ok(Ok(evt)) =
-                    tokio::time::timeout(Duration::from_millis(100), broadcast_rx.recv()).await
+                    phoenix_time::timer::timeout(Duration::from_millis(100), broadcast_rx.recv())
+                        .await
                 {
                     match &evt {
                         SseEvent::Token { .. } => {
@@ -5711,7 +5736,7 @@ mod tests {
             .await
             .unwrap();
 
-        tokio::time::timeout(Duration::from_secs(2), execution_started.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(2), execution_started.notified())
             .await
             .expect("first (wedging) tool should start");
 
@@ -5725,10 +5750,10 @@ mod tests {
             .unwrap();
 
         let mut reached_idle = false;
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline {
+        let deadline = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
+        while phoenix_time::timer::Instant::now() < deadline {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 reached_idle = true;
                 break;
@@ -5760,7 +5785,7 @@ mod tests {
             .unwrap();
 
         // The new tool task completes cooperatively.
-        tokio::time::timeout(Duration::from_secs(3), cooperative_completed.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(3), cooperative_completed.notified())
             .await
             .expect(
                 "second (cooperative) tool task must complete — a stale handle must not \
@@ -5769,10 +5794,10 @@ mod tests {
 
         // And the second turn reaches AgentDone (clean Idle).
         let mut second_done = false;
-        let deadline2 = tokio::time::Instant::now() + Duration::from_secs(5);
-        while tokio::time::Instant::now() < deadline2 {
+        let deadline2 = phoenix_time::timer::Instant::now() + Duration::from_secs(5);
+        while phoenix_time::timer::Instant::now() < deadline2 {
             if let Ok(Ok(SseEvent::AgentDone { .. })) =
-                tokio::time::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
+                phoenix_time::timer::timeout(Duration::from_millis(50), broadcast_rx.recv()).await
             {
                 second_done = true;
                 break;
@@ -5872,7 +5897,7 @@ mod tests {
         // The sub-agent's CancellingTool backstop (3s) must drive it to Failed and
         // emit NotifyParent → a SubAgentResult on the parent channel. Window is
         // longer than the 3s deadline so the backstop fires first.
-        let received = tokio::time::timeout(Duration::from_secs(6), parent_rx.recv())
+        let received = phoenix_time::timer::timeout(Duration::from_secs(6), parent_rx.recv())
             .await
             .expect("parent must receive a SubAgentResult within the backstop deadline");
 

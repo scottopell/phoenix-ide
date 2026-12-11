@@ -191,7 +191,7 @@ async fn materialize_received(instance: &TestInstance, transcript: &str) -> crat
         .await
         .unwrap()
         .unwrap();
-    let now = chrono::Utc::now();
+    let now = phoenix_time::utc_now();
     let timestamp = Timestamp(now.timestamp_micros().try_into().unwrap());
     let workflow_id = repo.workflow_id_for_turn(turn.id).await.unwrap().unwrap();
     let claim = repo

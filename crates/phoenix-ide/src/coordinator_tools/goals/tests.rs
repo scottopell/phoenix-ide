@@ -851,7 +851,7 @@ async fn native_suspended_goal_replacement_uses_auto_continue_admission_and_pres
         || {
             Ok(
                 phoenix_core::domain::conversation_goal::GoalTimestampUs::parse(
-                    chrono::Utc::now().timestamp_micros() + 1_000_000,
+                    phoenix_time::utc_now().timestamp_micros() + 1_000_000,
                 )?,
             )
         },

@@ -128,6 +128,8 @@ final class MarkdownStream {
 struct StreamingBubble: View {
     let text: String
     var requestID: String?
+    /// The reply's parse, kept by the transcript that shows the reply.
+    let stream: MarkdownStream
     /// The height of what is queued below it, with the space before it.
     var queued: CGFloat = 0
     /// Set once what is queued grew too tall to be kept in view with the reply.
@@ -140,8 +142,6 @@ struct StreamingBubble: View {
     /// At each layout: the view's height, how far the bubble's end is below the view,
     /// and whether the queue is kept in view with it.
     var drawn: (_ viewport: CGFloat, _ below: CGFloat, _ withQueue: Bool) -> Void = { _, _, _ in }
-    @State private var stream = MarkdownStream()
-
     /// What decides whether to follow, as of one layout.
     private struct Drawn: Equatable {
         var parses: Int
@@ -153,7 +153,7 @@ struct StreamingBubble: View {
         /// Not for a disclosure the user opens, nor for a bubble that comes into view.
         func leaves(in next: Drawn) -> Bool {
             let grew = next.parses != parses && next.height > height
-            return (grew || next.viewport < viewport) && next.below > 0
+            return (grew || next.viewport < viewport) && TranscriptScroll.followsGrowth(targetBelow: next.below)
         }
     }
 

@@ -193,7 +193,7 @@ mod tests {
     fn responses_receipt_hashes_whole_payload_and_canonicalizes_nested_objects() {
         use phoenix_core::domain::responses_replay::ResponsesResponseSet;
         let state = ConvState::LlmRequesting { attempt: 1 };
-        let timestamp = Utc::now();
+        let timestamp = phoenix_time::utc_now();
         let mut left = ResponsesResponseSet {
             response_id: "response".into(),
             model: "model".into(),
@@ -274,7 +274,7 @@ mod tests {
             responses_replay::{ChatResponseSet, ChatToolSignature},
         };
         let state = ConvState::LlmRequesting { attempt: 1 };
-        let timestamp = Utc::now();
+        let timestamp = phoenix_time::utc_now();
         let mut set = ChatResponseSet {
             response_id: "response".into(),
             model: "google/gemini-4-neon".into(),

@@ -91,7 +91,7 @@ async fn preparing(db: &crate::db::Database, id: &str, count: usize) -> PoolRunt
 /// The runtime loop's foreground branch: observe one sibling, then settle it
 /// without polling the others.
 async fn settle_one(runtime: &mut PoolRuntime) -> bool {
-    tokio::time::timeout(STALL, async {
+    phoenix_time::timer::timeout(STALL, async {
         let observation = runtime.foreground_dispatch.observe().await;
         let event = runtime
             .accept_foreground_observation(observation)
@@ -194,7 +194,7 @@ async fn batch_queued_at_admission(
 }
 
 async fn wait_for_owners(admission: &Arc<Semaphore>, accept: impl Fn(usize) -> bool) {
-    tokio::time::timeout(STALL, async {
+    phoenix_time::timer::timeout(STALL, async {
         while !accept(Arc::strong_count(admission)) {
             tokio::task::yield_now().await;
         }
@@ -239,7 +239,7 @@ async fn cancelling_after_preparations_finished_keeps_their_results() {
     let directory = tempfile::tempdir().unwrap();
     let db = database(directory.path()).await;
     let mut runtime = preparing(&db, "finished", 3).await;
-    tokio::time::timeout(STALL, async {
+    phoenix_time::timer::timeout(STALL, async {
         while !runtime.foreground_dispatch.every_preparation_finished() {
             tokio::task::yield_now().await;
         }
@@ -255,9 +255,10 @@ async fn cancelling_after_preparations_finished_keeps_their_results() {
         .unwrap();
     let mut kept = Vec::new();
     while !matches!(runtime.state, ConvState::Idle) {
-        let observation = tokio::time::timeout(STALL, runtime.foreground_dispatch.observe())
-            .await
-            .expect("every finished sibling is drained");
+        let observation =
+            phoenix_time::timer::timeout(STALL, runtime.foreground_dispatch.observe())
+                .await
+                .expect("every finished sibling is drained");
         let event = runtime
             .accept_foreground_observation(observation)
             .unwrap()
@@ -281,7 +282,7 @@ async fn settle_while_starved(
     db: &crate::db::Database,
     during: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
-    tokio::time::timeout(STALL, async {
+    phoenix_time::timer::timeout(STALL, async {
         while !runtime
             .foreground_dispatch
             .every_preparation_finished_or_unissued()
@@ -314,7 +315,7 @@ async fn settle_while_starved(
         during.await;
         drop(held);
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    phoenix_time::timer::timeout(Duration::from_secs(20), async {
         tokio::join!(settle, retried).0
     })
     .await
@@ -394,9 +395,10 @@ async fn a_stop_during_the_wait_launches_nothing_afterwards() {
     assert_eq!(runtime.settle_cancellation_input().await, None);
     let mut skipped = 0;
     while !matches!(runtime.state, ConvState::Idle) {
-        let observation = tokio::time::timeout(STALL, runtime.foreground_dispatch.observe())
-            .await
-            .unwrap();
+        let observation =
+            phoenix_time::timer::timeout(STALL, runtime.foreground_dispatch.observe())
+                .await
+                .unwrap();
         if let Some(event) = runtime.accept_foreground_observation(observation).unwrap() {
             if let Event::ToolComplete { result, .. } = &event {
                 skipped += usize::from(result.output().contains("Skipped due to cancellation"));
@@ -423,12 +425,12 @@ async fn shutdown_during_the_wait_ends_it_without_waiting_out_the_budget() {
     let outcome = {
         let settle = settle_while_starved(&mut runtime, &db, async {
             closing.close_for_process_shutdown();
-            started.set(Some(std::time::Instant::now()));
+            started.set(Some(phoenix_time::Instant::now()));
             // Connections stay held: only the closed fence can end the wait.
-            let _ = tokio::time::timeout(Duration::from_secs(5), hold.acquire()).await;
+            let _ = phoenix_time::timer::timeout(Duration::from_secs(5), hold.acquire()).await;
         });
         let ended = async {
-            tokio::time::timeout(Duration::from_secs(10), async {
+            phoenix_time::timer::timeout(Duration::from_secs(10), async {
                 while db.pool_observer().settlement_retries() != (1, 0) {
                     tokio::task::yield_now().await;
                 }
@@ -540,7 +542,7 @@ async fn the_steering_queues_read_waits_again_too() {
         }
         drop(held);
     };
-    tokio::time::timeout(Duration::from_secs(20), async {
+    phoenix_time::timer::timeout(Duration::from_secs(20), async {
         tokio::join!(settle, starve).0
     })
     .await
@@ -559,7 +561,7 @@ async fn shutdown_during_a_reads_wait_ends_it_at_once() {
     let closed_at = std::cell::Cell::new(None);
     let outcome = settle_while_starved(&mut runtime, &db, async {
         fence.close_for_process_shutdown();
-        closed_at.set(Some(std::time::Instant::now()));
+        closed_at.set(Some(phoenix_time::Instant::now()));
         // Held on: only the closed fence can end the wait.
         while db.pool_observer().settlement_retries() != (1, 0) {
             tokio::task::yield_now().await;

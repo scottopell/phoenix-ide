@@ -498,7 +498,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         launchFixture(.follow)
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let grow = element("fixture.follow.grow")
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         XCTAssertTrue(reply.appears(within: 5))
         /// How far the reply's end is above the transcript's bottom edge, if drawn.
@@ -546,7 +546,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         launchFixture(.follow)
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let grow = element("fixture.follow.grow")
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         XCTAssertTrue(reply.appears(within: 5))
         func growAndWait(_ times: Int) {
@@ -618,7 +618,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
         let arrive = element("fixture.follow.arrive")
         let offer = element("transcript.newMessages")
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         XCTAssertTrue(transcript.appears(within: 5))
 
         var read = readUp(transcript)
@@ -650,7 +650,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testWhatArrivesByItselfIsFollowedOrOffered() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         let offer = element("transcript.newMessages")
         XCTAssertTrue(reply.appears(within: 5))
@@ -677,7 +677,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testAFingerHeldAtTheTailKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         XCTAssertTrue(reply.appears(within: 5))
         pause(1.5)
@@ -710,7 +710,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testTheKeyboardComingUpKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         XCTAssertTrue(reply.appears(within: 5))
         pause(1.5)
@@ -730,7 +730,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testTheKeyboardGoingAwayKeepsFollowing() {
         launchFixture(.follow, ["-fixture-follow-timer"])
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         XCTAssertTrue(reply.appears(within: 5))
         pause(1.5)
@@ -753,13 +753,15 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testDraggingIntoATallQueueReadsIt() {
         launchFixture(.follow, ["-fixture-follow-queue"])
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let grow = element("fixture.follow.grow")
         let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
         XCTAssertTrue(queued.firstMatch.appears(within: 10), "the queue is drawn")
-        // Opened at the queue's end: back to the reply's end, which is then followed.
+        // Opened at the queue's end: back to the reply's end, which is then followed. Only
+        // rows in or near the view are elements, so drag back until the reply is one.
         let reply = element("message.streaming")
-        XCTAssertTrue(reply.appears(within: 5))
+        for _ in 0..<6 where !reply.exists { dragBack(transcript, by: 250) }
+        XCTAssertTrue(reply.exists, "the reply is drawn")
         // The reply's frame is estimated until it is drawn: aim again until its end is
         // near the edge, where letting go follows it.
         for _ in 0..<4 {
@@ -790,7 +792,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testAShortDragInsideATallQueueStaysThere() {
         launchFixture(.follow, ["-fixture-follow-queue", "24"])
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let reply = element("message.streaming")
         let queued = app.descendants(matching: .any).matching(NSPredicate(format: "label BEGINSWITH 'queued '"))
         XCTAssertTrue(queued.firstMatch.appears(within: 10), "the queue is drawn")
@@ -814,7 +816,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     func testASteerAboveTheReplyLeavesTheReaderInPlace() {
         launchFixture(.follow)
         XCTAssertTrue(element("fixture.ready.follow").appears(within: 10))
-        let transcript = app.scrollViews.firstMatch
+        let transcript = transcriptView
         let grow = element("fixture.follow.grow")
         // Taller than the view, so that the reader can be inside it.
         for _ in 0..<25 {
@@ -1034,10 +1036,30 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         attachScreenshot(named: "jump-into-disclosure")
     }
 
+    static let compactToolActivityKey = "transcript.compactToolActivity"
+
+    /// The transcript, on either container (ADR-370): its collection view, else the first
+    /// scroll view, as the lazy stack's is found.
+    var transcriptView: XCUIElement {
+        let collection = app.collectionViews["conversation.transcript"]
+        return collection.exists ? collection : app.scrollViews.firstMatch
+    }
+
+    /// The transcript container the fixtures run on (ADR-370): the runner's
+    /// `PHOENIX_TRANSCRIPT_CONTAINER` (`TEST_RUNNER_PHOENIX_TRANSCRIPT_CONTAINER` to
+    /// xcodebuild), else the app's default.
+    static var containerArguments: [String] {
+        ProcessInfo.processInfo.environment["PHOENIX_TRANSCRIPT_CONTAINER"].map { ["-transcript.container", $0] } ?? []
+    }
+
     func launchFixture(
         _ fixture: FixtureID, _ arguments: [String] = [], contentSize: String? = nil, dark: Bool = false, wrapper: String? = nil
     ) {
-        app.launchArguments = ["-fixture", fixture.rawValue] + arguments
+        app.launchArguments = ["-fixture", fixture.rawValue] + arguments + Self.containerArguments
+        // Each tool card's own test sees it drawn on its own; compact runs have their own test.
+        if !arguments.contains("-" + Self.compactToolActivityKey) {
+            app.launchArguments += ["-" + Self.compactToolActivityKey, "NO"]
+        }
         if dark { app.launchArguments.append("-fixture-dark") }
         if let wrapper { app.launchArguments += ["-fixture-wrapper", wrapper] }
         if let contentSize {
@@ -1070,7 +1092,8 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     }
 
     private func scrollTranscript(to target: XCUIElement) -> Bool {
-        let transcript = app.scrollViews.element(boundBy: 1)
+        let collection = app.collectionViews["conversation.transcript"]
+        let transcript = collection.exists ? collection : app.scrollViews.element(boundBy: 1)
         guard transcript.appears(within: 5) else { return false }
         transcript.swipeDown()
         for _ in 0..<8 {
@@ -1109,8 +1132,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
     /// quarter second apart agree.
     func attachScreenshotInEachAppearance(named name: String, file: StaticString = #filePath, line: UInt = #line) {
         let control = element("fixture.appearance")
+        /// The control (pinned over the fixture, outside what scrolls) is tapped once the
+        /// screen is still, as a tap made while a row that just opened still moves was lost,
+        /// and it then says the appearance it set.
+        func set(_ label: String) {
+            guard control.label != label else { return }
+            waitUntilTheScreenIsStill()
+            control.tap()
+            XCTAssertTrue(control.wait(for: \.label, toEqual: label, timeout: 5),
+                          "the appearance control took the tap: it says \(control.label)", file: file, line: line)
+        }
         for (dark, suffix) in [(false, "light"), (true, "dark")] {
-            if control.label != (dark ? "Dark" : "Light") { control.tap() }
+            set(dark ? "Dark" : "Light")
             var shot = XCUIScreen.main.screenshot()
             var brightness = (try? averageBrightness(shot.image)) ?? -1
             let end = Date().addingTimeInterval(5)
@@ -1129,7 +1162,18 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             attachment.lifetime = .keepAlways
             add(attachment)
         }
-        if control.label != "Light" { control.tap() }
+        set("Light")
+    }
+
+    /// Until two screenshots a quarter second apart are the same, at most five seconds.
+    func waitUntilTheScreenIsStill() {
+        var last = XCUIScreen.main.screenshot().pngRepresentation
+        for _ in 0..<20 {
+            pause(0.25)
+            let now = XCUIScreen.main.screenshot().pngRepresentation
+            if now == last { return }
+            last = now
+        }
     }
 
     func element(_ identifier: String) -> XCUIElement {
@@ -1165,6 +1209,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case terminal
         case machineInputs = "machine-inputs"
         case unknownTool = "unknown-tool"
+        case toolRuns = "tool-runs"
     }
 }
 

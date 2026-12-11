@@ -148,7 +148,7 @@ pub(crate) fn run_git_bounded_with_env(
         wait_for_child_with(
             || child.try_wait(),
             || started.elapsed() >= timeout,
-            || std::thread::sleep(std::time::Duration::from_millis(20)),
+            || phoenix_time::sleep_blocking(std::time::Duration::from_millis(20)),
         )
     })
 }
@@ -159,7 +159,7 @@ fn run_git_command_bounded_with(
     timeout: std::time::Duration,
     wait_for_child: impl FnOnce(
         &mut std::process::Child,
-        std::time::Instant,
+        phoenix_time::Instant,
         std::time::Duration,
     ) -> std::io::Result<ChildWait<std::process::ExitStatus>>,
 ) -> Result<String, String> {
@@ -197,7 +197,7 @@ fn run_git_command_bounded_with(
         let _ = stderr_tx.send(result);
     });
 
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     let status = match wait_for_child(&mut child, started, timeout)
         .map_err(|error| format!("failed waiting for git {}: {error}", args.join(" ")))?
     {
@@ -277,7 +277,7 @@ pub(crate) fn run_git_test_command(
             || child.try_wait(),
             || started.elapsed() >= timeout,
             // test-timing-allow: back off real subprocess polling; try_wait proves exit, elapsed time only bounds liveness.
-            || std::thread::sleep(std::time::Duration::from_millis(20)),
+            || phoenix_time::sleep_blocking(std::time::Duration::from_millis(20)),
         )
     })
 }
@@ -1216,9 +1216,9 @@ mod bounded_git_tests {
             &["process-group-fixture"],
             Duration::from_secs(5),
             move |_child, _started, _timeout| {
-                let deadline = std::time::Instant::now() + Duration::from_secs(5);
+                let deadline = phoenix_time::Instant::now() + Duration::from_secs(5);
                 while !ready.exists() {
-                    if std::time::Instant::now() >= deadline {
+                    if phoenix_time::Instant::now() >= deadline {
                         return Ok(ChildWait::TimedOut);
                     }
                     std::thread::yield_now();

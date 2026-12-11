@@ -102,7 +102,7 @@ where
         return ScreencastStopOutcome::Superseded;
     }
 
-    match tokio::time::timeout(timeout, stop).await {
+    match phoenix_time::timer::timeout(timeout, stop).await {
         Ok(result) => ScreencastStopOutcome::Completed(result),
         Err(_) => ScreencastStopOutcome::TimedOut,
     }

@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use futures::future::{BoxFuture, FutureExt, Shared};
-use tokio::time::Instant;
+use phoenix_time::timer::Instant;
 
 use crate::access::{AccessPlanName, ConnectivityProbe, DeclaredAccess, ProbeTarget};
 
@@ -300,7 +300,7 @@ pub fn build_plan_checkers(
 
 async fn run_probe(probe: &ConnectivityProbe) -> ProbeOutcome {
     let target = probe.target();
-    let result = tokio::time::timeout(probe.timeout(), run_target(target)).await;
+    let result = phoenix_time::timer::timeout(probe.timeout(), run_target(target)).await;
     let reason = match result {
         Ok(Ok(())) => None,
         Ok(Err(reason)) => Some(reason),

@@ -5,8 +5,8 @@
 //! from a multi-threaded process.
 
 use phoenix_core::process_identity::ProcessIdentity;
+use phoenix_time::{Duration, Instant};
 use std::io;
-use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(100);
 /// Time for Chrome to flush its profile after SIGTERM before SIGKILL.
@@ -494,17 +494,8 @@ fn terminate_among(
             }
             signal(root, member_group, libc::SIGKILL);
         }
-        std::thread::sleep(POLL / 5);
+        phoenix_time::sleep_blocking(POLL / 5);
     }
-}
-
-fn sleep_raw() {
-    let interval = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 100_000_000,
-    };
-    // SAFETY: interval is a valid timespec; an early wake only polls sooner.
-    unsafe { libc::nanosleep(&raw const interval, std::ptr::null_mut()) };
 }
 
 /// Block until the launch ends, or end it once its owner is gone. Two
@@ -535,7 +526,7 @@ fn watch(root: ProcessIdentity, owner: ProcessIdentity, group: bool) {
             }
             return;
         }
-        sleep_raw();
+        phoenix_time::sleep_interruptible(POLL);
     }
 }
 
@@ -774,17 +765,17 @@ mod tests {
         }
         assert!(pid > 0);
         let process = u32::try_from(pid).unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(20);
         let zombie = loop {
             let stat = std::fs::read_to_string(format!("/proc/{process}/stat")).unwrap();
             if stat.rsplit_once(") ").unwrap().1.starts_with('Z') {
                 break true;
             }
-            if std::time::Instant::now() >= deadline {
+            if phoenix_time::Instant::now() >= deadline {
                 break false;
             }
             // test-timing-allow: poll a kernel state under a liveness deadline.
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            phoenix_time::sleep_blocking(std::time::Duration::from_millis(5));
         };
         let observed = observe(process);
         // SAFETY: the exact unreaped child forked above.
@@ -904,16 +895,22 @@ mod tests {
             .spawn()
             .unwrap();
         let root = current_process_identity(leader.id()).unwrap();
-        let mut failures = 3;
+        // Every listing fails until three have failed with the root already gone
+        // when they were asked for. Failing only once the root is seen gone would
+        // let the root exit between that look and the listing, and end the wait
+        // on a listing that succeeded.
+        let mut failed_while_gone = 0;
         let ended = super::terminate_among(root, true, || {
-            if presence(root) == Presence::Gone && failures > 0 {
-                failures -= 1;
+            if failed_while_gone < 3 {
+                if presence(root) == Presence::Gone {
+                    failed_while_gone += 1;
+                }
                 return Err(std::io::Error::other("listing failed"));
             }
             super::all_pids()
         });
         leader.wait().unwrap();
-        assert_eq!(failures, 0, "a failed listing ended the wait");
+        assert_eq!(failed_while_gone, 3, "a failed listing ended the wait");
         assert!(ended);
     }
 
@@ -987,14 +984,14 @@ mod tests {
         assert_eq!(presence(root), Presence::Present);
         owner.kill().unwrap();
         owner.wait().unwrap();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(20);
         while presence(root) != Presence::Gone {
-            if std::time::Instant::now() >= deadline {
+            if phoenix_time::Instant::now() >= deadline {
                 super::signal(root, None, libc::SIGKILL);
                 panic!("root survived its owner");
             }
             // test-timing-allow: poll an external process exit under a liveness deadline.
-            std::thread::sleep(std::time::Duration::from_millis(20));
+            phoenix_time::sleep_blocking(std::time::Duration::from_millis(20));
         }
     }
 

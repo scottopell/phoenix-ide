@@ -3,6 +3,7 @@ use crate::sqlite_workload::{
     SqliteWorkloadCollector,
 };
 use libsqlite3_sys as ffi;
+use phoenix_time::{Duration, Instant};
 #[cfg(test)]
 use sqlx::sqlite::SqliteConnectOptions;
 use sqlx::sqlite::SqliteConnection;
@@ -10,7 +11,6 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_int, c_void};
 use std::ptr;
-use std::time::{Duration, Instant};
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -980,12 +980,12 @@ mod tests {
     use crate::SqliteLatencyBin;
     use crate::SqliteOutcome;
     use crate::{Database, SqliteSnapshotWindow, SqliteWorkloadAggregateReport};
+    use phoenix_time::timer::sleep;
     use sqlx::sqlite::{SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous};
     use sqlx::{Connection, Execute, Executor, Statement};
     use std::str::FromStr;
     use std::sync::Arc;
     use tokio::sync::oneshot;
-    use tokio::time::sleep;
 
     fn category_totals(
         report: &SqliteWorkloadAggregateReport,

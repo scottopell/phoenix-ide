@@ -54,7 +54,7 @@ impl FailureCounter {
     }
 
     pub(crate) fn record(&self) {
-        let millis = u64::try_from(Utc::now().timestamp_millis()).unwrap_or(1);
+        let millis = u64::try_from(phoenix_time::utc_now().timestamp_millis()).unwrap_or(1);
         self.last_unix_millis.fetch_max(millis, Ordering::Relaxed);
         self.count.fetch_add(1, Ordering::Release);
     }

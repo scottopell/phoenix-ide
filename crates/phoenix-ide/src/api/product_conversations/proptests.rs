@@ -243,7 +243,7 @@ impl Fixture {
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("proptest".into()),
                 &CreationClaimToken("proptest".into()),
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::minutes(1),
             )
             .await
@@ -257,7 +257,7 @@ impl Fixture {
         let _ = self
             .state
             .db
-            .complete_conversation_creation_job(&job.id, &claim, chrono::Utc::now())
+            .complete_conversation_creation_job(&job.id, &claim, phoenix_time::utc_now())
             .await;
     }
 
@@ -406,9 +406,11 @@ async fn run(steps: Vec<(Step, bool)>) {
                 .unwrap(),
         );
         if matches!(applied, Applied::RolledBack) && !unchecked {
-            let quiet =
-                tokio::time::timeout(super::LIST_CHANGE_SETTLE * 10, streams[0].stream.next())
-                    .await;
+            let quiet = phoenix_time::timer::timeout(
+                super::LIST_CHANGE_SETTLE * 10,
+                streams[0].stream.next(),
+            )
+            .await;
             assert!(
                 quiet.is_err(),
                 "a rolled-back write sent a list after {step:?}"
@@ -423,7 +425,7 @@ async fn run(steps: Vec<(Step, bool)>) {
         for (index, connected) in streams.iter_mut().enumerate() {
             while connected.latest != expected {
                 let snapshot =
-                    tokio::time::timeout(Duration::from_secs(3), connected.stream.next())
+                    phoenix_time::timer::timeout(Duration::from_secs(3), connected.stream.next())
                         .await
                         .unwrap_or_else(|_| {
                             panic!("stream {index} got no fresh list after {step:?}")

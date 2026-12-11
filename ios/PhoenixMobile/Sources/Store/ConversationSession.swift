@@ -143,6 +143,18 @@ final class ConversationSession {
         }
     }
 
+    #if DEBUG
+    /// UI tests: the cache as a session leaves it after a sync, without a server.
+    static func seedForUITesting(conversation: Conversation, messages: [Message]) {
+        DiskStore.saveVersioned(
+            Snapshot(
+                conversation: conversation, messages: messages,
+                lastSequenceId: messages.last?.sequence_id ?? 0,
+                transcriptGeneration: conversation.transcript_generation ?? 1, syncedAt: Date()),
+            name: "conv-\(conversation.id)", version: snapshotSchemaVersion)
+    }
+    #endif
+
     static func hasCachedSnapshot(conversationId: String) -> Bool {
         guard let snapshot = loadSnapshot(name: "conv-\(conversationId)")
         else { return false }

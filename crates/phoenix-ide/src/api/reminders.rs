@@ -5,7 +5,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::Utc;
 use phoenix_core::domain::reminder::{
     Reminder, ReminderId, ReminderNotification, ReminderRevision, ReminderTimestampUs,
 };
@@ -113,7 +112,7 @@ pub(super) async fn cancel(
     Json(request): Json<RevisionRequest>,
 ) -> Result<Response, AppError> {
     let id = transcript(&state, &id).await?;
-    let now = ReminderTimestampUs::parse(Utc::now().timestamp_micros())
+    let now = ReminderTimestampUs::parse(phoenix_time::utc_now().timestamp_micros())
         .map_err(|e| AppError::BadRequest(e.to_string()))?;
     Ok(change_response(
         crate::reminder_service::cancel(
@@ -134,7 +133,7 @@ pub(super) async fn reschedule(
     Json(request): Json<RescheduleRequest>,
 ) -> Result<Response, AppError> {
     let id = transcript(&state, &id).await?;
-    let now = Utc::now();
+    let now = phoenix_time::utc_now();
     let (due_at_us, timezone) = request.when.resolve(now).map_err(AppError::BadRequest)?;
     let input = RescheduleReminderInput {
         source_transcript_id: id,
@@ -186,7 +185,7 @@ pub(super) async fn due_feed(
         _ => return Err(AppError::BadRequest("Supply both cursor fields".into())),
     };
     let since = ReminderTimestampUs::parse(
-        (Utc::now() - chrono::Duration::days(1))
+        (phoenix_time::utc_now() - chrono::Duration::days(1))
             .timestamp_micros()
             .max(0),
     )
@@ -270,7 +269,7 @@ mod tests {
                 .await
                 .unwrap();
         }
-        let now = Utc::now().timestamp_micros();
+        let now = phoenix_time::utc_now().timestamp_micros();
         let reminder = state
             .db
             .create_reminder(&phoenix_db::CreateReminderInput {
@@ -347,7 +346,7 @@ mod tests {
             .create_conversation("resched-owner", "resched-owner", "/tmp", true, None, None)
             .await
             .unwrap();
-        let now = Utc::now().timestamp_micros();
+        let now = phoenix_time::utc_now().timestamp_micros();
         let reminder = state
             .db
             .create_reminder(&phoenix_db::CreateReminderInput {

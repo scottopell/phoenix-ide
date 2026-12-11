@@ -2234,7 +2234,7 @@ mod tests {
     #[allow(clippy::too_many_lines)]
     async fn router_lists_product_creation_recovery_rows() {
         let state = make_test_state().await;
-        let now = chrono::Utc::now();
+        let now = phoenix_time::utc_now();
 
         state
             .db
@@ -2463,7 +2463,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: chrono::Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         state
             .db
@@ -2474,7 +2474,7 @@ mod tests {
                 &ConvState::ContextExhausted {
                     summary: "persisted API handoff".to_string(),
                 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -4463,10 +4463,11 @@ mod tests {
                 .update_conversation_state("waiting", &next)
                 .await
                 .unwrap();
-            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
-                .await
-                .expect("a fresh list after the switch")
-                .unwrap();
+            let snapshot =
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(3), stream.next())
+                    .await
+                    .expect("a fresh list after the switch")
+                    .unwrap();
             assert_eq!(attention(&snapshot), expected);
             assert_eq!(
                 list_row_json(&snapshot, "waiting").unwrap()["presentation"]["presentation_mode"],
@@ -4494,7 +4495,7 @@ mod tests {
         );
         let row = |snapshot| list_row_json(&snapshot, "retrying-work").unwrap();
         assert_eq!(row(stream.next().await.unwrap())["work_in_flight"], false);
-        let started_at = chrono::Utc::now();
+        let started_at = phoenix_time::utc_now();
         let retry_at = started_at + chrono::Duration::seconds(30);
         for (phase, working) in [
             (ServerOverloadPhase::Waiting { retry_at }, false),
@@ -4516,10 +4517,11 @@ mod tests {
                 .update_conversation_state("retrying-work", &next)
                 .await
                 .unwrap();
-            let snapshot = tokio::time::timeout(std::time::Duration::from_secs(3), stream.next())
-                .await
-                .expect("a fresh list after retry state changed")
-                .unwrap();
+            let snapshot =
+                phoenix_time::timer::timeout(std::time::Duration::from_secs(3), stream.next())
+                    .await
+                    .expect("a fresh list after retry state changed")
+                    .unwrap();
             let row = row(snapshot);
             assert_eq!(row["presentation"]["presentation_mode"], "working");
             assert_eq!(row["work_in_flight"], working);
@@ -4588,7 +4590,7 @@ mod tests {
         );
         assert_eq!(read_state(&joined.next().await.unwrap()), "unread");
         mark("read").await;
-        let next = tokio::time::timeout(std::time::Duration::from_secs(3), joined.next())
+        let next = phoenix_time::timer::timeout(std::time::Duration::from_secs(3), joined.next())
             .await
             .expect("the revert reaches the stream that joined")
             .unwrap();

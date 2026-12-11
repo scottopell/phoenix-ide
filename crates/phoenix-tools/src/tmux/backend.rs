@@ -9,7 +9,7 @@ use std::process::{Output, Stdio};
 use std::time::Duration;
 
 use async_trait::async_trait;
-use tokio::time::Instant;
+use phoenix_time::timer::Instant;
 
 use phoenix_core::process_identity::{
     current_process_identity, process_identity_matches, ProcessIdentity,
@@ -445,7 +445,7 @@ impl TmuxBackend for SystemTmuxBackend {
         ];
         full_args.extend(args.iter().cloned());
 
-        tokio::time::timeout(TMUX_RUN_SUBPROCESS_TIMEOUT, async move {
+        phoenix_time::timer::timeout(TMUX_RUN_SUBPROCESS_TIMEOUT, async move {
             let mut command = tokio::process::Command::new("tmux");
             command
                 .args(&full_args)
@@ -500,7 +500,10 @@ fn process_is_zombie(_pid: u32) -> bool {
 }
 
 #[cfg(target_os = "linux")]
-fn wait_process_exit(expected: ProcessIdentity, deadline: std::time::Instant) -> ExactProcessState {
+fn wait_process_exit(
+    expected: ProcessIdentity,
+    deadline: phoenix_time::Instant,
+) -> ExactProcessState {
     let Ok(pid) = libc::pid_t::try_from(expected.pid) else {
         return ExactProcessState::Unproven;
     };
@@ -516,7 +519,7 @@ fn wait_process_exit(expected: ProcessIdentity, deadline: std::time::Instant) ->
         events: libc::POLLIN,
         revents: 0,
     };
-    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    let timeout = deadline.saturating_duration_since(phoenix_time::Instant::now());
     let millis =
         libc::c_int::try_from(timeout.as_millis().min(i32::MAX as u128)).unwrap_or(i32::MAX);
     let ready = unsafe { libc::poll(std::ptr::addr_of_mut!(poll_fd), 1, millis) };
@@ -529,7 +532,10 @@ fn wait_process_exit(expected: ProcessIdentity, deadline: std::time::Instant) ->
 }
 
 #[cfg(target_os = "macos")]
-fn wait_process_exit(expected: ProcessIdentity, deadline: std::time::Instant) -> ExactProcessState {
+fn wait_process_exit(
+    expected: ProcessIdentity,
+    deadline: phoenix_time::Instant,
+) -> ExactProcessState {
     let queue = unsafe { libc::kqueue() };
     if queue < 0 {
         return ExactProcessState::Unproven;
@@ -542,7 +548,7 @@ fn wait_process_exit(expected: ProcessIdentity, deadline: std::time::Instant) ->
         data: 0,
         udata: std::ptr::null_mut(),
     };
-    let timeout = deadline.saturating_duration_since(std::time::Instant::now());
+    let timeout = deadline.saturating_duration_since(phoenix_time::Instant::now());
     let deadline = libc::timespec {
         tv_sec: timeout.as_secs().min(i64::MAX as u64).cast_signed(),
         tv_nsec: i64::from(timeout.subsec_nanos()),
@@ -568,18 +574,18 @@ fn wait_process_exit(expected: ProcessIdentity, deadline: std::time::Instant) ->
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn wait_process_exit(
     expected: ProcessIdentity,
-    _deadline: std::time::Instant,
+    _deadline: phoenix_time::Instant,
 ) -> ExactProcessState {
     exact_process_state(expected)
 }
 
 async fn exact_process_exit_until(
     expected: ProcessIdentity,
-    expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
 ) -> ExactProcessState {
-    let remaining = expires.saturating_duration_since(tokio::time::Instant::now());
-    let deadline = std::time::Instant::now() + remaining;
-    match tokio::time::timeout_at(
+    let remaining = expires.saturating_duration_since(phoenix_time::timer::Instant::now());
+    let deadline = phoenix_time::Instant::now() + remaining;
+    match phoenix_time::timer::timeout_at(
         expires,
         tokio::task::spawn_blocking(move || wait_process_exit(expected, deadline)),
     )
@@ -715,7 +721,7 @@ async fn kill_server_if_condition(
 async fn exact_server_process_identity_until(
     socket_path: &Path,
     expected_token: &str,
-    expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
 ) -> Option<ProcessIdentity> {
     let mut command = tokio::process::Command::new("tmux");
     command
@@ -745,7 +751,7 @@ async fn exact_server_process_identity_until(
 async fn tmux_global_env_output(
     socket_path: &Path,
     var: &str,
-    expires: Option<tokio::time::Instant>,
+    expires: Option<phoenix_time::timer::Instant>,
 ) -> std::io::Result<Option<Output>> {
     let mut command = tokio::process::Command::new("tmux");
     command
@@ -877,7 +883,7 @@ async fn wait_for_spawned_pane(socket_path: &Path, config_path: &Path) -> Result
             String::from_utf8_lossy(&panes.stderr).trim()
         );
         if attempt + 1 < PANE_READY_MAX_ATTEMPTS {
-            tokio::time::sleep(PANE_READY_POLL_INTERVAL).await;
+            phoenix_time::timer::sleep(PANE_READY_POLL_INTERVAL).await;
         }
     }
     Err(TmuxError::SpawnFailed {
@@ -907,7 +913,7 @@ mod tests {
             .kill_server_if_process(socket, config, "inherited-token", process, expires)
             .await;
         assert!(matches!(outcome, TokenBoundKill::Failed { .. }));
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         assert_eq!(
             backend
                 .kill_server_if_process(socket, config, "inherited-token", process, expires)

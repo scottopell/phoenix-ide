@@ -108,7 +108,7 @@ pub(crate) async fn sample_process_observations(
         expected_identities,
         &observed_process_identities(&sys, &pids),
     );
-    tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
+    phoenix_time::timer::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
     sys.refresh_processes(ProcessesToUpdate::Some(&sys_pids), true);
 
     let stable_identities = retain_matching_process_identities(
@@ -432,7 +432,7 @@ async fn group_cpu_percent(pids: &[u32]) -> Option<f32> {
 
     let mut sys = System::new();
     sys.refresh_processes(ProcessesToUpdate::Some(&sys_pids), true);
-    tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
+    phoenix_time::timer::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
     sys.refresh_processes(ProcessesToUpdate::Some(&sys_pids), true);
 
     let mut total = 0.0_f32;

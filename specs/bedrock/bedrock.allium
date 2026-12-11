@@ -2325,6 +2325,13 @@ rule ContinuationFailureBecomesRecoverable {
     ensures: conversation.continuation_error_message = error
     ensures: conversation.continuation_error_class = error_class
     ensures: ContinuationRetryOffered(conversation, operation_id)
+
+    @guidance
+        -- A measured provider input overflow permits one smaller submission
+        -- within the generation attempt. Replan the optional suffix of the
+        -- frozen input while keeping required input and full output reserve.
+        -- If a smaller submission cannot be made or it also exceeds provider
+        -- capacity, publish the recoverable capacity conflict for this operation.
 }
 
 -- REQ-BED-020: request fitting protects the full proven accepted opening

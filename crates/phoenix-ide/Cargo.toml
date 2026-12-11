@@ -9,6 +9,7 @@ default = []
 datadog-tracing = ["dep:datadog-opentelemetry"]
 
 [dependencies]
+phoenix-time = { workspace = true }
 # Shared domain vocabulary (acyclic base crate)
 phoenix-core = { workspace = true }
 
@@ -158,6 +159,7 @@ which = { workspace = true }
 ts-rs = { workspace = true, features = ["serde-compat", "chrono-impl"] }
 
 [dev-dependencies]
+phoenix-time = { workspace = true, features = ["test-support"] }
 # Browser managers in tests use private state, never the real Phoenix home.
 phoenix-browser = { workspace = true, features = ["test-support"] }
 # Re-declared with test-support so phoenix-core's #[cfg(test)] domain

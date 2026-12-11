@@ -1,5 +1,4 @@
 use super::{Database, DbError, DbResult};
-use chrono::Utc;
 use phoenix_core::work_scope::{
     AuthorityKind, EnvironmentContext, WorkScopeEnvironmentRecord, WorkScopeId,
 };
@@ -114,7 +113,7 @@ impl Database {
             EnvironmentContext::CoordinatorHome {
                 cwd: cwd.to_string(),
             },
-            &Utc::now().to_rfc3339(),
+            &phoenix_time::utc_now().to_rfc3339(),
         )
         .await?;
         let record = Self::coordinator_work_scope_tx(&mut tx)
@@ -376,9 +375,10 @@ mod tests {
             .execute(&mut *writer)
             .await
             .unwrap();
-        let found = tokio::time::timeout(std::time::Duration::from_secs(2), coordinator(&db))
-            .await
-            .expect("lookup waited for the write lock");
+        let found =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(2), coordinator(&db))
+                .await
+                .expect("lookup waited for the write lock");
         assert_eq!(found.id, created.id);
         writer.rollback().await.unwrap();
         db.pool().close().await;

@@ -629,7 +629,7 @@ impl WriterProbe for HostWriterProbe {
     fn positive_writers(&self, path: &Path) -> Vec<WriterEvidence> {
         use super::writer_scan::{CloseWriterObservation, ExternalWriterEvidence};
 
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let deadline = phoenix_time::Instant::now() + std::time::Duration::from_secs(30);
         match super::writer_scan::quarantine_has_external_writer_until(path, deadline) {
             Ok(ExternalWriterEvidence::Observed(CloseWriterObservation::Authority {
                 process,

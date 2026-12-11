@@ -1344,7 +1344,7 @@ fn parse_git_repository_id(value: String) -> DbResult<GitRepositoryId> {
 mod tests {
     use super::*;
     use crate::{run_pending_migrations, ConvMode, Database};
-    use chrono::Utc;
+
     use phoenix_core::llm_language::LlmLanguage;
     use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext};
 
@@ -1783,7 +1783,7 @@ mod tests {
     }
 
     async fn insert_project(db: &Database, id: &str) {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         sqlx::query(
             "INSERT INTO projects (id, canonical_path, main_ref, created_at)
              VALUES (?1, ?2, 'main', ?3)",
@@ -1806,7 +1806,7 @@ mod tests {
 
     async fn insert_scope(db: &Database, raw: &str) -> WorkScopeId {
         let scope = WorkScopeId::parse(raw).unwrap();
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let mut tx = db.pool().begin().await.unwrap();
         Database::insert_work_scope_tx(
             &mut tx,
@@ -1905,7 +1905,7 @@ mod tests {
              ) VALUES (?1, 'common_dir', 'present', '/tmp/common', ?2)",
         )
         .bind(repository_id)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(db.pool())
         .await
         .unwrap();
@@ -1918,7 +1918,7 @@ mod tests {
              ) VALUES (?1, 1, 'resolved', 'main', 'user_selected', ?2)",
         )
         .bind(repository_id)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(db.pool())
         .await
         .unwrap();

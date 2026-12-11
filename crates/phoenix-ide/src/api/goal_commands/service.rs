@@ -378,7 +378,7 @@ impl GoalCommandService {
                 reference,
                 host_gate_busy,
                 || {
-                    GoalTimestampUs::parse(chrono::Utc::now().timestamp_micros())
+                    GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros())
                         .map_err(phoenix_db::conversation_goals::GoalDbError::from)
                 },
                 || {
@@ -559,7 +559,7 @@ impl GoalCommandService {
             .map_err(crate::api::product_conversations::db_to_app)?
             .latest_transcript_row_id;
         let clock = || {
-            GoalTimestampUs::parse(chrono::Utc::now().timestamp_micros())
+            GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros())
                 .map_err(phoenix_db::conversation_goals::GoalDbError::from)
         };
         let lost = || {
@@ -751,7 +751,7 @@ impl GoalCommandService {
             return Ok(receipt);
         }
         let clock = || {
-            GoalTimestampUs::parse(chrono::Utc::now().timestamp_micros())
+            GoalTimestampUs::parse(phoenix_time::utc_now().timestamp_micros())
                 .map_err(phoenix_db::conversation_goals::GoalDbError::from)
         };
         let Some(_product_guard) = self

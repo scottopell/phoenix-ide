@@ -1,5 +1,5 @@
+use phoenix_time::{Duration, SystemTime};
 use reqwest::header::HeaderMap;
-use std::time::{Duration, SystemTime};
 
 const MAX_AUTOMATIC_RETRY_AFTER: Duration = Duration::from_secs(30);
 

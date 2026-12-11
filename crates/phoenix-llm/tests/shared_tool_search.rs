@@ -74,7 +74,7 @@ async fn complete(service: &dyn LlmService, request: &LlmRequest, streaming: boo
     if streaming {
         let (tx, mut rx) = tokio::sync::mpsc::channel(128);
         let drain = tokio::spawn(async move {
-            while tokio::time::timeout(std::time::Duration::from_secs(660), rx.recv())
+            while phoenix_time::timer::timeout(std::time::Duration::from_secs(660), rx.recv())
                 .await
                 .expect("live shared search stream closes within its request deadline")
                 .is_some()
@@ -248,7 +248,7 @@ async fn configured_shared_search_roundtrips() {
             let model = model.clone();
             cases.spawn(async move {
                 println!("{model}: streaming={streaming} shared search starting");
-                tokio::time::timeout(
+                phoenix_time::timer::timeout(
                     Duration::from_secs(180),
                     qualify(service, effort, streaming, model.starts_with("google/")),
                 )

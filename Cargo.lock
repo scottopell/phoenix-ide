@@ -2911,6 +2911,7 @@ dependencies = [
  "futures",
  "libc",
  "phoenix-core",
+ "phoenix-time",
  "serde",
  "serde_json",
  "sha2 0.11.0",
@@ -2932,6 +2933,7 @@ dependencies = [
  "idna_adapter",
  "libc",
  "nono",
+ "phoenix-time",
  "phoenix-tls",
  "proptest",
  "rcgen",
@@ -2963,6 +2965,7 @@ dependencies = [
  "phoenix-core",
  "phoenix-state-machine",
  "phoenix-svg",
+ "phoenix-time",
  "phoenix-tls",
  "phoenix-workflow",
  "rand 0.10.1",
@@ -3004,6 +3007,7 @@ dependencies = [
  "libc",
  "phoenix-agents",
  "phoenix-core",
+ "phoenix-time",
  "proptest",
  "rand 0.10.1",
  "reqwest",
@@ -3025,6 +3029,7 @@ dependencies = [
 name = "phoenix-markdown"
 version = "0.1.0"
 dependencies = [
+ "phoenix-time",
  "proptest",
  "pulldown-cmark",
  "serde",
@@ -3050,6 +3055,7 @@ dependencies = [
  "futures",
  "httpdate",
  "phoenix-core",
+ "phoenix-time",
  "proptest",
  "reqwest",
  "rustls",
@@ -3081,6 +3087,7 @@ dependencies = [
  "chrono",
  "phoenix-bash-display",
  "phoenix-core",
+ "phoenix-time",
  "proptest",
  "rand 0.10.1",
  "serde_json",
@@ -3109,6 +3116,7 @@ dependencies = [
  "libc",
  "nix 0.31.3",
  "phoenix-core",
+ "phoenix-time",
  "proptest",
  "tokio",
  "tracing",
@@ -3117,9 +3125,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "phoenix-time"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "libc",
+ "time",
+ "tokio",
+]
+
+[[package]]
 name = "phoenix-tls"
 version = "0.1.0"
 dependencies = [
+ "phoenix-time",
  "rcgen",
  "tempfile",
  "time",
@@ -3151,6 +3170,7 @@ dependencies = [
  "phoenix-skills",
  "phoenix-svg",
  "phoenix-terminal",
+ "phoenix-time",
  "proptest",
  "regex",
  "serde",
@@ -3213,6 +3233,7 @@ dependencies = [
  "phoenix-state-machine",
  "phoenix-svg",
  "phoenix-terminal",
+ "phoenix-time",
  "phoenix-tls",
  "phoenix-tools",
  "phoenix-workflow",

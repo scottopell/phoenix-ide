@@ -12,7 +12,6 @@ use axum::{
     response::{IntoResponse, Response},
     Json,
 };
-use chrono::Utc;
 use futures::StreamExt;
 use phoenix_core::domain::{
     federation_subscription::{
@@ -230,7 +229,7 @@ async fn apply_event_operation(
     profile: EventProfile,
 ) -> Result<SubscriptionV2Result, phoenix_db::DbError> {
     let product = &reference.product_conversation_id;
-    let now = Utc::now().timestamp_micros();
+    let now = phoenix_time::utc_now().timestamp_micros();
     match operation {
         SubscriptionV2Operation::Create => state
             .db
@@ -1309,7 +1308,7 @@ impl SubscriptionSync {
                 sync_pass_inner(&runtime).await;
             })
         });
-        match tokio::time::timeout(SYNC_PASS_BUDGET, pending).await {
+        match phoenix_time::timer::timeout(SYNC_PASS_BUDGET, pending).await {
             Ok(result) => {
                 self.pending = None;
                 if let Err(error) = result {

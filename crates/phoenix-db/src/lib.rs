@@ -609,7 +609,7 @@ pub(crate) async fn persist_continuation_start_tx(
     .bind(target_json)
     .bind(conv_state_kind(target_state))
     .bind(state_updated_at.to_rfc3339())
-    .bind(Utc::now().to_rfc3339())
+    .bind(phoenix_time::utc_now().to_rfc3339())
     .bind(conversation_id)
     .bind(persisted_json)
     .execute(&mut **tx)
@@ -692,7 +692,7 @@ pub(crate) async fn commit_continuation_tx(
     .bind(completed_json)
     .bind(conv_state_kind(completed_state))
     .bind(state_updated_at.to_rfc3339())
-    .bind(Utc::now().to_rfc3339())
+    .bind(phoenix_time::utc_now().to_rfc3339())
     .bind(conversation_id)
     .bind(persisted_json)
     .execute(&mut **tx)
@@ -816,7 +816,7 @@ pub(crate) async fn reconcile_legacy_half_committed_continuation_tx(
     .bind(target_json)
     .bind(conv_state_kind(&target))
     .bind(state_updated_at.to_rfc3339())
-    .bind(Utc::now().to_rfc3339())
+    .bind(phoenix_time::utc_now().to_rfc3339())
     .bind(conversation_id)
     .bind(persisted_json)
     .execute(&mut **tx)
@@ -973,17 +973,55 @@ pub struct McpOAuthRegistrationRow {
     pub redirect_uri: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpOAuthLoopbackRegistrationRow {
+    pub id: i64,
+    pub auth_server: String,
+    pub redirect_uri: String,
+    pub client_id: String,
+    pub client_secret: Option<String>,
+    pub token_endpoint_auth_method: String,
+}
+
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistrationRow {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            id: row.try_get("id")?,
+            auth_server: row.try_get("auth_server")?,
+            redirect_uri: row.try_get("redirect_uri")?,
+            client_id: row.try_get("client_id")?,
+            client_secret: row.try_get("client_secret")?,
+            token_endpoint_auth_method: row.try_get("token_endpoint_auth_method")?,
+        })
+    }
+}
+
 /// One `mcp_oauth_tokens` row: the OAuth token for an MCP server,
 /// audience-bound to `resource_uri` (REQ-MCP-012). `scopes` is the
 /// space-separated granted scope set; `expires_at` is unix seconds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct McpOAuthTokenRow {
     pub server_name: String,
+    pub loopback_registration_id: Option<i64>,
     pub resource_uri: String,
     pub scopes: String,
     pub access_token: String,
     pub refresh_token: Option<String>,
     pub expires_at: i64,
+}
+
+impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
+        Ok(Self {
+            server_name: row.try_get("server_name")?,
+            loopback_registration_id: row.try_get("loopback_registration_id")?,
+            resource_uri: row.try_get("resource_uri")?,
+            scopes: row.try_get("scopes")?,
+            access_token: row.try_get("access_token")?,
+            refresh_token: row.try_get("refresh_token")?,
+            expires_at: row.try_get("expires_at")?,
+        })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2624,7 +2662,7 @@ impl Database {
             }
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let result = sqlx::query(
             "UPDATE work_scopes
              SET lifecycle = 'retired', retired_at = ?1, retired_reason = ?2, updated_at = ?1
@@ -2645,7 +2683,7 @@ impl Database {
         &self,
         scope: &phoenix_core::work_scope::WorkScopeId,
     ) -> DbResult<phoenix_core::work_scope::WorkScopeId> {
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query(
             "INSERT INTO work_scopes (id, authority_kind, lifecycle, created_at, updated_at)
              VALUES (?1, 'restricted_explore', 'active', ?2, ?2)
@@ -2666,7 +2704,7 @@ impl Database {
         observations: &[WorkScopePrObservation],
     ) -> DbResult<phoenix_core::work_scope::WorkScopeId> {
         let work_scope_id = self.ensure_work_scope_id(scope).await?;
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
         for pr in observations {
             crate::list_write::query(
@@ -2862,7 +2900,7 @@ impl Database {
         observed: &WorkScopeObservedBranchUpsert,
     ) -> DbResult<phoenix_core::work_scope::WorkScopeId> {
         let work_scope_id = self.ensure_work_scope_id(scope).await?;
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query(
             "INSERT INTO work_scope_observed_branches (
                 work_scope_id, repository_identity, branch_name, first_observed_head_oid,
@@ -2947,7 +2985,7 @@ impl Database {
         pr: &phoenix_core::domain::active_pr_selection::ActivePrIdentity,
     ) -> DbResult<phoenix_core::domain::active_pr_selection::ActivePrSelectionState> {
         let work_scope_id = self.ensure_work_scope_id(scope).await?;
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
         sqlx::query(
             "SELECT 1
@@ -3255,7 +3293,7 @@ impl Database {
         let next_generation = persisted
             .as_ref()
             .map_or(1, |row| row.inference_generation + 1);
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let write = sqlx::query(
             "INSERT INTO work_scope_active_pr_selection (
                 work_scope_id, repo_owner, repo_name, pr_number, provenance,
@@ -4086,6 +4124,73 @@ impl Database {
         Ok(())
     }
 
+    /// Look up a dynamically registered client for an explicit loopback URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the read fails.
+    pub async fn get_mcp_oauth_loopback_registration(
+        &self,
+        auth_server: &str,
+        redirect_uri: &str,
+    ) -> DbResult<Option<McpOAuthLoopbackRegistrationRow>> {
+        Ok(sqlx::query_as(
+            "SELECT id, auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method
+             FROM mcp_oauth_loopback_registrations WHERE auth_server = ?1 AND redirect_uri = ?2",
+        )
+        .bind(auth_server)
+        .bind(redirect_uri)
+        .fetch_optional(&self.pool)
+        .await?)
+    }
+
+    /// Load the exact loopback client used by a persisted OAuth grant.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the registration is missing or the read fails.
+    pub async fn get_mcp_oauth_loopback_registration_by_id(
+        &self,
+        id: i64,
+    ) -> DbResult<McpOAuthLoopbackRegistrationRow> {
+        Ok(sqlx::query_as(
+            "SELECT id, auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method
+             FROM mcp_oauth_loopback_registrations WHERE id = ?1",
+        )
+        .bind(id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
+    /// Keep the first loopback registration for an issuer and callback URI.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error if the insert or subsequent read fails.
+    pub async fn retain_mcp_oauth_loopback_registration(
+        &self,
+        registration: &McpOAuthRegistrationRow,
+    ) -> DbResult<McpOAuthLoopbackRegistrationRow> {
+        let redirect_uri = registration.redirect_uri.as_deref().ok_or_else(|| {
+            sqlx::Error::Protocol("OAuth loopback registration needs a callback URI".into())
+        })?;
+        sqlx::query(
+            "INSERT INTO mcp_oauth_loopback_registrations
+             (auth_server, redirect_uri, client_id, client_secret, token_endpoint_auth_method)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT (auth_server, redirect_uri) DO NOTHING",
+        )
+        .bind(&registration.auth_server)
+        .bind(redirect_uri)
+        .bind(&registration.client_id)
+        .bind(&registration.client_secret)
+        .bind(&registration.token_endpoint_auth_method)
+        .execute(&self.pool)
+        .await?;
+        self.get_mcp_oauth_loopback_registration(&registration.auth_server, redirect_uri)
+            .await?
+            .ok_or_else(|| sqlx::Error::RowNotFound.into())
+    }
+
     /// Fetch the persisted OAuth token for an MCP server, if one exists.
     ///
     /// # Errors
@@ -4095,23 +4200,13 @@ impl Database {
         &self,
         server_name: &str,
     ) -> DbResult<Option<McpOAuthTokenRow>> {
-        let row: Option<(String, String, String, Option<String>, i64)> = sqlx::query_as(
-            "SELECT resource_uri, scopes, access_token, refresh_token, expires_at \
-             FROM mcp_oauth_tokens WHERE server_name = ?1",
+        Ok(sqlx::query_as(
+            "SELECT server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
+                    loopback_registration_id FROM mcp_oauth_tokens WHERE server_name = ?1",
         )
         .bind(server_name)
         .fetch_optional(&self.pool)
-        .await?;
-        Ok(row.map(
-            |(resource_uri, scopes, access_token, refresh_token, expires_at)| McpOAuthTokenRow {
-                server_name: server_name.to_string(),
-                resource_uri,
-                scopes,
-                access_token,
-                refresh_token,
-                expires_at,
-            },
-        ))
+        .await?)
     }
 
     /// Insert or replace the OAuth token for an MCP server. The primary key on
@@ -4123,8 +4218,8 @@ impl Database {
     pub async fn upsert_mcp_oauth_token(&self, token: &McpOAuthTokenRow) -> DbResult<()> {
         sqlx::query(
             "INSERT OR REPLACE INTO mcp_oauth_tokens \
-             (server_name, resource_uri, scopes, access_token, refresh_token, expires_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (server_name, resource_uri, scopes, access_token, refresh_token, expires_at, loopback_registration_id) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4132,6 +4227,7 @@ impl Database {
         .bind(&token.access_token)
         .bind(&token.refresh_token)
         .bind(token.expires_at)
+        .bind(token.loopback_registration_id)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -4225,7 +4321,7 @@ impl Database {
 
         let id = uuid::Uuid::new_v4().to_string();
         let token = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
 
         sqlx::query(
             "INSERT INTO share_tokens (id, conversation_id, token, created_at) VALUES (?1, ?2, ?3, ?4)",
@@ -4309,7 +4405,7 @@ impl Database {
         password_fingerprint: &str,
         ttl: chrono::Duration,
     ) -> DbResult<()> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let expires_at = now + ttl;
         sqlx::query(
             "INSERT INTO auth_sessions (token, password_fingerprint, created_at, expires_at) \
@@ -4338,7 +4434,7 @@ impl Database {
         token: &str,
         password_fingerprint: &str,
     ) -> DbResult<bool> {
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let row: Option<(i64,)> = sqlx::query_as(
             "SELECT 1 FROM auth_sessions \
              WHERE token = ?1 AND password_fingerprint = ?2 AND expires_at > ?3",
@@ -4358,7 +4454,7 @@ impl Database {
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn delete_expired_auth_sessions(&self) -> DbResult<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query("DELETE FROM auth_sessions WHERE expires_at <= ?1")
             .bind(now)
             .execute(&self.pool)
@@ -4399,7 +4495,7 @@ impl Database {
         // detached HEAD with no remote), and startup reconciliation corrects it
         // later if the repo becomes resolvable.
         let id = uuid::Uuid::new_v4().to_string();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let main_ref =
             phoenix_core::git::resolve_default_branch(std::path::Path::new(canonical_path))
                 .unwrap_or_else(|| "main".to_string());
@@ -4626,7 +4722,7 @@ impl Database {
                 (Some(execution.connection), Some(execution))
             }
         };
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let idle_state = serde_json::to_string(&ConvState::Idle).unwrap();
         let cm = conv_mode_columns(conv_mode);
         let now_str = now.to_rfc3339();
@@ -4915,7 +5011,7 @@ impl Database {
             .bind(product_conversation_id.as_str())
             .execute(&mut *tx)
             .await?;
-            let now = Utc::now().to_rfc3339();
+            let now = phoenix_time::utc_now().to_rfc3339();
             let idle = serde_json::to_string(&ConvState::Idle)
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
             crate::list_write::query(
@@ -5560,7 +5656,7 @@ impl Database {
         &self,
         job: &InsertConversationCreationJob,
     ) -> DbResult<ConversationCreationJob> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let now_str = now.to_rfc3339();
         let intent_json = serde_json::to_string(&job.intent)
             .map_err(|e| DbError::Serialization(e.to_string()))?;
@@ -5610,7 +5706,7 @@ impl Database {
         llm_language: phoenix_core::llm_language::LlmLanguage,
         job: &InsertConversationCreationJob,
     ) -> DbResult<Conversation> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let creation_state = ConvState::Provisioning {
             job_id: job.id.clone(),
             phase: ConversationCreationPhase::Accepted,
@@ -6883,7 +6979,7 @@ impl Database {
         state_updated_at: DateTime<Utc>,
     ) -> DbResult<CreationRuntimeMaterialization> {
         let cleared_intent = cleared_creation_intent_json();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let now_text = now.to_rfc3339();
         let state_updated_at = state_updated_at.to_rfc3339();
         let state_json = serde_json::to_string(state)
@@ -6989,7 +7085,7 @@ impl Database {
         state_updated_at: DateTime<Utc>,
     ) -> DbResult<CreationCasOutcome> {
         let cleared_intent = cleared_creation_intent_json();
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let state_updated_at = state_updated_at.to_rfc3339();
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
@@ -7402,7 +7498,7 @@ impl Database {
         .bind(&admission.predecessor_conversation_id)
         .bind(admission.first_message_id.as_str())
         .bind(&admission.summary_message_id)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .fetch_optional(&self.pool)
         .await?;
         phase
@@ -7466,7 +7562,7 @@ impl Database {
                END))
              ORDER BY admitted_at_unix_micros, predecessor_conversation_id",
         )
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .fetch_all(&self.pool)
         .await?;
         let mut admissions = Vec::with_capacity(predecessors.len());
@@ -7506,7 +7602,7 @@ impl Database {
         )
         .bind(predecessor_conversation_id)
         .bind(phase.as_str())
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&self.pool)
         .await?;
         if updated.rows_affected() == 0 {
@@ -7533,7 +7629,7 @@ impl Database {
                AND phase NOT IN ('message_settled', 'superseded', 'failed')",
         )
         .bind(predecessor_conversation_id)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&self.pool)
         .await?;
         if updated.rows_affected() == 0 {
@@ -7595,7 +7691,7 @@ impl Database {
             )
             .bind(&admission.predecessor_conversation_id)
             .bind(phase.as_str())
-            .bind(Utc::now().timestamp_micros())
+            .bind(phoenix_time::utc_now().timestamp_micros())
             .execute(&mut *tx)
             .await?;
             tx.commit().await?;
@@ -7622,7 +7718,7 @@ impl Database {
             AutomaticContinuationAdmission::MAX_NO_PROGRESS_ATTEMPTS,
         ))
         .bind(error)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .fetch_optional(&mut *tx)
         .await?;
         let Some(attempts) = attempts else {
@@ -7675,7 +7771,7 @@ impl Database {
             AutomaticContinuationAdmission::MAX_NO_PROGRESS_ATTEMPTS,
         ))
         .bind(error)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .fetch_optional(&self.pool)
         .await?;
         let Some(attempts) = attempts else {
@@ -7731,7 +7827,7 @@ impl Database {
         )
         .bind(predecessor_conversation_id)
         .bind(resume_phase.as_str())
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&self.pool)
         .await?;
         if updated.rows_affected() == 0 {
@@ -7785,7 +7881,7 @@ impl Database {
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn update_conversation_state(&self, id: &str, state: &ConvState) -> DbResult<()> {
-        self.update_conversation_state_at(id, state, Utc::now())
+        self.update_conversation_state_at(id, state, phoenix_time::utc_now())
             .await
     }
 
@@ -7841,7 +7937,7 @@ impl Database {
         id: &str,
         queue: &[phoenix_core::domain::sm_event::SteerEntry],
     ) -> DbResult<()> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let staged: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM product_creation_jobs creation
@@ -8074,7 +8170,7 @@ impl Database {
         .await?;
         insert_steering_entry_tx(tx, id, ordinal, entry).await?;
         crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
-            .bind(Utc::now().to_rfc3339())
+            .bind(phoenix_time::utc_now().to_rfc3339())
             .bind(id)
             .execute(&mut **tx)
             .await?;
@@ -8340,7 +8436,7 @@ impl Database {
                 .map_err(|error| DbError::Serialization(error.to_string()))?,
         )
         .bind(conv_state_kind(state))
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .bind(conversation_id)
         .bind(source_message_id)
         .execute(&mut *tx)
@@ -8454,7 +8550,7 @@ impl Database {
     ///
     /// Returns a database error if the delete transaction cannot be committed.
     pub async fn remove_steering_entry(&self, id: &str, message_id: &str) -> DbResult<bool> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin().await?;
         let removed = sqlx::query(
             "DELETE FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
@@ -8488,7 +8584,7 @@ impl Database {
         if message_ids.is_empty() {
             return Ok(());
         }
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin().await?;
         for message_id in message_ids {
             sqlx::query(
@@ -8533,7 +8629,7 @@ impl Database {
 
         let state_json = serde_json::to_string(state)
             .map_err(|error| DbError::Serialization(error.to_string()))?;
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let mut tx = self.begin_settlement_write().await?;
         let mut statuses = Vec::with_capacity(messages.len());
         require_product_conversation_admission_tx(&mut tx, id).await?;
@@ -8827,7 +8923,7 @@ impl Database {
         mode: &ConvMode,
         new_cwd: Option<&str>,
     ) -> DbResult<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let cm = conv_mode_columns(mode);
         let mut tx = self.pool.begin().await?;
         Self::reject_coordinator_conversation_mutation_conn(&mut tx, id).await?;
@@ -9008,7 +9104,7 @@ impl Database {
                  proceeding but this violates the cwd contract (task 13012)"
             );
         }
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let mut tx = self.pool.begin().await?;
         Self::reject_coordinator_conversation_mutation_conn(&mut tx, id).await?;
         let result = sqlx::query(
@@ -9207,7 +9303,7 @@ impl Database {
                 ))
             })
             .transpose()?;
-        let now_us = Utc::now().timestamp_micros();
+        let now_us = phoenix_time::utc_now().timestamp_micros();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let work_scope_id: Option<String> =
             sqlx::query_scalar("SELECT work_scope_id FROM conversations WHERE id = ?1")
@@ -9262,7 +9358,7 @@ impl Database {
         sqlx::query(
             "UPDATE work_scopes SET authority_kind = 'work', updated_at = ?1 WHERE id = ?2",
         )
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .bind(work_scope_id)
         .execute(&mut *tx)
         .await?;
@@ -9303,7 +9399,7 @@ impl Database {
             .bind(state_json)
             .bind(conv_state_kind(state))
             .bind(state_updated_at.to_rfc3339())
-            .bind(Utc::now().to_rfc3339())
+            .bind(phoenix_time::utc_now().to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
             .await?;
@@ -9583,7 +9679,7 @@ impl Database {
         let mut candidate_slug = format!("{root_slug}-{base_n}");
         let mut slug_offset: usize = 0;
 
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let now_str = now.to_rfc3339();
         let idle_state = serde_json::to_string(&ConvState::Idle).unwrap();
         let cm = conv_mode_columns(&parent.conv_mode);
@@ -10297,7 +10393,7 @@ impl Database {
                 .await?;
         if !replayed {
             crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
-                .bind(Utc::now().to_rfc3339())
+                .bind(phoenix_time::utc_now().to_rfc3339())
                 .bind(conversation_id)
                 .execute(&mut *tx)
                 .await?;
@@ -10448,7 +10544,7 @@ impl Database {
                 .insert(&mut tx, conversation_id, &assistant.message_id)
                 .await?;
             crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
-                .bind(Utc::now().to_rfc3339())
+                .bind(phoenix_time::utc_now().to_rfc3339())
                 .bind(conversation_id)
                 .execute(&mut *tx)
                 .await?;
@@ -10623,7 +10719,7 @@ impl Database {
             "UPDATE conversations\n             SET service_tier = ?1, updated_at = ?2\n             WHERE id = ?3\n               AND service_tier = ?4\n               AND ((model IS NULL AND ?5 IS NULL) OR model = ?5)",
         )
         .bind(service_tier.as_wire_name())
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .bind(id)
         .bind(expected_service_tier.as_wire_name())
         .bind(expected_model)
@@ -10687,7 +10783,7 @@ impl Database {
             }
         };
         sqlx::query("INSERT INTO continuation_handoff_candidates (id, conversation_id, operation_id, origin, candidate_text, created_at, ordinal, source_message_id, source_candidate_id, source_attempt, exhausted_state_updated_at) SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(MAX(ordinal) + 1, 0), ?7, ?8, ?9, ?10 FROM continuation_handoff_candidates WHERE conversation_id = ?2")
-            .bind(&candidate.id).bind(&candidate.conversation_id).bind(operation_id).bind(candidate.origin.as_str()).bind(&candidate.text).bind(Utc::now().to_rfc3339()).bind(message_id).bind(candidate_id).bind(attempt).bind(exhausted_revision).execute(&mut *tx).await?;
+            .bind(&candidate.id).bind(&candidate.conversation_id).bind(operation_id).bind(candidate.origin.as_str()).bind(&candidate.text).bind(phoenix_time::utc_now().to_rfc3339()).bind(message_id).bind(candidate_id).bind(attempt).bind(exhausted_revision).execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(())
     }
@@ -10808,7 +10904,7 @@ impl Database {
         connection: &str,
         continuation_replan: Option<&phoenix_core::domain::sm_state::ContinuationSummaryRequest>,
     ) -> DbResult<()> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(request) = continuation_replan {
             let next_state = ConvState::AwaitingContinuation {
@@ -10910,7 +11006,7 @@ impl Database {
             } else {
                 None
             };
-            let now = Utc::now().to_rfc3339();
+            let now = phoenix_time::utc_now().to_rfc3339();
             let result = crate::list_write::query(
                 "UPDATE conversations
                  SET name_revision = name_revision + CASE WHEN ?1 IS NOT NULL OR ?2 = 1 THEN 1 ELSE 0 END,
@@ -11010,7 +11106,7 @@ impl Database {
         }
         let name_changed = update.title.is_some() || update.slug.is_some();
         {
-            let now = Utc::now().to_rfc3339();
+            let now = phoenix_time::utc_now().to_rfc3339();
             let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
             crate::product_admission::require_product_conversation_admission_tx(&mut tx, id)
                 .await?;
@@ -11156,7 +11252,7 @@ impl Database {
                         .bind(binding.get::<String, _>("task_title"))
                         .bind(binding.get::<String, _>("approved_plan"))
                         .bind(binding.get::<String, _>("approved_task_file"))
-                        .bind(Utc::now().timestamp_micros())
+                        .bind(phoenix_time::utc_now().timestamp_micros())
                         .bind(id)
                         .execute(&mut *tx)
                         .await?;
@@ -11241,7 +11337,7 @@ impl Database {
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
     pub async fn set_legacy_conversation_archived(&self, id: &str) -> DbResult<()> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
 
         let result = crate::list_write::query(
             "UPDATE conversations SET archived = 1, updated_at = ?1 WHERE id = ?2",
@@ -11369,7 +11465,7 @@ impl Database {
               WHERE binding.source_conversation_id = ?1",
         )
         .bind(source_conversation_id)
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&mut *connection)
         .await?;
         sqlx::query(
@@ -11892,7 +11988,7 @@ impl Database {
     /// # Panics
     /// Panics only if the static `Idle` state cannot be serialized.
     pub async fn reset_all_to_idle_observed(&self, startup: &StartupObserver) -> DbResult<()> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let idle_state = serde_json::to_string(&ConvState::Idle).unwrap();
 
         // Materialize the assistant turn + completed tool results that an
@@ -13038,7 +13134,7 @@ impl Database {
     pub async fn establish_parent_reconcile_action(&self, conversation_id: &str) -> DbResult<()> {
         sqlx::query(ESTABLISH_PARENT_RECONCILE_ACTION_SQL)
             .bind(conversation_id)
-            .bind(Utc::now().to_rfc3339())
+            .bind(phoenix_time::utc_now().to_rfc3339())
             .execute(&self.pool)
             .await?;
         Ok(())
@@ -13170,7 +13266,7 @@ impl Database {
         &self,
         conversation_ids: &std::collections::HashSet<String>,
     ) -> DbResult<Vec<StartupParentReconciliation>> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let _ = self
             .materialize_in_flight_tool_rounds(&now, Some(conversation_ids))
             .await?;
@@ -13584,7 +13680,7 @@ impl Database {
         display_data: Option<&serde_json::Value>,
         usage_data: Option<&UsageData>,
     ) -> DbResult<Message> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let msg_type = content.message_type();
         let content_str = serde_json::to_string(&content.to_stored_json())
             .map_err(|error| DbError::Serialization(error.to_string()))?;
@@ -13698,7 +13794,7 @@ impl Database {
         usage_data: Option<&UsageData>,
         obligation: &workflow::DirectTurnTerminalObligationInput,
     ) -> DbResult<Message> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let msg_type = content.message_type();
         let content_str = serde_json::to_string(&content.to_stored_json()).unwrap();
         let display_str = display_data.map(|value| serde_json::to_string(value).unwrap());
@@ -13810,7 +13906,7 @@ impl Database {
         usage_data: Option<&UsageData>,
         origin: &phoenix_core::domain::db_schema::InputOrigin,
     ) -> DbResult<Message> {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let msg_type = content.message_type();
 
         let content_str = serde_json::to_string(&content.to_stored_json()).unwrap();
@@ -13884,10 +13980,10 @@ impl Database {
     }
 
     /// Like `add_message_with_seq`, but persists a caller-supplied
-    /// `created_at` instead of `Utc::now()`. Used by `persist_checkpoint`
+    /// `created_at` instead of `phoenix_time::utc_now()`. Used by `persist_checkpoint`
     /// to align the durable row's timestamp with the eager-broadcast
     /// timestamp atomically — a single INSERT, no transient
-    /// `Utc::now()` value visible to a concurrent reconnect.
+    /// `phoenix_time::utc_now()` value visible to a concurrent reconnect.
     ///
     /// # Errors
     ///
@@ -13931,11 +14027,11 @@ impl Database {
 
         // Mirror the `add_message_with_seq` side-effect: bump the
         // conversation's `updated_at` so list-ordering stays current.
-        // Use Utc::now() here (not the message's created_at) — the
+        // Use phoenix_time::utc_now() here (not the message's created_at) — the
         // conversation's "last activity" is wall-clock, not the message
         // timestamp the UI displays.
         crate::list_write::query("UPDATE conversations SET updated_at = ?1 WHERE id = ?2")
-            .bind(Utc::now().to_rfc3339())
+            .bind(phoenix_time::utc_now().to_rfc3339())
             .bind(conversation_id)
             .execute(&mut *tx)
             .await?;
@@ -14782,7 +14878,7 @@ impl Database {
         metrics: &LlmAttemptMetrics,
         access_plan: Option<&str>,
     ) -> DbResult<()> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = phoenix_time::utc_now().to_rfc3339();
         sqlx::query(
             "INSERT INTO llm_request_metrics (\
              capacity_plan_id, request_id, retry_attempt, conversation_id, root_conversation_id, provider, model, transport, total_duration_ms, \
@@ -14888,7 +14984,7 @@ impl Database {
         attempt: Option<&phoenix_core::domain::llm_types::UsageAttempt>,
         access_plan: Option<&str>,
     ) -> DbResult<()> {
-        let now_str = Utc::now().to_rfc3339();
+        let now_str = phoenix_time::utc_now().to_rfc3339();
         let first_byte_str = first_byte_at.map(|t| t.to_rfc3339());
         sqlx::query(
             "INSERT INTO turn_usage \
@@ -16790,7 +16886,7 @@ pub(crate) async fn write_conversation_state_tx(
     .bind(&state_json)
     .bind(conv_state_kind(state))
     .bind(state_updated_at.to_rfc3339())
-    .bind(Utc::now().to_rfc3339())
+    .bind(phoenix_time::utc_now().to_rfc3339())
     .bind(id)
     .execute(&mut **tx)
     .await?;
@@ -17218,7 +17314,8 @@ fn parse_message_type(s: &str) -> MessageType {
 }
 
 fn parse_datetime(s: &str) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s).map_or_else(|_| Utc::now(), |dt| dt.with_timezone(&Utc))
+    DateTime::parse_from_rfc3339(s)
+        .map_or_else(|_| phoenix_time::utc_now(), |dt| dt.with_timezone(&Utc))
 }
 
 pub(crate) const fn conv_state_kind(state: &ConvState) -> &'static str {
@@ -17354,7 +17451,7 @@ mod tests {
         )
         .bind(claimant.to_str().unwrap())
         .bind(stale_owner.to_str().unwrap())
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .bind(&released_fingerprint)
         .execute(db.pool())
         .await
@@ -17391,7 +17488,7 @@ mod tests {
         let worktree = temp.path().join("retired-worktree");
         std::fs::create_dir_all(&worktree).unwrap();
         std::fs::write(worktree.join(".git"), "gitdir: /tmp/replacement\n").unwrap();
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query(
             "INSERT INTO work_scopes (
                  id, authority_kind, lifecycle, environment_kind, cwd, worktree_path,
@@ -17454,7 +17551,7 @@ mod tests {
         db.claim_next_conversation_creation_cleanup(
             "cleanup-worker",
             "cleanup-token",
-            Utc::now(),
+            phoenix_time::utc_now(),
             chrono::Duration::minutes(1),
         )
         .await
@@ -17551,7 +17648,7 @@ mod tests {
                 "historical-wake",
                 "historical-observation",
                 &ConvState::LlmRequesting { attempt: 1 },
-                &Utc::now(),
+                &phoenix_time::utc_now(),
             )
             .await
             .unwrap());
@@ -17621,7 +17718,7 @@ mod tests {
     async fn creation_claim_has_one_winner_and_fences_late_results() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-claim", "conv-claim").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let first = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -17718,7 +17815,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker".into()),
@@ -17866,13 +17963,13 @@ mod tests {
         db.watch_product_conversation(&source.product_conversation_id)
             .await
             .unwrap();
-        db.update_conversation_state_at(&source.id, &ConvState::Idle, Utc::now())
+        db.update_conversation_state_at(&source.id, &ConvState::Idle, phoenix_time::utc_now())
             .await
             .unwrap();
         let events = db.pending_coordinator_watch_events(16).await.unwrap();
         assert_eq!(events.len(), 1);
         assert_eq!(events[0].source_occurrence_kind, "creation");
-        db.update_conversation_state_at(&source.id, &ConvState::Idle, Utc::now())
+        db.update_conversation_state_at(&source.id, &ConvState::Idle, phoenix_time::utc_now())
             .await
             .unwrap();
         assert_eq!(
@@ -18158,7 +18255,7 @@ mod tests {
     async fn creation_stage_checkpoint_rejects_stale_generation() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-stage", "conv-stage").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let first = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -18232,7 +18329,7 @@ mod tests {
     async fn failed_creation_reconciles_resources_without_deleting_record() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-failed-cleanup", "conv-failed-cleanup").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -18308,7 +18405,7 @@ mod tests {
         let cleanup = claim_test_cleanup(&db).await;
         assert_eq!(cleanup.status, "failed");
         assert_eq!(
-            db.release_creation_resource(&cleanup, "reservation-failed", Utc::now())
+            db.release_creation_resource(&cleanup, "reservation-failed", phoenix_time::utc_now())
                 .await
                 .unwrap(),
             CreationCasOutcome::Applied
@@ -18332,7 +18429,7 @@ mod tests {
     async fn creation_cancel_and_delete_revoke_claim_before_cleanup() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-cancel", "conv-cancel").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -18381,7 +18478,7 @@ mod tests {
             ConvState::CreationCancelled { .. }
         ));
         assert_eq!(
-            db.release_creation_resource(&cleanup, "reservation-cancel", Utc::now())
+            db.release_creation_resource(&cleanup, "reservation-cancel", phoenix_time::utc_now())
                 .await
                 .unwrap(),
             CreationCasOutcome::Applied
@@ -18504,14 +18601,14 @@ mod tests {
             "UPDATE conversation_creation_jobs
              SET status = 'ready', completed_at = ?1 WHERE id = ?2",
         )
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .bind("job-ready-delete")
         .execute(db.pool())
         .await
         .unwrap();
 
         let result = db
-            .request_conversation_creation_deletion("conv-ready-delete", Utc::now())
+            .request_conversation_creation_deletion("conv-ready-delete", phoenix_time::utc_now())
             .await;
 
         assert!(matches!(
@@ -18530,7 +18627,7 @@ mod tests {
     async fn seeded_empty_completion_is_atomic_and_claim_fenced() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-seeded", "conv-seeded").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -18618,7 +18715,7 @@ mod tests {
             "UPDATE conversation_creation_jobs
              SET status = 'ready', completed_at = ?1 WHERE id = ?2",
         )
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .bind("job-ready-cancel")
         .execute(db.pool())
         .await
@@ -18631,7 +18728,7 @@ mod tests {
             .state;
 
         let result = db
-            .cancel_conversation_creation("conv-ready-cancel", Utc::now())
+            .cancel_conversation_creation("conv-ready-cancel", phoenix_time::utc_now())
             .await;
 
         assert!(matches!(
@@ -18659,7 +18756,7 @@ mod tests {
     async fn deletion_pending_creation_is_hidden_from_archived_listing() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-hidden-delete", "conv-hidden-delete").await;
-        db.request_conversation_creation_deletion("conv-hidden-delete", Utc::now())
+        db.request_conversation_creation_deletion("conv-hidden-delete", phoenix_time::utc_now())
             .await
             .unwrap();
 
@@ -18676,7 +18773,7 @@ mod tests {
     async fn deletion_pending_creation_is_hidden_from_search_metadata() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-hidden-search", "conv-hidden-search").await;
-        db.request_conversation_creation_deletion("conv-hidden-search", Utc::now())
+        db.request_conversation_creation_deletion("conv-hidden-search", phoenix_time::utc_now())
             .await
             .unwrap();
 
@@ -18696,7 +18793,7 @@ mod tests {
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-environment".into()),
                 &CreationClaimToken("token-environment".into()),
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -18772,7 +18869,7 @@ mod tests {
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-name-race".into()),
                 &CreationClaimToken("token-name-race".into()),
-                Utc::now(),
+                phoenix_time::utc_now(),
                 chrono::Duration::seconds(30),
             )
             .await
@@ -18842,7 +18939,7 @@ mod tests {
     async fn stale_claim_cannot_commit_creation_metadata() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-stale-metadata", "conv-stale-metadata").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let claimed = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -18901,7 +18998,7 @@ mod tests {
     async fn creation_resource_reservation_is_fenced_by_generation() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-resource", "conv-resource").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let first = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -18993,7 +19090,7 @@ mod tests {
     async fn creation_cleanup_retry_clears_lease_and_uses_retry_deadline() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-cleanup-retry", "conv-cleanup-retry").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.cancel_conversation_creation("conv-cleanup-retry", now)
             .await
             .unwrap();
@@ -19045,7 +19142,7 @@ mod tests {
     async fn creation_cleanup_deadline_waits_for_live_cleanup_lease() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-cleanup-deadline", "conv-cleanup-deadline").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.cancel_conversation_creation("conv-cleanup-deadline", now)
             .await
             .unwrap();
@@ -19093,7 +19190,7 @@ mod tests {
     async fn creation_retry_and_failure_retain_last_error() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-last-error", "conv-last-error").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let first = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -19203,7 +19300,7 @@ mod tests {
     async fn creation_retry_is_durable_and_due_without_a_kick() {
         let db = Database::open_in_memory().await.unwrap();
         insert_test_creation_job(&db, "job-retry", "conv-retry").await;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let first = db
             .claim_next_conversation_creation_job(
                 &CreationWorkerId("worker-a".into()),
@@ -19483,6 +19580,7 @@ mod tests {
             .await
             .unwrap();
         let token = McpOAuthTokenRow {
+            loopback_registration_id: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             scopes: "read".into(),
@@ -19530,12 +19628,72 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn mcp_oauth_loopback_registration_stays_bound_to_its_token() {
+        let db = Database::open_in_memory().await.unwrap();
+        let issuer = "https://auth.example";
+        let uri = "http://127.0.0.1:49173/callback";
+        let mut registration = McpOAuthRegistrationRow {
+            auth_server: issuer.into(),
+            client_id: "shared".into(),
+            client_secret: None,
+            token_endpoint_auth_method: "none".into(),
+            redirect_uri: Some("https://phoenix.example/callback".into()),
+        };
+        db.upsert_mcp_oauth_registration(&registration)
+            .await
+            .unwrap();
+
+        registration.client_id = "loopback".into();
+        registration.redirect_uri = Some(uri.into());
+        let original = db
+            .retain_mcp_oauth_loopback_registration(&registration)
+            .await
+            .unwrap();
+        let token = McpOAuthTokenRow {
+            server_name: "remote".into(),
+            resource_uri: "https://mcp.example/mcp".into(),
+            scopes: "read".into(),
+            access_token: "at".into(),
+            refresh_token: Some("rt".into()),
+            expires_at: 1_900_000_000,
+            loopback_registration_id: Some(original.id),
+        };
+        db.upsert_mcp_oauth_token(&token).await.unwrap();
+
+        registration.client_id = "concurrent".into();
+        let retained = db
+            .retain_mcp_oauth_loopback_registration(&registration)
+            .await
+            .unwrap();
+        assert_eq!(retained, original);
+        let persisted = db.get_mcp_oauth_token("remote").await.unwrap().unwrap();
+        assert_eq!(persisted, token);
+        assert_eq!(
+            db.get_mcp_oauth_loopback_registration_by_id(
+                persisted.loopback_registration_id.unwrap()
+            )
+            .await
+            .unwrap(),
+            original
+        );
+        assert_eq!(
+            db.get_mcp_oauth_registration(issuer)
+                .await
+                .unwrap()
+                .unwrap()
+                .client_id,
+            "shared"
+        );
+    }
+
+    #[tokio::test]
     async fn mcp_oauth_token_roundtrips_and_deletes() {
         let db = Database::open_in_memory().await.unwrap();
 
         assert!(db.get_mcp_oauth_token("linear").await.unwrap().is_none());
 
         let token = McpOAuthTokenRow {
+            loopback_registration_id: None,
             server_name: "linear".to_string(),
             resource_uri: "https://mcp.linear.app/mcp".to_string(),
             scopes: "read write".to_string(),
@@ -21083,7 +21241,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let observed = Utc::now();
+        let observed = phoenix_time::utc_now();
         db.insert_turn_usage(
             "conv-fb",
             "conv-fb",
@@ -21544,7 +21702,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         assert_eq!(
@@ -21553,7 +21711,7 @@ mod tests {
                 &request.operation_id,
                 &message,
                 &awaiting,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -21578,7 +21736,7 @@ mod tests {
                 &ConvState::AwaitingContinuation {
                     request: request.clone(),
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -21607,7 +21765,7 @@ mod tests {
         db.create_conversation(conversation_id, "overload-start", "/tmp", true, None, None)
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let persisted_retry = ServerOverloadRetry {
             target: ServerOverloadTarget::Ordinary,
             phase: ServerOverloadPhase::InFlight,
@@ -21750,7 +21908,7 @@ mod tests {
         db.create_conversation(conversation_id, "capped-overload", "/tmp", true, None, None)
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.update_conversation_state(
             conversation_id,
             &ConvState::ServerOverloadRetrying {
@@ -21872,7 +22030,7 @@ mod tests {
             content: content.clone(),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         assert_eq!(
@@ -21881,7 +22039,7 @@ mod tests {
                 &request.operation_id,
                 &message,
                 &failure,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -21906,7 +22064,7 @@ mod tests {
                         message: "start failed".to_string(),
                     },
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -21954,7 +22112,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         assert_eq!(
@@ -21963,7 +22121,7 @@ mod tests {
                 operation_id,
                 &message,
                 &completed,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -21975,7 +22133,7 @@ mod tests {
                 operation_id,
                 &message,
                 &completed,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -21996,7 +22154,7 @@ mod tests {
             content: stale_content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         assert_eq!(
             db.commit_continuation(
@@ -22006,7 +22164,7 @@ mod tests {
                 &ConvState::ContextExhausted {
                     summary: "stale summary".to_string(),
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -22030,7 +22188,7 @@ mod tests {
         db.create_conversation(conversation_id, "overload-commit", "/tmp", true, None, None)
             .await
             .unwrap();
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let in_flight = ConvState::ServerOverloadRetrying {
             retry: ServerOverloadRetry {
                 target: ServerOverloadTarget::Continuation {
@@ -22152,7 +22310,7 @@ mod tests {
                 content,
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             };
             assert_eq!(
                 db.commit_continuation(
@@ -22160,7 +22318,7 @@ mod tests {
                     operation_id,
                     &message,
                     &ConvState::ContextExhausted { summary },
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap(),
@@ -22303,7 +22461,7 @@ mod tests {
                 &ConvState::ContextExhausted {
                     summary: "exact summary for auto-on  \n".to_string(),
                 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -22466,14 +22624,14 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         db.commit_continuation(
             "breaker-parent",
             operation_id,
             &message,
             &ConvState::ContextExhausted { summary },
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap();
@@ -22624,7 +22782,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         assert_eq!(
             db.commit_continuation(
@@ -22632,7 +22790,7 @@ mod tests {
                 operation_id,
                 &message,
                 &ConvState::ContextExhausted { summary },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap(),
@@ -22699,7 +22857,7 @@ mod tests {
                 content,
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             };
             assert_eq!(
                 db.commit_continuation(
@@ -22707,7 +22865,7 @@ mod tests {
                     &operation_id,
                     &message,
                     &ConvState::ContextExhausted { summary },
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap(),
@@ -22754,7 +22912,7 @@ mod tests {
             content: start_content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let mut writer = setup.pool.acquire().await.unwrap();
         sqlx::query("BEGIN IMMEDIATE")
@@ -22768,7 +22926,7 @@ mod tests {
                     operation_id,
                     &start_message,
                     &awaiting,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await,
             Err(DbError::Sqlx(_))
@@ -22781,7 +22939,7 @@ mod tests {
                     operation_id,
                     &start_message,
                     &awaiting,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap(),
@@ -22801,7 +22959,7 @@ mod tests {
             content: commit_content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let mut writer = setup.pool.acquire().await.unwrap();
         sqlx::query("BEGIN IMMEDIATE")
@@ -22815,7 +22973,7 @@ mod tests {
                     operation_id,
                     &commit_message,
                     &completed,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await,
             Err(DbError::Sqlx(_))
@@ -22828,7 +22986,7 @@ mod tests {
                     operation_id,
                     &commit_message,
                     &completed,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap(),
@@ -22841,7 +22999,7 @@ mod tests {
                     operation_id,
                     &commit_message,
                     &completed,
-                    Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap(),
@@ -23128,7 +23286,7 @@ mod tests {
     async fn list_usage_limit_errors_returns_only_due_candidate_rows() {
         use phoenix_core::domain::db_schema::ErrorKind;
         let db = Database::open_in_memory().await.unwrap();
-        let reset = Utc::now();
+        let reset = phoenix_time::utc_now();
 
         let usage_limit_err = |resets_at| ConvState::Error {
             message: "You've hit your usage limit.".to_string(),
@@ -24790,7 +24948,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
 
         let mut tx = db.pool().begin().await.unwrap();
@@ -24950,7 +25108,7 @@ mod tests {
                 &content,
                 None,
                 None,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .is_err());
@@ -25120,7 +25278,7 @@ mod tests {
                 &target.id,
                 &drained,
                 &ConvState::LlmRequesting { attempt: 0 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -25246,7 +25404,7 @@ mod tests {
                 &MessageContent::tool("use", "result", false),
                 None,
                 None,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -25348,7 +25506,7 @@ mod tests {
             content: MessageContent::user("hello"),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let mut tx = db.pool().begin().await.unwrap();
         insert_message_tx(&mut tx, &message).await.unwrap();
@@ -25699,7 +25857,7 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -25733,7 +25891,7 @@ mod tests {
             &source.id,
             &[steering_drain_message(&source.id, "watch-steer-input", 1)],
             &ConvState::LlmRequesting { attempt: 0 },
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap();
@@ -25771,7 +25929,7 @@ mod tests {
         .unwrap();
         assert!(!db.has_committed_steering_turn("drain-ok").await.unwrap());
         let next_state = ConvState::LlmRequesting { attempt: 1 };
-        let state_updated_at = Utc::now();
+        let state_updated_at = phoenix_time::utc_now();
 
         let statuses = db
             .commit_steering_drain(
@@ -25848,7 +26006,7 @@ mod tests {
                     steering_drain_message("drain-rollback", "missing", 11),
                 ],
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .expect_err("stale reducer batch must fail");
@@ -25896,7 +26054,7 @@ mod tests {
                 "drain-legacy",
                 &[steering_drain_message("drain-legacy", "a", 10)],
                 &ConvState::LlmRequesting { attempt: 1 },
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -26139,7 +26297,7 @@ mod tests {
     #[test]
     fn a_full_orphan_pass_runs_unless_a_recent_one_is_recorded() {
         use OrphanRepairPass as Pass;
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let at = |age: chrono::Duration| format!("v1 {}", (now - age).to_rfc3339());
         let day = chrono::Duration::days;
         for (recorded, pass) in [
@@ -26170,7 +26328,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(
-            OrphanRepairPass::choose(recorded.as_deref(), Utc::now()),
+            OrphanRepairPass::choose(recorded.as_deref(), phoenix_time::utc_now()),
             OrphanRepairPass::NewestRounds
         );
 
@@ -26185,7 +26343,11 @@ mod tests {
             "a newest-round pass must not count as a full one"
         );
 
-        record_full_pass(&db, Utc::now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
+        record_full_pass(
+            &db,
+            phoenix_time::utc_now() - ORPHAN_REPAIR_FULL_PASS_PERIOD,
+        )
+        .await;
         db.reset_all_to_idle().await.unwrap();
         assert_eq!(repaired(&db, "late").await, ["b"]);
     }
@@ -26193,7 +26355,7 @@ mod tests {
     #[tokio::test]
     async fn a_newest_round_orphan_pass_repairs_every_shape_of_the_newest_round() {
         let db = Database::open_in_memory().await.unwrap();
-        record_full_pass(&db, Utc::now()).await;
+        record_full_pass(&db, phoenix_time::utc_now()).await;
         for (name, shape, expected) in [
             ("open", &["go", "call:a"][..], &["a"][..]),
             ("steered", &["go", "call:a", "also"], &["a"]),
@@ -26270,9 +26432,12 @@ mod tests {
                         true
                     });
             }
-            db.repair_orphaned_tool_use(&Utc::now(), &StartupObserver::disabled().step("test"))
-                .await
-                .unwrap();
+            db.repair_orphaned_tool_use(
+                &phoenix_time::utc_now(),
+                &StartupObserver::disabled().step("test"),
+            )
+            .await
+            .unwrap();
             let mut connection = db.pool().acquire().await.unwrap();
             connection
                 .lock_handle()
@@ -26281,7 +26446,7 @@ mod tests {
                 .remove_progress_handler();
             steps.load(Ordering::Relaxed)
         };
-        let before = steps(Utc::now()).await;
+        let before = steps(phoenix_time::utc_now()).await;
         for round in 0..ROUNDS {
             for (kind, content) in [
                 ("agent", MessageContent::agent(vec![])),
@@ -26295,9 +26460,9 @@ mod tests {
                     .unwrap();
             }
         }
-        let after = steps(Utc::now()).await;
+        let after = steps(phoenix_time::utc_now()).await;
         assert!(after <= before + ROUNDS, "{before} then {after} steps");
-        let full = steps(Utc::now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
+        let full = steps(phoenix_time::utc_now() - ORPHAN_REPAIR_FULL_PASS_PERIOD).await;
         assert!(full > after + ROUNDS * 5, "{after} against a full {full}");
     }
 
@@ -27176,7 +27341,7 @@ mod tests {
             &ConvState::Idle,
             &ConvState::LlmRequesting { attempt: 1 },
             StartupParentAction::Resume,
-            Utc::now(),
+            phoenix_time::utc_now(),
         )
         .await
         .unwrap();
@@ -27234,7 +27399,7 @@ mod tests {
         db.create_conversation(conversation_id, "stable", "/tmp", true, None, None)
             .await
             .unwrap();
-        let entered_at = Utc::now() - chrono::Duration::hours(1);
+        let entered_at = phoenix_time::utc_now() - chrono::Duration::hours(1);
         let earlier_result_id = tool_result_message_id("earlier-assistant", "think-stable");
         db.add_message_with_seq(
             &earlier_result_id,
@@ -27281,11 +27446,11 @@ mod tests {
         .unwrap();
         let only = std::collections::HashSet::from([conversation_id.to_string()]);
 
-        db.materialize_in_flight_tool_rounds(&Utc::now(), Some(&only))
+        db.materialize_in_flight_tool_rounds(&phoenix_time::utc_now(), Some(&only))
             .await
             .unwrap();
         db.materialize_in_flight_tool_rounds(
-            &(Utc::now() + chrono::Duration::minutes(5)),
+            &(phoenix_time::utc_now() + chrono::Duration::minutes(5)),
             Some(&only),
         )
         .await
@@ -27611,7 +27776,7 @@ mod tests {
                 &expected_state,
                 &destination,
                 StartupParentAction::Resume,
-                Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -27824,7 +27989,7 @@ mod tests {
                         &expected,
                         &ConvState::Idle,
                         StartupParentAction::Cancel,
-                        Utc::now(),
+                        phoenix_time::utc_now(),
                     )
                     .await
                     .unwrap_err(),
@@ -27921,7 +28086,7 @@ mod tests {
             (
                 "waiting",
                 phoenix_core::domain::sm_state::ServerOverloadPhase::Waiting {
-                    retry_at: Utc::now() + chrono::Duration::seconds(30),
+                    retry_at: phoenix_time::utc_now() + chrono::Duration::seconds(30),
                 },
             ),
             (
@@ -27946,7 +28111,7 @@ mod tests {
             .unwrap();
         let expected = overload_retry_state(
             phoenix_core::domain::sm_state::ServerOverloadPhase::Waiting {
-                retry_at: Utc::now() + chrono::Duration::seconds(30),
+                retry_at: phoenix_time::utc_now() + chrono::Duration::seconds(30),
             },
         );
         db.update_conversation_state("overload", &expected)
@@ -28026,7 +28191,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let started_at = Utc::now();
+        let started_at = phoenix_time::utc_now();
         let overload_retry = phoenix_core::domain::sm_state::ServerOverloadRetry {
             target: phoenix_core::domain::sm_state::ServerOverloadTarget::Ordinary,
             phase: phoenix_core::domain::sm_state::ServerOverloadPhase::InFlight,
@@ -28710,7 +28875,7 @@ mod tests {
                 .await
         });
 
-        tokio::time::timeout(
+        phoenix_time::timer::timeout(
             std::time::Duration::from_secs(10),
             latch.parent_read.notified(),
         )
@@ -29516,12 +29681,12 @@ mod tests {
             tokio::spawn(async move { second_db.continue_conversation("parent-double").await });
         barrier.wait().await;
 
-        let first = tokio::time::timeout(std::time::Duration::from_secs(1), first)
+        let first = phoenix_time::timer::timeout(std::time::Duration::from_secs(1), first)
             .await
             .expect("first max-one continuation must not hang")
             .unwrap()
             .unwrap();
-        let second = tokio::time::timeout(std::time::Duration::from_secs(1), second)
+        let second = phoenix_time::timer::timeout(std::time::Duration::from_secs(1), second)
             .await
             .expect("second max-one continuation must not hang")
             .unwrap()
@@ -29797,7 +29962,7 @@ mod tests {
         else {
             panic!();
         };
-        let now = Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         sqlx::query("INSERT INTO work_scopes (id,authority_kind,lifecycle,environment_kind,cwd,created_at,updated_at) VALUES ('z-current-scope','work','active','unowned_cwd','/different/environment',?1,?1)")
             .bind(now).execute(db.pool()).await.unwrap();
         sqlx::query("UPDATE conversations SET work_scope_id='z-current-scope' WHERE id=?1")
@@ -30149,7 +30314,7 @@ mod tests {
             .bind(id)
             .bind(root_product_conversation_id.as_str())
             .bind(format!("slug-{id}"))
-            .bind(Utc::now().to_rfc3339())
+            .bind(phoenix_time::utc_now().to_rfc3339())
             .bind(
                 conversation
                     .attached_work_scope_id
@@ -30357,7 +30522,7 @@ mod tests {
             model: "claude-sonnet-5-5".to_string(),
             chain_members_at_answer: 3,
             chain_messages_at_answer: 17,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         }
     }
 
@@ -30396,7 +30561,7 @@ mod tests {
 
         // Complete with a snapshot larger than the inserted one (a continuation
         // landed mid-run): the completion-time counters must overwrite.
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         db.complete_chain_qa("qac-1", "the final answer", 4, 21, now)
             .await
             .unwrap();
@@ -30475,7 +30640,7 @@ mod tests {
         db.insert_chain_qa(fresh_new_chain_qa("qas-c", "qas-a"))
             .await
             .unwrap();
-        db.complete_chain_qa("qas-c", "done", 2, 8, Utc::now())
+        db.complete_chain_qa("qas-c", "done", 2, 8, phoenix_time::utc_now())
             .await
             .unwrap();
 
@@ -31235,13 +31400,13 @@ mod tests {
             ]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let result_a = phoenix_core::domain::db_schema::FinalizedToolResult::new(
             &assistant.message_id,
             "conv-tr",
             11,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::db_schema::ToolResult::success(
                 "tool-a".into(),
                 "output a".into(),
@@ -31251,7 +31416,7 @@ mod tests {
             &assistant.message_id,
             "conv-tr",
             12,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::db_schema::ToolResult::success(
                 "tool-b".into(),
                 "output b".into(),
@@ -31402,13 +31567,13 @@ mod tests {
             ]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let tool = phoenix_core::domain::db_schema::FinalizedToolResult::new(
             &assistant.message_id,
             "conv-checkpoint-cuts",
             21,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::db_schema::ToolResult::cancelled("tool".into(), "cancelled"),
         );
         let obligation = workflow::DirectTurnTerminalObligationInput {
@@ -31417,7 +31582,7 @@ mod tests {
             terminal: phoenix_workflow::TurnTerminal::Cancelled,
             projection: workflow::PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: None,
         };
@@ -31511,7 +31676,7 @@ mod tests {
             terminal: phoenix_workflow::TurnTerminal::Cancelled,
             projection: workflow::PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: None,
         };
@@ -31573,7 +31738,7 @@ mod tests {
             content,
             display_data: Some(serde_json::json!({"type":"subagent_summary","results":[]})),
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let evidence = workflow::TerminalEvidenceExpectation::Messages(vec![message]);
         let obligation = workflow::DirectTurnTerminalObligationInput {
@@ -31582,7 +31747,7 @@ mod tests {
             terminal: phoenix_workflow::TurnTerminal::Cancelled,
             projection: workflow::PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: None,
         };
@@ -31631,7 +31796,7 @@ mod tests {
             terminal: phoenix_workflow::TurnTerminal::Completed,
             projection: workflow::PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: Some("terminal-system".to_string()),
         };
@@ -31684,7 +31849,7 @@ mod tests {
         let turn_id =
             create_runtime_turn_for_terminal_test(&repo, conversation_id, "terminal-exact-replay")
                 .await;
-        let created_at = Utc::now();
+        let created_at = phoenix_time::utc_now();
         let assistant = Message {
             origin: phoenix_core::domain::db_schema::InputOrigin::UnknownHistorical,
             message_id: "assistant-terminal-exact".to_string(),
@@ -31792,13 +31957,13 @@ mod tests {
             ]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let result = phoenix_core::domain::db_schema::FinalizedToolResult::new(
             &assistant.message_id,
             "conv-terminal-round",
             21,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::db_schema::ToolResult::cancelled(
                 "tool-terminal".into(),
                 "cancelled",
@@ -31810,7 +31975,7 @@ mod tests {
             terminal: phoenix_workflow::TurnTerminal::Cancelled,
             projection: workflow::PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: None,
         };
@@ -31858,13 +32023,13 @@ mod tests {
             ]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let good_result = phoenix_core::domain::db_schema::FinalizedToolResult::new(
             &assistant.message_id,
             "conv-tr",
             11,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::db_schema::ToolResult::success(
                 "tool-a".into(),
                 "output a".into(),
@@ -31874,7 +32039,7 @@ mod tests {
             &assistant.message_id,
             "conv-tr",
             12,
-            Utc::now(),
+            phoenix_time::utc_now(),
             &phoenix_core::domain::db_schema::ToolResult::success(
                 "tool-b".into(),
                 "output b".into(),

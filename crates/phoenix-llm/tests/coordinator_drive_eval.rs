@@ -420,7 +420,7 @@ async fn run_trial(
         };
         let mut step = json!({"call":call_index+1,"request_messages":snapshot(&request.messages),"provider_replay_sets":anthropic_sets.len(),"responses_replay_sets":responses_sets.len()});
         let completed =
-            tokio::time::timeout(Duration::from_secs(120), client.complete(&request)).await;
+            phoenix_time::timer::timeout(Duration::from_secs(120), client.complete(&request)).await;
         let response = match completed {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {

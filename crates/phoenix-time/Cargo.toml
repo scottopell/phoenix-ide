@@ -1,0 +1,21 @@
+[package]
+name = "phoenix-time"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.95"
+description = "Clock and timer access for the Phoenix runtime"
+
+[features]
+test-support = ["tokio/test-util"]
+
+[dependencies]
+chrono = { workspace = true }
+libc = { workspace = true }
+time = { workspace = true }
+tokio = { workspace = true, features = ["macros", "time"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "test-util"] }
+
+[lints]
+workspace = true

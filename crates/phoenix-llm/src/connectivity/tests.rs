@@ -162,7 +162,7 @@ async fn timeout_kills_the_command_and_returns_promptly() {
         "kind = \"command\"\ncommand = \"sleep 1; touch '{}'\"\ntimeout_ms = 200\n",
         marker.display()
     ));
-    let started = std::time::Instant::now();
+    let started = phoenix_time::Instant::now();
     let failure = failure(checker.check(CheckFreshness::Fresh).await);
     assert!(
         started.elapsed() < Duration::from_millis(900),
@@ -179,7 +179,7 @@ async fn timeout_kills_the_command_and_returns_promptly() {
         .user_message(&failure)
         .ends_with("Connectivity check: command timed out after 200ms"));
     // test-timing-allow: outliving the command's own sleep proves it was killed
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    phoenix_time::timer::sleep(Duration::from_millis(1300)).await;
     assert!(!marker.exists(), "timed-out probe kept running");
 }
 
@@ -193,7 +193,7 @@ async fn timeout_kills_processes_the_command_started() {
     ));
     failure(checker.check(CheckFreshness::Fresh).await);
     // test-timing-allow: outliving the grandchild's sleep proves it was killed
-    tokio::time::sleep(Duration::from_millis(1300)).await;
+    phoenix_time::timer::sleep(Duration::from_millis(1300)).await;
     assert!(
         !marker.exists(),
         "a process the probe started outlived its timeout"
@@ -254,7 +254,7 @@ async fn reuse_recent_reuses_within_the_window_and_fresh_reruns() {
     };
     short.check(CheckFreshness::ReuseRecent).await;
     // test-timing-allow: the reuse window elapsing is the behavior under test
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    phoenix_time::timer::sleep(Duration::from_millis(100)).await;
     short.check(CheckFreshness::ReuseRecent).await;
     assert_eq!(runs(&dir.path().join("short")), 2);
 }

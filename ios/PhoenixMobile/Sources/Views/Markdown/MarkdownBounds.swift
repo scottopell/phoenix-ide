@@ -159,10 +159,10 @@ struct MarkdownShowAllButton: View {
     let text: MarkdownText
     let role: MarkdownRole
 
-    @State private var isShown = false
+    @RowLocal private var isShown = false
     /// The jump the sheet's text brings into view: one of its own, as the transcript's
     /// was acted on when it was passed here.
-    @State private var jump: MarkdownJump?
+    @RowLocal private var jump: MarkdownJump? = nil
     @Environment(\.markdownAddNote) private var addNote
     @Environment(\.markdownMessageID) private var messageID
 

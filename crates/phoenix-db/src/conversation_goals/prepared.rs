@@ -458,7 +458,7 @@ impl RemoteGoalClaimPause {
     ///
     /// Panics when the claim does not reach the synchronization point within 30 seconds.
     pub async fn wait_until_claimed(&self) {
-        tokio::time::timeout(std::time::Duration::from_secs(30), self.claimed.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), self.claimed.notified())
             .await
             .expect("remote Goal claim test did not reach the pause within 30 seconds");
     }
@@ -470,7 +470,7 @@ impl RemoteGoalClaimPause {
 
     pub(super) async fn after_claim(&self) {
         self.claimed.notify_one();
-        tokio::time::timeout(std::time::Duration::from_secs(30), self.resume.notified())
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), self.resume.notified())
             .await
             .expect("remote Goal claim test did not resume within 30 seconds");
     }
@@ -706,7 +706,7 @@ impl Database {
             let current = current_tx(&mut tx, owner).await?;
             let (expected_version, observed_goal_id) = prepare_observation(&intent, current.as_ref())?;
             let reference = Uuid::new_v4();
-            let expires_at_us = chrono::Utc::now()
+            let expires_at_us = phoenix_time::utc_now()
                 .timestamp_micros()
                 .checked_add(15 * 60 * 1_000_000)
                 .ok_or(GoalDbError::Integrity("remote Goal preparation expiry"))?;
@@ -802,7 +802,7 @@ impl Database {
                     expires_at_us,
                 } => (action, expires_at_us),
             };
-        let now_us = chrono::Utc::now().timestamp_micros();
+        let now_us = phoenix_time::utc_now().timestamp_micros();
         if remote_preparation_expired(expires_at_us, now_us) {
             tx.rollback().await?;
             return Ok(RemoteCoordinatorGoalClaim::Expired {
@@ -857,7 +857,7 @@ impl Database {
                 } => {
                     if remote_preparation_expired(
                         expires_at_us,
-                        chrono::Utc::now().timestamp_micros(),
+                        phoenix_time::utc_now().timestamp_micros(),
                     ) {
                         RemoteCoordinatorGoalClaimState::Expired
                     } else {

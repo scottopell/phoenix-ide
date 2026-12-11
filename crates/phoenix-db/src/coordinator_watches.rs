@@ -7,7 +7,6 @@ pub use ending_evidence::{
 mod presentation;
 pub use presentation::{WatchEventPresentation, WatchEventProvenance};
 
-use chrono::Utc;
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_core::domain::sm_state::ConvState;
 use serde::Serialize;
@@ -168,7 +167,7 @@ impl Database {
                      VALUES (?1, ?2) ON CONFLICT DO NOTHING",
         )
         .bind(product_id.as_str())
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&mut *tx)
         .await?;
         let row = sqlx::query(WATCH_SNAPSHOT)
@@ -194,7 +193,7 @@ impl Database {
                                    WHERE source_product_conversation_id = ?1 AND ended_at_us IS NULL",
         )
         .bind(product_id.as_str())
-        .bind(Utc::now().timestamp_micros())
+        .bind(phoenix_time::utc_now().timestamp_micros())
         .execute(&mut *tx)
         .await?
         .rows_affected()
@@ -577,7 +576,7 @@ pub(crate) async fn record_wait_entry_tx(
     }
     let occurrence_id =
         identified_request.map_or_else(|| uuid::Uuid::new_v4().to_string(), ToString::to_string);
-    let occurred_at_us = chrono::Utc::now().timestamp_micros();
+    let occurred_at_us = phoenix_time::utc_now().timestamp_micros();
     let watch_ids: Vec<i64> = sqlx::query_scalar(
         "SELECT w.id FROM conversations c JOIN coordinator_watches w
          ON w.source_product_conversation_id = c.product_conversation_id
@@ -749,7 +748,7 @@ async fn record_watch_event_with_response_tx(
     if category == "completed" && context_exhausted {
         return Ok(());
     }
-    let occurred_at_us = Utc::now().timestamp_micros();
+    let occurred_at_us = phoenix_time::utc_now().timestamp_micros();
     let event_id = uuid::Uuid::new_v4().to_string();
     crate::list_write::query("INSERT INTO coordinator_watch_events
         (event_id, watch_id, source_occurrence_kind, source_occurrence_id,
@@ -894,7 +893,7 @@ mod tests {
             .await
             .unwrap();
         let turn_id = source_turn(&db, &source.id, "active-overload-turn").await;
-        let started_at = Utc::now();
+        let started_at = phoenix_time::utc_now();
         let retrying = ConvState::ServerOverloadRetrying {
             retry: ServerOverloadRetry {
                 target: ServerOverloadTarget::Ordinary,
@@ -1088,9 +1087,9 @@ mod tests {
             content: MessageContent::agent(vec![]),
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
-        let checkpoint_at = Utc::now();
+        let checkpoint_at = phoenix_time::utc_now();
         let before = evidence(&db, &source.id, &source.product_conversation_id).await;
         sqlx::query("CREATE TRIGGER reject_wait_checkpoint BEFORE UPDATE OF state ON conversations BEGIN SELECT RAISE(ABORT, 'checkpoint test failure'); END")
             .execute(db.pool()).await.unwrap();

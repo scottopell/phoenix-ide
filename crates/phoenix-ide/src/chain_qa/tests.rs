@@ -24,7 +24,7 @@ async fn build_linear_chain(db: &Database, ids: &[&str]) {
     for pair in ids.windows(2) {
         let predecessor_id = pair[0];
         let id = pair[1];
-        let now = chrono::Utc::now().to_rfc3339();
+        let now = phoenix_time::utc_now().to_rfc3339();
         let scope_id = format!("scope-{id}");
         let mut tx = db.pool().begin().await.unwrap();
         sqlx::query("PRAGMA defer_foreign_keys = ON")
@@ -374,7 +374,7 @@ impl LlmService for FailingStreamingLlm {
 async fn drain_n(rx: &mut broadcast::Receiver<ChainSseEvent>, n: usize) -> Vec<ChainSseEvent> {
     let mut events = Vec::with_capacity(n);
     for _ in 0..n {
-        let recv = tokio::time::timeout(std::time::Duration::from_secs(2), rx.recv())
+        let recv = phoenix_time::timer::timeout(std::time::Duration::from_secs(2), rx.recv())
             .await
             .expect("timeout waiting for chain event");
         match recv {
@@ -706,7 +706,7 @@ fn read_page_paginates_large_transcript() {
         content: MessageContent::user(big),
         display_data: None,
         usage_data: None,
-        created_at: chrono::Utc::now(),
+        created_at: phoenix_time::utc_now(),
     }];
 
     // Page 1: full window + a "more" marker pointing at the next cursor.
@@ -741,7 +741,7 @@ fn render_full_transcript_surfaces_skill_body_images_and_server_tools() {
         content,
         display_data: None,
         usage_data: None,
-        created_at: chrono::Utc::now(),
+        created_at: phoenix_time::utc_now(),
     };
 
     let messages = vec![

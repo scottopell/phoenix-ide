@@ -2873,7 +2873,7 @@ impl WorkflowRepository {
                  WHERE c.id = ?1",
             )
             .bind(parent_id)
-            .bind(Utc::now().to_rfc3339())
+            .bind(phoenix_time::utc_now().to_rfc3339())
             .execute(&mut *tx.tx)
             .await?;
         }
@@ -3445,7 +3445,7 @@ fn parse_terminal_obligation_row(
 }
 
 fn terminal_commit_timestamp() -> Timestamp {
-    let seconds = std::time::SystemTime::now()
+    let seconds = phoenix_time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs())
         .unwrap_or(0);
@@ -4533,7 +4533,7 @@ mod tests {
             terminal: TurnTerminal::Completed,
             projection: PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: Some("response-terminal-evidence".to_string()),
         };
@@ -4585,7 +4585,7 @@ mod tests {
             terminal: TurnTerminal::Cancelled,
             projection: PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: Some("response-terminal-retired".to_string()),
         };
@@ -4706,7 +4706,7 @@ mod tests {
             terminal: TurnTerminal::Cancelled,
             projection: PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: chrono::Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             },
             response_message_id: Some("response-terminal-settled".to_string()),
         };
@@ -5805,7 +5805,7 @@ mod tests {
         .unwrap();
         let projection = PersistedConversationProjection {
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
         };
         let input = TerminalizeAuthoritativeTurnInput {
             command: TurnCommand::Complete {
@@ -5913,7 +5913,7 @@ mod tests {
             },
             projection: Some(PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             }),
             provider_replay_settlement:
                 phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -5979,7 +5979,7 @@ mod tests {
             .execute(&repo.pool).await.unwrap();
         let projection = PersistedConversationProjection {
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
         };
         repo.persist_terminal_obligation(&DirectTurnTerminalObligationInput {
             turn_id,
@@ -6092,7 +6092,7 @@ mod tests {
                             error_kind: phoenix_core::domain::db_schema::ErrorKind::InvalidRequest,
                             resets_at: None,
                         },
-                        state_updated_at: Utc::now(),
+                        state_updated_at: phoenix_time::utc_now(),
                     }),
                     provider_replay_settlement:
                         phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -6180,7 +6180,7 @@ mod tests {
                             error_kind: phoenix_core::domain::db_schema::ErrorKind::InvalidRequest,
                             resets_at: None,
                         },
-                        state_updated_at: Utc::now(),
+                        state_updated_at: phoenix_time::utc_now(),
                     }),
                     provider_replay_settlement:
                         phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -6246,7 +6246,7 @@ mod tests {
             },
             projection: Some(PersistedConversationProjection {
                 state: error_state,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             }),
             provider_replay_settlement:
                 phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -6327,7 +6327,7 @@ mod tests {
             },
             projection: Some(PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             }),
             provider_replay_settlement:
                 phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -6366,7 +6366,7 @@ mod tests {
             },
             projection: Some(PersistedConversationProjection {
                 state: ConvState::Idle,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
             }),
             provider_replay_settlement:
                 phoenix_core::domain::provider_replay::ProviderReplaySettlement::Preserve,
@@ -6408,7 +6408,7 @@ mod tests {
         };
         let projection = PersistedConversationProjection {
             state: ConvState::Idle,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
         };
         repo.terminalize_authoritative_turn(&TerminalizeAuthoritativeTurnInput {
             command: TurnCommand::Complete {
@@ -6485,14 +6485,14 @@ mod tests {
             content,
             display_data: None,
             usage_data: None,
-            created_at: Utc::now(),
+            created_at: phoenix_time::utc_now(),
         };
         let input = AtomicContinuationSettlementInput {
             conversation_id: "conv-a".to_string(),
             operation_id: operation_id.to_string(),
             message,
             completed_state: completed.clone(),
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             command: TurnCommand::Fail {
                 turn_id,
                 expected_generation: 0,
@@ -6607,10 +6607,10 @@ mod tests {
                     content,
                     display_data: None,
                     usage_data: None,
-                    created_at: Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 },
                 completed_state: completed,
-                state_updated_at: Utc::now(),
+                state_updated_at: phoenix_time::utc_now(),
                 command: TurnCommand::Complete {
                     turn_id,
                     expected_generation: 0,
@@ -6754,10 +6754,10 @@ mod tests {
                 content,
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             completed_state: completed,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             command: TurnCommand::Complete {
                 turn_id,
                 expected_generation: 0,
@@ -6877,10 +6877,10 @@ mod tests {
                 content,
                 display_data: None,
                 usage_data: None,
-                created_at: Utc::now(),
+                created_at: phoenix_time::utc_now(),
             },
             completed_state: target_state,
-            state_updated_at: Utc::now(),
+            state_updated_at: phoenix_time::utc_now(),
             command: TurnCommand::Fail {
                 turn_id,
                 expected_generation: 0,
@@ -7011,7 +7011,7 @@ mod tests {
              VALUES ('legacy-continuation', 'conv-a', 1, 'continuation', ?1, ?2)",
         )
         .bind(serde_json::to_string(&content.to_stored_json()).unwrap())
-        .bind(Utc::now().to_rfc3339())
+        .bind(phoenix_time::utc_now().to_rfc3339())
         .execute(&setup_repo.pool)
         .await
         .unwrap();
@@ -7038,7 +7038,7 @@ mod tests {
         let subscriber = tracing_subscriber::registry().with(capture.clone());
         let _subscriber_guard = tracing::subscriber::set_default(subscriber);
         let error = contending_repo
-            .reconcile_legacy_continuation_atomically("conv-a", Utc::now())
+            .reconcile_legacy_continuation_atomically("conv-a", phoenix_time::utc_now())
             .await
             .unwrap_err();
         sqlx::query("ROLLBACK").execute(&mut *writer).await.unwrap();

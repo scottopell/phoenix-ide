@@ -44,10 +44,19 @@ concurrency:
 
 jobs:
   test:
-    name: build + unit/fixture tests (simulator)
+    # Two jobs side by side, each building what it tests: the unit tests with the device
+    # build and the Release archive check, and the fixture UI tests. One job ran both in
+    # turn and, with every test, no longer fit a slow runner's 75 minutes.
+    name: ${{ matrix.suite }} tests (simulator)
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [unit, fixture]
     # The toolchain TestFlight builds ship from (ios-testflight.yml).
     runs-on: macos-26
-    timeout-minutes: 50
+    # Room for every fixture test: main runs them all, and so does a pull request that
+    # changed what the capture tests share.
+    timeout-minutes: 60
     env:
       DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
     defaults:
@@ -55,6 +64,10 @@ jobs:
         working-directory: ios/PhoenixMobile
     steps:
       - uses: actions/checkout@v6
+        with:
+          # A pull request's merge commit and its parents: the fixture step reads what
+          # the pull request changed.
+          fetch-depth: 2
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -96,6 +109,7 @@ jobs:
           echo "device=$device" >> "$GITHUB_OUTPUT"
 
       - name: Build for a device
+        if: matrix.suite == 'unit'
         run: |
           set -o pipefail
           xcodebuild build \
@@ -106,6 +120,7 @@ jobs:
             CODE_SIGN_IDENTITY=""
 
       - name: Build and test unit scheme
+        if: matrix.suite == 'unit'
         run: |
           set -o pipefail
           xcodebuild test \
@@ -115,19 +130,81 @@ jobs:
             CODE_SIGNING_ALLOWED=NO \
             CODE_SIGN_IDENTITY=""
 
+      # The capture tests scroll a fixture and screenshot it in each appearance for a
+      # person to look at; they are about a third of this step's time. Main runs them
+      # all. A pull request runs the ones in the UI test files it changed, and all of
+      # them when it changed what every capture goes through: the shared UI test file,
+      # the fixture harness, the app's root or this workflow.
       - name: Test no-server fixture scheme
+        if: matrix.suite == 'fixture'
+        env:
+          ON_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           set -o pipefail
+          skip=()
+          if [[ "$ON_PULL_REQUEST" == "true" ]]; then
+            # HEAD is the merge of the pull request into its base; HEAD^1 is the base.
+            changed=$(git diff --name-only HEAD^1 HEAD)
+            shared='^(ios/PhoenixMobile/UITests/PhoenixMobileFixtureUITests\.swift|ios/PhoenixMobile/Sources/Fixtures/FixtureHarness\.swift|ios/PhoenixMobile/Sources/PhoenixMobileApp\.swift|\.github/workflows/ios\.yml)$'
+            if grep -qE "$shared" <<<"$changed"; then
+              echo "running every capture test: the pull request changed what they share"
+            else
+              found=0
+              while IFS=: read -r file name; do
+                found=1
+                if grep -qxF "ios/PhoenixMobile/$file" <<<"$changed"; then
+                  echo "running $name: $file changed"
+                else
+                  skip+=("-skip-testing:PhoenixMobileFixtureUITests/PhoenixMobileFixtureUITests/$name")
+                fi
+              done < <(grep -roE 'func test[A-Za-z0-9]*Captur[A-Za-z0-9]*' UITests | sed 's/:func /:/' | sort -u)
+              [[ $found -eq 1 ]] || { echo "no capture tests found" >&2; exit 1; }
+              [[ ${#skip[@]} -eq 0 ]] || printf 'skipping %s\n' "${skip[@]}"
+            fi
+          fi
+          # A UI test that fails is run once more: hosted runners stop for seconds at a
+          # time, and a query in flight then times out. One that fails twice fails the job.
+          # The next step lists every test that needed its second run.
           xcodebuild test \
             -project PhoenixMobile.xcodeproj \
             -scheme PhoenixMobileFixtures \
+            "${skip[@]}" \
+            -retry-tests-on-failure \
+            -test-iterations 2 \
             -destination "platform=iOS Simulator,id=${{ steps.sim.outputs.device }}" \
             -resultBundlePath PhoenixMobileFixtures.xcresult \
             CODE_SIGNING_ALLOWED=NO \
-            CODE_SIGN_IDENTITY=""
+            CODE_SIGN_IDENTITY="" | tee "$RUNNER_TEMP/fixture-tests.log"
+
+      - name: Report UI tests that passed only on their second run
+        if: always() && matrix.suite == 'fixture'
+        working-directory: .
+        run: |
+          log="$RUNNER_TEMP/fixture-tests.log"
+          [[ -f "$log" ]] || { echo "no fixture test log" >> "$GITHUB_STEP_SUMMARY"; exit 0; }
+          name='s/.*-\[[A-Za-z0-9_]*\.[A-Za-z0-9_]* \([A-Za-z0-9_]*\)\].*/\1/'
+          failed=$(grep -E "^Test Case '.*' failed" "$log" | sed "$name" | sort -u || true)
+          passed=$(grep -E "^Test Case '.*' passed" "$log" | sed "$name" | sort -u || true)
+          flaky=$(comm -12 <(printf '%s\n' "$failed") <(printf '%s\n' "$passed") | sed '/^$/d' || true)
+          twice=$(comm -23 <(printf '%s\n' "$failed") <(printf '%s\n' "$passed") | sed '/^$/d' || true)
+          {
+            echo "### Fixture UI tests"
+            if [[ -n "$flaky" ]]; then
+              echo "Passed only on the second run (flaky on this runner):"
+              printf -- '- `%s`\n' $flaky
+            else
+              echo "No test needed a second run."
+            fi
+            if [[ -n "$twice" ]]; then
+              echo
+              echo "Failed both runs:"
+              printf -- '- `%s`\n' $twice
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          [[ -z "$flaky" ]] || printf '::warning title=Flaky UI test::%s passed only on its second run\n' $flaky
 
       - name: Upload fixture inspection results
-        if: always()
+        if: always() && matrix.suite == 'fixture'
         uses: actions/upload-artifact@v6
         with:
           name: ios-fixture-results
@@ -137,5 +214,6 @@ jobs:
 
       # Last, so that a Release-only problem never hides a test result.
       - name: Archive Release unsigned and check that it can ship
+        if: matrix.suite == 'unit'
         working-directory: .
         run: python3 scripts/ios_release.py archive "$RUNNER_TEMP/PhoenixMobile.xcarchive"

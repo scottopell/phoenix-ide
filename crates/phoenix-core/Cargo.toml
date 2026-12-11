@@ -16,6 +16,7 @@ path = "src/lib.rs"
 test-support = []
 
 [dependencies]
+phoenix-time = { workspace = true }
 async-trait = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

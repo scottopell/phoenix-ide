@@ -423,7 +423,7 @@ impl Database {
         cursor: Option<&str>,
     ) -> DbResult<()> {
         sqlx::query("UPDATE slack_gateway_saved_inboxes SET cursor=?3,scan_in_progress=?4,baseline_complete=MAX(baseline_complete,?5),last_scan_at_unix_micros=CASE WHEN ?5 THEN ?6 ELSE last_scan_at_unix_micros END,last_error=CASE WHEN ?5 THEN NULL ELSE last_error END WHERE workspace=?1 AND owner=?2")
-            .bind(workspace).bind(owner).bind(cursor).bind(cursor.is_some()).bind(cursor.is_none()).bind(chrono::Utc::now().timestamp_micros()).execute(self.pool()).await?;
+            .bind(workspace).bind(owner).bind(cursor).bind(cursor.is_some()).bind(cursor.is_none()).bind(phoenix_time::utc_now().timestamp_micros()).execute(self.pool()).await?;
         Ok(())
     }
     pub async fn slack_saved_failure(
@@ -467,7 +467,7 @@ impl Database {
         error: Option<&str>,
     ) -> DbResult<()> {
         sqlx::query("UPDATE slack_gateway_accounts SET baseline_complete=MAX(baseline_complete,?3),status=?4,last_error=?5,last_scan_at_unix_micros=CASE WHEN ?3 THEN ?6 ELSE last_scan_at_unix_micros END WHERE workspace=?1 AND owner=?2")
-            .bind(workspace).bind(owner).bind(complete).bind(status).bind(error).bind(chrono::Utc::now().timestamp_micros()).execute(self.pool()).await?;
+            .bind(workspace).bind(owner).bind(complete).bind(status).bind(error).bind(phoenix_time::utc_now().timestamp_micros()).execute(self.pool()).await?;
         Ok(())
     }
     pub async fn slack_observe_source(
@@ -573,7 +573,7 @@ impl Database {
                 .bind(&binding).bind(&source.workspace).bind(&source.owner).bind(&source.channel).bind(&source.thread_ts).bind(source.kind.as_str()).bind(uuid::Uuid::new_v4().to_string()).execute(&mut *tx).await?;
         }
         sqlx::query("INSERT INTO slack_gateway_requests(request_id,workspace,owner,channel,message_ts,thread_ts,kind,instruction,source_url,binding_id,accepted_at_unix_micros,input_id,context,observed_at_unix_micros,trigger_kind) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,COALESCE((SELECT first_observed_at_unix_micros FROM slack_gateway_observations WHERE workspace=?2 AND owner=?3 AND channel=?4 AND message_ts=?5 AND capture_scope=?16),?14),?15)")
-            .bind(&request).bind(&source.workspace).bind(&source.owner).bind(&source.channel).bind(&source.message_ts).bind(&source.thread_ts).bind(if baseline {"baseline"}else{source.kind.as_str()}).bind(&source.instruction).bind(&source.source_url).bind(if baseline {None}else{Some(&binding)}).bind(chrono::Utc::now().timestamp_micros()).bind(uuid::Uuid::new_v4().to_string()).bind(&source.context).bind(source.observed_at_unix_micros).bind(source.trigger_kind.as_str()).bind(source.trigger_kind.capture_scope()).execute(&mut *tx).await?;
+            .bind(&request).bind(&source.workspace).bind(&source.owner).bind(&source.channel).bind(&source.message_ts).bind(&source.thread_ts).bind(if baseline {"baseline"}else{source.kind.as_str()}).bind(&source.instruction).bind(&source.source_url).bind(if baseline {None}else{Some(&binding)}).bind(phoenix_time::utc_now().timestamp_micros()).bind(uuid::Uuid::new_v4().to_string()).bind(&source.context).bind(source.observed_at_unix_micros).bind(source.trigger_kind.as_str()).bind(source.trigger_kind.capture_scope()).execute(&mut *tx).await?;
         sqlx::query("DELETE FROM slack_gateway_observations WHERE workspace=?1 AND owner=?2 AND channel=?3 AND message_ts=?4 AND capture_scope=?5")
             .bind(&source.workspace).bind(&source.owner).bind(&source.channel).bind(&source.message_ts).bind(source.trigger_kind.capture_scope()).execute(&mut *tx).await?;
         tx.commit().await?;
@@ -698,7 +698,7 @@ impl Database {
             }
         }
         let inserted=sqlx::query("INSERT INTO slack_gateway_returns(return_id,binding_id,occurrence_key,destination,text,native_message_id,created_at_unix_micros) VALUES (?1,?2,?3,?4,?5,?6,?7) ON CONFLICT(binding_id,occurrence_key,destination) DO NOTHING")
-            .bind(&id).bind(&binding).bind(&occurrence).bind(destination).bind(text).bind(source_message).bind(chrono::Utc::now().timestamp_micros()).execute(&mut *tx).await?;
+            .bind(&id).bind(&binding).bind(&occurrence).bind(destination).bind(text).bind(source_message).bind(phoenix_time::utc_now().timestamp_micros()).execute(&mut *tx).await?;
         let actual:String=sqlx::query_scalar("SELECT return_id FROM slack_gateway_returns WHERE binding_id=?1 AND occurrence_key=?2 AND destination=?3 AND text=?4").bind(&binding).bind(&occurrence).bind(destination).bind(text).fetch_one(&mut *tx).await?;
         if inserted.rows_affected() > 0 {
             for request in request_ids {
@@ -780,7 +780,7 @@ impl Database {
         if changed.rows_affected() == 1 {
             let notice = uuid::Uuid::new_v4().to_string();
             sqlx::query("INSERT INTO slack_gateway_returns(return_id,binding_id,occurrence_key,destination,text,created_at_unix_micros) SELECT ?2,binding_id,?3,'private','Phoenix could not reply in the source Slack thread; open Phoenix for the recorded delivery failure.',?4 FROM slack_gateway_returns WHERE return_id=?1")
-                .bind(id).bind(&notice).bind(format!("delivery-failed:{id}")).bind(chrono::Utc::now().timestamp_micros()).execute(&mut *tx).await?;
+                .bind(id).bind(&notice).bind(format!("delivery-failed:{id}")).bind(phoenix_time::utc_now().timestamp_micros()).execute(&mut *tx).await?;
             sqlx::query("INSERT INTO slack_gateway_return_coverage(return_id,request_id) SELECT ?2,request_id FROM slack_gateway_return_coverage WHERE return_id=?1").bind(id).bind(&notice).execute(&mut *tx).await?;
         }
         tx.commit().await?;
@@ -1050,7 +1050,7 @@ impl Database {
                     slack_thread_response_tx(&mut tx, &binding, &id, &text, phoenix_origin).await?
                 };
                 sqlx::query("INSERT INTO slack_gateway_returns(return_id,binding_id,occurrence_key,destination,text,created_at_unix_micros) VALUES (?1,?2,?3,?4,?5,?6) ON CONFLICT DO NOTHING")
-                    .bind(&id).bind(&binding).bind(&occurrence).bind(destination).bind(&text).bind(chrono::Utc::now().timestamp_micros()).execute(&mut *tx).await?;
+                    .bind(&id).bind(&binding).bind(&occurrence).bind(destination).bind(&text).bind(phoenix_time::utc_now().timestamp_micros()).execute(&mut *tx).await?;
                 let id: String = sqlx::query_scalar("SELECT return_id FROM slack_gateway_returns WHERE binding_id=?1 AND occurrence_key=?2 AND destination=?3")
                     .bind(&binding).bind(&occurrence).bind(destination).fetch_one(&mut *tx).await?;
                 sqlx::query("INSERT INTO slack_gateway_return_coverage(return_id,request_id) VALUES (?1,?2) ON CONFLICT DO NOTHING").bind(&id).bind(&request).execute(&mut *tx).await?;
@@ -1145,7 +1145,7 @@ async fn reject_slack_request_tx(
         } else {
             slack_thread_response_tx(tx, &binding, &id, text, phoenix_origin).await?
         };
-        sqlx::query("INSERT INTO slack_gateway_returns(return_id,binding_id,occurrence_key,destination,text,created_at_unix_micros) VALUES (?1,?2,?3,?4,?5,?6)").bind(&id).bind(r.try_get::<String,_>("binding_id")?).bind(format!("rejected:{request}")).bind(if r.try_get::<String,_>("kind")?=="briefing" {"private"}else{"thread"}).bind(text).bind(chrono::Utc::now().timestamp_micros()).execute(&mut **tx).await?;
+        sqlx::query("INSERT INTO slack_gateway_returns(return_id,binding_id,occurrence_key,destination,text,created_at_unix_micros) VALUES (?1,?2,?3,?4,?5,?6)").bind(&id).bind(r.try_get::<String,_>("binding_id")?).bind(format!("rejected:{request}")).bind(if r.try_get::<String,_>("kind")?=="briefing" {"private"}else{"thread"}).bind(text).bind(phoenix_time::utc_now().timestamp_micros()).execute(&mut **tx).await?;
         sqlx::query(
             "INSERT INTO slack_gateway_return_coverage(return_id,request_id) VALUES (?1,?2)",
         )
@@ -1186,7 +1186,7 @@ mod tests {
             .remove(0);
         sqlx::query("INSERT INTO slack_gateway_returns(return_id,binding_id,occurrence_key,destination,text,created_at_unix_micros) VALUES ('retained',?1,'done','thread','reply',1)").bind(&request.binding_id).execute(db.pool()).await.unwrap();
         sqlx::query("INSERT INTO slack_gateway_return_coverage(return_id,request_id) VALUES ('retained',?1)").bind(&request.request_id).execute(db.pool()).await.unwrap();
-        let retry_at = chrono::Utc::now().timestamp_micros() + 3_600_000_000;
+        let retry_at = phoenix_time::utc_now().timestamp_micros() + 3_600_000_000;
         sqlx::query("UPDATE slack_gateway_accounts SET retry_at_us=?1")
             .bind(retry_at)
             .execute(db.pool())
@@ -1525,7 +1525,7 @@ mod tests {
                         content,
                         display_data: None,
                         usage_data: None,
-                        created_at: chrono::Utc::now(),
+                        created_at: phoenix_time::utc_now(),
                     }
                 })
                 .collect();
@@ -1533,7 +1533,7 @@ mod tests {
                 &conv.id,
                 &drained,
                 &ConvState::LlmRequesting { attempt: 1 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
             )
             .await
             .unwrap();
@@ -1560,7 +1560,7 @@ mod tests {
                     &conv.id,
                     &[message],
                     &ConvState::LlmRequesting { attempt: 1 },
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap();
@@ -1587,7 +1587,7 @@ mod tests {
                     None,
                     None,
                     &ConvState::Idle,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap();
@@ -1949,7 +1949,7 @@ mod tests {
             ),
             instruction: "investigate".into(),
             context: "quoted source".into(),
-            observed_at_unix_micros: chrono::Utc::now().timestamp_micros(),
+            observed_at_unix_micros: phoenix_time::utc_now().timestamp_micros(),
             trigger_kind: if kind == SlackRequestKind::Explicit {
                 SlackTriggerKind::Prefix
             } else {
@@ -2204,9 +2204,9 @@ mod tests {
                     origin: InputOrigin::SystemGenerated,
                     display_data: None,
                     usage_data: None,
-                    created_at: chrono::Utc::now(),
+                    created_at: phoenix_time::utc_now(),
                 };
-                let timestamp = chrono::Utc::now();
+                let timestamp = phoenix_time::utc_now();
                 for _ in 0..2 {
                     db.persist_tool_round_state_and_replay(
                         &conv.id,
@@ -2236,7 +2236,7 @@ mod tests {
                     None,
                     None,
                     &final_state,
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                 )
                 .await
                 .unwrap();

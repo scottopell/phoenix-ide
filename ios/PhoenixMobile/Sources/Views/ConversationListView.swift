@@ -34,6 +34,9 @@ struct ConversationListView: View {
         NavigationStack(path: $navPath) {
             VStack(spacing: 0) {
                 OfflineBanner()
+                #if DEBUG
+                    .onAppear { MainThreadWatchdog.mark("list appear") }
+                #endif
                 Button {
                     guard !openingCoordinator else { return }
                     openingCoordinator = true
@@ -109,6 +112,8 @@ struct ConversationListView: View {
                     } label: {
                         Image(systemName: "gearshape")
                     }
+                    .accessibilityLabel("Settings")
+                    .accessibilityIdentifier("conversationList.settings")
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -539,6 +544,8 @@ private struct ProductHistoryView: View {
     @State private var cached: CachedProductHistory?
     @State private var error: ProductHistoryLoadError?
     @State private var onlineRefreshSucceeded = false
+    /// What the reader opened in the history's rows.
+    @State private var rowState = TranscriptRowState()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -567,6 +574,7 @@ private struct ProductHistoryView: View {
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in
                                 MessageView(message: message)
+                                    .environment(rowState)
                             }
                             if let handoff = segment.handoff {
                                 ProductHistoryHandoffView(handoff: handoff)

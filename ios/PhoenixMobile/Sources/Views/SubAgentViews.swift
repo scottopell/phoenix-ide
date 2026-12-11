@@ -144,7 +144,7 @@ extension SubAgentOutcome {
 /// A `spawn_agents` call: each task, with its mode and agent type.
 struct SpawnAgentsUseCard: View {
     let tasks: [SubAgentTask]
-    @State private var expanded = false
+    @RowOpen("spawn") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -180,7 +180,7 @@ struct SubAgentSummaryCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(Array(summary.results.enumerated()), id: \.offset) { _, result in
-                SubAgentResultRow(result: result)
+                SubAgentResultRow(result: result).rowScope("agent:\(result.agent_id)")
             }
         }
         .accessibilityElement(children: .contain)
@@ -191,7 +191,7 @@ struct SubAgentSummaryCard: View {
 /// One sub-agent's outcome, its detail collapsed to three lines.
 struct SubAgentResultRow: View {
     let result: SubAgentResult
-    @State private var expanded = false
+    @RowOpen("result") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
@@ -228,7 +228,7 @@ struct SubAgentResultRow: View {
 struct SubmitUseCard: View {
     let toolName: String
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("submit") private var expanded: Bool
 
     private var title: String {
         switch toolName {
@@ -264,7 +264,7 @@ struct SubmitUseCard: View {
 /// A `continue_subagent` call: which sub-agent goes on, for how long, and why.
 struct ContinueSubagentUseCard: View {
     let block: JSONValue
-    @State private var expanded = false
+    @RowOpen("continue") private var expanded: Bool
 
     /// The call's turns, when they are a whole number above zero. A call the server
     /// rejected keeps what the model sent, which may be neither.
@@ -301,7 +301,7 @@ struct ContinueSubagentUseCard: View {
 /// A `spawn_agents` result without a summary: each task, as started.
 struct SubAgentStartedCard: View {
     let tasks: [SubAgentTask]
-    @State private var expanded = false
+    @RowOpen("started") private var expanded: Bool
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {

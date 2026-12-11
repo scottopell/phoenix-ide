@@ -286,7 +286,7 @@ impl SupervisorHandle {
         expected_schema: Option<Value>,
     ) -> Result<CallOutcome, CallFailure> {
         let (reply, mut receive) = oneshot::channel();
-        let deadline = tokio::time::Instant::now()
+        let deadline = phoenix_time::timer::Instant::now()
             .checked_add(self.snapshot().config.tool_call_timeout())
             .ok_or_else(|| {
                 McpOneShotError::NotDispatched(
@@ -306,7 +306,7 @@ impl SupervisorHandle {
         tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(McpOneShotError::NotDispatched("MCP tool call cancelled".into()).into()),
-            () = tokio::time::sleep_until(deadline) => {
+            () = phoenix_time::timer::sleep_until(deadline) => {
                 return Err(McpOneShotError::NotDispatched("MCP tool call timed out while enqueueing".into()).into());
             }
             result = self.mailbox.send(command) => result.map_err(|_| McpOneShotError::NotDispatched(stopped()))?,
@@ -314,7 +314,7 @@ impl SupervisorHandle {
         let completed = tokio::select! {
             biased;
             result = &mut receive => Some(result),
-            () = tokio::time::sleep_until(deadline) => None,
+            () = phoenix_time::timer::sleep_until(deadline) => None,
         };
         if let Some(result) = completed {
             result
@@ -884,7 +884,7 @@ impl Actor {
                 Ok(()) => return,
                 Err(error) => {
                     tracing::warn!(%error, "MCP supervisor transport teardown failed after mailbox close; retrying");
-                    tokio::time::sleep(Duration::from_secs(5)).await;
+                    phoenix_time::timer::sleep(Duration::from_secs(5)).await;
                 }
             }
         }
@@ -920,7 +920,7 @@ impl Actor {
                 self.retry_attempt = self.retry_attempt.saturating_add(1);
                 self.state = SupervisorState::Recovering;
                 self.snapshot.next_retry_at = Some(
-                    chrono::Utc::now()
+                    phoenix_time::utc_now()
                         .timestamp()
                         .saturating_add(i64::try_from(delay.as_secs()).unwrap_or(i64::MAX)),
                 );
@@ -1905,7 +1905,7 @@ mod epoch_tests {
                 )
                 .await
         });
-        tokio::time::timeout(Duration::from_secs(5), started.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started.recv())
             .await
             .unwrap()
             .unwrap();
@@ -1929,7 +1929,7 @@ mod epoch_tests {
             serde_json::json!({"type":"object","required":["new"]});
         releases.add_permits(2);
         first.await.unwrap().unwrap();
-        let result = tokio::time::timeout(Duration::from_secs(5), receive)
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), receive)
             .await
             .unwrap()
             .unwrap()
@@ -1967,11 +1967,11 @@ mod epoch_tests {
                 .await
             }
         });
-        () = tokio::time::timeout(Duration::from_secs(5), http_started.recv())
+        () = phoenix_time::timer::timeout(Duration::from_secs(5), http_started.recv())
             .await
             .expect("first HTTP call starts in time")
             .expect("first HTTP call started");
-        () = tokio::time::timeout(Duration::from_secs(5), http_started.recv())
+        () = phoenix_time::timer::timeout(Duration::from_secs(5), http_started.recv())
             .await
             .expect("second HTTP call starts in time")
             .expect("second HTTP call starts concurrently");
@@ -2005,7 +2005,7 @@ mod epoch_tests {
                     .await
             }
         });
-        () = tokio::time::timeout(Duration::from_secs(5), stdio_started.recv())
+        () = phoenix_time::timer::timeout(Duration::from_secs(5), stdio_started.recv())
             .await
             .expect("first stdio call starts in time")
             .expect("first stdio call started");
@@ -2014,7 +2014,7 @@ mod epoch_tests {
             "the actor queues stdio calls sequentially"
         );
         stdio_releases.add_permits(1);
-        () = tokio::time::timeout(Duration::from_secs(5), stdio_started.recv())
+        () = phoenix_time::timer::timeout(Duration::from_secs(5), stdio_started.recv())
             .await
             .expect("second stdio call starts in time")
             .expect("second stdio call started");
@@ -2165,14 +2165,14 @@ mod epoch_tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), started.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started.recv())
             .await
             .unwrap()
             .unwrap();
         let RecoveryClaim::Leader(permit) = handle.claim_oauth_recovery(0).await else {
             panic!("OAuth recovery owner");
         };
-        let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        let outcome = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .unwrap()
             .unwrap()
@@ -2266,7 +2266,7 @@ mod epoch_tests {
             let handle = handle.clone();
             async move { handle.claim_recovery(0).await }
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -2339,7 +2339,7 @@ mod epoch_tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -2469,7 +2469,7 @@ mod epoch_tests {
                     .await
             }
         });
-        () = tokio::time::timeout(Duration::from_secs(5), started.recv())
+        () = phoenix_time::timer::timeout(Duration::from_secs(5), started.recv())
             .await
             .expect("HTTP call starts in time")
             .expect("HTTP call started");

@@ -3,9 +3,11 @@ import XCTest
 
 @testable import PhoenixMobile
 
-/// Where the transcript is while a reply arrives.
+/// Where the transcript is while a reply arrives (REQ-IOS-028), on the lazy stack. The
+/// same cases run on the collection transcript (ADR-370) in
+/// `TranscriptFollowOnTheCollectionTests`: the rules are the container's to keep.
 @MainActor
-final class TranscriptFollowTests: XCTestCase {
+class TranscriptFollowTests: XCTestCase {
     @Observable
     final class Model {
         var text: String
@@ -62,29 +64,98 @@ final class TranscriptFollowTests: XCTestCase {
             .filter { !($0 is UITextView) }.max { $0.contentSize.height < $1.contentSize.height })
     }
 
-    /// How far the streaming text's end is below the transcript's edge. The content's
-    /// height is an estimate in a lazy stack, and says nothing.
-    private func below(_ view: UIScrollView) -> CGFloat {
+    /// How far the streaming text's end is below the transcript's edge, once it is drawn.
+    /// The content's height is an estimate in a lazy stack, and says nothing.
+    private func below(_ view: UIScrollView) throws -> CGFloat {
+        try XCTUnwrap(replyEndBelow(view), "the reply's text is drawn")
+    }
+
+    /// The reply's text view, if drawn.
+    private func replyText(_ view: UIScrollView) -> UITextView? {
         func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
-        let text = all(view).compactMap { $0 as? UITextView }.first {
+        // On screen: a container may keep a row it reuses, hidden.
+        func shown(_ view: UIView) -> Bool {
+            var next: UIView? = view
+            while let each = next {
+                if each.isHidden || each.alpha == 0 { return false }
+                next = each.superview
+            }
+            return true
+        }
+        let replies = all(view).compactMap { $0 as? UITextView }.filter {
             $0.window != nil && ($0.text.hasPrefix("Start.") || $0.text.hasPrefix("The first words"))
         }
-        guard let text else { return .infinity }
-        return text.convert(text.bounds, to: view).maxY - view.bounds.maxY
+        // One on screen first; a lazy stack may hold the reply's text in a view it hides
+        // while it is laid out.
+        return replies.first(where: shown) ?? replies.first
+    }
+
+    /// How far the reply's text ends below the transcript's edge, if it is drawn.
+    private func replyEndBelow(_ view: UIScrollView) -> CGFloat? {
+        replyText(view).map { $0.convert($0.bounds, to: view).maxY - view.bounds.maxY }
+    }
+
+    /// Turns the run loop until the transcript has laid out what it was given: the reply's
+    /// text shows `words`, and the offset and content height held for three turns.
+    private func settled(_ view: UIScrollView, showing words: String? = nil) {
+        var last: CGPoint?
+        var still = 0
+        let done = turnMainRunLoop(atMost: 1000) {
+            if let words, !(replyText(view)?.text.contains(words) ?? false) {
+                still = 0
+                return false
+            }
+            let now = CGPoint(x: view.contentOffset.y, y: view.contentSize.height)
+            still = last.map { abs($0.x - now.x) < 0.5 && abs($0.y - now.y) < 0.5 } == true ? still + 1 : 0
+            last = now
+            return still >= 3
+        }
+        XCTAssertTrue(done, "the transcript settled")
     }
 
     /// The reader moves the transcript, as with a finger; where it stops is decided once
-    /// the run loop has run.
+    /// the run loop has run. On the collection, the gesture is told by the scroll view's
+    /// delegate, as UIKit tells it.
     private func read(_ move: () -> Void) {
+        if TranscriptContainer.usesCollection, let controller = TranscriptCollectionController.current,
+           let view = controller.collectionView {
+            controller.scrollViewWillBeginDragging(view)
+            move()
+            controller.scrollViewDidScroll(view)
+            controller.scrollViewDidEndDragging(view, willDecelerate: false)
+            return
+        }
         TranscriptScrollBridge.readerGestureForTesting = true
         defer { TranscriptScrollBridge.readerGestureForTesting = false }
         move()
     }
 
-    private func grow(_ model: Model, _ times: Int = 6) {
+    /// The reply grows `times` times. With `view`, each growth is waited for until it is
+    /// drawn and the transcript is still; without, for a quarter second.
+    private func grow(_ model: Model, _ times: Int = 6, in view: UIScrollView? = nil) {
         for index in 0..<times {
-            model.text += " more words that arrive, number \(index), and wrap onto another line"
-            settle(0.25)
+            let words = "number \(index), and wrap onto another line"
+            model.text += " more words that arrive, " + words
+            if let view {
+                // The reply's text may show the end of an earlier growth with the same
+                // words: the count of them says this one is drawn.
+                let count = model.text.components(separatedBy: words).count - 1
+                var last: CGPoint?
+                var still = 0
+                let done = turnMainRunLoop(atMost: 1000) {
+                    guard let text = replyText(view)?.text, text.components(separatedBy: words).count - 1 >= count else {
+                        still = 0
+                        return false
+                    }
+                    let now = CGPoint(x: view.contentOffset.y, y: view.contentSize.height)
+                    still = last.map { abs($0.x - now.x) < 0.5 && abs($0.y - now.y) < 0.5 } == true ? still + 1 : 0
+                    last = now
+                    return still >= 3
+                }
+                XCTAssertTrue(done, "growth \(index) is drawn and the transcript is still")
+            } else {
+                settle(0.25)
+            }
         }
     }
 
@@ -116,9 +187,9 @@ final class TranscriptFollowTests: XCTestCase {
     func testAtTheBottomItFollowsWhatArrives() throws {
         let model = Model("Start.")
         let view = try transcript(model)
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
         grow(model)
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
     }
 
     func testAReplyThatStartsIsShown() throws {
@@ -126,9 +197,9 @@ final class TranscriptFollowTests: XCTestCase {
         let view = try transcript(model)
         model.text = "The first words of a reply."
         settle()
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
         grow(model)
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
     }
 
     func testAReaderFarUpIsNotMoved() throws {
@@ -137,11 +208,30 @@ final class TranscriptFollowTests: XCTestCase {
         for up in [400, 900, 1_500] as [CGFloat] {
             read { view.contentOffset.y = max(0, view.contentOffset.y - up) }
             settle()
-            XCTAssertGreaterThan(below(view), 200, "at \(up)")
+            // A container that draws only rows near the view has not drawn the reply at all.
+            if let below = replyEndBelow(view) { XCTAssertGreaterThan(below, 200, "at \(up)") }
             let place = view.contentOffset.y
             grow(model, 3)
             XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "at \(up)")
         }
+    }
+
+    /// A message's text in the middle of the view, and where it is in the view. A
+    /// container may change the offset to keep what is shown in place, as rows above are
+    /// sized: what is read is the text, not the offset.
+    private func readText(_ view: UIScrollView) -> (text: String, y: CGFloat)? {
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let middle = view.bounds.midY
+        let texts = all(view).compactMap { $0 as? UITextView }.filter { $0.window != nil && $0.text.hasPrefix("Message ") }
+        guard let text = texts.min(by: { abs($0.convert($0.bounds, to: view).midY - middle) < abs($1.convert($1.bounds, to: view).midY - middle) })
+        else { return nil }
+        return (text.text, text.convert(text.bounds, to: view).minY - view.bounds.minY)
+    }
+
+    private func y(of text: String, in view: UIScrollView) -> CGFloat? {
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        return all(view).compactMap { $0 as? UITextView }.first { $0.window != nil && $0.text == text }
+            .map { $0.convert($0.bounds, to: view).minY - view.bounds.minY }
     }
 
     func testABubbleThatComesBackIntoViewMovesNothing() throws {
@@ -153,9 +243,15 @@ final class TranscriptFollowTests: XCTestCase {
         settle()
         model.text += " and a few more words that arrive meanwhile, over several lines of the bubble"
         settle()
-        read { view.contentOffset.y = bottom - 250 }
+        var read: (text: String, y: CGFloat)?
+        self.read {
+            view.contentOffset.y = bottom - 250
+            view.layoutIfNeeded()
+            read = readText(view)
+        }
         settle()
-        XCTAssertEqual(view.contentOffset.y, bottom - 250, accuracy: 2)
+        let shown = try XCTUnwrap(read, "a message is in view")
+        XCTAssertEqual(try XCTUnwrap(y(of: shown.text, in: view)), shown.y, accuracy: 2, "what is read stays where it is")
     }
 
     func testAReaderInsideALongReplyIsNotMoved() throws {
@@ -174,14 +270,15 @@ final class TranscriptFollowTests: XCTestCase {
         let view = try transcript(model)
         read { view.contentOffset.y -= 1_500 }
         settle()
-        for _ in 0..<40 where below(view) > 0 {
-            read { view.contentOffset.y += min(below(view), 200) }
+        for _ in 0..<40 where replyEndBelow(view).map({ $0 > 0 }) ?? true {
+            let step = min(replyEndBelow(view) ?? 200, 200)
+            read { view.contentOffset.y += step }
             settle(0.05)
         }
         settle()
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
         grow(model)
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
     }
 
     /// It grows downwards from where the user tapped. At the very bottom the scroll
@@ -232,7 +329,7 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 1, "sent")
         settle()
         XCTAssertGreaterThan(view.contentOffset.y, place + 700)
-        XCTAssertLessThan(below(view), 0)
+        XCTAssertLessThan(try below(view), 0)
     }
 
     /// With one or two queued, the end of the reply and what was sent both fit: the
@@ -246,9 +343,9 @@ final class TranscriptFollowTests: XCTestCase {
             let view = try transcript(model, session)
             for round in 0..<10 {
                 model.text += " more words that arrive, number \(round), and wrap onto another line"
-                settle(0.25)
-                XCTAssertLessThan(below(view), -30, "\(count) queued, round \(round): the queue is below the edge")
-                XCTAssertGreaterThan(below(view), -200, "\(count) queued, round \(round): not left behind")
+                settled(view, showing: "number \(round), and wrap")
+                XCTAssertLessThan(try below(view), -30, "\(count) queued, round \(round): the queue is below the edge")
+                XCTAssertGreaterThan(try below(view), -200, "\(count) queued, round \(round): not left behind")
             }
         }
     }
@@ -260,35 +357,35 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 1)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        grow(model, 3)
-        XCTAssertLessThan(below(view), -30)
+        grow(model, 3, in: view)
+        XCTAssertLessThan(try below(view), -30)
         await queue(session, 12, "more")
-        settle()
+        settled(view)
         // What was sent is shown; the reader goes back to where the reply ends.
-        for _ in 0..<80 where !below(view).isFinite || below(view) < -10 {
+        for _ in 0..<80 where replyEndBelow(view).map({ $0 < -10 }) ?? true {
             read { view.contentOffset.y -= 40 }
-            settle(0.03)
+            settled(view)
         }
-        settle()
-        grow(model, 3)
-        XCTAssertEqual(below(view), 0, accuracy: 25, "the reply's end, not the queue's")
+        settled(view)
+        grow(model, 3, in: view)
+        XCTAssertEqual(try below(view), 0, accuracy: 25, "the reply's end, not the queue's")
         for id in session.outbox.visibleEntries.map(\.localId).dropFirst() { await session.outbox.dismiss(id) }
-        settle()
+        settled(view)
         // In view, so that its height is known to be small again: moved there as a layout
         // would, not by the reader, whose finger let go at the tail would be followed back.
         view.contentOffset.y += 80
-        settle()
-        XCTAssertLessThan(below(view), -30)
-        grow(model, 4)
-        XCTAssertEqual(below(view), 0, accuracy: 25, "still the reply's end")
+        settled(view)
+        XCTAssertLessThan(try below(view), -30)
+        grow(model, 4, in: view)
+        XCTAssertEqual(try below(view), 0, accuracy: 25, "still the reply's end")
 
         // The next reply starts over.
         model.text = ""
-        settle()
+        settled(view)
         model.text = "Start."
-        settle()
-        grow(model, 6)
-        XCTAssertLessThan(below(view), -30, "the next reply keeps the short queue in view")
+        settled(view)
+        grow(model, 6, in: view)
+        XCTAssertLessThan(try below(view), -30, "the next reply keeps the short queue in view")
     }
 
     /// A smaller view, by rotation or the keyboard, follows the reply's end while the
@@ -298,16 +395,16 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 3)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        grow(model, 2)
-        XCTAssertLessThan(below(view), -30, "the queue in view")
+        grow(model, 2, in: view)
+        XCTAssertLessThan(try below(view), -30, "the queue in view")
         model.height = 260
-        settle()
-        grow(model, 3)
-        XCTAssertEqual(below(view), 0, accuracy: 25, "too small for the queue: the reply's end")
+        settled(view)
+        grow(model, 3, in: view)
+        XCTAssertEqual(try below(view), 0, accuracy: 25, "too small for the queue: the reply's end")
         model.height = 500
-        settle()
-        grow(model, 3)
-        XCTAssertLessThan(below(view), -30, "large again: the queue in view")
+        settled(view)
+        grow(model, 3, in: view)
+        XCTAssertLessThan(try below(view), -30, "large again: the queue in view")
     }
 
     func testNothingMovesWhenAQueuedMessageLeavesOrIsRetried() async throws {
@@ -334,13 +431,13 @@ final class TranscriptFollowTests: XCTestCase {
         let model = Model("Start.")
         model.startedAfter = 30
         let view = try transcript(model)
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
         let long = String(repeating: "A long message from another device that wraps onto many lines. ", count: 40)
         model.duringReply = [try JSONDecoder().decode(Message.self, from: Data(
             #"{"message_id":"during","sequence_id":31,"message_type":"user","content":{"text":"\#(long)"}}"#.utf8))]
         settle()
         grow(model, 4)
-        XCTAssertEqual(below(view), 0, accuracy: 25, "the reply's end, not the message's below it")
+        XCTAssertEqual(try below(view), 0, accuracy: 25, "the reply's end, not the message's below it")
     }
 
     /// A short message that arrived during the reply stays in view below it as it grows,
@@ -357,7 +454,7 @@ final class TranscriptFollowTests: XCTestCase {
                                     "drawn")
         let frame = message.convert(message.bounds, to: view)
         XCTAssertLessThanOrEqual(frame.maxY, view.bounds.maxY + 1, "in view below the reply: \(frame.maxY - view.bounds.maxY)")
-        XCTAssertLessThan(below(view), 0, "the reply's end above it")
+        XCTAssertLessThan(try below(view), 0, "the reply's end above it")
     }
 
     private func agentRow(_ id: String, _ sequence: Int, _ text: String) throws -> Message {
@@ -395,20 +492,21 @@ final class TranscriptFollowTests: XCTestCase {
         let view = try transcript(model, session)
         // Up until the bubble's end is below the bottom edge, then down past it: a
         // reader who comes back near the reply's end follows it.
-        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
+        for _ in 0..<80 where replyEndBelow(view).map({ $0 < 40 }) ?? true {
             read { view.contentOffset.y -= 40 }
-            settle(0.03)
+            settled(view)
         }
-        settle()
-        read { view.contentOffset.y += below(view) + 80 }
-        settle()
-        XCTAssertEqual(below(view), -80, accuracy: 10)
+        settled(view)
+        let back = try below(view) + 80
+        read { view.contentOffset.y += back }
+        settled(view)
+        XCTAssertEqual(try below(view), -80, accuracy: 10)
         let place = view.contentOffset.y
-        grow(model, 1)
+        grow(model, 1, in: view)
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "it grows into free space")
-        grow(model, 14)
+        grow(model, 14, in: view)
         XCTAssertGreaterThan(view.contentOffset.y, place + 20)
-        XCTAssertEqual(below(view), 0, accuracy: 25, "the bubble's end, not the queue's")
+        XCTAssertEqual(try below(view), 0, accuracy: 25, "the bubble's end, not the queue's")
     }
 
     /// The reply's end exactly at the bottom edge: the first growth is followed to the
@@ -418,33 +516,34 @@ final class TranscriptFollowTests: XCTestCase {
         await queue(session, 14)
         let model = Model("Start.")
         let view = try transcript(model, session)
-        for _ in 0..<80 where !below(view).isFinite || below(view) < 40 {
+        for _ in 0..<80 where replyEndBelow(view).map({ $0 < 40 }) ?? true {
             read { view.contentOffset.y -= 40 }
-            settle(0.03)
+            settled(view)
         }
-        settle()
+        settled(view)
         // Back down as a reader does, in steps, the last of which puts the reply's end
         // at the edge: each is a move at the tail, not only the last.
-        while below(view) > 10 {
+        while try below(view) > 10 {
             read { view.contentOffset.y += 10 }
-            settle(0.05)
+            settled(view)
         }
-        read { view.contentOffset.y += below(view) }
-        settle()
-        XCTAssertEqual(below(view), 0, accuracy: 2)
+        let last = try below(view)
+        read { view.contentOffset.y += last }
+        settled(view)
+        XCTAssertEqual(try below(view), 0, accuracy: 2)
         for round in 0..<4 {
-            grow(model, 1)
-            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round): the bubble's end, not the queue's")
+            grow(model, 1, in: view)
+            XCTAssertEqual(try below(view), 0, accuracy: 25, "round \(round): the bubble's end, not the queue's")
         }
         // The correction after a scroll converges: at most one per follow, and nothing
         // moves the view again once the layout has settled.
         let follows = ConversationTranscriptView.replyEndFollowsForTesting
         let corrections = ConversationTranscriptView.replyEndCorrectionsForTesting
         for round in 0..<12 {
-            grow(model, 1)
-            XCTAssertEqual(below(view), 0, accuracy: 25, "round \(round)")
+            grow(model, 1, in: view)
+            XCTAssertEqual(try below(view), 0, accuracy: 25, "round \(round)")
             let place = view.contentOffset.y
-            settle(0.6)
+            settled(view)
             XCTAssertEqual(view.contentOffset.y, place, accuracy: 0.5, "round \(round): moved again")
         }
         let followed = ConversationTranscriptView.replyEndFollowsForTesting - follows
@@ -462,13 +561,18 @@ final class TranscriptFollowTests: XCTestCase {
         // process's first test (tasks/42013); in the app it draws them
         // (testATallQueueAtLoadIsDrawn).
         await queue(session, 40)
-        settle()
+        settled(view)
         // The bubble's end is above the top edge, and this is not the very bottom.
         read { view.contentOffset.y -= 300 }
-        settle()
+        settled(view)
         let before = try picture(of: view)
         XCTAssertFalse(try isBlank(before), "something is drawn to compare")
-        grow(model, 4)
+        // The reply is off screen: it need not be drawn as it grows, so each growth is
+        // waited for until the transcript is still.
+        for index in 0..<4 {
+            model.text += " more words that arrive, number \(index), and wrap onto another line"
+            settled(view)
+        }
         // What the reader sees. The offset itself can change as the lazy stack corrects
         // its estimate of rows that are not drawn.
         XCTAssertEqual(try picture(of: view), before, "the queue on screen moved")
@@ -536,13 +640,13 @@ final class TranscriptFollowTests: XCTestCase {
             $0.window != nil && $0.text.hasPrefix("Start.")
         })
         XCTAssertLessThan(reply.convert(reply.bounds, to: view).minY, view.bounds.minY, "the reply's start is above the view")
-        let place = below(view)
+        let place = try below(view)
         model.arrived += 1
         settle()
         let options = XCTExpectedFailure.Options()
         options.isStrict = false
-        XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
-            XCTAssertEqual(below(view), place, accuracy: 2, "the reply did not move")
+        try XCTExpectFailure("A row inserted above the reply moves a reader inside it: tasks/42014", options: options) {
+            XCTAssertEqual(try below(view), place, accuracy: 2, "the reply did not move")
         }
     }
 
@@ -566,8 +670,20 @@ final class TranscriptFollowTests: XCTestCase {
         grow(model, 3)
         model.height = 260
         settle()
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
         grow(model, 3)
-        XCTAssertLessThan(below(view), 1)
+        XCTAssertLessThan(try below(view), 1)
+    }
+}
+
+/// The follow cases above, on the collection transcript (ADR-370).
+@MainActor
+final class TranscriptFollowOnTheCollectionTests: TranscriptFollowTests {
+    override func setUp() async throws {
+        UserDefaults.standard.set(TranscriptContainer.collection, forKey: TranscriptContainer.key)
+    }
+
+    override func tearDown() async throws {
+        UserDefaults.standard.removeObject(forKey: TranscriptContainer.key)
     }
 }

@@ -562,7 +562,7 @@ mod tests {
         // place before we send TERM.
         let mut ready = false;
         for _ in 0..100 {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(50)).await;
             let p = tool
                 .run(json!({"op": "peek", "handle": handle.clone()}), c.clone())
                 .await;
@@ -591,7 +591,7 @@ mod tests {
                 .await
         });
 
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(500)).await;
 
         let kill_kill = tool
             .run(
@@ -661,7 +661,7 @@ mod tests {
         let v = parse_response(&spawn);
         let handle = v["handle"].as_str().unwrap().to_string();
 
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(300)).await;
 
         let pkill = std::process::Command::new("pkill")
             .args(["-KILL", "-f", &unique])
@@ -728,7 +728,7 @@ mod tests {
                     break p;
                 }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(50)).await;
         };
 
         let kill = std::process::Command::new("kill")
@@ -1353,7 +1353,7 @@ mod tests {
             c.clone(),
         );
         let cancel_task = async {
-            tokio::time::sleep(Duration::from_millis(200)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(200)).await;
             cancel.cancel();
         };
         let (result, ()) = tokio::join!(tool_future, cancel_task);

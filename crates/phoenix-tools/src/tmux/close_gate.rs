@@ -11,9 +11,10 @@ use std::time::Duration;
 use phoenix_core::process_identity::{
     current_process_identity, process_identity_matches, ProcessIdentity,
 };
+use phoenix_time::monotonic_raw_ns;
+use phoenix_time::timer::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
-use tokio::time::Instant;
 
 use super::backend::{TmuxDestructiveEntry, TokenBoundKill, SERVER_TOKEN_VAR};
 use super::probe::command_output;
@@ -33,7 +34,7 @@ struct ServerReport {
 struct ApprovalContext<'a> {
     nonce: &'a str,
     pid: u32,
-    expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
     raw_deadline_ns: u64,
     expected_process: ProcessIdentity,
     report: &'a ServerReport,
@@ -103,30 +104,6 @@ fn canonical_uuid(value: &str) -> bool {
         })
 }
 
-/// `CLOCK_MONOTONIC_RAW` is shared across Phoenix and its exec'd helper on
-/// Linux/macOS. No wall-clock fallback is permitted for destructive approval.
-fn monotonic_raw_ns() -> Option<u64> {
-    #[cfg(any(target_os = "linux", target_os = "macos"))]
-    unsafe {
-        let mut ts = std::mem::MaybeUninit::<libc::timespec>::uninit();
-        if libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, ts.as_mut_ptr()) != 0 {
-            return None;
-        }
-        let ts = ts.assume_init();
-        if !(0..1_000_000_000).contains(&ts.tv_nsec) {
-            return None;
-        }
-        u64::try_from(ts.tv_sec)
-            .ok()?
-            .checked_mul(1_000_000_000)?
-            .checked_add(u64::try_from(ts.tv_nsec).ok()?)
-    }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-    {
-        None
-    }
-}
-
 /// Recognized helper argv are consumed before normal application startup.
 /// Returning `None` means this is not the helper command; malformed recognized
 /// invocations return `Some(Err)` so they can never fall through to the server.
@@ -170,7 +147,7 @@ fn run_helper_args(args: &[std::ffi::OsString]) -> Result<(), &'static str> {
         .checked_sub(raw_now)
         .filter(|n| *n > 0)
         .ok_or("close-gate deadline elapsed")?;
-    let expires = tokio::time::Instant::now()
+    let expires = phoenix_time::timer::Instant::now()
         .checked_add(Duration::from_nanos(remaining))
         .ok_or("invalid close-gate deadline")?;
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -179,7 +156,7 @@ fn run_helper_args(args: &[std::ffi::OsString]) -> Result<(), &'static str> {
         .build()
         .map_err(|_| "cannot create bounded helper runtime")?;
     if monotonic_raw_ns().is_none_or(|now| now >= deadline_ns)
-        || tokio::time::Instant::now() >= expires
+        || phoenix_time::timer::Instant::now() >= expires
     {
         return Err("close-gate deadline elapsed");
     }
@@ -191,9 +168,9 @@ async fn helper_protocol(
     nonce: &str,
     pid: u32,
     raw_deadline_ns: u64,
-    expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
 ) -> Result<(), &'static str> {
-    tokio::time::timeout_at(expires, async {
+    phoenix_time::timer::timeout_at(expires, async {
         let mut stream = UnixStream::connect(endpoint)
             .await
             .map_err(|_| "close-gate unavailable")?;
@@ -283,7 +260,7 @@ async fn approve_helper_with_observer_and_entry<F>(
 where
     F: FnMut(ProcessIdentity) -> bool,
 {
-    tokio::time::timeout_at(context.expires, async {
+    phoenix_time::timer::timeout_at(context.expires, async {
         let (stream, _) = listener
             .accept()
             .await
@@ -608,7 +585,7 @@ pub async fn retire_exact_on_server_with_entry(
     };
     let stderr_drain = async { drain_capped(stderr, 8192).await.map_err(|e| e.to_string()) };
     let operation = async { tokio::try_join!(approval, child_wait, stdout_drain, stderr_drain) };
-    let result = match tokio::time::timeout_at(expires, operation).await {
+    let result = match phoenix_time::timer::timeout_at(expires, operation).await {
         Ok(Ok(result)) => result,
         Ok(Err(e)) => {
             return if Instant::now() >= expires {
@@ -795,7 +772,7 @@ mod tests {
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let path = dir.path().join("gate.sock");
         let listener = UnixListener::bind(&path).unwrap();
-        let expires = tokio::time::Instant::now() + Duration::from_secs(2);
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_secs(2);
         let expected = ProcessIdentity {
             pid: 42,
             start_time: 9,
@@ -841,7 +818,7 @@ mod tests {
         assert_eq!(result, Err("close-gate request truncated"));
         client.await.unwrap();
 
-        let past_deadline = tokio::time::Instant::now() - Duration::from_millis(1);
+        let past_deadline = phoenix_time::timer::Instant::now() - Duration::from_millis(1);
         assert_eq!(
             approve_helper_with_observer(
                 &listener,
@@ -878,7 +855,7 @@ mod tests {
             pid: 42,
             token: String::new(),
         };
-        let expires = tokio::time::Instant::now() + Duration::from_secs(20);
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_secs(20);
         let mut approval = Box::pin(approve_request_on_stream(
             stream,
             ApprovalContext {
@@ -893,7 +870,7 @@ mod tests {
         ));
         assert!(futures::poll!(&mut approval).is_pending());
         drop(approval);
-        assert!(tokio::time::timeout(Duration::from_secs(5), client)
+        assert!(phoenix_time::timer::timeout(Duration::from_secs(5), client)
             .await
             .unwrap()
             .unwrap()
@@ -913,7 +890,7 @@ mod tests {
             pid: 42,
             token: "01234567-89ab-cdef-0123-456789abcdef".into(),
         };
-        let expires = tokio::time::Instant::now() + Duration::from_secs(2);
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_secs(2);
         for (name, request, observer_accepts, expected_error) in [
             (
                 "nonce.sock",
@@ -995,7 +972,7 @@ mod tests {
                     stream.write_all(reply).await.unwrap();
                 }
             });
-            let expires = tokio::time::Instant::now() + Duration::from_secs(2);
+            let expires = phoenix_time::timer::Instant::now() + Duration::from_secs(2);
             let result = helper_protocol(
                 &peer_path.to_string_lossy(),
                 nonce,

@@ -5,7 +5,6 @@
 
 use std::path::PathBuf;
 
-use chrono::Utc;
 use phoenix_core::domain::close::ProductConversationId;
 use phoenix_core::domain::db_schema::{InputOrigin, Message, MessageContent, MessageType};
 use phoenix_core::work_scope::WorkScopeId;
@@ -146,7 +145,7 @@ impl Database {
         if in_history_tx(&mut tx, product).await? {
             return Ok(RerunnableCloseFinish::AlreadyHistory);
         }
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         let sequence: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence_id), 0) + 1 FROM messages WHERE conversation_id = ?1",
         )

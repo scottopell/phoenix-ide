@@ -9,6 +9,7 @@ description = "Conversation Markdown block model for native clients, at parity w
 pulldown-cmark = { workspace = true }
 
 [dev-dependencies]
+phoenix-time = { workspace = true }
 proptest = { workspace = true }
 serde = { workspace = true, features = ["derive"] }
 serde_json = { workspace = true }

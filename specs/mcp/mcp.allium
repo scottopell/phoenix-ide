@@ -115,12 +115,9 @@ external entity HttpLifecycleFailure {
     authorization_challenge: String?
 }
 
--- Persisted client identity for an authorization server. Keyed by the
--- authorization server (not the MCP server) so resources sharing one
--- authorization server share a single registration -- registration happens
--- once per authorization server (REQ-MCP-010). A confidential client also
--- persists its secret + token-endpoint auth method, needed to authenticate
--- code exchange and refresh after a restart.
+-- Persisted client identity for an authorization server (REQ-MCP-010).
+-- Explicit loopback registrations are scoped by issuer and exact callback.
+-- Other clients share an issuer-wide registration.
 entity OAuthRegistration {
     auth_server: String
     client_id: String
@@ -607,8 +604,8 @@ rule OAuthClientPreconfigured {
         -- configured HTTP URI on localhost, 127.0.0.1, or [::1], with a nonzero
         -- resolved port and no credentials, query, fragment, whitespace, controls,
         -- or backslashes.
-        -- Both settings together, an invalid URL, or a URL without clientId
-        -- makes the server config unusable. The selected URI is used in both
+        -- Both settings together or an invalid URL makes the server config
+        -- unusable. The selected URI is used in both
         -- authorization and code exchange. A listener on its port (bound before
         -- the URL is surfaced, on both IP families for localhost or the specified IP
         -- literal's family, accepting until the flow resolves)
@@ -650,6 +647,14 @@ rule OAuthClientRegistered {
         -- (the client first verifies code_challenge_methods_supported), the RFC
         -- 8707 resource indicator, and requested_scopes(srv); the verifier is
         -- held for the token exchange (REQ-MCP-011).
+        -- With oauth.callbackUrl, DCR registers that exact validated HTTP
+        -- loopback URI (REQ-MCP-020). A cached registration qualifies only
+        -- when its recorded URI matches exactly. If registration is required
+        -- and fails, there is no pending authorization URL. The loopback
+        -- listener and callback rules also apply to the dynamically registered client.
+        -- When the registration response reports redirect URIs, the list must
+        -- include the exact configured URI. Issuer selection prefers a matching
+        -- cached client, then an issuer offering DCR.
 }
 
 -- The operator completed the browser authorization; exchange the code for
@@ -676,6 +681,8 @@ rule OAuthAuthorized {
     @guidance
         -- Verify callback nonce and issuer before exchange and persistence.
         -- Scope/resource binding and the recovery epoch fence every completion.
+        -- Bind grants received by a dynamically registered loopback client to
+        -- that persisted registration.
         -- Local retirement precedes replacement; remote DELETE cannot block it.
 }
 
@@ -700,6 +707,8 @@ rule TokenRefreshNeeded {
         -- authorization flows; late responses cannot publish old tools/tokens.
         -- A successful refresh response is retained until persistence succeeds,
         -- so retrying a store write never repeats the rotating grant exchange.
+        -- A grant bound to a loopback registration refreshes using that client
+        -- and the current metadata of that client's issuer.
         -- Local quiescence failure and browser-flow failure remain actionable.
 }
 
@@ -1099,7 +1108,7 @@ invariant OneTokenPerServer {
 --
 -- has_preconfigured_client(srv): Bool
 --   True iff srv's config is OAuth carrying a pre-configured public client
---   (an OAuthConfig carrying a PreconfiguredClient -- the oauth.clientId shape).
+--   (an OAuthConfig carrying the configured oauth.clientId).
 --
 -- preconfigured_client_id(srv): String
 --   The clientId from srv's config. Seeded into the OAuthRegistration (with no
@@ -1157,9 +1166,9 @@ invariant OneTokenPerServer {
 --   registration is stored and reused.
 --
 -- has_registration(srv): Bool
---   True iff a persisted OAuthRegistration exists for auth_server_of(srv) --
---   i.e. a client identity is already available for srv's authorization
---   server (pre-configured or previously registered).
+--   True iff a persisted registration for auth_server_of(srv) can be reused.
+--   When a client is dynamically registered with oauth.callbackUrl, its
+--   recorded redirect URI must match the configured URI exactly.
 --
 -- registered_client_id(srv): String
 -- registered_client_secret(srv): String?

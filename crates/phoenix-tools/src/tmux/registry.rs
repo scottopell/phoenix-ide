@@ -77,8 +77,8 @@ const TMUX_CLOSE_DEADLINE: Duration = Duration::from_secs(2);
 const TMUX_SHUTDOWN_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 #[must_use]
-pub fn close_deadline() -> tokio::time::Instant {
-    tokio::time::Instant::now() + TMUX_CLOSE_DEADLINE
+pub fn close_deadline() -> phoenix_time::timer::Instant {
+    phoenix_time::timer::Instant::now() + TMUX_CLOSE_DEADLINE
 }
 
 /// Filename for the Phoenix-shipped tmux server config, written into
@@ -182,7 +182,7 @@ struct TmuxRetirementOriginal {
     authority: TmuxRetirementAuthority,
     exact_process: Option<ProcessIdentity>,
     had_entry: bool,
-    expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
     registry_identity: Arc<()>,
 }
 
@@ -194,8 +194,8 @@ pub struct TmuxRetirementPermit {
     authority: TmuxRetirementAuthority,
     exact_process: Option<ProcessIdentity>,
     had_entry: bool,
-    expires: tokio::time::Instant,
-    cancel_expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
+    cancel_expires: phoenix_time::timer::Instant,
     registry_identity: Arc<()>,
     original: TmuxRetirementOriginal,
 }
@@ -431,11 +431,11 @@ struct TmuxScopeEntry {
 
 #[derive(Clone, Copy, Debug)]
 struct RetirementDeadline {
-    expires: tokio::time::Instant,
+    expires: phoenix_time::timer::Instant,
 }
 
 impl RetirementDeadline {
-    fn new(expires: tokio::time::Instant) -> Self {
+    fn new(expires: phoenix_time::timer::Instant) -> Self {
         Self { expires }
     }
 
@@ -445,7 +445,7 @@ impl RetirementDeadline {
         phase: &'static str,
     ) -> Result<tokio::sync::RwLockReadGuard<'a, HashMap<String, Arc<TmuxScopeEntry>>>, String>
     {
-        tokio::time::timeout_at(self.expires, registry.inner.read())
+        phoenix_time::timer::timeout_at(self.expires, registry.inner.read())
             .await
             .map_err(|_| format!("tmux {phase} registry read lock exceeded the Close deadline"))
     }
@@ -456,7 +456,7 @@ impl RetirementDeadline {
         phase: &'static str,
     ) -> Result<tokio::sync::RwLockWriteGuard<'a, HashMap<String, Arc<TmuxScopeEntry>>>, String>
     {
-        tokio::time::timeout_at(self.expires, registry.inner.write())
+        phoenix_time::timer::timeout_at(self.expires, registry.inner.write())
             .await
             .map_err(|_| format!("tmux {phase} registry write lock exceeded the Close deadline"))
     }
@@ -498,7 +498,7 @@ impl RetirementDeadline {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObservedWindow {
     pub exit_code: Option<i32>,
-    pub occurred_at: Option<std::time::SystemTime>,
+    pub occurred_at: Option<phoenix_time::SystemTime>,
     pub final_tail: Vec<String>,
 }
 
@@ -836,7 +836,7 @@ impl TmuxRegistry {
     async fn probe_socket_until(
         &self,
         socket_path: &Path,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> std::io::Result<Option<ProbeResult>> {
         self.backend.probe(socket_path, Some(expires)).await
     }
@@ -856,7 +856,7 @@ impl TmuxRegistry {
     async fn read_server_token_until(
         &self,
         socket_path: &Path,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Option<Option<String>> {
         match self
             .backend
@@ -935,7 +935,7 @@ impl TmuxRegistry {
         &self,
         current: PathBuf,
         legacy: Option<PathBuf>,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<PathBuf, TmuxError> {
         let current_probe = self
             .probe_socket_until(&current, expires)
@@ -1010,7 +1010,7 @@ impl TmuxRegistry {
         work_scope: &ResourceScopeKey,
         legacy_worktree_path: Option<&Path>,
         legacy_conversation_id: Option<&str>,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<PersistentTmuxDiscovery, TmuxError> {
         let current_socket = match work_scope {
             ResourceScopeKey::Work(id) => {
@@ -1331,7 +1331,7 @@ impl TmuxRegistry {
     async fn exact_identity_state(
         &self,
         identity: &TmuxServerInstanceIdentity,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<ExactTmuxIdentityState, TmuxError> {
         let Some(result) = self
             .probe_socket_until(&identity.socket_path, expires)
@@ -1353,7 +1353,7 @@ impl TmuxRegistry {
         &self,
         identity: &TmuxServerInstanceIdentity,
         result: ProbeResult,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<ExactTmuxIdentityState, TmuxError> {
         match result {
             ProbeResult::NoSocket | ProbeResult::NoServer => Ok(ExactTmuxIdentityState::Absent),
@@ -1517,7 +1517,7 @@ impl TmuxRegistry {
         had_entry: bool,
         authority: TmuxRetirementAuthority,
         exact_process: Option<ProcessIdentity>,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> TmuxRetirementPermit {
         server.retirement_generation = server.retirement_generation.wrapping_add(1);
         server.retirement_fenced = true;
@@ -1562,7 +1562,7 @@ impl TmuxRegistry {
         work_scope: &ResourceScopeKey,
         legacy_worktree_path: Option<&Path>,
         legacy_conversation_id: Option<&str>,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<TmuxRetirementPermit, TmuxRetirementOutcome> {
         self.begin_retirement_inner(
             work_scope,
@@ -1585,7 +1585,7 @@ impl TmuxRegistry {
         &self,
         work_scope: &ResourceScopeKey,
         discovery: &PersistentTmuxDiscovery,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<TmuxRetirementPermit, TmuxRetirementOutcome> {
         let authority = match discovery {
             PersistentTmuxDiscovery::EndpointAbsent => TmuxRetirementAuthority::EndpointAbsent,
@@ -1618,7 +1618,7 @@ impl TmuxRegistry {
         &self,
         work_scope: &ResourceScopeKey,
         persisted: &TmuxServerInstanceIdentity,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<TmuxRetirementRehydration, TmuxError> {
         let deadline = RetirementDeadline::new(expires);
         let current_entry = match deadline
@@ -1629,7 +1629,8 @@ impl TmuxRegistry {
             Err(reason) => return Ok(TmuxRetirementRehydration::Residual { reason }),
         };
         if let Some(entry) = current_entry {
-            let Ok(current) = tokio::time::timeout_at(expires, entry.server.read()).await else {
+            let Ok(current) = phoenix_time::timer::timeout_at(expires, entry.server.read()).await
+            else {
                 return Ok(TmuxRetirementRehydration::Residual {
                     reason: "tmux entry identity read lock exceeded the Close deadline".to_string(),
                 });
@@ -1687,7 +1688,8 @@ impl TmuxRegistry {
                             });
                         }
                         let Ok(mut current) =
-                            tokio::time::timeout_at(expires, authoritative.server.write()).await
+                            phoenix_time::timer::timeout_at(expires, authoritative.server.write())
+                                .await
                         else {
                             return Ok(TmuxRetirementRehydration::Residual {
                                 reason:
@@ -1770,7 +1772,7 @@ impl TmuxRegistry {
         &self,
         work_scope: &ResourceScopeKey,
         persisted: &TmuxServerInstanceIdentity,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<TmuxRetirementRehydration, TmuxError> {
         match self.exact_identity_state(persisted, expires).await? {
             ExactTmuxIdentityState::Absent => Ok(TmuxRetirementRehydration::AbsenceVerified),
@@ -1799,7 +1801,8 @@ impl TmuxRegistry {
                 };
 
                 let current_identity = {
-                    let Ok(server) = tokio::time::timeout_at(expires, entry.server.read()).await
+                    let Ok(server) =
+                        phoenix_time::timer::timeout_at(expires, entry.server.read()).await
                     else {
                         return Ok(TmuxRetirementRehydration::Residual {
                             reason: "tmux rehydrated entry identity read lock exceeded the Close deadline"
@@ -1867,7 +1870,8 @@ impl TmuxRegistry {
                             });
                         }
                         let Ok(mut server) =
-                            tokio::time::timeout_at(expires, authoritative.server.write()).await
+                            phoenix_time::timer::timeout_at(expires, authoritative.server.write())
+                                .await
                         else {
                             return Ok(TmuxRetirementRehydration::Residual {
                                 reason: "tmux rehydrated retirement fence write lock exceeded the Close deadline"
@@ -1920,7 +1924,7 @@ impl TmuxRegistry {
         legacy_conversation_id: Option<&str>,
         emit_lifecycle: bool,
         authority: TmuxRetirementAuthority,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<TmuxRetirementPermit, TmuxRetirementOutcome> {
         let current = self.derived_socket_path(work_scope);
         let legacy = legacy_worktree_path
@@ -1956,7 +1960,7 @@ impl TmuxRegistry {
         let observed_entry = if created {
             None
         } else {
-            let server = tokio::time::timeout_at(expires, entry.server.read())
+            let server = phoenix_time::timer::timeout_at(expires, entry.server.read())
                 .await
                 .map_err(|_| TmuxRetirementOutcome::RemovalFailed {
                     reason: "tmux retirement identity read lock exceeded the Close deadline"
@@ -1977,7 +1981,8 @@ impl TmuxRegistry {
             };
             Some((identity, process, token))
         };
-        let Ok(mut server) = tokio::time::timeout_at(expires, entry.server.write()).await else {
+        let Ok(mut server) = phoenix_time::timer::timeout_at(expires, entry.server.write()).await
+        else {
             return Err(TmuxRetirementOutcome::RemovalFailed {
                 reason: "tmux retirement fence write lock exceeded the Close deadline".to_string(),
             });
@@ -2130,7 +2135,7 @@ impl TmuxRegistry {
         &self,
         permit: &TmuxRetirementPermit,
         killed_socket: SocketFileIdentity,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<ExactShutdownObservation, TmuxError> {
         let Some(result) = self
             .probe_socket_until(&permit.instance.socket_path, expires)
@@ -2180,16 +2185,17 @@ impl TmuxRegistry {
     }
 
     async fn wait_for_exact_shutdown_with<F, Fut>(
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
         poll_interval: Duration,
         mut observe: F,
     ) -> Result<TmuxRetirementOutcome, TmuxError>
     where
-        F: FnMut(tokio::time::Instant) -> Fut,
+        F: FnMut(phoenix_time::timer::Instant) -> Fut,
         Fut: std::future::Future<Output = Result<ExactShutdownObservation, TmuxError>>,
     {
         loop {
-            let observation = match tokio::time::timeout_at(expires, observe(expires)).await {
+            let observation = match phoenix_time::timer::timeout_at(expires, observe(expires)).await
+            {
                 Ok(observation) => observation?,
                 Err(_) => {
                     return Ok(TmuxRetirementOutcome::RemovalFailed {
@@ -2209,7 +2215,7 @@ impl TmuxRegistry {
                 ExactShutdownObservation::Outstanding { reason } => reason,
             };
 
-            let now = tokio::time::Instant::now();
+            let now = phoenix_time::timer::Instant::now();
             if now >= expires {
                 return Ok(TmuxRetirementOutcome::RemovalFailed {
                     reason: format!(
@@ -2217,7 +2223,7 @@ impl TmuxRegistry {
                     ),
                 });
             }
-            tokio::time::sleep(poll_interval.min(expires - now)).await;
+            phoenix_time::timer::sleep(poll_interval.min(expires - now)).await;
         }
     }
 
@@ -2236,7 +2242,7 @@ impl TmuxRegistry {
         &self,
         permit: &TmuxRetirementPermit,
         result: ProbeResult,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<TmuxRetirementOutcome, TmuxError> {
         match result {
             ProbeResult::NoSocket | ProbeResult::NoServer => {
@@ -2291,7 +2297,7 @@ impl TmuxRegistry {
             || permit.original.authority != TmuxRetirementAuthority::ExactServer
             || !permit.had_entry
             || permit.exact_process.is_none()
-            || tokio::time::Instant::now() >= permit.expires
+            || phoenix_time::timer::Instant::now() >= permit.expires
         {
             return Err(residual());
         }
@@ -2303,7 +2309,7 @@ impl TmuxRegistry {
         let entry = map
             .get(&permit.work_scope.stable_key())
             .ok_or_else(residual)?;
-        let server = tokio::time::timeout_at(permit.expires, entry.server.read())
+        let server = phoenix_time::timer::timeout_at(permit.expires, entry.server.read())
             .await
             .map_err(|_| TmuxRetirementOutcome::RemovalFailed {
                 reason: "tmux retirement prepare identity read lock exceeded the Close deadline"
@@ -2316,7 +2322,7 @@ impl TmuxRegistry {
         drop(server);
         // A map entry alone is not a physical target. This read-only backend
         // check binds the original token and process; no spawn, kill or refresh.
-        let process = tokio::time::timeout_at(
+        let process = phoenix_time::timer::timeout_at(
             permit.expires,
             self.backend.server_process(
                 &permit.instance.socket_path,
@@ -2328,7 +2334,8 @@ impl TmuxRegistry {
         .map_err(|_| TmuxRetirementOutcome::RemovalFailed {
             reason: "tmux retirement prepare process read exceeded the Close deadline".to_string(),
         })?;
-        if process != permit.exact_process || tokio::time::Instant::now() >= permit.expires {
+        if process != permit.exact_process || phoenix_time::timer::Instant::now() >= permit.expires
+        {
             return Err(residual());
         }
         Ok(PreparedTmuxRetirement {
@@ -2368,7 +2375,7 @@ impl TmuxRegistry {
         // Keep map membership fixed through the token-bound kill on the exact
         // path. The ordinary API retains its historical reselect semantics.
         let initial_map = if exact_owner {
-            if tokio::time::Instant::now() >= permit.expires {
+            if phoenix_time::timer::Instant::now() >= permit.expires {
                 return Ok(TmuxRetirementOutcome::RemovalFailed {
                     reason: "tmux exact owner deadline expired before teardown".to_string(),
                 });
@@ -2395,7 +2402,9 @@ impl TmuxRegistry {
             return self.verify_exact_absence(permit).await;
         };
 
-        let Ok(server) = tokio::time::timeout_at(permit.expires, entry.server.write()).await else {
+        let Ok(server) =
+            phoenix_time::timer::timeout_at(permit.expires, entry.server.write()).await
+        else {
             return Ok(TmuxRetirementOutcome::RemovalFailed {
                 reason: "tmux exact teardown write lock exceeded the Close deadline".to_string(),
             });
@@ -2443,7 +2452,7 @@ impl TmuxRegistry {
             .exact_process
             .map(|process| self.backend.process_state(process))
             .unwrap_or(ExactProcessState::Unproven);
-        if exact_owner && tokio::time::Instant::now() >= permit.expires {
+        if exact_owner && phoenix_time::timer::Instant::now() >= permit.expires {
             return Ok(TmuxRetirementOutcome::RemovalFailed {
                 reason: "tmux exact owner deadline expired before teardown".to_string(),
             });
@@ -2581,7 +2590,8 @@ impl TmuxRegistry {
                 let retained_fence = if let Some(current) = map.get(&key) {
                     if Arc::ptr_eq(current, &entry) {
                         let Ok(mut server) =
-                            tokio::time::timeout_at(permit.expires, current.server.write()).await
+                            phoenix_time::timer::timeout_at(permit.expires, current.server.write())
+                                .await
                         else {
                             return Ok(TmuxRetirementOutcome::RemovalFailed {
                                 reason:
@@ -2591,7 +2601,7 @@ impl TmuxRegistry {
                         };
                         if Self::matches_exact_instance(&server, permit) {
                             if let Err(reason) = enter(&mut || {
-                                if tokio::time::Instant::now() >= permit.expires {
+                                if phoenix_time::timer::Instant::now() >= permit.expires {
                                     return Err(
                                         "tmux final authority exceeded the Close deadline".into()
                                     );
@@ -2674,7 +2684,8 @@ impl TmuxRegistry {
                 guards.push(None);
                 continue;
             };
-            let Ok(server) = tokio::time::timeout_at(expires, entry.server.write()).await else {
+            let Ok(server) = phoenix_time::timer::timeout_at(expires, entry.server.write()).await
+            else {
                 drop(guards);
                 drop(map);
                 let retry_deadline = close_deadline();
@@ -2746,7 +2757,7 @@ impl TmuxRegistry {
             return Ok(());
         };
         let Ok(mut server) =
-            tokio::time::timeout_at(permit.cancel_expires, entry.server.write()).await
+            phoenix_time::timer::timeout_at(permit.cancel_expires, entry.server.write()).await
         else {
             permit.cancel_expires = close_deadline();
             return Err(TmuxRetirementCancellationError {
@@ -2787,7 +2798,7 @@ impl TmuxRegistry {
         &self,
         work_scope: &ResourceScopeKey,
         expected: &Arc<TmuxScopeEntry>,
-        expires: tokio::time::Instant,
+        expires: phoenix_time::timer::Instant,
     ) -> Result<bool, String> {
         let deadline = RetirementDeadline::new(expires);
         let mut map = deadline
@@ -2796,7 +2807,7 @@ impl TmuxRegistry {
         let key = work_scope.stable_key();
         let removable = if let Some(authoritative) = map.get(&key) {
             if Arc::ptr_eq(authoritative, expected) {
-                let server = tokio::time::timeout_at(expires, authoritative.server.read())
+                let server = phoenix_time::timer::timeout_at(expires, authoritative.server.read())
                     .await
                     .map_err(|_| {
                         "tmux cascade authority entry read lock exceeded the Close deadline"
@@ -2959,7 +2970,7 @@ impl TmuxRegistry {
                 TmuxRetirementOutcome::Retired | TmuxRetirementOutcome::AbsenceVerified
             ) {
                 let key = work_scope.stable_key();
-                match tokio::time::timeout_at(expires, self.inner.write()).await {
+                match phoenix_time::timer::timeout_at(expires, self.inner.write()).await {
                     Ok(mut entries) => {
                         entries.remove(&key);
                     }
@@ -2992,7 +3003,7 @@ impl TmuxRegistry {
             };
         }
         if let Some(entry) = existing {
-            let status = match tokio::time::timeout_at(expires, entry.server.read()).await {
+            let status = match phoenix_time::timer::timeout_at(expires, entry.server.read()).await {
                 Ok(entry) => entry.status,
                 Err(_) => {
                     return CascadeReport {
@@ -3373,7 +3384,7 @@ mod tests {
                     .await
             })
         };
-        tokio::time::timeout(Duration::from_secs(1), observed.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), observed.notified())
             .await
             .expect("cascade must observe NotProbed before authority check");
         entry.server.write().await.status = ServerStatus::Live;
@@ -3669,7 +3680,7 @@ mod tests {
             .await
             .unwrap();
         let identity = live_identity(&server).await;
-        let expires = tokio::time::Instant::now() + Duration::from_millis(100);
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_millis(100);
         let permit = registry
             .begin_retirement(&work_scope, None, None, expires)
             .await
@@ -3678,7 +3689,7 @@ mod tests {
         let held = registry.inner.write().await;
         let mut completion = Box::pin(prepared.complete());
         assert!(futures::poll!(completion.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_millis(100)).await;
+        phoenix_time::timer::advance(Duration::from_millis(100)).await;
         assert!(matches!(
             completion.await.unwrap(),
             TmuxRetirementOutcome::RemovalFailed { .. }
@@ -3788,7 +3799,7 @@ mod tests {
             let registry = Arc::clone(&registry);
             tokio::spawn(async move { registry.complete_retirement(&permit).await.unwrap() })
         };
-        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), entered.notified())
             .await
             .expect("completion must reach final authority check");
         let replacement = Arc::new(TmuxScopeEntry::new(TmuxServer::new(
@@ -3857,7 +3868,7 @@ mod tests {
             let registry = Arc::clone(&registry);
             tokio::spawn(async move { registry.cancel_retirement(stale).await })
         };
-        tokio::time::timeout(Duration::from_secs(1), entered.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), entered.notified())
             .await
             .expect("stale cancellation reached the deterministic barrier");
 
@@ -4172,7 +4183,7 @@ mod tests {
             .await
             .unwrap();
         let identity = live_identity(&server).await;
-        let original_expiry = tokio::time::Instant::now() + Duration::from_millis(100);
+        let original_expiry = phoenix_time::timer::Instant::now() + Duration::from_millis(100);
         let permit = registry
             .begin_retirement(&work_scope, None, None, original_expiry)
             .await
@@ -4182,7 +4193,7 @@ mod tests {
         let cancellation = registry.cancel_retirement(permit);
         tokio::pin!(cancellation);
         assert!(futures::poll!(cancellation.as_mut()).is_pending());
-        tokio::time::advance(Duration::from_millis(100)).await;
+        phoenix_time::timer::advance(Duration::from_millis(100)).await;
         let retry = cancellation
             .await
             .expect_err("initial cancel deadline expires")
@@ -4216,7 +4227,7 @@ mod tests {
                 &work_scope,
                 None,
                 None,
-                tokio::time::Instant::now() + Duration::from_millis(50),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(50),
             )
             .await
             .expect("retirement fence");
@@ -4252,7 +4263,7 @@ mod tests {
                 &scope_b,
                 None,
                 None,
-                tokio::time::Instant::now() + Duration::from_millis(50),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(50),
             )
             .await
             .expect("second scope fence");
@@ -4291,7 +4302,7 @@ mod tests {
                 &work_scope,
                 None,
                 None,
-                tokio::time::Instant::now() + Duration::from_millis(50),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(50),
             )
             .await
             .expect("first fence");
@@ -4330,7 +4341,7 @@ mod tests {
                 &work_scope,
                 None,
                 None,
-                tokio::time::Instant::now() + Duration::from_millis(50),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(50),
             )
             .await
             .expect("retirement fence");
@@ -4384,12 +4395,12 @@ mod tests {
             let cwd = tmp.path().to_path_buf();
             tokio::spawn(async move { registry.ensure_live(&work_scope, &cwd, None, None).await })
         };
-        tokio::time::timeout(Duration::from_secs(1), lock_held.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), lock_held.notified())
             .await
             .expect("ensure_live must acquire its per-scope lock");
 
-        let expires = tokio::time::Instant::now() + Duration::from_millis(100);
-        let started = tokio::time::Instant::now();
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_millis(100);
+        let started = phoenix_time::timer::Instant::now();
         let outcome = registry
             .begin_retirement(&work_scope, None, None, expires)
             .await
@@ -4420,7 +4431,7 @@ mod tests {
         let registry = Arc::new(without_tmux(tmp.path()));
         let work_scope = scope("deadline-begin-map");
         let map_guard = registry.inner.write().await;
-        let expires = tokio::time::Instant::now() + Duration::from_millis(50);
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_millis(50);
 
         let outcome = registry
             .begin_retirement(&work_scope, None, None, expires)
@@ -4447,7 +4458,7 @@ mod tests {
                 &work_scope,
                 None,
                 None,
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(1),
             )
             .await
             .expect("retirement fence");
@@ -4477,7 +4488,7 @@ mod tests {
         let work_scope = scope("deadline-complete-final-map");
         let socket_path = registry.derived_socket_path(&work_scope);
         registry.get_or_insert(&work_scope, socket_path).await;
-        let expires = tokio::time::Instant::now() + Duration::from_millis(100);
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_millis(100);
         let permit = registry
             .begin_retirement(&work_scope, None, None, expires)
             .await
@@ -4486,16 +4497,16 @@ mod tests {
             let registry = Arc::clone(&registry);
             tokio::spawn(async move { registry.complete_retirement(&permit).await.unwrap() })
         };
-        tokio::time::timeout(Duration::from_secs(1), final_authority_reached.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), final_authority_reached.notified())
             .await
             .expect("completion must reach final authority validation");
         let map_guard = registry.inner.write().await;
         release_final_authority.notify_one();
-        tokio::time::timeout(Duration::from_secs(1), final_map_lock_reached.notified())
+        phoenix_time::timer::timeout(Duration::from_secs(1), final_map_lock_reached.notified())
             .await
             .expect("completion must attempt the final registry map lock");
 
-        tokio::time::advance(Duration::from_millis(100)).await;
+        phoenix_time::timer::advance(Duration::from_millis(100)).await;
         let outcome = completing.await.unwrap();
         assert!(
             matches!(
@@ -4815,8 +4826,8 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn close_deadline_bounds_final_observer_without_resetting_budget() {
-        let expires = tokio::time::Instant::now() + Duration::from_millis(250);
-        tokio::time::advance(Duration::from_millis(200)).await;
+        let expires = phoenix_time::timer::Instant::now() + Duration::from_millis(250);
+        phoenix_time::timer::advance(Duration::from_millis(200)).await;
         let waiter = tokio::spawn(async move {
             TmuxRegistry::wait_for_exact_shutdown_with(expires, Duration::from_millis(100), |_| {
                 std::future::pending()
@@ -4826,7 +4837,7 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(50)).await;
+        phoenix_time::timer::advance(Duration::from_millis(50)).await;
         tokio::task::yield_now().await;
         assert!(matches!(
             waiter.await.unwrap(),
@@ -4843,7 +4854,7 @@ mod tests {
         let observed = Arc::clone(&observations);
         let waiter = tokio::spawn(async move {
             TmuxRegistry::wait_for_exact_shutdown_with(
-                tokio::time::Instant::now() + Duration::from_secs(1),
+                phoenix_time::timer::Instant::now() + Duration::from_secs(1),
                 Duration::from_millis(100),
                 move |_| {
                     let attempt = observed.fetch_add(1, Ordering::SeqCst);
@@ -4864,7 +4875,7 @@ mod tests {
 
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
-        tokio::time::advance(Duration::from_millis(400)).await;
+        phoenix_time::timer::advance(Duration::from_millis(400)).await;
         tokio::task::yield_now().await;
         assert_eq!(
             waiter.await.unwrap(),
@@ -4877,7 +4888,7 @@ mod tests {
     async fn exact_shutdown_waiter_deadline_routes_outstanding_shutdown_to_residual() {
         let waiter = tokio::spawn(async move {
             TmuxRegistry::wait_for_exact_shutdown_with(
-                tokio::time::Instant::now() + Duration::from_millis(250),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(250),
                 Duration::from_millis(100),
                 |_| async {
                     Ok(ExactShutdownObservation::Outstanding {
@@ -4890,7 +4901,7 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(250)).await;
+        phoenix_time::timer::advance(Duration::from_millis(250)).await;
         tokio::task::yield_now().await;
         assert!(matches!(
             waiter.await.unwrap(),
@@ -4903,7 +4914,7 @@ mod tests {
     async fn exact_shutdown_waiter_bounds_a_never_ready_observer() {
         let waiter = tokio::spawn(async move {
             TmuxRegistry::wait_for_exact_shutdown_with(
-                tokio::time::Instant::now() + Duration::from_millis(250),
+                phoenix_time::timer::Instant::now() + Duration::from_millis(250),
                 Duration::from_millis(100),
                 |_| std::future::pending(),
             )
@@ -4912,7 +4923,7 @@ mod tests {
         });
 
         tokio::task::yield_now().await;
-        tokio::time::advance(Duration::from_millis(250)).await;
+        phoenix_time::timer::advance(Duration::from_millis(250)).await;
         tokio::task::yield_now().await;
         assert!(matches!(
             waiter.await.unwrap(),

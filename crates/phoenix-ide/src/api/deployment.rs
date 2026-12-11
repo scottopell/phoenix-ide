@@ -498,7 +498,7 @@ pub async fn deployment_info(
         log: cfg.log.clone(),
         instance_id: cfg.instance_id,
         local_access: super::local_reveal::client_is_local(peer.ip(), &headers),
-        sampled_at: Utc::now(),
+        sampled_at: phoenix_time::utc_now(),
     })
 }
 
@@ -533,7 +533,7 @@ fn sample_sqlite_workload_report(
     let sampled_at = DateTime::<Utc>::from_timestamp_micros(
         i64::try_from(sampled.sampled_at_unix_micros).unwrap_or(i64::MAX),
     )
-    .unwrap_or_else(Utc::now);
+    .unwrap_or_else(phoenix_time::utc_now);
     let report = sampled.report;
     let covered_seconds = report.covered_uptime_micros / 1_000_000;
     let process_uptime_seconds = report.process_uptime_micros / 1_000_000;
@@ -887,7 +887,7 @@ async fn build_disk_info(state: &AppState) -> DeploymentDiskInfo {
     DeploymentDiskInfo {
         disk,
         managed_worktrees,
-        sampled_at: Utc::now(),
+        sampled_at: phoenix_time::utc_now(),
     }
 }
 
@@ -1392,7 +1392,7 @@ async fn sample_host_cpu_breakdown() -> HostCpuBreakdown {
 
     let mut sys = System::new();
     sys.refresh_cpu_all();
-    tokio::time::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
+    phoenix_time::timer::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL).await;
     sys.refresh_cpu_all();
 
     let logical_cpu_count =
@@ -1785,7 +1785,7 @@ mod tests {
         path: &str,
         state: phoenix_core::domain::sm_state::ConvState,
     ) -> Conversation {
-        let now = Utc::now();
+        let now = phoenix_time::utc_now();
         Conversation {
             attached_work_scope_id: Some(
                 crate::work_scope::WorkScopeId::parse("test-work").unwrap(),

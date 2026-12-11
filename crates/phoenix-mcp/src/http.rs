@@ -12,12 +12,12 @@ use crate::{HttpAuth, McpTransport, ServerMessageSink, SharedBearer, StaticCred,
 use async_trait::async_trait;
 use futures::StreamExt;
 use phoenix_core::sse_lines::{LineSplitter, SseLimitExceeded};
+use phoenix_time::{Duration, Instant};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
 use tokio::task::JoinHandle;
 
 const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
@@ -322,7 +322,7 @@ pub(crate) fn parse_retry_after(value: &str) -> Option<Duration> {
         return value.parse().ok().map(Duration::from_secs);
     }
     httpdate::parse_http_date(value).ok().map(|date| {
-        date.duration_since(std::time::SystemTime::now())
+        date.duration_since(phoenix_time::SystemTime::now())
             .unwrap_or_default()
     })
 }
@@ -712,7 +712,7 @@ impl ServerStream {
                         delay_ms = u64::try_from(delay.as_millis()).unwrap_or(u64::MAX),
                         "MCP server-initiated stream dropped; reconnecting"
                     );
-                    tokio::time::sleep(delay).await;
+                    phoenix_time::timer::sleep(delay).await;
                     if !productive && retry_hint.is_none() {
                         backoff = (backoff * 2).min(Self::BACKOFF_MAX);
                     }
@@ -1362,7 +1362,7 @@ mod tests {
 
         async fn wait_for_requests(&self, count: usize) {
             let mut receiver = self.request_count.subscribe();
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 while *receiver.borrow_and_update() < count {
                     receiver.changed().await.expect("test server still running");
                 }
@@ -1545,7 +1545,7 @@ mod tests {
             }
             if response.delay_ms > 0 {
                 // test-timing-allow: scripted HTTP response latency drives recovery/timeout behavior
-                tokio::time::sleep(Duration::from_millis(response.delay_ms)).await;
+                phoenix_time::timer::sleep(Duration::from_millis(response.delay_ms)).await;
             }
             let response_body = match &response.echo_result {
                 Some(result) => serde_json::json!({
@@ -1845,7 +1845,7 @@ mod tests {
         server.push_responses(vec![echo_id_response(&call_result)]);
 
         let (defs, call) = tokio::join!(manager.tool_definitions(), async {
-            tokio::time::sleep(Duration::from_millis(100)).await;
+            phoenix_time::timer::sleep(Duration::from_millis(100)).await;
             manager
                 .call_tool("remote", "report", serde_json::json!({}))
                 .await
@@ -2039,7 +2039,7 @@ mod tests {
         // Past one local backoff interval a buggy poll loop would have issued a
         // second GET; a stopped stream stays at one.
         // test-timing-allow: crossing the retry interval proves a terminal response stops polling
-        tokio::time::sleep(Duration::from_millis(1200)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(1200)).await;
         assert_eq!(
             server.get_requests.lock().unwrap().len(),
             1,
@@ -2058,7 +2058,7 @@ mod tests {
             .expect("connect");
 
         server.wait_for_requests(4).await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while !mcp.tools_changed.load(Ordering::Acquire) {
                 tokio::task::yield_now().await;
             }
@@ -2069,7 +2069,7 @@ mod tests {
         // The GET carried the negotiated session, and the stream stopped rather
         // than re-GETting a dead session in a loop.
         // test-timing-allow: crossing the reconnect interval proves a dead session is not retried
-        tokio::time::sleep(Duration::from_millis(300)).await;
+        phoenix_time::timer::sleep(Duration::from_millis(300)).await;
         let gets = server.get_recorded();
         assert_eq!(gets.len(), 1, "a dead session must not be re-GETted");
         assert_eq!(gets[0].header("mcp-session-id"), Some("sess-1"));
@@ -2089,7 +2089,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             loop {
                 let handle = manager.servers.read().await.get("remote").cloned().unwrap();
                 if handle.snapshot().epoch > 0 && handle.snapshot().is_ready() {
@@ -2136,7 +2136,7 @@ mod tests {
         };
         server.push_responses(vec![delete_ack()]);
         drop(manager);
-        tokio::time::timeout(Duration::from_secs(5), async {
+        phoenix_time::timer::timeout(Duration::from_secs(5), async {
             while weak_servers.upgrade().is_some() || weak_transport.upgrade().is_some() {
                 tokio::task::yield_now().await;
             }
@@ -2270,7 +2270,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].tool_count, 1);
@@ -2349,7 +2349,7 @@ mod tests {
         let (first, second) = tokio::join!(
             manager.call_tool("remote", "report", serde_json::json!({})),
             async {
-                tokio::time::sleep(Duration::from_millis(100)).await;
+                phoenix_time::timer::sleep(Duration::from_millis(100)).await;
                 manager
                     .call_tool("remote", "report", serde_json::json!({}))
                     .await
@@ -2673,7 +2673,8 @@ mod tests {
             )])
             .await;
         let settled =
-            tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks()).await;
+            phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
+                .await;
         assert!(
             settled.is_ok(),
             "status={:?}; requests={:?}",
@@ -2723,7 +2724,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), async {
             loop {
                 if manager.status().await[0].next_retry_at.is_some() {
                     break;
@@ -2735,7 +2736,7 @@ mod tests {
         .unwrap();
         let status = &manager.status().await[0];
         assert_eq!(status.state, crate::McpConnState::Recovering);
-        assert!(status.next_retry_at.unwrap() >= chrono::Utc::now().timestamp() + 88);
+        assert!(status.next_retry_at.unwrap() >= phoenix_time::utc_now().timestamp() + 88);
         assert!(status.pending_oauth_url.is_none());
         assert_eq!(
             server
@@ -2744,7 +2745,7 @@ mod tests {
             1
         );
         manager.reload_from_configs(vec![]).await;
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
     }
@@ -2799,7 +2800,7 @@ mod tests {
                 .reload_from_configs(vec![("remote".into(), config.clone())])
                 .await;
             let handle = manager.servers.read().await.get("remote").unwrap().clone();
-            tokio::time::timeout(Duration::from_secs(3), async {
+            phoenix_time::timer::timeout(Duration::from_secs(3), async {
                 while handle.snapshot().next_retry_at.is_none() {
                     tokio::task::yield_now().await;
                 }
@@ -2807,7 +2808,7 @@ mod tests {
             .await
             .unwrap();
             let deadline = handle.snapshot().next_retry_at.unwrap();
-            assert!(deadline >= chrono::Utc::now().timestamp() + 88);
+            assert!(deadline >= phoenix_time::utc_now().timestamp() + 88);
             assert_eq!(
                 manager
                     .reload_from_configs(vec![("remote".into(), config)])
@@ -2830,7 +2831,7 @@ mod tests {
                     .is_some());
             }
             manager.reload_from_configs(vec![]).await;
-            tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert!(manager.status().await.is_empty());
@@ -2872,7 +2873,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
         let status = &manager.status().await[0];
@@ -2943,11 +2944,11 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), observed.recv())
             .await
             .unwrap()
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), transport.quiesce())
+        phoenix_time::timer::timeout(Duration::from_secs(5), transport.quiesce())
             .await
             .unwrap()
             .unwrap();
@@ -3007,7 +3008,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), observed.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), observed.recv())
             .await
             .unwrap()
             .unwrap();
@@ -3022,13 +3023,13 @@ mod tests {
                 .await,
             Err(crate::McpOneShotError::Uncertain(_))
         ));
-        tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
             .await
             .unwrap();
         // The original server has not replied. Its local caller must already
         // be cancelled, with no stale success and no replay of either request.
         assert!(matches!(
-            tokio::time::timeout(Duration::from_secs(5), old_call)
+            phoenix_time::timer::timeout(Duration::from_secs(5), old_call)
                 .await
                 .unwrap()
                 .unwrap(),
@@ -3124,14 +3125,14 @@ mod tests {
         let mut replacement = handshake_responses("recovered").into_iter();
         server.push_responses(vec![delayed(replacement.next().unwrap(), 500)]);
         server.push_responses(replacement.collect());
-        let result = tokio::time::timeout(
+        let result = phoenix_time::timer::timeout(
             Duration::from_millis(400),
             manager.call_tool("remote", "report", serde_json::json!({})),
         )
         .await
         .expect("an active handshake must not extend the original 100ms call budget");
         assert!(result.unwrap_err().contains("deadline"));
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3159,7 +3160,7 @@ mod tests {
             status_response(503, &[]),
         ]);
         server.push_responses(handshake_responses("recovered"));
-        let result = tokio::time::timeout(
+        let result = phoenix_time::timer::timeout(
             Duration::from_secs(2),
             manager.call_tool("remote", "report", serde_json::json!({})),
         )
@@ -3167,7 +3168,7 @@ mod tests {
         .expect("the caller must not wait for the five-second retry timer");
         assert!(result.is_err());
         assert!(manager.status().await[0].next_retry_at.is_some());
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3200,7 +3201,7 @@ mod tests {
             .call_tool_once("remote", "report", serde_json::json!({}), schema)
             .await;
         assert!(matches!(result, Err(crate::McpOneShotError::Uncertain(_))));
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3259,7 +3260,7 @@ mod tests {
                 http_config(&server.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(12), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(12), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3413,7 +3414,7 @@ mod tests {
                 http_config(&old.url, HttpAuth::None),
             )])
             .await;
-        tokio::time::timeout(Duration::from_secs(3), async {
+        phoenix_time::timer::timeout(Duration::from_secs(3), async {
             loop {
                 let handle = manager.servers.read().await.get("remote").unwrap().clone();
                 if handle.snapshot().next_retry_at.is_some() {
@@ -3431,7 +3432,7 @@ mod tests {
             )])
             .await;
         assert!(changed.failed.is_empty(), "{:?}", changed.failed);
-        tokio::time::timeout(Duration::from_secs(3), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(3), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -3452,7 +3453,7 @@ mod tests {
         assert_eq!(parse_retry_after("7"), Some(Duration::from_secs(7)));
         assert_eq!(parse_retry_after("-1"), None);
         assert_eq!(parse_retry_after("later"), None);
-        let future = chrono::Utc::now() + chrono::Duration::seconds(120);
+        let future = phoenix_time::utc_now() + chrono::Duration::seconds(120);
         for format in [
             "%a, %d %b %Y %H:%M:%S GMT",
             "%A, %d-%b-%y %H:%M:%S GMT",
@@ -3495,7 +3496,7 @@ mod tests {
             );
             *transport.session_id.lock().unwrap() = Some("retained-session".into());
             let task = tokio::spawn(async { panic!("fixture stream panic") });
-            tokio::time::timeout(Duration::from_secs(5), async {
+            phoenix_time::timer::timeout(Duration::from_secs(5), async {
                 while !task.is_finished() {
                     tokio::task::yield_now().await;
                 }
@@ -3812,6 +3813,7 @@ mod tests {
         expires_at: i64,
     ) -> OAuthTokenRecord {
         OAuthTokenRecord {
+            loopback_registration_id: None,
             server_name: "remote".to_string(),
             resource: oauth::canonical_resource(&server.url),
             scopes: scopes.iter().map(|s| (*s).to_string()).collect(),
@@ -3822,11 +3824,11 @@ mod tests {
     }
 
     fn far_future() -> i64 {
-        chrono::Utc::now().timestamp() + 3600
+        phoenix_time::utc_now().timestamp() + 3600
     }
 
     fn in_the_past() -> i64 {
-        chrono::Utc::now().timestamp() - 3600
+        phoenix_time::utc_now().timestamp() - 3600
     }
 
     async fn connect_http_managed(
@@ -3867,7 +3869,7 @@ mod tests {
         manager: &McpClientManager,
         publications: &mut watch::Receiver<u64>,
     ) -> String {
-        tokio::time::timeout(Duration::from_secs(10), publications.changed())
+        phoenix_time::timer::timeout(Duration::from_secs(10), publications.changed())
             .await
             .expect("OAuth URL published in time")
             .expect("OAuth runtime still active");
@@ -3990,7 +3992,7 @@ mod tests {
             .expect("authorization completes");
         assert_eq!(name, "remote");
 
-        tokio::time::timeout(Duration::from_secs(10), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(10), manager.await_background_tasks())
             .await
             .expect("server connected in background");
         assert!(manager.status().await.iter().any(|s| s.tool_count == 1));
@@ -4579,7 +4581,7 @@ mod tests {
                         .await
                 }
             });
-            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4634,12 +4636,12 @@ mod tests {
                 .complete_oauth_authorization(&params["state"], "code", Some(&server.base()))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), leader)
+            phoenix_time::timer::timeout(Duration::from_secs(5), leader)
                 .await
                 .unwrap()
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), follower)
+            phoenix_time::timer::timeout(Duration::from_secs(5), follower)
                 .await
                 .unwrap()
                 .unwrap()
@@ -4744,7 +4746,7 @@ mod tests {
                     http_config(&old.url, HttpAuth::None),
                 )])
                 .await;
-            tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4754,12 +4756,12 @@ mod tests {
                 HttpAuth::Static(StaticCred::Bearer("static-token".into())),
             );
             if shutdown {
-                tokio::time::timeout(Duration::from_secs(5), manager.shutdown())
+                phoenix_time::timer::timeout(Duration::from_secs(5), manager.shutdown())
                     .await
                     .unwrap();
                 assert!(manager.servers.read().await.is_empty());
             } else {
-                let result = tokio::time::timeout(
+                let result = phoenix_time::timer::timeout(
                     Duration::from_secs(5),
                     manager.reload_from_configs(vec![("remote".into(), desired.clone())]),
                 )
@@ -4809,7 +4811,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -4831,13 +4833,13 @@ mod tests {
                     .await
             }
         });
-        let result = tokio::time::timeout(Duration::from_secs(5), reload)
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), reload)
             .await
             .unwrap()
             .unwrap();
         assert!(result.failed.is_empty(), "{:?}", result.failed);
         release.add_permits(1);
-        let _ = tokio::time::timeout(Duration::from_secs(5), call)
+        let _ = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .unwrap()
             .unwrap();
@@ -4908,7 +4910,7 @@ mod tests {
                     }
                 })
             };
-            tokio::time::timeout(Duration::from_secs(15), started_rx.recv())
+            phoenix_time::timer::timeout(Duration::from_secs(15), started_rx.recv())
                 .await
                 .unwrap()
                 .unwrap();
@@ -4942,11 +4944,11 @@ mod tests {
                 "in-flight recovery owns the mutation fence"
             );
             release.add_permits(1);
-            tokio::time::timeout(Duration::from_secs(5), reload)
+            phoenix_time::timer::timeout(Duration::from_secs(5), reload)
                 .await
                 .unwrap()
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), call)
+            phoenix_time::timer::timeout(Duration::from_secs(5), call)
                 .await
                 .unwrap()
                 .unwrap();
@@ -4996,7 +4998,7 @@ mod tests {
             .unwrap()
             .iter()
             .all(|r| r.http_method() != "DELETE"));
-        tokio::time::timeout(Duration::from_secs(15), handle.wait_for_settled())
+        phoenix_time::timer::timeout(Duration::from_secs(15), handle.wait_for_settled())
             .await
             .unwrap();
         assert!(handle.snapshot().is_ready());
@@ -5138,7 +5140,7 @@ mod tests {
             if case != "same_challenge" {
                 server.push_responses(handshake_responses("sess-2"));
             }
-            tokio::time::timeout(Duration::from_secs(15), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(15), manager.await_background_tasks())
                 .await
                 .unwrap();
             if case == "same_challenge" {
@@ -5247,7 +5249,7 @@ mod tests {
             .await
             .unwrap();
         let handle = manager.servers.read().await.get("remote").unwrap().clone();
-        tokio::time::timeout(Duration::from_secs(5), handle.wait_for_settled())
+        phoenix_time::timer::timeout(Duration::from_secs(5), handle.wait_for_settled())
             .await
             .unwrap();
         assert!(handle.snapshot().is_ready());
@@ -5281,7 +5283,7 @@ mod tests {
                     .await
             }
         });
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5291,12 +5293,12 @@ mod tests {
             "removal waits behind token refresh"
         );
         release.add_permits(1);
-        let result = tokio::time::timeout(Duration::from_secs(5), removal)
+        let result = phoenix_time::timer::timeout(Duration::from_secs(5), removal)
             .await
             .unwrap();
         assert!(result.failed.is_empty());
         assert_eq!(result.removed, vec!["remote"]);
-        let _ = tokio::time::timeout(Duration::from_secs(5), call)
+        let _ = phoenix_time::timer::timeout(Duration::from_secs(5), call)
             .await
             .unwrap()
             .unwrap();
@@ -5346,7 +5348,7 @@ mod tests {
             ])
             .await;
         assert!(result.failed.is_empty());
-        tokio::time::timeout(Duration::from_secs(5), started_rx.recv())
+        phoenix_time::timer::timeout(Duration::from_secs(5), started_rx.recv())
             .await
             .unwrap()
             .unwrap();
@@ -5356,7 +5358,7 @@ mod tests {
         server.push_responses(vec![echo_id_response(
             &serde_json::json!({"content": [{"type":"text","text":"ok"}]}),
         )]);
-        let output = tokio::time::timeout(
+        let output = phoenix_time::timer::timeout(
             Duration::from_secs(5),
             manager.call_tool("remote", "report", serde_json::json!({})),
         )
@@ -5425,7 +5427,7 @@ mod tests {
                 .complete_oauth_authorization(&state, "fast-code", Some(&server.base()))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), handle.wait_for_settled())
+            phoenix_time::timer::timeout(Duration::from_secs(5), handle.wait_for_settled())
                 .await
                 .unwrap();
             manager
@@ -5485,6 +5487,30 @@ mod tests {
         ) -> Result<(), String> {
             self.inner.upsert_registration(record).await
         }
+        async fn loopback_registration(
+            &self,
+            auth_server: &str,
+            redirect_uri: &str,
+        ) -> Result<Option<oauth::LoopbackRegistration>, String> {
+            self.inner
+                .loopback_registration(auth_server, redirect_uri)
+                .await
+        }
+
+        async fn loopback_registration_by_id(
+            &self,
+            id: i64,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner.loopback_registration_by_id(id).await
+        }
+
+        async fn retain_loopback_registration(
+            &self,
+            record: &OAuthRegistrationRecord,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner.retain_loopback_registration(record).await
+        }
+
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
             self.inner.token(name).await
         }
@@ -5531,6 +5557,30 @@ mod tests {
         ) -> Result<(), String> {
             self.inner.upsert_registration(record).await
         }
+        async fn loopback_registration(
+            &self,
+            auth_server: &str,
+            redirect_uri: &str,
+        ) -> Result<Option<oauth::LoopbackRegistration>, String> {
+            self.inner
+                .loopback_registration(auth_server, redirect_uri)
+                .await
+        }
+
+        async fn loopback_registration_by_id(
+            &self,
+            id: i64,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner.loopback_registration_by_id(id).await
+        }
+
+        async fn retain_loopback_registration(
+            &self,
+            record: &OAuthRegistrationRecord,
+        ) -> Result<oauth::LoopbackRegistration, String> {
+            self.inner.retain_loopback_registration(record).await
+        }
+
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
             if self.fail_lookup.load(Ordering::SeqCst) {
                 return Err("injected token lookup failure".into());
@@ -5697,7 +5747,7 @@ mod tests {
         );
         assert!(pending_auth_url(&manager).await.is_none());
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Failed);
-        tokio::time::timeout(Duration::from_secs(1), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(1), manager.await_background_tasks())
             .await
             .unwrap();
         let handle = manager.servers.read().await.get("remote").unwrap().clone();
@@ -5850,7 +5900,7 @@ mod tests {
             .complete_oauth_authorization(&params["state"], "code", Some(&server.base()))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -5909,7 +5959,7 @@ mod tests {
             .complete_oauth_authorization(&next["state"], "code", Some(&server.base()))
             .await
             .unwrap();
-        tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+        phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
             .await
             .unwrap();
         assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -5984,7 +6034,7 @@ mod tests {
                     http_config(&server.url, HttpAuth::None),
                 )])
                 .await;
-            tokio::time::timeout(Duration::from_secs(25), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(25), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -6085,9 +6135,12 @@ mod tests {
                         http_config(&server.url, HttpAuth::None),
                     )])
                     .await;
-                tokio::time::timeout(Duration::from_secs(15), manager.await_background_tasks())
-                    .await
-                    .unwrap();
+                phoenix_time::timer::timeout(
+                    Duration::from_secs(15),
+                    manager.await_background_tasks(),
+                )
+                .await
+                .unwrap();
                 assert_eq!(
                     manager.status().await[0].state,
                     crate::McpConnState::Unauthorized
@@ -6173,7 +6226,7 @@ mod tests {
                 )])
                 .await;
             assert_eq!(result.added, vec!["remote"]);
-            tokio::time::timeout(Duration::from_secs(15), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(15), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -6268,7 +6321,7 @@ mod tests {
                     http_config(&server.url, HttpAuth::None),
                 )])
                 .await;
-            tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(server.recorded_for_path("/token").len(), 1);
@@ -6291,7 +6344,7 @@ mod tests {
                 .complete_oauth_authorization(&params["state"], "code", Some(&server.base()))
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(5), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(5), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, crate::McpConnState::Ready);
@@ -6527,7 +6580,8 @@ mod tests {
             &manager,
             &server,
             HttpAuth::OAuth(crate::OAuthConfig {
-                client: None,
+                client_id: None,
+                callback: None,
                 scopes: vec!["configured".to_string()],
             }),
         )
@@ -6718,10 +6772,8 @@ mod tests {
         // The authorization server is discovered from the resource metadata;
         // the pre-configured client is seeded under that issuer post-discovery.
         let auth = HttpAuth::OAuth(crate::OAuthConfig {
-            client: Some(crate::PreconfiguredClient {
-                client_id: "pre-1".to_string(),
-                callback: None,
-            }),
+            client_id: Some("pre-1".to_string()),
+            callback: None,
             scopes: vec![
                 "configured.read".to_string(),
                 "configured.write".to_string(),
@@ -6747,13 +6799,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Covers each redirect shape through registration and token exchange.
     async fn loopback_callback_preserves_uri_through_browser_and_code_exchange() {
-        // REQ-MCP-020: exercise config discovery, the real listener, and the
-        // token endpoint for both Slack's port shape and explicit callbacks.
-        for shape in ["slack", "snowflake", "root-slash", "custom-path"] {
+        // REQ-MCP-020: exercise discovery, registration, the listener, and code exchange.
+        for shape in ["slack", "snowflake", "root-slash", "custom-path", "dynamic"] {
+            let dynamic = shape == "dynamic";
             let server = TestServer::start(vec![]).await;
             server.push_responses(vec![unauthorized(&server)]);
-            install_oauth_discovery(&server, false);
+            install_oauth_discovery(&server, dynamic);
+            if dynamic {
+                server.route(
+                    "/register",
+                    json_doc(&serde_json::json!({"client_id": "loopback-client"})),
+                );
+            }
             server.route("/token", token_response("at-1", Some("rt-1"), None));
             let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
             let port = reservation.local_addr().unwrap().port();
@@ -6763,7 +6822,11 @@ mod tests {
                 "root-slash" => format!("http://127.0.0.1:{port}/"),
                 _ => format!("http://127.0.0.1:{port}/custom/callback"),
             };
-            let mut oauth = serde_json::json!({"clientId": "LOCAL_APPLICATION"});
+            let mut oauth = if dynamic {
+                serde_json::json!({})
+            } else {
+                serde_json::json!({"clientId": "LOCAL_APPLICATION"})
+            };
             if shape == "slack" {
                 oauth["callbackPort"] = port.into();
             } else {
@@ -6778,13 +6841,48 @@ mod tests {
             drop(reservation);
             let manager = Arc::new(McpClientManager::new());
             manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+            if dynamic {
+                let mut previous = none_registration(&server.base());
+                previous.redirect_uri = Some(CALLBACK.to_string());
+                manager
+                    .oauth
+                    .store()
+                    .upsert_registration(&previous)
+                    .await
+                    .unwrap();
+            }
             connect_http_managed(&manager, &server, auth)
                 .await
                 .unwrap_err();
             let params = query_params(&pending_auth_url(&manager).await.unwrap());
             assert_eq!(params["redirect_uri"], uri);
-            assert_eq!(params["client_id"], "LOCAL_APPLICATION");
-            assert!(server.recorded_for_path("/register").is_empty());
+            let client_id = if dynamic {
+                "loopback-client"
+            } else {
+                "LOCAL_APPLICATION"
+            };
+            assert_eq!(params["client_id"], client_id);
+            let registration_requests = server.recorded_for_path("/register");
+            if dynamic {
+                assert_eq!(registration_requests.len(), 1);
+                let body: Value = serde_json::from_str(&registration_requests[0].1).unwrap();
+                assert_eq!(body["redirect_uris"], serde_json::json!([uri]));
+                assert_eq!(body["token_endpoint_auth_method"], "none");
+                let cached = manager
+                    .oauth
+                    .store()
+                    .loopback_registration(&server.base(), &uri)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(cached.credentials.client_id, client_id);
+                assert_eq!(
+                    cached.credentials.redirect_uri.as_deref(),
+                    Some(uri.as_str())
+                );
+            } else {
+                assert!(registration_requests.is_empty());
+            }
 
             let mut browser_url = reqwest::Url::parse(&uri).unwrap();
             browser_url
@@ -6816,20 +6914,134 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            tokio::time::timeout(Duration::from_secs(10), manager.await_background_tasks())
+            phoenix_time::timer::timeout(Duration::from_secs(10), manager.await_background_tasks())
                 .await
                 .unwrap();
             assert_eq!(manager.status().await[0].state, McpConnState::Ready);
             let requests = server.recorded_for_path("/token");
             let form = parse_form(&requests[0].1);
             assert_eq!(form["redirect_uri"], uri);
-            assert_eq!(form["client_id"], "LOCAL_APPLICATION");
+            assert_eq!(form["client_id"], client_id);
             assert_eq!(form["code"], "code+1");
             assert!(!form.contains_key("client_secret"));
+            if dynamic {
+                let store = manager.oauth.store();
+                let shared = store.registration(&server.base()).await.unwrap().unwrap();
+                assert_eq!(shared.client_id, "cid-1");
+                let token = store.token("remote").await.unwrap().unwrap();
+                let cached = store
+                    .loopback_registration(&server.base(), &uri)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(token.loopback_registration_id, Some(cached.id));
+                crate::oauth_refresh(&manager.oauth, "remote", &server.url, None, &token)
+                    .await
+                    .unwrap_or_else(|_| panic!("bound token refresh should succeed"));
+                let refreshed = store.token("remote").await.unwrap().unwrap();
+                assert_eq!(refreshed.loopback_registration_id, Some(cached.id));
+                let requests = server.recorded_for_path("/token");
+                let refresh_form = parse_form(&requests[1].1);
+                assert_eq!(refresh_form["client_id"], client_id);
+                assert_eq!(refresh_form["grant_type"], "refresh_token");
+            }
             assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
             server.push_responses(vec![delete_ack()]);
             manager.shutdown().await;
         }
+    }
+
+    #[tokio::test]
+    async fn dynamic_loopback_requires_a_matching_registration_when_dcr_is_unavailable() {
+        let server = TestServer::start(vec![]).await;
+        server.push_responses(vec![unauthorized(&server), unauthorized(&server)]);
+        install_oauth_discovery(&server, false);
+        let base = server.base();
+        let alternate_issuer = format!("{base}/tenant");
+        server.route(
+            "/.well-known/oauth-protected-resource/mcp",
+            json_doc(&serde_json::json!({
+                "authorization_servers": [base, alternate_issuer],
+            })),
+        );
+        server.route(
+            "/.well-known/oauth-authorization-server/tenant",
+            json_doc(&serde_json::json!({
+                "issuer": alternate_issuer,
+                "authorization_endpoint": format!("{alternate_issuer}/authorize"),
+                "token_endpoint": format!("{alternate_issuer}/token"),
+                "code_challenge_methods_supported": ["S256"],
+            })),
+        );
+        let reservation = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri = format!("http://{}/callback", reservation.local_addr().unwrap());
+        let auth = HttpAuth::OAuth(crate::OAuthConfig {
+            callback: crate::LoopbackCallback::parse(&uri),
+            ..crate::OAuthConfig::default()
+        });
+        drop(reservation);
+        let manager = Arc::new(McpClientManager::new());
+        manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+        let mut registration = none_registration(&server.base());
+        let store = manager.oauth.store();
+        store.upsert_registration(&registration).await.unwrap();
+
+        let error = connect_http_managed(&manager, &server, auth.clone())
+            .await
+            .unwrap_err();
+        assert!(error.contains("no matching client registration"), "{error}");
+        assert!(pending_auth_url(&manager).await.is_none());
+        assert!(manager.oauth.loopback_listeners.lock().unwrap().is_empty());
+
+        registration.auth_server = alternate_issuer.clone();
+        registration.redirect_uri = Some(uri.clone());
+        store
+            .retain_loopback_registration(&registration)
+            .await
+            .unwrap();
+        connect_http_managed(&manager, &server, auth)
+            .await
+            .unwrap_err();
+        let url = pending_auth_url(&manager).await.unwrap();
+        assert!(url.starts_with(&format!("{alternate_issuer}/authorize")));
+        let params = query_params(&url);
+        assert_eq!(params["redirect_uri"], uri);
+        assert_eq!(params["client_id"], registration.client_id);
+        assert!(server.recorded_for_path("/register").is_empty());
+        manager.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn dynamic_loopback_rejects_a_substituted_callback() {
+        let server = TestServer::start(vec![]).await;
+        server.push_responses(vec![unauthorized(&server)]);
+        install_oauth_discovery(&server, true);
+        server.route(
+            "/register",
+            json_doc(&serde_json::json!({
+                "client_id": "changed-callback",
+                "redirect_uris": [CALLBACK],
+            })),
+        );
+        let manager = McpClientManager::new();
+        manager.set_oauth_redirect_base(REDIRECT_BASE.into());
+        let uri = "http://127.0.0.1:49173/callback";
+        let auth = HttpAuth::OAuth(crate::OAuthConfig {
+            callback: crate::LoopbackCallback::parse(uri),
+            ..crate::OAuthConfig::default()
+        });
+        let error = connect_http_managed(&manager, &server, auth)
+            .await
+            .unwrap_err();
+        assert!(error.contains("did not accept the configured OAuth callback URI"));
+        assert!(pending_auth_url(&manager).await.is_none());
+        assert!(manager
+            .oauth
+            .store()
+            .loopback_registration(&server.base(), uri)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -6841,13 +7053,11 @@ mod tests {
         let manager = Arc::new(McpClientManager::new());
         manager.set_oauth_redirect_base(REDIRECT_BASE.into());
         let auth = HttpAuth::OAuth(crate::OAuthConfig {
-            client: Some(crate::PreconfiguredClient {
-                client_id: "LOCAL_APPLICATION".into(),
-                callback: crate::LoopbackCallback::parse(&format!(
-                    "http://127.0.0.1:{}/",
-                    occupied.local_addr().unwrap().port()
-                )),
-            }),
+            client_id: Some("LOCAL_APPLICATION".into()),
+            callback: crate::LoopbackCallback::parse(&format!(
+                "http://127.0.0.1:{}/",
+                occupied.local_addr().unwrap().port()
+            )),
             scopes: vec![],
         });
         // The IPv6 listener can bind even though this callback's IPv4 address
@@ -7044,10 +7254,8 @@ mod tests {
             url: server.url.clone(),
             headers: HashMap::new(),
             auth: HttpAuth::OAuth(crate::OAuthConfig {
-                client: Some(crate::PreconfiguredClient {
-                    client_id: client_id.to_string(),
-                    callback: None,
-                }),
+                client_id: Some(client_id.to_string()),
+                callback: None,
                 scopes: Vec::new(),
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,
@@ -7117,7 +7325,8 @@ mod tests {
             url: server.url.clone(),
             headers: HashMap::new(),
             auth: HttpAuth::OAuth(crate::OAuthConfig {
-                client: None,
+                client_id: None,
+                callback: None,
                 scopes: vec![scope.to_string()],
             }),
             tool_call_timeout: DEFAULT_TOOL_CALL_TIMEOUT,

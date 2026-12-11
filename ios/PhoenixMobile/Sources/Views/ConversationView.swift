@@ -48,10 +48,12 @@ struct ConversationView: View {
         }
         .onAppear {
             session.start()
+            ScrollMeter.shared.conversation = session.conversationId
             readCursor.appeared()
             advanceRead()
         }
         .onDisappear {
+            ScrollMeter.shared.transcriptGone()
             readCursor.disappeared()
             session.closeView()
             Task { await session.draft.saveNow() }
@@ -254,6 +256,7 @@ struct ConversationTranscriptView: View {
     var jump: MarkdownJump?
 
     @Environment(\.dynamicTypeSize) private var textSize
+    @AppStorage(CompactToolActivity.key) private var compactToolActivity = CompactToolActivity.defaultOn
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var queueHeight: CGFloat = 0
     /// Something arrived below while the reader reads (REQ-IOS-028).
@@ -267,6 +270,13 @@ struct ConversationTranscriptView: View {
     /// from the scroll view's geometry, as the keyboard shrinks it, left the next growth
     /// unfollowed on iOS 26.2 built with the iOS 18.5 SDK.
     @State private var seen = Seen()
+    /// What the reader opened in the rows, kept while the transcript is shown.
+    @State private var rowState = TranscriptRowState()
+    /// The streaming reply's parse.
+    @State private var replyStream = MarkdownStream()
+    /// The container this transcript was opened with: a change in Settings applies to
+    /// conversations opened after it.
+    @State private var usesCollection = TranscriptContainer.usesCollection
 
     @MainActor
     final class Seen {
@@ -361,17 +371,34 @@ struct ConversationTranscriptView: View {
     private static let offerHeight: CGFloat = 52
 
     var body: some View {
+        if usesCollection {
+            CollectionTranscript(
+                messages: messages, toolIndex: toolIndex, streamingText: streamingText,
+                streamingRequestId: streamingRequestId, outboxSession: outboxSession,
+                streamStartSequence: streamStartSequence, jump: jump)
+        } else {
+            lazyStackBody
+        }
+    }
+
+    private var lazyStackBody: some View {
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: Self.spacing) {
                     let rows = Self.rows(messages, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
-                    ForEach(rows.above) { message in
-                        MessageView(message: message, toolIndex: toolIndex)
-                            .id(message.message_id)
+                    ForEach(TranscriptUnit.build(rows.above, compact: compactToolActivity)) { unit in
+                        switch unit {
+                        case .message(let message):
+                            MessageView(message: message, toolIndex: toolIndex)
+                                .id(unit.id)
+                        case .toolRun(let run):
+                            ToolRunRow(run: run, toolIndex: toolIndex)
+                                .id(unit.id)
+                        }
                     }
                     if !streamingText.isEmpty {
                         StreamingBubble(
-                            text: streamingText, requestID: streamingRequestId,
+                            text: streamingText, requestID: streamingRequestId, stream: replyStream,
                             queued: queuedIds.isEmpty && rows.below.isEmpty ? 0 : queueHeight + Self.spacing,
                             followsReplyEnd: followsReplyEnd,
                             target: { [seen] withQueue in seen.scroll.target(withQueue: withQueue) },
@@ -406,6 +433,7 @@ struct ConversationTranscriptView: View {
                 }
                 .padding(.horizontal, 12)
                 .padding(.vertical, 8)
+                .environment(rowState)
                 .background(TranscriptScrollFinder(bridge: seen.bridge))
             }
             // On the scroll view only: on the reader, it would name the control over it too.
@@ -442,6 +470,13 @@ struct ConversationTranscriptView: View {
                 // top is the reader's.
                 if !messages.isEmpty { DispatchQueue.main.async { [seen] in seen.bridge.showedEnd() } }
                 let newBelow = $newBelow
+                seen.bridge.scrolling = { moving in
+                    if moving {
+                        ScrollMeter.shared.began(.stack)
+                    } else {
+                        ScrollMeter.shared.ended(.stack)
+                    }
+                }
                 seen.bridge.reader = { [weak seen] event in
                     guard let seen else { return }
                     let wasFollowing = seen.scroll.mode == .following
@@ -451,7 +486,8 @@ struct ConversationTranscriptView: View {
                     // A gesture that never left the tail: what grew meanwhile is shown at
                     // once, though the reply may not grow again for a while. Where nothing
                     // grew, the reader's place within the tail is kept.
-                    if case .readerLetGo = event, wasFollowing, seen.bridge.laidOutDuringGesture {
+                    if case .readerLetGo = event,
+                       TranscriptScroll.showsAfterLetGo(wasFollowing: wasFollowing, laidOutDuringGesture: seen.bridge.laidOutDuringGesture) {
                         seen.keepTail()
                     }
                 }
@@ -464,9 +500,8 @@ struct ConversationTranscriptView: View {
             // Only a queue that grows sets it: a view that becomes smaller, by rotation or
             // the keyboard, may become larger again.
             .onChange(of: queueHeight) { old, new in
-                if !streamingText.isEmpty, new > old,
-                   !TranscriptScroll.queueFits(queue: new, viewport: seen.viewport)
-                {
+                if TranscriptScroll.latchesReplyEnd(
+                    belowGrewFrom: old, to: new, viewport: seen.viewport, streaming: !streamingText.isEmpty) {
                     followsReplyEnd = true
                 }
             }
@@ -481,7 +516,11 @@ struct ConversationTranscriptView: View {
                 guard let jump else { return }
                 seen.scroll.apply(.readerSettled(atTail: false))
                 newBelow = false
-                proxy.scrollTo(jump.messageID, anchor: .center)
+                // A passage inside a collapsed run of tool activity: the run is opened.
+                let units = TranscriptUnit.build(messages, compact: compactToolActivity)
+                let unit = units.first { $0.contains(jump.messageID) }
+                if case .toolRun(let run) = unit { MachineInputExpansion.shared.open(run.id) }
+                proxy.scrollTo(unit?.id ?? jump.messageID, anchor: .center)
             }
             // Entries are made on this device only, so a new last one was just sent.
             .onChange(of: queuedIds) { old, new in

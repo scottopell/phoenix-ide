@@ -1149,7 +1149,7 @@ async fn concurrent_remote_apply_waits_for_classification_and_replays_receipt() 
             .apply_remote(&second_authority, reference)
             .await
     });
-    tokio::time::timeout(std::time::Duration::from_secs(10), gate_arrival.notified())
+    phoenix_time::timer::timeout(std::time::Duration::from_secs(10), gate_arrival.notified())
         .await
         .expect("duplicate apply should reach the held reference gate");
     assert!(
@@ -1158,12 +1158,12 @@ async fn concurrent_remote_apply_waits_for_classification_and_replays_receipt() 
     );
 
     pause.resume();
-    let first_result = tokio::time::timeout(std::time::Duration::from_secs(30), first)
+    let first_result = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), first)
         .await
         .expect("first remote apply timed out")
         .unwrap()
         .unwrap();
-    let second_result = tokio::time::timeout(std::time::Duration::from_secs(30), second)
+    let second_result = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), second)
         .await
         .expect("duplicate remote apply timed out")
         .unwrap()
@@ -1193,7 +1193,7 @@ async fn concurrent_remote_apply_waits_for_classification_and_replays_receipt() 
     )
     .bind(expired_reference.as_bytes().as_slice())
     .bind(fixture.owner.as_str())
-    .bind(chrono::Utc::now().timestamp_micros())
+    .bind(phoenix_time::utc_now().timestamp_micros())
     .execute(db.pool())
     .await
     .unwrap();

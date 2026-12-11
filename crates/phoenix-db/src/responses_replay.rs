@@ -214,7 +214,7 @@ mod tests {
             db.update_state_and_replay(
                 "replay",
                 &ConvState::LlmRequesting { attempt: 1 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::Responses(set.clone()),
             )
             .await
@@ -240,7 +240,7 @@ mod tests {
                 .update_state_and_replay(
                     "replay",
                     &ConvState::LlmRequesting { attempt: 2 },
-                    chrono::Utc::now(),
+                    phoenix_time::utc_now(),
                     &ProviderReplayUpdate::Responses(set.clone()),
                 )
                 .await
@@ -262,7 +262,7 @@ mod tests {
             .update_state_and_replay(
                 "replay",
                 &ConvState::Idle,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::Clear,
             )
             .await
@@ -299,7 +299,7 @@ mod tests {
             db.update_state_and_replay(
                 "replay",
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::Responses(set.clone()),
             )
             .await
@@ -324,7 +324,7 @@ mod tests {
             .update_state_and_replay(
                 "replay",
                 &ConvState::LlmRequesting { attempt: 2 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::Responses(rewritten)
             )
             .await
@@ -333,7 +333,7 @@ mod tests {
         db.update_state_and_replay(
             "replay",
             &ConvState::Idle,
-            chrono::Utc::now(),
+            phoenix_time::utc_now(),
             &ProviderReplayUpdate::Clear,
         )
         .await
@@ -384,7 +384,7 @@ mod tests {
             db.update_state_and_replay(
                 "replay",
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::ChatCompletions(set.clone()),
             )
             .await
@@ -404,7 +404,7 @@ mod tests {
             .update_state_and_replay(
                 "replay",
                 &state,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::ChatCompletions(first.clone()),
             )
             .await
@@ -424,7 +424,7 @@ mod tests {
             .update_state_and_replay(
                 "replay",
                 &ConvState::LlmRequesting { attempt: 2 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::ChatCompletions(rewritten)
             )
             .await
@@ -439,7 +439,7 @@ mod tests {
             .update_state_and_replay(
                 "replay",
                 &ConvState::LlmRequesting { attempt: 2 },
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::ChatCompletions(rewritten)
             )
             .await
@@ -456,7 +456,7 @@ mod tests {
             .update_state_and_replay(
                 "replay",
                 &ConvState::Idle,
-                chrono::Utc::now(),
+                phoenix_time::utc_now(),
                 &ProviderReplayUpdate::Clear,
             )
             .await
