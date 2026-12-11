@@ -142,6 +142,13 @@ jobs:
           ON_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
         run: |
           set -o pipefail
+          # A path a test file watches is obeyed by the rule below, so it must exist: a
+          # rename or a deletion fails here, in the pull request that makes it.
+          while IFS= read -r line; do
+            file=${line%%:*}
+            path=${line#*:// Runs on a pull request when it changes: }
+            [[ -e "$GITHUB_WORKSPACE/$path" ]] || { echo "::error::$file watches $path, which does not exist"; exit 1; }
+          done < <(grep -rH '^// Runs on a pull request when it changes: ' UITests || true)
           skip=()
           if [[ "$ON_PULL_REQUEST" == "true" ]]; then
             # HEAD is the merge of the pull request into its base; HEAD^1 is the base.
