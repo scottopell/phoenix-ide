@@ -80,10 +80,19 @@ final class SearchResultTests: XCTestCase {
     }
 
     func testALongLineIsCutWhereItIsDrawnButCopiedWhole() {
-        let long = String(repeating: "x", count: 5_000)
-        XCTAssertEqual(SearchResultCard.shown(long).count, SearchResultCard.shownCharacters + 1)
-        XCTAssertEqual(SearchResultCard.plain([.line(number: 1, text: long)]).count, 5_003)
-        XCTAssertLessThan(SearchResultCard.plain([.line(number: 1, text: long)], cut: true).count, 500)
+        let megabyte = String(repeating: "x", count: 1_000_000)
+        XCTAssertEqual(SearchResultCard.shown(megabyte).count, SearchResultCard.shownCharacters + 1)
+        XCTAssertTrue(SearchResultCard.shown(megabyte).hasSuffix("…"))
+        XCTAssertEqual(SearchResultCard.shown("short"), "short")
+        XCTAssertEqual(SearchResultCard.plain([.line(number: 1, text: megabyte)]).count, 1_000_003, "copied whole")
+        XCTAssertLessThan(SearchResultCard.plain([.line(number: 1, text: megabyte)], cut: true).count, 400)
+    }
+
+    func testACardDrawsNoMoreThanItsTotal() {
+        let rows = (1...100).map { SearchRow.line(number: $0, text: String(repeating: "y", count: 1_000)) }
+        let kept = SearchResultCard.budgeted(rows)
+        XCTAssertEqual(kept.count, SearchResultCard.cardCharacters / (SearchResultCard.shownCharacters + 1))
+        XCTAssertEqual(SearchResultCard.budgeted([.line(number: 1, text: "a")]).count, 1)
     }
 
     func testKeywordSearchRawRipgrepFallback() throws {

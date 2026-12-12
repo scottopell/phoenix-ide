@@ -297,7 +297,7 @@ struct SearchResultCard: View {
                     .foregroundStyle(.secondary)
             }
             if !rows.isEmpty {
-                let shown = expanded ? rows : Self.collapsed(rows)
+                let shown = Self.budgeted(expanded ? rows : Self.collapsed(rows))
                 ScrollView(.horizontal, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(shown.enumerated()), id: \.offset) { _, row in
@@ -311,6 +311,11 @@ struct SearchResultCard: View {
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .accessibilityElement(children: .ignore)
                 .accessibilityLabel(Self.plain(shown, cut: true))
+                if Self.budgeted(rows).count < rows.count {
+                    Text("Longer than this card shows: copy the results for all of it.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
                 if rows.count > Self.collapsedRows {
                     Button(expanded ? "Show less" : "Show all \(rows.count) lines") {
                         withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
@@ -332,17 +337,38 @@ struct SearchResultCard: View {
 
     /// What a row draws of a line: a minified file's line can be megabytes long. The
     /// whole of it is copied.
-    static let shownCharacters = 400
+    static let shownCharacters = 300
+    /// What a card draws in all: as the generic card's bound.
+    static let cardCharacters = 8_000
 
     static func shown(_ text: String) -> String {
-        text.count > shownCharacters ? String(text.prefix(shownCharacters)) + "…" : text
+        // `prefix` reads only what it keeps: a megabyte line is not walked to be counted.
+        let head = text.prefix(shownCharacters + 1)
+        return head.count > shownCharacters ? String(head.prefix(shownCharacters)) + "…" : text
+    }
+
+    /// The rows drawn: each line cut, and no more of them than the card's total allows.
+    static func budgeted(_ rows: [SearchRow]) -> [SearchRow] {
+        var left = cardCharacters
+        var kept: [SearchRow] = []
+        for row in rows {
+            let cost: Int
+            switch row {
+            case .heading(let text), .line(_, let text), .text(let text), .code(let text):
+                cost = min(text.utf16.count, shownCharacters + 1)
+            }
+            guard left - cost >= 0 || kept.isEmpty else { break }
+            left -= cost
+            kept.append(row)
+        }
+        return kept
     }
 
     @ViewBuilder
     private func rowView(_ row: SearchRow) -> some View {
         switch row {
         case .heading(let path):
-            Text(path)
+            Text(Self.shown(path))
                 .font(.caption.monospaced().weight(.semibold))
                 .padding(.top, 2)
         case .line(let number, let text):
