@@ -72,6 +72,14 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(ConversationListView.path(["a", "b"], following: "b"), ["a", "b"])
     }
 
+    func testACitedMessageIsShownWhenLoadedAndReportedWhenEarlier() throws {
+        let message = try JSONDecoder().decode(
+            Message.self, from: Data(#"{"message_id":"m","sequence_id":1,"message_type":"user","content":{}}"#.utf8))
+        XCTAssertEqual(LinkedMessage.place("m", in: [message], live: false), .loaded)
+        XCTAssertEqual(LinkedMessage.place("old", in: [message], live: false), .notYet)
+        XCTAssertEqual(LinkedMessage.place("old", in: [message], live: true), .earlierThanLoaded)
+    }
+
     func testAMessageIdIsDecodedOnce() {
         XCTAssertEqual(link("/transcript?source_transcript=row#message-m%252Fid")?.messageID, "m%2Fid")
     }

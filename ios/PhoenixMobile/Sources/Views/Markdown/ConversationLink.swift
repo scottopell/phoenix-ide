@@ -84,4 +84,18 @@ struct LinkedMessage: Equatable {
     let conversationId: String
     let messageID: String
     var token = UUID()
+
+    enum Place: Equatable {
+        case loaded
+        /// The transcript is live and does not have it: it is older than what is loaded.
+        case earlierThanLoaded
+        case notYet
+    }
+
+    static let earlierThanLoaded = "The cited message is earlier than what's loaded here."
+
+    static func place(_ messageID: String, in messages: [Message], live: Bool) -> Place {
+        if messages.contains(where: { $0.message_id == messageID }) { return .loaded }
+        return live ? .earlierThanLoaded : .notYet
+    }
 }
