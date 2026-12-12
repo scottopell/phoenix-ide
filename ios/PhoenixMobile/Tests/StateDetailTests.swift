@@ -10,9 +10,7 @@ final class StateDetailTests: XCTestCase {
     private static let modes = ["idle", "working", "needs_action", "error", "done", "", "future_mode"]
 
     private static let workingLine = StateDetail.working(.status("Working…"), completed: nil)
-    private static let exhausted = StateDetail.card(.needsAction(
-        icon: "arrow.triangle.2.circlepath", title: "Context exhausted", detail: "some_summary",
-        footnote: "Continue this work from the web UI."))
+    private static let exhausted = StateDetail.card(.continuation(summary: "some_summary"))
     private static let actionNeeded = StateDetail.card(.needsAction(
         icon: "person.crop.circle.badge.exclamationmark", title: "Action needed", detail: nil,
         footnote: "This app does not know this state yet. Handle it from the web UI."))
@@ -58,9 +56,8 @@ final class StateDetailTests: XCTestCase {
         Row(.creationCancelled(prompt: "the_prompt"), .card(.needsAction(
             icon: "xmark.circle", title: "Conversation creation cancelled", detail: "the_prompt",
             footnote: "Start over or discard it from the web UI."))),
-        Row(.recoverableContinuationFailure(message: "summary_broke", kind: .serverError), .card(.needsAction(
-            icon: "arrow.triangle.2.circlepath", title: "Continuation summary failed", detail: "summary_broke",
-            footnote: "Retry the summary from the web UI."))),
+        Row(.recoverableContinuationFailure(message: "summary_broke", kind: .serverError),
+            .card(.continuationFailed("summary_broke"))),
         Row(.recoverableContinuationFailure(message: "too_big", kind: .contextCapacityConflict), .card(.needsAction(
             icon: "arrow.triangle.2.circlepath", title: "Continuation summary failed", detail: "too_big",
             footnote: "Revise the handoff from the web UI."))),
@@ -118,6 +115,16 @@ final class StateDetailTests: XCTestCase {
                         "\(row.state) / \(mode) / \(working)")
                 }
             }
+        }
+    }
+
+    func testAContinuedConversationOpensItsContinuation() {
+        for mode in Self.modes {
+            XCTAssertEqual(
+                StateDetail.resolve(
+                    state: .contextExhausted(summary: "s"), presentationMode: mode, agentWorking: false,
+                    payload: nil, continuedIn: "next"),
+                .openConversation("next"), mode)
         }
     }
 

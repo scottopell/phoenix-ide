@@ -47,6 +47,9 @@ struct Conversation: Codable, Identifiable, Equatable, Hashable, Sendable {
     /// Server-derived "user must act" flag paired with presentation_mode.
     var requires_action: Bool?
     var transcript_generation: Int64?
+    /// The conversation this one was continued in, once a context continuation exists.
+    // additive-optional: the snapshot cache predates it; nil reads as not continued.
+    var continued_in_conv_id: String?
     // additive-optional: older persisted rows omit role; nil is correct.
     var runtime_role: String?
     /// The server response that supplied `product_conversation_id`, set when a

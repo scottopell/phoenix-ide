@@ -817,6 +817,22 @@ final class ConversationSession {
                     try await api.dismissQuestion(
                         conversationId: conversationId,
                         requestId: requestId)
+                case .continueConversation(let handoff, let summaryMessageID):
+                    let request = continuationRequest(handoff: handoff)
+                    let result = try await api.continueConversation(
+                        conversationId: conversationId, handoff: handoff,
+                        summaryMessageID: summaryMessageID, messageID: request)
+                    guard actionAttempt?.token == token else { return }
+                    actionAttempt = nil
+                    if result.status == "dispatch_failed" {
+                        lastErrorToast = result.error
+                            ?? "The continuation exists, but its opening handoff was not sent. Try again."
+                    } else {
+                        pendingContinuationRequest = nil
+                        continuedInto = result.conversation_id
+                    }
+                case .retryContinuationSummary:
+                    try await api.triggerContinuation(conversationId: conversationId)
                 }
             } catch {
                 guard actionAttempt?.token == token else { return }
@@ -828,6 +844,31 @@ final class ConversationSession {
                     ?? error.localizedDescription
             }
         }
+    }
+
+    /// The continuation this conversation's Continue made, to be opened; taken once.
+    private(set) var continuedInto: String?
+
+    func takeContinuation() -> String? {
+        defer { continuedInto = nil }
+        return continuedInto
+    }
+
+    /// The request a Continue sends, with the handoff it was made for. A tap after one
+    /// whose answer was lost sends the same request, so it cannot make a second
+    /// continuation; another handoff is another request.
+    private var pendingContinuationRequest: (id: String, handoff: String)?
+
+    func continuationRequest(handoff: String) -> String {
+        if let pending = pendingContinuationRequest, pending.handoff == handoff { return pending.id }
+        let id = UUID().uuidString
+        pendingContinuationRequest = (id, handoff)
+        return id
+    }
+
+    /// The generated continuation summary in this transcript, which a Continue names.
+    var continuationSummaryMessageID: String? {
+        messages.last { $0.message_type == "continuation" }?.message_id
     }
 
     /// Performs actions with the token taken when the control was drawn; none without one.
@@ -1377,8 +1418,10 @@ final class ConversationSession {
         case .cancel:
             return current.isCancellable
         case .dismissError, .approveTask, .rejectTask, .provideTaskFeedback,
-             .respondToQuestions, .dismissQuestion:
+             .respondToQuestions, .dismissQuestion, .retryContinuationSummary:
             return current == origin
+        case .continueConversation:
+            return false
         }
     }
 

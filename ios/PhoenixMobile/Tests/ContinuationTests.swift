@@ -1,0 +1,148 @@
+import Foundation
+import XCTest
+
+@testable import PhoenixMobile
+
+private final class ContinuationProtocol: URLProtocol {
+    static var captured: [URLRequest] = []
+    /// Answers in order; the last is repeated.
+    static var answers: [(status: Int, body: String)] = []
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "continuation-protocol.invalid"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+
+    override func startLoading() {
+        Self.captured.append(request)
+        let answer = Self.answers.count > 1 ? Self.answers.removeFirst() : Self.answers[0]
+        let response = HTTPURLResponse(
+            url: request.url!, statusCode: answer.status,
+            httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: Data(answer.body.utf8))
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
+}
+
+/// Continuing a context-exhausted conversation (71006).
+@MainActor
+final class ContinuationTests: XCTestCase {
+    override func setUp() {
+        ContinuationProtocol.captured = []
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-continuation-\(UUID().uuidString)")
+    }
+
+    private func session() throws -> ConversationSession {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ContinuationProtocol.self]
+        let api = try XCTUnwrap(PhoenixAPI(
+            baseURL: URL(string: "https://continuation-protocol.invalid")!,
+            password: nil, allowSelfSigned: false, configuration: configuration))
+        let session = ConversationSession(conversationId: "c", api: api, connectivity: ConnectivityMonitor())
+        let conversation = try JSONDecoder().decode(
+            Conversation.self,
+            from: Data(#"{"id":"c","slug":"c","state":{"type":"context_exhausted","summary":"the handoff"}}"#.utf8))
+        let summary = try JSONDecoder().decode(
+            Message.self,
+            from: Data(#"{"message_id":"summary-1","sequence_id":1,"message_type":"continuation","content":{"text":"the handoff"}}"#.utf8))
+        session.showLiveWithoutServer()
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: [summary], agentWorking: false,
+            presentationMode: "needs_action", lastSequenceId: 1,
+            pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
+        return session
+    }
+
+    private func body(_ request: URLRequest) throws -> [String: Any] {
+        var data = request.httpBody ?? Data()
+        if data.isEmpty, let stream = request.httpBodyStream {
+            stream.open()
+            defer { stream.close() }
+            var buffer = [UInt8](repeating: 0, count: 4096)
+            while stream.hasBytesAvailable {
+                let count = stream.read(&buffer, maxLength: buffer.count)
+                if count <= 0 { break }
+                data.append(buffer, count: count)
+            }
+        }
+        return try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    private func tap(_ session: ConversationSession) async throws {
+        let task = try XCTUnwrap(session.perform(
+            .continueConversation(handoff: "the handoff", summaryMessageID: session.continuationSummaryMessageID),
+            current: try XCTUnwrap(session.current)))
+        await task.value
+    }
+
+    func testATapAfterALostAnswerIsTheSameRequestAndTheContinuationOpens() async throws {
+        ContinuationProtocol.answers = [
+            (500, #"{"error":"gateway"}"#),
+            (200, #"{"conversation_id":"next","status":"accepted"}"#),
+        ]
+        let session = try session()
+        try await tap(session)
+        XCTAssertNotNil(session.lastErrorToast)
+        XCTAssertNil(session.continuedInto)
+        session.clearErrorToast()
+        try await tap(session)
+        XCTAssertEqual(session.takeContinuation(), "next")
+        XCTAssertNil(session.continuedInto, "taken once")
+
+        let sent = try ContinuationProtocol.captured.map(body)
+        XCTAssertEqual(sent.count, 2)
+        XCTAssertEqual(sent[0]["message_id"] as? String, sent[1]["message_id"] as? String)
+        XCTAssertEqual(sent[0]["handoff"] as? String, "the handoff")
+        XCTAssertEqual((sent[0]["source"] as? [String: Any])?["message_id"] as? String, "summary-1")
+        XCTAssertEqual(ContinuationProtocol.captured[0].url?.path, "/api/conversations/c/continue")
+
+        try await tap(session)
+        let third = try body(ContinuationProtocol.captured[2])
+        XCTAssertNotEqual(third["message_id"] as? String, sent[0]["message_id"] as? String, "a new continuation is a new request")
+    }
+
+    func testAnEarlierRequestsContinuationOpens() async throws {
+        ContinuationProtocol.answers = [(200, #"{"conversation_id":"earlier","status":"already_exists"}"#)]
+        let session = try session()
+        try await tap(session)
+        XCTAssertEqual(session.takeContinuation(), "earlier")
+    }
+
+    func testAnOpeningNotSentSaysSoAndKeepsTheRequest() async throws {
+        ContinuationProtocol.answers = [
+            (200, #"{"conversation_id":"next","status":"dispatch_failed","error":"opening not sent"}"#),
+            (200, #"{"conversation_id":"next","status":"accepted"}"#),
+        ]
+        let session = try session()
+        try await tap(session)
+        XCTAssertEqual(session.lastErrorToast, "opening not sent")
+        XCTAssertNil(session.continuedInto)
+        XCTAssertNil(session.actionInFlight)
+        session.clearErrorToast()
+        try await tap(session)
+        XCTAssertEqual(session.takeContinuation(), "next")
+        let sent = try ContinuationProtocol.captured.map(body)
+        XCTAssertEqual(sent[0]["message_id"] as? String, sent[1]["message_id"] as? String)
+    }
+
+    func testRetrySummaryAsksForItAgain() async throws {
+        ContinuationProtocol.answers = [(200, #"{"success":true}"#)]
+        let session = try session()
+        let task = try XCTUnwrap(session.perform(.retryContinuationSummary, current: try XCTUnwrap(session.current)))
+        await task.value
+        XCTAssertEqual(ContinuationProtocol.captured.first?.url?.path, "/api/conversations/c/trigger-continuation")
+    }
+
+    func testAContextExhaustedConversationShowsItsHandoff() throws {
+        let session = try session()
+        XCTAssertNotNil(session.current)
+        let detail = StateDetail.resolve(
+            state: session.typedState, presentationMode: "needs_action", agentWorking: false, payload: nil)
+        XCTAssertEqual(detail, .card(.continuation(summary: "the handoff")))
+    }
+}

@@ -32,9 +32,17 @@ enum ConversationAction: Equatable {
         requestId: String?, answers: [String: String], annotations: [String: QuestionAnnotation] = [:])
     /// Dismiss the questions without answering and return the conversation to idle.
     case dismissQuestion(requestId: String?)
+    /// Continue a context-exhausted conversation in a new one, opening with `handoff`;
+    /// `summaryMessageID` is the summary it is, when it is the generated one.
+    case continueConversation(handoff: String, summaryMessageID: String?)
+    /// Generate the continuation summary again after it failed.
+    case retryContinuationSummary
 
+    /// A continuation leaves this conversation's state as it is: its answer names the
+    /// conversation to open.
     var waitsForAuthoritativeStateChange: Bool {
-        true
+        if case .continueConversation = self { return false }
+        return true
     }
 }
 
