@@ -33,6 +33,15 @@ final class SearchResultTests: XCTestCase {
         XCTAssertEqual(notes.count, 1)
     }
 
+    /// Many files: grouping is linear, and order and grouping are kept.
+    func testManyFilesAreGroupedInOrder() throws {
+        let text = (0..<40_000).map { "f\($0 % 20_000).swift:\($0): x" }.joined(separator: "\n")
+        guard case .matches(let groups, _) = try XCTUnwrap(SearchResult(.search, text: text)) else { return XCTFail("matches") }
+        XCTAssertEqual(groups.count, 20_000)
+        XCTAssertEqual(groups.first?.path, "f0.swift")
+        XCTAssertEqual(groups.first?.hits.map(\.line), [0, 20_000])
+    }
+
     func testSearchWithoutMatches() throws {
         XCTAssertEqual(SearchResult(.search, text: "No matches found."), SearchResult.none(notes: []))
         XCTAssertEqual(

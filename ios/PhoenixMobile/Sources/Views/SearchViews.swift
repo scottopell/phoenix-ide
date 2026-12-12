@@ -76,15 +76,17 @@ enum SearchResult: Equatable {
             return
         }
         var groups: [Group] = []
+        var groupOfPath: [String: Int] = [:]
         var notes: [String] = []
         var unread = false
         for line in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
             // A hit first: a file's path may start with "[" and its line end with "]".
             if let hit = Self.hit(line) {
-                if let index = groups.firstIndex(where: { $0.path == hit.path }) {
+                if let index = groupOfPath[hit.path] {
                     groups[index].hits.append((hit.line, hit.content))
                 } else {
+                    groupOfPath[hit.path] = groups.count
                     groups.append(Group(path: hit.path, hits: [(hit.line, hit.content)]))
                 }
             } else if line.hasPrefix("["), line.trimmingCharacters(in: .whitespaces).hasSuffix("]") {
