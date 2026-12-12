@@ -10,6 +10,8 @@ struct NewConversationView: View {
 
     @AppStorage(AppModel.lastCwdKey) private var cwd = ""
     @State private var firstMessage = ""
+    /// The server's recent working directories, newest first.
+    @State private var serverDirectories: [String] = []
     @State private var modelIDs: [String] = []
     @State private var selectedModel: String?
     @State private var serverDefaultModel: String?
@@ -63,14 +65,12 @@ struct NewConversationView: View {
         }
     }
 
-    /// The working directories of the listed conversations, most recently updated first,
-    /// each once, without the one in the field: up to `limit`.
-    static func recentDirectories(_ conversations: [Conversation], excluding current: String, limit: Int = 5) -> [String] {
-        let current = current.trimmingCharacters(in: .whitespaces)
-        var seen: Set<String> = [current]
-        return conversations
-            .sorted { ($0.updatedAtDate ?? .distantPast) > ($1.updatedAtDate ?? .distantPast) }
-            .compactMap { $0.cwd?.trimmingCharacters(in: .whitespaces) }
+    /// The directories to offer, in the server's order: each once, without blanks or the
+    /// one in the field, up to `limit`.
+    static func recentDirectories(_ directories: [String], excluding current: String, limit: Int = 5) -> [String] {
+        var seen: Set<String> = [current.trimmingCharacters(in: .whitespaces)]
+        return directories
+            .map { $0.trimmingCharacters(in: .whitespaces) }
             .filter { !$0.isEmpty && seen.insert($0).inserted }
             .prefix(limit)
             .map { $0 }
@@ -108,7 +108,7 @@ struct NewConversationView: View {
                             .foregroundStyle(.red)
                     }
                     if !isPending {
-                        ForEach(Self.recentDirectories(model.listStore.conversations, excluding: cwd), id: \.self) { directory in
+                        ForEach(Self.recentDirectories(serverDirectories, excluding: cwd), id: \.self) { directory in
                             Button { cwd = directory } label: {
                                 Label(directory, systemImage: "clock.arrow.circlepath")
                                     .font(.callout.monospaced())
@@ -263,7 +263,9 @@ struct NewConversationView: View {
             .task {
                 restore()
                 if !cwd.isEmpty { scheduleValidation(cwd) }
+                async let directories: Void = loadRecentDirectories()
                 await loadModels()
+                await directories
             }
             .task(id: isWaiting ? creation?.record?.request.request_id : nil) { await follow() }
         }
@@ -449,6 +451,16 @@ struct NewConversationView: View {
             draftModel = saved.model
         }
         keepsDraft = true
+    }
+
+    /// Offered only when the server answers; New works without them.
+    private func loadRecentDirectories() async {
+        guard let api = model.api else { return }
+        do {
+            serverDirectories = try await api.recentDirectories()
+        } catch {
+            serverDirectories = []
+        }
     }
 
     private func loadModels() async {
