@@ -63,6 +63,19 @@ struct NewConversationView: View {
         }
     }
 
+    /// The working directories of the listed conversations, most recently updated first,
+    /// each once, without the one in the field: up to `limit`.
+    static func recentDirectories(_ conversations: [Conversation], excluding current: String, limit: Int = 5) -> [String] {
+        let current = current.trimmingCharacters(in: .whitespaces)
+        var seen: Set<String> = [current]
+        return conversations
+            .sorted { ($0.updatedAtDate ?? .distantPast) > ($1.updatedAtDate ?? .distantPast) }
+            .compactMap { $0.cwd?.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
+            .prefix(limit)
+            .map { $0 }
+    }
+
     private var isWaiting: Bool { creation?.state.isWaiting ?? false }
     private var isSending: Bool { creation?.isSending ?? false }
     private var isPending: Bool { creation?.record != nil }
@@ -93,6 +106,18 @@ struct NewConversationView: View {
                         Text(reason)
                             .font(.caption)
                             .foregroundStyle(.red)
+                    }
+                    if !isPending {
+                        ForEach(Self.recentDirectories(model.listStore.conversations, excluding: cwd), id: \.self) { directory in
+                            Button { cwd = directory } label: {
+                                Label(directory, systemImage: "clock.arrow.circlepath")
+                                    .font(.callout.monospaced())
+                                    .lineLimit(1)
+                                    .truncationMode(.head)
+                            }
+                            .accessibilityHint("Uses this working directory")
+                            .accessibilityIdentifier("newConversation.recentDirectory")
+                        }
                     }
                 }
 
