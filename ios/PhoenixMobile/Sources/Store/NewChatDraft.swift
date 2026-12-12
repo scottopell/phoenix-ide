@@ -41,6 +41,17 @@ struct NewChatDraft: Codable, Equatable, Sendable {
         return DiskStore.saveVersioned(drafts, name: storeName, version: schemaVersion)
     }
 
+    /// How many servers' New forms hold a typed first message: what clearing local data
+    /// would lose. Nil when the stored forms cannot be read, so may hold one.
+    @MainActor static func unsentCount() -> Int? {
+        switch DiskStore.loadVersionedResult([String: NewChatDraft].self, name: storeName, version: schemaVersion) {
+        case .missing: return 0
+        case .value(let drafts):
+            return drafts.values.filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+        case .incompatible, .unreadable: return nil
+        }
+    }
+
     /// The chat was published, or the user discarded it.
     @MainActor static func clear(server: String) {
         save(NewChatDraft(), server: server)

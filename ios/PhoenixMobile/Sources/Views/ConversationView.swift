@@ -22,6 +22,10 @@ struct ConversationView: View {
     /// when its draft's relation becomes known.
     @State private var otherDrafts: [ComposerDraft] = []
     @State private var keyboardShown = false
+    /// The earlier contexts read from the Product History, oldest first, once asked for.
+    @State private var earlierSegments: [ProductConversationSegment] = []
+    @State private var earlierLoaded = 0
+    @State private var earlierStatus = EarlierContexts.Status.ready
     @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
@@ -178,7 +182,9 @@ struct ConversationView: View {
                     streamingRequestId: session.streamingRequestId,
                     outboxSession: session,
                     streamStartSequence: session.streamStartSequence,
-                    jump: jump)
+                    jump: jump,
+                    earlier: earlier,
+                    loadEarlier: loadEarlierContext)
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
                             AccessibilityNotification.Announcement("Add or discard the open note first").post()
@@ -200,7 +206,72 @@ struct ConversationView: View {
                     .background(.bar)
                 }
                 OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
-                ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
+                ComposerView(
+                    session: session, draft: session.draft, focusRequest: $composerFocus, availableHeight: availableHeight)
+            }
+        }
+    }
+
+    /// The earlier contexts as the transcript offers them. That there are any is known
+    /// from the row's chain root; which they are, once the Product History is read.
+    private var earlier: EarlierContexts {
+        EarlierContexts(
+            segments: earlierSegments,
+            exist: !earlierSegments.isEmpty
+                || EarlierContexts.exist(listRow: listRow, currentRowId: session.conversationId, history: nil),
+            loaded: earlierLoaded, status: earlierStatus, currentRowId: session.conversationId)
+    }
+
+    private var productConversationId: String? {
+        model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)
+            ?? session.conversation?.product_conversation_id
+    }
+
+    /// The conversation's list row, which says whether it was continued.
+    private var listRow: Conversation? {
+        let aggregate = productConversationId
+        let rowId = session.conversationId
+        return model.listStore.conversations.first { row in
+            aggregate.map { row.aggregateIdentity == $0 } ?? (row.transcriptRowIdentity == rowId)
+        }
+    }
+
+    /// Shows the next earlier context: from what is read, or else from the Product
+    /// History, the cached one first (43012).
+    private func loadEarlierContext() {
+        if earlierLoaded < earlierSegments.count {
+            earlierLoaded += 1
+            return
+        }
+        guard earlierStatus != .loading else { return }
+        guard let productConversationId else {
+            earlierStatus = .unavailable
+            return
+        }
+        // Earlier contexts do not change: the cached Product History holds them when it
+        // has the live row.
+        if earlierSegments.isEmpty,
+           let cached = model.shownCachedProductHistory(productConversationId: productConversationId),
+           let found = EarlierContexts.loaded(from: cached.snapshot.segments, currentRowId: session.conversationId) {
+            earlierSegments = found
+            earlierStatus = .ready
+            earlierLoaded += 1
+            return
+        }
+        earlierStatus = .loading
+        Task {
+            do {
+                let history = try await model.loadProductHistory(productConversationId: productConversationId)
+                // A history from before this row's continuation (offline, cached) has none.
+                guard let found = EarlierContexts.loaded(from: history.snapshot.segments, currentRowId: session.conversationId) else {
+                    earlierStatus = .unavailable
+                    return
+                }
+                earlierSegments = found
+                earlierStatus = .ready
+                if earlierLoaded < earlierSegments.count { earlierLoaded += 1 }
+            } catch {
+                earlierStatus = .unavailable
             }
         }
     }
@@ -277,6 +348,9 @@ struct ConversationTranscriptView: View {
     /// A passage to bring into view: its message's row is brought in here, and the
     /// passage's text centres it.
     var jump: MarkdownJump?
+    /// The earlier contexts offered above the live one, and what loads the next.
+    var earlier = EarlierContexts.none
+    var loadEarlier: () -> Void = {}
 
     enum Seen {
         /// What arrives moves the view to it unless VoiceOver runs: its reader moves
@@ -311,7 +385,7 @@ struct ConversationTranscriptView: View {
         CollectionTranscript(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
-            streamStartSequence: streamStartSequence, jump: jump)
+            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier)
     }
 }
 

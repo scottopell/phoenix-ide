@@ -28,6 +28,21 @@ final class TranscriptRowState {
 
     @ObservationIgnored private var parts: [RowPartKey: Part] = [:]
 
+    /// Which one of a part's items is open, if any.
+    @MainActor @Observable
+    final class Selection {
+        var selected: String?
+    }
+
+    @ObservationIgnored private var selections: [RowPartKey: Selection] = [:]
+
+    func selection(_ key: RowPartKey) -> Selection {
+        if let selection = selections[key] { return selection }
+        let selection = Selection()
+        selections[key] = selection
+        return selection
+    }
+
     func part(_ key: RowPartKey) -> Part {
         if let part = parts[key] { return part }
         let part = Part()
@@ -36,6 +51,11 @@ final class TranscriptRowState {
     }
 
     func isOpen(_ key: RowPartKey) -> Bool { part(key).open }
+
+    #if DEBUG
+    /// The parts asked for so far, for tests.
+    var keysForTesting: Set<RowPartKey> { Set(parts.keys) }
+    #endif
 
     func set(_ key: RowPartKey, open: Bool) { part(key).open = open }
 }
@@ -81,6 +101,22 @@ struct RowOpen: DynamicProperty {
     var wrappedValue: Bool {
         get { store.isOpen(RowPartKey(scope: scope, name: name)) }
         nonmutating set { store.set(RowPartKey(scope: scope, name: name), open: newValue) }
+    }
+}
+
+/// Which one of a part's items is open, by the part's name in the row's scope, kept as
+/// `RowOpen` is: one item at most, or none.
+@MainActor @propertyWrapper
+struct RowSelection: DynamicProperty {
+    @Environment(TranscriptRowState.self) private var store
+    @Environment(\.transcriptRowScope) private var scope
+    private let name: String
+
+    init(_ name: String) { self.name = name }
+
+    var wrappedValue: String? {
+        get { store.selection(RowPartKey(scope: scope, name: name)).selected }
+        nonmutating set { store.selection(RowPartKey(scope: scope, name: name)).selected = newValue }
     }
 }
 

@@ -257,4 +257,124 @@ final class DraftStoreTests: XCTestCase {
         let stored = try String(contentsOf: file("a"))
         XCTAssertTrue(stored.contains("pc-1"), "written before the second the save waits")
     }
+
+    /// Permanent deletion removes the rows' drafts and every draft the server placed in the
+    /// conversation; a later save of such a draft writes nothing; another conversation's
+    /// draft is kept.
+    func testPermanentDeletionRemovesTheConversationsDrafts() async {
+        func draft(_ row: String, _ product: String?) async -> ComposerDraft {
+            let draft = ComposerDraft.shared(rowId: row)
+            draft.text = "text of \(row)"
+            if let product { draft.supply(DraftRelation(product_conversation_id: product, source: .list)) }
+            await draft.saveNow()
+            return draft
+        }
+        let open = await draft("a", nil)
+        _ = await draft("b", "pc-gone")
+        _ = await draft("c", "pc-kept")
+        let removed = await ComposerDraft.removeDeleted(rowIds: ["a"], productConversationId: "pc-gone")
+        XCTAssertTrue(removed)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("b").path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file("c").path), "another conversation's draft")
+        open.text = "typed after deletion"
+        await open.saveNow()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("a").path), "a late save writes nothing")
+        // Asked for again, as a late relation update would, a deleted row's draft is fenced.
+        let again = ComposerDraft.shared(rowId: "b")
+        XCTAssertTrue(again.stored.isEmpty)
+        again.text = "written after deletion"
+        again.supply(DraftRelation(product_conversation_id: "pc-gone", source: .list))
+        await again.saveNow()
+        ComposerDraft.supply(["b": "pc-gone"], source: .list)
+        await ComposerDraft.savePending()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("b").path), "the row stays deleted")
+        XCTAssertEqual(ComposerDraft.unsent().drafts, 1)
+    }
+
+    /// Settings names the drafts that clearing local data would lose.
+    func testClearingDataNamesUnsentDrafts() {
+        XCTAssertEqual(SettingsView.lost(drafts: 1, queued: false, creating: false), "1 unsent draft will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 2, queued: true, creating: true),
+                       "2 unsent drafts, unsent queued messages and a chat that is still being created will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: true, creating: false), "Unsent queued messages will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false), "Nothing unsent will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, newChats: 1),
+                       "A message typed in New will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, newChats: nil),
+                       "Messages typed in New this app cannot read will be lost.")
+        XCTAssertEqual(SettingsView.lost(drafts: 0, unreadableDrafts: 1, queued: false, unreadableQueues: true, creating: false),
+                       "1 draft this app cannot read and queued messages this app cannot read will be lost.")
+    }
+
+    /// A removal that fails is recorded and tried again at launch, so a deleted
+    /// conversation's draft does not come back.
+    func testAFailedRemovalIsTriedAgainAtLaunch() async throws {
+        let draft = ComposerDraft.shared(rowId: "gone")
+        draft.text = "of a conversation since deleted"
+        await draft.saveNow()
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path) }
+        let removed = await ComposerDraft.removeDeleted(rowIds: ["gone"], productConversationId: nil)
+        XCTAssertFalse(removed)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: file("gone").path))
+        XCTAssertEqual(ComposerDraft.pendingRemovalsForTesting, ["gone"])
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: folder.path)
+        // A launch: no draft is open, and the recorded removals run. Until they have, the
+        // row's draft is fenced: its file is not read back.
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertTrue(ComposerDraft.shared(rowId: "gone").stored.isEmpty, "fenced across a relaunch")
+        await ComposerDraft.retryPendingRemovals()
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("gone").path), "removed this time")
+        XCTAssertTrue(ComposerDraft.pendingRemovalsForTesting.isEmpty)
+    }
+
+    /// A draft whose file this app cannot read is counted as such, not as empty: clearing
+    /// local data would delete it.
+    func testAnUnreadableDraftIsNamedNotTakenAsEmpty() throws {
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: file("unreadable"))
+        let unsent = ComposerDraft.unsent()
+        XCTAssertEqual(unsent.drafts, 0)
+        XCTAssertEqual(unsent.unreadable, 1)
+        XCTAssertNotEqual(SettingsView.currentLoss(), "Nothing unsent will be lost.")
+    }
+
+    /// A first message typed in New and left there is named: clearing local data deletes it.
+    func testAMessageTypedInNewIsNamed() throws {
+        NewChatDraft.save(NewChatDraft(cwd: "/tmp", text: "first message"), server: "https://a.example")
+        XCTAssertEqual(NewChatDraft.unsentCount(), 1)
+        XCTAssertTrue(SettingsView.currentLoss().contains("typed in New"), SettingsView.currentLoss())
+        NewChatDraft.save(NewChatDraft(cwd: "/tmp", text: ""), server: "https://a.example")
+        XCTAssertEqual(NewChatDraft.unsentCount(), 0, "a directory alone is no message")
+        // Forms this app cannot read may hold one: they are named, not taken as empty.
+        let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: folder.appendingPathComponent(NewChatDraft.storeName + ".json"))
+        XCTAssertNil(NewChatDraft.unsentCount())
+        XCTAssertTrue(SettingsView.currentLoss().contains("typed in New this app cannot read"), SettingsView.currentLoss())
+        // So are forms a newer version of the app wrote.
+        XCTAssertTrue(DiskStore.saveVersioned(
+            ["s": NewChatDraft(cwd: "/tmp", text: "from a newer app")], name: NewChatDraft.storeName,
+            version: NewChatDraft.schemaVersion + 1))
+        XCTAssertNil(NewChatDraft.unsentCount())
+        XCTAssertTrue(SettingsView.currentLoss().contains("typed in New this app cannot read"), SettingsView.currentLoss())
+    }
+
+    /// A creation record this app cannot read, as a newer version's, is named: clearing
+    /// local data deletes it.
+    func testAnUnreadableCreationRecordIsNamed() {
+        XCTAssertFalse(ConversationCreation.isUnreadable, "no record")
+        XCTAssertTrue(DiskStore.saveVersioned(
+            NewChatDraft(cwd: "/tmp", text: "from a newer app"), name: ConversationCreation.storeName,
+            version: ConversationCreation.schemaVersion + 1))
+        XCTAssertFalse(ConversationCreation.isSaved)
+        XCTAssertTrue(ConversationCreation.isUnreadable)
+        XCTAssertTrue(SettingsView.currentLoss().localizedCaseInsensitiveContains("a chat being created that this app cannot read"),
+                      SettingsView.currentLoss())
+        XCTAssertEqual(SettingsView.lost(drafts: 0, queued: false, creating: false, unreadableCreation: true),
+                       "A chat being created that this app cannot read will be lost.")
+    }
 }

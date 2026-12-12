@@ -1540,6 +1540,20 @@ stays in view
 WHEN the reader is taken to a passage inside a collapsed run
 THE SYSTEM SHALL open the run
 
+WHILE compact tool activity is on
+THE SYSTEM SHALL render an agent message that has prose and tool calls (other than
+`think`) with its prose in full, followed by one chip per call in order, each naming the
+tool, what the call was given, and whether it is done, failed or under way
+AND render a bash call's chip across the row with its command, how it ended, how long it
+took and the last three lines of its output
+
+WHEN the reader taps a call's chip
+THE SYSTEM SHALL show that call and its result in place, and only that call of the message
+
+A call has failed when its result is marked an error, or when a bash command exited
+non-zero or was killed; it is under way while it has no result or its bash command is
+still running.
+
 THE SYSTEM SHALL NOT collapse agent prose, user messages, or machine-made inputs as part
 of a run, and SHALL NOT discard any call or result
 

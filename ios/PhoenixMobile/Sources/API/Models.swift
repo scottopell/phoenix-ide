@@ -173,6 +173,14 @@ enum ProductConversationReadAdvance: String, Sendable {
     case observed
 }
 
+/// `GET /api/recent-management-root-suggestions` (wire type
+/// `RecentManagementRootSuggestionsResponse` in ui/src/api.ts).
+struct RecentDirectorySuggestions: Decodable, Sendable {
+    struct Suggestion: Decodable, Sendable { let path: String }
+    let suggestions: [Suggestion]
+    var paths: [String] { suggestions.map(\.path) }
+}
+
 struct ProductConversationListRow: Codable, Equatable, Sendable {
     var product_conversation_id: String
     var canonical_route: String

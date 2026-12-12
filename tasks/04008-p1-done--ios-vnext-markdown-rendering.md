@@ -33,3 +33,18 @@ File browsing and line-level prose comments.
 - (e) Streaming tail.
 
 Merging any view leaf waits for the user's device scroll gate. 42005 is blocked on all leaves, because (d) changes `block_index`.
+
+## Resolution (2026-12-11, main 2417c6bbd)
+
+Every leaf landed, each in its own pull request:
+
+- (a) Parser and Swift rows over `crates/phoenix-markdown`: #1255.
+- (b) Blocks, lists, code, links and selection views: #1256.
+- (c) Tables: #1257 (cells drawn without text views since #1499).
+- (d) Disclosures: #1261.
+- (e) Streaming tail: #1262.
+
+Message annotations (42005), blocked on all leaves, landed after them (42005d, #1378).
+The markdown fixture (`-fixture markdown`) carries text, tables and disclosures
+samples and a right-to-left one; `Markdown*Tests` cover layout, streaming, tables and
+adding a note to a selected sub-range.

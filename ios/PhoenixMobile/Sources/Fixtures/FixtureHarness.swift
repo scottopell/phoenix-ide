@@ -100,6 +100,7 @@ struct FixtureScenario: Identifiable {
         case machineInputs = "machine-inputs"
         case unknownTool = "unknown-tool"
         case toolRuns = "tool-runs"
+        case agentTurns = "agent-turns"
     }
 
     enum Payload {
@@ -148,6 +149,7 @@ struct FixtureScenario: Identifiable {
         .machineInputsScenario,
         .unknownToolScenario,
         .toolRunsScenario,
+        .agentTurnsScenario,
         .offlineScenario,
         .cachedScenario,
         .readOnlyScenario,
@@ -406,7 +408,11 @@ struct FixtureListScreen: View {
 }
 
 enum FixtureBoundedCard: String, CaseIterable {
-    case questions, plan, error, question, shortPlan
+    case questions, plan, error, question, shortPlan, contextSummary
+
+    /// The last words of the long error and context summary: shown only when the whole
+    /// text is.
+    static let textEnd = "End of the fixture text."
 
     var state: ConversationState {
         switch self {
@@ -441,8 +447,11 @@ enum FixtureBoundedCard: String, CaseIterable {
             .awaitingTaskApproval(title: "A short task", priority: "p1", plan: "One step.")
         case .error:
             .error(
-                message: String(repeating: "A long error message from the server. ", count: 8),
+                message: String(repeating: "A long error message from the server. ", count: 8) + Self.textEnd,
                 kind: .unknown)
+        case .contextSummary:
+            .contextExhausted(
+                summary: String(repeating: "What the context held before it ran out. ", count: 8) + Self.textEnd)
         }
     }
 }
