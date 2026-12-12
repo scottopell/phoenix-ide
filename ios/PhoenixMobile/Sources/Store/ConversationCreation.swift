@@ -76,6 +76,10 @@ final class ConversationCreation {
     /// Whether opening New has something to show.
     static var isSaved: Bool { saved != nil }
 
+    /// A record is stored that this app cannot read, as one a newer version wrote: it may
+    /// hold a request still being created.
+    static var isUnreadable: Bool { !isSaved && DiskStore.names(withPrefix: storeName).contains(storeName) }
+
     private static var saved: CreationRecord? {
         DiskStore.loadVersioned(CreationRecord.self, name: storeName, version: schemaVersion) { stored, data in
             // A record without images and effort reads as one.

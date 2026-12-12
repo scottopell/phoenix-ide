@@ -626,7 +626,7 @@ final class ConversationSession {
     }
 
     func beginArchiving() -> Bool {
-        guard !isArchiving, outbox.visibleEntries.isEmpty else { return false }
+        guard !isArchiving, outbox.visibleEntries.isEmpty, draft.submission == nil else { return false }
         setCloseAdmissionFenced(true)
         return true
     }
