@@ -442,7 +442,8 @@ struct ConversationListView: View {
         guard let id = model.pendingOpenConversationId else { return }
         model.pendingOpenConversationId = nil
         let target = model.notificationNavigationId(for: id)
-        navPath = Self.path(navPath, opening: ConversationRoute(target))
+        // An open view of that transcript, a pinned one included, is gone back to.
+        navPath = Self.path(navPath, opening: Self.route(ConversationRoute(target), in: navPath, showsHistory: showsHistory))
         model.noteNotificationOpen(target)
     }
 

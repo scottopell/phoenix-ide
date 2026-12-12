@@ -103,6 +103,14 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(ConversationListView.path([history], following: exact), [history, exact])
     }
 
+    /// A notification for a transcript open through a pinned link returns to that view.
+    func testANotificationForAPinnedTranscriptReturnsToIt() {
+        let exact = ConversationRoute("r", exactTranscript: true)
+        let path = [ConversationRoute("a"), exact, ConversationRoute("b")]
+        let route = ConversationListView.route(ConversationRoute("r"), in: path, showsHistory: { _ in false })
+        XCTAssertEqual(ConversationListView.path(path, opening: route), [ConversationRoute("a"), exact])
+    }
+
     func testASourceToolNamesTheCallToOpen() {
         XCTAssertEqual(link("/c/row?source_transcript=row&source_tool=call-1#message-agent")?.toolCallID, "call-1")
         XCTAssertNil(link("/c/row")?.toolCallID)
