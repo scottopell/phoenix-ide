@@ -630,6 +630,29 @@ final class ConversationSession {
         await outbox.dismiss(localId)
     }
 
+    /// A queued message can be withdrawn: the conversation takes actions and the server
+    /// can be reached.
+    var canWithdrawSteering: Bool { acceptsConversationActions && connectivity.isOnline }
+
+    /// Entries whose withdrawal is under way.
+    private(set) var withdrawing: Set<String> = []
+
+    /// Takes a message queued for after the current turn out of the server's queue,
+    /// then out of this queue. A failure leaves it queued and says why.
+    func withdrawSteering(_ localId: String) async {
+        guard !withdrawing.contains(localId),
+              outbox.visibleEntries.contains(where: { $0.localId == localId && $0.status == .steeringQueued })
+        else { return }
+        withdrawing.insert(localId)
+        defer { withdrawing.remove(localId) }
+        do {
+            try await api.withdrawSteeringMessage(conversationId: conversationId, messageId: localId)
+            await outbox.dismiss(localId)
+        } catch {
+            lastErrorToast = (error as? APIError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
     func beginArchiving() -> Bool {
         guard !isArchiving, outbox.visibleEntries.isEmpty, draft.submission == nil else { return false }
         setCloseAdmissionFenced(true)
@@ -751,11 +774,12 @@ final class ConversationSession {
                 case .provideTaskFeedback(let feedback):
                     try await api.sendTaskFeedback(
                         conversationId: conversationId, annotations: feedback.text)
-                case .respondToQuestions(let requestId, let answers):
+                case .respondToQuestions(let requestId, let answers, let notes):
                     try await api.respondToQuestion(
                         conversationId: conversationId,
                         requestId: requestId,
-                        answers: answers)
+                        answers: answers,
+                        notes: notes)
                 case .dismissQuestion(let requestId):
                     try await api.dismissQuestion(
                         conversationId: conversationId,
@@ -1152,8 +1176,12 @@ final class ConversationSession {
             }
 
         case .steerMessageQueued(let seq, let messageId):
-            guard applyIfNewer(seq) else { return }
+            guard isCurrentProjection(seq) else { return }
             outbox.markAccepted(messageId, steering: true)
+
+        case .steerMessageCancelled(let seq, let messageId):
+            guard isCurrentProjection(seq) else { return }
+            Task { await outbox.dismiss(messageId) }
 
         case .errorEvent(let seq, let message, let retryable):
             guard applyIfNewer(seq) else { return }
@@ -1219,6 +1247,17 @@ final class ConversationSession {
         outbox.clear()
         onHardDeleted(conversationId)
     }
+
+    /// A live projection (the steering queue's events) carries the stream's sequence as it
+    /// stands, not a new one: it is applied at that sequence or later, and moves nothing.
+    /// Applying one twice changes nothing.
+    private func isCurrentProjection(_ seq: Int64) -> Bool {
+        seq >= lastSequenceId
+    }
+
+    #if DEBUG
+    var lastSequenceIdForTesting: Int64 { lastSequenceId }
+    #endif
 
     private func applyIfNewer(_ seq: Int64) -> Bool {
         guard seq > lastSequenceId else { return false }
