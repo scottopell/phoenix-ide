@@ -169,6 +169,8 @@ final class ConversationSession {
     }
 
     private var transcriptGeneration: Int64?
+    /// Whether the server has messages before the first one here, and their load's state.
+    private(set) var olderMessages = OlderMessages.none
     private var deliveryAllowed = true
     private(set) var snapshotSyncedAt: Date?
 
@@ -931,6 +933,11 @@ final class ConversationSession {
                 incoming: snap.messages,
                 coverage: snap.transcriptCoverage,
                 generationMatches: generationMatches)
+            switch snap.transcriptCoverage {
+            case .tail: olderMessages = OlderMessages(available: true)
+            case .complete: olderMessages = .none
+            case .preserve: if !generationMatches { olderMessages = .none }
+            }
             transcriptGeneration = snap.transcriptGeneration
             durableMessageSequenceCeiling = Self.durableCeilingAfterInit(
                 anchor: snap.pendingAnchorSequenceId,
@@ -1397,6 +1404,11 @@ final class ConversationSession {
         case .preserve:
             return existing.sorted { $0.sequence_id < $1.sequence_id }
         case .tail:
+            // A cache that does not reach the window would leave a gap no one sees: the
+            // transcript is the window, and what is older is loaded again.
+            guard let first = incoming.map(\.sequence_id).min(),
+                  existing.contains(where: { $0.sequence_id >= first })
+            else { return incoming.isEmpty ? existing.sorted { $0.sequence_id < $1.sequence_id } : incoming.sorted { $0.sequence_id < $1.sequence_id } }
             var byId = Dictionary(uniqueKeysWithValues: existing.map { ($0.message_id, $0) })
             for message in incoming {
                 byId[message.message_id] = message
@@ -1489,5 +1501,56 @@ enum PassagePlace: Equatable {
         case .notDrawn: "This passage is in a part of the table that is not shown."
         case .gone: "This passage is no longer in the conversation."
         }
+    }
+}
+
+/// The messages a transcript has before its first loaded one.
+struct OlderMessages: Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case ready
+        case loading
+        case failed
+    }
+
+    var available: Bool
+    var status = Status.ready
+
+    static let none = OlderMessages(available: false)
+    static let pageSize = 50
+}
+
+extension ConversationSession {
+    /// Loads the window before the first loaded message, keeping one contiguous range.
+    func loadOlder() async {
+        guard olderMessages.available, olderMessages.status != .loading,
+              let first = messages.map(\.sequence_id).min()
+        else { return }
+        olderMessages.status = .loading
+        do {
+            let slice = try await api.getMessages(
+                conversationId: conversationId, before: first, limit: OlderMessages.pageSize)
+            guard let merged = Self.prependingOlder(slice, to: messages, generation: transcriptGeneration)
+            else {
+                // Another generation: the next snapshot replaces the transcript, and says
+                // again whether there is more.
+                olderMessages = .none
+                return
+            }
+            messages = merged
+            olderMessages = OlderMessages(available: slice.has_older_messages)
+            rebuildToolUseIndex()
+            persistSnapshot()
+        } catch {
+            olderMessages.status = .failed
+        }
+    }
+
+    /// The window before `existing`, put in front of it; nil when it is of another generation.
+    nonisolated static func prependingOlder(_ slice: MessageSlice, to existing: [Message], generation: Int64?) -> [Message]? {
+        if let generation, let sliceGeneration = slice.transcript_generation, generation != sliceGeneration { return nil }
+        let first = existing.map(\.sequence_id).min() ?? .max
+        let known = Set(existing.map(\.message_id))
+        let older = slice.messages.filter { $0.sequence_id < first && !known.contains($0.message_id) }
+        return (older + existing).sorted { $0.sequence_id < $1.sequence_id }
     }
 }

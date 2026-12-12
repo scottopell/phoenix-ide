@@ -10,6 +10,9 @@ enum TranscriptRow: Hashable, Sendable {
     case queue
     /// Loads the next earlier context, above everything else (43012).
     case loadEarlier
+    /// Loads the live transcript's messages before its first loaded one, above them;
+    /// the earlier contexts are offered once there are none.
+    case loadOlder
     /// Where a context begins, by its transcript row: an earlier one, or the live one.
     case contextBoundary(String)
     /// A unit of an earlier context, by its id: read only.
@@ -19,7 +22,7 @@ enum TranscriptRow: Hashable, Sendable {
     var isLive: Bool {
         switch self {
         case .unit, .streaming, .queue: true
-        case .loadEarlier, .contextBoundary, .earlierUnit: false
+        case .loadEarlier, .loadOlder, .contextBoundary, .earlierUnit: false
         }
     }
 }
@@ -37,6 +40,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var earlier = EarlierContexts.none
     /// The earlier contexts' own tool calls, which draw their results.
     private var earlierToolIndex: [String: ToolUseRef] = [:]
+    private var older = OlderMessages.none
+    private var loadOlder: () -> Void = {}
+    /// The first live message's sequence, to tell older messages from new ones.
+    private var firstSequence: Int64?
     private var loadEarlier: () -> Void = {}
     private var rows: [TranscriptRow] = []
     /// The reply as it streams, observed by its one cell.
@@ -160,10 +167,19 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         streamingRequestId: String?, environment: TranscriptRowEnvironment, compact: Bool = false,
         outboxSession: ConversationSession? = nil, queuedIds: [String] = [],
         streamStartSequence: Int64? = nil, jump: MarkdownJump? = nil,
-        earlier: EarlierContexts = .none, loadEarlier: @escaping () -> Void = {}
+        earlier: EarlierContexts = .none, loadEarlier: @escaping () -> Void = {},
+        older: OlderMessages = .none, loadOlder: @escaping () -> Void = {}
     ) {
         loadViewIfNeeded()
         self.loadEarlier = loadEarlier
+        self.loadOlder = loadOlder
+        let olderChanged = older != self.older
+        self.older = older
+        // Messages put before the first one are older ones: they are not arrivals, and the
+        // reader keeps what they read.
+        let previousFirst = self.firstSequence
+        let prepended = previousFirst.map { first in list.prefix { $0.sequence_id < first }.count } ?? 0
+        self.firstSequence = list.first?.sequence_id
         let (earlierRows, earlierUnitsChanged) = earlierRows(earlier, compact: compact)
         let earlierChanged = earlier != self.earlier
         self.earlier = earlier
@@ -183,7 +199,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             }
         }
         let change = TranscriptPlacement.change(
-            messagesBefore: messageCount, after: list.count, replyBefore: streaming.text, replyAfter: streamingText,
+            messagesBefore: messageCount + prepended, after: list.count, replyBefore: streaming.text, replyAfter: streamingText,
             requestBefore: streaming.requestId, requestAfter: streamingRequestId)
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
@@ -194,12 +210,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         self.outboxSession = outboxSession
         let queued = outboxSession != nil && !queuedIds.isEmpty
         if !queued { heights[.queue] = nil }
-        rows = earlierRows + built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
+        let above: [TranscriptRow] = older.available ? [.loadOlder] : earlierRows
+        rows = above + built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
             + below.map { .unit($0.id) } + (queued ? [.queue] : [])
         // The load row and the boundaries draw the earlier contexts' state.
         if earlierChanged {
             changed += earlierRows.filter { if case .earlierUnit = $0 { return false } else { return true } }
         }
+        if olderChanged { changed.append(.loadOlder) }
         // What is queued when the transcript opens was not just sent; a new last entry
         // afterwards was, since entries are made on this device only.
         let opened = dataSource.snapshot().itemIdentifiers.contains(where: \.isLive)
@@ -219,7 +237,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 
         let shown = dataSource.snapshot().itemIdentifiers
         // Rows put above the reader keep what they read where it is.
-        let anchor = earlierChanged && !placement.keepsEnd ? readingAnchor(in: shown) : nil
+        let anchor = (earlierChanged || prepended > 0) && !placement.keepsEnd ? readingAnchor(in: shown) : nil
         layout.rows = rows
         matchWidth()
         // Nothing the rows draw from changed (the connection's state, say): no snapshot.
@@ -280,7 +298,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let top = view.contentOffset.y + view.adjustedContentInset.top
         let staying = Set(rows)
         guard let row = shown.first(where: { row in
-            staying.contains(row) && row != .loadEarlier && layout.frame(of: row).maxY > top
+            staying.contains(row) && row != .loadEarlier && row != .loadOlder && layout.frame(of: row).maxY > top
         }) else { return nil }
         return (row, layout.frame(of: row).minY - top)
     }
@@ -363,6 +381,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             return AnyView(MeasuredRow(report: report) {
                 ContextualRow(context: context) { _ in StreamingReplyRow(reply: streaming) }
             })
+        case .loadOlder:
+            let older = older
+            let load = loadOlder
+            return AnyView(MeasuredRow(report: report) { OlderLoadRow(older: older, load: load) })
         case .loadEarlier:
             let earlier = earlier
             let load = loadEarlier

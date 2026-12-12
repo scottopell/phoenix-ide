@@ -185,7 +185,9 @@ struct ConversationView: View {
                     streamStartSequence: session.streamStartSequence,
                     jump: jump,
                     earlier: earlier,
-                    loadEarlier: loadEarlierContext)
+                    loadEarlier: loadEarlierContext,
+                    older: session.olderMessages,
+                    loadOlder: { [session] in Task { await session.loadOlder() } })
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
                             AccessibilityNotification.Announcement("Add or discard the open note first").post()
@@ -352,6 +354,9 @@ struct ConversationTranscriptView: View {
     /// The earlier contexts offered above the live one, and what loads the next.
     var earlier = EarlierContexts.none
     var loadEarlier: () -> Void = {}
+    /// The live transcript's messages before its first loaded one, and what loads them.
+    var older = OlderMessages.none
+    var loadOlder: () -> Void = {}
 
     enum Seen {
         /// What arrives moves the view to it unless VoiceOver runs: its reader moves
@@ -386,7 +391,8 @@ struct ConversationTranscriptView: View {
         CollectionTranscript(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
-            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier)
+            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            older: older, loadOlder: loadOlder)
     }
 }
 
