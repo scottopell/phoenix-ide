@@ -168,6 +168,33 @@ final class SSEParserTests: XCTestCase {
         XCTAssertEqual(merged[1].content, .string("fresh"))
     }
 
+    func testATailThatTheCacheDoesNotReachReplacesIt() {
+        let merged = ConversationSession.reconcileTranscript(
+            existing: [message(id: "a", sequence: 1, text: "a"), message(id: "b", sequence: 2, text: "b")],
+            incoming: [message(id: "y", sequence: 50, text: "y"), message(id: "z", sequence: 51, text: "z")],
+            coverage: .tail,
+            generationMatches: true)
+        XCTAssertEqual(merged.map(\.message_id), ["y", "z"], "no gap between what was cached and the window")
+        XCTAssertEqual(
+            ConversationSession.reconcileTranscript(
+                existing: [message(id: "a", sequence: 1, text: "a")], incoming: [], coverage: .tail, generationMatches: true
+            ).map(\.message_id),
+            ["a"])
+    }
+
+    func testOlderMessagesArePutBeforeTheFirstLoadedOne() {
+        let existing = [message(id: "m10", sequence: 10, text: ""), message(id: "m11", sequence: 11, text: "")]
+        let slice = MessageSlice(
+            messages: [message(id: "m8", sequence: 8, text: ""), message(id: "m9", sequence: 9, text: ""),
+                       message(id: "m10", sequence: 10, text: "dup")],
+            transcript_generation: 3, has_older_messages: true)
+        XCTAssertEqual(
+            ConversationSession.prependingOlder(slice, to: existing, generation: 3)?.map(\.message_id),
+            ["m8", "m9", "m10", "m11"])
+        XCTAssertEqual(ConversationSession.prependingOlder(slice, to: existing, generation: 3)?[2].content, existing[0].content)
+        XCTAssertNil(ConversationSession.prependingOlder(slice, to: existing, generation: 4), "another generation")
+    }
+
     func testGenerationChangeReplacesCachedTranscriptEvenForTailCoverage() {
         let merged = ConversationSession.reconcileTranscript(
             existing: [message(id: "stale", sequence: 1, text: "stale")],

@@ -11,8 +11,8 @@ struct OtherDrafts: View {
     var queued = AppModel.QueuedRows()
     /// Above a composer the blocks scroll within this height; in History they do not.
     var maxHeight: CGFloat?
-    /// While the keyboard is up each block is its one-line summary, opened by a tap: the
-    /// composer keeps the room.
+    /// While the keyboard is up the blocks are one line, opened by a tap: the composer and
+    /// the transcript keep the room.
     var collapsed = false
     @State private var opened: Set<String> = []
     /// The blocks' own height, measured as they lay out.
@@ -84,23 +84,56 @@ struct OtherDrafts: View {
         }
     }
 
+    /// With the keyboard up and more than one thing to show: one line for them all.
+    static func combinedSummary(_ items: [Item]) -> String {
+        var drafts = 0, queued = 0, unreadable = 0
+        for item in items {
+            switch item {
+            case .draft: drafts += 1
+            case .entry: queued += 1
+            case .unreadable(let rows): unreadable += rows
+            }
+        }
+        var parts: [String] = []
+        if drafts > 0 { parts.append(drafts == 1 ? "1 other draft" : "\(drafts) other drafts") }
+        if queued > 0 { parts.append(queued == 1 ? "1 queued message" : "\(queued) queued messages") }
+        if unreadable > 0 { parts.append(unreadable == 1 ? "1 queue unreadable" : "\(unreadable) queues unreadable") }
+        return parts.joined(separator: " · ")
+    }
+
+    private func summaryRow(_ text: String, hint: String, open: @escaping () -> Void) -> some View {
+        Button(action: open) {
+            HStack(spacing: 6) {
+                Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
+                Text(text).font(.caption.weight(.semibold)).lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .foregroundStyle(.secondary)
+            .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityHint(hint)
+        .accessibilityIdentifier("otherDraft.summary")
+    }
+
+    @ViewBuilder
     private func blocks(_ shown: [Item]) -> some View {
+        if collapsed, shown.count > 1, opened.isEmpty {
+            // One 44 pt row for them all, whatever their number.
+            summaryRow(Self.combinedSummary(shown), hint: "Shows them") { opened = Set(shown.map(\.id)) }
+                .padding(.horizontal, 12)
+                .onChange(of: collapsed) { _, collapsed in if collapsed { opened = [] } }
+        } else {
+            itemBlocks(shown)
+        }
+    }
+
+    private func itemBlocks(_ shown: [Item]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(shown) { item in
                 if collapsed, !opened.contains(item.id) {
-                    Button { opened.insert(item.id) } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: "chevron.right").font(.caption2.weight(.semibold))
-                            Text(item.summary).font(.caption.weight(.semibold)).lineLimit(1)
-                            Spacer(minLength: 0)
-                        }
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, minHeight: 44, alignment: .leading)
-                        .contentShape(Rectangle())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityHint("Shows it")
-                    .accessibilityIdentifier("otherDraft.summary")
+                    summaryRow(item.summary, hint: "Shows it") { opened.insert(item.id) }
                 } else {
                     switch item {
                     case .draft(let draft, let entry): ReadOnlyDraftBlock(draft: draft, entry: entry)
@@ -115,7 +148,8 @@ struct OtherDrafts: View {
             }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        // A 44 pt row needs no more room around it.
+        .padding(.vertical, collapsed ? 0 : 6)
         // Each time the keyboard comes up, every block is its summary again.
         .onChange(of: collapsed) { _, collapsed in if collapsed { opened = [] } }
     }

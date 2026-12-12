@@ -23,6 +23,8 @@ struct ConversationView: View {
     @State private var otherDrafts: [ComposerDraft] = []
     @State private var otherQueued = AppModel.QueuedRows()
     @State private var keyboardShown = false
+    /// The other drafts' block's height, which the composer does not grow into.
+    @State private var otherDraftsHeight: CGFloat = 0
     /// The earlier contexts read from the Product History, oldest first, once asked for.
     @State private var earlierSegments: [ProductConversationSegment] = []
     @State private var earlierLoaded = 0
@@ -185,7 +187,9 @@ struct ConversationView: View {
                     streamStartSequence: session.streamStartSequence,
                     jump: jump,
                     earlier: earlier,
-                    loadEarlier: loadEarlierContext)
+                    loadEarlier: loadEarlierContext,
+                    older: session.olderMessages,
+                    loadOlder: { [session] in Task { await session.loadOlder() } })
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
                             AccessibilityNotification.Announcement("Add or discard the open note first").post()
@@ -207,8 +211,11 @@ struct ConversationView: View {
                     .background(.bar)
                 }
                 OtherDrafts(drafts: otherDrafts, queued: otherQueued, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { otherDraftsHeight = $0 }
+                // The field grows into what the drafts above it leave.
                 ComposerView(
-                    session: session, draft: session.draft, focusRequest: $composerFocus, availableHeight: availableHeight)
+                    session: session, draft: session.draft, focusRequest: $composerFocus,
+                    availableHeight: availableHeight - otherDraftsHeight)
             }
         }
     }
@@ -352,6 +359,9 @@ struct ConversationTranscriptView: View {
     /// The earlier contexts offered above the live one, and what loads the next.
     var earlier = EarlierContexts.none
     var loadEarlier: () -> Void = {}
+    /// The live transcript's messages before its first loaded one, and what loads them.
+    var older = OlderMessages.none
+    var loadOlder: () -> Void = {}
 
     enum Seen {
         /// What arrives moves the view to it unless VoiceOver runs: its reader moves
@@ -386,7 +396,8 @@ struct ConversationTranscriptView: View {
         CollectionTranscript(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
-            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier)
+            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            older: older, loadOlder: loadOlder)
     }
 }
 

@@ -95,6 +95,7 @@ struct FixtureScenario: Identifiable {
         case patch
         case readFile = "read-file"
         case search
+        case planning
         case presentSvg = "present-svg"
         case images
         case subAgents = "subagents"
@@ -146,6 +147,7 @@ struct FixtureScenario: Identifiable {
         .patchScenario,
         .readFileScenario,
         .searchScenario,
+        .planningScenario,
         .presentSvgScenario,
         .imagesScenario,
         .subAgentsScenario,
