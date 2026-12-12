@@ -130,6 +130,32 @@ final class ContinuationTests: XCTestCase {
         XCTAssertEqual(sent[0]["message_id"] as? String, sent[1]["message_id"] as? String)
     }
 
+    /// The continuation exists but its opening was not sent: its link does not hide that,
+    /// and its saved handoff can be sent again.
+    func testAnOpeningNotSentCanBeSentAgain() async throws {
+        ContinuationProtocol.answers = [
+            (200, #"{"conversation_id":"next","status":"dispatch_failed","error":"opening not sent"}"#),
+            (200, #"{"conversation_id":"next","status":"accepted"}"#),
+        ]
+        let session = try session()
+        try await tap(session)
+        // The server publishes the link before it sends the opening.
+        session.receive(.conversationUpdate(seq: 2, conversation: .object(["continued_in_conv_id": .string("next")])))
+        XCTAssertTrue(session.continuationOpeningPending)
+        XCTAssertEqual(
+            StateDetail.resolve(
+                state: session.typedState, presentationMode: "done", agentWorking: false, payload: nil,
+                continuedIn: session.conversation?.continued_in_conv_id,
+                openingPending: session.continuationOpeningPending),
+            .card(.continuationOpeningPending("next")))
+        session.clearErrorToast()
+        let retry = try XCTUnwrap(session.perform(.retryContinuationOpening, current: try XCTUnwrap(session.current)))
+        await retry.value
+        XCTAssertEqual(ContinuationProtocol.captured.last?.url?.path, "/api/conversations/c/retry-continuation-opening")
+        XCTAssertFalse(session.continuationOpeningPending)
+        XCTAssertEqual(session.takeContinuation(), "next")
+    }
+
     func testRetrySummaryAsksForItAgain() async throws {
         ContinuationProtocol.answers = [(200, #"{"success":true}"#)]
         let session = try session()

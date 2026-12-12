@@ -104,9 +104,12 @@ struct ContinuationCard: View {
     }
 }
 
-/// A continuation summary that failed: what the server said, and Retry summary.
+/// A continuation step that failed: what happened, and the button that tries it again.
 struct ContinuationFailedCard: View {
+    let title: String
     let message: String
+    let button: String
+    let buttonID: String
     let isOnline: Bool
     let readiness: ActionReadiness
     let busy: Bool
@@ -115,7 +118,7 @@ struct ContinuationFailedCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
-                Label(StateCardText.continuationFailedTitle, systemImage: "exclamationmark.triangle.fill")
+                Label(title, systemImage: "exclamationmark.triangle.fill")
                     .font(.callout.bold())
                     .foregroundStyle(.red)
                 Spacer()
@@ -125,10 +128,10 @@ struct ContinuationFailedCard: View {
                 .font(.callout)
             HStack {
                 Spacer()
-                Button(StateCardText.retrySummary, action: onRetry)
+                Button(button, action: onRetry)
                     .font(.callout.bold())
                     .disabled(!isOnline || readiness != .ready || busy)
-                    .accessibilityIdentifier("state.retrySummary")
+                    .accessibilityIdentifier(buttonID)
             }
             StateActionNote(isOnline: isOnline, readiness: readiness, offline: StateCardText.continuationOffline)
         }
@@ -278,6 +281,7 @@ struct StateDetailView: View {
             availableHeight: availableHeight,
             subAgentActivity: session.subAgentActivity,
             continuedIn: session.conversation?.continued_in_conv_id,
+            openingPending: session.continuationOpeningPending,
             summaryMessageID: session.continuationSummaryMessageID,
             resolveNavigation: { successorConversationId in
                 model.resolvedNavigationConversationId(
@@ -302,6 +306,7 @@ struct StateDetailBody: View {
     var availableHeight: CGFloat = .infinity
     var subAgentActivity: [String: SubAgentActivity] = [:]
     var continuedIn: String? = nil
+    var openingPending = false
     /// The generated summary a Continue names, when the transcript has it.
     var summaryMessageID: String? = nil
     let resolveNavigation: (String) -> String
@@ -312,7 +317,7 @@ struct StateDetailBody: View {
         .resolve(
             state: state, presentationMode: presentationMode,
             agentWorking: agentWorking, payload: convState,
-            subAgentActivity: subAgentActivity, continuedIn: continuedIn)
+            subAgentActivity: subAgentActivity, continuedIn: continuedIn, openingPending: openingPending)
     }
 
     var body: some View {
@@ -408,8 +413,16 @@ struct StateDetailBody: View {
                 onContinue: { onAction(.continueConversation(handoff: $0, summaryMessageID: summaryMessageID)) })
         case .continuationFailed(let message):
             ContinuationFailedCard(
-                message: message, isOnline: isOnline, readiness: readiness, busy: busy,
+                title: StateCardText.continuationFailedTitle, message: message,
+                button: StateCardText.retrySummary, buttonID: "state.retrySummary",
+                isOnline: isOnline, readiness: readiness, busy: busy,
                 onRetry: { onAction(.retryContinuationSummary) })
+        case .continuationOpeningPending:
+            ContinuationFailedCard(
+                title: StateCardText.openingPendingTitle, message: StateCardText.openingPendingDetail,
+                button: StateCardText.retryOpening, buttonID: "state.retryOpening",
+                isOnline: isOnline, readiness: readiness, busy: busy,
+                onRetry: { onAction(.retryContinuationOpening) })
         case .error(let message, let dismissible):
             ErrorStateCard(
                 message: message,

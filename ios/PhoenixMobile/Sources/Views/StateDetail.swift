@@ -48,6 +48,8 @@ enum StateDetail: Equatable {
         case continuation(summary: String?)
         /// The continuation summary failed and can be generated again.
         case continuationFailed(String)
+        /// The continuation exists but its opening handoff was not sent.
+        case continuationOpeningPending(String)
 
         /// A different card, or a different plan or request, starts with fresh
         /// answers, feedback and focus.
@@ -64,6 +66,7 @@ enum StateDetail: Equatable {
             case .error: "error"
             case .continuation: "continuation"
             case .continuationFailed: "continuationFailed"
+            case .continuationOpeningPending: "continuationOpeningPending"
             }
         }
     }
@@ -76,7 +79,8 @@ enum StateDetail: Equatable {
 
     static func resolve(
         state: ConversationState, presentationMode: String, agentWorking: Bool, payload: JSONValue?,
-        subAgentActivity: [String: SubAgentActivity] = [:], continuedIn: String? = nil
+        subAgentActivity: [String: SubAgentActivity] = [:], continuedIn: String? = nil,
+        openingPending: Bool = false
     ) -> StateDetail {
         switch state {
         case .toolExecuting(let name, let pending, let completed):
@@ -127,7 +131,9 @@ enum StateDetail: Equatable {
         case .failed(let message):
             return .card(.error(message, dismissible: false))
         case .contextExhausted(let summary):
-            if let continuedIn { return .openConversation(continuedIn) }
+            if let continuedIn {
+                return openingPending ? .card(.continuationOpeningPending(continuedIn)) : .openConversation(continuedIn)
+            }
             return presentationMode == "done" ? .none : .card(.continuation(summary: summary))
         case .cancelling, .cancellingTool, .cancellingSubAgents:
             return status("Cancelling…")
@@ -240,6 +246,9 @@ enum StateCardText {
     static let creationCancelledFootnote = "Start over or discard it from the web UI."
     static let continuationFailedTitle = "Continuation summary failed"
     static let retrySummary = "Retry summary"
+    static let openingPendingTitle = "Continuation opening not sent"
+    static let openingPendingDetail = "The new conversation exists, but its opening handoff was not sent."
+    static let retryOpening = "Retry saved handoff"
     static let continuationTitle = "Context exhausted"
     static let continueHere = "Continue"
     static let continuationFootnote = "Continues in a new conversation that opens with this handoff. To edit the handoff, use the web UI."

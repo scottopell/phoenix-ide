@@ -824,13 +824,12 @@ final class ConversationSession {
                         summaryMessageID: summaryMessageID, messageID: request)
                     guard actionAttempt?.token == token else { return }
                     actionAttempt = nil
-                    if result.status == "dispatch_failed" {
-                        lastErrorToast = result.error
-                            ?? "The continuation exists, but its opening handoff was not sent. Try again."
-                    } else {
-                        pendingContinuationRequest = nil
-                        continuedInto = result.conversation_id
-                    }
+                    continuationAnswered(result)
+                case .retryContinuationOpening:
+                    let result = try await api.retryContinuationOpening(conversationId: conversationId)
+                    guard actionAttempt?.token == token else { return }
+                    actionAttempt = nil
+                    continuationAnswered(result)
                 case .retryContinuationSummary:
                     try await api.triggerContinuation(conversationId: conversationId)
                 }
@@ -843,6 +842,21 @@ final class ConversationSession {
                 lastErrorToast = (error as? APIError)?.errorDescription
                     ?? error.localizedDescription
             }
+        }
+    }
+
+    /// The continuation exists but its opening handoff was not sent: its saved handoff can
+    /// be sent again. Known to this session only, from the answer that said so.
+    private(set) var continuationOpeningPending = false
+
+    private func continuationAnswered(_ result: PhoenixAPI.ContinuationResult) {
+        if result.status == "dispatch_failed" {
+            continuationOpeningPending = true
+            lastErrorToast = result.error ?? "The continuation exists, but its opening handoff was not sent."
+        } else {
+            continuationOpeningPending = false
+            pendingContinuationRequest = nil
+            continuedInto = result.conversation_id
         }
     }
 
@@ -1421,7 +1435,7 @@ final class ConversationSession {
         case .dismissError, .approveTask, .rejectTask, .provideTaskFeedback,
              .respondToQuestions, .dismissQuestion, .retryContinuationSummary:
             return current == origin
-        case .continueConversation:
+        case .continueConversation, .retryContinuationOpening:
             return false
         }
     }

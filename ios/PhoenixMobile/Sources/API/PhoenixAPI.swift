@@ -579,6 +579,14 @@ struct PhoenixAPI: Sendable {
             "api/conversations/\(conversationId)/continue", body: body, as: ContinuationResult.self)
     }
 
+    /// Sends the saved opening handoff of this conversation's continuation again, after it
+    /// was not sent.
+    func retryContinuationOpening(conversationId: String) async throws -> ContinuationResult {
+        try await post(
+            "api/conversations/\(conversationId)/retry-continuation-opening", body: [:],
+            as: ContinuationResult.self)
+    }
+
     /// Generates the continuation summary again after it failed.
     func triggerContinuation(conversationId: String) async throws {
         struct SuccessResponse: Codable { var success: Bool? }
