@@ -277,6 +277,7 @@ final class ConversationSession {
     /// of its disk-backed outbox.
     func closeView() {
         viewIsActive = false
+        openingReadTask?.cancel()
         pauseLiveTasks()
     }
 
@@ -372,6 +373,7 @@ final class ConversationSession {
 
     private func connectivityLost() {
         deliveryAllowed = false
+        openingReadTask?.cancel()
         drainTask?.cancel()
         drainTask = nil
         streamTask?.cancel()
@@ -817,17 +819,134 @@ final class ConversationSession {
                     try await api.dismissQuestion(
                         conversationId: conversationId,
                         requestId: requestId)
+                case .continueConversation(let handoff, let summaryMessageID):
+                    let request = continuationRequest(handoff: handoff)
+                    let result = try await api.continueConversation(
+                        conversationId: conversationId, handoff: handoff,
+                        summaryMessageID: summaryMessageID, messageID: request)
+                    guard actionAttempt?.token == token else { return }
+                    actionAttempt = nil
+                    continuationAnswered(result)
+                case .retryContinuationOpening(let predecessor):
+                    let result = try await api.retryContinuationOpening(conversationId: predecessor)
+                    guard actionAttempt?.token == token else { return }
+                    actionAttempt = nil
+                    continuationAnswered(result)
+                case .retryContinuationSummary:
+                    try await api.triggerContinuation(conversationId: conversationId)
                 }
             } catch {
                 guard actionAttempt?.token == token else { return }
                 if case .cancel = action {
                     cancelNeedsAgentDoneFallback = false
                 }
+                // A retry whose answer was lost may have sent the opening (a later retry is
+                // then refused): what the server reads decides.
+                if case .retryContinuationOpening = action {
+                    refreshContinuationOpening()
+                }
                 actionAttempt = nil
                 lastErrorToast = (error as? APIError)?.errorDescription
                     ?? error.localizedDescription
             }
         }
+    }
+
+    /// The continuation exists but its opening handoff was not sent, so its saved handoff
+    /// can be sent again: as the product conversation reads it, or as an answer here said.
+    var continuationOpeningPending: Bool {
+        answeredOpeningPending || latestOpening?.isPending(after: conversationId) == true
+    }
+
+    /// This conversation's own opening, when it is a continuation: from its stream's
+    /// snapshot, and from the message that is the opening once it is accepted.
+    private(set) var ownOpening: ContinuationOpening?
+
+    /// The conversation whose continuation's opening was not sent and can be sent again:
+    /// this one, or, when this is that continuation, the one it continues.
+    var openingRetryPredecessor: String? {
+        if case .pending(let edge) = ownOpening, edge.successor_transcript_row_id == conversationId {
+            return edge.predecessor_transcript_row_id
+        }
+        return continuationOpeningPending ? conversationId : nil
+    }
+
+    /// An answer here said the opening was not sent.
+    private var answeredOpeningPending = false
+    /// The product conversation's latest opening, read once this conversation has a
+    /// continuation.
+    private(set) var latestOpening: ContinuationOpening?
+
+    /// Reads whether the continuation's opening was sent, from the product conversation.
+    /// No stream this session holds says when it is accepted (the acceptance is published
+    /// on the continuation's own stream), and another client's Continue publishes the link
+    /// before it sends the opening; so a pending opening is read again, later each time,
+    /// until it is accepted or the last wait has passed. One read runs at a time: a newer one
+    /// replaces it, and it stops when the view closes or the connection is lost.
+    func refreshContinuationOpening() {
+        openingReadTask?.cancel()
+        openingReadTask = Task { [weak self] in await self?.readContinuationOpening() }
+    }
+
+    private func readContinuationOpening() async {
+        for (attempt, delay) in ([Duration.zero] + Self.openingRereadDelays).enumerated() {
+            if attempt > 0 {
+                try? await Task.sleep(for: delay)
+                guard viewIsActive, connectivity.isOnline else { return }
+            }
+            guard !Task.isCancelled, !isHardDeleted,
+                  conversation?.continued_in_conv_id != nil || answeredOpeningPending,
+                  let snapshot = try? await api.getProductConversation(reference: conversationId, messageLimit: 1),
+                  !Task.isCancelled
+            else { return }
+            latestOpening = snapshot.latest_opening
+            // The server's read replaces what an answer here said.
+            answeredOpeningPending = false
+            guard snapshot.latest_opening.isPending(after: conversationId) else { return }
+        }
+    }
+
+    /// The waits before each further read of a pending opening; none after the last.
+    static var openingRereadDelays: [Duration] = [.seconds(2), .seconds(5), .seconds(15), .seconds(30), .seconds(60)]
+    private var openingReadTask: Task<Void, Never>?
+
+    private func continuationAnswered(_ result: PhoenixAPI.ContinuationResult) {
+        if result.status == "dispatch_failed" {
+            answeredOpeningPending = true
+            lastErrorToast = result.error ?? "The continuation exists, but its opening handoff was not sent."
+        } else {
+            answeredOpeningPending = false
+            latestOpening = nil
+            if case .pending = ownOpening { ownOpening = nil }
+            pendingContinuationRequest = nil
+            // A retry made from the continuation itself has nothing to open.
+            if result.conversation_id != conversationId { continuedInto = result.conversation_id }
+        }
+    }
+
+    /// The continuation this conversation's Continue made, to be opened; taken once.
+    private(set) var continuedInto: String?
+
+    func takeContinuation() -> String? {
+        defer { continuedInto = nil }
+        return continuedInto
+    }
+
+    /// The request a Continue sends, with the handoff it was made for. A tap after one
+    /// whose answer was lost sends the same request, so it cannot make a second
+    /// continuation; another handoff is another request.
+    private var pendingContinuationRequest: (id: String, handoff: String)?
+
+    func continuationRequest(handoff: String) -> String {
+        if let pending = pendingContinuationRequest, pending.handoff == handoff { return pending.id }
+        let id = UUID().uuidString
+        pendingContinuationRequest = (id, handoff)
+        return id
+    }
+
+    /// The generated continuation summary in this transcript, which a Continue names.
+    var continuationSummaryMessageID: String? {
+        messages.last { $0.message_type == "continuation" }?.message_id
     }
 
     /// Performs actions with the token taken when the control was drawn; none without one.
@@ -952,6 +1071,7 @@ final class ConversationSession {
         guard !isHardDeleted else { return }
         switch event {
         case .initSnapshot(let snap):
+            ownOpening = snap.opening
             retryDelay = 1
             grownDeadline = firstDeadline * 2
             isUnavailable = false
@@ -1033,6 +1153,7 @@ final class ConversationSession {
             lastSequenceId = max(lastSequenceId, snap.lastSequenceId)
             hasStreamSnapshot = true
             snapshotCount += 1
+            if conversation?.continued_in_conv_id != nil { refreshContinuationOpening() }
             rebuildToolUseIndex()
             if let conversation {
                 onConversationUpdate?(conversation)
@@ -1067,8 +1188,9 @@ final class ConversationSession {
         case .initSnapshot:
             return  // handled by receive()
 
-        case .message(let seq, let message):
+        case .message(let seq, let message, let opening):
             guard applyIfNewer(seq) else { return }
+            if let opening { ownOpening = opening }
             upsert(message)
             durableMessageSequenceCeiling = Self.durableCeilingAfterLiveMessage(
                 current: durableMessageSequenceCeiling,
@@ -1231,6 +1353,10 @@ final class ConversationSession {
                 if let v = update["slug"]?.stringValue { conv.slug = v }
                 if let v = update["title"]?.stringValue { conv.title = v }
                 if let v = update["updated_at"]?.stringValue { conv.updated_at = v }
+                if let v = update["continued_in_conv_id"]?.stringValue, v != conv.continued_in_conv_id {
+                    conv.continued_in_conv_id = v
+                    refreshContinuationOpening()
+                }
                 conversation = conv
                 persistSnapshot(authoritative: true)
                 onConversationUpdate?(conv)
@@ -1377,8 +1503,10 @@ final class ConversationSession {
         case .cancel:
             return current.isCancellable
         case .dismissError, .approveTask, .rejectTask, .provideTaskFeedback,
-             .respondToQuestions, .dismissQuestion:
+             .respondToQuestions, .dismissQuestion, .retryContinuationSummary:
             return current == origin
+        case .continueConversation, .retryContinuationOpening:
+            return false
         }
     }
 

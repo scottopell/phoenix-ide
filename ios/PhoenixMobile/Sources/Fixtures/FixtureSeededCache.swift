@@ -117,7 +117,8 @@ enum FixtureSeededCache {
             canonical_root: ProductConversationTranscriptRow(transcript_row_id: earlierRowIds[0], slug: earlierRowIds[0], title: titles[0]),
             ordinary_lifecycle: .open, latest_transcript_row_id: conversationId, writable_transcript_row_id: conversationId,
             updated_at: "2025-01-02T03:04:05Z", presentation: .state(displayName: title, presentationMode: "idle"),
-            work_identity: nil, source: nil, chain_qa_compatibility: nil, segments: segments, before: nil, has_older: false)
+            work_identity: nil, source: nil, chain_qa_compatibility: nil, segments: segments, before: nil, has_older: false,
+            latest_opening: .none)
         _ = DiskStore.saveVersioned(
             CachedProductHistory(snapshot: snapshot, fetchedAt: Date()),
             name: ProductHistorySnapshotStore.cacheName(productConversationId: productId),

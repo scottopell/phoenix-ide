@@ -9,7 +9,8 @@ struct CachedProductHistory: Codable, Equatable, Sendable {
 
 @MainActor
 enum ProductHistorySnapshotStore {
-    static let schemaVersion = 2
+    // 3: snapshots carry `latest_opening`; earlier ones are read again from the server.
+    static let schemaVersion = 3
 
     static func cacheName(productConversationId: String) -> String {
         "product-history-\(productConversationId)"

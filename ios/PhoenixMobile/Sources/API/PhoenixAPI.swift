@@ -559,6 +559,41 @@ struct PhoenixAPI: Sendable {
 
     /// Clears a user-resumable error state. The server responds 409 when
     /// the error is not dismissable or the conversation isn't errored.
+    /// What `continue` answered: the continuation, and whether its opening handoff was
+    /// sent (`accepted`), an earlier request made it (`already_exists`), or it exists but
+    /// its opening was not sent (`dispatch_failed`).
+    struct ContinuationResult: Decodable, Equatable {
+        var conversation_id: String
+        var status: String
+        var error: String?
+    }
+
+    /// Creates the context continuation with `handoff` as its opening. `messageID` makes a
+    /// repeated request the same request.
+    func continueConversation(
+        conversationId: String, handoff: String, summaryMessageID: String?, messageID: String
+    ) async throws -> ContinuationResult {
+        var body: [String: Any] = ["handoff": handoff, "message_id": messageID, "user_agent": "Phoenix iOS"]
+        if let summaryMessageID { body["source"] = ["kind": "summary", "message_id": summaryMessageID] }
+        return try await post(
+            "api/conversations/\(conversationId)/continue", body: body, as: ContinuationResult.self)
+    }
+
+    /// Sends the saved opening handoff of this conversation's continuation again, after it
+    /// was not sent.
+    func retryContinuationOpening(conversationId: String) async throws -> ContinuationResult {
+        try await post(
+            "api/conversations/\(conversationId)/retry-continuation-opening", body: [:],
+            as: ContinuationResult.self)
+    }
+
+    /// Generates the continuation summary again after it failed.
+    func triggerContinuation(conversationId: String) async throws {
+        struct SuccessResponse: Codable { var success: Bool? }
+        _ = try await post(
+            "api/conversations/\(conversationId)/trigger-continuation", body: [:], as: SuccessResponse.self)
+    }
+
     func dismissError(conversationId: String) async throws {
         struct SuccessResponse: Codable { var success: Bool? }
         _ = try await post(
