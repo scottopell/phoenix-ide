@@ -8,8 +8,11 @@ extension PhoenixMobileFixtureUITests {
         for (name, dark) in [("light", false), ("dark", true)] {
             app.terminate()
             launchFixture(.normal, dark: dark)
-            let withdraw = app.buttons["outbox.withdraw"]
-            for _ in 0..<8 where !(withdraw.exists && withdraw.isHittable) { app.swipeUp(velocity: .slow) }
+            XCTAssertTrue(element("fixture.ready.normal").appears(within: 10))
+            // The fixture's outbox names its entries' controls as itself: found by label.
+            let withdraw = app.buttons["Withdraw"]
+            let shell = app.scrollViews.firstMatch
+            for _ in 0..<8 where !(withdraw.exists && withdraw.isHittable) { shell.swipeUp(velocity: .slow) }
             XCTAssertTrue(withdraw.exists && withdraw.isHittable, "the queued message offers Withdraw")
             assertTapTarget(withdraw.frame.height)
             attachScreenshot(named: "steering-withdraw-\(name)")
