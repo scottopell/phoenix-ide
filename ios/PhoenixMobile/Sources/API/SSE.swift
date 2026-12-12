@@ -97,7 +97,8 @@ struct SSEParser: Sendable {
 /// advance its sequence floor.
 enum PhoenixEvent: Sendable {
     case initSnapshot(InitSnapshot)
-    case message(seq: Int64, message: Message)
+    /// `opening`: the conversation's own continuation opening, when the message is it.
+    case message(seq: Int64, message: Message, opening: ContinuationOpening? = nil)
     case messageUpdated(
         seq: Int64, messageId: String, content: JSONValue?, displayData: JSONValue?,
         durationMs: Double?, transcriptGeneration: Int64?)
@@ -141,6 +142,8 @@ enum PhoenixEvent: Sendable {
         /// Live status of the children pending at subscribe time. Older
         /// servers omit it.
         var subAgentActivity: [SubAgentActivity] = []
+        /// This conversation's own continuation opening, when it is a continuation.
+        var opening: ContinuationOpening? = nil
     }
 
     /// Decode from an SSE frame. `frame.event` carries the type name; the
@@ -179,6 +182,7 @@ enum PhoenixEvent: Sendable {
                 var transcript_coverage: String?
                 // Entries stay raw so that one unreadable entry cannot fail the snapshot.
                 var sub_agent_activity: [JSONValue]?
+                var opening: ContinuationOpening?
             }
             guard let wire = try? JSONDecoder().decode(InitWire.self, from: rawData) else {
                 return nil
@@ -198,17 +202,19 @@ enum PhoenixEvent: Sendable {
                         ?? wire.conversation.transcript_generation ?? 1,
                     transcriptCoverage: InitSnapshot.TranscriptCoverage(
                         rawValue: wire.transcript_coverage ?? "complete") ?? .complete,
-                    subAgentActivity: (wire.sub_agent_activity ?? []).compactMap(SubAgentActivity.parse)))
+                    subAgentActivity: (wire.sub_agent_activity ?? []).compactMap(SubAgentActivity.parse),
+                    opening: wire.opening))
 
         case "message":
             struct MessageWire: Codable {
                 var sequence_id: Int64
                 var message: Message
+                var opening: ContinuationOpening?
             }
             guard let wire = try? JSONDecoder().decode(MessageWire.self, from: rawData) else {
                 return nil
             }
-            return .message(seq: wire.sequence_id, message: wire.message)
+            return .message(seq: wire.sequence_id, message: wire.message, opening: wire.opening)
 
         case "message_updated":
             guard let messageId = json["message_id"]?.stringValue else { return nil }

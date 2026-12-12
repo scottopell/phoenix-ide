@@ -80,8 +80,10 @@ enum StateDetail: Equatable {
     static func resolve(
         state: ConversationState, presentationMode: String, agentWorking: Bool, payload: JSONValue?,
         subAgentActivity: [String: SubAgentActivity] = [:], continuedIn: String? = nil,
-        openingPending: Bool = false
+        openingPending: Bool = false, ownOpeningPending: Bool = false
     ) -> StateDetail {
+        // A continuation whose opening was not sent has not begun: that is what it shows.
+        if ownOpeningPending { return .card(.continuationOpeningPending(continuedIn ?? "")) }
         switch state {
         case .toolExecuting(let name, let pending, let completed):
             return .working(

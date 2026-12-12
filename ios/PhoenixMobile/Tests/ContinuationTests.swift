@@ -161,7 +161,7 @@ final class ContinuationTests: XCTestCase {
                 openingPending: session.continuationOpeningPending),
             .card(.continuationOpeningPending("next")))
         session.clearErrorToast()
-        let retry = try XCTUnwrap(session.perform(.retryContinuationOpening, current: try XCTUnwrap(session.current)))
+        let retry = try XCTUnwrap(session.perform(.retryContinuationOpening(predecessor: "c"), current: try XCTUnwrap(session.current)))
         await retry.value
         XCTAssertEqual(ContinuationProtocol.actions.last?.url?.path, "/api/conversations/c/retry-continuation-opening")
         XCTAssertFalse(session.continuationOpeningPending)
@@ -201,7 +201,7 @@ final class ContinuationTests: XCTestCase {
         try await tap(session)
         XCTAssertTrue(session.continuationOpeningPending)
         session.clearErrorToast()
-        let retry = try XCTUnwrap(session.perform(.retryContinuationOpening, current: try XCTUnwrap(session.current)))
+        let retry = try XCTUnwrap(session.perform(.retryContinuationOpening(predecessor: "c"), current: try XCTUnwrap(session.current)))
         await retry.value
         for _ in 0..<200 where session.continuationOpeningPending {
             try await Task.sleep(for: .milliseconds(10))
@@ -253,6 +253,64 @@ final class ContinuationTests: XCTestCase {
         closing.closeView()
         try await Task.sleep(for: .milliseconds(300))
         XCTAssertEqual(reads(), 1, "no read after the view closed")
+    }
+
+    /// Reopened from the list, the continuation itself opens: its stream says its opening was
+    /// not sent, it offers to send it again for the conversation it continues, and the
+    /// opening message's acceptance settles it.
+    func testAContinuationWhoseOpeningWasNotSentOffersRetryFromItself() async throws {
+        let edge = #"{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"}"#
+        let pending = try JSONDecoder().decode(ContinuationOpening.self, from: Data(
+            #"{"status":"pending","edge":\#(edge),"client_turn_key":"k","opening_authority":"generated_predecessor_context"}"#.utf8))
+        let accepted = try JSONDecoder().decode(ContinuationOpening.self, from: Data(
+            #"{"status":"accepted","edge":\#(edge),"accepted_message_id":"open-1","opening_authority":"generated_predecessor_context","presentation":"boundary"}"#.utf8))
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.protocolClasses = [ContinuationProtocol.self]
+        let api = try XCTUnwrap(PhoenixAPI(
+            baseURL: URL(string: "https://continuation-protocol.invalid")!,
+            password: nil, allowSelfSigned: false, configuration: configuration))
+        let session = ConversationSession(conversationId: "next", api: api, connectivity: ConnectivityMonitor())
+        let conversation = try JSONDecoder().decode(
+            Conversation.self, from: Data(#"{"id":"next","slug":"next","state":{"type":"idle"}}"#.utf8))
+        session.showLiveWithoutServer()
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: [], agentWorking: false,
+            presentationMode: "idle", lastSequenceId: 1,
+            pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false, opening: pending)))
+        XCTAssertEqual(session.openingRetryPredecessor, "c")
+        XCTAssertEqual(
+            StateDetail.resolve(
+                state: session.typedState, presentationMode: "idle", agentWorking: false, payload: nil,
+                ownOpeningPending: true),
+            .card(.continuationOpeningPending("")))
+
+        ContinuationProtocol.answers = [(200, #"{"conversation_id":"next","status":"accepted"}"#)]
+        let retry = try XCTUnwrap(session.perform(
+            .retryContinuationOpening(predecessor: "c"), current: try XCTUnwrap(session.current)))
+        await retry.value
+        XCTAssertEqual(ContinuationProtocol.actions.last?.url?.path, "/api/conversations/c/retry-continuation-opening")
+        XCTAssertNil(session.openingRetryPredecessor)
+        XCTAssertNil(session.continuedInto, "nothing to open: this is the continuation")
+
+        // Accepted elsewhere instead: the opening message says so.
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: [], agentWorking: false,
+            presentationMode: "idle", lastSequenceId: 1,
+            pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false, opening: pending)))
+        XCTAssertEqual(session.openingRetryPredecessor, "c")
+        let message = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"open-1","sequence_id":2,"message_type":"user","content":{"text":"handoff"}}"#.utf8))
+        session.receive(.message(seq: 2, message: message, opening: accepted))
+        XCTAssertNil(session.openingRetryPredecessor)
+    }
+
+    func testTheStreamDecodesTheOpening() throws {
+        let frame = SSEFrame(event: "message", data: #"{"sequence_id":2,"message":{"message_id":"open-1","sequence_id":2,"message_type":"user","content":{"text":"h"}},"opening":{"status":"accepted","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"accepted_message_id":"open-1","opening_authority":"user_authorized_instruction","presentation":"boundary"}}"#)
+        guard case .message(_, _, let opening) = try XCTUnwrap(PhoenixEvent.decode(frame: frame)) else {
+            return XCTFail("a message")
+        }
+        guard case .accepted(let edge) = try XCTUnwrap(opening) else { return XCTFail("accepted") }
+        XCTAssertEqual(edge.predecessor_transcript_row_id, "c")
     }
 
     func testAnAcceptedOpeningIsALink() throws {

@@ -827,8 +827,8 @@ final class ConversationSession {
                     guard actionAttempt?.token == token else { return }
                     actionAttempt = nil
                     continuationAnswered(result)
-                case .retryContinuationOpening:
-                    let result = try await api.retryContinuationOpening(conversationId: conversationId)
+                case .retryContinuationOpening(let predecessor):
+                    let result = try await api.retryContinuationOpening(conversationId: predecessor)
                     guard actionAttempt?.token == token else { return }
                     actionAttempt = nil
                     continuationAnswered(result)
@@ -856,6 +856,19 @@ final class ConversationSession {
     /// can be sent again: as the product conversation reads it, or as an answer here said.
     var continuationOpeningPending: Bool {
         answeredOpeningPending || latestOpening?.isPending(after: conversationId) == true
+    }
+
+    /// This conversation's own opening, when it is a continuation: from its stream's
+    /// snapshot, and from the message that is the opening once it is accepted.
+    private(set) var ownOpening: ContinuationOpening?
+
+    /// The conversation whose continuation's opening was not sent and can be sent again:
+    /// this one, or, when this is that continuation, the one it continues.
+    var openingRetryPredecessor: String? {
+        if case .pending(let edge) = ownOpening, edge.successor_transcript_row_id == conversationId {
+            return edge.predecessor_transcript_row_id
+        }
+        return continuationOpeningPending ? conversationId : nil
     }
 
     /// An answer here said the opening was not sent.
@@ -904,8 +917,10 @@ final class ConversationSession {
         } else {
             answeredOpeningPending = false
             latestOpening = nil
+            if case .pending = ownOpening { ownOpening = nil }
             pendingContinuationRequest = nil
-            continuedInto = result.conversation_id
+            // A retry made from the continuation itself has nothing to open.
+            if result.conversation_id != conversationId { continuedInto = result.conversation_id }
         }
     }
 
@@ -1056,6 +1071,7 @@ final class ConversationSession {
         guard !isHardDeleted else { return }
         switch event {
         case .initSnapshot(let snap):
+            ownOpening = snap.opening
             retryDelay = 1
             grownDeadline = firstDeadline * 2
             isUnavailable = false
@@ -1172,8 +1188,9 @@ final class ConversationSession {
         case .initSnapshot:
             return  // handled by receive()
 
-        case .message(let seq, let message):
+        case .message(let seq, let message, let opening):
             guard applyIfNewer(seq) else { return }
+            if let opening { ownOpening = opening }
             upsert(message)
             durableMessageSequenceCeiling = Self.durableCeilingAfterLiveMessage(
                 current: durableMessageSequenceCeiling,

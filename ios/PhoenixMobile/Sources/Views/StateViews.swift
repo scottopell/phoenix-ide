@@ -282,6 +282,8 @@ struct StateDetailView: View {
             subAgentActivity: session.subAgentActivity,
             continuedIn: session.conversation?.continued_in_conv_id,
             openingPending: session.continuationOpeningPending,
+            ownOpeningPending: session.openingRetryPredecessor.map { $0 != session.conversationId } ?? false,
+            openingRetryPredecessor: session.openingRetryPredecessor,
             summaryMessageID: session.continuationSummaryMessageID,
             resolveNavigation: { successorConversationId in
                 model.resolvedNavigationConversationId(
@@ -307,6 +309,10 @@ struct StateDetailBody: View {
     var subAgentActivity: [String: SubAgentActivity] = [:]
     var continuedIn: String? = nil
     var openingPending = false
+    /// This conversation is a continuation whose opening was not sent.
+    var ownOpeningPending = false
+    /// The conversation whose continuation's opening a retry sends.
+    var openingRetryPredecessor: String? = nil
     /// The generated summary a Continue names, when the transcript has it.
     var summaryMessageID: String? = nil
     let resolveNavigation: (String) -> String
@@ -317,7 +323,8 @@ struct StateDetailBody: View {
         .resolve(
             state: state, presentationMode: presentationMode,
             agentWorking: agentWorking, payload: convState,
-            subAgentActivity: subAgentActivity, continuedIn: continuedIn, openingPending: openingPending)
+            subAgentActivity: subAgentActivity, continuedIn: continuedIn, openingPending: openingPending,
+            ownOpeningPending: ownOpeningPending)
     }
 
     var body: some View {
@@ -422,7 +429,11 @@ struct StateDetailBody: View {
                 title: StateCardText.openingPendingTitle, message: StateCardText.openingPendingDetail,
                 button: StateCardText.retryOpening, buttonID: "state.retryOpening",
                 isOnline: isOnline, readiness: readiness, busy: busy,
-                onRetry: { onAction(.retryContinuationOpening) })
+                onRetry: {
+                    if let predecessor = openingRetryPredecessor {
+                        onAction(.retryContinuationOpening(predecessor: predecessor))
+                    }
+                })
         case .error(let message, let dismissible):
             ErrorStateCard(
                 message: message,

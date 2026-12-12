@@ -37,8 +37,9 @@ enum ConversationAction: Equatable {
     case continueConversation(handoff: String, summaryMessageID: String?)
     /// Generate the continuation summary again after it failed.
     case retryContinuationSummary
-    /// Send the continuation's saved opening handoff again, after it was not sent.
-    case retryContinuationOpening
+    /// Send the saved opening handoff of `predecessor`'s continuation again, after it was
+    /// not sent.
+    case retryContinuationOpening(predecessor: String)
 
     /// A continuation leaves this conversation's state as it is: its answer names the
     /// conversation to open.
