@@ -9,7 +9,7 @@ final class QuestionToolTests: XCTestCase {
     func testAnAskIsSettledOnlyByTheMessageThatNamesIt() {
         let settlements = QuestionSettlements(messages)
         func status(_ ask: String, _ call: String) -> QuestionStatus {
-            QuestionStatus(settlements: settlements, askMessageID: ask, callID: call)
+            QuestionStatus(settlements: settlements, askMessageID: ask)
         }
         guard case .answered(let text) = status("m-ask-answered", "q-answered") else { return XCTFail("answered") }
         XCTAssertTrue(text.contains("\"SQLite\""))
@@ -17,7 +17,7 @@ final class QuestionToolTests: XCTestCase {
         XCTAssertEqual(status("m-ask-refused", "q-refused"), .failed)
         XCTAssertEqual(status("m-ask-waiting", "q-waiting"), .waiting)
         // Drawn apart from its transcript, an ask is not known to be settled.
-        XCTAssertEqual(QuestionStatus(settlements: settlements, askMessageID: nil, callID: nil), .waiting)
+        XCTAssertEqual(QuestionStatus(settlements: settlements, askMessageID: nil), .waiting)
     }
 
     func testAnAnswerWithoutItsResolutionDoesNotSettleAnAsk() {
@@ -26,7 +26,7 @@ final class QuestionToolTests: XCTestCase {
             unlinked[index].question_resolution = nil
         }
         XCTAssertEqual(
-            QuestionStatus(settlements: QuestionSettlements(unlinked), askMessageID: "m-ask-answered", callID: "q-answered"),
+            QuestionStatus(settlements: QuestionSettlements(unlinked), askMessageID: "m-ask-answered"),
             .waiting)
     }
 
@@ -36,7 +36,7 @@ final class QuestionToolTests: XCTestCase {
              "question_resolution":{"ask_message_id":"m-ask","outcome":"superseded"}}
             """#.utf8))
         XCTAssertEqual(message.question_resolution, QuestionResolution(ask_message_id: "m-ask", outcome: nil))
-        XCTAssertEqual(QuestionStatus(settlements: QuestionSettlements([message]), askMessageID: "m-ask", callID: nil), .waiting)
+        XCTAssertEqual(QuestionStatus(settlements: QuestionSettlements([message]), askMessageID: "m-ask"), .waiting)
     }
 
     func testAnAnswerThatDoesNotReadMarksNoOption() throws {
@@ -49,6 +49,54 @@ final class QuestionToolTests: XCTestCase {
         }
         XCTAssertEqual(QuestionUseCard.choice(for: question, status: .answered("\"Q?\" = \"A\""))?.labels, ["A"])
         XCTAssertNil(QuestionUseCard.choice(for: question, status: .waiting))
+    }
+
+    func testARefusalBelongsToItsOwnAskWhenACallIdIsReused() throws {
+        var messages = messages
+        // A later ask reuses the refused ask's call id, and is answered.
+        let refused = try XCTUnwrap(messages.first { $0.message_id == "m-ask-refused" })
+        var again = refused
+        again.message_id = "m-ask-again"
+        again.sequence_id = 100
+        var answer = try XCTUnwrap(messages.first { $0.message_id == "m-answer-1" })
+        answer.message_id = "m-answer-again"
+        answer.sequence_id = 101
+        answer.question_resolution = QuestionResolution(ask_message_id: "m-ask-again", outcome: .answered)
+        messages += [again, answer]
+        let settlements = QuestionSettlements(messages)
+        XCTAssertEqual(QuestionStatus(settlements: settlements, askMessageID: "m-ask-refused"), .failed)
+        guard case .answered = QuestionStatus(settlements: settlements, askMessageID: "m-ask-again") else {
+            return XCTFail("the later ask is answered")
+        }
+    }
+
+    func testAMultilineAnswerIsReadWhole() {
+        let text = "Here are my answers:\n\"Q?\" = \"first line\nsecond line\" user notes: n\n\"R?\" = \"A\""
+        XCTAssertEqual(QuestionSettlements.answer(to: "Q?", in: text), "first line\nsecond line")
+        XCTAssertEqual(QuestionSettlements.answer(to: "R?", in: text), "A")
+        XCTAssertEqual(QuestionSettlements.answer(to: "Q?", in: "\"Q?\" = \"one\ntwo\""), "one\ntwo")
+    }
+
+    @MainActor
+    func testAnAnswerArrivingLiveSettlesItsAsk() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-question-tests-\(UUID().uuidString)")
+        let session = ConversationSession(
+            conversationId: "fixture-conv",
+            api: PhoenixAPI(baseURL: URL(string: "https://phoenix.invalid")!, password: nil, allowSelfSigned: false)!,
+            connectivity: ConnectivityMonitor())
+        let ask = try XCTUnwrap(messages.first { $0.message_id == "m-ask-answered" })
+        let conversation = try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"fixture-conv"}"#.utf8))
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: [ask], agentWorking: false, presentationMode: "idle",
+            lastSequenceId: 1, pendingAnchorSequenceId: 1, pendingEvents: [], pendingTruncated: false)))
+        XCTAssertEqual(QuestionStatus(settlements: session.questionSettlements, askMessageID: "m-ask-answered"), .waiting)
+        var answer = try XCTUnwrap(messages.first { $0.message_id == "m-answer-1" })
+        answer.sequence_id = 2
+        session.receive(.message(seq: 2, message: answer))
+        guard case .answered = QuestionStatus(settlements: session.questionSettlements, askMessageID: "m-ask-answered") else {
+            return XCTFail("a live answer settles its ask")
+        }
     }
 
     func testWhatWasChosenIsReadFromTheAnswerLine() throws {

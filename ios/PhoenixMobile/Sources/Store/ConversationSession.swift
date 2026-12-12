@@ -1026,6 +1026,9 @@ final class ConversationSession {
             if message.message_type == "agent" {
                 endStreaming(as: message.message_id)
                 rebuildToolUseIndex()
+            } else {
+                // An answer, a dismissal or a refusal settles a question.
+                rebuildQuestionSettlements()
             }
             // Snapshot before outbox prune — see the init branch.
             persistSnapshot(authoritative: true, reconcileOutboxOnSuccess: true)
@@ -1068,7 +1071,7 @@ final class ConversationSession {
                 transcriptGeneration = updatedGeneration
                 conversation?.transcript_generation = updatedGeneration
             }
-            if messages[idx].message_type == "agent" { rebuildToolUseIndex() }
+            if messages[idx].message_type == "agent" { rebuildToolUseIndex() } else { rebuildQuestionSettlements() }
             persistSnapshot(authoritative: true)
 
         case .stateChange(let seq, let state, let mode, let stateUpdatedAt):
@@ -1452,6 +1455,10 @@ final class ConversationSession {
 
     private func rebuildToolUseIndex() {
         toolUseIndex = Self.toolUseIndex(messages)
+        rebuildQuestionSettlements()
+    }
+
+    private func rebuildQuestionSettlements() {
         let settlements = QuestionSettlements(messages)
         if questionSettlements != settlements { questionSettlements = settlements }
     }

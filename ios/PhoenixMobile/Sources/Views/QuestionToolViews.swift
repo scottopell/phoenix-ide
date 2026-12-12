@@ -11,15 +11,17 @@ struct QuestionSettlements: Equatable {
     }
 
     var byAskMessage: [String: Settlement] = [:]
-    var failedCalls: Set<String> = []
+    /// Asks refused before they were asked, by the message that made them.
+    var failedAsks: Set<String> = []
 
     static let none = QuestionSettlements()
 
     init() {}
 
     init(_ messages: [Message]) {
-        var asks: Set<String> = []
-        for message in messages {
+        // Each ask's call, to the message that made it, the latest for a reused id.
+        var askOfCall: [String: String] = [:]
+        for message in messages.sorted(by: { $0.sequence_id < $1.sequence_id }) {
             if let resolution = message.question_resolution {
                 switch resolution.outcome {
                 case .answered: byAskMessage[resolution.ask_message_id] = .answered(Self.text(message.content))
@@ -31,21 +33,23 @@ struct QuestionSettlements: Equatable {
                 for block in blocks where block["type"]?.stringValue == "tool_use"
                     && block["name"]?.stringValue == "ask_user_question"
                 {
-                    if let id = block["id"]?.stringValue { asks.insert(id) }
+                    if let id = block["id"]?.stringValue { askOfCall[id] = message.message_id }
                 }
             }
-        }
-        for message in messages where message.message_type == "tool" {
-            let content = message.content
-            let isError = content["is_error"]?.boolValue ?? (content["error"] != nil && content["error"] != .null)
-            if isError, let id = content["tool_use_id"]?.stringValue, asks.contains(id) { failedCalls.insert(id) }
+            if message.message_type == "tool" {
+                let content = message.content
+                let isError = content["is_error"]?.boolValue ?? (content["error"] != nil && content["error"] != .null)
+                if isError, let id = content["tool_use_id"]?.stringValue, let ask = askOfCall[id] {
+                    failedAsks.insert(ask)
+                }
+            }
         }
     }
 
     func merging(_ other: QuestionSettlements) -> QuestionSettlements {
         var merged = self
         merged.byAskMessage.merge(other.byAskMessage) { mine, _ in mine }
-        merged.failedCalls.formUnion(other.failedCalls)
+        merged.failedAsks.formUnion(other.failedAsks)
         return merged
     }
 
@@ -57,18 +61,18 @@ struct QuestionSettlements: Equatable {
 
     /// The answer given to `question`, as `render_question_answers` writes it:
     /// `"<question>" = "<answer>"`, then an optional ` selected preview:` or ` user notes:`.
+    /// The answer may span lines, as a typed answer can.
     static func answer(to question: String, in text: String) -> String? {
         let prefix = "\"\(question)\" = \""
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false) where line.hasPrefix(prefix) {
-            var rest = String(line.dropFirst(prefix.count))
-            for marker in ["\" selected preview:", "\" user notes:"] {
-                if let range = rest.range(of: marker) {
-                    rest = String(rest[..<range.lowerBound]) + "\""
-                    break
-                }
-            }
-            guard rest.hasSuffix("\"") else { continue }
-            return String(rest.dropLast())
+        var searchFrom = text.startIndex
+        while let start = text.range(of: prefix, range: searchFrom..<text.endIndex) {
+            defer { searchFrom = start.upperBound }
+            // At the start of a line only.
+            guard start.lowerBound == text.startIndex || text[text.index(before: start.lowerBound)] == "\n" else { continue }
+            let rest = text[start.upperBound...]
+            let ends = ["\" selected preview:", "\" user notes:", "\"\n\""].compactMap { rest.range(of: $0)?.lowerBound }
+            if let end = ends.min() { return String(rest[..<end]) }
+            if rest.hasSuffix("\"") { return String(rest.dropLast()) }
         }
         return nil
     }
@@ -104,16 +108,12 @@ enum QuestionStatus: Equatable {
     case dismissed
     case failed
 
-    init(settlements: QuestionSettlements, askMessageID: String?, callID: String?) {
-        if let callID, settlements.failedCalls.contains(callID) {
-            self = .failed
-        } else if let askMessageID, let settlement = settlements.byAskMessage[askMessageID] {
-            switch settlement {
-            case .answered(let text): self = .answered(text)
-            case .dismissed: self = .dismissed
-            }
-        } else {
-            self = .waiting
+    init(settlements: QuestionSettlements, askMessageID: String?) {
+        guard let askMessageID else { self = .waiting; return }
+        switch settlements.byAskMessage[askMessageID] {
+        case .answered(let text): self = .answered(text)
+        case .dismissed: self = .dismissed
+        case nil: self = settlements.failedAsks.contains(askMessageID) ? .failed : .waiting
         }
     }
 
@@ -142,7 +142,7 @@ struct QuestionUseCard: View {
     }
 
     private var status: QuestionStatus {
-        QuestionStatus(settlements: settlements, askMessageID: messageID, callID: block["id"]?.stringValue)
+        QuestionStatus(settlements: settlements, askMessageID: messageID)
     }
 
     var body: some View {
