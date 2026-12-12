@@ -36,6 +36,27 @@ struct ConversationView: View {
     @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
+        followingCitations(conversation)
+    }
+
+    /// A followed link's message is shown once loaded, or looked for further back.
+    private func followingCitations(_ content: some View) -> some View {
+        content
+            .onChange(of: model.linkedMessage, initial: true) {
+                citationSearch = nil
+                showLinkedMessage()
+            }
+            .onChange(of: session.messages.count) { showLinkedMessage() }
+            .onChange(of: session.showsLatest) { showLinkedMessage() }
+            .onChange(of: session.olderMessages) { showLinkedMessage() }
+            .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
+                Button("OK") {}
+            } message: {
+                Text(LinkedMessage.earlierThanLoaded)
+            }
+    }
+
+    private var conversation: some View {
         GeometryReader { proxy in
             screen(availableHeight: proxy.size.height)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -60,18 +81,6 @@ struct ConversationView: View {
             Button("OK") { session.clearErrorToast() }
         } message: {
             Text(session.lastErrorToast ?? "")
-        }
-        .onChange(of: model.linkedMessage, initial: true) {
-            citationSearch = nil
-            showLinkedMessage()
-        }
-        .onChange(of: session.messages.count) { showLinkedMessage() }
-        .onChange(of: session.showsLatest) { showLinkedMessage() }
-        .onChange(of: session.olderMessages) { showLinkedMessage() }
-        .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
-            Button("OK") {}
-        } message: {
-            Text(LinkedMessage.earlierThanLoaded)
         }
         .onAppear {
             readOtherDrafts()
