@@ -358,6 +358,17 @@ struct PhoenixAPI: Sendable {
             as: ConversationWithMessagesResponse.self)
     }
 
+    /// The aligned window of messages before `beforeSequence`, oldest first.
+    func getMessages(conversationId: String, before beforeSequence: Int64, limit: Int) async throws -> MessageSlice {
+        try await get(
+            "api/conversations/\(conversationId)/messages",
+            query: [
+                URLQueryItem(name: "before_message_sequence", value: String(beforeSequence)),
+                URLQueryItem(name: "limit", value: String(limit)),
+            ],
+            as: MessageSlice.self)
+    }
+
     func getProductConversation(
         reference: String,
         before: String? = nil,
