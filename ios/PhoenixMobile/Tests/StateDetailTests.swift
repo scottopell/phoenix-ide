@@ -58,10 +58,10 @@ final class StateDetailTests: XCTestCase {
         Row(.creationCancelled(prompt: "the_prompt"), .card(.needsAction(
             icon: "xmark.circle", title: "Conversation creation cancelled", detail: "the_prompt",
             footnote: "Start over or discard it from the web UI."))),
-        Row(.recoverableContinuationFailure(message: "summary_broke", capacityConflict: false), .card(.needsAction(
+        Row(.recoverableContinuationFailure(message: "summary_broke", kind: .serverError), .card(.needsAction(
             icon: "arrow.triangle.2.circlepath", title: "Continuation summary failed", detail: "summary_broke",
             footnote: "Retry the summary from the web UI."))),
-        Row(.recoverableContinuationFailure(message: "too_big", capacityConflict: true), .card(.needsAction(
+        Row(.recoverableContinuationFailure(message: "too_big", kind: .contextCapacityConflict), .card(.needsAction(
             icon: "arrow.triangle.2.circlepath", title: "Continuation summary failed", detail: "too_big",
             footnote: "Revise the handoff from the web UI."))),
         Row(.llmRequesting(attempt: 1), status("Thinking…")),

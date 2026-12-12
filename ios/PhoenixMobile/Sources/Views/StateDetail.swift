@@ -111,12 +111,12 @@ enum StateDetail: Equatable {
                 title: StateCardText.creationCancelledTitle,
                 detail: prompt,
                 footnote: StateCardText.creationCancelledFootnote))
-        case .recoverableContinuationFailure(let message, let capacityConflict):
+        case .recoverableContinuationFailure(let message, let kind):
             return .card(.needsAction(
                 icon: "arrow.triangle.2.circlepath",
                 title: StateCardText.continuationFailedTitle,
                 detail: message,
-                footnote: capacityConflict
+                footnote: kind == .contextCapacityConflict
                     ? StateCardText.continuationConflictFootnote : StateCardText.continuationFailedFootnote))
         case .failed(let message):
             return .card(.error(message, dismissible: false))

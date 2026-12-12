@@ -14,6 +14,9 @@ enum ConversationErrorKind: String, Equatable {
     case cancelled
     case subAgentError = "sub_agent_error"
     case contextExhausted = "context_exhausted"
+    case contextCapacityConflict = "context_capacity_conflict"
+    case plannedContextPressure = "planned_context_pressure"
+    case outputTokensExhausted = "output_tokens_exhausted"
     case turnLimitExhausted = "turn_limit_exhausted"
     case contentFilter = "content_filter"
     case connectivityUnavailable = "connectivity_unavailable"
@@ -23,10 +26,10 @@ enum ConversationErrorKind: String, Equatable {
         switch self {
         case .auth, .rateLimit, .usageLimitReached, .network,
              .promptRejected, .invalidRequest, .invalidResponse, .serverError,
-             .serverOverloaded, .timedOut, .connectivityUnavailable:
+             .serverOverloaded, .timedOut, .connectivityUnavailable, .outputTokensExhausted:
             return true
-        case .cancelled, .subAgentError, .contextExhausted,
-             .turnLimitExhausted, .contentFilter, .unknown:
+        case .cancelled, .subAgentError, .contextExhausted, .contextCapacityConflict,
+             .plannedContextPressure, .turnLimitExhausted, .contentFilter, .unknown:
             return false
         }
     }
@@ -63,9 +66,9 @@ enum ConversationState: Equatable {
     /// Creation was stopped before the conversation began; the prompt it was asked with.
     case creationCancelled(prompt: String?)
     case contextExhausted(summary: String?)
-    /// The continuation summary failed and can be retried. `capacityConflict`: the
-    /// input and its output cannot fit, so the handoff is revised instead.
-    case recoverableContinuationFailure(message: String, capacityConflict: Bool)
+    /// The continuation summary failed and can be retried; with `.contextCapacityConflict`
+    /// the input and its output cannot fit, so the handoff is revised instead.
+    case recoverableContinuationFailure(message: String, kind: ConversationErrorKind)
     case cancelling
     case cancellingTool
     case cancellingSubAgents
@@ -155,7 +158,7 @@ enum ConversationState: Equatable {
             }
             return .recoverableContinuationFailure(
                 message: message,
-                capacityConflict: failure["error_kind"]?.stringValue == "context_capacity_conflict")
+                kind: failure["error_kind"]?.stringValue.flatMap(ConversationErrorKind.init(rawValue:)) ?? .unknown)
         case "completed":
             return .completed
         case "failed":

@@ -488,7 +488,7 @@ enum FixtureBoundedCard: String, CaseIterable {
             .failed(message: "The sub-agent stopped: the build failed in the patch it was asked to verify.")
         case .continuationFailed:
             .recoverableContinuationFailure(
-                message: "The summary request timed out after 120 seconds.", capacityConflict: false)
+                message: "The summary request timed out after 120 seconds.", kind: .timedOut)
         }
     }
 }
