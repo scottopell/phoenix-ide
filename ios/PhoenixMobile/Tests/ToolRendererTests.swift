@@ -14,6 +14,8 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "patch"), .patch)
         XCTAssertEqual(ToolRenderer(toolName: "present_svg"), .presentSvg)
         XCTAssertEqual(ToolRenderer(toolName: "read_file"), .readFile)
+        XCTAssertEqual(ToolRenderer(toolName: "send_conversation_message"), .coordinator)
+        XCTAssertEqual(ToolRenderer(toolName: "query_database"), .coordinator)
         XCTAssertEqual(ToolRenderer(toolName: "propose_task"), .proposeTask)
         XCTAssertEqual(ToolRenderer(toolName: "skill"), .skill)
         XCTAssertEqual(ToolRenderer(toolName: "external_skill"), .skill)
