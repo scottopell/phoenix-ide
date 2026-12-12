@@ -625,10 +625,88 @@ final class AppModel {
     /// REQ-IOS-026: while online, each row whose draft has content and no server relation
     /// is looked up by its row id, never Ember's. A failure or not-found changes nothing,
     /// and a result from an earlier sign-in or cleared cache is ignored.
+    /// The queued sends of a ProductConversation's other known rows (REQ-IOS-026): rows of
+    /// its list entry, its cached History, and its drafts. Read from each row's open
+    /// session if it has one, else from its stored queue: listing opens no row.
+    struct QueuedRows {
+        struct Row {
+            let rowId: String
+            let entries: [OutboxEntry]
+        }
+        var rows: [Row] = []
+        /// Rows whose stored queue cannot be read.
+        var unreadable: [String] = []
+    }
+
+    func otherQueuedRows(of productConversationId: String, excluding rowId: String?) -> QueuedRows {
+        let history = cachedProductHistory(productConversationId: productConversationId)?.snapshot.segments ?? []
+        var rows = Set(listStore.transcriptRowIds(forAggregateId: productConversationId))
+        rows.formUnion(history.map(\.transcript_row_id))
+        rows.formUnion(ComposerDraft.rows(in: productConversationId))
+        if let rowId { rows.remove(rowId) }
+        var queued = QueuedRows()
+        for row in rows.sorted() {
+            let entries: [OutboxEntry]?
+            if let owner = sessions[row] ?? drainSessions[row] {
+                // An open queue that could not be read shows nothing: it is named, not empty.
+                entries = owner.outbox.isReadable ? owner.outbox.visibleEntries : nil
+            } else {
+                entries = Outbox.storedVisibleEntries(conversationId: row)
+            }
+            guard let stored = entries else { queued.unreadable.append(row); continue }
+            let shown = Self.undelivered(stored, row: row, history: history)
+            if !shown.isEmpty { queued.rows.append(.init(rowId: row, entries: shown)) }
+        }
+        return queued
+    }
+
+    /// The entries of `row` whose message is not in the row's loaded history: History
+    /// shows those messages, and the row reconciles its queue when it is next opened.
+    static func undelivered(_ entries: [OutboxEntry], row: String, history: [ProductConversationSegment]) -> [OutboxEntry] {
+        let delivered = Set(history.filter { $0.transcript_row_id == row }.flatMap { $0.messages.map(\.message_id) })
+        return delivered.isEmpty ? entries : entries.filter { !$0.isReflected(in: delivered) }
+    }
+
+    /// Why another row's entry is withheld: from the row's draft, open or not.
+    func withheldReason(row: String, entry: OutboxEntry) -> String? {
+        let draft = (sessions[row] ?? drainSessions[row])?.draft ?? ComposerDraft.shared(rowId: row)
+        return ConversationSession.withheldReason(for: entry, draft: draft)
+    }
+
+    /// Retry on another row's failed entry: the row is opened now, as its own composer
+    /// would retry it, and the drafts and queues shown are read again.
+    func retryQueued(row: String, localId: String) {
+        session(for: row)?.retryEntry(localId)
+        DraftRelations.shared.changed()
+    }
+
+    func discardQueued(row: String, localId: String) async {
+        await session(for: row)?.dismissEntry(localId)
+        DraftRelations.shared.changed()
+    }
+
+    #if DEBUG
+    var sessionCountForTesting: Int { sessions.count }
+    #endif
+
+    /// The rows whose stored queue holds something to send or to act on.
+    static func storedQueueRows() -> [String] {
+        let prefix = "outbox-"
+        return DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+            .filter { Outbox.storedContents(conversationId: $0) == .hasVisibleEntries }
+    }
+
     func lookUpDraftRelations() {
         guard let api, connectivity.isOnline, draftLookupTask == nil else { return }
         let coordinator = coordinatorConversationId
-        let rows = ComposerDraft.rowsWithoutRelation().filter { $0 != coordinator }
+        // Rows with a draft, and rows known only by a stored queue (a sent draft leaves
+        // none), whose ProductConversation is not known: the lookup places them.
+        let queueOnly = Self.storedQueueRows().filter {
+            listStore.serverAggregateId(forTranscriptRowId: $0) == nil && !ComposerDraft.knowsRelation(rowId: $0)
+        }
+        var seen: Set<String> = []
+        let rows = (ComposerDraft.rowsWithoutRelation() + queueOnly)
+            .filter { $0 != coordinator && seen.insert($0).inserted }
         guard !rows.isEmpty else { return }
         let generation = apiGeneration
         draftLookupTask = Task { [weak self] in

@@ -71,7 +71,10 @@ final class Outbox {
     }
 
     let conversationId: String
-    private(set) var entries: [OutboxEntry] = []
+    private(set) var entries: [OutboxEntry] = [] {
+        // Views showing other rows' queues read them again.
+        didSet { if entries != oldValue { DraftRelations.shared.changed() } }
+    }
     private var suppressedMessageIds: Set<String> = []
     /// False when the last disk write failed (storage full/unavailable).
     /// Queued entries then exist in memory only — the UI warns that they
@@ -115,6 +118,18 @@ final class Outbox {
 
     var hasSendableEntries: Bool {
         entries.contains { $0.status == .pending && !$0.acceptedByServer }
+    }
+
+    /// The visible entries a row's stored queue holds, read without opening the row; nil
+    /// when the queue cannot be read.
+    static func storedVisibleEntries(conversationId: String) -> [OutboxEntry]? {
+        switch DiskStore.loadVersionedResult(
+            [OutboxEntry].self, name: "outbox-\(conversationId)", version: Self.schemaVersion)
+        {
+        case .missing: return []
+        case .value(let entries): return entries.filter { $0.conversationId == conversationId && $0.isVisible }
+        case .incompatible, .unreadable: return nil
+        }
     }
 
     static func storedContents(conversationId: String) -> StoredContents {

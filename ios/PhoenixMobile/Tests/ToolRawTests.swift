@@ -60,8 +60,12 @@ final class ToolRawRoutingTests: XCTestCase {
                     }
                 } else if message.message_type == "tool" {
                     let toolUse = message.content["tool_use_id"]?.stringValue.flatMap { screen.toolIndex[$0] }
-                    let card = ToolResultCard(content: message.content, toolUse: toolUse, displayData: message.display_data)
-                    switch ToolResultMessageView.drawing(content: message.content, toolUse: toolUse, displayData: message.display_data) {
+                    let origin = ToolResultOrigin(messageID: message.message_id, conversationID: message.conversation_id)
+                    let card = ToolResultCard(
+                        content: message.content, toolUse: toolUse, displayData: message.display_data, origin: origin)
+                    switch ToolResultMessageView.drawing(
+                        content: message.content, toolUse: toolUse, displayData: message.display_data, origin: origin
+                    ) {
                     case .own(_, let raw):
                         XCTAssertEqual(raw.text, ToolRaw.result(message.content).text)
                         reached.insert(ToolRenderer(toolName: toolUse?.name))

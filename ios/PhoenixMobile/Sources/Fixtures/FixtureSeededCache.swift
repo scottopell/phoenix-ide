@@ -39,6 +39,14 @@ enum FixtureSeededCache {
         other.supply(relation)
         let anchor = DraftTextAnchor(message_id: "m", sequence_id: 1, block_index: 0, utf16_start: 0, utf16_end: 5, quotation: "Heavy")
         if other.startNote(at: anchor) { other.editUnfinishedNote("Ask about the rollback") }
+        // And a send of that transcript the server refused.
+        Task {
+            let outbox = Outbox(conversationId: "\(conversationId)-earlier")
+            if let entry = await outbox.enqueue(text: "Ship it once the migration is checked.") {
+                outbox.markFailed(entry.localId, error: "The conversation moved on")
+                _ = await outbox.flushPersistence()
+            }
+        }
     }
 
     /// A 2x2 red PNG.

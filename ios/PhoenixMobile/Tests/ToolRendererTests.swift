@@ -12,6 +12,7 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "bash"), .bash)
         XCTAssertEqual(ToolRenderer(toolName: "browser_take_screenshot"), .images)
         XCTAssertEqual(ToolRenderer(toolName: "patch"), .patch)
+        XCTAssertEqual(ToolRenderer(toolName: "present_svg"), .presentSvg)
         XCTAssertEqual(ToolRenderer(toolName: "read_file"), .readFile)
         XCTAssertEqual(ToolRenderer(toolName: "read_image"), .images)
         XCTAssertEqual(ToolRenderer(toolName: "spawn_agents"), .spawnAgents)

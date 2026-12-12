@@ -299,4 +299,42 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertTrue(found.map(\.label).contains("an earlier transcript's draft"), "a tap shows it")
         XCTAssertFalse(found.contains { $0.identifier == "otherDraft.summary" })
     }
+
+    /// With the keyboard up and more than one thing to show, the block is one 44 pt row
+    /// naming them all; a tap shows them.
+    func testWithTheKeyboardUpSeveralAreOneRow() async throws {
+        _ = await draft("B", "an earlier transcript's draft", in: "P")
+        _ = await draft("C", "another earlier draft", in: "P")
+        let previous = Self.automation?.get() ?? 0
+        Self.automation?.set(1)
+        defer { Self.automation?.set(previous) }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 800)
+        let host = UIHostingController(rootView: VStack(spacing: 0) {
+            Color.clear
+            OtherDrafts(drafts: ComposerDraft.others(in: "P", excluding: "A"), maxHeight: 600, collapsed: true)
+            Text("composer").frame(maxWidth: .infinity, minHeight: 44).accessibilityIdentifier("composer")
+        }
+        .environment(TranscriptRowState()))
+        window.rootViewController = host
+        window.isHidden = false
+        defer { window.isHidden = true }
+        RunLoop.main.run(until: Date().addingTimeInterval(0.6))
+        var found = elements(host.view)
+        let summaries = found.filter { $0.identifier == "otherDraft.summary" }
+        XCTAssertEqual(summaries.map(\.label), ["2 other drafts"], "one row for both")
+        let composer = try XCTUnwrap(found.first { $0.identifier == "composer" })
+        let gap = composer.object.accessibilityFrame.minY - summaries[0].object.accessibilityFrame.minY
+        XCTAssertLessThan(gap, 60, "one 44 pt row, not two (88 pt and more): \(gap)")
+        XCTAssertTrue(summaries[0].object.accessibilityActivate())
+        RunLoop.main.run(until: Date().addingTimeInterval(0.4))
+        found = elements(host.view)
+        XCTAssertTrue(found.map(\.label).contains("an earlier transcript's draft"), "a tap shows them")
+        XCTAssertTrue(found.map(\.label).contains("another earlier draft"))
+    }
+
+    func testTheCombinedSummaryCountsEachKind() {
+        XCTAssertEqual(OtherDrafts.combinedSummary([.unreadable(2)]), "2 queues unreadable")
+    }
 }
