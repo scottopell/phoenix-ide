@@ -89,23 +89,19 @@ struct QuestionSettlements: Equatable {
         let labels = Set(question.options.map(\.label))
         if labels.contains(answer) { return ([answer], nil) }
         guard question.multiSelect else { return ([], answer) }
-        // The answer is the chosen labels in the options' order, joined by ", ", then the
-        // user's own text: labels are matched whole, so one with a comma stays one.
+        // The answer is the chosen labels joined by ", ", in the options' order from this
+        // app and in click order from the web, then the user's own text. Labels are matched
+        // whole, so one with a comma stays one.
         var rest = Substring(answer)
         var chosen: Set<String> = []
-        var next = 0
-        // At each step, the longest later label the answer goes on with, whole.
+        // At each step, the longest label not yet taken that the answer goes on with, whole.
         while !rest.isEmpty {
-            let fits = question.options.indices.dropFirst(next).filter { index in
-                let label = question.options[index].label
-                return rest == label || rest.hasPrefix(label + ", ")
+            let fits = question.options.map(\.label).filter { label in
+                !chosen.contains(label) && (rest == label || rest.hasPrefix(label + ", "))
             }
-            guard let index = fits.max(by: { question.options[$0].label.count < question.options[$1].label.count })
-            else { break }
-            let label = question.options[index].label
+            guard let label = fits.max(by: { $0.count < $1.count }) else { break }
             chosen.insert(label)
             rest = rest == label ? "" : rest.dropFirst(label.count + 2)
-            next = index + 1
         }
         return (chosen, rest.isEmpty ? nil : String(rest))
     }

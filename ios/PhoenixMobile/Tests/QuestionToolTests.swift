@@ -134,6 +134,14 @@ final class QuestionToolTests: XCTestCase {
             multiSelect: true)
         XCTAssertEqual(QuestionSettlements.chosen(prefixed, answer: "Read, write").labels, ["Read, write"])
         XCTAssertEqual(QuestionSettlements.chosen(prefixed, answer: "Read, Read, write").labels, ["Read", "Read, write"])
+        // The web writes the chosen labels in click order.
+        let web = UserQuestion(
+            question: "W?", header: "",
+            options: [.init(label: "A", description: ""), .init(label: "B", description: "")], multiSelect: true)
+        let clicked = QuestionSettlements.chosen(web, answer: "B, A")
+        XCTAssertEqual(clicked.labels, ["A", "B"])
+        XCTAssertNil(clicked.own)
+        XCTAssertEqual(QuestionSettlements.chosen(web, answer: "B, mine").own, "mine")
     }
 
     func testWhatWasChosenIsReadFromTheAnswerLine() throws {
