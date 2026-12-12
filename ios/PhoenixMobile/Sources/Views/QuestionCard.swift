@@ -13,22 +13,23 @@ struct QuestionCard: View {
     let requestId: String?
 
     var body: some View {
+        let act = session.actions(session.current)
         QuestionCardBody(
             questions: questions,
             isOnline: model.connectivity.isOnline,
-            acceptsActions: session.acceptsConversationActions,
+            readiness: session.actionReadiness,
             busy: session.actionInFlight != nil,
             onAnswer: {
-                session.perform(.respondToQuestions(requestId: requestId, answers: $0, annotations: $1))
+                act(.respondToQuestions(requestId: requestId, answers: $0, annotations: $1))
             },
-            onDismiss: { session.perform(.dismissQuestion(requestId: requestId)) })
+            onDismiss: { act(.dismissQuestion(requestId: requestId)) })
     }
 }
 
 struct QuestionCardBody: View {
     let questions: [UserQuestion]
     let isOnline: Bool
-    let acceptsActions: Bool
+    let readiness: ActionReadiness
     let busy: Bool
     /// The answers, and what goes with them, by question text.
     let onAnswer: ([String: String], [String: QuestionAnnotation]) -> Void
@@ -50,7 +51,7 @@ struct QuestionCardBody: View {
     @FocusState private var focusedNote: String?
     @Environment(\.revealInStateCard) private var reveal
 
-    private var actionable: Bool { isOnline && acceptsActions && !busy }
+    private var actionable: Bool { isOnline && readiness == .ready && !busy }
     private var encodedAnswers: [String: String]? {
         QuestionAnswers.encode(
             questions: questions, selections: selections, otherTexts: otherTexts)
@@ -96,11 +97,7 @@ struct QuestionCardBody: View {
                 .disabled(!actionable || encodedAnswers == nil)
             }
 
-            if !isOnline {
-                Text(StateCardText.questionOffline)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            StateActionNote(isOnline: isOnline, readiness: readiness, offline: StateCardText.questionOffline)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)

@@ -128,13 +128,14 @@ final class QuestionRequestTests: XCTestCase {
         let conversation = try JSONDecoder().decode(
             Conversation.self,
             from: Data(#"{"id":"conversation-a","slug":"test","state":{"type":"awaiting_user_response","request_id":"request-q2","questions":[]}}"#.utf8))
+        session.showLiveWithoutServer()
         session.receive(.initSnapshot(.init(
             conversation: conversation, messages: [], agentWorking: false,
             presentationMode: "needs_action", lastSequenceId: 0,
             pendingAnchorSequenceId: 0, pendingEvents: [], pendingTruncated: false)))
 
         let completion = try XCTUnwrap(
-            session.perform(.dismissQuestion(requestId: "request-q2")))
+            session.perform(.dismissQuestion(requestId: "request-q2"), current: try XCTUnwrap(session.current)))
         await completion.value
 
         XCTAssertEqual(
