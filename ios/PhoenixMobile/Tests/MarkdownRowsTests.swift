@@ -252,14 +252,15 @@ final class MarkdownRowsTests: XCTestCase {
 
     // MARK: - Links
 
-    func testOnlyAbsoluteWebAndMailURLsBecomeLinks() {
+    /// Web and mail URLs, and for a link (never an image) the paths into Phoenix.
+    func testOnlyAbsoluteWebAndMailURLsAndPhoenixPathsBecomeLinks() {
         let cases: [(String, String?)] = [
             ("https://x.y/a", "https://x.y/a"), ("http://x.y", "http://x.y"),
             ("HTTPS://x.y", "HTTPS://x.y"), ("mailto:a@b.c", "mailto:a@b.c"),
             ("javascript:alert(1)", nil), ("JavaScript:alert(1)", nil),
             ("data:text/html,x", nil), ("file:///etc/passwd", nil), ("FiLe:///etc/passwd", nil),
             ("tel:123", nil), ("sms:123", nil), ("phoenix://open", nil),
-            ("/c/foo", nil), ("foo/bar", nil), ("//x.y/a", nil), ("https:", nil), ("#frag", nil),
+            ("foo/bar", nil), ("//x.y/a", nil), ("https:", nil), ("#frag", nil),
         ]
         for (destination, expected) in cases {
             for source in ["[t](\(destination))", "![t](\(destination))"] {
@@ -269,6 +270,9 @@ final class MarkdownRowsTests: XCTestCase {
                 XCTAssertEqual(text?.spans.first?.target, target, source)
             }
         }
+        let link = rows("[t](/c/foo)").first?.texts.first
+        XCTAssertEqual(link?.spans.first?.target, URL(string: "/c/foo").map(MarkdownText.Target.link))
+        XCTAssertNil(rows("![t](/c/foo)").first?.texts.first?.spans.first?.target)
     }
 
     func testImagesBecomeTextWithoutAttachmentCharacters() {

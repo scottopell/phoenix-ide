@@ -249,6 +249,8 @@ struct MarkdownJump: Equatable {
     var messageID: String
     var blockIndex: Int
     var range: NSRange
+    /// A call of the message to open, as a link to it names.
+    var toolCallID: String?
     var token = UUID()
 }
 

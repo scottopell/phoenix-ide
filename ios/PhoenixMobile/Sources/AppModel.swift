@@ -935,6 +935,8 @@ final class AppModel {
     private(set) var nudgeAuthorizationHint: String?
     /// Set by a notification tap; the list view navigates and clears it.
     var pendingOpenConversationId: String?
+    /// The message a followed link opens its transcript at; the transcript's view takes it.
+    var linkedMessage: LinkedMessage?
     /// How often a notification tap opened each conversation: a view that stays
     /// on screen through one learns of it here.
     private(set) var notificationOpens: [String: Int] = [:]
@@ -1060,6 +1062,32 @@ final class AppModel {
         deletedProductHistoryIds.remove(productConversationId)
         Self.supplyRelations(from: cached, productConversationId: productConversationId, onlyWhereMissing: false)
         return cached
+    }
+
+    /// Where a link's conversation opens: the list's row it names, by transcript id,
+    /// Product Conversation or slug, resolved as a list tap is. A reference the list does
+    /// not have is resolved by the server, as the web's route is; failing that, the
+    /// reference itself is opened, and shows as unavailable.
+    func navigationId(forLinkedConversation reference: String) async -> String {
+        let rows = listStore.conversations
+        if let row = rows.first(where: { $0.id == reference })
+            ?? rows.first(where: { $0.aggregateIdentity == reference })
+            ?? rows.first(where: { $0.slug == reference })
+        {
+            return row.archived == true ? row.aggregateIdentity : navigationConversationId(for: row)
+        }
+        // An earlier transcript of a conversation the list has: its current row.
+        if let aggregate = listStore.aggregateId(forTranscriptRowId: reference),
+           let row = rows.first(where: { $0.aggregateIdentity == aggregate })
+        {
+            return row.archived == true ? row.aggregateIdentity : navigationConversationId(for: row)
+        }
+        if listStore.aggregateId(forTranscriptRowId: reference) == nil, let api, connectivity.isOnline,
+           let snapshot = try? await api.getProductConversation(reference: reference, messageLimit: 1)
+        {
+            return snapshot.latest_transcript_row_id
+        }
+        return notificationNavigationId(for: reference)
     }
 
     func navigationConversationId(for conversation: Conversation) -> String {
