@@ -1099,6 +1099,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case notes
         case patch
         case readFile = "read-file"
+        case planning
         case images
         case subAgents = "subagents"
         case terminal

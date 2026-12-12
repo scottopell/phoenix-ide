@@ -24,6 +24,8 @@ enum ToolRenderer: Equatable, CaseIterable {
     case images
     case patch
     case readFile
+    case proposeTask
+    case skill
     case spawnAgents
     case continueSubagent
     case submit
@@ -60,7 +62,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "continue_subagent": .continueSubagent,
         "create_conversation": .plain,
         "decide_task_proposal": .plain,
-        "external_skill": .plain,
+        "external_skill": .skill,
         "inspect_task_proposal": .plain,
         "keyword_search": .plain,
         "list_user_questions": .plain,
@@ -70,7 +72,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "prepare_goal": .plain,
         "present_svg": .plain,
         "previous_transcripts": .plain,
-        "propose_task": .plain,
+        "propose_task": .proposeTask,
         "query_database": .plain,
         "read_authority": .plain,
         "read_automatic_continuation": .plain,
@@ -87,7 +89,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "send_conversation_message": .plain,
         "set_authority": .plain,
         "set_automatic_continuation": .plain,
-        "skill": .plain,
+        "skill": .skill,
         "slack_gateway_reply": .plain,
         "spawn_agents": .spawnAgents,
         "submit_error": .submit,
@@ -147,6 +149,8 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case proposeTask
+    case skill
     case generic
 
     init(_ block: JSONValue) {
@@ -160,6 +164,8 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
+        case .proposeTask: self = .proposeTask
+        case .skill: self = .skill
         case .images, .readFile, .terminalCommands, .plain, .generic: self = .generic
         }
     }
@@ -180,6 +186,8 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .proposeTask: ProposeTaskUseCard(block: block)
+        case .skill: SkillUseCard(block: block)
         case .generic: GenericToolUseCard(block: block)
         }
     }
@@ -228,6 +236,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case planning(PlanningResult)
     case generic
     case hidden
 
@@ -291,6 +300,13 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
+        case .proposeTask, .skill:
+            // A refusal, and output not shaped as the tool's, is shown as it is.
+            if !isError, let name = toolUse?.name, let result = PlanningResult(toolName: name, text: text) {
+                self = .planning(result)
+            } else {
+                self = .generic
+            }
         case .plain, .generic:
             self = .generic
         }
@@ -313,6 +329,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .planning(let result): PlanningResultCard(result: result)
         case .generic, .hidden: EmptyView()
         }
     }
