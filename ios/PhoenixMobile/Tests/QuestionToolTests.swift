@@ -30,6 +30,27 @@ final class QuestionToolTests: XCTestCase {
             .waiting)
     }
 
+    func testAnUnknownOutcomeDecodesAndSettlesNothing() throws {
+        let message = try JSONDecoder().decode(Message.self, from: Data(#"""
+            {"message_id":"m","sequence_id":1,"message_type":"user","content":{"text":"x"},
+             "question_resolution":{"ask_message_id":"m-ask","outcome":"superseded"}}
+            """#.utf8))
+        XCTAssertEqual(message.question_resolution, QuestionResolution(ask_message_id: "m-ask", outcome: nil))
+        XCTAssertEqual(QuestionStatus(settlements: QuestionSettlements([message]), askMessageID: "m-ask", callID: nil), .waiting)
+    }
+
+    func testAnAnswerThatDoesNotReadMarksNoOption() throws {
+        let question = try XCTUnwrap(UserQuestion.parse(.object([
+            "question": .string("Q?"), "header": .string(""),
+            "options": .array([.object(["label": .string("A")]), .object(["label": .string("B")])]),
+        ])))
+        for text in ["I'll go with A", "\"Q?\" = A", "\"Other?\" = \"A\"", ""] {
+            XCTAssertNil(QuestionUseCard.choice(for: question, status: .answered(text)), text)
+        }
+        XCTAssertEqual(QuestionUseCard.choice(for: question, status: .answered("\"Q?\" = \"A\""))?.labels, ["A"])
+        XCTAssertNil(QuestionUseCard.choice(for: question, status: .waiting))
+    }
+
     func testWhatWasChosenIsReadFromTheAnswerLine() throws {
         let store = try XCTUnwrap(UserQuestion.parse(.object([
             "question": .string("Q?"), "header": .string(""),

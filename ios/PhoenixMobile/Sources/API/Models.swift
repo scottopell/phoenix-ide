@@ -707,9 +707,26 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct QuestionResolution: Codable, Equatable, Sendable {
+    enum Outcome: String, Codable, Equatable, Sendable {
+        case answered
+        case dismissed
+    }
+
     var ask_message_id: String
-    /// "answered" or "dismissed".
-    var outcome: String
+    /// Nil for an outcome this app does not know: the ask is then not taken as settled,
+    /// and the message itself still decodes.
+    var outcome: Outcome?
+
+    init(ask_message_id: String, outcome: Outcome?) {
+        self.ask_message_id = ask_message_id
+        self.outcome = outcome
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ask_message_id = try container.decode(String.self, forKey: .ask_message_id)
+        outcome = Outcome(rawValue: try container.decode(String.self, forKey: .outcome))
+    }
 }
 
 struct ImagePayload: Codable, Equatable, Sendable {

@@ -21,9 +21,11 @@ struct QuestionSettlements: Equatable {
         var asks: Set<String> = []
         for message in messages {
             if let resolution = message.question_resolution {
-                byAskMessage[resolution.ask_message_id] = resolution.outcome == "dismissed"
-                    ? .dismissed
-                    : .answered(Self.text(message.content))
+                switch resolution.outcome {
+                case .answered: byAskMessage[resolution.ask_message_id] = .answered(Self.text(message.content))
+                case .dismissed: byAskMessage[resolution.ask_message_id] = .dismissed
+                case nil: break
+                }
             }
             if message.message_type == "agent", let blocks = message.content.arrayValue {
                 for block in blocks where block["type"]?.stringValue == "tool_use"
@@ -179,14 +181,18 @@ struct QuestionUseCard: View {
             .accessibilityIdentifier("tool.question.status")
     }
 
+    /// What the answer chose for `question`: nil unless its line reads, so nothing is
+    /// marked that the answer does not say.
+    static func choice(for question: UserQuestion, status: QuestionStatus) -> (labels: Set<String>, own: String?)? {
+        guard case .answered(let text) = status,
+              let answer = QuestionSettlements.answer(to: question.question, in: text)
+        else { return nil }
+        return QuestionSettlements.chosen(question, answer: answer)
+    }
+
     @ViewBuilder
     private func questionView(_ question: UserQuestion) -> some View {
-        let answer: String? = if case .answered(let text) = status {
-            QuestionSettlements.answer(to: question.question, in: text)
-        } else {
-            nil
-        }
-        let chosen = answer.map { QuestionSettlements.chosen(question, answer: $0) }
+        let chosen = Self.choice(for: question, status: status)
         VStack(alignment: .leading, spacing: 4) {
             if !question.header.isEmpty {
                 Text(question.header.uppercased())
