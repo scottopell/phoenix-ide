@@ -32,20 +32,25 @@ enum FixtureSeededCache {
             copy.conversation_id = conversationId
             return copy
         }
+        func conversation(_ extra: String) -> Conversation? {
+            let json = """
+                {"id":"\(conversationId)","slug":"\(conversationId)","title":"\(title)","transcript_generation":1,\(extra)
+                 "message_count":\(messages.count),"state":{"type":"idle"},"created_at":"2025-01-02T03:04:05Z",
+                 "updated_at":"2025-01-02T03:04:05Z"}
+                """
+            return try? JSONDecoder().decode(Conversation.self, from: Data(json.utf8))
+        }
+        // The list row says the conversation was continued, as the server's ProductConversation
+        // list does; the session's conversation, as its stream sends it, does not.
         let continuation = continued
             ? #""product_conversation_id":"\#(productId)","chain_root_id":"\#(earlierRowIds[0])","#
             : ""
-        let json = """
-            {"id":"\(conversationId)","slug":"\(conversationId)","title":"\(title)","transcript_generation":1,\(continuation)
-             "message_count":\(messages.count),"state":{"type":"idle"},"created_at":"2025-01-02T03:04:05Z",
-             "updated_at":"2025-01-02T03:04:05Z"}
-            """
-        guard let conversation = try? JSONDecoder().decode(Conversation.self, from: Data(json.utf8)) else {
+        guard let listed = conversation(continuation), let streamed = conversation("") else {
             assertionFailure("the seeded conversation does not decode")
             return
         }
-        ConversationListStore.seedForUITesting([conversation])
-        ConversationSession.seedForUITesting(conversation: conversation, messages: Array(messages))
+        ConversationListStore.seedForUITesting([listed])
+        ConversationSession.seedForUITesting(conversation: streamed, messages: Array(messages))
         if continued { seedHistory(latest: Array(messages)) }
     }
 

@@ -197,16 +197,24 @@ struct ConversationView: View {
     /// The earlier contexts as the transcript offers them. That there are any is known
     /// from the row's chain root; which they are, once the Product History is read.
     private var earlier: EarlierContexts {
-        let root = session.conversation?.chain_root_id
-        return EarlierContexts(
+        EarlierContexts(
             segments: earlierSegments,
-            exist: !earlierSegments.isEmpty || (root != nil && root != session.conversationId),
+            exist: !earlierSegments.isEmpty
+                || EarlierContexts.exist(listRow: listRow, currentRowId: session.conversationId, history: nil),
             loaded: earlierLoaded, status: earlierStatus, currentRowId: session.conversationId)
     }
 
     private var productConversationId: String? {
-        session.conversation?.product_conversation_id
-            ?? model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)
+        model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)
+            ?? session.conversation?.product_conversation_id
+    }
+
+    /// The conversation's list row, which says whether it was continued.
+    private var listRow: Conversation? {
+        let aggregate = productConversationId
+        return model.listStore.conversations.first {
+            aggregate.map { id in $0.aggregateIdentity == id } ?? ($0.transcriptRowIdentity == session.conversationId)
+        }
     }
 
     /// Shows the next earlier context: from what is read, or else from the Product
@@ -223,19 +231,24 @@ struct ConversationView: View {
         }
         // Earlier contexts do not change: the cached Product History holds them when it
         // has the live row.
-        if earlierSegments.isEmpty, let cached = model.shownCachedProductHistory(productConversationId: productConversationId) {
-            earlierSegments = EarlierContexts.segments(before: session.conversationId, in: cached.snapshot.segments)
-            if !earlierSegments.isEmpty {
-                earlierStatus = .ready
-                earlierLoaded += 1
-                return
-            }
+        if earlierSegments.isEmpty,
+           let cached = model.shownCachedProductHistory(productConversationId: productConversationId),
+           let found = EarlierContexts.loaded(from: cached.snapshot.segments, currentRowId: session.conversationId) {
+            earlierSegments = found
+            earlierStatus = .ready
+            earlierLoaded += 1
+            return
         }
         earlierStatus = .loading
         Task {
             do {
                 let history = try await model.loadProductHistory(productConversationId: productConversationId)
-                earlierSegments = EarlierContexts.segments(before: session.conversationId, in: history.snapshot.segments)
+                // A history from before this row's continuation (offline, cached) has none.
+                guard let found = EarlierContexts.loaded(from: history.snapshot.segments, currentRowId: session.conversationId) else {
+                    earlierStatus = .unavailable
+                    return
+                }
+                earlierSegments = found
                 earlierStatus = .ready
                 if earlierLoaded < earlierSegments.count { earlierLoaded += 1 }
             } catch {

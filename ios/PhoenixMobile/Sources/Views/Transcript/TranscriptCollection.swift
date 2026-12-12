@@ -27,6 +27,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// The units of the earlier contexts shown, by id.
     private var earlierUnits: [String: TranscriptUnit] = [:]
     private var earlier = EarlierContexts.none
+    /// The earlier contexts' own tool calls, which draw their results.
+    private var earlierToolIndex: [String: ToolUseRef] = [:]
     private var loadEarlier: () -> Void = {}
     private var rows: [TranscriptRow] = []
     /// The reply as it streams, observed by its one cell.
@@ -157,6 +159,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let earlierRows = earlierRows(earlier, compact: compact)
         let earlierChanged = earlier != self.earlier
         self.earlier = earlier
+        if earlierChanged { earlierToolIndex = earlier.toolIndex }
         context.take(environment, toolIndex: toolIndex)
         // While a reply streams, a message that arrived after it started is drawn below
         // it, so that nothing is inserted above a reader inside it (REQ-IOS-028).
@@ -363,12 +366,13 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             })
         case .earlierUnit(let id):
             guard let unit = earlierUnits[id] else { return nil }
+            let toolIndex = earlierToolIndex
             return AnyView(MeasuredRow(report: report) {
-                ReadOnlyRow(context: context) {
+                ReadOnlyRow(context: context) { _ in
                     switch unit {
-                    case .message(let message): MessageView(message: message, toolIndex: $0.toolIndex)
-                    case .toolRun(let run): ToolRunRow(run: run, toolIndex: $0.toolIndex)
-                    case .agentTurn(let turn): AgentTurnRow(turn: turn, toolIndex: $0.toolIndex)
+                    case .message(let message): MessageView(message: message, toolIndex: toolIndex)
+                    case .toolRun(let run): ToolRunRow(run: run, toolIndex: toolIndex)
+                    case .agentTurn(let turn): AgentTurnRow(turn: turn, toolIndex: toolIndex)
                     }
                 }
             })

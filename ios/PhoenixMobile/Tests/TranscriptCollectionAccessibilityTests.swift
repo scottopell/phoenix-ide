@@ -170,6 +170,29 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         XCTAssertFalse(spoken.contains { $0.hasPrefix("tool result, {") }, "no terminal result is left as raw JSON: \(spoken)")
     }
 
+    /// Task 43012: an earlier context's tool results are drawn by their own tools' cards,
+    /// from that context's calls, though the live context's tool index has none of them.
+    func testAnEarlierContextsToolResultsGetTheirCards() throws {
+        let segment = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "first", slug: nil, title: "Terminal work",
+            messages: FixtureScenario.terminalMessages, handoff: nil)
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        controller.update(
+            messages: (0..<2).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil),
+            earlier: EarlierContexts(segments: [segment], exist: true, loaded: 1, currentRowId: "live"))
+        let collection = controller.collectionView!
+        collection.contentOffset.y = -collection.adjustedContentInset.top
+        func speaks() -> [String] {
+            elements(collection).map { ($0.accessibilityLabel ?? "") + " " + ($0.accessibilityValue ?? "") }
+        }
+        turnMainRunLoop { speaks().contains { $0.hasPrefix("$ ") } }
+        let spoken = speaks()
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("$ ") }, "terminal cards are drawn: \(spoken)")
+        XCTAssertFalse(spoken.contains { $0.hasPrefix("tool result, {") }, "no result is left as raw JSON: \(spoken)")
+    }
+
     /// After the transcript is scrolled far and back, its cells are reused for other rows:
     /// each row's text is still an element, and only for rows in view.
     func testAReusedCellSpeaksTheRowItShows() throws {

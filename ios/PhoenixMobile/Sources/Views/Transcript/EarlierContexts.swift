@@ -43,13 +43,38 @@ struct EarlierContexts: Equatable {
     }
 
     /// The earlier contexts of the conversation whose live row is `currentRowId`, from a
-    /// Product History: the segments before the live row's, oldest first.
+    /// Product History: the segments before the live row's, oldest first. Nil when the
+    /// history does not hold the live row (it predates its continuation).
     static func segments(
         before currentRowId: String, in history: [ProductConversationSegment]
-    ) -> [ProductConversationSegment] {
+    ) -> [ProductConversationSegment]? {
         let ordered = history.sorted { $0.segment_ordinal < $1.segment_ordinal }
-        guard let current = ordered.firstIndex(where: { $0.transcript_row_id == currentRowId }) else { return [] }
+        guard let current = ordered.firstIndex(where: { $0.transcript_row_id == currentRowId }) else { return nil }
         return Array(ordered[..<current])
+    }
+
+    /// The earlier contexts a loaded Product History gives, or nil when it gives none for
+    /// this row: it does not hold the live row, or nothing comes before it. Nil is shown
+    /// as unavailable, with Retry.
+    static func loaded(from history: [ProductConversationSegment], currentRowId: String) -> [ProductConversationSegment]? {
+        guard let found = segments(before: currentRowId, in: history), !found.isEmpty else { return nil }
+        return found
+    }
+
+    /// Whether the conversation has earlier contexts, from what the app holds: its list
+    /// row, whose chain root is another row when it was continued, or a Product History
+    /// with more than the live row. The live session's conversation does not say.
+    static func exist(
+        listRow: Conversation?, currentRowId: String, history: [ProductConversationSegment]?
+    ) -> Bool {
+        if let root = listRow?.chain_root_id, root != currentRowId { return true }
+        return (history.flatMap { segments(before: currentRowId, in: $0) }?.isEmpty == false)
+    }
+
+    /// The tool calls of the earlier contexts shown, by id: their results are drawn by
+    /// their own tools' views, as the live ones are.
+    var toolIndex: [String: ToolUseRef] {
+        ConversationSession.toolUseIndex(shown.flatMap(\.messages))
     }
 }
 

@@ -38,14 +38,14 @@ final class EarlierContextsTests: XCTestCase {
     // MARK: - What is offered
 
     func testTheEarlierSegmentsAreThoseBeforeTheLiveRowInOrder() {
-        let earlier = EarlierContexts.segments(before: "live", in: Self.history)
+        let earlier = try! XCTUnwrap(EarlierContexts.segments(before: "live", in: Self.history))
         XCTAssertEqual(earlier.map(\.transcript_row_id), ["first", "second"])
-        XCTAssertEqual(EarlierContexts.segments(before: "unknown", in: Self.history), [], "no live row, nothing")
+        XCTAssertNil(EarlierContexts.segments(before: "unknown", in: Self.history), "no live row: not known")
     }
 
     func testNumbersTotalsAndHandoffs() {
         var earlier = EarlierContexts(
-            segments: EarlierContexts.segments(before: "live", in: Self.history), exist: true, loaded: 1, currentRowId: "live")
+            segments: EarlierContexts.segments(before: "live", in: Self.history) ?? [], exist: true, loaded: 1, currentRowId: "live")
         XCTAssertEqual(earlier.total, 3)
         XCTAssertEqual(earlier.number(of: "second"), 2)
         XCTAssertEqual(earlier.number(of: "live"), 3)
@@ -58,6 +58,44 @@ final class EarlierContextsTests: XCTestCase {
         XCTAssertFalse(earlier.offersMore, "all shown")
         XCTAssertTrue(EarlierContexts(exist: true, currentRowId: "live").offersMore, "some exist, none read yet")
         XCTAssertFalse(EarlierContexts.none.offersMore)
+    }
+
+    /// That there are earlier contexts is known from the list row, whose chain root is
+    /// another row, or from a Product History; not from the session's conversation, which
+    /// the stream sends without a chain root.
+    func testEarlierContextsAreKnownFromTheListRowOrTheHistory() throws {
+        func row(_ json: String) throws -> Conversation {
+            try JSONDecoder().decode(Conversation.self, from: Data(json.utf8))
+        }
+        let listed = try row(#"{"id":"live","product_conversation_id":"p","chain_root_id":"first"}"#)
+        let notContinued = try row(#"{"id":"live","product_conversation_id":"p","chain_root_id":"live"}"#)
+        XCTAssertTrue(EarlierContexts.exist(listRow: listed, currentRowId: "live", history: nil), "the list row says so")
+        XCTAssertFalse(EarlierContexts.exist(listRow: notContinued, currentRowId: "live", history: nil))
+        XCTAssertFalse(EarlierContexts.exist(listRow: nil, currentRowId: "live", history: nil))
+        XCTAssertTrue(EarlierContexts.exist(listRow: nil, currentRowId: "live", history: Self.history), "or the history")
+        XCTAssertFalse(EarlierContexts.exist(listRow: nil, currentRowId: "live", history: [Self.history[0]]), "the live row alone")
+    }
+
+    /// A Product History that does not hold the live row, as a cached one from before its
+    /// continuation, gives no earlier contexts: shown as unavailable, not as loaded.
+    func testAHistoryWithoutTheLiveRowLoadsNothing() {
+        XCTAssertNil(EarlierContexts.loaded(from: [Self.history[1], Self.history[2]], currentRowId: "live"),
+                     "predates the continuation")
+        XCTAssertNil(EarlierContexts.loaded(from: [Self.history[0]], currentRowId: "live"), "nothing before the live row")
+        XCTAssertEqual(EarlierContexts.loaded(from: Self.history, currentRowId: "live")?.count, 2)
+    }
+
+    /// The earlier contexts' tool calls draw their results: a bash result in an earlier
+    /// context finds its call there, not in the live context.
+    func testEarlierContextsCarryTheirOwnToolIndex() throws {
+        let call = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"e-call","sequence_id":1,"message_type":"agent","content":[{"type":"tool_use","id":"t-1","name":"bash","input":{"command":"ls"}}]}"#.utf8))
+        let segment = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "first", slug: nil, title: nil, messages: [call], handoff: nil)
+        let earlier = EarlierContexts(segments: [segment], exist: true, loaded: 1, currentRowId: "live")
+        XCTAssertEqual(earlier.toolIndex["t-1"]?.name, "bash")
+        XCTAssertTrue(EarlierContexts(segments: [segment], exist: true, loaded: 0, currentRowId: "live").toolIndex.isEmpty,
+                      "only the shown contexts'")
     }
 
     // MARK: - The transcript
@@ -111,7 +149,7 @@ final class EarlierContextsTests: XCTestCase {
     }
 
     private func load(_ transcript: inout Transcript, _ count: Int) {
-        transcript.earlier.segments = EarlierContexts.segments(before: "live", in: Self.history)
+        transcript.earlier.segments = EarlierContexts.segments(before: "live", in: Self.history) ?? []
         transcript.earlier.loaded = count
         transcript.update()
     }

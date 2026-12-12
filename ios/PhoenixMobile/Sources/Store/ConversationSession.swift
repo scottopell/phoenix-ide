@@ -1404,6 +1404,11 @@ final class ConversationSession {
     }
 
     private func rebuildToolUseIndex() {
+        toolUseIndex = Self.toolUseIndex(messages)
+    }
+
+    /// Each tool call of `messages`' agent messages, by its id: what draws its result.
+    nonisolated static func toolUseIndex(_ messages: [Message]) -> [String: ToolUseRef] {
         var index: [String: ToolUseRef] = [:]
         for message in messages where message.message_type == "agent" {
             guard let blocks = message.content.arrayValue else { continue }
@@ -1414,7 +1419,7 @@ final class ConversationSession {
                 index[id] = ToolUseRef(name: name, input: block["input"])
             }
         }
-        toolUseIndex = index
+        return index
     }
 }
 
