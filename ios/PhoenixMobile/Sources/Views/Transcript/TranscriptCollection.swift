@@ -249,7 +249,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         var snapshot = NSDiffableDataSourceSnapshot<Int, TranscriptRow>()
         snapshot.appendSections([0])
         snapshot.appendItems(rows)
-        let current = Set(shown)
+        // Only a row shown before and still shown is drawn again in place.
+        let current = Set(shown).intersection(rows)
         snapshot.reconfigureItems(changed.filter { current.contains($0) })
         if placement.keepsEnd, collectionView.bounds.height > 0 {
             // Applying lays the rows out at once: at the end, and with the end's heights known.
