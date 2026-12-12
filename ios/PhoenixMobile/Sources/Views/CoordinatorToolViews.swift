@@ -3,13 +3,14 @@ import SwiftUI
 /// Ember's coordination tools, drawn by one card: what each call is about on one line,
 /// and its result collapsed.
 enum CoordinatorTool {
-    /// The fields that name each tool's target, in the order they are looked for.
+    /// Where each tool's target is in its input, as dotted paths tried in order; a tool
+    /// whose input is a `request` variant names that variant's `op` first.
     static let targetFields: [String: [String]] = [
-        "create_conversation": ["objective", "request", "workspace"],
+        "create_conversation": ["request.objective", "request.cwd"],
         "read_conversation": ["conversation_id"],
         "continue_conversation": ["product_conversation_id", "predecessor_transcript_id"],
-        "close_conversation": ["request", "product_conversation_id"],
-        "rename_conversation": ["title", "new_title", "product_conversation_id"],
+        "close_conversation": ["request.product_conversation_id", "request.reference"],
+        "rename_conversation": ["request.title", "request.reference"],
         "send_conversation_message": ["target"],
         "search_conversations": ["query"],
         "watch_conversation": ["product_conversation_id"],
@@ -18,10 +19,10 @@ enum CoordinatorTool {
         "read_event_evidence": ["event_id"],
         "resolve_reference": ["reference"],
         "read_authority": [],
-        "previous_transcripts": ["request"],
+        "previous_transcripts": ["request.query", "request.product_conversation_id", "request.reference"],
         "query_database": ["sql"],
         "work_scope_load": ["scope_key"],
-        "prepare_goal": ["operation", "action"],
+        "prepare_goal": ["target", "objective", "action.state", "operation"],
         "read_goal": ["minimum_version"],
         "reminders": ["text", "op"],
         "tracking": ["quotation"],
@@ -29,30 +30,37 @@ enum CoordinatorTool {
         "slack_gateway_reply": ["text"],
     ]
 
-    /// One line naming what the call is about; empty for a call about nothing in particular.
+    /// One line naming what the call is about: only from the fields that name it, never a
+    /// value that merely comes first, so a revision or a reason is not taken for a target.
     static func summary(tool: String, input: JSONValue?) -> String {
         guard let input else { return "" }
-        for field in targetFields[tool] ?? [] {
-            if let value = input[field], let text = firstString(value), !text.isEmpty {
-                // A message names where it goes, then what it says.
-                if tool == "send_conversation_message", let message = input["message"]?.stringValue, !message.isEmpty {
-                    return MachineInput.oneLine("\(text): \(message)", max: 120)
-                }
-                return MachineInput.oneLine(text, max: 120)
+        let op = input["request"]?["op"]?.stringValue
+        for path in targetFields[tool] ?? [] {
+            var value: JSONValue? = input
+            for key in path.split(separator: ".") { value = value?[String(key)] }
+            guard let value, let text = scalar(value), !text.isEmpty else { continue }
+            // A message names where it goes, then what it says.
+            if tool == "send_conversation_message", let message = input["message"]?.stringValue, !message.isEmpty {
+                return MachineInput.oneLine("\(text): \(message)", max: 120)
             }
+            let line = path.hasPrefix("request.") ? op.map { "\($0): \(text)" } ?? text : text
+            return MachineInput.oneLine(line, max: 120)
         }
-        return (targetFields[tool]?.isEmpty ?? true) ? "" : (firstString(input).map { MachineInput.oneLine($0, max: 120) } ?? "")
+        return op ?? ""
     }
 
-    /// The first non-empty string, depth first, an object's fields by name.
-    static func firstString(_ value: JSONValue) -> String? {
+    /// A string as it is, a number as written, without trapping on one too big for an integer.
+    static func scalar(_ value: JSONValue) -> String? {
         switch value {
-        case .string(let text): return text.isEmpty ? nil : text
-        case .number(let number): return number == number.rounded() ? String(Int64(number)) : String(number)
-        case .array(let items): return items.lazy.compactMap(firstString).first
-        case .object(let fields): return fields.keys.sorted().lazy.compactMap { fields[$0].flatMap(firstString) }.first
+        case .string(let text): return text
+        case .number(let number): return formatted(number)
         default: return nil
         }
+    }
+
+    static func formatted(_ number: Double) -> String {
+        guard number.isFinite else { return String(number) }
+        return number == number.rounded() && abs(number) < 9.0e15 ? String(Int64(number)) : String(number)
     }
 
     /// The line a result is summed up by: its status when it says one, else its first line.
@@ -133,7 +141,8 @@ struct CoordinatorResultCard: View {
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
             }
-            if lines.count > 1 || text.count > 120 {
+            // Whenever the line above leaves anything out, the rest is a tap away.
+            if CoordinatorTool.resultSummary(text) != text.trimmingCharacters(in: .whitespacesAndNewlines) {
                 Button(expanded ? "Show less" : "Show result") {
                     withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
                 }

@@ -11,7 +11,29 @@ final class CoordinatorToolTests: XCTestCase {
             "@conv:x: Hello there")
         XCTAssertEqual(CoordinatorTool.summary(tool: "search_conversations", input: .object(["query": .string("scroll")])), "scroll")
         XCTAssertEqual(CoordinatorTool.summary(tool: "read_goal", input: .object(["minimum_version": .number(3), "timeout_seconds": .number(5)])), "3")
-        XCTAssertEqual(CoordinatorTool.summary(tool: "close_conversation", input: .object(["request": .object(["product_conversation_id": .string("pc-1")])])), "pc-1")
+        XCTAssertEqual(
+            CoordinatorTool.summary(tool: "create_conversation", input: .object(["request": .object([
+                "op": .string("create"), "request_id": .string("u"), "cwd": .string("/repo"),
+                "objective": .string("Fix the scroll"), "start": .string("submit_objective"),
+            ])])),
+            "create: Fix the scroll")
+        XCTAssertEqual(
+            CoordinatorTool.summary(tool: "rename_conversation", input: .object(["request": .object([
+                "op": .string("rename"), "operation_id": .string("u"), "product_conversation_id": .string("pc"),
+                "expected_root_transcript_id": .string("r"), "expected_name_revision": .number(0), "title": .string("New name"),
+            ])])),
+            "rename: New name")
+        XCTAssertEqual(
+            CoordinatorTool.summary(tool: "rename_conversation", input: .object(["request": .object(["op": .string("read"), "operation_id": .string("u")])])),
+            "read")
+        XCTAssertEqual(
+            CoordinatorTool.summary(tool: "prepare_goal", input: .object([
+                "target": .string("pc-7"), "action": .object(["state": .string("paused"), "reason": .string("waiting on CI")]),
+            ])),
+            "pc-7")
+        XCTAssertEqual(
+            CoordinatorTool.summary(tool: "read_goal", input: .object(["minimum_version": .number(9.223372036854775807e18)])),
+            "9.223372036854776e+18", "no trap on a number beyond Int64")
         XCTAssertEqual(CoordinatorTool.summary(tool: "list_watched_conversations", input: .object([:])), "")
         XCTAssertEqual(CoordinatorTool.summary(tool: "query_database", input: .object(["sql": .string(String(repeating: "a", count: 500))])).count, 120)
     }
