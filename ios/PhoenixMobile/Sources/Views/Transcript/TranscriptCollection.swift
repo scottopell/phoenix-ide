@@ -586,8 +586,16 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             context.rowState.selection(.turnCall(turn.agent.message_id)).selected = call
         }
         guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
-        collectionView.layoutIfNeeded()
-        collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+        // Rows drawn for the first time take their heights as they are laid out, which moves
+        // the row: it is scrolled to again until it stays.
+        var offset = CGFloat.nan
+        for _ in 0..<6 {
+            collectionView.layoutIfNeeded()
+            collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
+            collectionView.layoutIfNeeded()
+            if abs(collectionView.contentOffset.y - offset) < 0.5 { break }
+            offset = collectionView.contentOffset.y
+        }
         // The row is in: its block centres the passage as the row is laid out.
         context.jumpTargets.jump(jump)
         collectionView.layoutIfNeeded()

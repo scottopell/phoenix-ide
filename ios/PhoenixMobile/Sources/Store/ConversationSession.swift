@@ -1584,15 +1584,33 @@ struct OlderMessages: Equatable, Sendable {
 extension ConversationSession {
     /// Loads the window before the first loaded message, keeping one contiguous range.
     func loadOlder() async {
+        guard let request = beginLoadingOlder() else { return }
+        await finishLoadingOlder(request)
+    }
+
+    /// Starts loading the window before the first loaded message, and says whether it did:
+    /// the load is under way (`olderMessages.status` is `.loading`) once this returns true.
+    @discardableResult
+    func startLoadingOlder() -> Bool {
+        guard let request = beginLoadingOlder() else { return false }
+        Task { await finishLoadingOlder(request) }
+        return true
+    }
+
+    private func beginLoadingOlder() -> (first: Int64, window: Int)? {
         guard olderMessages.available, olderMessages.status != .loading,
               let first = messages.map(\.sequence_id).min()
-        else { return }
+        else { return nil }
         guard connectivity.isOnline else {
             olderMessages.status = .unavailable
-            return
+            return nil
         }
         olderMessages.status = .loading
-        let window = olderWindow
+        return (first, olderWindow)
+    }
+
+    private func finishLoadingOlder(_ request: (first: Int64, window: Int)) async {
+        let (first, window) = request
         do {
             let slice = try await api.getMessages(
                 conversationId: conversationId, before: first, limit: OlderMessages.pageSize)
