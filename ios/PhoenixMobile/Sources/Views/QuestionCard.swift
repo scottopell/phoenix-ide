@@ -201,6 +201,11 @@ struct QuestionCardBody: View {
     @ViewBuilder
     private func noteField(_ question: UserQuestion) -> some View {
         if notesRevealed.contains(question.question) {
+            Label(StateCardText.noteTitle, systemImage: "note.text")
+                .font(.caption.bold())
+                .foregroundStyle(.secondary)
+                .padding(.top, 4)
+                .accessibilityHidden(true)
             TextField(
                 StateCardText.notePrompt,
                 text: Binding(
@@ -210,6 +215,7 @@ struct QuestionCardBody: View {
                 .lineLimit(1...4)
                 .textFieldStyle(.roundedBorder)
                 .font(.callout)
+                .accessibilityLabel(StateCardText.noteTitle)
                 .accessibilityIdentifier("state.questionNote")
                 .id("note:" + question.question)
                 .focused($focusedNote, equals: question.question)

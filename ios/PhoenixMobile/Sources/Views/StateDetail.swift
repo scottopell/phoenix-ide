@@ -255,5 +255,6 @@ enum StateCardText {
     static let other = "Other…"
     static let answerPrompt = "Your answer"
     static let addNote = "Add a note"
+    static let noteTitle = "Note on this answer"
     static let notePrompt = "A note for the agent on this answer"
 }
