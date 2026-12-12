@@ -23,3 +23,8 @@ One older-window path serves both cases.
 - A citation to any message in it jumps there.
 - Offline, what was loaded stays readable.
 - The snapshot cache persists the windows without breaking older snapshots (versioned, as `conv-*` snapshots are).
+
+## Outcome
+
+- Load older: the transcript loads the 50 messages before its first one as the reader reaches its top, keeping one contiguous range grown backward and the reading anchor (#1538).
+- A citation to a message older than what is loaded pages back with the same path, up to 5 windows or 1,000 messages; past that, with nothing older, or when a load fails, the reader is told the message is earlier than what is loaded. No gap row: the range stays contiguous.
