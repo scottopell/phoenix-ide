@@ -505,7 +505,7 @@ extension ProductConversationHandoff {
     }
 }
 
-private struct ProductHistoryHandoffView: View {
+struct ProductHistoryHandoffView: View {
     let handoff: ProductConversationHandoff
 
     var body: some View {
