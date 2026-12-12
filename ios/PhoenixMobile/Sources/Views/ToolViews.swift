@@ -23,6 +23,7 @@ enum ToolRenderer: Equatable, CaseIterable {
     case bash
     case images
     case patch
+    case presentSvg
     case readFile
     case spawnAgents
     case continueSubagent
@@ -68,7 +69,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "patch": .patch,
         "post_user_question": .plain,
         "prepare_goal": .plain,
-        "present_svg": .plain,
+        "present_svg": .presentSvg,
         "previous_transcripts": .plain,
         "propose_task": .plain,
         "query_database": .plain,
@@ -160,7 +161,7 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
-        case .images, .readFile, .terminalCommands, .plain, .generic: self = .generic
+        case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
         }
     }
 }
@@ -193,9 +194,13 @@ struct ToolResultMessageView: View {
     let toolUse: ToolUseRef?
     /// The result message's `display_data`: UI data some tools attach.
     var displayData: JSONValue?
+    /// Which message the result is; nil where it is drawn apart from its transcript.
+    var origin: ToolResultOrigin?
 
-    static func drawing(content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?) -> ToolDrawing<ToolResultCard> {
-        switch ToolResultCard(content: content, toolUse: toolUse, displayData: displayData) {
+    static func drawing(
+        content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?, origin: ToolResultOrigin? = nil
+    ) -> ToolDrawing<ToolResultCard> {
+        switch ToolResultCard(content: content, toolUse: toolUse, displayData: displayData, origin: origin) {
         case .hidden: return .hidden
         case .generic: return .generic
         case let card: return .own(card, raw: .result(content))
@@ -203,7 +208,7 @@ struct ToolResultMessageView: View {
     }
 
     var body: some View {
-        switch Self.drawing(content: content, toolUse: toolUse, displayData: displayData) {
+        switch Self.drawing(content: content, toolUse: toolUse, displayData: displayData, origin: origin) {
         case .hidden: EmptyView()
         // Without the call, nothing is known of the tool to badge.
         case .generic:
@@ -228,10 +233,11 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case svgArtifact(SvgArtifact, messageID: String)
     case generic
     case hidden
 
-    init(content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?) {
+    init(content: JSONValue, toolUse: ToolUseRef?, displayData: JSONValue?, origin: ToolResultOrigin? = nil) {
         let isError = content["is_error"]?.boolValue
             ?? (content["error"] != nil && content["error"] != .null)
         let text = content["content"]?.stringValue
@@ -291,6 +297,14 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
+        case .presentSvg:
+            // A failed or unrecognized result, and one without its message, is shown as it is.
+            if !isError, let origin,
+               let artifact = SvgArtifact(resultText: text, conversationID: origin.conversationID) {
+                self = .svgArtifact(artifact, messageID: origin.messageID)
+            } else {
+                self = .generic
+            }
         case .plain, .generic:
             self = .generic
         }
@@ -313,6 +327,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .svgArtifact(let artifact, let messageID): SvgArtifactCard(artifact: artifact, messageID: messageID)
         case .generic, .hidden: EmptyView()
         }
     }

@@ -51,6 +51,9 @@ struct PhoenixMobileApp: App {
                     FixtureCatalogView()
                 } else {
                     FixtureRootView(selection: fixtureSelection)
+                        .environment(
+                            \.sourceServerURL,
+                            fixtureSelection == .presentSvg ? FixtureScenario.presentSvgServerURL : "")
                 }
             } else {
                 InvalidFixtureView()
