@@ -98,6 +98,15 @@ final class ComposerDraft {
         /// The stored draft is unreadable or from a newer app version. An empty
         /// draft stands in for it until the process ends, and is never written.
         case standIn
+
+        /// What a draft's composer, or its block elsewhere, says about it; nil once saved.
+        var note: String? {
+            switch self {
+            case .saved: nil
+            case .unsaved: "This draft could not be saved and may not survive a restart."
+            case .standIn: "This draft can't be saved on this device and is lost when the app restarts."
+            }
+        }
     }
 
     static let version = 1

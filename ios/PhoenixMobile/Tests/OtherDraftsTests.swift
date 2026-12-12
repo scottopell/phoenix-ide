@@ -199,9 +199,16 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertEqual(ComposerDraft.others(in: "P", excluding: nil).map(\.rowId), ["A", "C"], "after a relaunch too")
     }
 
-    /// A draft whose save failed says so in its block, as its composer does: it may not
-    /// survive a restart.
+    /// A draft whose save failed, and one standing in for a stored draft this app cannot
+    /// read, say so in their blocks, as their composers do: they may not survive a restart.
     func testAnUnsavedDraftsBlockSaysItMayBeLost() async throws {
+        let folder0 = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
+        try FileManager.default.createDirectory(at: folder0, withIntermediateDirectories: true)
+        try Data("not json".utf8).write(to: folder0.appendingPathComponent(ComposerDraft.fileName(rowId: "C") + ".json"))
+        let standIn = ComposerDraft.shared(rowId: "C")
+        XCTAssertEqual(standIn.durability, .standIn)
+        standIn.text = "held only in memory"
+        standIn.supply(DraftRelation(product_conversation_id: "P", source: .list))
         let draft = await draft("B", "kept in memory", in: "P")
         let folder = DiskStore.baseDirectory.appendingPathComponent("PhoenixMobile", isDirectory: true)
         try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: folder.path)
@@ -227,8 +234,10 @@ final class OtherDraftsTests: XCTestCase {
             RunLoop.main.run(until: Date().addingTimeInterval(0.1))
         }
         XCTAssertTrue(found.contains { $0.label == "kept in memory, edited" }, found.map(\.label).description)
-        XCTAssertEqual(found.first { $0.identifier == "otherDraft.notSaved" }?.label,
-                       "This draft could not be saved and may not survive a restart.")
+        XCTAssertEqual(Set(found.filter { $0.identifier == "otherDraft.notSaved" }.map(\.label)), [
+            "This draft could not be saved and may not survive a restart.",
+            "This draft can't be saved on this device and is lost when the app restarts.",
+        ], "both blocks say so: \(found.map(\.label))")
         XCTAssertFalse(found.contains { $0.identifier == "otherDraft.retryDiscard" }, "it was not discarded")
     }
 
