@@ -432,6 +432,42 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertTrue(ComposerDraft.shared(rowId: "B").stored.isEmpty, "the other row's draft went too")
         XCTAssertEqual(ComposerDraft.shared(rowId: "C").text, "another conversation's")
     }
+
+    /// A conversation_update on an open conversation reaches its list row and the
+    /// list's cache; the row keeps the list's title (REQ-IOS-005).
+    func testOpenConversationUpdateReachesListRowAndCache() async throws {
+        let model = makeModel()
+        var listed = try row("X", product: "product-X", state: "idle")
+        listed.title = "Listed title"
+        listed.cwd = "/repo"
+        listed.branch_name = "main"
+        model.listStore.upsert(listed)
+        model.installAPIForTesting()
+        let session = try XCTUnwrap(model.session(for: "X"))
+        session.receive(.initSnapshot(.init(
+            conversation: listed, messages: [], agentWorking: false, presentationMode: "idle",
+            lastSequenceId: 1, pendingAnchorSequenceId: 1, pendingEvents: [],
+            pendingTruncated: false)))
+
+        session.receive(.conversationUpdate(seq: 2, conversation: .object([
+            "cwd": .string("/repo/.worktrees/task"),
+            "branch_name": .string("task-branch"),
+            "title": .string("Session title"),
+        ])))
+
+        let updated = try XCTUnwrap(model.listStore.conversations.first)
+        XCTAssertEqual(updated.cwd, "/repo/.worktrees/task")
+        XCTAssertEqual(updated.branch_name, "task-branch")
+        XCTAssertEqual(updated.title, "Listed title")
+        XCTAssertEqual(updated.product_conversation_id, "product-X")
+
+        UserDefaults.standard.removeObject(forKey: "phoenix.serverURL")
+        let relaunched = makeModel()
+        relaunched.connectivity.setOnlineForTesting(false)
+        let cached = try XCTUnwrap(relaunched.listStore.conversations.first)
+        XCTAssertEqual(cached.cwd, "/repo/.worktrees/task")
+        XCTAssertEqual(cached.branch_name, "task-branch")
+    }
 }
 
 /// Answers the list stream with the product list, and closes it; a conversation

@@ -13,3 +13,7 @@ The single tall row of all that is below the reply drives the estimate.
 Open: why the hosted test window behaves so while the app does not. Making the window key changed nothing. Two app-side fixes were tried and left out:
 - Moving what is below the reply out of the lazy stack drew rows, but let a growing reply move a reader inside the queue.
 - A `scrollTo("bottom")` on appear did not help.
+
+## Resolution (2026-12-11)
+
+The transcript no longer lays its rows out in a lazy stack (ADR-370): rows are cells of a collection view, so no content estimate can put the viewport where no row lies. `testReadingTheQueueBelowTheReplyIsNotMoved` queues its 40 messages before the transcript is shown again, with the workaround comment removed, and passes as the process's first test (3 of 3 runs).

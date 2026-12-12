@@ -69,3 +69,16 @@ Each leaf owns its lifecycle cases: running, completed, failed, malformed, empty
 
 - The result shapes of the tmux, terminal, browser_profile and coordinator tools are named from their source files, not read in full. Each leaf task says to check its shape before reusing a parser.
 - The surface column was read from the registry functions, not from a run.
+
+## Resolution (2026-12-11)
+
+The umbrella's acceptance is met: every shipped tool is catalogued above, each family has a numbered leaf, and the generic fallback stays conspicuous for unknown tools (42036, with the routing test). Done leaves: 42037 patch, 42028 images, 42025 read_file, 42031 sub-agents, 42026 terminal, 42036 fallback.
+
+Remaining leaves, each a ready task of its own:
+- 42027 ios-tool-040-search-family
+- 42029 ios-tool-060-browser-actions
+- 42030 ios-tool-070-browser-profile
+- 42032 ios-tool-090-questions
+- 42033 ios-tool-100-present-svg
+- 42034 ios-tool-110-planning
+- 42035 ios-tool-120-coordinator-family
