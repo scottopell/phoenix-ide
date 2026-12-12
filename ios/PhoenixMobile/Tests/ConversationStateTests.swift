@@ -187,6 +187,28 @@ final class ConversationStateTests: XCTestCase {
             .creationFailed(message: "worktree setup failed"))
     }
 
+    func testTerminalAndContinuationFailureStatesAreTyped() {
+        XCTAssertEqual(
+            parse(#"{"type":"creation_cancelled","job_id":"job","prompt":"Fix login"}"#),
+            .creationCancelled(prompt: "Fix login"))
+        XCTAssertEqual(parse(#"{"type":"creation_cancelled","job_id":"job"}"#), .creationCancelled(prompt: nil))
+        XCTAssertEqual(parse(#"{"type":"completed","result":"done"}"#), .completed)
+        XCTAssertEqual(
+            parse(#"{"type":"failed","error":"tool crashed","error_kind":"sub_agent_error"}"#),
+            .failed(message: "tool crashed"))
+        let failure = #"{"type":"recoverable_continuation_failure","failure":{"request":{"operation_id":"op","rejected_tool_calls":[],"attempt":2},"error_kind":"server_error","message":"summary failed"}}"#
+        XCTAssertEqual(parse(failure), .recoverableContinuationFailure(message: "summary failed", capacityConflict: false))
+        let conflict = #"{"type":"recoverable_continuation_failure","failure":{"request":{"operation_id":"op","rejected_tool_calls":[],"attempt":1},"error_kind":"context_capacity_conflict","message":"cannot fit"}}"#
+        XCTAssertEqual(parse(conflict), .recoverableContinuationFailure(message: "cannot fit", capacityConflict: true))
+        XCTAssertEqual(
+            parse(#"{"type":"recoverable_continuation_failure"}"#), .other(type: "recoverable_continuation_failure"))
+        for state in [ConversationState.creationCancelled(prompt: nil), .completed, .failed(message: "x"),
+                      .recoverableContinuationFailure(message: "x", capacityConflict: false)] {
+            XCTAssertFalse(state.acceptsChatMessage, "\(state)")
+            XCTAssertFalse(state.isCancellable, "\(state)")
+        }
+    }
+
     func testCancellingVariantsRemainStructurallyDistinct() {
         XCTAssertEqual(parse("{\"type\":\"cancelling\"}"), .cancelling)
         XCTAssertEqual(

@@ -105,6 +105,21 @@ enum StateDetail: Equatable {
             return .card(.error(message, dismissible: true))
         case .creationFailed(let message):
             return .card(.error(message, dismissible: false))
+        case .creationCancelled(let prompt):
+            return .card(.needsAction(
+                icon: "xmark.circle",
+                title: StateCardText.creationCancelledTitle,
+                detail: prompt,
+                footnote: StateCardText.creationCancelledFootnote))
+        case .recoverableContinuationFailure(let message, let capacityConflict):
+            return .card(.needsAction(
+                icon: "arrow.triangle.2.circlepath",
+                title: StateCardText.continuationFailedTitle,
+                detail: message,
+                footnote: capacityConflict
+                    ? StateCardText.continuationConflictFootnote : StateCardText.continuationFailedFootnote))
+        case .failed(let message):
+            return .card(.error(message, dismissible: false))
         case .contextExhausted(let summary):
             return presentationMode == "done" ? .none : .card(.needsAction(
                 icon: "arrow.triangle.2.circlepath",
@@ -126,11 +141,11 @@ enum StateDetail: Equatable {
                     icon: "person.crop.circle.badge.exclamationmark",
                     title: "Action needed",
                     detail: nil,
-                    footnote: "Handle this from the web UI."))
+                    footnote: StateCardText.unknownStateFootnote))
             default:
                 return agentWorking ? status("Working…") : .none
             }
-        case .idle, .awaitingLlm, .awaitingContinuation, .terminal:
+        case .idle, .awaitingLlm, .awaitingContinuation, .terminal, .completed:
             return agentWorking ? status("Working…") : .none
         }
     }
@@ -218,6 +233,12 @@ enum SubAgentStatusText {
 /// The words the state cards add around server text.
 enum StateCardText {
     static let openConversation = "Open new conversation"
+    static let creationCancelledTitle = "Conversation creation cancelled"
+    static let creationCancelledFootnote = "Start over or discard it from the web UI."
+    static let continuationFailedTitle = "Continuation summary failed"
+    static let continuationFailedFootnote = "Retry the summary from the web UI."
+    static let continuationConflictFootnote = "Revise the handoff from the web UI."
+    static let unknownStateFootnote = "This app does not know this state yet. Handle it from the web UI."
     static let errorTitle = "Agent error"
     static let unrecognizedError = "Something went wrong. See the web UI."
     static let dismissError = "Dismiss error"
