@@ -171,6 +171,8 @@ final class ConversationSession {
     private var transcriptGeneration: Int64?
     /// Whether the server has messages before the first one here, and their load's state.
     private(set) var olderMessages = OlderMessages.none
+    /// Which loaded window an older-messages load belongs to: each snapshot starts another.
+    private var olderWindow = 0
     private var deliveryAllowed = true
     private(set) var snapshotSyncedAt: Date?
 
@@ -933,6 +935,8 @@ final class ConversationSession {
                 incoming: snap.messages,
                 coverage: snap.transcriptCoverage,
                 generationMatches: generationMatches)
+            // A load of older messages still out is of the window this replaces.
+            olderWindow += 1
             switch snap.transcriptCoverage {
             case .tail: olderMessages = OlderMessages(available: true)
             case .complete: olderMessages = .none
@@ -1532,14 +1536,20 @@ extension ConversationSession {
             return
         }
         olderMessages.status = .loading
+        let window = olderWindow
         do {
             let slice = try await api.getMessages(
                 conversationId: conversationId, before: first, limit: OlderMessages.pageSize)
+            // The window it was asked for was replaced, or no longer begins where it was
+            // asked: what came back may not adjoin it. The new window decides what is older.
+            guard window == olderWindow, messages.map(\.sequence_id).min() == first else {
+                if olderMessages.status == .loading { olderMessages.status = .ready }
+                return
+            }
             guard let merged = Self.prependingOlder(slice, to: messages, generation: transcriptGeneration)
             else {
-                // Another generation: the next snapshot replaces the transcript, and says
-                // again whether there is more.
-                olderMessages = .none
+                // Another generation: older messages may still exist, so the reader can retry.
+                olderMessages.status = .failed
                 return
             }
             messages = merged
