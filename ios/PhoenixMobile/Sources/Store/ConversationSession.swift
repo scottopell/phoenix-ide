@@ -67,6 +67,8 @@ final class ConversationSession {
     /// result message (which carries only `tool_use_id`) find its native
     /// renderer. Rebuilt on message changes, not per render.
     private(set) var toolUseIndex: [String: ToolUseRef] = [:]
+    /// How the transcript's structured questions were settled, rebuilt with the tool index.
+    private(set) var questionSettlements = QuestionSettlements.none
 
     private var lastSequenceId: Int64 = 0
     private(set) var streamingRequestId: String?
@@ -1233,6 +1235,7 @@ final class ConversationSession {
         subAgentActivity = [:]
         pendingMessagePatches.removeAll()
         toolUseIndex = [:]
+        questionSettlements = .none
         actionAttempt = nil
         connection = .idle
         snapshotPersistenceEnabled = false
@@ -1449,6 +1452,8 @@ final class ConversationSession {
 
     private func rebuildToolUseIndex() {
         toolUseIndex = Self.toolUseIndex(messages)
+        let settlements = QuestionSettlements(messages)
+        if questionSettlements != settlements { questionSettlements = settlements }
     }
 
     /// Each tool call of `messages`' agent messages, by its id: what draws its result.

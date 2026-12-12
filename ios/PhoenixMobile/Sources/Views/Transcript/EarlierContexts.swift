@@ -76,6 +76,11 @@ struct EarlierContexts: Equatable {
     var toolIndex: [String: ToolUseRef] {
         ConversationSession.toolUseIndex(shown.flatMap(\.messages))
     }
+
+    /// How the earlier contexts' questions were settled, from their own messages.
+    var questionSettlements: QuestionSettlements {
+        QuestionSettlements(shown.flatMap(\.messages))
+    }
 }
 
 /// The row that loads the next earlier context.

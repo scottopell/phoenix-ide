@@ -261,7 +261,7 @@ struct AgentMessageView: View {
             if let markdown { proseView(markdown) }
         case "tool_use":
             if !(hidesToolCalls && block["name"]?.stringValue != "think") {
-                ToolUseBlockView(block: block)  // dispatches to native renderers
+                ToolUseBlockView(block: block, messageID: messageID)  // dispatches to native renderers
             }
         case "thinking", "redacted_thinking":
             // Deliberately suppressed: interleaved reasoning is rendered via

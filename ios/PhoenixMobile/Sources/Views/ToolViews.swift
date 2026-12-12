@@ -24,6 +24,10 @@ enum ToolRenderer: Equatable, CaseIterable {
     case images
     case patch
     case readFile
+    case askUserQuestion
+    case postUserQuestion
+    case answerConversationQuestion
+    case questionTool
     case spawnAgents
     case continueSubagent
     case submit
@@ -39,9 +43,9 @@ enum ToolRenderer: Equatable, CaseIterable {
     /// Each tool the server installs, one line per tool, sorted by name. A tool not
     /// listed (an MCP tool, or one newer than this app) is drawn as `.generic`.
     static let table: KeyValuePairs<String, ToolRenderer> = [
-        "answer_conversation_question": .plain,
+        "answer_conversation_question": .answerConversationQuestion,
         "apply_goal": .plain,
-        "ask_user_question": .plain,
+        "ask_user_question": .askUserQuestion,
         "bash": .bash,
         "browser_clear_console_logs": .plain,
         "browser_click": .plain,
@@ -63,10 +67,10 @@ enum ToolRenderer: Equatable, CaseIterable {
         "external_skill": .plain,
         "inspect_task_proposal": .plain,
         "keyword_search": .plain,
-        "list_user_questions": .plain,
+        "list_user_questions": .questionTool,
         "list_watched_conversations": .plain,
         "patch": .patch,
-        "post_user_question": .plain,
+        "post_user_question": .postUserQuestion,
         "prepare_goal": .plain,
         "present_svg": .plain,
         "previous_transcripts": .plain,
@@ -102,7 +106,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "tracking": .plain,
         "unwatch_conversation": .plain,
         "watch_conversation": .plain,
-        "withdraw_user_question": .plain,
+        "withdraw_user_question": .questionTool,
         "work_scope_load": .plain,
     ]
 
@@ -116,6 +120,8 @@ enum ToolRenderer: Equatable, CaseIterable {
 /// Dispatch for one tool_use block inside an agent message.
 struct ToolUseBlockView: View {
     let block: JSONValue
+    /// The message the call is in; nil where it is drawn apart from its transcript.
+    var messageID: String?
 
     static func drawing(_ block: JSONValue) -> ToolDrawing<ToolCallCard> {
         switch ToolCallCard(block) {
@@ -131,7 +137,7 @@ struct ToolUseBlockView: View {
             GenericToolUseCard(block: block, unknown: ToolIdentity.unknown(block["name"]?.stringValue))
                 .rowScope("use:\(block["id"]?.stringValue ?? "")")
         case .own(let card, let raw):
-            ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
+            ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block, messageID: messageID) }
                 .rowScope("use:\(block["id"]?.stringValue ?? "")")
         }
     }
@@ -147,6 +153,8 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case question(posted: Bool)
+    case answerQuestion
     case generic
 
     init(_ block: JSONValue) {
@@ -160,7 +168,10 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
-        case .images, .readFile, .terminalCommands, .plain, .generic: self = .generic
+        case .askUserQuestion: self = .question(posted: false)
+        case .postUserQuestion: self = .question(posted: true)
+        case .answerConversationQuestion: self = .answerQuestion
+        case .images, .readFile, .terminalCommands, .questionTool, .plain, .generic: self = .generic
         }
     }
 }
@@ -169,6 +180,7 @@ enum ToolCallCard {
 private struct NativeToolCall: View {
     let card: ToolCallCard
     let block: JSONValue
+    let messageID: String?
 
     var body: some View {
         switch card {
@@ -180,6 +192,8 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .question(let posted): QuestionUseCard(block: block, messageID: messageID, posted: posted)
+        case .answerQuestion: AnswerQuestionUseCard(block: block)
         case .generic: GenericToolUseCard(block: block)
         }
     }
@@ -228,6 +242,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case questionTool(QuestionToolResult)
     case generic
     case hidden
 
@@ -291,7 +306,14 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
-        case .plain, .generic:
+        case .postUserQuestion, .answerConversationQuestion, .questionTool:
+            // A refusal, and output not shaped as the tool's, is shown as it is.
+            if !isError, let name = toolUse?.name, let result = QuestionToolResult(toolName: name, text: text) {
+                self = .questionTool(result)
+            } else {
+                self = .generic
+            }
+        case .askUserQuestion, .plain, .generic:
             self = .generic
         }
     }
@@ -313,6 +335,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .questionTool(let result): QuestionToolResultCard(result: result)
         case .generic, .hidden: EmptyView()
         }
     }

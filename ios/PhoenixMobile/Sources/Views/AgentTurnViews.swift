@@ -36,7 +36,7 @@ private struct AgentTurnContent: View {
             }
             if let selection, let call = turn.calls.first(where: { $0.id == selection }) {
                 VStack(alignment: .leading, spacing: 6) {
-                    ToolUseBlockView(block: call.block)
+                    ToolUseBlockView(block: call.block, messageID: turn.agent.message_id)
                     if let result = turn.results[call.id] {
                         ToolResultMessageView(content: result.content, toolUse: toolIndex[call.id], displayData: result.display_data)
                     }

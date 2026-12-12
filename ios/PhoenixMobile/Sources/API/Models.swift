@@ -693,6 +693,10 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
 
     // nil is a cached pre-provenance message, never evidence of a user API send.
     var origin: InputOrigin? = nil
+    /// The blocking question this message answered or dismissed (REQ-AUQ-014).
+    // owned: messages cached before the app read it have none; their asks show as waiting
+    // until the transcript is fetched again.
+    var question_resolution: QuestionResolution? = nil
 
     var id: String { message_id }
     var inputOrigin: InputOrigin { origin ?? .unknownHistorical }
@@ -700,6 +704,12 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var createdAtDate: Date? {
         created_at.flatMap { ServerTimestamp.parse($0) }
     }
+}
+
+struct QuestionResolution: Codable, Equatable, Sendable {
+    var ask_message_id: String
+    /// "answered" or "dismissed".
+    var outcome: String
 }
 
 struct ImagePayload: Codable, Equatable, Sendable {

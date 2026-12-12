@@ -37,6 +37,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var earlier = EarlierContexts.none
     /// The earlier contexts' own tool calls, which draw their results.
     private var earlierToolIndex: [String: ToolUseRef] = [:]
+    private var earlierQuestionSettlements = QuestionSettlements.none
     private var loadEarlier: () -> Void = {}
     private var rows: [TranscriptRow] = []
     /// The reply as it streams, observed by its one cell.
@@ -168,7 +169,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let earlierChanged = earlier != self.earlier
         self.earlier = earlier
         if earlierChanged { earlierToolIndex = earlier.toolIndex }
-        context.take(environment, toolIndex: toolIndex)
+        if earlierChanged { earlierQuestionSettlements = earlier.questionSettlements }
+        context.take(
+            environment, toolIndex: toolIndex,
+            questionSettlements: environment.questionSettlements.merging(earlierQuestionSettlements))
         // While a reply streams, a message that arrived after it started is drawn below
         // it, so that nothing is inserted above a reader inside it (REQ-IOS-028).
         let split = ConversationTranscriptView.rows(list, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
@@ -602,6 +606,7 @@ struct TranscriptRowEnvironment {
     let annotationMarks: [MarkdownAnnotationMark]
     let emphasized: Set<Int>
     let sourceServerURL: String
+    let questionSettlements: QuestionSettlements
     let model: AppModel?
 
     init(values: EnvironmentValues, model: AppModel?) {
@@ -609,6 +614,7 @@ struct TranscriptRowEnvironment {
         annotationMarks = values.markdownAnnotationMarks
         emphasized = values.markdownEmphasized
         sourceServerURL = values.sourceServerURL
+        questionSettlements = values.questionSettlements
         self.model = model
     }
 }
@@ -617,6 +623,7 @@ struct TranscriptRowEnvironment {
 @MainActor @Observable
 final class TranscriptRowContext {
     private(set) var toolIndex: [String: ToolUseRef] = [:]
+    private(set) var questionSettlements = QuestionSettlements.none
     private(set) var annotationMarks: [MarkdownAnnotationMark] = []
     private(set) var emphasized: Set<Int> = []
     private(set) var sourceServerURL = ""
@@ -628,8 +635,12 @@ final class TranscriptRowContext {
     @ObservationIgnored let jumpTargets = MarkdownJumpTargets()
     @ObservationIgnored private var addNote: ((MarkdownSelection) -> Void)?
 
-    func take(_ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef]) {
+    func take(
+        _ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef],
+        questionSettlements: QuestionSettlements = .none
+    ) {
         if self.toolIndex != toolIndex { self.toolIndex = toolIndex }
+        if self.questionSettlements != questionSettlements { self.questionSettlements = questionSettlements }
         if annotationMarks != values.annotationMarks { annotationMarks = values.annotationMarks }
         if emphasized != values.emphasized { emphasized = values.emphasized }
         if sourceServerURL != values.sourceServerURL { sourceServerURL = values.sourceServerURL }
@@ -656,6 +667,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)
             .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(\.questionSettlements, context.questionSettlements)
             .environment(context.model)
             .environment(context.rowState)
     }
@@ -670,6 +682,7 @@ private struct ReadOnlyRow<Content: View>: View {
     var body: some View {
         content(context)
             .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(\.questionSettlements, context.questionSettlements)
             .environment(context.model)
             .environment(context.rowState)
     }

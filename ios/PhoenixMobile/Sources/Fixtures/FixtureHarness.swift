@@ -94,6 +94,7 @@ struct FixtureScenario: Identifiable {
         case notes
         case patch
         case readFile = "read-file"
+        case questions
         case images
         case subAgents = "subagents"
         case terminal
@@ -143,6 +144,7 @@ struct FixtureScenario: Identifiable {
         .errorScenario,
         .patchScenario,
         .readFileScenario,
+        .questionsScenario,
         .imagesScenario,
         .subAgentsScenario,
         .terminalScenario,
@@ -685,6 +687,7 @@ struct FixtureConversationScreen: View {
             toolIndex: screen.toolIndex,
             streamingText: screen.streamingText,
             outboxSession: nil)
+            .environment(\.questionSettlements, QuestionSettlements(screen.messages))
             .frame(height: 320)
             .accessibilityIdentifier(
                 screen.messages.isEmpty && screen.streamingText.isEmpty
