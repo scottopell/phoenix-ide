@@ -8,3 +8,5 @@ What the log and code establish:
 Not reproduced: the class 10 of 10 and the full unit suite 3 of 3 on an iPhone 17 Pro simulator at main (with a probe printing the connection state on failure; it never failed).
 
 Done: the deadline of `PhoenixAPI.openBytes` can no longer be held (`Deadline.race`), and every live wait in `ForegroundReconnectTests` now reports the stream state (connection, snapshot received, last sequence) on failure. Still open: whether this failure was (a) or (b); the next occurrence's message says which.
+
+Blocked (2026-12-11): on the next failure of this test, whose message now carries the stream state that tells (a) from (b). Nothing to do until it fails again.
