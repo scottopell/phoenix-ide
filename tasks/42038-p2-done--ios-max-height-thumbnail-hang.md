@@ -22,3 +22,18 @@ Unknown. A guess to test: a thumbnail whose height changes when its image decode
 - The mechanism is known: a minimal reproduction, or a trace naming the views in the loop.
 - Every image thumbnail on iOS sizes in a way that cannot enter the loop; the user-message strip is checked on SE.
 - The fixed height in `ImageResultCard` is kept or replaced on purpose.
+
+## Resolution (2026-12-11, iPhone SE (3rd generation) simulator, iOS 26.5)
+
+Not reproduced. A local probe put `ImageResultCard`'s thumbnails back to
+`.frame(maxHeight: 220)` and ran `testImageResultsCaptureEachAppearance`, which drags the
+images fixture to its end and past it in light and dark:
+
+- on main 2417c6bbd (the collection transcript): 2 of 2 runs passed, no hang;
+- on e7307c29e, the commit before #1487, where the fixture still drew the lazy stack:
+  2 of 2 runs passed, no hang.
+
+So the loop is not reproducible today with either container, and its mechanism stays
+unknown. The fixed height in `ImageResultCard` is kept on purpose: a thumbnail has one
+height whether its image has decoded or not, so the card does not change size when the
+image arrives. The user-message strip was not checked on SE.
