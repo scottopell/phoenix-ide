@@ -693,12 +693,39 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
 
     // nil is a cached pre-provenance message, never evidence of a user API send.
     var origin: InputOrigin? = nil
+    /// The blocking question this message answered or dismissed (REQ-AUQ-014).
+    // owned: messages cached before the app read it have none; their asks show as waiting
+    // until the transcript is fetched again.
+    var question_resolution: QuestionResolution? = nil
 
     var id: String { message_id }
     var inputOrigin: InputOrigin { origin ?? .unknownHistorical }
 
     var createdAtDate: Date? {
         created_at.flatMap { ServerTimestamp.parse($0) }
+    }
+}
+
+struct QuestionResolution: Codable, Equatable, Sendable {
+    enum Outcome: String, Codable, Equatable, Sendable {
+        case answered
+        case dismissed
+    }
+
+    var ask_message_id: String
+    /// Nil for an outcome this app does not know: the ask is then not taken as settled,
+    /// and the message itself still decodes.
+    var outcome: Outcome?
+
+    init(ask_message_id: String, outcome: Outcome?) {
+        self.ask_message_id = ask_message_id
+        self.outcome = outcome
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        ask_message_id = try container.decode(String.self, forKey: .ask_message_id)
+        outcome = Outcome(rawValue: try container.decode(String.self, forKey: .outcome))
     }
 }
 
