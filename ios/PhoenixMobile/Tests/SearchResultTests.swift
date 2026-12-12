@@ -91,7 +91,13 @@ final class SearchResultTests: XCTestCase {
     func testACardDrawsNoMoreThanItsTotal() {
         let rows = (1...100).map { SearchRow.line(number: $0, text: String(repeating: "y", count: 1_000)) }
         let kept = SearchResultCard.budgeted(rows)
-        XCTAssertEqual(kept.count, SearchResultCard.cardCharacters / (SearchResultCard.shownCharacters + 1))
+        XCTAssertEqual(
+            kept.count,
+            SearchResultCard.cardCharacters / (SearchResultCard.rowOverhead + SearchResultCard.shownCharacters + 1))
+        let empty = [SearchRow.heading("a")] + (1...100_000).map { SearchRow.line(number: $0, text: "") }
+        XCTAssertLessThanOrEqual(
+            SearchResultCard.budgeted(empty).count, SearchResultCard.cardCharacters / SearchResultCard.rowOverhead,
+            "empty lines still cost their row")
         XCTAssertEqual(SearchResultCard.budgeted([.line(number: 1, text: "a")]).count, 1)
     }
 

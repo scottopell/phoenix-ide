@@ -340,6 +340,8 @@ struct SearchResultCard: View {
     static let shownCharacters = 300
     /// What a card draws in all: as the generic card's bound.
     static let cardCharacters = 8_000
+    /// What a row costs besides its text: its line number, its spacing.
+    static let rowOverhead = 16
 
     static func shown(_ text: String) -> String {
         // `prefix` reads only what it keeps: a megabyte line is not walked to be counted.
@@ -352,10 +354,11 @@ struct SearchResultCard: View {
         var left = cardCharacters
         var kept: [SearchRow] = []
         for row in rows {
+            // A row costs its text and what it draws besides: an empty line is not free.
             let cost: Int
             switch row {
             case .heading(let text), .line(_, let text), .text(let text), .code(let text):
-                cost = min(text.utf16.count, shownCharacters + 1)
+                cost = rowOverhead + min(text.utf16.count, shownCharacters + 1)
             }
             guard left - cost >= 0 || kept.isEmpty else { break }
             left -= cost
