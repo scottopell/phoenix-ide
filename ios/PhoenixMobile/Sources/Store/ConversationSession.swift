@@ -746,11 +746,12 @@ final class ConversationSession {
                 case .provideTaskFeedback(let feedback):
                     try await api.sendTaskFeedback(
                         conversationId: conversationId, annotations: feedback.text)
-                case .respondToQuestions(let requestId, let answers):
+                case .respondToQuestions(let requestId, let answers, let notes):
                     try await api.respondToQuestion(
                         conversationId: conversationId,
                         requestId: requestId,
-                        answers: answers)
+                        answers: answers,
+                        notes: notes)
                 case .dismissQuestion(let requestId):
                     try await api.dismissQuestion(
                         conversationId: conversationId,

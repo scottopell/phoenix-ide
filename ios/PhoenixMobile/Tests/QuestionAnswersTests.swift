@@ -92,4 +92,15 @@ final class QuestionAnswersTests: XCTestCase {
                 selections: ["Which db?": ["mysql"]],
                 otherTexts: [:]))
     }
+
+    /// 42006: the notes sent are each asked question's, trimmed; blank ones are left out.
+    func testNotesAreTrimmedAndBlankOnesLeftOut() {
+        let questions = [
+            UserQuestion(question: "Which?", header: "A", options: [], multiSelect: false),
+            UserQuestion(question: "Why?", header: "B", options: [], multiSelect: false),
+        ]
+        XCTAssertEqual(
+            QuestionAnswers.notes(questions: questions, notes: ["Which?": "  only on main  ", "Why?": " \n", "Gone?": "x"]),
+            ["Which?": "only on main"])
+    }
 }

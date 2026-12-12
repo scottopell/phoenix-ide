@@ -564,7 +564,7 @@ extension FixtureBoundedCardScreen {
         case .awaitingUserResponse(let questions, _):
             QuestionCardBody(
                 questions: questions, isOnline: true, acceptsActions: true, busy: false,
-                onAnswer: { _ in }, onDismiss: {})
+                onAnswer: { _, _ in }, onDismiss: {})
         case .awaitingTaskApproval(let title, let priority, let plan):
             TaskApprovalCardBody(
                 title: title, priority: priority, plan: plan, isOnline: true,

@@ -19,7 +19,7 @@ struct QuestionCard: View {
             acceptsActions: session.acceptsConversationActions,
             busy: session.actionInFlight != nil,
             onAnswer: {
-                session.perform(.respondToQuestions(requestId: requestId, answers: $0))
+                session.perform(.respondToQuestions(requestId: requestId, answers: $0, notes: $1))
             },
             onDismiss: { session.perform(.dismissQuestion(requestId: requestId)) })
     }
@@ -30,7 +30,8 @@ struct QuestionCardBody: View {
     let isOnline: Bool
     let acceptsActions: Bool
     let busy: Bool
-    let onAnswer: ([String: String]) -> Void
+    /// The answers, and the notes on them, by question text.
+    let onAnswer: ([String: String], [String: String]) -> Void
     let onDismiss: () -> Void
 
     /// Selected option labels per question text. Single-select questions
@@ -40,8 +41,13 @@ struct QuestionCardBody: View {
     @State private var otherTexts: [String: String] = [:]
     /// Question texts whose "Other" field is revealed.
     @State private var otherRevealed: Set<String> = []
+    /// The user's note on each answer, by question text.
+    @State private var notes: [String: String] = [:]
+    /// Question texts whose note field is shown.
+    @State private var notesRevealed: Set<String> = []
     @State private var confirmDismiss = false
     @FocusState private var focusedOther: String?
+    @FocusState private var focusedNote: String?
     @Environment(\.revealInStateCard) private var reveal
 
     private var actionable: Bool { isOnline && acceptsActions && !busy }
@@ -78,7 +84,7 @@ struct QuestionCardBody: View {
 
                 Button(StateCardText.sendAnswers) {
                     if let answers = encodedAnswers {
-                        onAnswer(answers)
+                        onAnswer(answers, QuestionAnswers.notes(questions: questions, notes: notes))
                         // Selections deliberately kept: on success the state
                         // change unmounts this card; on failure the user's
                         // choices must survive for retry.
@@ -185,8 +191,43 @@ struct QuestionCardBody: View {
                         reveal(focused.map { AnyHashable("other:" + $0) })
                     }
             }
+            noteField(question)
         }
         .padding(.vertical, 2)
+    }
+
+    /// A note on this answer for the agent, shown on request, as the web's question
+    /// panel offers it.
+    @ViewBuilder
+    private func noteField(_ question: UserQuestion) -> some View {
+        if notesRevealed.contains(question.question) {
+            TextField(
+                StateCardText.notePrompt,
+                text: Binding(
+                    get: { notes[question.question] ?? "" },
+                    set: { notes[question.question] = $0 }),
+                axis: .vertical)
+                .lineLimit(1...4)
+                .textFieldStyle(.roundedBorder)
+                .font(.callout)
+                .accessibilityIdentifier("state.questionNote")
+                .id("note:" + question.question)
+                .focused($focusedNote, equals: question.question)
+                .onChange(of: focusedNote) { _, focused in
+                    reveal(focused.map { AnyHashable("note:" + $0) })
+                }
+        } else {
+            Button {
+                notesRevealed.insert(question.question)
+                focusedNote = question.question
+            } label: {
+                Label(StateCardText.addNote, systemImage: "note.text.badge.plus")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .frame(minHeight: 44)
+            .accessibilityIdentifier("state.questionAddNote")
+        }
     }
 
     private func optionRow(question: UserQuestion, option: UserQuestion.Option) -> some View {
