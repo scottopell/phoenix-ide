@@ -81,6 +81,9 @@ struct CoordinatorUseCard: View {
                 .foregroundStyle(.secondary)
             Text(name)
                 .font(.caption.monospaced().bold())
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(1)
             if !summary.isEmpty {
                 Text(summary)
                     .font(.caption)
