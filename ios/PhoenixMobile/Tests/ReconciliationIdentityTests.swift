@@ -392,6 +392,30 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(Outbox.storedContents(conversationId: "A"), .empty)
         assertKept(model, row: "B", product: "product-B")
     }
+
+    /// REQ-IOS-026: a conversation deleted after the list forgot it is found by its row's
+    /// draft relation, and every draft placed in it goes.
+    @MainActor
+    func testADeletionTheListForgotIsFoundByTheDraftsRelation() async throws {
+        let model = makeModel()
+        for row in ["A", "B"] {
+            let draft = ComposerDraft.shared(rowId: row)
+            draft.text = "draft of \(row)"
+            draft.supply(DraftRelation(product_conversation_id: "product-P", source: .list))
+            await draft.saveNow()
+        }
+        let kept = ComposerDraft.shared(rowId: "C")
+        kept.text = "another conversation's"
+        kept.supply(DraftRelation(product_conversation_id: "product-Q", source: .list))
+        await kept.saveNow()
+        model.handleHardDeletedForTesting("A", aggregateIdentity: nil)
+        for _ in 0..<80 where ComposerDraft.pendingRemovalsForTesting.isEmpty == false {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertTrue(ComposerDraft.shared(rowId: "B").stored.isEmpty, "the other row's draft went too")
+        XCTAssertEqual(ComposerDraft.shared(rowId: "C").text, "another conversation's")
+    }
 }
 
 /// Answers the list stream with the product list, and closes it; a conversation

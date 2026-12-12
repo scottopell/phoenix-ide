@@ -32,7 +32,6 @@ struct NeedsActionStateCard: View {
             if let detail {
                 Text(detail)
                     .font(.callout)
-                    .lineLimit(3)
             }
             Text(footnote)
                 .font(.caption2)
@@ -64,7 +63,6 @@ struct ErrorStateCard: View {
                 .foregroundStyle(.red)
             Text(message)
                 .font(.callout)
-                .lineLimit(4)
             if dismissible {
                 HStack {
                     Spacer()

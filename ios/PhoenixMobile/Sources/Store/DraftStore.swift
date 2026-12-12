@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Observation
 
 /// Where an annotation points in a message (REQ-IOS-025).
@@ -143,6 +144,9 @@ final class ComposerDraft {
     static func retireAll() {
         for draft in live.values { draft.retire() }
         live = [:]
+        // Every draft file goes with the rest of local data.
+        pendingRemovals = []
+        deleted = []
         supplied = [:]
         standIns = []
     }
@@ -157,12 +161,26 @@ final class ComposerDraft {
         pendingSave = nil
     }
 
+    /// Retired, and empty: what a permanently deleted row's draft holds.
+    private func fence() {
+        retire()
+        stored = StoredDraft()
+    }
+
+    /// Rows permanently deleted in this process: their drafts stay fenced, whoever asks.
+    private static var deleted: Set<String> = []
+
     static func shared(rowId: String) -> ComposerDraft {
         // By store as well as row: tests point the store at a fresh folder.
         let key = DiskStore.baseDirectory.path + "\n" + rowId
         if let draft = live[key] { return draft }
         let draft = ComposerDraft(rowId: rowId)
         live[key] = draft
+        // A permanently deleted row's draft is empty and never writes (RowDeletionFencesDraft).
+        if deleted.contains(key) || pendingRemovals.contains(rowId) {
+            draft.fence()
+            return draft
+        }
         // A draft starts with the relation already known for its row (ios_draft.allium):
         // the newest a response supplied in this process, else the list's. Not a change to
         // which drafts belong where: the row had no draft until now.
@@ -253,6 +271,95 @@ final class ComposerDraft {
             if onlyWhereMissing, draft.stored.relation != nil { continue }
             draft.supply(DraftRelation(product_conversation_id: identity, source: source))
         }
+    }
+
+    /// Permanent deletion (REQ-IOS-026): the drafts of `rowIds`, and every draft the server
+    /// placed in `productConversationId`, stop writing and their files are removed. A later
+    /// save of such a draft writes nothing. True when every removal was written.
+    static func removeDeleted(rowIds: Set<String>, productConversationId: String?) async -> Bool {
+        fenceDeleted(rowIds: rowIds, productConversationId: productConversationId)
+        return await removeFenced()
+    }
+
+    /// The first step of permanent deletion, before anything else of the conversation is
+    /// removed: the rows are recorded for removal, kept across a relaunch, and their
+    /// drafts fenced, so no draft of them writes again.
+    static func fenceDeleted(rowIds: Set<String>, productConversationId: String?) {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        var rows = rowIds
+        if let productConversationId {
+            for row in Set(stored + live.values.map(\.rowId))
+            where shared(rowId: row).relation?.product_conversation_id == productConversationId {
+                rows.insert(row)
+            }
+        }
+        pendingRemovals.formUnion(rows)
+        for row in rows {
+            let key = DiskStore.baseDirectory.path + "\n" + row
+            deleted.insert(key)
+            supplied[key] = nil
+            shared(rowId: row).fence()
+        }
+    }
+
+    /// Removes the files of the rows recorded for removal; a failure keeps the record.
+    static func removeFenced() async -> Bool {
+        var removed = true
+        for row in pendingRemovals.sorted() {
+            let draft = shared(rowId: row)
+            // An unreadable or newer file is never written by its stand-in, but deletion
+            // removes it: the conversation is gone.
+            let receipt = await draft.writes.run { [writer = draft.writer] in
+                await writer.removeReceipt(revision: writer.reserveRevision())
+            }
+            if receipt == .failed {
+                removed = false
+                logger.error("a deleted conversation's draft could not be removed; tried again at launch")
+            } else {
+                pendingRemovals.remove(row)
+            }
+        }
+        return removed
+    }
+
+    /// At launch: the removals that failed before are tried again.
+    @discardableResult
+    static func retryPendingRemovals() async -> Bool {
+        guard !pendingRemovals.isEmpty else { return true }
+        return await removeFenced()
+    }
+
+    private static let logger = Logger(subsystem: Bundle.main.bundleIdentifier ?? "PhoenixMobile", category: "drafts")
+
+    /// Rows of permanently deleted conversations whose draft file could not be removed.
+    /// Kept in user defaults, apart from the draft files, so that a store that cannot be
+    /// written still records them; one list per store.
+    private static var pendingRemovals: Set<String> {
+        get { Set(UserDefaults.standard.stringArray(forKey: pendingRemovalsKey) ?? []) }
+        set {
+            if newValue.isEmpty {
+                UserDefaults.standard.removeObject(forKey: pendingRemovalsKey)
+            } else {
+                UserDefaults.standard.set(newValue.sorted(), forKey: pendingRemovalsKey)
+            }
+        }
+    }
+
+    private static var pendingRemovalsKey: String { "phoenix.pendingDraftRemovals\n" + DiskStore.baseDirectory.path }
+
+    #if DEBUG
+    static var pendingRemovalsForTesting: Set<String> { pendingRemovals }
+    #endif
+
+    /// The drafts that hold anything not sent, stored or open, and those whose file this
+    /// app cannot read: what clearing local data would lose.
+    static func unsent() -> (drafts: Int, unreadable: Int) {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        // A deleted row's draft is gone, whatever it was given since.
+        let drafts = Set(stored + live.values.map(\.rowId)).map { shared(rowId: $0) }.filter { !$0.retired }
+        return (drafts.filter { !$0.stored.isEmpty }.count, drafts.filter { $0.durability == .standIn }.count)
     }
 
     /// Rows whose stored or open draft has content, no server relation and no Coordinator
@@ -541,7 +648,10 @@ final class ComposerDraft {
     func standInForTesting() { Self.standIns.insert(rowId) }
     static func forgetStandInsForTesting() { standIns = [] }
     /// A relaunch, for tests: every row's draft is loaded again.
-    static func forgetLiveDraftsForTesting() { live = [:] }
+    static func forgetLiveDraftsForTesting() {
+        live = [:]
+        deleted = []
+    }
 }
 
 /// Which drafts belong to which ProductConversation, or what a queue holds, changed: a

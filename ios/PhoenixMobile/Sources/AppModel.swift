@@ -362,6 +362,8 @@ final class AppModel {
             self?.restartAggregateEventStreamAfterConnectivityRestore()
         }
         notificationRouter.model = self
+        // Drafts of deleted conversations whose removal failed are removed now.
+        Task { await ComposerDraft.retryPendingRemovals() }
         UNUserNotificationCenter.current().delegate = notificationRouter
         ComposerDraft.knownRelation = { [weak self] rowId in
             self?.listStore.serverAggregateId(forTranscriptRowId: rowId)
@@ -461,7 +463,13 @@ final class AppModel {
             existing.projecting(conversation))
     }
 
-    private func handleHardDeleted(_ conversationId: String, aggregateIdentity: String?) {
+    private func handleHardDeleted(_ conversationId: String, aggregateIdentity listIdentity: String?) {
+        // A list refresh may have forgotten the conversation: its draft's relation still names it.
+        let aggregateIdentity = listIdentity ?? ComposerDraft.shared(rowId: conversationId).relation?.product_conversation_id
+        // The rows' drafts go with the conversation: resolved before the list forgets it.
+        let rows = Set([conversationId] + (aggregateIdentity.map { listStore.transcriptRowIds(forAggregateId: $0) } ?? []))
+        ComposerDraft.fenceDeleted(rowIds: rows, productConversationId: aggregateIdentity)
+        Task { _ = await ComposerDraft.removeFenced() }
         let notificationId: String
         if let aggregateIdentity {
             listStore.remove(aggregateId: aggregateIdentity)
@@ -1228,6 +1236,11 @@ final class AppModel {
             lastActionError = "This conversation has queued or unconfirmed messages. Retry or discard them before closing."
             return false
         }
+        // A send being handed from a draft to its queue is a queued message too.
+        guard !transcriptIds.contains(where: { ComposerDraft.shared(rowId: $0).submission != nil }) else {
+            lastActionError = "A message is still being queued. Wait for it to finish before closing."
+            return false
+        }
         for transcriptId in transcriptIds {
             if let session = sessions[transcriptId] {
                 _ = await session.outbox.flushPersistence()
@@ -1601,6 +1614,10 @@ final class AppModel {
         deletedProductHistoryIds.insert(productConversationId)
         deletedProductHistoryIds.formUnion(allTranscriptIds)
         tombstonesInstalled?()
+        // The drafts first: recorded for removal and removed before the history and the
+        // conversation that would find them again are.
+        _ = await ComposerDraft.removeDeleted(rowIds: allTranscriptIds, productConversationId: productConversationId)
+        guard apiGeneration == startedGeneration else { return false }
 
         _ = productHistoryGenerations.begin(productConversationId: productConversationId)
         let historyWriter = ProductHistorySnapshotStore.writer(
@@ -1659,6 +1676,10 @@ final class AppModel {
     }
 
     var apiGenerationForTesting: Int { apiGeneration }
+
+    func handleHardDeletedForTesting(_ conversationId: String, aggregateIdentity: String?) {
+        handleHardDeleted(conversationId, aggregateIdentity: aggregateIdentity)
+    }
 
     func prepareAggregateReconciliationForTesting() -> UUID {
         cancelAggregateReconciliation()

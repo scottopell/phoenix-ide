@@ -120,6 +120,34 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         check(collection, "inside SwiftUI")
     }
 
+    /// Task 43012: the earlier contexts' rows speak as VoiceOver reads them: the load row
+    /// as a button naming the context it loads, each boundary as a heading with its number
+    /// and title.
+    func testEarlierContextRowsSpeakTheirNumbersAsHeadings() throws {
+        func segment(_ ordinal: Int, _ row: String) -> ProductConversationSegment {
+            ProductConversationSegment(
+                segment_ordinal: Int64(ordinal), transcript_row_id: row, slug: row, title: "Title \(row)",
+                messages: [Self.message(100 + ordinal)], handoff: nil)
+        }
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        controller.update(
+            messages: (0..<2).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil),
+            earlier: EarlierContexts(
+                segments: [segment(0, "first"), segment(1, "second")], exist: true, loaded: 1, currentRowId: "live"))
+        let collection = controller.collectionView!
+        collection.contentOffset.y = -collection.adjustedContentInset.top
+        func found() -> [NSObject] { elements(collection) }
+        turnMainRunLoop { found().contains { $0.accessibilityLabel == "Context 2 of 3, Title second" } }
+        let all = found()
+        let headings = all.filter { $0.accessibilityTraits.contains(.header) }.compactMap(\.accessibilityLabel)
+        XCTAssertEqual(headings, ["Context 2 of 3, Title second", "Context 3 of 3, this context"], describe(all))
+        let load = all.first { ($0.accessibilityLabel ?? "").hasPrefix("Load context") }
+        XCTAssertEqual(load?.accessibilityLabel, "Load context 1 of 3")
+        XCTAssertTrue(load?.accessibilityTraits.contains(.button) ?? false, "the load row is a button")
+    }
+
     /// A row drawn before the call it answers is in the tool index is drawn again once it
     /// is: the tool's own card, not the generic one.
     func testARowFollowsTheToolIndexItWasDrawnWith() throws {
@@ -140,6 +168,58 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         print("spoken rows: \(spoken)")
         XCTAssertTrue(spoken.contains { $0.hasPrefix("$ ") }, "terminal cards are drawn: \(spoken)")
         XCTAssertFalse(spoken.contains { $0.hasPrefix("tool result, {") }, "no terminal result is left as raw JSON: \(spoken)")
+    }
+
+    /// Task 43012: an earlier context's tool results are drawn by their own tools' cards,
+    /// from that context's calls, though the live context's tool index has none of them.
+    func testAnEarlierContextsToolResultsGetTheirCards() throws {
+        let segment = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "first", slug: nil, title: "Terminal work",
+            messages: FixtureScenario.terminalMessages, handoff: nil)
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        controller.update(
+            messages: (0..<2).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil),
+            earlier: EarlierContexts(segments: [segment], exist: true, loaded: 1, currentRowId: "live"))
+        let collection = controller.collectionView!
+        collection.contentOffset.y = -collection.adjustedContentInset.top
+        func speaks() -> [String] {
+            elements(collection).map { ($0.accessibilityLabel ?? "") + " " + ($0.accessibilityValue ?? "") }
+        }
+        turnMainRunLoop { speaks().contains { $0.hasPrefix("$ ") } }
+        let spoken = speaks()
+        XCTAssertTrue(spoken.contains { $0.hasPrefix("$ ") }, "terminal cards are drawn: \(spoken)")
+        XCTAssertFalse(spoken.contains { $0.hasPrefix("tool result, {") }, "no result is left as raw JSON: \(spoken)")
+    }
+
+    /// Compact tool activity turned on with an earlier context shown: its agent turn is
+    /// drawn again as a turn, with its tool chips, though the unit keeps its first id.
+    func testAnEarlierContextFollowsCompactToolActivity() throws {
+        let segment = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "first", slug: nil, title: "Turns",
+            messages: FixtureScenario.agentTurnMessages, handoff: nil)
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        func update(compact: Bool) {
+            controller.update(
+                messages: (0..<2).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil,
+                environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: compact,
+                earlier: EarlierContexts(segments: [segment], exist: true, loaded: 1, currentRowId: "live"))
+        }
+        func chips() -> Int {
+            let collection = controller.collectionView!
+            collection.contentOffset.y = -collection.adjustedContentInset.top
+            return elements(collection).filter {
+                ($0.value(forKey: "accessibilityIdentifier") as? String)?.hasPrefix("transcript.toolChip") == true
+                    || ($0.value(forKey: "accessibilityIdentifier") as? String) == "transcript.bashChip"
+            }.count
+        }
+        update(compact: false)
+        turnMainRunLoop(atMost: 60) { false }
+        XCTAssertEqual(chips(), 0, "not compact: each tool call is its own row")
+        update(compact: true)
+        XCTAssertTrue(turnMainRunLoop { chips() > 0 }, "compact: the turn draws its tool chips")
     }
 
     /// After the transcript is scrolled far and back, its cells are reused for other rows:

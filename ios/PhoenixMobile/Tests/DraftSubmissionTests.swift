@@ -342,4 +342,14 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertNil(entry)
         XCTAssertEqual(session.outbox.entries.count, 1, "kept in memory")
     }
+
+    /// REQ-IOS-026: a send still being handed from the draft to the queue blocks
+    /// archiving, as a queued message does.
+    func testASubmissionBlocksArchiving() async {
+        let open = bare()
+        open.draft.text = "being handed on"
+        let recorded = await open.draft.recordSubmission(localId: "l1")
+        XCTAssertEqual(recorded, .recorded)
+        XCTAssertFalse(open.beginArchiving(), "a submission is still being handed on")
+    }
 }

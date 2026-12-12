@@ -5,6 +5,8 @@ struct SettingsView: View {
     @Environment(\.dismiss) private var dismiss
 
     @State private var confirmClearCache = false
+    /// What clearing local data would lose, read when it is asked for.
+    @State private var loss = ""
     @State private var confirmSignOut = false
     @State private var confirmForgetPin = false
     /// Bumped after forgetting the pin so the static CertPinStore values
@@ -104,6 +106,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Clear offline cache", role: .destructive) {
+                        loss = SettingsView.currentLoss()
                         confirmClearCache = true
                     }
                 } header: {
@@ -111,7 +114,7 @@ struct SettingsView: View {
                 } footer: {
                     Text(
                         "Removes cached conversations and message history from this "
-                        + "device. Queued unsent messages are also removed.")
+                        + "device. Unsent drafts and queued messages are also removed.")
                 }
 
                 Section("About") {
@@ -120,6 +123,7 @@ struct SettingsView: View {
 
                 Section {
                     Button("Sign out", role: .destructive) {
+                        loss = SettingsView.currentLoss()
                         confirmSignOut = true
                     }
                 }
@@ -132,7 +136,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Clear cached data? Unsent queued messages, and a chat that is still being created, will be lost.",
+                "Clear cached data? " + loss,
                 isPresented: $confirmClearCache, titleVisibility: .visible
             ) {
                 Button("Clear cache", role: .destructive) {
@@ -140,7 +144,7 @@ struct SettingsView: View {
                 }
             }
             .confirmationDialog(
-                "Sign out and forget this server? Unsent queued messages, and a chat that is still being created, will be lost.",
+                "Sign out and forget this server? " + loss,
                 isPresented: $confirmSignOut, titleVisibility: .visible
             ) {
                 Button("Sign out", role: .destructive) {
@@ -161,5 +165,46 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+}
+
+extension SettingsView {
+    /// What clearing local data loses, naming only what there is.
+    /// What cannot be read is named as such: it may hold something unsent.
+    static func lost(
+        drafts: Int, unreadableDrafts: Int = 0, queued: Bool, unreadableQueues: Bool = false, creating: Bool,
+        newChats: Int? = 0, unreadableCreation: Bool = false
+    ) -> String {
+        var parts: [String] = []
+        if drafts > 0 { parts.append(drafts == 1 ? "1 unsent draft" : "\(drafts) unsent drafts") }
+        if unreadableDrafts > 0 {
+            parts.append(unreadableDrafts == 1 ? "1 draft this app cannot read" : "\(unreadableDrafts) drafts this app cannot read")
+        }
+        if queued { parts.append("unsent queued messages") }
+        if unreadableQueues { parts.append("queued messages this app cannot read") }
+        if creating { parts.append("a chat that is still being created") }
+        if unreadableCreation { parts.append("a chat being created that this app cannot read") }
+        switch newChats {
+        case nil: parts.append("messages typed in New this app cannot read")
+        case let count? where count > 0: parts.append(count == 1 ? "a message typed in New" : "\(count) messages typed in New")
+        default: break
+        }
+        guard let last = parts.last else { return "Nothing unsent will be lost." }
+        let list = parts.count == 1 ? last : parts.dropLast().joined(separator: ", ") + " and " + last
+        return list.prefix(1).uppercased() + list.dropFirst() + " will be lost."
+    }
+
+    /// What this device holds that is not yet sent.
+    static func currentLoss() -> String {
+        let prefix = "outbox-"
+        let queues = DiskStore.names(withPrefix: prefix).map {
+            Outbox.storedContents(conversationId: String($0.dropFirst(prefix.count)))
+        }
+        let drafts = ComposerDraft.unsent()
+        return lost(
+            drafts: drafts.drafts, unreadableDrafts: drafts.unreadable,
+            queued: queues.contains(.hasVisibleEntries), unreadableQueues: queues.contains(.inaccessible),
+            creating: ConversationCreation.isSaved, newChats: NewChatDraft.unsentCount(),
+            unreadableCreation: ConversationCreation.isUnreadable)
     }
 }
