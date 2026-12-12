@@ -86,8 +86,9 @@ final class TranscriptJumpTests: XCTestCase {
         let (controller, window) = try transcript()
         defer { window.isHidden = true }
         let scroll = try XCTUnwrap(controller.collectionView)
+        // A block it does not have: the row is placed by the scroll alone.
         update(controller, jump: MarkdownJump(
-            messageID: "m-target", blockIndex: 0, range: NSRange(location: 0, length: 0)))
+            messageID: "m-target", blockIndex: 99, range: NSRange(location: 0, length: 0)))
         RunLoop.main.run(until: Date().addingTimeInterval(1))
         let view = try XCTUnwrap(
             all(scroll).compactMap { $0 as? MarkdownTextView }.first { $0.text.contains("Before the table") },
