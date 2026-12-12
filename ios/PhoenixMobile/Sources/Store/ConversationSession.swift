@@ -760,7 +760,24 @@ final class ConversationSession {
     /// when offline — deliberately not queued, see the policy doc.
     @discardableResult
     func perform(_ action: ConversationAction, current token: CurrentState) -> Task<Void, Never>? {
-        guard token == current, actionAttempt == nil else { return nil }
+        guard token == current else { return nil }
+        return start(action)
+    }
+
+    /// The composer's Stop, which needs no confirmed state: the server refuses a cancel
+    /// when nothing is running.
+    @discardableResult
+    func cancel() -> Task<Void, Never>? { start(.cancel) }
+
+    /// Shows Stop, also while a cached state awaits the snapshot.
+    var showsStop: Bool {
+        guard typedState.isCancellable else { return false }
+        if case .awaitingTaskApproval = typedState { return false }
+        return true
+    }
+
+    private func start(_ action: ConversationAction) -> Task<Void, Never>? {
+        guard acceptsConversationActions, actionAttempt == nil else { return nil }
         switch ClientOperation.conversationAction(action).policy {
         case .onlineOnly:
             guard connectivity.isOnline else {

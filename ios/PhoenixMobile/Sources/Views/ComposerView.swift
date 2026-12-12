@@ -134,9 +134,9 @@ struct ComposerView: View {
                 draft: $draft.text,
                 isOnline: model.connectivity.isOnline,
                 canSend: canSend,
-                showsCancel: showsUnconfirmedStop && session.current != nil,
+                showsCancel: session.showsStop,
                 onSend: send,
-                onCancel: { session.actions(session.current)(.cancel) },
+                onCancel: { session.cancel() },
                 attachmentControl: AnyView(
                     PhotosPicker(
                         selection: $pickerItems,
@@ -229,11 +229,5 @@ struct ComposerView: View {
             defer { isSubmitting = false }
             if await session.sendDraft() { attachmentError = nil }
         }
-    }
-
-    private var showsUnconfirmedStop: Bool {
-        guard session.typedState.isCancellable else { return false }
-        if case .awaitingTaskApproval = session.typedState { return false }
-        return true
     }
 }

@@ -95,6 +95,20 @@ final class ForegroundReconnectTests: XCTestCase {
         XCTAssertNil(session.actionInFlight)
     }
 
+    /// Stop is shown and acts before the snapshot: the server refuses a cancel when nothing runs.
+    func testStopActsOnACachedTurnBeforeTheSnapshot() async throws {
+        let cached = try JSONDecoder().decode(
+            Conversation.self,
+            from: Data(#"{"id":"X","slug":"x","state":{"type":"llm_requesting","attempt":1}}"#.utf8))
+        ConversationSession.seedForUITesting(conversation: cached, messages: [])
+        let session = try XCTUnwrap(model.session(for: "X"))
+        XCTAssertNil(session.current)
+        XCTAssertTrue(session.showsStop)
+        let stop = try XCTUnwrap(session.cancel(), "Stop before the snapshot")
+        await stop.value
+        await eventually("cancel sent") { self.server.log.contains { $0.contains("/cancel") } }
+    }
+
     /// The events stream sends its first frame after 15 s, its keep-alive.
     func testTheOpenConversationIsLiveAtOnceThoughNoEventArrives() async throws {
         let session = try await open()
