@@ -23,6 +23,16 @@ final class SearchResultTests: XCTestCase {
         XCTAssertEqual(result.summary, "3 matches in 2 files")
     }
 
+    func testABracketedPathIsAHitNotANote() throws {
+        let text = "[draft].py:3: values = [1, 2]\n\n[Results limited to 1 matches. Use a more specific pattern or path to narrow results.]"
+        guard case .matches(let groups, let notes) = try XCTUnwrap(SearchResult(.search, text: text)) else {
+            return XCTFail("matches")
+        }
+        XCTAssertEqual(groups.map(\.path), ["[draft].py"])
+        XCTAssertEqual(groups.first?.hits.map(\.content), ["values = [1, 2]"])
+        XCTAssertEqual(notes.count, 1)
+    }
+
     func testSearchWithoutMatches() throws {
         XCTAssertEqual(SearchResult(.search, text: "No matches found."), SearchResult.none(notes: []))
         XCTAssertEqual(

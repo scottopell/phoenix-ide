@@ -80,14 +80,15 @@ enum SearchResult: Equatable {
         var unread = false
         for line in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
-            if line.hasPrefix("["), line.trimmingCharacters(in: .whitespaces).hasSuffix("]") {
-                notes.append(Self.note(line))
-            } else if let hit = Self.hit(line) {
+            // A hit first: a file's path may start with "[" and its line end with "]".
+            if let hit = Self.hit(line) {
                 if let index = groups.firstIndex(where: { $0.path == hit.path }) {
                     groups[index].hits.append((hit.line, hit.content))
                 } else {
                     groups.append(Group(path: hit.path, hits: [(hit.line, hit.content)]))
                 }
+            } else if line.hasPrefix("["), line.trimmingCharacters(in: .whitespaces).hasSuffix("]") {
+                notes.append(Self.note(line))
             } else {
                 notes.append(line)
                 unread = true
