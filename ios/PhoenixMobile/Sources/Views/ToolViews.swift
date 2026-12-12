@@ -25,6 +25,7 @@ enum ToolRenderer: Equatable, CaseIterable {
     case patch
     case presentSvg
     case readFile
+    case coordinator
     case proposeTask
     case skill
     case spawnAgents
@@ -58,40 +59,40 @@ enum ToolRenderer: Equatable, CaseIterable {
         "browser_take_screenshot": .images,
         "browser_type": .plain,
         "browser_wait_for_selector": .plain,
-        "close_conversation": .plain,
-        "continue_conversation": .plain,
+        "close_conversation": .coordinator,
+        "continue_conversation": .coordinator,
         "continue_subagent": .continueSubagent,
-        "create_conversation": .plain,
+        "create_conversation": .coordinator,
         "decide_task_proposal": .plain,
         "external_skill": .skill,
         "inspect_task_proposal": .plain,
         "keyword_search": .plain,
         "list_user_questions": .plain,
-        "list_watched_conversations": .plain,
+        "list_watched_conversations": .coordinator,
         "patch": .patch,
         "post_user_question": .plain,
-        "prepare_goal": .plain,
+        "prepare_goal": .coordinator,
         "present_svg": .presentSvg,
-        "previous_transcripts": .plain,
+        "previous_transcripts": .coordinator,
         "propose_task": .proposeTask,
-        "query_database": .plain,
-        "read_authority": .plain,
-        "read_automatic_continuation": .plain,
-        "read_conversation": .plain,
-        "read_event_evidence": .plain,
+        "query_database": .coordinator,
+        "read_authority": .coordinator,
+        "read_automatic_continuation": .coordinator,
+        "read_conversation": .coordinator,
+        "read_event_evidence": .coordinator,
         "read_file": .readFile,
-        "read_goal": .plain,
+        "read_goal": .coordinator,
         "read_image": .images,
-        "reminders": .plain,
-        "rename_conversation": .plain,
-        "resolve_reference": .plain,
+        "reminders": .coordinator,
+        "rename_conversation": .coordinator,
+        "resolve_reference": .coordinator,
         "search": .plain,
-        "search_conversations": .plain,
-        "send_conversation_message": .plain,
+        "search_conversations": .coordinator,
+        "send_conversation_message": .coordinator,
         "set_authority": .plain,
         "set_automatic_continuation": .plain,
         "skill": .skill,
-        "slack_gateway_reply": .plain,
+        "slack_gateway_reply": .coordinator,
         "spawn_agents": .spawnAgents,
         "submit_error": .submit,
         "submit_partial": .submit,
@@ -102,11 +103,11 @@ enum ToolRenderer: Equatable, CaseIterable {
         "tmux": .tmux,
         "tmux_run": .tmuxRun,
         "tool_search": .plain,
-        "tracking": .plain,
-        "unwatch_conversation": .plain,
-        "watch_conversation": .plain,
+        "tracking": .coordinator,
+        "unwatch_conversation": .coordinator,
+        "watch_conversation": .coordinator,
         "withdraw_user_question": .plain,
-        "work_scope_load": .plain,
+        "work_scope_load": .coordinator,
     ]
 
     private static let byName = Dictionary(uniqueKeysWithValues: table.map { ($0.key, $0.value) })
@@ -150,6 +151,7 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case coordinator
     case proposeTask
     case skill
     case generic
@@ -165,9 +167,10 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
+        case .coordinator: self = .coordinator
+        case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
         case .proposeTask: self = .proposeTask
         case .skill: self = .skill
-        case .images, .readFile, .terminalCommands, .presentSvg, .plain, .generic: self = .generic
         }
     }
 }
@@ -187,6 +190,7 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .coordinator: CoordinatorUseCard(block: block)
         case .proposeTask: ProposeTaskUseCard(block: block)
         case .skill: SkillUseCard(block: block)
         case .generic: GenericToolUseCard(block: block)
@@ -241,6 +245,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case coordinator(String)
     case planning(PlanningResult)
     case svgArtifact(SvgArtifact, messageID: String)
     case generic
@@ -321,6 +326,9 @@ enum ToolResultCard {
             } else {
                 self = .generic
             }
+        case .coordinator:
+            // A refusal is shown as it is; an empty result has nothing to collapse.
+            self = !isError && !text.isEmpty ? .coordinator(text) : .generic
         case .plain, .generic:
             self = .generic
         }
@@ -343,6 +351,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .coordinator(let text): CoordinatorResultCard(text: text)
         case .planning(let result): PlanningResultCard(result: result)
         case .svgArtifact(let artifact, let messageID): SvgArtifactCard(artifact: artifact, messageID: messageID)
         case .generic, .hidden: EmptyView()
