@@ -21,6 +21,13 @@ final class BrowserActionTests: XCTestCase {
         XCTAssertEqual(BrowserAction.line(tool: "browser_eval", input: .object(["expression": .string("1 +\n 1")])), "eval: 1 + 1")
     }
 
+    func testAHugeNumberDoesNotTrap() {
+        XCTAssertEqual(
+            BrowserAction.line(tool: "browser_recent_console_logs", input: .object(["limit": .number(9.223372036854775808e18)])),
+            "console logs (9.223372036854776e+18)")
+        XCTAssertEqual(BrowserAction.number(20), "20")
+    }
+
     func testAnEvaluationsValueLosesItsTags() {
         XCTAssertEqual(BrowserAction.resultText("<javascript_result>42</javascript_result>"), "42")
         XCTAssertEqual(BrowserAction.resultText("done"), "done")

@@ -7,7 +7,7 @@ enum BrowserAction {
     static func line(tool: String, input: JSONValue?) -> String {
         func text(_ key: String) -> String {
             if let value = input?[key]?.stringValue { return value }
-            if let number = input?[key]?.numberValue { return number == number.rounded() ? String(Int64(number)) : String(number) }
+            if let number = input?[key]?.numberValue { return BrowserAction.number(number) }
             return ""
         }
         switch tool {
@@ -28,6 +28,11 @@ enum BrowserAction {
         case "browser_snapshot": return "snapshot"
         default: return tool
         }
+    }
+
+    /// A number as written, without trapping on one too big for an integer.
+    static func number(_ value: Double) -> String {
+        value.isFinite && value == value.rounded() && abs(value) < 9.0e15 ? String(Int64(value)) : String(value)
     }
 
     /// What the result says, without the tags an evaluation's value comes in.
@@ -86,10 +91,11 @@ struct BrowserResultCard: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "checkmark.circle")
                     .foregroundStyle(.secondary)
+                // A short result is shown whole, wrapping; a longer one opens below.
                 Text(MachineInput.oneLine(first, max: 120))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if long { ToolCopyButton(label: "Copy the result", text: shown) }
             }
