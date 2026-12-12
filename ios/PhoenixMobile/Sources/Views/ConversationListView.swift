@@ -627,7 +627,7 @@ private struct ProductHistoryView: View {
             OtherDrafts(drafts: otherDrafts, queued: otherQueued, maxHeight: 240)
             Group {
                 if let cached {
-                    let settlements = QuestionSettlements(cached.snapshot.segments.flatMap(\.messages))
+                    let settlements = QuestionSettlements(transcripts: cached.snapshot.segments.map(\.messages))
                     List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
                         Section(segment.title ?? segment.slug ?? "Conversation") {
                             ForEach(segment.messages, id: \.id) { message in

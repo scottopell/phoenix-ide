@@ -46,6 +46,12 @@ struct QuestionSettlements: Equatable {
         }
     }
 
+    /// Each transcript's own, merged: a call id is a transcript's, and sequences of
+    /// different transcripts interleave, so one is never read through another.
+    init(transcripts: [[Message]]) {
+        self = transcripts.reduce(QuestionSettlements()) { $0.merging(QuestionSettlements($1)) }
+    }
+
     func merging(_ other: QuestionSettlements) -> QuestionSettlements {
         var merged = self
         merged.byAskMessage.merge(other.byAskMessage) { mine, _ in mine }

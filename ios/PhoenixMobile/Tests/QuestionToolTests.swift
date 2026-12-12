@@ -70,6 +70,21 @@ final class QuestionToolTests: XCTestCase {
         }
     }
 
+    func testEachTranscriptsRefusalsStayItsOwn() throws {
+        func agent(_ id: String, _ sequence: Int, call: String) throws -> Message {
+            try JSONDecoder().decode(Message.self, from: Data(#"""
+                {"message_id":"\#(id)","sequence_id":\#(sequence),"message_type":"agent",
+                 "content":[{"type":"tool_use","id":"\#(call)","name":"ask_user_question","input":{"questions":[]}}]}
+                """#.utf8))
+        }
+        let refusal = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"r","sequence_id":20,"message_type":"tool","content":{"tool_use_id":"q","content":"no","is_error":true}}"#.utf8))
+        // Context A: ask at 10, refused at 20. Context B: an ask reusing the id at 15.
+        let settlements = QuestionSettlements(transcripts: [[try agent("a-ask", 10, call: "q"), refusal], [try agent("b-ask", 15, call: "q")]])
+        XCTAssertEqual(QuestionStatus(settlements: settlements, askMessageID: "a-ask"), .failed)
+        XCTAssertEqual(QuestionStatus(settlements: settlements, askMessageID: "b-ask"), .waiting)
+    }
+
     func testAMultilineAnswerIsReadWhole() {
         let text = "Here are my answers:\n\"Q?\" = \"first line\nsecond line\" user notes: n\n\"R?\" = \"A\""
         XCTAssertEqual(QuestionSettlements.answer(to: "Q?", in: text), "first line\nsecond line")

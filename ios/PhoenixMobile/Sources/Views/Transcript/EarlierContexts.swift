@@ -79,7 +79,7 @@ struct EarlierContexts: Equatable {
 
     /// How the earlier contexts' questions were settled, from their own messages.
     var questionSettlements: QuestionSettlements {
-        QuestionSettlements(shown.flatMap(\.messages))
+        QuestionSettlements(transcripts: shown.map(\.messages))
     }
 }
 
