@@ -76,6 +76,8 @@ struct FixtureMarkdownScreen: View {
         Second line  
         after a hard break. Bare https://example.com/y and http://localhost:8031.
 
+        Cited: [the plan](@conv:123e4567-e89b-12d3-a456-426614174000), [its first answer](@transcript:fixture-conv#message-m1) and [the review](/c/review).
+
         ## Lists
 
         - one
