@@ -1101,6 +1101,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case readFile = "read-file"
         case browser
         case profile
+        case planning
         case presentSvg = "present-svg"
         case images
         case subAgents = "subagents"
