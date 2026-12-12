@@ -23,6 +23,8 @@ struct ConversationView: View {
     @State private var otherDrafts: [ComposerDraft] = []
     @State private var otherQueued = AppModel.QueuedRows()
     @State private var keyboardShown = false
+    /// The other drafts' block's height, which the composer does not grow into.
+    @State private var otherDraftsHeight: CGFloat = 0
     /// The earlier contexts read from the Product History, oldest first, once asked for.
     @State private var earlierSegments: [ProductConversationSegment] = []
     @State private var earlierLoaded = 0
@@ -209,8 +211,11 @@ struct ConversationView: View {
                     .background(.bar)
                 }
                 OtherDrafts(drafts: otherDrafts, queued: otherQueued, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { otherDraftsHeight = $0 }
+                // The field grows into what the drafts above it leave.
                 ComposerView(
-                    session: session, draft: session.draft, focusRequest: $composerFocus, availableHeight: availableHeight)
+                    session: session, draft: session.draft, focusRequest: $composerFocus,
+                    availableHeight: availableHeight - otherDraftsHeight)
             }
         }
     }
