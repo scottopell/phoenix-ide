@@ -264,3 +264,10 @@ struct ChipFlow: Layout {
         return (frames, CGSize(width: width.isFinite ? width : widest, height: y + line))
     }
 }
+
+extension RowPartKey {
+    /// Which of a turn's calls is open, by the turn's agent message.
+    static func turnCall(_ agentMessageID: String) -> RowPartKey {
+        RowPartKey(scope: TranscriptRowScope(parts: [agentMessageID]), name: "toolChip")
+    }
+}

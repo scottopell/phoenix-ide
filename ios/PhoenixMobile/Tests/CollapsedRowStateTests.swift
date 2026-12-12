@@ -82,6 +82,27 @@ final class CollapsedRowStateTests: XCTestCase {
         XCTAssertGreaterThan(openBodies(window, "transcript.toolRun.body"), 0, "and drawn open")
     }
 
+    func testAJumpToATurnsToolResultOpensItsCall() throws {
+        let turn = try JSONDecoder().decode(Message.self, from: Data(#"""
+            {"message_id":"m-turn","sequence_id":1,"message_type":"agent","content":[
+             {"type":"text","text":"Reading the store."},
+             {"type":"tool_use","id":"c-read","name":"read_file","input":{"path":"Store.swift"}},
+             {"type":"tool_use","id":"c-search","name":"search","input":{"pattern":"x"}}]}
+            """#.utf8))
+        let read = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"m-read","sequence_id":2,"message_type":"tool","content":{"tool_use_id":"c-read","content":"1 let x"}}"#.utf8))
+        let search = try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"m-search","sequence_id":3,"message_type":"tool","content":{"tool_use_id":"c-search","content":"No matches found."}}"#.utf8))
+        let messages = [turn, read, search] + (0..<40).map(Self.filler)
+        let (controller, window) = try transcript(messages)
+        defer { window.isHidden = true }
+        XCTAssertNil(controller.rowStateForTesting.selection(.turnCall("m-turn")).selected)
+        update(controller, messages, jump: MarkdownJump(messageID: "m-search", blockIndex: 0, range: NSRange(location: 0, length: 0)))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        XCTAssertEqual(controller.rowStateForTesting.selection(.turnCall("m-turn")).selected, "c-search")
+        XCTAssertGreaterThan(openBodies(window, "transcript.toolChip.opened"), 0, "and drawn open")
+    }
+
     func testAnOpenedInputIsKeptByItsTranscript() throws {
         let inputs = FixtureScenario.machineInputMessages
         let messages = inputs + (0..<80).map(Self.filler)

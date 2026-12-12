@@ -553,6 +553,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         send(.jumped)
         let unit = units.values.first { $0.contains(jump.messageID) }
         if case .toolRun(let run) = unit { context.rowState.set(.collapsed(run.id), open: true) }
+        // A tool result in a turn is drawn only under its call's open chip.
+        if case .agentTurn(let turn) = unit,
+           let call = turn.results.first(where: { $0.value.message_id == jump.messageID })?.key
+        {
+            context.rowState.selection(.turnCall(turn.agent.message_id)).selected = call
+        }
         guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
         collectionView.layoutIfNeeded()
         collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)

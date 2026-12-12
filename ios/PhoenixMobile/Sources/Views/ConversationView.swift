@@ -57,7 +57,7 @@ struct ConversationView: View {
         }
         .onChange(of: model.linkedMessage, initial: true) { showLinkedMessage() }
         .onChange(of: session.messages.count) { showLinkedMessage() }
-        .onChange(of: session.connection) { showLinkedMessage() }
+        .onChange(of: session.showsLatest) { showLinkedMessage() }
         .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
             Button("OK") {}
         } message: {
@@ -122,11 +122,11 @@ struct ConversationView: View {
     }
 
     /// The message a followed link names, once this transcript has it. Once the
-    /// transcript is live without it, the message is earlier than what is loaded: the
+    /// transcript has the server's snapshot without it, the message is earlier than what is loaded: the
     /// reader is told, and the transcript stays where it opened.
     private func showLinkedMessage() {
         guard let linked = model.linkedMessage, linked.conversationId == session.conversationId else { return }
-        switch LinkedMessage.place(linked.messageID, in: session.messages, live: session.connection == .live) {
+        switch LinkedMessage.place(linked.messageID, in: session.messages, live: session.showsLatest) {
         case .loaded:
             model.linkedMessage = nil
             jump = MarkdownJump(messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0))
