@@ -193,6 +193,35 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         XCTAssertFalse(spoken.contains { $0.hasPrefix("tool result, {") }, "no result is left as raw JSON: \(spoken)")
     }
 
+    /// Compact tool activity turned on with an earlier context shown: its agent turn is
+    /// drawn again as a turn, with its tool chips, though the unit keeps its first id.
+    func testAnEarlierContextFollowsCompactToolActivity() throws {
+        let segment = ProductConversationSegment(
+            segment_ordinal: 0, transcript_row_id: "first", slug: nil, title: "Turns",
+            messages: FixtureScenario.agentTurnMessages, handoff: nil)
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        func update(compact: Bool) {
+            controller.update(
+                messages: (0..<2).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil,
+                environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil), compact: compact,
+                earlier: EarlierContexts(segments: [segment], exist: true, loaded: 1, currentRowId: "live"))
+        }
+        func chips() -> Int {
+            let collection = controller.collectionView!
+            collection.contentOffset.y = -collection.adjustedContentInset.top
+            return elements(collection).filter {
+                ($0.value(forKey: "accessibilityIdentifier") as? String)?.hasPrefix("transcript.toolChip") == true
+                    || ($0.value(forKey: "accessibilityIdentifier") as? String) == "transcript.bashChip"
+            }.count
+        }
+        update(compact: false)
+        turnMainRunLoop(atMost: 60) { false }
+        XCTAssertEqual(chips(), 0, "not compact: each tool call is its own row")
+        update(compact: true)
+        XCTAssertTrue(turnMainRunLoop { chips() > 0 }, "compact: the turn draws its tool chips")
+    }
+
     /// After the transcript is scrolled far and back, its cells are reused for other rows:
     /// each row's text is still an element, and only for rows in view.
     func testAReusedCellSpeaksTheRowItShows() throws {

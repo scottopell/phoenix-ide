@@ -201,4 +201,27 @@ final class EarlierContextsTests: XCTestCase {
         load(&transcript, 1)
         XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "still at the end")
     }
+
+    /// A continued conversation opened before its first page arrives shows only the load
+    /// row; the first page is the opening, not an arrival: under VoiceOver too, it opens at
+    /// its end and nothing is offered as new (REQ-IOS-028).
+    func testTheFirstPageAfterTheLoadRowOpensAtTheEnd() throws {
+        ConversationTranscriptView.Seen.voiceOverRunningForTesting = true
+        defer { ConversationTranscriptView.Seen.voiceOverRunningForTesting = nil }
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 700)
+        let controller = TranscriptCollectionController()
+        window.rootViewController = controller
+        window.isHidden = false
+        self.window = window
+        var transcript = Transcript(controller: controller, messages: [])
+        transcript.update()
+        turnMainRunLoop(atMost: 40) { false }
+        XCTAssertEqual(controller.rowsForTesting, [.loadEarlier], "the load row alone")
+        transcript.messages = (0..<40).map { Self.message("m\($0)", $0 + 1, "Message \($0),") }
+        transcript.update()
+        XCTAssertTrue(turnMainRunLoop { transcript.atEnd }, "opened at its end")
+        XCTAssertFalse(controller.placement.offersNew, "nothing offered as new")
+    }
 }

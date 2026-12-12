@@ -14,6 +14,14 @@ enum TranscriptRow: Hashable, Sendable {
     case contextBoundary(String)
     /// A unit of an earlier context, by its id: read only.
     case earlierUnit(String)
+
+    /// A row of the live context: what the transcript opens on and follows.
+    var isLive: Bool {
+        switch self {
+        case .unit, .streaming, .queue: true
+        case .loadEarlier, .contextBoundary, .earlierUnit: false
+        }
+    }
 }
 
 /// Owns the collection view, its rows, their measured heights and its offset.
@@ -156,7 +164,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     ) {
         loadViewIfNeeded()
         self.loadEarlier = loadEarlier
-        let earlierRows = earlierRows(earlier, compact: compact)
+        let (earlierRows, earlierUnitsChanged) = earlierRows(earlier, compact: compact)
         let earlierChanged = earlier != self.earlier
         self.earlier = earlier
         if earlierChanged { earlierToolIndex = earlier.toolIndex }
@@ -166,7 +174,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let split = ConversationTranscriptView.rows(list, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
         let built = TranscriptUnit.build(split.above, compact: compact)
         let below = split.below.map { TranscriptUnit.message($0) }
-        var changed: [TranscriptRow] = []
+        var changed: [TranscriptRow] = earlierUnitsChanged
         var next: [String: TranscriptUnit] = [:]
         for unit in built + below {
             next[unit.id] = unit
@@ -194,7 +202,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         }
         // What is queued when the transcript opens was not just sent; a new last entry
         // afterwards was, since entries are made on this device only.
-        let opened = dataSource.snapshot().numberOfItems > 0
+        let opened = dataSource.snapshot().itemIdentifiers.contains(where: \.isLive)
         let sent = opened && (queuedIds.last.map { !self.queuedIds.contains($0) } ?? false)
         // What is queued changed: the queue's row is sized again.
         let queueChanged = queuedIds != self.queuedIds
@@ -247,20 +255,23 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 
     /// The rows of the earlier contexts shown, and the row that loads more, in order; their
     /// units are kept apart from the live ones, so they never count as arrivals.
-    private func earlierRows(_ earlier: EarlierContexts, compact: Bool) -> [TranscriptRow] {
+    private func earlierRows(_ earlier: EarlierContexts, compact: Bool) -> (rows: [TranscriptRow], changed: [TranscriptRow]) {
         var result: [TranscriptRow] = earlier.offersMore || earlier.status != .ready ? [.loadEarlier] : []
+        var changed: [TranscriptRow] = []
         var next: [String: TranscriptUnit] = [:]
         for segment in earlier.shown {
             result.append(.contextBoundary(segment.transcript_row_id))
             for unit in TranscriptUnit.build(segment.messages, compact: compact) {
                 next[unit.id] = unit
                 result.append(.earlierUnit(unit.id))
+                // A unit keeps its first message's id as its grouping changes: drawn again.
+                if let old = earlierUnits[unit.id], unit.differs(from: old) { changed.append(.earlierUnit(unit.id)) }
             }
         }
         if !earlier.shown.isEmpty { result.append(.contextBoundary(earlier.currentRowId)) }
         for id in earlierUnits.keys where next[id] == nil { heights[.earlierUnit(id)] = nil }
         earlierUnits = next
-        return result
+        return (result, changed)
     }
 
     /// The first row in view that stays, and how far below the view's top it begins.
