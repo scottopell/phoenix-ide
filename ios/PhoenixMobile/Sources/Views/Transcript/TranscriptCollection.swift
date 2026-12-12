@@ -24,6 +24,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// What every row reads besides its message, observed by the rows.
     private let context = TranscriptRowContext()
     #if DEBUG
+    /// What the reader opened in this transcript's rows, for tests.
     var rowStateForTesting: TranscriptRowState { context.rowState }
     var jumpTargetsForTesting: MarkdownJumpTargets { context.jumpTargets }
     #endif
@@ -149,7 +150,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         var next: [String: TranscriptUnit] = [:]
         for unit in built + below {
             next[unit.id] = unit
-            if let old = units[unit.id], old.messages != unit.messages {
+            if let old = units[unit.id], unit.differs(from: old) {
                 changed.append(.unit(unit.id))
             }
         }
@@ -271,6 +272,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             case .toolRun(let run):
                 return AnyView(MeasuredRow(report: report) {
                     ContextualRow(context: context) { ToolRunRow(run: run, toolIndex: $0.toolIndex) }
+                })
+            case .agentTurn(let turn):
+                return AnyView(MeasuredRow(report: report) {
+                    ContextualRow(context: context) { AgentTurnRow(turn: turn, toolIndex: $0.toolIndex) }
                 })
             case nil:
                 return nil
