@@ -235,6 +235,59 @@ struct ProductConversationSnapshot: Codable, Equatable, Sendable {
     var segments: [ProductConversationSegment]
     var before: String?
     var has_older: Bool
+    /// The opening of the product conversation's latest continuation.
+    var latest_opening: ContinuationOpening
+}
+
+/// Whether a continuation's opening handoff was sent, as the server read it
+/// (`ContinuationOpeningRead`).
+enum ContinuationOpening: Codable, Equatable, Sendable {
+    struct Edge: Codable, Equatable, Sendable {
+        var product_conversation_id: String
+        var predecessor_transcript_row_id: String
+        var successor_transcript_row_id: String
+        var continuation_message_id: String
+    }
+
+    case none
+    /// The continuation exists and its opening has not been accepted.
+    case pending(Edge)
+    case accepted(Edge)
+    /// A status newer than the app.
+    case unknown(String)
+
+    private enum CodingKeys: String, CodingKey { case status, edge }
+
+    init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let status = try container.decode(String.self, forKey: .status)
+        switch status {
+        case "none": self = .none
+        case "pending": self = .pending(try container.decode(Edge.self, forKey: .edge))
+        case "accepted": self = .accepted(try container.decode(Edge.self, forKey: .edge))
+        default: self = .unknown(status)
+        }
+    }
+
+    func encode(to encoder: any Encoder) throws {
+        var container = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .none: try container.encode("none", forKey: .status)
+        case .pending(let edge):
+            try container.encode("pending", forKey: .status)
+            try container.encode(edge, forKey: .edge)
+        case .accepted(let edge):
+            try container.encode("accepted", forKey: .status)
+            try container.encode(edge, forKey: .edge)
+        case .unknown(let status): try container.encode(status, forKey: .status)
+        }
+    }
+
+    /// The opening of the continuation of `transcript` is not sent.
+    func isPending(after transcript: String) -> Bool {
+        if case .pending(let edge) = self { return edge.predecessor_transcript_row_id == transcript }
+        return false
+    }
 }
 
 struct ProductConversationTranscriptRow: Codable, Equatable, Sendable {

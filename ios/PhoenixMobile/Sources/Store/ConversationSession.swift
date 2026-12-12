@@ -845,16 +845,33 @@ final class ConversationSession {
         }
     }
 
-    /// The continuation exists but its opening handoff was not sent: its saved handoff can
-    /// be sent again. Known to this session only, from the answer that said so.
-    private(set) var continuationOpeningPending = false
+    /// The continuation exists but its opening handoff was not sent, so its saved handoff
+    /// can be sent again: as the product conversation reads it, or as an answer here said.
+    var continuationOpeningPending: Bool {
+        answeredOpeningPending || latestOpening?.isPending(after: conversationId) == true
+    }
+
+    /// An answer here said the opening was not sent.
+    private var answeredOpeningPending = false
+    /// The product conversation's latest opening, read once this conversation has a
+    /// continuation.
+    private(set) var latestOpening: ContinuationOpening?
+
+    /// Reads whether the continuation's opening was sent, from the product conversation.
+    func readContinuationOpening() async {
+        guard conversation?.continued_in_conv_id != nil,
+              let snapshot = try? await api.getProductConversation(reference: conversationId, messageLimit: 1)
+        else { return }
+        latestOpening = snapshot.latest_opening
+    }
 
     private func continuationAnswered(_ result: PhoenixAPI.ContinuationResult) {
         if result.status == "dispatch_failed" {
-            continuationOpeningPending = true
+            answeredOpeningPending = true
             lastErrorToast = result.error ?? "The continuation exists, but its opening handoff was not sent."
         } else {
-            continuationOpeningPending = false
+            answeredOpeningPending = false
+            latestOpening = nil
             pendingContinuationRequest = nil
             continuedInto = result.conversation_id
         }
@@ -1088,6 +1105,7 @@ final class ConversationSession {
             lastSequenceId = max(lastSequenceId, snap.lastSequenceId)
             hasStreamSnapshot = true
             snapshotCount += 1
+            if conversation?.continued_in_conv_id != nil { Task { await readContinuationOpening() } }
             rebuildToolUseIndex()
             if let conversation {
                 onConversationUpdate?(conversation)
@@ -1286,7 +1304,10 @@ final class ConversationSession {
                 if let v = update["slug"]?.stringValue { conv.slug = v }
                 if let v = update["title"]?.stringValue { conv.title = v }
                 if let v = update["updated_at"]?.stringValue { conv.updated_at = v }
-                if let v = update["continued_in_conv_id"]?.stringValue { conv.continued_in_conv_id = v }
+                if let v = update["continued_in_conv_id"]?.stringValue, v != conv.continued_in_conv_id {
+                    conv.continued_in_conv_id = v
+                    Task { [weak self] in await self?.readContinuationOpening() }
+                }
                 conversation = conv
                 persistSnapshot(authoritative: true)
                 onConversationUpdate?(conv)

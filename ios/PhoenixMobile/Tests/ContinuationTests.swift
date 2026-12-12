@@ -33,11 +33,12 @@ private final class ContinuationProtocol: URLProtocol {
 final class ContinuationTests: XCTestCase {
     override func setUp() {
         ContinuationProtocol.captured = []
+        ContinuationProtocol.answers = [(404, #"{"error":"not stubbed"}"#)]
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-continuation-\(UUID().uuidString)")
     }
 
-    private func session() throws -> ConversationSession {
+    private func session(continuedIn: String? = nil) throws -> ConversationSession {
         let configuration = URLSessionConfiguration.ephemeral
         configuration.protocolClasses = [ContinuationProtocol.self]
         let api = try XCTUnwrap(PhoenixAPI(
@@ -46,7 +47,8 @@ final class ContinuationTests: XCTestCase {
         let session = ConversationSession(conversationId: "c", api: api, connectivity: ConnectivityMonitor())
         let conversation = try JSONDecoder().decode(
             Conversation.self,
-            from: Data(#"{"id":"c","slug":"c","state":{"type":"context_exhausted","summary":"the handoff"}}"#.utf8))
+            from: Data((continuedIn.map { #"{"id":"c","slug":"c","continued_in_conv_id":"\#($0)","state":{"type":"context_exhausted","summary":"the handoff"}}"# }
+                ?? #"{"id":"c","slug":"c","state":{"type":"context_exhausted","summary":"the handoff"}}"#).utf8))
         let summary = try JSONDecoder().decode(
             Message.self,
             from: Data(#"{"message_id":"summary-1","sequence_id":1,"message_type":"continuation","content":{"text":"the handoff"}}"#.utf8))
@@ -154,6 +156,32 @@ final class ContinuationTests: XCTestCase {
         XCTAssertEqual(ContinuationProtocol.captured.last?.url?.path, "/api/conversations/c/retry-continuation-opening")
         XCTAssertFalse(session.continuationOpeningPending)
         XCTAssertEqual(session.takeContinuation(), "next")
+    }
+
+    /// After a relaunch, with no answer in this session, the product conversation says the
+    /// opening was not sent: the card offers to send it again.
+    func testAnOpeningTheServerReadsAsNotSentOffersRetry() async throws {
+        let opening = #"{"status":"pending","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"client_turn_key":"k","opening_authority":"generated_predecessor_context"}"#
+        ContinuationProtocol.answers = [(200, #"{"product_conversation_id":"pc","close":null,"canonical_route":"/product-conversations/pc","requested_transcript_row_id":"c","canonical_root":{"transcript_row_id":"c","slug":"c","title":"C"},"ordinary_lifecycle":"open","latest_transcript_row_id":"next","writable_transcript_row_id":"next","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"C","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[],"before":null,"has_older":false,"latest_opening":"# + opening + "}")]
+        let session = try session(continuedIn: "next")
+        for _ in 0..<200 where !session.continuationOpeningPending {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(session.continuationOpeningPending)
+        XCTAssertEqual(ContinuationProtocol.captured.first?.url?.path, "/api/product-conversations/c")
+        XCTAssertEqual(
+            StateDetail.resolve(
+                state: session.typedState, presentationMode: "done", agentWorking: false, payload: nil,
+                continuedIn: session.conversation?.continued_in_conv_id,
+                openingPending: session.continuationOpeningPending),
+            .card(.continuationOpeningPending("next")))
+    }
+
+    func testAnAcceptedOpeningIsALink() throws {
+        let opening = try JSONDecoder().decode(ContinuationOpening.self, from: Data(
+            #"{"status":"accepted","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"accepted_message_id":"m","opening_authority":"generated_predecessor_context","presentation":"boundary"}"#.utf8))
+        XCTAssertFalse(opening.isPending(after: "c"))
+        XCTAssertEqual(try JSONDecoder().decode(ContinuationOpening.self, from: Data(#"{"status":"later"}"#.utf8)), .unknown("later"))
     }
 
     func testRetrySummaryAsksForItAgain() async throws {
