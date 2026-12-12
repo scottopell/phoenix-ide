@@ -33,6 +33,22 @@ final class ProfileSummaryTests: XCTestCase {
         XCTAssertTrue(summary.lines.contains("First run was cold: discard it"))
     }
 
+    func testReactCommitsShowWithoutAProfilingBuild() throws {
+        let sample: JSONValue = .object([
+            "script_ms": .number(10), "react_status": .string("no_profiling_build"),
+            "react_commits": .number(7), "react_actual_ms": .null,
+        ])
+        let data: JSONValue = .object(["outcome": .string("completed"), "raw_samples": .array([sample])])
+        let summary = try XCTUnwrap(ProfileSummary(action: "run_scenario", displayData: data, text: "", isError: false))
+        XCTAssertTrue(summary.lines.contains("React commits: min 7 · max 7 · last 7"))
+        XCTAssertFalse(summary.lines.contains { $0.hasPrefix("React actual") })
+    }
+
+    func testAScenarioThatFailedAfterMeasuringIsAnError() {
+        let data: JSONValue = .object(["outcome": .string("completed"), "raw_samples": .array([])])
+        XCTAssertNil(ProfileSummary(action: "run_scenario", displayData: data, text: "cleanup failed", isError: true))
+    }
+
     func testHeapCpuTraceAndMetrics() throws {
         let heap = try summary("p-heap")
         XCTAssertTrue(heap.lines.contains("nodes +1204"))

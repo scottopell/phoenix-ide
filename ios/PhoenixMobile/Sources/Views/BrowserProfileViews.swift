@@ -41,11 +41,14 @@ struct ProfileSummary: Equatable {
         Metric(key: "dom_nodes", label: "DOM nodes", unit: "") { _ in true },
         Metric(key: "js_heap_used", label: "JS heap", unit: "B") { $0["gc_ran"]?.boolValue == true },
         Metric(key: "react_actual_ms", label: "React actual", unit: "ms") { $0["react_status"]?.stringValue == "measured" },
-        Metric(key: "react_commits", label: "React commits", unit: "") { $0["react_status"]?.stringValue == "measured" },
+        Metric(key: "react_commits", label: "React commits", unit: "") { _ in true },
     ]
 
     private init?(scenario data: JSONValue, failed: Bool) {
         let outcome = data["outcome"]?.stringValue ?? "unknown"
+        // A failed run that is not blocked failed after measuring (cleanup): its
+        // diagnostic is the result text, which the error card shows.
+        if failed, outcome != "blocked" { return nil }
         let samples = data["raw_samples"]?.arrayValue ?? []
         let warnings = data["methodology_warnings"]?.arrayValue?.compactMap(\.stringValue) ?? []
         var lines: [String] = []
