@@ -134,9 +134,9 @@ struct ComposerView: View {
                 draft: $draft.text,
                 isOnline: model.connectivity.isOnline,
                 canSend: canSend,
-                showsCancel: showsUnconfirmedStop,
+                showsCancel: showsUnconfirmedStop && session.current != nil,
                 onSend: send,
-                onCancel: { session.perform(.cancel) },
+                onCancel: { session.actions(session.current)(.cancel) },
                 attachmentControl: AnyView(
                     PhotosPicker(
                         selection: $pickerItems,

@@ -398,7 +398,7 @@ final class StateDetailTests: XCTestCase {
                 Spacer(minLength: 0)
                 StateDetailBody(
                     state: state, presentationMode: mode, agentWorking: false, isOnline: true,
-                    acceptsActions: true, busy: false, convState: nil,
+                    readiness: .ready, busy: false, convState: nil,
                     availableHeight: size.height, resolveNavigation: { $0 }, onAction: { _ in })
                 ComposerInputRow(
                     draft: .constant(""), isOnline: true, canSend: false, showsCancel: false,

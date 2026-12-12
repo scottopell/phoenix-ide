@@ -34,6 +34,16 @@ final class ConversationSession {
     private var hasStreamSnapshot = false
     /// The transcript is the server's, not a cache that newer messages are missing from.
     var showsLatest: Bool { connection == .live && hasStreamSnapshot }
+    /// Counts the stream snapshots received, so a token from an earlier one is refused.
+    private var snapshotCount = 0
+    /// The state shown is the server's current one and actions are accepted: what an
+    /// action needs to be performed. Nil while a cached state awaits the snapshot.
+    var current: CurrentState? {
+        showsLatest && acceptsConversationActions ? CurrentState(snapshot: snapshotCount) : nil
+    }
+    var actionReadiness: ActionReadiness {
+        !acceptsConversationActions ? .closed : showsLatest ? .ready : .confirming
+    }
 
     #if DEBUG
     /// The stream's state, for a test's failure message: whether it connected, whether
@@ -743,8 +753,8 @@ final class ConversationSession {
     /// (ConversationAction). Online-only actions fail fast with a toast
     /// when offline — deliberately not queued, see the policy doc.
     @discardableResult
-    func perform(_ action: ConversationAction) -> Task<Void, Never>? {
-        guard acceptsConversationActions, actionAttempt == nil else { return nil }
+    func perform(_ action: ConversationAction, current token: CurrentState) -> Task<Void, Never>? {
+        guard token == current, actionAttempt == nil else { return nil }
         switch ClientOperation.conversationAction(action).policy {
         case .onlineOnly:
             guard connectivity.isOnline else {
@@ -794,6 +804,14 @@ final class ConversationSession {
                 lastErrorToast = (error as? APIError)?.errorDescription
                     ?? error.localizedDescription
             }
+        }
+    }
+
+    /// Performs actions with the token taken when the control was drawn; none without one.
+    func actions(_ token: CurrentState?) -> (ConversationAction) -> Void {
+        { [weak self] action in
+            guard let token else { return }
+            self?.perform(action, current: token)
         }
     }
 
@@ -972,6 +990,7 @@ final class ConversationSession {
             }
             lastSequenceId = max(lastSequenceId, snap.lastSequenceId)
             hasStreamSnapshot = true
+            snapshotCount += 1
             rebuildToolUseIndex()
             if let conversation {
                 onConversationUpdate?(conversation)
@@ -1490,4 +1509,10 @@ enum PassagePlace: Equatable {
         case .gone: "This passage is no longer in the conversation."
         }
     }
+}
+
+/// Proof that a session showed the server's current state: only `ConversationSession.current`
+/// makes one, so a state restored from the cache cannot be acted on (REQ-IOS-012).
+struct CurrentState: Equatable {
+    fileprivate let snapshot: Int
 }

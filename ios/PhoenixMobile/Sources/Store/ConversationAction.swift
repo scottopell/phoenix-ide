@@ -65,3 +65,13 @@ enum TaskApprovalHandoff: String, Equatable {
     case continueInCurrentConversation = "continue_in_current_conversation"
     case compactAndContinue = "compact_and_continue"
 }
+
+/// Whether a conversation's state controls can act, and if not, why.
+enum ActionReadiness: Equatable {
+    /// The state shown is the server's current one.
+    case ready
+    /// The state shown is from the cache until the server's snapshot confirms it.
+    case confirming
+    /// The conversation takes no actions (deleted, archived, archiving).
+    case closed
+}

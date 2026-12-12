@@ -548,7 +548,7 @@ extension FixtureBoundedCardScreen {
                 presentationMode: card == .error ? "error" : "needs_action",
                 agentWorking: false,
                 isOnline: true,
-                acceptsActions: true,
+                readiness: .ready,
                 busy: false,
                 convState: nil,
                 availableHeight: available,
@@ -574,12 +574,12 @@ extension FixtureBoundedCardScreen {
         switch card.state {
         case .awaitingUserResponse(let questions, _):
             QuestionCardBody(
-                questions: questions, isOnline: true, acceptsActions: true, busy: false,
+                questions: questions, isOnline: true, readiness: .ready, busy: false,
                 onAnswer: { _, _ in }, onDismiss: {})
         case .awaitingTaskApproval(let title, let priority, let plan):
             TaskApprovalCardBody(
                 title: title, priority: priority, plan: plan, isOnline: true,
-                acceptsActions: true, busy: false, onReject: {}, onFeedback: { _ in },
+                readiness: .ready, busy: false, onReject: {}, onFeedback: { _ in },
                 onApproveHere: {}, onApproveCompact: {})
         default:
             EmptyView()
@@ -640,7 +640,7 @@ struct FixtureConversationScreen: View {
                     presentationMode: screen.presentationMode,
                     agentWorking: screen.presentationMode == "working",
                     isOnline: screen.isOnline,
-                    acceptsActions: screen.isOnline,
+                    readiness: .ready,
                     busy: false,
                     convState: screen.statePayload,
                     resolveNavigation: FixtureNavigationResolver.resolve,
