@@ -294,6 +294,10 @@ struct FixtureStateInspection: View {
         case .provisioning: return "provisioning"
         case .error: return "error"
         case .creationFailed: return "creation_failed"
+        case .creationCancelled: return "creation_cancelled"
+        case .recoverableContinuationFailure: return "recoverable_continuation_failure"
+        case .completed: return "completed"
+        case .failed: return "failed"
         case .contextExhausted: return "context_exhausted"
         case .cancelling: return "cancelling"
         case .cancellingTool: return "cancelling_tool"
@@ -415,6 +419,26 @@ struct FixtureListScreen: View {
 
 enum FixtureBoundedCard: String, CaseIterable {
     case questions, plan, error, question, shortPlan, contextSummary
+    /// The states that end a conversation or its continuation, chosen with `-fixture-card`.
+    case creationCancelled, completed, failed, continuationFailed
+
+    /// The cards a button on the screen chooses.
+    static let buttoned: [FixtureBoundedCard] = [.questions, .plan, .error, .question, .shortPlan, .contextSummary]
+
+    static let launched: FixtureBoundedCard = {
+        let arguments = ProcessInfo.processInfo.arguments
+        guard let index = arguments.firstIndex(of: "-fixture-card"), arguments.indices.contains(index + 1)
+        else { return .questions }
+        return FixtureBoundedCard(rawValue: arguments[index + 1]) ?? .questions
+    }()
+
+    var presentationMode: String {
+        switch self {
+        case .error, .failed: "error"
+        case .completed, .creationCancelled: "done"
+        default: "needs_action"
+        }
+    }
 
     /// The last words of the long error and context summary: shown only when the whole
     /// text is.
@@ -458,6 +482,15 @@ enum FixtureBoundedCard: String, CaseIterable {
         case .contextSummary:
             .contextExhausted(
                 summary: String(repeating: "What the context held before it ran out. ", count: 8) + Self.textEnd)
+        case .creationCancelled:
+            .creationCancelled(prompt: "Add a retry button to the deploy page, and log each attempt.")
+        case .completed:
+            .completed
+        case .failed:
+            .failed(message: "The sub-agent stopped: the build failed in the patch it was asked to verify.")
+        case .continuationFailed:
+            .recoverableContinuationFailure(
+                message: "The summary request timed out after 120 seconds.", kind: .timedOut)
         }
     }
 }
@@ -477,7 +510,7 @@ enum FixtureCardWrapper: String {
 }
 
 struct FixtureBoundedCardScreen: View {
-    @State private var card = FixtureBoundedCard.questions
+    @State private var card = FixtureBoundedCard.launched
     @State private var heightLimit: CGFloat = .infinity
     @State private var draft = ""
     @State private var cardHeight: CGFloat = 0
@@ -497,7 +530,7 @@ struct FixtureBoundedCardScreen: View {
     private func screen(available: CGFloat) -> some View {
         VStack(spacing: 0) {
             HStack {
-                ForEach(FixtureBoundedCard.allCases, id: \.self) { value in
+                ForEach(FixtureBoundedCard.buttoned, id: \.self) { value in
                     Button(value.rawValue) {
                         // Zero until the new card reports its own height, so
                         // that a test cannot read the previous card's.
@@ -547,7 +580,7 @@ extension FixtureBoundedCardScreen {
         case .product:
             StateDetailBody(
                 state: card.state,
-                presentationMode: card == .error ? "error" : "needs_action",
+                presentationMode: card.presentationMode,
                 agentWorking: false,
                 isOnline: true,
                 readiness: .ready,

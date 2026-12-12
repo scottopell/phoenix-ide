@@ -32,6 +32,7 @@ struct NeedsActionStateCard: View {
             if let detail {
                 Text(detail)
                     .font(.callout)
+                    .textSelection(.enabled)
             }
             Text(footnote)
                 .font(.caption2)

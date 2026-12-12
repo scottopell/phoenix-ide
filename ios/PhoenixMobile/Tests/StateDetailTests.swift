@@ -15,7 +15,7 @@ final class StateDetailTests: XCTestCase {
         footnote: "Continue this work from the web UI."))
     private static let actionNeeded = StateDetail.card(.needsAction(
         icon: "person.crop.circle.badge.exclamationmark", title: "Action needed", detail: nil,
-        footnote: "Handle this from the web UI."))
+        footnote: "This app does not know this state yet. Handle it from the web UI."))
     private static let somethingWrong = StateDetail.card(.error(
         "Something went wrong. See the web UI.", dismissible: false))
 
@@ -53,6 +53,17 @@ final class StateDetailTests: XCTestCase {
         Row(.awaitingLlm, quiet: .none, working: workingLine),
         Row(.awaitingContinuation, quiet: .none, working: workingLine),
         Row(.terminal, quiet: .none, working: workingLine),
+        Row(.completed, quiet: .none, working: workingLine),
+        Row(.failed(message: "child_broke"), .card(.error("child_broke", dismissible: false))),
+        Row(.creationCancelled(prompt: "the_prompt"), .card(.needsAction(
+            icon: "xmark.circle", title: "Conversation creation cancelled", detail: "the_prompt",
+            footnote: "Start over or discard it from the web UI."))),
+        Row(.recoverableContinuationFailure(message: "summary_broke", kind: .serverError), .card(.needsAction(
+            icon: "arrow.triangle.2.circlepath", title: "Continuation summary failed", detail: "summary_broke",
+            footnote: "Retry the summary from the web UI."))),
+        Row(.recoverableContinuationFailure(message: "too_big", kind: .contextCapacityConflict), .card(.needsAction(
+            icon: "arrow.triangle.2.circlepath", title: "Continuation summary failed", detail: "too_big",
+            footnote: "Revise the handoff from the web UI."))),
         Row(.llmRequesting(attempt: 1), status("Thinking…")),
         Row(.llmRequesting(attempt: 3), status("Thinking… (attempt 3)")),
         Row(
@@ -127,6 +138,10 @@ final class StateDetailTests: XCTestCase {
             case .provisioning: "provisioning"
             case .error: "error"
             case .creationFailed: "creationFailed"
+            case .creationCancelled: "creationCancelled"
+            case .recoverableContinuationFailure: "recoverableContinuationFailure"
+            case .completed: "completed"
+            case .failed: "failed"
             case .contextExhausted: "contextExhausted"
             case .cancelling: "cancelling"
             case .cancellingTool: "cancellingTool"
@@ -137,7 +152,7 @@ final class StateDetailTests: XCTestCase {
             case .unknown: "unknown"
             }
         }
-        XCTAssertEqual(Set(Self.rows.map { name($0.state) }).count, 21)
+        XCTAssertEqual(Set(Self.rows.map { name($0.state) }).count, 25)
     }
 
     func testUnrecognizedErrorShowsTheServerMessageVerbatim() {
