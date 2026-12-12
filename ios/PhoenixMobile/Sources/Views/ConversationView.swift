@@ -221,6 +221,16 @@ struct ConversationView: View {
             earlierStatus = .unavailable
             return
         }
+        // Earlier contexts do not change: the cached Product History holds them when it
+        // has the live row.
+        if earlierSegments.isEmpty, let cached = model.shownCachedProductHistory(productConversationId: productConversationId) {
+            earlierSegments = EarlierContexts.segments(before: session.conversationId, in: cached.snapshot.segments)
+            if !earlierSegments.isEmpty {
+                earlierStatus = .ready
+                earlierLoaded += 1
+                return
+            }
+        }
         earlierStatus = .loading
         Task {
             do {

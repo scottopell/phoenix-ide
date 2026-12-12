@@ -31,15 +31,16 @@ extension PhoenixMobileFixtureUITests {
             }
             shot("offered")
             load.tap()
+            // Shown above what was in view, which stays: up to see it.
+            toTop()
             let second = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Context 2 of 3, Build the drafts store")).firstMatch
             XCTAssertTrue(second.appears(within: 5), "the newest earlier context is shown under its heading")
-            toTop()
             shot("one-loaded")
             XCTAssertEqual(load.label, "Load context 1 of 3")
             load.tap()
+            for _ in 0..<6 { transcriptView.swipeDown(velocity: .fast) }
             let first = app.descendants(matching: .any).matching(NSPredicate(format: "label == %@", "Context 1 of 3, Plan the drafts store")).firstMatch
             XCTAssertTrue(first.appears(within: 5), "then the one before it")
-            for _ in 0..<6 { transcriptView.swipeDown(velocity: .fast) }
             XCTAssertFalse(load.exists, "all shown: nothing more to load")
             shot("all-loaded")
         }
