@@ -44,4 +44,19 @@ final class BrowserActionTests: XCTestCase {
             }
         }
     }
+
+    func testAReferenceStandsForAMissingSelector() {
+        XCTAssertEqual(
+            BrowserAction.line(tool: "browser_click", input: .object(["ref": .string("e12")])), "click ref e12")
+        XCTAssertEqual(
+            BrowserAction.line(tool: "browser_type", input: .object(["ref": .string("e3"), "text": .string("hi")])),
+            "type ref e3 = \"hi\"")
+        XCTAssertEqual(
+            BrowserAction.line(tool: "browser_click", input: .object(["selector": .string("#go")])), "click \"#go\"")
+    }
+
+    func testAShortResultKeepsItsSpaces() {
+        let shown = BrowserAction.resultText("<javascript_result>\"a  b\"</javascript_result>")
+        XCTAssertEqual(BrowserResultCard.headline(shown), "\"a  b\"")
+    }
 }
