@@ -427,5 +427,23 @@ final class StateDetailTests: XCTestCase {
                 .map { $0.convert($0.bounds, to: root) }
         }
     }
+
+    // MARK: - Cards show their whole text
+
+    /// Task 42009: an error and a needs-action detail are laid out whole, not cut to a few
+    /// lines: each card is at least as tall as its text alone. The card scrolls inside
+    /// `BoundedStateCard`, so the composer keeps its room.
+    func testStateCardsShowTheirWholeText() {
+        let long = String(repeating: "A long line of text from the server that wraps. ", count: 12)
+        func height(_ view: some View) -> CGFloat {
+            UIHostingController(rootView: view).sizeThatFits(in: CGSize(width: 390, height: CGFloat.greatestFiniteMagnitude)).height
+        }
+        let text = height(Text(long).font(.callout).padding(.horizontal, 22))
+        XCTAssertGreaterThan(text, 200, "the text runs to many lines")
+        let error = height(ErrorStateCard(message: long, dismissible: true, dismissDisabled: false, onDismiss: {}))
+        let needsAction = height(NeedsActionStateCard(icon: "circle", title: "Context exhausted", detail: long, footnote: "Footnote"))
+        XCTAssertGreaterThanOrEqual(error, text, "the error card holds the whole message")
+        XCTAssertGreaterThanOrEqual(needsAction, text, "the needs-action card holds the whole detail")
+    }
 }
 #endif

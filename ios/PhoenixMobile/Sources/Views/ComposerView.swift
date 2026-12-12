@@ -11,12 +11,33 @@ struct ComposerInputRow: View {
     let attachmentControl: AnyView
     /// Accessibility focus on the message field, where the screen asks for it.
     var spoken: AccessibilityFocusState<Bool>.Binding?
+    /// The most lines the field grows to before it scrolls.
+    var maxLines = ComposerInputRow.minimumMaxLines
+
+    /// Six lines, the least the field grows to wherever it is shown.
+    static let minimumMaxLines = 6
+
+    /// The transcript's height that a growing field leaves it, at the least.
+    static let transcriptFloor: CGFloat = 120
+    /// The field's padding and the row's, around its lines.
+    static let fieldChrome: CGFloat = 32
+
+    /// The lines the field grows to in `availableHeight`, the height it shares with the
+    /// transcript: up to two fifths of it, and six lines where there is room for them, so
+    /// a long message (a review, say) is read whole; never so many that the transcript
+    /// is left less than `transcriptFloor`, and never fewer than one.
+    static func maxLines(availableHeight: CGFloat, lineHeight: CGFloat) -> Int {
+        guard lineHeight > 0 else { return minimumMaxLines }
+        let wanted = max(minimumMaxLines, Int(availableHeight * 0.4 / lineHeight))
+        let room = Int((availableHeight - transcriptFloor - fieldChrome) / lineHeight)
+        return max(1, min(wanted, room))
+    }
 
     var body: some View {
         HStack(alignment: .bottom, spacing: 8) {
             attachmentControl
             TextField("Message", text: $draft, axis: .vertical)
-                .lineLimit(1...6)
+                .lineLimit(1...maxLines)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
                 .background(Color(.secondarySystemBackground))
@@ -61,6 +82,10 @@ struct ComposerView: View {
     @Bindable var draft: ComposerDraft
     /// Set to move accessibility focus to the message field; cleared once it has.
     var focusRequest: Binding<Bool> = .constant(false)
+    /// The height the message field shares with the transcript, which it grows into.
+    var availableHeight: CGFloat?
+    /// Read so that the field's line count follows a change of text size.
+    @Environment(\.dynamicTypeSize) private var typeSize
     @AccessibilityFocusState private var spoken: Bool
 
     @State private var pickerItems: [PhotosPickerItem] = []
@@ -72,6 +97,13 @@ struct ComposerView: View {
     @FocusState private var focused: Bool
 
     private static let maxAttachments = ImageProcessing.maxAttachments
+
+    private var maxLines: Int {
+        guard let availableHeight else { return ComposerInputRow.minimumMaxLines }
+        _ = typeSize
+        return ComposerInputRow.maxLines(
+            availableHeight: availableHeight, lineHeight: UIFont.preferredFont(forTextStyle: .body).lineHeight)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -115,7 +147,8 @@ struct ComposerView: View {
                             .font(.title3)
                     }
                     .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)),
-                spoken: $spoken)
+                spoken: $spoken,
+                maxLines: maxLines)
             .focused($focused)
             .onChange(of: focusRequest.wrappedValue) { _, requested in
                 guard requested else { return }

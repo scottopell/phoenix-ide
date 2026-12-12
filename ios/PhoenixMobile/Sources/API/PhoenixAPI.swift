@@ -336,6 +336,12 @@ struct PhoenixAPI: Sendable {
 
 
 
+    /// The working directories of recent conversations that still exist on the server,
+    /// most recent first: what the web's directory picker offers.
+    func recentDirectories() async throws -> [String] {
+        try await get("api/recent-management-root-suggestions", as: RecentDirectorySuggestions.self).paths
+    }
+
     func listProductConversations() async throws -> ProductConversationListResponse {
         try await get("api/product-conversations", as: ProductConversationListResponse.self)
     }
