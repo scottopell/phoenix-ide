@@ -7,7 +7,7 @@ enum BrowserAction {
     static func line(tool: String, input: JSONValue?) -> String {
         func text(_ key: String) -> String {
             if let value = input?[key]?.stringValue { return value }
-            if let number = input?[key]?.numberValue { return number == number.rounded() ? String(Int64(number)) : String(number) }
+            if let number = input?[key]?.numberValue { return BrowserAction.number(number) }
             return ""
         }
         switch tool {
@@ -31,8 +31,8 @@ enum BrowserAction {
             switch action {
             case "run_scenario":
                 let steps = input?["steps"]?.arrayValue?.count ?? 0
-                let runs = input?["runs"].flatMap { $0.numberValue.map { String(Int($0)) } } ?? "1"
-                let warmup = input?["warmup"].flatMap { $0.numberValue.map { String(Int($0)) } } ?? "1"
+                let runs = input?["runs"]?.numberValue.map(BrowserAction.number) ?? "1"
+                let warmup = input?["warmup"]?.numberValue.map(BrowserAction.number) ?? "1"
                 let throttle = input?["throttle_rate"]?.numberValue.map { ", throttle \(BrowserAction.number($0))x" } ?? ""
                 let gc = input?["gc_per_run"]?.boolValue == false ? ", gc:off" : ""
                 return "profile: scenario (\(steps) steps × \(runs) runs, \(warmup) warmup\(throttle)\(gc))"
@@ -45,8 +45,9 @@ enum BrowserAction {
         }
     }
 
+    /// A number as written, without trapping on one too big for an integer.
     static func number(_ value: Double) -> String {
-        value == value.rounded() ? String(Int64(value)) : String(value)
+        value.isFinite && value == value.rounded() && abs(value) < 9.0e15 ? String(Int64(value)) : String(value)
     }
 
     /// What the result says, without the tags an evaluation's value comes in.
@@ -105,10 +106,11 @@ struct BrowserResultCard: View {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "checkmark.circle")
                     .foregroundStyle(.secondary)
+                // A short result is shown whole, wrapping; a longer one opens below.
                 Text(MachineInput.oneLine(first, max: 120))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
+                    .fixedSize(horizontal: false, vertical: true)
                 Spacer(minLength: 4)
                 if long { ToolCopyButton(label: "Copy the result", text: shown) }
             }

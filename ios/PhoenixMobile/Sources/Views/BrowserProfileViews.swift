@@ -49,8 +49,8 @@ struct ProfileSummary: Equatable {
         let samples = data["raw_samples"]?.arrayValue ?? []
         let warnings = data["methodology_warnings"]?.arrayValue?.compactMap(\.stringValue) ?? []
         var lines: [String] = []
-        if let requested = data["requested_runs"]?.numberValue { lines.append("\(samples.count)/\(Int(requested)) runs") }
-        if let warmup = data["warmup"]?.numberValue, warmup > 0 { lines.append("+\(Int(warmup)) warmup discarded") }
+        if let requested = data["requested_runs"]?.numberValue { lines.append("\(samples.count)/\(BrowserAction.number(requested)) runs") }
+        if let warmup = data["warmup"]?.numberValue, warmup > 0 { lines.append("+\(BrowserAction.number(warmup)) warmup discarded") }
         if !warnings.isEmpty { lines.append("\(warnings.count) warning\(warnings.count == 1 ? "" : "s")") }
         if let blocked = data["blocked_step"]?.stringValue { lines.append("Blocked step: \(blocked)") }
         lines += warnings
@@ -79,7 +79,7 @@ struct ProfileSummary: Equatable {
             data["post"]?.stringValue ?? "",
             "nodes \(Self.signed(nodes))",
             "self size \(Self.signedBytes(size))",
-            "detached DOM \(Int(detachedBefore)) → \(Int(detachedAfter)) (\(Self.signed(detachedAfter - detachedBefore)))",
+            "detached DOM \(BrowserAction.number(detachedBefore)) → \(BrowserAction.number(detachedAfter)) (\(Self.signed(detachedAfter - detachedBefore)))",
             data["retained_size_approximate"]?.boolValue == true
                 ? "retained size approximated by the self size delta" : "",
         ])
@@ -125,10 +125,10 @@ struct ProfileSummary: Equatable {
             return String(format: "%.1f ms  ", ms) + name
         }
         var lines: [String] = []
-        if let events = trace["event_count"]?.numberValue { lines.append("\(Int(events)) events") }
+        if let events = trace["event_count"]?.numberValue { lines.append("\(BrowserAction.number(events)) events") }
         if let count = trace["long_task_count"]?.numberValue {
             let total = trace["long_task_total_ms"]?.numberValue.map { String(format: " (%.1f ms total)", $0) } ?? ""
-            lines.append("\(Int(count)) long task\(count == 1 ? "" : "s")\(total)")
+            lines.append("\(BrowserAction.number(count)) long task\(count == 1 ? "" : "s")\(total)")
         }
         if trace["timed_out"]?.boolValue == true { lines.append("timed out: partial trace") }
         if let path = trace["path"]?.stringValue { lines.append(path) }
@@ -140,17 +140,17 @@ struct ProfileSummary: Equatable {
         switch unit {
         case "B": return bytes(value)
         case "ms": return String(format: "%.1f ms", value)
-        default: return value == value.rounded() ? String(Int64(value)) : String(format: "%.1f", value)
+        default: return value == value.rounded() ? BrowserAction.number(value) : String(format: "%.1f", value)
         }
     }
 
     static func bytes(_ value: Double) -> String {
         if abs(value) >= 1_048_576 { return String(format: "%.1f MB", value / 1_048_576) }
         if abs(value) >= 1_024 { return String(format: "%.1f KB", value / 1_024) }
-        return "\(Int64(value)) B"
+        return "\(BrowserAction.number(value)) B"
     }
 
-    static func signed(_ value: Double) -> String { value > 0 ? "+\(Int64(value))" : "\(Int64(value))" }
+    static func signed(_ value: Double) -> String { value > 0 ? "+" + BrowserAction.number(value) : BrowserAction.number(value) }
 
     static func signedBytes(_ value: Double) -> String {
         value > 0 ? "+" + bytes(value) : value < 0 ? "-" + bytes(-value) : bytes(value)
@@ -159,7 +159,7 @@ struct ProfileSummary: Equatable {
     static func metricValue(_ name: String, _ value: Double) -> String {
         if name.hasSuffix("Size") { return bytes(value) }
         if name.hasSuffix("Duration") || name.hasSuffix("Time") { return String(format: "%.3f s", value) }
-        return value == value.rounded() ? String(Int64(value)) : String(format: "%.3f", value)
+        return value == value.rounded() ? BrowserAction.number(value) : String(format: "%.3f", value)
     }
 }
 
