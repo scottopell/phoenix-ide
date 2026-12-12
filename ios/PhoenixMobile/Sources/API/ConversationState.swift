@@ -14,6 +14,9 @@ enum ConversationErrorKind: String, Equatable {
     case cancelled
     case subAgentError = "sub_agent_error"
     case contextExhausted = "context_exhausted"
+    case contextCapacityConflict = "context_capacity_conflict"
+    case plannedContextPressure = "planned_context_pressure"
+    case outputTokensExhausted = "output_tokens_exhausted"
     case turnLimitExhausted = "turn_limit_exhausted"
     case contentFilter = "content_filter"
     case connectivityUnavailable = "connectivity_unavailable"
@@ -23,10 +26,10 @@ enum ConversationErrorKind: String, Equatable {
         switch self {
         case .auth, .rateLimit, .usageLimitReached, .network,
              .promptRejected, .invalidRequest, .invalidResponse, .serverError,
-             .serverOverloaded, .timedOut, .connectivityUnavailable:
+             .serverOverloaded, .timedOut, .connectivityUnavailable, .outputTokensExhausted:
             return true
-        case .cancelled, .subAgentError, .contextExhausted,
-             .turnLimitExhausted, .contentFilter, .unknown:
+        case .cancelled, .subAgentError, .contextExhausted, .contextCapacityConflict,
+             .plannedContextPressure, .turnLimitExhausted, .contentFilter, .unknown:
             return false
         }
     }
@@ -60,12 +63,21 @@ enum ConversationState: Equatable {
     case provisioning(jobId: String)
     case error(message: String, kind: ConversationErrorKind)
     case creationFailed(message: String)
+    /// Creation was stopped before the conversation began; the prompt it was asked with.
+    case creationCancelled(prompt: String?)
     case contextExhausted(summary: String?)
+    /// The continuation summary failed and can be retried; with `.contextCapacityConflict`
+    /// the input and its output cannot fit, so the handoff is revised instead.
+    case recoverableContinuationFailure(message: String, kind: ConversationErrorKind)
     case cancelling
     case cancellingTool
     case cancellingSubAgents
     case terminal
     case handedOff(successorConversationId: String?)
+    /// A sub-agent that finished.
+    case completed
+    /// A sub-agent that ended in failure.
+    case failed(message: String)
     /// Recognized envelope, variant without a typed case yet.
     case other(type: String)
     /// Payload didn't match the envelope at all (nil, or no type name).
@@ -136,8 +148,21 @@ enum ConversationState: Equatable {
                 message: json["error"]?.stringValue
                     ?? json["message"]?.stringValue
                     ?? "Conversation creation failed")
+        case "creation_cancelled":
+            return .creationCancelled(prompt: json["prompt"]?.stringValue)
         case "context_exhausted":
             return .contextExhausted(summary: json["summary"]?.stringValue)
+        case "recoverable_continuation_failure":
+            guard let failure = json["failure"], let message = failure["message"]?.stringValue else {
+                return .other(type: type)
+            }
+            return .recoverableContinuationFailure(
+                message: message,
+                kind: failure["error_kind"]?.stringValue.flatMap(ConversationErrorKind.init(rawValue:)) ?? .unknown)
+        case "completed":
+            return .completed
+        case "failed":
+            return .failed(message: json["error"]?.stringValue ?? "The sub-agent failed")
         case "cancelling":
             return .cancelling
         case "cancelling_tool":
@@ -167,8 +192,9 @@ enum ConversationState: Equatable {
         case .awaitingLlm, .awaitingContinuation, .cancelling,
              .awaitingUserResponse, .awaitingTaskApproval,
              .awaitingRecovery, .provisioning,
-             .contextExhausted,
-             .creationFailed, .terminal, .handedOff, .other, .unknown:
+             .contextExhausted, .recoverableContinuationFailure,
+             .creationFailed, .creationCancelled, .terminal, .handedOff, .completed, .failed,
+             .other, .unknown:
             return false
         }
     }
@@ -180,8 +206,9 @@ enum ConversationState: Equatable {
              .awaitingRecovery, .provisioning:
             return true
         case .idle, .awaitingLlm, .awaitingContinuation,
-             .awaitingUserResponse, .error, .creationFailed, .contextExhausted, .cancelling,
-             .cancellingTool, .cancellingSubAgents, .terminal, .handedOff,
+             .awaitingUserResponse, .error, .creationFailed, .creationCancelled, .contextExhausted,
+             .recoverableContinuationFailure, .cancelling,
+             .cancellingTool, .cancellingSubAgents, .terminal, .handedOff, .completed, .failed,
              .other, .unknown:
             return false
         }
