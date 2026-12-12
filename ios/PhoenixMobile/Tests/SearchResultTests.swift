@@ -44,7 +44,8 @@ final class SearchResultTests: XCTestCase {
     }
 
     func testKeywordSearchFilesAndNotes() throws {
-        let text = "Sources/A.swift: Defines the store.\n  Sources/B.swift:   Calls it nightly.\n\n[note: 1 search term(s) skipped as too broad — narrow them to include their matches.]"
+        // A line that starts with a space is not a file, as on the web.
+        let text = "Sources/A.swift: Defines the store.\nSources/B.swift:   Calls it nightly.\n  indented: not a file\n\n[note: 1 search term(s) skipped as too broad — narrow them to include their matches.]"
         let result = try XCTUnwrap(SearchResult(.keywordSearch, text: text))
         guard case .files(let files, let notes) = result else { return XCTFail("files") }
         XCTAssertEqual(files.map(\.path), ["Sources/A.swift", "Sources/B.swift"])
