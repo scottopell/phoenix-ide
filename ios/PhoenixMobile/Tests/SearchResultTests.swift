@@ -78,6 +78,12 @@ final class SearchResultTests: XCTestCase {
         XCTAssertEqual(SearchResult.tools(["a"]).summary, "1 tool")
     }
 
+    func testACollapsedListDoesNotEndOnAHeading() {
+        let rows: [SearchRow] = [.heading("a")] + (1...6).map { .line(number: $0, text: "") } + [.heading("b"), .line(number: 1, text: "")]
+        XCTAssertEqual(SearchResultCard.collapsed(rows), Array(rows.prefix(7)))
+        XCTAssertEqual(SearchResultCard.collapsed(Array(rows.prefix(8))), Array(rows.prefix(8)))
+    }
+
     func testACallShowsWhatItAskedFor() {
         XCTAssertEqual(
             SearchTool.query(.search, input: .object(["pattern": .string("fn x"), "path": .string("src"), "include": .string("*.rs")])),

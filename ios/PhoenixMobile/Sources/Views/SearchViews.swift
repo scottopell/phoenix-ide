@@ -293,7 +293,7 @@ struct SearchResultCard: View {
                     .foregroundStyle(.secondary)
             }
             if !rows.isEmpty {
-                let shown = expanded ? rows : Array(rows.prefix(Self.collapsedRows))
+                let shown = expanded ? rows : Self.collapsed(rows)
                 ScrollView(.horizontal, showsIndicators: false) {
                     VStack(alignment: .leading, spacing: 2) {
                         ForEach(Array(shown.enumerated()), id: \.offset) { _, row in
@@ -351,6 +351,13 @@ struct SearchResultCard: View {
             Text(text.isEmpty ? " " : text)
                 .font(.caption.monospaced())
         }
+    }
+
+    /// The first rows, never ending on a heading whose lines are cut.
+    static func collapsed(_ rows: [SearchRow]) -> [SearchRow] {
+        var shown = Array(rows.prefix(collapsedRows))
+        if shown.count < rows.count, case .heading = shown.last { shown.removeLast() }
+        return shown
     }
 
     static func plain(_ rows: [SearchRow]) -> String {
