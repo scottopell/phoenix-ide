@@ -58,6 +58,57 @@ final class ForegroundReconnectTests: XCTestCase {
         return session
     }
 
+    /// A state restored from the cache can be acted on only once the server's snapshot
+    /// confirms it, and only with a token from the latest snapshot (REQ-IOS-012).
+    func testACachedApprovalIsActionableOnlyOnceTheSnapshotConfirmsIt() async throws {
+        let approval = #"{"type":"awaiting_task_approval","title":"Fix login","priority":"p1","plan":"1. do it"}"#
+        let cached = try JSONDecoder().decode(
+            Conversation.self, from: Data(#"{"id":"X","slug":"x","state":\#(approval)}"#.utf8))
+        ConversationSession.seedForUITesting(conversation: cached, messages: [])
+        server.initState = approval
+        server.snapshotDelay = 1
+        let session = try XCTUnwrap(model.session(for: "X"))
+        guard case .awaitingTaskApproval = session.typedState else {
+            return XCTFail("not the cached approval: \(session.typedState)")
+        }
+        XCTAssertNil(session.current)
+        XCTAssertEqual(session.actionReadiness, .confirming)
+        session.start()
+        await settle(0.5)
+        XCTAssertNil(session.current, session.streamStateForTesting)
+        XCTAssertEqual(session.actionReadiness, .confirming)
+
+        await eventually("live (\(session.streamStateForTesting))") { session.showsLatest }
+        guard case .awaitingTaskApproval = session.typedState else {
+            return XCTFail("not the server's approval: \(session.typedState)")
+        }
+        let first = try XCTUnwrap(session.current)
+        XCTAssertEqual(session.actionReadiness, .ready)
+
+        model.backgrounded()
+        XCTAssertNil(session.current)
+        XCTAssertEqual(session.actionReadiness, .confirming)
+        model.foregrounded()
+        await eventually("live again (\(session.streamStateForTesting))") { session.showsLatest }
+        XCTAssertNotEqual(session.current, first)
+        XCTAssertNil(session.perform(.rejectTask, current: first), "a token from an earlier snapshot")
+        XCTAssertNil(session.actionInFlight)
+    }
+
+    /// Stop is shown and acts before the snapshot: the server refuses a cancel when nothing runs.
+    func testStopActsOnACachedTurnBeforeTheSnapshot() async throws {
+        let cached = try JSONDecoder().decode(
+            Conversation.self,
+            from: Data(#"{"id":"X","slug":"x","state":{"type":"llm_requesting","attempt":1}}"#.utf8))
+        ConversationSession.seedForUITesting(conversation: cached, messages: [])
+        let session = try XCTUnwrap(model.session(for: "X"))
+        XCTAssertNil(session.current)
+        XCTAssertTrue(session.showsStop)
+        let stop = try XCTUnwrap(session.cancel(), "Stop before the snapshot")
+        await stop.value
+        await eventually("cancel sent") { self.server.log.contains { $0.contains("/cancel") } }
+    }
+
     /// The events stream sends its first frame after 15 s, its keep-alive.
     func testTheOpenConversationIsLiveAtOnceThoughNoEventArrives() async throws {
         let session = try await open()
@@ -452,6 +503,7 @@ private final class StreamServer: @unchecked Sendable {
     private var closed = false
     private var storedStalls = 0
     private var storedDelay = 0.0
+    private var storedInitState: String?
     private var storedEventsFail = false
     private var storedEventsCloseEmpty = false
     private var storedEventsFailStatus = "503 Service Unavailable"
@@ -484,6 +536,12 @@ private final class StreamServer: @unchecked Sendable {
     var eventsCloseEmpty: Bool {
         get { lock.withLock { storedEventsCloseEmpty } }
         set { lock.withLock { storedEventsCloseEmpty = newValue } }
+    }
+
+    /// The conversation's state in the snapshots sent from now on, as JSON; none is idle.
+    var initState: String? {
+        get { lock.withLock { storedInitState } }
+        set { lock.withLock { storedInitState = newValue } }
     }
 
     var snapshotDelay: Double {
@@ -600,7 +658,8 @@ private final class StreamServer: @unchecked Sendable {
                 return storedStalls > 0
             }
             if stalls { return }
-            let start = #"{"type":"init","sequence_id":1,"conversation":{"id":"X"},"messages":[],"agent_working":false,"presentation_mode":"idle","last_sequence_id":1,"pending_anchor_sequence_id":1,"pending_events":[],"pending_truncated":false}"#
+            let state = initState.map { #","state":"# + $0 } ?? ""
+            let start = #"{"type":"init","sequence_id":1,"conversation":{"id":"X"\#(state)},"messages":[],"agent_working":false,"presentation_mode":"idle","last_sequence_id":1,"pending_anchor_sequence_id":1,"pending_events":[],"pending_truncated":false}"#
             let delay = snapshotDelay
             queue.asyncAfter(deadline: .now() + delay) { self.send(connection, "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\nevent: init\ndata: \(start)\n\n") }
         } else if request.hasSuffix("/chat") {

@@ -249,6 +249,7 @@ enum StateCardText {
     static let dismissQuestions = "Dismiss"
     static let sendAnswers = "Send answers"
     static let questionOffline = "Offline — answering needs a connection and is never queued."
+    static let confirming = "Checking with the server that this is still current…"
     static let questionConfirm = "Dismiss without answering? The conversation will return to idle."
     static let questionConfirmButton = "Dismiss questions"
     static let selectAll = "select all that apply"

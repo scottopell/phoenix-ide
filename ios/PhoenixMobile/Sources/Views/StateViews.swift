@@ -85,6 +85,22 @@ struct ErrorStateCard: View {
     }
 }
 
+/// Why a state card's controls cannot act: offline, or a cached state not yet confirmed.
+struct StateActionNote: View {
+    let isOnline: Bool
+    let readiness: ActionReadiness
+    let offline: String
+
+    var body: some View {
+        if let text = !isOnline ? offline : readiness == .confirming ? StateCardText.confirming : nil {
+            Text(text)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .accessibilityIdentifier("state.actionNote")
+        }
+    }
+}
+
 private struct RevealInStateCardKey: EnvironmentKey {
     static let defaultValue: (AnyHashable?) -> Void = { _ in }
 }
@@ -161,7 +177,7 @@ struct StateDetailView: View {
             presentationMode: session.presentationMode ?? "idle",
             agentWorking: session.agentWorking,
             isOnline: model.connectivity.isOnline,
-            acceptsActions: session.acceptsConversationActions,
+            readiness: session.actionReadiness,
             busy: session.actionInFlight != nil,
             convState: session.convState,
             availableHeight: availableHeight,
@@ -171,7 +187,7 @@ struct StateDetailView: View {
                     aggregateId: model.listStore.aggregateId(forTranscriptRowId: successorConversationId),
                     latestTranscriptRowId: successorConversationId)
             },
-            onAction: { session.perform($0) })
+            onAction: session.actions(session.current))
     }
 }
 
@@ -180,7 +196,7 @@ struct StateDetailBody: View {
     let presentationMode: String
     let agentWorking: Bool
     let isOnline: Bool
-    let acceptsActions: Bool
+    let readiness: ActionReadiness
     let busy: Bool
     let convState: JSONValue?
     var availableHeight: CGFloat = .infinity
@@ -259,7 +275,7 @@ struct StateDetailBody: View {
             QuestionCardBody(
                 questions: questions,
                 isOnline: isOnline,
-                acceptsActions: acceptsActions,
+                readiness: readiness,
                 busy: busy,
                 onAnswer: { onAction(.respondToQuestions(requestId: requestId, answers: $0, annotations: $1)) },
                 onDismiss: { onAction(.dismissQuestion(requestId: requestId)) })
@@ -271,7 +287,7 @@ struct StateDetailBody: View {
                 priority: priority,
                 plan: plan,
                 isOnline: isOnline,
-                acceptsActions: acceptsActions,
+                readiness: readiness,
                 busy: busy,
                 onReject: { onAction(.rejectTask) },
                 onFeedback: { onAction(.provideTaskFeedback($0)) },
@@ -287,7 +303,7 @@ struct StateDetailBody: View {
             ErrorStateCard(
                 message: message,
                 dismissible: dismissible,
-                dismissDisabled: !isOnline || !acceptsActions || busy,
+                dismissDisabled: !isOnline || readiness != .ready || busy,
                 onDismiss: { onAction(.dismissError) })
         }
     }
@@ -326,13 +342,9 @@ struct StateDetailBody: View {
                     confirmEmptyQuestionDismissal = true
                 }
                 .font(.callout.bold())
-                .disabled(!isOnline || busy)
+                .disabled(!isOnline || readiness != .ready || busy)
             }
-            if !isOnline {
-                Text(StateCardText.emptyOffline)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            StateActionNote(isOnline: isOnline, readiness: readiness, offline: StateCardText.emptyOffline)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
@@ -364,20 +376,21 @@ struct TaskApprovalCard: View {
     let plan: String
 
     var body: some View {
+        let act = session.actions(session.current)
         TaskApprovalCardBody(
             title: title,
             priority: priority,
             plan: plan,
             isOnline: model.connectivity.isOnline,
-            acceptsActions: session.acceptsConversationActions,
+            readiness: session.actionReadiness,
             busy: session.actionInFlight != nil,
-            onReject: { session.perform(.rejectTask) },
-            onFeedback: { session.perform(.provideTaskFeedback($0)) },
+            onReject: { act(.rejectTask) },
+            onFeedback: { act(.provideTaskFeedback($0)) },
             onApproveHere: {
-                session.perform(.approveTask(handoff: .continueInCurrentConversation))
+                act(.approveTask(handoff: .continueInCurrentConversation))
             },
             onApproveCompact: {
-                session.perform(.approveTask(handoff: .compactAndContinue))
+                act(.approveTask(handoff: .compactAndContinue))
             })
     }
 }
@@ -387,7 +400,7 @@ struct TaskApprovalCardBody: View {
     let priority: String
     let plan: String
     let isOnline: Bool
-    let acceptsActions: Bool
+    let readiness: ActionReadiness
     let busy: Bool
     let onReject: () -> Void
     let onFeedback: (TaskFeedback) -> Void
@@ -401,7 +414,7 @@ struct TaskApprovalCardBody: View {
     @FocusState private var feedbackFocused: Bool
     @Environment(\.revealInStateCard) private var reveal
 
-    private var actionable: Bool { isOnline && acceptsActions && !busy }
+    private var actionable: Bool { isOnline && readiness == .ready && !busy }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -490,11 +503,7 @@ struct TaskApprovalCardBody: View {
             }
             .font(.callout)
 
-            if !isOnline {
-                Text(StateCardText.taskOffline)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            }
+            StateActionNote(isOnline: isOnline, readiness: readiness, offline: StateCardText.taskOffline)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(10)
