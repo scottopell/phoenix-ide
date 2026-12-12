@@ -10,6 +10,12 @@ enum BrowserAction {
             if let number = input?[key]?.numberValue { return BrowserAction.number(number) }
             return ""
         }
+        // A snapshot's element reference stands for the selector when there is none.
+        func target() -> String {
+            let selector = text("selector")
+            if selector.isEmpty, let ref = input?["ref"]?.stringValue, !ref.isEmpty { return "ref \(ref)" }
+            return "\"\(selector)\""
+        }
         switch tool {
         case "browser_navigate": return "→ \(text("url"))"
         case "browser_eval": return "eval: \(MachineInput.oneLine(text("expression"), max: 80))"
@@ -18,10 +24,10 @@ enum BrowserAction {
         case "browser_resize": return "resize \(text("width"))x\(text("height"))"
         case "browser_wait_for_selector":
             return "wait \"\(text("selector"))\"\(input?["visible"]?.boolValue == true ? " (visible)" : "")"
-        case "browser_click": return "click \"\(text("selector"))\""
+        case "browser_click": return "click \(target())"
         case "browser_type":
             let verb = input?["clear"]?.boolValue == true ? "replace" : "type"
-            return "\(verb) \"\(text("selector"))\" = \"\(MachineInput.oneLine(text("text"), max: 60))\""
+            return "\(verb) \(target()) = \"\(MachineInput.oneLine(text("text"), max: 60))\""
         case "browser_key_press":
             let modifiers = input?["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             return "key: \((modifiers + [text("key")]).joined(separator: "+"))"
@@ -104,16 +110,24 @@ struct BrowserResultCard: View {
         return "Showing the first \(shownCharacters.formatted()) of \(text.count.formatted()) characters. Copy takes the whole result."
     }
 
+    static func isLong(_ shown: String) -> Bool { shown.contains("\n") || shown.count > 120 }
+
+    /// The result's line: a short one as written, a longer one's first line in brief.
+    static func headline(_ shown: String) -> String {
+        guard isLong(shown) else { return shown }
+        let first = shown.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
+        return MachineInput.oneLine(first, max: 120)
+    }
+
     var body: some View {
         let shown = BrowserAction.resultText(text)
-        let first = shown.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
-        let long = shown.contains("\n") || shown.count > 120
+        let long = Self.isLong(shown)
         VStack(alignment: .leading, spacing: 6) {
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Image(systemName: "checkmark.circle")
                     .foregroundStyle(.secondary)
-                // A short result is shown whole, wrapping; a longer one opens below.
-                Text(MachineInput.oneLine(first, max: 120))
+                // A short result is shown whole and as written, wrapping; a longer one opens below.
+                Text(Self.headline(shown))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
