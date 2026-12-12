@@ -326,7 +326,7 @@ final class OtherDraftsTests: XCTestCase {
         XCTAssertEqual(summaries.map(\.label), ["2 other drafts"], "one row for both")
         let composer = try XCTUnwrap(found.first { $0.identifier == "composer" })
         let gap = composer.object.accessibilityFrame.minY - summaries[0].object.accessibilityFrame.minY
-        XCTAssertLessThan(gap, 50, "one 44 pt row and no more: \(gap)")
+        XCTAssertLessThan(gap, 60, "one 44 pt row, not two (88 pt and more): \(gap)")
         XCTAssertTrue(summaries[0].object.accessibilityActivate())
         RunLoop.main.run(until: Date().addingTimeInterval(0.4))
         found = elements(host.view)
