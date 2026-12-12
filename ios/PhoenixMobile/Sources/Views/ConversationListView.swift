@@ -8,9 +8,9 @@ struct ConversationListView: View {
     @State private var showNewConversation = false
     @State private var hasSavedCreation = false
     @State private var showSettings = false
-    @State private var navPath: [String]
+    @State private var navPath: [ConversationRoute]
 
-    init(path: [String] = []) { _navPath = State(initialValue: path) }
+    init(path: [String] = []) { _navPath = State(initialValue: path.map { ConversationRoute($0) }) }
 
     @State private var openingCoordinator = false
     @State private var scope = ListScope.active
@@ -67,7 +67,7 @@ struct ConversationListView: View {
                     Task {
                         defer { openingCoordinator = false }
                         if let id = await model.openCoordinator() {
-                            navPath = Self.path(navPath, pushing: id)
+                            navPath = Self.path(navPath, pushing: ConversationRoute(id))
                         }
                     }
                 } label: {
@@ -111,13 +111,14 @@ struct ConversationListView: View {
                 list
             }
             .navigationTitle("Conversations")
-            .navigationDestination(for: String.self) { conversationId in
+            .navigationDestination(for: ConversationRoute.self) { route in
+                let conversationId = route.id
                 if model.deletedProductHistoryIds.contains(conversationId) {
                     ContentUnavailableView(
                         "Conversation deleted",
                         systemImage: "trash",
                         description: Text("This Product History is no longer available."))
-                } else if let history = model.listStore.conversations.first(where: {
+                } else if !route.exactTranscript, let history = model.listStore.conversations.first(where: {
                     $0.archived == true && $0.aggregateIdentity == conversationId
                 }) {
                     ProductHistoryView(productConversationId: history.aggregateIdentity)
@@ -211,32 +212,41 @@ struct ConversationListView: View {
     /// A link into Phoenix opens over the conversation it was followed from, so going
     /// back returns there.
     private func open(_ link: ConversationLink) {
-        let show = { (target: String) in
+        let show = { (target: ConversationRoute) in
             if let messageID = link.messageID {
-                model.linkedMessage = LinkedMessage(conversationId: target, messageID: messageID)
+                model.linkedMessage = LinkedMessage(conversationId: target.id, messageID: messageID)
             }
             navPath = Self.path(navPath, following: target)
         }
         switch link.destination {
         case .transcript(let id):
-            show(id)
+            // That transcript, never a history that shares its id. A view of it already in
+            // the path is gone back to, not opened twice over one session.
+            let opened = navPath.last { $0.id == id && !showsHistory($0) }
+            show(opened ?? ConversationRoute(id, exactTranscript: true))
         case .conversation(let reference):
             Task {
                 let target = await model.navigationId(forLinkedConversation: reference)
-                show(target)
+                show(ConversationRoute(target))
             }
         case .coordinator:
             guard !openingCoordinator else { return }
             openingCoordinator = true
             Task {
                 defer { openingCoordinator = false }
-                if let id = await model.openCoordinator() { show(id) }
+                if let id = await model.openCoordinator() { show(ConversationRoute(id)) }
             }
         }
     }
 
+    /// Whether a route opens an archived conversation's history rather than a transcript.
+    private func showsHistory(_ route: ConversationRoute) -> Bool {
+        !route.exactTranscript
+            && model.listStore.conversations.contains { $0.archived == true && $0.aggregateIdentity == route.id }
+    }
+
     /// A link's conversation already in the path is gone back to; any other is pushed.
-    static func path(_ path: [String], following id: String) -> [String] {
+    static func path<Route: Equatable>(_ path: [Route], following id: Route) -> [Route] {
         guard let index = path.lastIndex(of: id) else { return path + [id] }
         return Array(path[...index])
     }
@@ -371,7 +381,7 @@ struct ConversationListView: View {
                         : model.navigationConversationId(for: conversation)
                     let isCoordinator = conversation.isCoordinator
                         || transcriptRowId == model.coordinatorConversationId
-                    NavigationLink(value: navigationId) {
+                    NavigationLink(value: ConversationRoute(navigationId)) {
                         ConversationRow(
                             conversation: conversation,
                             isCoordinator: isCoordinator,
@@ -421,21 +431,21 @@ struct ConversationListView: View {
         guard let id = model.pendingOpenConversationId else { return }
         model.pendingOpenConversationId = nil
         let target = model.notificationNavigationId(for: id)
-        navPath = Self.path(navPath, opening: target)
+        navPath = Self.path(navPath, opening: ConversationRoute(target))
         model.noteNotificationOpen(target)
     }
 
     /// A conversation already in the path is returned to, keeping its view. Replacing
     /// it with a new view of the same session would discard its draft, and the old
     /// view's closing could stop the stream the new one had just started.
-    static func path(_ path: [String], opening id: String) -> [String] {
+    static func path<Route: Equatable>(_ path: [Route], opening id: Route) -> [Route] {
         guard let index = path.lastIndex(of: id) else { return [id] }
         return Array(path[...index])
     }
 
     /// For a request that took a while, during which conversations can have opened.
     /// None of them is closed: the answer only adds one that is not there yet.
-    static func path(_ path: [String], pushing id: String) -> [String] {
+    static func path<Route: Equatable>(_ path: [Route], pushing id: Route) -> [Route] {
         path.contains(id) ? path : path + [id]
     }
 
@@ -771,5 +781,17 @@ struct UnreadDot: View {
         }
         .frame(width: 8, height: 8)
         .accessibilityLabel(Self.label(for: reason))
+    }
+}
+
+/// Where a conversation in the navigation path opens: the conversation, or, for a link
+/// that pins one, exactly that transcript, never a history that shares its id.
+struct ConversationRoute: Hashable {
+    let id: String
+    var exactTranscript = false
+
+    init(_ id: String, exactTranscript: Bool = false) {
+        self.id = id
+        self.exactTranscript = exactTranscript
     }
 }

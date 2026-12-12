@@ -70,6 +70,11 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(ConversationListView.path(["a", "b"], following: "a"), ["a"])
         XCTAssertEqual(ConversationListView.path(["a", "b"], following: "c"), ["a", "b", "c"])
         XCTAssertEqual(ConversationListView.path(["a", "b"], following: "b"), ["a", "b"])
+        // A pinned transcript is a route of its own beside a history with the same id.
+        let history = ConversationRoute("r")
+        let pinned = ConversationRoute("r", exactTranscript: true)
+        XCTAssertNotEqual(history, pinned)
+        XCTAssertEqual(ConversationListView.path([history], following: pinned), [history, pinned])
     }
 
     func testACitedMessageIsShownWhenLoadedAndReportedWhenEarlier() throws {
