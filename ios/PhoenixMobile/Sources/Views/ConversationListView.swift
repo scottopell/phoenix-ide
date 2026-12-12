@@ -593,8 +593,14 @@ private struct ProductHistoryView: View {
     @State private var onlineRefreshSucceeded = false
     /// What the reader opened in the history's rows.
     @State private var rowState = TranscriptRowState()
+    private func readOthers() {
+        otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
+        otherQueued = model.otherQueuedRows(of: productConversationId, excluding: nil)
+    }
+
     /// The conversation's unsent drafts, read when the history is shown.
     @State private var otherDrafts: [ComposerDraft] = []
+    @State private var otherQueued = AppModel.QueuedRows()
 
     var body: some View {
         VStack(spacing: 0) {
@@ -618,7 +624,7 @@ private struct ProductHistoryView: View {
                     .background(.thinMaterial)
             }
             // The drafts are this device's own: shown whether or not the history loads.
-            OtherDrafts(drafts: otherDrafts, maxHeight: 240)
+            OtherDrafts(drafts: otherDrafts, queued: otherQueued, maxHeight: 240)
             Group {
                 if let cached {
                     List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
@@ -648,7 +654,7 @@ private struct ProductHistoryView: View {
             }
         }
         .onChange(of: DraftRelations.shared.version) {
-            otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
+            readOthers()
         }
         .task(id: ProductHistoryLoadKey(
             productConversationId: productConversationId,
@@ -657,14 +663,14 @@ private struct ProductHistoryView: View {
             if cached == nil {
                 cached = model.shownCachedProductHistory(productConversationId: productConversationId)
             }
-            otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
+            readOthers()
             error = nil
             if !model.connectivity.isOnline {
                 onlineRefreshSucceeded = false
             }
             do {
                 cached = try await model.loadProductHistory(productConversationId: productConversationId)
-                otherDrafts = ComposerDraft.others(in: productConversationId, excluding: nil)
+                readOthers()
                 onlineRefreshSucceeded = model.connectivity.isOnline
             } catch is CancellationError {
                 return
