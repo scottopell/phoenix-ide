@@ -7,9 +7,9 @@ extension PhoenixMobileFixtureUITests {
             app.terminate()
             launchFixture(.questions, dark: dark)
             XCTAssertTrue(element("fixture.ready.questions").appears(within: 10))
-            XCTAssertTrue(element("tool.question.use").appears(within: 10))
             pause(1)
             attachScreenshot(named: "fixture-questions-\(name)")
+            XCTAssertTrue(element("tool.question.use").appears(within: 10))
             let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.55))
             let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.03, dy: 0.2))
             for step in 1...6 {
