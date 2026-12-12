@@ -63,4 +63,10 @@ final class CoordinatorToolTests: XCTestCase {
             }
         }
     }
+
+    func testALongResultSaysItIsCut() {
+        XCTAssertNil(CoordinatorResultCard.truncationNotice(String(repeating: "x", count: 8_000)))
+        let notice = CoordinatorResultCard.truncationNotice(String(repeating: "x", count: 65_536))
+        XCTAssertEqual(notice, "Showing the first \(8_000.formatted()) of \(65_536.formatted()) characters. Copy takes the whole result.")
+    }
 }

@@ -120,6 +120,12 @@ struct CoordinatorResultCard: View {
     /// What is drawn of a result at most, as the generic card's bound.
     static let shownCharacters = 8_000
 
+    /// What an expanded result leaves out, when it leaves anything out.
+    static func truncationNotice(_ text: String) -> String? {
+        guard text.count > shownCharacters else { return nil }
+        return "Showing the first \(shownCharacters.formatted()) of \(text.count.formatted()) characters. Copy takes the whole result."
+    }
+
     var body: some View {
         let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
         VStack(alignment: .leading, spacing: 6) {
@@ -140,6 +146,12 @@ struct CoordinatorResultCard: View {
                     .padding(6)
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
+                if let notice = Self.truncationNotice(text) {
+                    Text(notice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("tool.coordinator.truncated")
+                }
             }
             // Whenever the line above leaves anything out, the rest is a tap away.
             if CoordinatorTool.resultSummary(text) != text.trimmingCharacters(in: .whitespacesAndNewlines) {
