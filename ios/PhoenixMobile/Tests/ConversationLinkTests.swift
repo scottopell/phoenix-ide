@@ -49,7 +49,24 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(links.map(\.messageID), [nil, "m-2", nil])
     }
 
-    func testALinkedConversationOpensAtTheRowAListTapWould() throws {
+    func testALinkGoesBackToAConversationAlreadyOpenAndPushesAnyOther() {
+        XCTAssertEqual(ConversationListView.path(["a", "b"], following: "a"), ["a"])
+        XCTAssertEqual(ConversationListView.path(["a", "b"], following: "c"), ["a", "b", "c"])
+        XCTAssertEqual(ConversationListView.path(["a", "b"], following: "b"), ["a", "b"])
+    }
+
+    func testAMessageIdIsDecodedOnce() {
+        XCTAssertEqual(link("/transcript?source_transcript=row#message-m%252Fid")?.messageID, "m%2Fid")
+    }
+
+    func testAPinnedGlobalLinkOpensThatTranscript() {
+        XCTAssertEqual(
+            link("/global?source_transcript=old#message-m"),
+            ConversationLink(destination: .transcript("old"), messageID: "m"))
+        XCTAssertEqual(link("/global#message-m"), ConversationLink(destination: .coordinator, messageID: "m"))
+    }
+
+    func testALinkedConversationOpensAtTheRowAListTapWould() async throws {
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-link-tests-\(UUID().uuidString)")
         let model = AppModel()
@@ -60,9 +77,9 @@ final class ConversationLinkTests: XCTestCase {
         model.listStore.upsert(row)
         model.connectivity.setOnlineForTesting(true)
 
-        XCTAssertEqual(model.navigationId(forLinkedConversation: "row-2"), "row-2")
-        XCTAssertEqual(model.navigationId(forLinkedConversation: "pc-1"), "row-2")
-        XCTAssertEqual(model.navigationId(forLinkedConversation: "the-slug"), "row-2")
-        XCTAssertEqual(model.navigationId(forLinkedConversation: "unknown"), "unknown")
+        XCTAssertEqual(await model.navigationId(forLinkedConversation: "row-2"), "row-2")
+        XCTAssertEqual(await model.navigationId(forLinkedConversation: "pc-1"), "row-2")
+        XCTAssertEqual(await model.navigationId(forLinkedConversation: "the-slug"), "row-2")
+        XCTAssertEqual(await model.navigationId(forLinkedConversation: "unknown"), "unknown")
     }
 }

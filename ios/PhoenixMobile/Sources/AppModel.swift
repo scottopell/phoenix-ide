@@ -987,14 +987,21 @@ final class AppModel {
     }
 
     /// Where a link's conversation opens: the list's row it names, by transcript id,
-    /// Product Conversation or slug, resolved as a list tap is; else the reference itself.
-    func navigationId(forLinkedConversation reference: String) -> String {
+    /// Product Conversation or slug, resolved as a list tap is. A reference the list does
+    /// not have is resolved by the server, as the web's route is; failing that, the
+    /// reference itself is opened, and shows as unavailable.
+    func navigationId(forLinkedConversation reference: String) async -> String {
         let rows = listStore.conversations
         if let row = rows.first(where: { $0.id == reference })
             ?? rows.first(where: { $0.aggregateIdentity == reference })
             ?? rows.first(where: { $0.slug == reference })
         {
             return row.archived == true ? row.aggregateIdentity : navigationConversationId(for: row)
+        }
+        if listStore.aggregateId(forTranscriptRowId: reference) == nil, let api, connectivity.isOnline,
+           let snapshot = try? await api.getProductConversation(reference: reference, messageLimit: 1)
+        {
+            return snapshot.latest_transcript_row_id
         }
         return notificationNavigationId(for: reference)
     }

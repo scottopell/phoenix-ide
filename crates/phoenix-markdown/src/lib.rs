@@ -81,6 +81,8 @@ fn is_app_path(url: &str) -> bool {
     let Some(path) = path.strip_prefix('/') else {
         return false;
     };
+    // One trailing slash, as the web accepts and drops.
+    let path = path.strip_suffix('/').unwrap_or(path);
     let segments: Vec<&str> = path.split('/').collect();
     let named = |segment: &str| !segment.is_empty() && segment != "." && segment != "..";
     match segments.as_slice() {

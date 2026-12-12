@@ -10,7 +10,7 @@ struct ConversationLink: Equatable {
         case conversation(String)
         /// `source_transcript=<id>`: exactly that transcript.
         case transcript(String)
-        /// `/global` and `/global/<ref>`: the coordinator.
+        /// `/global` and `/global/<ref>` without a pinned transcript: the coordinator.
         case coordinator
     }
 
@@ -56,15 +56,14 @@ struct ConversationLink: Equatable {
             destination = .transcript(pin)
         case ("global", 1), ("global", 2):
             if segments.count == 2, named(segments[1]) == nil { return nil }
-            destination = .coordinator
+            destination = pin.map(Destination.transcript) ?? .coordinator
         default:
             return nil
         }
+        // `fragment` is already decoded, once.
         if let fragment = components.fragment {
-            guard fragment.hasPrefix("message-"),
-                  let id = String(fragment.dropFirst("message-".count)).removingPercentEncoding,
-                  Self.isOpaque(id)
-            else { return nil }
+            let id = String(fragment.dropFirst("message-".count))
+            guard fragment.hasPrefix("message-"), Self.isOpaque(id) else { return nil }
             messageID = id
         } else {
             messageID = nil

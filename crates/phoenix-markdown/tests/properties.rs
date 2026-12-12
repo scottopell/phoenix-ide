@@ -140,7 +140,10 @@ fn links_are_absolute_web_or_mail_only() {
 #[test]
 fn links_into_phoenix_take_the_webs_forms() {
     let uuid = "123e4567-e89b-12d3-A456-426614174000";
-    let cases: [(String, Option<String>); 22] = [
+    let cases: [(String, Option<String>); 25] = [
+        ("/c/slug/".into(), Some("/c/slug/".into())),
+        ("/global/".into(), Some("/global/".into())),
+        ("/c/slug//".into(), None),
         (format!("@conv:{uuid}"), Some(format!("/c/{uuid}"))),
         ("@conv:x".into(), None),
         (format!("@conv:{uuid}x"), None),

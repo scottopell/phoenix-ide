@@ -211,25 +211,34 @@ struct ConversationListView: View {
     /// A link into Phoenix opens over the conversation it was followed from, so going
     /// back returns there.
     private func open(_ link: ConversationLink) {
-        let target: String
+        let show = { (target: String) in
+            if let messageID = link.messageID {
+                model.linkedMessage = LinkedMessage(conversationId: target, messageID: messageID)
+            }
+            navPath = Self.path(navPath, following: target)
+        }
         switch link.destination {
-        case .conversation(let reference): target = model.navigationId(forLinkedConversation: reference)
-        case .transcript(let id): target = id
+        case .transcript(let id):
+            show(id)
+        case .conversation(let reference):
+            Task {
+                let target = await model.navigationId(forLinkedConversation: reference)
+                show(target)
+            }
         case .coordinator:
             guard !openingCoordinator else { return }
             openingCoordinator = true
             Task {
                 defer { openingCoordinator = false }
-                if let id = await model.openCoordinator() {
-                    navPath = Self.path(navPath, pushing: id)
-                }
+                if let id = await model.openCoordinator() { show(id) }
             }
-            return
         }
-        if let messageID = link.messageID {
-            model.linkedMessage = LinkedMessage(conversationId: target, messageID: messageID)
-        }
-        navPath = Self.path(navPath, pushing: target)
+    }
+
+    /// A link's conversation already in the path is gone back to; any other is pushed.
+    static func path(_ path: [String], following id: String) -> [String] {
+        guard let index = path.lastIndex(of: id) else { return path + [id] }
+        return Array(path[...index])
     }
 
     private var closeConfirmationTitle: String {
