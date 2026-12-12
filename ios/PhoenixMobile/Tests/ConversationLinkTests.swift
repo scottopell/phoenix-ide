@@ -180,4 +180,21 @@ final class ConversationLinkTests: XCTestCase {
         let opened = await model.navigationId(forLinkedConversation: "row-1")
         XCTAssertEqual(opened, "row-2")
     }
+
+    func testACitationOlderThanLoadedPagesBackWithinItsBound() {
+        func step(_ place: LinkedMessage.Place, _ older: OlderMessages, pages: Int = 0, messages: Int = 0) -> LinkedMessage.Step {
+            LinkedMessage.step(place, older: older, pagesLoaded: pages, messagesLoaded: messages)
+        }
+        let more = OlderMessages(available: true)
+        XCTAssertEqual(step(.loaded, more), .jump)
+        XCTAssertEqual(step(.notYet, more), .wait)
+        XCTAssertEqual(step(.earlierThanLoaded, more), .loadOlder)
+        XCTAssertEqual(step(.earlierThanLoaded, more, pages: 4, messages: 200), .loadOlder)
+        XCTAssertEqual(step(.earlierThanLoaded, OlderMessages(available: true, status: .loading)), .wait)
+        XCTAssertEqual(step(.earlierThanLoaded, more, pages: 5), .earlierThanLoaded, "five pages")
+        XCTAssertEqual(step(.earlierThanLoaded, more, pages: 1, messages: 1_000), .earlierThanLoaded, "a thousand messages")
+        XCTAssertEqual(step(.earlierThanLoaded, .none), .earlierThanLoaded, "nothing older")
+        XCTAssertEqual(step(.earlierThanLoaded, OlderMessages(available: true, status: .failed)), .earlierThanLoaded)
+        XCTAssertEqual(step(.earlierThanLoaded, OlderMessages(available: true, status: .unavailable)), .earlierThanLoaded)
+    }
 }

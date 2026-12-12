@@ -13,6 +13,8 @@ struct ConversationView: View {
     @State private var jump: MarkdownJump?
     @State private var pendingJump: MarkdownJump?
     @State private var citedMessageNotLoaded = false
+    /// The windows a citation has loaded looking for its message, and the count before them.
+    @State private var citationSearch: (pages: Int, startCount: Int)?
     /// What the transcript's tables are drawn at, which decides how much of one is drawn.
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @Environment(\.legibilityWeight) private var legibilityWeight
@@ -59,9 +61,13 @@ struct ConversationView: View {
         } message: {
             Text(session.lastErrorToast ?? "")
         }
-        .onChange(of: model.linkedMessage, initial: true) { showLinkedMessage() }
+        .onChange(of: model.linkedMessage, initial: true) {
+            citationSearch = nil
+            showLinkedMessage()
+        }
         .onChange(of: session.messages.count) { showLinkedMessage() }
         .onChange(of: session.showsLatest) { showLinkedMessage() }
+        .onChange(of: session.olderMessages) { showLinkedMessage() }
         .alert("Cited message not loaded", isPresented: $citedMessageNotLoaded) {
             Button("OK") {}
         } message: {
@@ -126,22 +132,35 @@ struct ConversationView: View {
     }
 
     /// The message a followed link names, once this transcript has it. Once the
-    /// transcript has the server's snapshot without it, the message is earlier than what is loaded: the
-    /// reader is told, and the transcript stays where it opened.
+    /// transcript has the server's snapshot without it, older windows are loaded to find it, up
+    /// to `LinkedMessage.maxPages` or `maxMessages`; past that the reader is told it is earlier
+    /// than what is loaded, and the transcript stays where it opened.
     private func showLinkedMessage() {
         guard let linked = model.linkedMessage,
               linked.route == (route ?? ConversationRoute(session.conversationId))
-        else { return }
-        switch LinkedMessage.place(linked.messageID, in: session.messages, live: session.showsLatest) {
-        case .loaded:
+        else {
+            citationSearch = nil
+            return
+        }
+        let place = LinkedMessage.place(linked.messageID, in: session.messages, live: session.showsLatest)
+        let search = citationSearch ?? (pages: 0, startCount: session.messages.count)
+        switch LinkedMessage.step(
+            place, older: session.olderMessages, pagesLoaded: search.pages,
+            messagesLoaded: session.messages.count - search.startCount) {
+        case .jump:
             model.linkedMessage = nil
+            citationSearch = nil
             jump = MarkdownJump(
                 messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
                 toolCallID: linked.toolCallID)
+        case .loadOlder:
+            citationSearch = (pages: search.pages + 1, startCount: search.startCount)
+            Task { await session.loadOlder() }
         case .earlierThanLoaded:
             model.linkedMessage = nil
+            citationSearch = nil
             citedMessageNotLoaded = true
-        case .notYet:
+        case .wait:
             break
         }
     }
