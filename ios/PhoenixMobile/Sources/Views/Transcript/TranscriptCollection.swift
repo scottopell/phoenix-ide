@@ -580,6 +580,15 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         send(.jumped)
         let unit = units.values.first { $0.contains(jump.messageID) }
         if case .toolRun(let run) = unit { context.rowState.set(.collapsed(run.id), open: true) }
+        // A collapsed input, such as a sub-agent's result or a handoff, opens to show it.
+        if case .message(let message) = unit { context.rowState.set(.collapsed(message.message_id), open: true) }
+        // A tool result in a turn is drawn only under its call's open chip.
+        if case .agentTurn(let turn) = unit,
+           let call = turn.results.first(where: { $0.value.message_id == jump.messageID })?.key
+            ?? jump.toolCallID.flatMap({ id in turn.calls.contains { $0.id == id } ? id : nil })
+        {
+            context.rowState.selection(.turnCall(turn.agent.message_id)).selected = call
+        }
         guard let unit, let path = dataSource.indexPath(for: .unit(unit.id)) else { return }
         collectionView.layoutIfNeeded()
         collectionView.scrollToItem(at: path, at: .centeredVertically, animated: false)
@@ -630,6 +639,7 @@ struct TranscriptRowEnvironment {
     let emphasized: Set<Int>
     let sourceServerURL: String
     let questionSettlements: QuestionSettlements
+    let openURL: OpenURLAction
     let model: AppModel?
 
     init(values: EnvironmentValues, model: AppModel?) {
@@ -638,6 +648,7 @@ struct TranscriptRowEnvironment {
         emphasized = values.markdownEmphasized
         sourceServerURL = values.sourceServerURL
         questionSettlements = values.questionSettlements
+        openURL = values.openURL
         self.model = model
     }
 }
@@ -657,6 +668,9 @@ final class TranscriptRowContext {
     /// The text blocks the rows draw, which the transcript's jumps are handed to.
     @ObservationIgnored let jumpTargets = MarkdownJumpTargets()
     @ObservationIgnored private var addNote: ((MarkdownSelection) -> Void)?
+    /// The transcript's link action, which opens links into Phoenix in the app: each
+    /// cell's hosting root would otherwise have the system's.
+    @ObservationIgnored private var openURL: OpenURLAction?
 
     func take(
         _ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef],
@@ -670,6 +684,14 @@ final class TranscriptRowContext {
         if acceptsNotes != (values.addNote != nil) { acceptsNotes = values.addNote != nil }
         if model !== values.model { model = values.model }
         addNote = values.addNote
+        openURL = values.openURL
+    }
+
+    /// The latest link action, through one that does not change.
+    @ObservationIgnored private(set) lazy var openURLAction = OpenURLAction { [weak self] url in
+        guard let action = self?.openURL else { return .systemAction }
+        action(url)
+        return .handled
     }
 
     /// The latest note action, through one that does not change while notes are accepted.
@@ -691,6 +713,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownJumpTargets, context.jumpTargets)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(\.questionSettlements, context.questionSettlements)
+            .environment(\.openURL, context.openURLAction)
             .environment(context.model)
             .environment(context.rowState)
     }
@@ -706,6 +729,7 @@ private struct ReadOnlyRow<Content: View>: View {
         content(context)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(\.questionSettlements, context.questionSettlements)
+            .environment(\.openURL, context.openURLAction)
             .environment(context.model)
             .environment(context.rowState)
     }

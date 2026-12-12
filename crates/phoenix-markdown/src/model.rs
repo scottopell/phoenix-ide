@@ -69,7 +69,8 @@ pub struct Footnote {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Text {
     pub string: String,
-    /// The URLs its spans link to, each once. Every one passed `allowed_link`.
+    /// The URLs its spans link to, each once. Every one passed `allowed_link`, or is what
+    /// `conversation_link` made of a link.
     pub targets: Vec<String>,
     pub spans: Vec<Span>,
     /// `None` when the text is empty.

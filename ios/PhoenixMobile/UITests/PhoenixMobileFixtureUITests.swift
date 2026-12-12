@@ -375,6 +375,19 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         }
     }
 
+    /// Citations and in-app paths are links, drawn as other links are.
+    func testConversationCitationsAreLinks() {
+        for (name, dark) in [("light", false), ("dark", true)] {
+            app.terminate()
+            launchFixture(.markdown, dark: dark)
+            XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
+            for label in ["the plan", "its first answer", "the review"] {
+                XCTAssertTrue(app.links[label].appears(within: 5), label)
+            }
+            attachScreenshot(named: "fixture-markdown-citations-\(name)")
+        }
+    }
+
     func testALongPressSelectsWithinABlock() {
         launchFixture(.markdown)
         XCTAssertTrue(element("fixture.ready.markdown").appears(within: 10))
