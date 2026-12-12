@@ -221,6 +221,7 @@ final class ContinuationTests: XCTestCase {
         }
         ContinuationProtocol.snapshot = (200, snapshot("pending"))
         let session = try session(continuedIn: "next")
+        session.start()
         for _ in 0..<200 where !session.continuationOpeningPending {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -230,6 +231,28 @@ final class ContinuationTests: XCTestCase {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertFalse(session.continuationOpeningPending, "read again once sent")
+    }
+
+    /// Re-reads end when the view closes, and do not outlast the last wait.
+    func testPendingReadsStopWhenTheViewCloses() async throws {
+        ConversationSession.openingRereadDelays = [.milliseconds(50), .milliseconds(50), .milliseconds(50)]
+        defer { ConversationSession.openingRereadDelays = [.seconds(2), .seconds(5), .seconds(15), .seconds(30), .seconds(60)] }
+        let pending = #"{"status":"pending","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"client_turn_key":"k","opening_authority":"generated_predecessor_context"}"#
+        ContinuationProtocol.snapshot = (200, #"{"product_conversation_id":"pc","close":null,"canonical_route":"/product-conversations/pc","requested_transcript_row_id":"c","canonical_root":{"transcript_row_id":"c","slug":"c","title":"C"},"ordinary_lifecycle":"open","latest_transcript_row_id":"next","writable_transcript_row_id":"next","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"C","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[],"before":null,"has_older":false,"latest_opening":"# + pending + "}")
+        func reads() -> Int { ContinuationProtocol.captured.filter { $0.url?.path == "/api/product-conversations/c" }.count }
+
+        let open = try session(continuedIn: "next")
+        open.start()
+        try await Task.sleep(for: .milliseconds(600))
+        XCTAssertEqual(reads(), 4, "the first read and one after each wait, then none")
+
+        ContinuationProtocol.captured = []
+        let closing = try session(continuedIn: "next")
+        closing.start()
+        for _ in 0..<100 where reads() == 0 { try await Task.sleep(for: .milliseconds(5)) }
+        closing.closeView()
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertEqual(reads(), 1, "no read after the view closed")
     }
 
     func testAnAcceptedOpeningIsALink() throws {

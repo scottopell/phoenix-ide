@@ -277,6 +277,7 @@ final class ConversationSession {
     /// of its disk-backed outbox.
     func closeView() {
         viewIsActive = false
+        openingReadTask?.cancel()
         pauseLiveTasks()
     }
 
@@ -372,6 +373,7 @@ final class ConversationSession {
 
     private func connectivityLost() {
         deliveryAllowed = false
+        openingReadTask?.cancel()
         drainTask?.cancel()
         drainTask = nil
         streamTask?.cancel()
@@ -841,7 +843,7 @@ final class ConversationSession {
                 // A retry whose answer was lost may have sent the opening (a later retry is
                 // then refused): what the server reads decides.
                 if case .retryContinuationOpening = action {
-                    Task { [weak self] in await self?.readContinuationOpening() }
+                    refreshContinuationOpening()
                 }
                 actionAttempt = nil
                 lastErrorToast = (error as? APIError)?.errorDescription
@@ -863,20 +865,26 @@ final class ConversationSession {
     private(set) var latestOpening: ContinuationOpening?
 
     /// Reads whether the continuation's opening was sent, from the product conversation.
-    /// A pending opening may still be on its way (another client's Continue publishes the
-    /// link before it sends the opening), so it is read again, later each time, until it is
-    /// accepted or the reads run out; a newer read replaces this one.
-    func readContinuationOpening() async {
-        openingReads += 1
-        let read = openingReads
+    /// No stream this session holds says when it is accepted (the acceptance is published
+    /// on the continuation's own stream), and another client's Continue publishes the link
+    /// before it sends the opening; so a pending opening is read again, later each time,
+    /// until it is accepted or the last wait has passed. One read runs at a time: a newer one
+    /// replaces it, and it stops when the view closes or the connection is lost.
+    func refreshContinuationOpening() {
+        openingReadTask?.cancel()
+        openingReadTask = Task { [weak self] in await self?.readContinuationOpening() }
+    }
+
+    private func readContinuationOpening() async {
         for (attempt, delay) in ([Duration.zero] + Self.openingRereadDelays).enumerated() {
             if attempt > 0 {
                 try? await Task.sleep(for: delay)
-                guard read == openingReads, !isHardDeleted else { return }
+                guard viewIsActive, connectivity.isOnline else { return }
             }
-            guard conversation?.continued_in_conv_id != nil || answeredOpeningPending,
+            guard !Task.isCancelled, !isHardDeleted,
+                  conversation?.continued_in_conv_id != nil || answeredOpeningPending,
                   let snapshot = try? await api.getProductConversation(reference: conversationId, messageLimit: 1),
-                  read == openingReads
+                  !Task.isCancelled
             else { return }
             latestOpening = snapshot.latest_opening
             // The server's read replaces what an answer here said.
@@ -885,9 +893,9 @@ final class ConversationSession {
         }
     }
 
-    /// The waits before each further read of a pending opening.
+    /// The waits before each further read of a pending opening; none after the last.
     static var openingRereadDelays: [Duration] = [.seconds(2), .seconds(5), .seconds(15), .seconds(30), .seconds(60)]
-    private var openingReads = 0
+    private var openingReadTask: Task<Void, Never>?
 
     private func continuationAnswered(_ result: PhoenixAPI.ContinuationResult) {
         if result.status == "dispatch_failed" {
@@ -1129,7 +1137,7 @@ final class ConversationSession {
             lastSequenceId = max(lastSequenceId, snap.lastSequenceId)
             hasStreamSnapshot = true
             snapshotCount += 1
-            if conversation?.continued_in_conv_id != nil { Task { await readContinuationOpening() } }
+            if conversation?.continued_in_conv_id != nil { refreshContinuationOpening() }
             rebuildToolUseIndex()
             if let conversation {
                 onConversationUpdate?(conversation)
@@ -1330,7 +1338,7 @@ final class ConversationSession {
                 if let v = update["updated_at"]?.stringValue { conv.updated_at = v }
                 if let v = update["continued_in_conv_id"]?.stringValue, v != conv.continued_in_conv_id {
                     conv.continued_in_conv_id = v
-                    Task { [weak self] in await self?.readContinuationOpening() }
+                    refreshContinuationOpening()
                 }
                 conversation = conv
                 persistSnapshot(authoritative: true)
