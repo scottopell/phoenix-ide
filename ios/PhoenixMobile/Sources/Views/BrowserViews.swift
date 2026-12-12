@@ -98,6 +98,12 @@ struct BrowserResultCard: View {
     /// What is drawn of a result at most, as the generic card's bound.
     static let shownCharacters = 8_000
 
+    /// What an expanded result leaves out, when it leaves anything out.
+    static func truncationNotice(_ text: String) -> String? {
+        guard text.count > shownCharacters else { return nil }
+        return "Showing the first \(shownCharacters.formatted()) of \(text.count.formatted()) characters. Copy takes the whole result."
+    }
+
     var body: some View {
         let shown = BrowserAction.resultText(text)
         let first = shown.split(separator: "\n", omittingEmptySubsequences: true).first.map(String.init) ?? ""
@@ -121,6 +127,12 @@ struct BrowserResultCard: View {
                     .padding(6)
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
+                if let notice = Self.truncationNotice(shown) {
+                    Text(notice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("tool.browser.truncated")
+                }
             }
             if long {
                 Button(expanded ? "Show less" : "Show all") {

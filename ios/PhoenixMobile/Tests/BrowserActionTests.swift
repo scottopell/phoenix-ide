@@ -44,4 +44,11 @@ final class BrowserActionTests: XCTestCase {
             }
         }
     }
+
+    func testALongResultSaysItIsCut() {
+        XCTAssertNil(BrowserResultCard.truncationNotice(String(repeating: "x", count: 8_000)))
+        XCTAssertEqual(
+            BrowserResultCard.truncationNotice(String(repeating: "x", count: 20_000)),
+            "Showing the first \(8_000.formatted()) of \(20_000.formatted()) characters. Copy takes the whole result.")
+    }
 }
