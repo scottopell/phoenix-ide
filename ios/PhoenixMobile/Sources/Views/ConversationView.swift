@@ -212,8 +212,9 @@ struct ConversationView: View {
     /// The conversation's list row, which says whether it was continued.
     private var listRow: Conversation? {
         let aggregate = productConversationId
-        return model.listStore.conversations.first {
-            aggregate.map { id in $0.aggregateIdentity == id } ?? ($0.transcriptRowIdentity == session.conversationId)
+        let rowId = session.conversationId
+        return model.listStore.conversations.first { row in
+            aggregate.map { row.aggregateIdentity == $0 } ?? (row.transcriptRowIdentity == rowId)
         }
     }
 
