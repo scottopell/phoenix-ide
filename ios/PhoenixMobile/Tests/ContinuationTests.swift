@@ -5,8 +5,15 @@ import XCTest
 
 private final class ContinuationProtocol: URLProtocol {
     static var captured: [URLRequest] = []
-    /// Answers in order; the last is repeated.
+    /// The action requests captured, without the reads of the product conversation.
+    static var actions: [URLRequest] {
+        captured.filter { $0.url?.path.hasPrefix("/api/product-conversations/") != true }
+    }
+    /// Answers to the action requests, in order; the last is repeated.
     static var answers: [(status: Int, body: String)] = []
+    /// The answer to every read of the product conversation, which a session makes on its
+    /// own and so is kept apart from the actions' answers.
+    static var snapshot: (status: Int, body: String) = (404, "{}")
 
     override class func canInit(with request: URLRequest) -> Bool {
         request.url?.host == "continuation-protocol.invalid"
@@ -16,7 +23,9 @@ private final class ContinuationProtocol: URLProtocol {
 
     override func startLoading() {
         Self.captured.append(request)
-        let answer = Self.answers.count > 1 ? Self.answers.removeFirst() : Self.answers[0]
+        let answer = request.url?.path.hasPrefix("/api/product-conversations/") == true
+            ? Self.snapshot
+            : Self.answers.count > 1 ? Self.answers.removeFirst() : Self.answers[0]
         let response = HTTPURLResponse(
             url: request.url!, statusCode: answer.status,
             httpVersion: nil, headerFields: ["Content-Type": "application/json"])!
@@ -34,6 +43,7 @@ final class ContinuationTests: XCTestCase {
     override func setUp() {
         ContinuationProtocol.captured = []
         ContinuationProtocol.answers = [(404, #"{"error":"not stubbed"}"#)]
+        ContinuationProtocol.snapshot = (404, #"{"error":"not stubbed"}"#)
         DiskStore.baseDirectory = FileManager.default.temporaryDirectory
             .appendingPathComponent("phoenix-continuation-\(UUID().uuidString)")
     }
@@ -96,15 +106,15 @@ final class ContinuationTests: XCTestCase {
         XCTAssertEqual(session.takeContinuation(), "next")
         XCTAssertNil(session.continuedInto, "taken once")
 
-        let sent = try ContinuationProtocol.captured.map(body)
+        let sent = try ContinuationProtocol.actions.map(body)
         XCTAssertEqual(sent.count, 2)
         XCTAssertEqual(sent[0]["message_id"] as? String, sent[1]["message_id"] as? String)
         XCTAssertEqual(sent[0]["handoff"] as? String, "the handoff")
         XCTAssertEqual((sent[0]["source"] as? [String: Any])?["message_id"] as? String, "summary-1")
-        XCTAssertEqual(ContinuationProtocol.captured[0].url?.path, "/api/conversations/c/continue")
+        XCTAssertEqual(ContinuationProtocol.actions[0].url?.path, "/api/conversations/c/continue")
 
         try await tap(session)
-        let third = try body(ContinuationProtocol.captured[2])
+        let third = try body(ContinuationProtocol.actions[2])
         XCTAssertNotEqual(third["message_id"] as? String, sent[0]["message_id"] as? String, "a new continuation is a new request")
     }
 
@@ -128,7 +138,7 @@ final class ContinuationTests: XCTestCase {
         session.clearErrorToast()
         try await tap(session)
         XCTAssertEqual(session.takeContinuation(), "next")
-        let sent = try ContinuationProtocol.captured.map(body)
+        let sent = try ContinuationProtocol.actions.map(body)
         XCTAssertEqual(sent[0]["message_id"] as? String, sent[1]["message_id"] as? String)
     }
 
@@ -153,7 +163,7 @@ final class ContinuationTests: XCTestCase {
         session.clearErrorToast()
         let retry = try XCTUnwrap(session.perform(.retryContinuationOpening, current: try XCTUnwrap(session.current)))
         await retry.value
-        XCTAssertEqual(ContinuationProtocol.captured.last?.url?.path, "/api/conversations/c/retry-continuation-opening")
+        XCTAssertEqual(ContinuationProtocol.actions.last?.url?.path, "/api/conversations/c/retry-continuation-opening")
         XCTAssertFalse(session.continuationOpeningPending)
         XCTAssertEqual(session.takeContinuation(), "next")
     }
@@ -162,13 +172,13 @@ final class ContinuationTests: XCTestCase {
     /// opening was not sent: the card offers to send it again.
     func testAnOpeningTheServerReadsAsNotSentOffersRetry() async throws {
         let opening = #"{"status":"pending","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"client_turn_key":"k","opening_authority":"generated_predecessor_context"}"#
-        ContinuationProtocol.answers = [(200, #"{"product_conversation_id":"pc","close":null,"canonical_route":"/product-conversations/pc","requested_transcript_row_id":"c","canonical_root":{"transcript_row_id":"c","slug":"c","title":"C"},"ordinary_lifecycle":"open","latest_transcript_row_id":"next","writable_transcript_row_id":"next","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"C","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[],"before":null,"has_older":false,"latest_opening":"# + opening + "}")]
+        ContinuationProtocol.snapshot = (200, #"{"product_conversation_id":"pc","close":null,"canonical_route":"/product-conversations/pc","requested_transcript_row_id":"c","canonical_root":{"transcript_row_id":"c","slug":"c","title":"C"},"ordinary_lifecycle":"open","latest_transcript_row_id":"next","writable_transcript_row_id":"next","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"C","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[],"before":null,"has_older":false,"latest_opening":"# + opening + "}")
         let session = try session(continuedIn: "next")
         for _ in 0..<200 where !session.continuationOpeningPending {
             try await Task.sleep(for: .milliseconds(10))
         }
         XCTAssertTrue(session.continuationOpeningPending)
-        XCTAssertEqual(ContinuationProtocol.captured.first?.url?.path, "/api/product-conversations/c")
+        XCTAssertTrue(ContinuationProtocol.captured.contains { $0.url?.path == "/api/product-conversations/c" })
         XCTAssertEqual(
             StateDetail.resolve(
                 state: session.typedState, presentationMode: "done", agentWorking: false, payload: nil,
@@ -185,8 +195,8 @@ final class ContinuationTests: XCTestCase {
         ContinuationProtocol.answers = [
             (200, #"{"conversation_id":"next","status":"dispatch_failed","error":"opening not sent"}"#),
             (409, #"{"error":"continuation_opening_not_pending"}"#),
-            (200, snapshot),
         ]
+        ContinuationProtocol.snapshot = (200, snapshot)
         let session = try session()
         try await tap(session)
         XCTAssertTrue(session.continuationOpeningPending)
@@ -211,7 +221,7 @@ final class ContinuationTests: XCTestCase {
         let session = try session()
         let task = try XCTUnwrap(session.perform(.retryContinuationSummary, current: try XCTUnwrap(session.current)))
         await task.value
-        XCTAssertEqual(ContinuationProtocol.captured.first?.url?.path, "/api/conversations/c/trigger-continuation")
+        XCTAssertEqual(ContinuationProtocol.actions.first?.url?.path, "/api/conversations/c/trigger-continuation")
     }
 
     /// Continued from another client while open here: the card offers the continuation.
