@@ -88,6 +88,13 @@ final class SearchResultTests: XCTestCase {
         guard case .raw = try XCTUnwrap(SearchResult(.keywordSearch, text: bracketed)) else { return XCTFail("a hit, not a note") }
     }
 
+    func testCRLFOutputIsOneRowPerLine() throws {
+        let text = (1...12).map { "a.swift:\($0):let x\($0) = 1" }.joined(separator: "\r\n")
+        let result = try XCTUnwrap(SearchResult(.keywordSearch, text: text))
+        XCTAssertEqual(result.rows.filter { if case .heading = $0 { false } else { true } }.count, 12)
+        XCTAssertFalse(result.rows.contains { if case .code(let line) = $0 { line.contains("\r") } else { false } })
+    }
+
     func testALongLineIsCutWhereItIsDrawnButCopiedWhole() {
         let megabyte = String(repeating: "x", count: 1_000_000)
         XCTAssertEqual(SearchResultCard.shown(megabyte).count, SearchResultCard.shownCharacters + 1)

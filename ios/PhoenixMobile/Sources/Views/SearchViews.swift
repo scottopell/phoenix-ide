@@ -79,7 +79,7 @@ enum SearchResult: Equatable {
         var groupOfPath: [String: Int] = [:]
         var notes: [String] = []
         var unread = false
-        for line in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        for line in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init) {
             guard !line.trimmingCharacters(in: .whitespaces).isEmpty else { continue }
             // A hit first: a file's path may start with "[" and its line end with "]".
             if let hit = Self.hit(line) {
@@ -104,7 +104,7 @@ enum SearchResult: Equatable {
     private init?(keywordSearch text: String) {
         var notes: [String] = []
         var lines: [String] = []
-        for raw in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
+        for raw in text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
             // A ripgrep line first: a file's path may start with "[" and its line end with "]".
@@ -225,7 +225,7 @@ enum SearchResult: Equatable {
                 [SearchRow.heading(group.path)] + group.hits.map { SearchRow.line(number: $0.line, text: $0.content) }
             }
         case .files(let files, _): return files.flatMap { [SearchRow.heading($0.path), .text($0.why)] }
-        case .raw(let text, _): return text.split(separator: "\n", omittingEmptySubsequences: false).map { .code(String($0)) }
+        case .raw(let text, _): return text.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map { .code(String($0)) }
         case .tools(let tools): return tools.map(SearchRow.code)
         case .none: return []
         }
