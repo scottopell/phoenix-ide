@@ -750,6 +750,13 @@ struct ConversationResponse: Codable {
     var conversation: Conversation
 }
 
+/// A window of a transcript's messages, as `GET …/messages` returns it.
+struct MessageSlice: Codable {
+    var messages: [Message]
+    var transcript_generation: Int64?
+    var has_older_messages: Bool
+}
+
 struct ConversationWithMessagesResponse: Codable {
     var conversation: Conversation
     var messages: [Message]
