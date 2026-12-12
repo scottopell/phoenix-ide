@@ -384,6 +384,12 @@ final class ComposerDraft {
             .filter { (!$0.stored.isEmpty || $0.durability == .unsaved) && $0.relation?.product_conversation_id == productConversationId }
     }
 
+    /// Whether this app knows which ProductConversation the server placed a row in: from
+    /// its draft, stored or open, or from a response in this process.
+    static func knowsRelation(rowId: String) -> Bool {
+        supplied[DiskStore.baseDirectory.path + "\n" + rowId] != nil || shared(rowId: rowId).relation != nil
+    }
+
     /// Every row the server placed in `productConversationId`, as this app's drafts know
     /// it: stored, open, or supplied in this process, whether or not the draft holds anything.
     static func rows(in productConversationId: String) -> Set<String> {

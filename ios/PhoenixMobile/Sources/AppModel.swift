@@ -689,10 +689,24 @@ final class AppModel {
     var sessionCountForTesting: Int { sessions.count }
     #endif
 
+    /// The rows whose stored queue holds something to send or to act on.
+    static func storedQueueRows() -> [String] {
+        let prefix = "outbox-"
+        return DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+            .filter { Outbox.storedContents(conversationId: $0) == .hasVisibleEntries }
+    }
+
     func lookUpDraftRelations() {
         guard let api, connectivity.isOnline, draftLookupTask == nil else { return }
         let coordinator = coordinatorConversationId
-        let rows = ComposerDraft.rowsWithoutRelation().filter { $0 != coordinator }
+        // Rows with a draft, and rows known only by a stored queue (a sent draft leaves
+        // none), whose ProductConversation is not known: the lookup places them.
+        let queueOnly = Self.storedQueueRows().filter {
+            listStore.serverAggregateId(forTranscriptRowId: $0) == nil && !ComposerDraft.knowsRelation(rowId: $0)
+        }
+        var seen: Set<String> = []
+        let rows = (ComposerDraft.rowsWithoutRelation() + queueOnly)
+            .filter { $0 != coordinator && seen.insert($0).inserted }
         guard !rows.isEmpty else { return }
         let generation = apiGeneration
         draftLookupTask = Task { [weak self] in

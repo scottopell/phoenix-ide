@@ -258,6 +258,22 @@ final class ReconciliationIdentityTests: XCTestCase {
         XCTAssertEqual(ComposerDraft.rowsWithoutRelation(), ["W"], "left to look up")
     }
 
+    /// REQ-IOS-026: after a relaunch, a row known only by its stored queue (its draft was
+    /// sent, so it has no file) is looked up too, and its queue shown with the others.
+    func testARowKnownOnlyByItsQueueIsLookedUp() async throws {
+        let model = makeModel()
+        let queue = Outbox(conversationId: "Q")
+        _ = await queue.enqueue(text: "still to send from Q")
+        ComposerDraft.forgetLiveDraftsForTesting()
+        XCTAssertEqual(AppModel.storedQueueRows(), ["Q"])
+        XCTAssertFalse(ComposerDraft.knowsRelation(rowId: "Q"))
+        server.existing = ["Q"]
+        await reconcile(model, products: [("product-B", "B", "B")])
+        for _ in 0..<80 where !ComposerDraft.knowsRelation(rowId: "Q") { try? await Task.sleep(for: .milliseconds(25)) }
+        XCTAssertTrue(ComposerDraft.rows(in: "pc-1").contains("Q"), "placed by the lookup")
+        XCTAssertEqual(model.otherQueuedRows(of: "pc-1", excluding: "A").rows.map(\.rowId), ["Q"], "its queue is shown")
+    }
+
     /// A lookup that found nothing is tried again when a conversation opens, as every
     /// opening of one does, not only the first.
     func testALookupIsTriedAgainWhenAConversationOpens() async throws {
