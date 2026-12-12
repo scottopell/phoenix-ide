@@ -553,6 +553,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         send(.jumped)
         let unit = units.values.first { $0.contains(jump.messageID) }
         if case .toolRun(let run) = unit { context.rowState.set(.collapsed(run.id), open: true) }
+        // A collapsed input, such as a sub-agent's result or a handoff, opens to show it.
+        if case .message(let message) = unit { context.rowState.set(.collapsed(message.message_id), open: true) }
         // A tool result in a turn is drawn only under its call's open chip.
         if case .agentTurn(let turn) = unit,
            let call = turn.results.first(where: { $0.value.message_id == jump.messageID })?.key

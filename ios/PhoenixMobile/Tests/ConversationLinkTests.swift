@@ -111,6 +111,15 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(ConversationListView.path(path, opening: route), [ConversationRoute("a"), exact])
     }
 
+    /// An anchor belongs to the destination it was opened for: a history and a pinned
+    /// transcript with one id do not take each other's.
+    func testAnAnchorBelongsToItsRoute() {
+        let pinned = LinkedMessage(route: ConversationRoute("r", exactTranscript: true), messageID: "m")
+        XCTAssertNotEqual(pinned.route, ConversationRoute("r"))
+        XCTAssertEqual(pinned.route, ConversationRoute("r", exactTranscript: true))
+        XCTAssertEqual(pinned.conversationId, "r")
+    }
+
     func testASourceToolNamesTheCallToOpen() {
         XCTAssertEqual(link("/c/row?source_transcript=row&source_tool=call-1#message-agent")?.toolCallID, "call-1")
         XCTAssertNil(link("/c/row")?.toolCallID)

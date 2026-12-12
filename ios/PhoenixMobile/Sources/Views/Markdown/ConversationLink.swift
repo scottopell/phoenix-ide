@@ -90,7 +90,9 @@ struct ConversationLink: Equatable {
 
 /// A message a link opened a transcript at, until that transcript's view shows it.
 struct LinkedMessage: Equatable {
-    let conversationId: String
+    /// The destination that shows it: a history and a transcript can share an id.
+    let route: ConversationRoute
+    var conversationId: String { route.id }
     let messageID: String
     /// The call in that message the link opens, if it names one.
     var toolCallID: String?

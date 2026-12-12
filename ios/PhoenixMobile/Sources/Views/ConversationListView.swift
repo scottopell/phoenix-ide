@@ -123,9 +123,11 @@ struct ConversationListView: View {
                 }) {
                     ProductHistoryView(productConversationId: history.aggregateIdentity)
                         .id(conversationId)
+                        .environment(\.conversationRoute, route)
                 } else if let session = model.session(for: conversationId) {
                     ConversationView(session: session)
                         .id(conversationId)
+                        .environment(\.conversationRoute, route)
                 } else {
                     Text("Configure a server first")
                 }
@@ -218,7 +220,7 @@ struct ConversationListView: View {
             let target = Self.route(route, in: navPath, showsHistory: showsHistory)
             if let messageID = link.messageID {
                 model.linkedMessage = LinkedMessage(
-                    conversationId: target.id, messageID: messageID, toolCallID: link.toolCallID)
+                    route: target, messageID: messageID, toolCallID: link.toolCallID)
             }
             navPath = Self.path(navPath, following: target)
         }
@@ -647,11 +649,12 @@ struct ProductHistoryLoadKey: Equatable {
 
 private struct ProductHistoryView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.conversationRoute) private var route
     let productConversationId: String
 
     /// The message a followed link names, once the history has it.
     private func showLinkedMessage(_ proxy: ScrollViewProxy, in cached: CachedProductHistory) {
-        guard let linked = model.linkedMessage, linked.conversationId == productConversationId,
+        guard let linked = model.linkedMessage, linked.route == (route ?? ConversationRoute(productConversationId)),
               cached.snapshot.segments.contains(where: { $0.messages.contains { $0.message_id == linked.messageID } })
         else { return }
         model.linkedMessage = nil
@@ -811,5 +814,17 @@ struct ConversationRoute: Hashable {
     init(_ id: String, exactTranscript: Bool = false) {
         self.id = id
         self.exactTranscript = exactTranscript
+    }
+}
+
+private struct ConversationRouteKey: EnvironmentKey {
+    static let defaultValue: ConversationRoute? = nil
+}
+
+extension EnvironmentValues {
+    /// The navigation route a conversation's view was opened by.
+    var conversationRoute: ConversationRoute? {
+        get { self[ConversationRouteKey.self] }
+        set { self[ConversationRouteKey.self] = newValue }
     }
 }

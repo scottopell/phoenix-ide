@@ -5,6 +5,7 @@ import SwiftUI
 struct ConversationView: View {
     @Environment(AppModel.self) private var model
     @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.conversationRoute) private var route
     let session: ConversationSession
 
     @State private var readCursor = ReadCursor()
@@ -128,7 +129,9 @@ struct ConversationView: View {
     /// transcript has the server's snapshot without it, the message is earlier than what is loaded: the
     /// reader is told, and the transcript stays where it opened.
     private func showLinkedMessage() {
-        guard let linked = model.linkedMessage, linked.conversationId == session.conversationId else { return }
+        guard let linked = model.linkedMessage,
+              linked.route == (route ?? ConversationRoute(session.conversationId))
+        else { return }
         switch LinkedMessage.place(linked.messageID, in: session.messages, live: session.showsLatest) {
         case .loaded:
             model.linkedMessage = nil

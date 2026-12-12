@@ -119,6 +119,19 @@ final class CollapsedRowStateTests: XCTestCase {
         XCTAssertEqual(controller.rowStateForTesting.selection(.turnCall("m-turn")).selected, "c-read")
     }
 
+    func testAJumpToACollapsedInputOpensIt() throws {
+        let inputs = FixtureScenario.machineInputMessages
+        let target = try XCTUnwrap(inputs.first { $0.inputOrigin == .systemGenerated })
+        let messages = inputs + (0..<40).map(Self.filler)
+        let (controller, window) = try transcript(messages)
+        defer { window.isHidden = true }
+        XCTAssertFalse(controller.rowStateForTesting.isOpen(.collapsed(target.message_id)))
+        update(controller, messages, jump: MarkdownJump(
+            messageID: target.message_id, blockIndex: 0, range: NSRange(location: 0, length: 0)))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        XCTAssertTrue(controller.rowStateForTesting.isOpen(.collapsed(target.message_id)), "the cited input is shown")
+    }
+
     func testAnOpenedInputIsKeptByItsTranscript() throws {
         let inputs = FixtureScenario.machineInputMessages
         let messages = inputs + (0..<80).map(Self.filler)
