@@ -295,15 +295,19 @@ struct ConversationListView: View {
                 }
             }
         } else {
-            List {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    if let stale = staleness(at: context.date) {
-                        Text(stale)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .listRowSeparator(.hidden)
-                    }
+            // Above the list, not a row of it: a row with nothing in it still takes a row's
+            // height, which left a band under Ember whenever the cache was fresh.
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                if let stale = staleness(at: context.date) {
+                    Text(stale)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 4)
                 }
+            }
+            List {
                 Picker("Show", selection: $scope) {
                     ForEach(ListScope.allCases) { Text($0.rawValue).tag($0) }
                 }
