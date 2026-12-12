@@ -3,8 +3,8 @@ use std::collections::HashSet;
 use std::fmt::Write;
 
 use phoenix_markdown::{
-    allowed_link, parse, Block, Document, SpanTarget, Text, MAX_DEPTH, MAX_LINE_DEPTH,
-    MAX_NOTE_RESCAN,
+    allowed_link, conversation_link, parse, Block, Document, SpanTarget, Text, MAX_DEPTH,
+    MAX_LINE_DEPTH, MAX_NOTE_RESCAN,
 };
 use proptest::prelude::*;
 
@@ -47,7 +47,10 @@ fn check_structure(document: &Document, first: u32) {
         let distinct: HashSet<&String> = text.targets.iter().collect();
         assert_eq!(distinct.len(), text.targets.len(), "targets are unique");
         for url in &text.targets {
-            assert!(allowed_link(url).is_some(), "{url}");
+            assert!(
+                allowed_link(url).is_some() || conversation_link(url).as_deref() == Some(url),
+                "{url}"
+            );
         }
         let mut previous = 0;
         for span in &text.spans {
@@ -81,7 +84,6 @@ fn links_are_absolute_web_or_mail_only() {
         ("irc://x", false),
         ("xmpp:a", false),
         ("phoenix://x", false),
-        ("/c/x", false),
         ("x/y", false),
         ("//x.y", false),
         ("https:", false),
@@ -132,6 +134,63 @@ fn links_are_absolute_web_or_mail_only() {
             assert_eq!(text.string, "t", "{source}");
             assert_eq!(!text.spans.is_empty(), allowed, "{source}");
         }
+    }
+}
+
+#[test]
+fn links_into_phoenix_take_the_webs_forms() {
+    let uuid = "123e4567-e89b-12d3-A456-426614174000";
+    let cases: [(String, Option<String>); 25] = [
+        ("/c/slug/".into(), Some("/c/slug/".into())),
+        ("/global/".into(), Some("/global/".into())),
+        ("/c/slug//".into(), None),
+        (format!("@conv:{uuid}"), Some(format!("/c/{uuid}"))),
+        ("@conv:x".into(), None),
+        (format!("@conv:{uuid}x"), None),
+        (format!("@conv: {uuid}"), None),
+        (
+            "@transcript:row-1".into(),
+            Some("/transcript?source_transcript=row-1".into()),
+        ),
+        ("@transcript:row 1".into(), None),
+        (
+            "@transcript:r/1?x#message-m:2".into(),
+            Some("/transcript?source_transcript=r%2F1%3Fx#message-m%3A2".into()),
+        ),
+        ("@transcript:row-1#m-2".into(), None),
+        ("@transcript:row-1#message-".into(), None),
+        ("@transcript:#message-m".into(), None),
+        ("@transcript:row-1#message-a#b".into(), None),
+        ("/c/slug".into(), Some("/c/slug".into())),
+        (
+            "/c/slug?source_transcript=r#message-m".into(),
+            Some("/c/slug?source_transcript=r#message-m".into()),
+        ),
+        (
+            "/product-conversations/p".into(),
+            Some("/product-conversations/p".into()),
+        ),
+        ("/chains/root".into(), Some("/chains/root".into())),
+        (
+            "/transcript?source_transcript=r".into(),
+            Some("/transcript?source_transcript=r".into()),
+        ),
+        ("/global/g".into(), Some("/global/g".into())),
+        ("/c/a/b".into(), None),
+        ("/c/..".into(), None),
+        ("//c/x".into(), None),
+        ("/settings".into(), None),
+        ("/c/\u{200b}x".into(), None),
+    ];
+    for (url, expected) in cases {
+        assert_eq!(conversation_link(&url), expected, "{url}");
+        let document = parse(&format!("[t](<{url}>)"), 0);
+        let text = texts(&document.blocks)[0];
+        assert_eq!(text.targets.first(), expected.as_ref(), "{url}");
+        assert_eq!(text.spans.is_empty(), expected.is_none(), "{url}");
+        // An image is never a link into Phoenix.
+        let document = parse(&format!("![t](<{url}>)"), 0);
+        assert!(texts(&document.blocks)[0].spans.is_empty(), "{url}");
     }
 }
 

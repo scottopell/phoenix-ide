@@ -1,0 +1,1 @@
+Part of 04006. The server renames a conversation (`/api/product-conversations/:reference/title`) and regenerates its name (`/regenerate-name`); iOS can do neither. Add rename (with the server's revision check) and regenerate where the web offers them, offline disabled. Tests: requests and the conflict path; the list and title update from the server's answer.

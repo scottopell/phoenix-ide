@@ -231,7 +231,7 @@ struct StateDetailBody: View {
             BoundedStateCard(availableHeight: availableHeight) { cardView(card) }
                 .id(card.identity)
         case .openConversation(let successorConversationId):
-            NavigationLink(value: resolveNavigation(successorConversationId)) {
+            NavigationLink(value: ConversationRoute(resolveNavigation(successorConversationId))) {
                 Label(StateCardText.openConversation, systemImage: "arrow.right.circle")
             }
             .font(.callout.bold())
