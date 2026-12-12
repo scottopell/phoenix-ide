@@ -18,6 +18,10 @@ struct ConversationView: View {
     /// has focus.
     @State private var emphasized: Set<Int> = []
     @State private var composerFocus = false
+    /// The ProductConversation's other unsent drafts, read when the conversation opens and
+    /// when its draft's relation becomes known.
+    @State private var otherDrafts: [ComposerDraft] = []
+    @State private var keyboardShown = false
     /// The earlier contexts read from the Product History, oldest first, once asked for.
     @State private var earlierSegments: [ProductConversationSegment] = []
     @State private var earlierLoaded = 0
@@ -51,11 +55,21 @@ struct ConversationView: View {
             Text(session.lastErrorToast ?? "")
         }
         .onAppear {
+            readOtherDrafts()
             session.start()
             // REQ-IOS-026: whenever a conversation opens, drafts with no relation are looked up.
             model.lookUpDraftRelations()
             readCursor.appeared()
             advanceRead()
+        }
+        .onChange(of: session.draft.relation) { readOtherDrafts() }
+        // Another row's draft learned its relation, by a lookup or a list.
+        .onChange(of: DraftRelations.shared.version) { readOtherDrafts() }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillShowNotification)) { _ in
+            keyboardShown = true
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIResponder.keyboardWillHideNotification)) { _ in
+            keyboardShown = false
         }
         .onDisappear {
             readCursor.disappeared()
@@ -158,6 +172,8 @@ struct ConversationView: View {
                     Text("Open this conversation once while connected to read it offline.")
                 }
                 .frame(maxHeight: .infinity)
+                // The other rows' drafts are on this device, whether or not this transcript is.
+                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
             } else {
                 ConversationTranscriptView(
                     messages: session.messages,
@@ -189,6 +205,7 @@ struct ConversationView: View {
                     .padding(.horizontal, 12)
                     .background(.bar)
                 }
+                OtherDrafts(drafts: otherDrafts, maxHeight: availableHeight * 0.3, collapsed: keyboardShown)
                 ComposerView(
                     session: session, draft: session.draft, focusRequest: $composerFocus, availableHeight: availableHeight)
             }
@@ -257,6 +274,12 @@ struct ConversationView: View {
                 earlierStatus = .unavailable
             }
         }
+    }
+
+    private func readOtherDrafts() {
+        otherDrafts = session.draft.relation.map {
+            ComposerDraft.others(in: $0.product_conversation_id, excluding: session.conversationId)
+        } ?? []
     }
 
     private func advanceRead() {

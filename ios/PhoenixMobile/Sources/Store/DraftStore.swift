@@ -99,6 +99,15 @@ final class ComposerDraft {
         /// The stored draft is unreadable or from a newer app version. An empty
         /// draft stands in for it until the process ends, and is never written.
         case standIn
+
+        /// What a draft's composer, or its block elsewhere, says about it; nil once saved.
+        var note: String? {
+            switch self {
+            case .saved: nil
+            case .unsaved: "This draft could not be saved and may not survive a restart."
+            case .standIn: "This draft can't be saved on this device and is lost when the app restarts."
+            }
+        }
     }
 
     static let version = 1
@@ -173,8 +182,9 @@ final class ComposerDraft {
             return draft
         }
         // A draft starts with the relation already known for its row (ios_draft.allium):
-        // the newest a response supplied in this process, else the list's.
-        if draft.stored.relation == nil, let known = supplied[key] ?? knownRelation(rowId) { draft.supply(known) }
+        // the newest a response supplied in this process, else the list's. Not a change to
+        // which drafts belong where: the row had no draft until now.
+        if draft.stored.relation == nil, let known = supplied[key] ?? knownRelation(rowId) { draft.change { $0.relation = known } }
         return draft
     }
 
@@ -230,6 +240,7 @@ final class ComposerDraft {
     func supply(_ relation: DraftRelation) {
         guard stored.relation != relation else { return }
         change { $0.relation = relation }
+        DraftRelations.shared.changed()
     }
 
     func markCoordinator() {
@@ -360,6 +371,51 @@ final class ComposerDraft {
             let draft = shared(rowId: rowId)
             return !draft.stored.isEmpty && draft.stored.relation == nil && draft.stored.coordinator != true
         }
+    }
+
+    /// The other non-empty drafts the server placed in `productConversationId`, by row,
+    /// stored or open: what the read-only blocks show (REQ-IOS-026).
+    static func others(in productConversationId: String, excluding rowId: String?) -> [ComposerDraft] {
+        let prefix = fileName(rowId: "")
+        let stored = DiskStore.names(withPrefix: prefix).map { String($0.dropFirst(prefix.count)) }
+        return Set(stored + live.values.map(\.rowId)).subtracting([rowId].compactMap { $0 }).sorted()
+            .map { shared(rowId: $0) }
+            // A draft emptied by Discard whose removal failed is kept, to say so.
+            .filter { (!$0.stored.isEmpty || $0.durability == .unsaved) && $0.relation?.product_conversation_id == productConversationId }
+    }
+
+    /// Everything the draft holds as text, for Copy text: its text, its notes, the note
+    /// being written, and a submission still being handed to the queue.
+    var copiedText: String {
+        var parts: [String] = []
+        if !stored.text.isEmpty { parts.append(stored.text) }
+        for annotation in annotations {
+            parts.append("Note \(annotation.number) on \u{201C}\(annotation.anchor.quotation)\u{201D}: \(annotation.note)")
+        }
+        if let unfinished = stored.unfinished_note {
+            parts.append("Unfinished note on \u{201C}\(unfinished.anchor.quotation)\u{201D}: \(unfinished.note)")
+        }
+        if let submission = stored.submission {
+            if !submission.text.isEmpty { parts.append("Being sent: \(submission.text)") }
+            for annotation in submission.annotations.sorted(by: { $0.number < $1.number }) {
+                parts.append("Being sent, note \(annotation.number) on \u{201C}\(annotation.anchor.quotation)\u{201D}: \(annotation.note)")
+            }
+        }
+        return parts.joined(separator: "\n\n")
+    }
+
+    /// Empties the draft's text, images and notes. Refused while a submission is being
+    /// handed to the queue, whose contents are not the reader's to drop.
+    @discardableResult
+    func discard() -> Bool {
+        guard stored.submission == nil else { return false }
+        change {
+            $0.text = ""
+            $0.images = []
+            $0.annotations = []
+            $0.unfinished_note = nil
+        }
+        return true
     }
 
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
@@ -581,4 +637,13 @@ final class ComposerDraft {
         live = [:]
         deleted = []
     }
+}
+
+/// Which drafts belong to which ProductConversation changed: a view that shows a
+/// conversation's other drafts reads them again.
+@MainActor @Observable
+final class DraftRelations {
+    static let shared = DraftRelations()
+    private(set) var version = 0
+    func changed() { version &+= 1 }
 }

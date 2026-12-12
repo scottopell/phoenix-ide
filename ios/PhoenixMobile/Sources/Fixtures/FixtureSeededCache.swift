@@ -22,7 +22,27 @@ enum FixtureSeededCache {
         let args = ProcessInfo.processInfo.arguments
         seed(count: args.firstIndex(of: countFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? 51,
              continued: args.contains(continuedFlag))
+        if args.contains(otherDraftFlag) { seedOtherDraft() }
     }
+
+    /// `-seed-other-draft`: an earlier transcript of the same ProductConversation holds an
+    /// unsent draft, with a note and an image, shown read-only above the composer.
+    static let otherDraftFlag = "-seed-other-draft"
+
+    @MainActor
+    static func seedOtherDraft() {
+        let relation = DraftRelation(product_conversation_id: "seeded-heavy-product", source: .list)
+        ComposerDraft.shared(rowId: conversationId).supply(relation)
+        let other = ComposerDraft.shared(rowId: "\(conversationId)-earlier")
+        other.text = "Before we ship, double-check the migration on staging and note anything the release notes should say."
+        other.images = [ImagePayload(data: redSquare, media_type: "image/png")]
+        other.supply(relation)
+        let anchor = DraftTextAnchor(message_id: "m", sequence_id: 1, block_index: 0, utf16_start: 0, utf16_end: 5, quotation: "Heavy")
+        if other.startNote(at: anchor) { other.editUnfinishedNote("Ask about the rollback") }
+    }
+
+    /// A 2x2 red PNG.
+    private static let redSquare = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAFklEQVR4nGP8z8Dwn4GBgYGJAQoAAP//AwB0BAGZ6Rk4WQAAAABJRU5ErkJggg=="
 
     /// Seeds the cache with the last `count` of the 484 messages.
     @MainActor

@@ -183,13 +183,7 @@ struct ComposerView: View {
                 || !draft.images.isEmpty || !draft.annotations.isEmpty)
     }
 
-    private var durabilityNote: String? {
-        switch draft.durability {
-        case .saved: nil
-        case .unsaved: "This draft could not be saved and may not survive a restart."
-        case .standIn: "Drafts in this conversation can't be saved on this device."
-        }
-    }
+    private var durabilityNote: String? { draft.durability.note }
 
     private var attachmentChips: some View {
         ScrollView(.horizontal, showsIndicators: false) {
