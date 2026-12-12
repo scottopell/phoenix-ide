@@ -17,12 +17,20 @@ struct ComposerInputRow: View {
     /// Six lines, the least the field grows to wherever it is shown.
     static let minimumMaxLines = 6
 
-    /// The lines the field grows to in a screen `availableHeight` tall: up to two fifths
-    /// of it, so a long message (a review, say) is read whole while the transcript keeps
-    /// the rest; never fewer than six.
+    /// The transcript's height that a growing field leaves it, at the least.
+    static let transcriptFloor: CGFloat = 120
+    /// The field's padding and the row's, around its lines.
+    static let fieldChrome: CGFloat = 32
+
+    /// The lines the field grows to in `availableHeight`, the height it shares with the
+    /// transcript: up to two fifths of it, and six lines where there is room for them, so
+    /// a long message (a review, say) is read whole; never so many that the transcript
+    /// is left less than `transcriptFloor`, and never fewer than one.
     static func maxLines(availableHeight: CGFloat, lineHeight: CGFloat) -> Int {
         guard lineHeight > 0 else { return minimumMaxLines }
-        return max(minimumMaxLines, Int(availableHeight * 0.4 / lineHeight))
+        let wanted = max(minimumMaxLines, Int(availableHeight * 0.4 / lineHeight))
+        let room = Int((availableHeight - transcriptFloor - fieldChrome) / lineHeight)
+        return max(1, min(wanted, room))
     }
 
     var body: some View {
@@ -74,7 +82,7 @@ struct ComposerView: View {
     @Bindable var draft: ComposerDraft
     /// Set to move accessibility focus to the message field; cleared once it has.
     var focusRequest: Binding<Bool> = .constant(false)
-    /// The conversation screen's height, which the message field grows into.
+    /// The height the message field shares with the transcript, which it grows into.
     var availableHeight: CGFloat?
     /// Read so that the field's line count follows a change of text size.
     @Environment(\.dynamicTypeSize) private var typeSize
