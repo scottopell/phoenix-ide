@@ -183,7 +183,8 @@ struct ConversationView: View {
                     .padding(.horizontal, 12)
                     .background(.bar)
                 }
-                ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
+                ComposerView(
+                    session: session, draft: session.draft, focusRequest: $composerFocus, availableHeight: availableHeight)
             }
         }
     }
