@@ -625,6 +625,29 @@ final class ConversationSession {
         await outbox.dismiss(localId)
     }
 
+    /// A queued message can be withdrawn: the conversation takes actions and the server
+    /// can be reached.
+    var canWithdrawSteering: Bool { acceptsConversationActions && connectivity.isOnline }
+
+    /// Entries whose withdrawal is under way.
+    private(set) var withdrawing: Set<String> = []
+
+    /// Takes a message queued for after the current turn out of the server's queue,
+    /// then out of this queue. A failure leaves it queued and says why.
+    func withdrawSteering(_ localId: String) async {
+        guard !withdrawing.contains(localId),
+              outbox.visibleEntries.contains(where: { $0.localId == localId && $0.status == .steeringQueued })
+        else { return }
+        withdrawing.insert(localId)
+        defer { withdrawing.remove(localId) }
+        do {
+            try await api.withdrawSteeringMessage(conversationId: conversationId, messageId: localId)
+            await outbox.dismiss(localId)
+        } catch {
+            lastErrorToast = (error as? APIError)?.errorDescription ?? error.localizedDescription
+        }
+    }
+
     func beginArchiving() -> Bool {
         guard !isArchiving, outbox.visibleEntries.isEmpty else { return false }
         setCloseAdmissionFenced(true)
@@ -1149,6 +1172,10 @@ final class ConversationSession {
         case .steerMessageQueued(let seq, let messageId):
             guard applyIfNewer(seq) else { return }
             outbox.markAccepted(messageId, steering: true)
+
+        case .steerMessageCancelled(let seq, let messageId):
+            guard applyIfNewer(seq) else { return }
+            Task { await outbox.dismiss(messageId) }
 
         case .errorEvent(let seq, let message, let retryable):
             guard applyIfNewer(seq) else { return }

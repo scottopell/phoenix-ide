@@ -107,6 +107,8 @@ enum PhoenixEvent: Sendable {
     case agentDone(seq: Int64)
     case conversationUpdate(seq: Int64, conversation: JSONValue)
     case steerMessageQueued(seq: Int64, messageId: String)
+    /// A queued message was taken out of the queue, from this client or another.
+    case steerMessageCancelled(seq: Int64, messageId: String)
     case errorEvent(seq: Int64, message: String, retryable: Bool)
     case conversationBecameTerminal(seq: Int64)
     case conversationHardDeleted(seq: Int64, conversationId: String)
@@ -238,6 +240,10 @@ enum PhoenixEvent: Sendable {
         case "steer_message_queued":
             guard let messageId = json["message_id"]?.stringValue else { return nil }
             return .steerMessageQueued(seq: seq, messageId: messageId)
+
+        case "steer_message_cancelled":
+            guard let messageId = json["message_id"]?.stringValue else { return nil }
+            return .steerMessageCancelled(seq: seq, messageId: messageId)
 
         case "error":
             let typedError = json["error"]

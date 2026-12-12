@@ -381,7 +381,10 @@ struct OutboxEntryView: View {
             entry: entry,
             withheldReason: session.withheldReason(for: entry),
             onRetry: { session.retryEntry(entry.localId) },
-            onDiscard: { Task { await session.dismissEntry(entry.localId) } })
+            onDiscard: { Task { await session.dismissEntry(entry.localId) } },
+            onWithdraw: session.canWithdrawSteering
+                ? { Task { await session.withdrawSteering(entry.localId) } } : nil,
+            withdrawing: session.withdrawing.contains(entry.localId))
     }
 }
 
@@ -390,6 +393,10 @@ struct OutboxEntryBody: View {
     var withheldReason: String? = nil
     let onRetry: () -> Void
     let onDiscard: () -> Void
+    /// Takes a message queued for after the current turn out of the queue; nil where
+    /// that cannot be done now (offline).
+    var onWithdraw: (() -> Void)? = nil
+    var withdrawing = false
 
     var body: some View {
         VStack(alignment: .trailing, spacing: 3) {
@@ -433,9 +440,20 @@ struct OutboxEntryBody: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         case .steeringQueued:
-            Label("Queued for after current turn", systemImage: "text.append")
-                .font(.caption2)
-                .foregroundStyle(.secondary)
+            HStack(spacing: 12) {
+                Label("Queued for after current turn", systemImage: "text.append")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                if withdrawing {
+                    ProgressView().controlSize(.mini)
+                } else if let onWithdraw {
+                    Button("Withdraw", action: onWithdraw)
+                        .font(.caption.bold())
+                        .frame(minHeight: 44)
+                        .accessibilityHint("Takes it out of the queue; it is not sent")
+                        .accessibilityIdentifier("outbox.withdraw")
+                }
+            }
         case .failed, .recoverableInconsistency:
             HStack(spacing: 12) {
                 if let err = entry.lastError {
