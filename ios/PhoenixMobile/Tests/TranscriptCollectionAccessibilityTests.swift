@@ -120,6 +120,34 @@ final class TranscriptCollectionAccessibilityTests: XCTestCase {
         check(collection, "inside SwiftUI")
     }
 
+    /// Task 43012: the earlier contexts' rows speak as VoiceOver reads them: the load row
+    /// as a button naming the context it loads, each boundary as a heading with its number
+    /// and title.
+    func testEarlierContextRowsSpeakTheirNumbersAsHeadings() throws {
+        func segment(_ ordinal: Int, _ row: String) -> ProductConversationSegment {
+            ProductConversationSegment(
+                segment_ordinal: Int64(ordinal), transcript_row_id: row, slug: row, title: "Title \(row)",
+                messages: [Self.message(100 + ordinal)], handoff: nil)
+        }
+        let controller = TranscriptCollectionController()
+        try host(controller)
+        controller.update(
+            messages: (0..<2).map(Self.message), toolIndex: [:], streamingText: "", streamingRequestId: nil,
+            environment: TranscriptRowEnvironment(values: EnvironmentValues(), model: nil),
+            earlier: EarlierContexts(
+                segments: [segment(0, "first"), segment(1, "second")], exist: true, loaded: 1, currentRowId: "live"))
+        let collection = controller.collectionView!
+        collection.contentOffset.y = -collection.adjustedContentInset.top
+        func found() -> [NSObject] { elements(collection) }
+        turnMainRunLoop { found().contains { $0.accessibilityLabel == "Context 2 of 3, Title second" } }
+        let all = found()
+        let headings = all.filter { $0.accessibilityTraits.contains(.header) }.compactMap(\.accessibilityLabel)
+        XCTAssertEqual(headings, ["Context 2 of 3, Title second", "Context 3 of 3, this context"], describe(all))
+        let load = all.first { ($0.accessibilityLabel ?? "").hasPrefix("Load context") }
+        XCTAssertEqual(load?.accessibilityLabel, "Load context 1 of 3")
+        XCTAssertTrue(load?.accessibilityTraits.contains(.button) ?? false, "the load row is a button")
+    }
+
     /// A row drawn before the call it answers is in the tool index is drawn again once it
     /// is: the tool's own card, not the generic one.
     func testARowFollowsTheToolIndexItWasDrawnWith() throws {
