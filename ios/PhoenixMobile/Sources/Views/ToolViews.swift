@@ -348,10 +348,10 @@ enum ToolResultCard {
             } else {
                 self = .generic
             }
-        case .askUserQuestion, .plain, .generic:
         case .coordinator:
             // A refusal is shown as it is; an empty result has nothing to collapse.
             self = !isError && !text.isEmpty ? .coordinator(text) : .generic
+        case .askUserQuestion, .plain, .generic:
             self = .generic
         }
     }
