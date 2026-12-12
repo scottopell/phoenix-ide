@@ -39,7 +39,7 @@ extension FixtureScenario {
             ("tool-empty", "linear__list_comments", .object(["issue": .string("PHX-12")]), "", false),
             ("tool-long", "github__list_issues", .object(["repo": .string("phoenix-ide"), "state": .string("open")]), long, false),
             ("tool-failed", "sentry__get_event", .object(["id": .string("4c1f")]), "MCP server sentry is not connected", true),
-            ("tool-known", "search", .object(["query": .string("TranscriptScrollBridge")]),
+            ("tool-known", "search_conversations", .object(["query": .string("TranscriptScrollBridge")]),
              "ios/PhoenixMobile/Sources/Views/Transcript/TranscriptScroll.swift:12", false),
         ]
     }()
