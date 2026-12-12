@@ -177,6 +177,28 @@ final class ContinuationTests: XCTestCase {
             .card(.continuationOpeningPending("next")))
     }
 
+    /// A retry whose answer was lost had sent the opening: the next retry is refused, and the
+    /// server's read of the opening clears the card.
+    func testARetryRefusedAfterALostAnswerReadsTheOpeningAgain() async throws {
+        let accepted = #"{"status":"accepted","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"accepted_message_id":"m","opening_authority":"generated_predecessor_context","presentation":"boundary"}"#
+        let snapshot = #"{"product_conversation_id":"pc","close":null,"canonical_route":"/product-conversations/pc","requested_transcript_row_id":"c","canonical_root":{"transcript_row_id":"c","slug":"c","title":"C"},"ordinary_lifecycle":"open","latest_transcript_row_id":"next","writable_transcript_row_id":"next","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"C","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[],"before":null,"has_older":false,"latest_opening":"# + accepted + "}"
+        ContinuationProtocol.answers = [
+            (200, #"{"conversation_id":"next","status":"dispatch_failed","error":"opening not sent"}"#),
+            (409, #"{"error":"continuation_opening_not_pending"}"#),
+            (200, snapshot),
+        ]
+        let session = try session()
+        try await tap(session)
+        XCTAssertTrue(session.continuationOpeningPending)
+        session.clearErrorToast()
+        let retry = try XCTUnwrap(session.perform(.retryContinuationOpening, current: try XCTUnwrap(session.current)))
+        await retry.value
+        for _ in 0..<200 where session.continuationOpeningPending {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(session.continuationOpeningPending, "the server read the opening as sent")
+    }
+
     func testAnAcceptedOpeningIsALink() throws {
         let opening = try JSONDecoder().decode(ContinuationOpening.self, from: Data(
             #"{"status":"accepted","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"accepted_message_id":"m","opening_authority":"generated_predecessor_context","presentation":"boundary"}"#.utf8))

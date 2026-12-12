@@ -838,6 +838,11 @@ final class ConversationSession {
                 if case .cancel = action {
                     cancelNeedsAgentDoneFallback = false
                 }
+                // A retry whose answer was lost may have sent the opening (a later retry is
+                // then refused): what the server reads decides.
+                if case .retryContinuationOpening = action {
+                    Task { [weak self] in await self?.readContinuationOpening() }
+                }
                 actionAttempt = nil
                 lastErrorToast = (error as? APIError)?.errorDescription
                     ?? error.localizedDescription
@@ -859,10 +864,12 @@ final class ConversationSession {
 
     /// Reads whether the continuation's opening was sent, from the product conversation.
     func readContinuationOpening() async {
-        guard conversation?.continued_in_conv_id != nil,
+        guard conversation?.continued_in_conv_id != nil || answeredOpeningPending,
               let snapshot = try? await api.getProductConversation(reference: conversationId, messageLimit: 1)
         else { return }
         latestOpening = snapshot.latest_opening
+        // The server's read replaces what an answer here said.
+        answeredOpeningPending = false
     }
 
     private func continuationAnswered(_ result: PhoenixAPI.ContinuationResult) {

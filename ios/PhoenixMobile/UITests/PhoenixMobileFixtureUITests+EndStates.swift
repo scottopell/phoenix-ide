@@ -5,7 +5,7 @@ extension PhoenixMobileFixtureUITests {
     func testEndStatesCaptureEachAppearance() throws {
         let cards: [(String, String?)] = [
             ("creationCancelled", "state.needsAction"), ("completed", nil),
-            ("failed", "state.error"), ("continuationFailed", "state.needsAction"),
+            ("failed", "state.error"), ("continuationFailed", "state.continuationFailed"),
         ]
         for (card, shown) in cards {
             for (name, dark) in [("light", false), ("dark", true)] {
