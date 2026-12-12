@@ -577,13 +577,12 @@ struct PhoenixAPI: Sendable {
         conversationId: String,
         requestId: String?,
         answers: [String: String],
-        notes: [String: String] = [:]
+        annotations: [String: QuestionAnnotation] = [:]
     ) async throws {
         struct SuccessResponse: Codable { var success: Bool? }
         var body: [String: Any] = ["answers": answers]
         if let requestId { body["request_id"] = requestId }
-        // The server's QuestionAnnotation: a note per answer, by question text.
-        if !notes.isEmpty { body["annotations"] = notes.mapValues { ["notes": $0] } }
+        if !annotations.isEmpty { body["annotations"] = annotations.mapValues(\.wire) }
         _ = try await post(
             "api/conversations/\(conversationId)/respond",
             body: body,

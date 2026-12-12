@@ -263,7 +263,7 @@ struct StateDetailBody: View {
                 isOnline: isOnline,
                 acceptsActions: acceptsActions,
                 busy: busy,
-                onAnswer: { onAction(.respondToQuestions(requestId: requestId, answers: $0, notes: $1)) },
+                onAnswer: { onAction(.respondToQuestions(requestId: requestId, answers: $0, annotations: $1)) },
                 onDismiss: { onAction(.dismissQuestion(requestId: requestId)) })
         case .emptyQuestions(let requestId):
             emptyQuestionCard(requestId: requestId)
