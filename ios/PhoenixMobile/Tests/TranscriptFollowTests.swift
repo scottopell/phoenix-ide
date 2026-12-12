@@ -573,12 +573,8 @@ final class TranscriptFollowTests: XCTestCase {
     func testReadingTheQueueBelowTheReplyIsNotMoved() async throws {
         let session = session()
         let model = Model("Start.")
-        let view = try transcript(model, session)
-        // Queued once the transcript is shown, as the app's queue is drawn. Hosted here,
-        // a transcript first laid out with this tall a queue draws no rows when it is the
-        // process's first test (tasks/42013); in the app it draws them
-        // (testATallQueueAtLoadIsDrawn).
         await queue(session, 40)
+        let view = try transcript(model, session)
         settled(view)
         // The bubble's end is above the top edge, and this is not the very bottom.
         read { view.contentOffset.y -= 300 }
