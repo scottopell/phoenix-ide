@@ -85,6 +85,13 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(LinkedMessage.place("old", in: [message], live: true), .earlierThanLoaded)
     }
 
+    func testASourceToolNamesTheCallToOpen() {
+        XCTAssertEqual(link("/c/row?source_transcript=row&source_tool=call-1#message-agent")?.toolCallID, "call-1")
+        XCTAssertNil(link("/c/row")?.toolCallID)
+        XCTAssertNil(link("/c/row?source_tool=a&source_tool=b"))
+        XCTAssertNil(link("/c/row?source_tool=a%20b"))
+    }
+
     func testAMessageIdIsDecodedOnce() {
         XCTAssertEqual(link("/transcript?source_transcript=row#message-m%252Fid")?.messageID, "m%2Fid")
     }

@@ -129,7 +129,9 @@ struct ConversationView: View {
         switch LinkedMessage.place(linked.messageID, in: session.messages, live: session.showsLatest) {
         case .loaded:
             model.linkedMessage = nil
-            jump = MarkdownJump(messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0))
+            jump = MarkdownJump(
+                messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
+                toolCallID: linked.toolCallID)
         case .earlierThanLoaded:
             model.linkedMessage = nil
             citedMessageNotLoaded = true

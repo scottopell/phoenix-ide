@@ -212,18 +212,22 @@ struct ConversationListView: View {
     /// A link into Phoenix opens over the conversation it was followed from, so going
     /// back returns there.
     private func open(_ link: ConversationLink) {
-        let show = { (target: ConversationRoute) in
+        let show = { (route: ConversationRoute) in
+            // A view of the same transcript already in the path is gone back to, not
+            // opened twice over one session; a history keeps a route of its own.
+            let target = showsHistory(route)
+                ? route
+                : navPath.last { $0.id == route.id && !showsHistory($0) } ?? route
             if let messageID = link.messageID {
-                model.linkedMessage = LinkedMessage(conversationId: target.id, messageID: messageID)
+                model.linkedMessage = LinkedMessage(
+                    conversationId: target.id, messageID: messageID, toolCallID: link.toolCallID)
             }
             navPath = Self.path(navPath, following: target)
         }
         switch link.destination {
         case .transcript(let id):
-            // That transcript, never a history that shares its id. A view of it already in
-            // the path is gone back to, not opened twice over one session.
-            let opened = navPath.last { $0.id == id && !showsHistory($0) }
-            show(opened ?? ConversationRoute(id, exactTranscript: true))
+            // That transcript, never a history that shares its id.
+            show(ConversationRoute(id, exactTranscript: true))
         case .conversation(let reference):
             Task {
                 let target = await model.navigationId(forLinkedConversation: reference)

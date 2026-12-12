@@ -103,6 +103,22 @@ final class CollapsedRowStateTests: XCTestCase {
         XCTAssertGreaterThan(openBodies(window, "transcript.toolChip.opened"), 0, "and drawn open")
     }
 
+    func testAJumpToATurnNamingACallOpensThatCall() throws {
+        let turn = try JSONDecoder().decode(Message.self, from: Data(#"""
+            {"message_id":"m-turn","sequence_id":1,"message_type":"agent","content":[
+             {"type":"text","text":"Reading the store."},
+             {"type":"tool_use","id":"c-read","name":"read_file","input":{"path":"Store.swift"}},
+             {"type":"tool_use","id":"c-search","name":"search","input":{"pattern":"x"}}]}
+            """#.utf8))
+        let messages = [turn] + (0..<40).map(Self.filler)
+        let (controller, window) = try transcript(messages)
+        defer { window.isHidden = true }
+        update(controller, messages, jump: MarkdownJump(
+            messageID: "m-turn", blockIndex: 0, range: NSRange(location: 0, length: 0), toolCallID: "c-read"))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.8))
+        XCTAssertEqual(controller.rowStateForTesting.selection(.turnCall("m-turn")).selected, "c-read")
+    }
+
     func testAnOpenedInputIsKeptByItsTranscript() throws {
         let inputs = FixtureScenario.machineInputMessages
         let messages = inputs + (0..<80).map(Self.filler)

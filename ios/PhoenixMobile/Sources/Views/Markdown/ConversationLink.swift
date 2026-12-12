@@ -17,10 +17,13 @@ struct ConversationLink: Equatable {
     let destination: Destination
     /// From `#message-<id>`: where in the transcript it opens.
     let messageID: String?
+    /// From `source_tool=<id>`: the call in that message it opens.
+    var toolCallID: String?
 
-    init(destination: Destination, messageID: String?) {
+    init(destination: Destination, messageID: String?, toolCallID: String? = nil) {
         self.destination = destination
         self.messageID = messageID
+        self.toolCallID = toolCallID
     }
 
     /// Nil for a URL that is not one of the web's in-app paths. An absolute URL is never
@@ -37,6 +40,12 @@ struct ConversationLink: Equatable {
             guard let decoded = segment.removingPercentEncoding,
                   !decoded.isEmpty, decoded != ".", decoded != ".." else { return nil }
             return decoded
+        }
+        let tools = (components.queryItems ?? []).filter { $0.name == "source_tool" }
+        guard tools.count <= 1 else { return nil }
+        if let tool = tools.first {
+            guard let value = tool.value, Self.isOpaque(value) else { return nil }
+            toolCallID = value
         }
         let pins = (components.queryItems ?? []).filter { $0.name == "source_transcript" }
         let pin: String?
@@ -83,6 +92,8 @@ struct ConversationLink: Equatable {
 struct LinkedMessage: Equatable {
     let conversationId: String
     let messageID: String
+    /// The call in that message the link opens, if it names one.
+    var toolCallID: String?
     var token = UUID()
 
     enum Place: Equatable {

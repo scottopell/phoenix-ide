@@ -556,6 +556,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         // A tool result in a turn is drawn only under its call's open chip.
         if case .agentTurn(let turn) = unit,
            let call = turn.results.first(where: { $0.value.message_id == jump.messageID })?.key
+            ?? jump.toolCallID.flatMap({ id in turn.calls.contains { $0.id == id } ? id : nil })
         {
             context.rowState.selection(.turnCall(turn.agent.message_id)).selected = call
         }
