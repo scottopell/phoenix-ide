@@ -91,13 +91,14 @@ final class QuestionRequestTests: XCTestCase {
         let api = try makeAPI()
         try await api.respondToQuestion(
             conversationId: "conversation-a", requestId: "request-q2",
-            answers: ["Which?": "Second"], notes: ["Which?": "only on main"])
+            answers: ["Which?": "Second"],
+            annotations: ["Which?": QuestionAnnotation(notes: "only on main", preview: "[ ][ ]")])
         try await api.respondToQuestion(
             conversationId: "conversation-a", requestId: "request-q3", answers: ["Which?": "Second"])
         let requests = QuestionRequestProtocol.captured
         XCTAssertEqual(
-            (try payload(requests[0])["annotations"] as? [String: [String: String]])?["Which?"]?["notes"],
-            "only on main")
+            try payload(requests[0])["annotations"] as? [String: [String: String]],
+            ["Which?": ["notes": "only on main", "preview": "[ ][ ]"]])
         XCTAssertNil(try payload(requests[1])["annotations"], "no notes, no annotations")
     }
 

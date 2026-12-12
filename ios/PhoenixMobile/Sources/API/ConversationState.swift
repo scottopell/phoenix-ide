@@ -212,6 +212,8 @@ struct UserQuestion: Equatable, Hashable {
     struct Option: Equatable, Hashable {
         var label: String
         var description: String
+        /// What choosing the option would look like (code, a layout), as the agent wrote it.
+        var preview: String? = nil
     }
 
     var question: String
@@ -228,7 +230,8 @@ struct UserQuestion: Equatable, Hashable {
                 guard let label = option["label"]?.stringValue else { return nil }
                 return Option(
                     label: label,
-                    description: option["description"]?.stringValue ?? "")
+                    description: option["description"]?.stringValue ?? "",
+                    preview: option["preview"]?.stringValue)
             },
             multiSelect: json["multiSelect"]?.boolValue ?? false)
     }
@@ -268,14 +271,34 @@ enum QuestionAnswers {
         return result
     }
 
-    /// The notes to send with the answers: each question's note, trimmed, for the
-    /// questions asked; blank notes are left out.
-    static func notes(questions: [UserQuestion], notes: [String: String]) -> [String: String] {
-        var result: [String: String] = [:]
+    /// What to send with the answers, by question text, as the web's question panel
+    /// sends it: the note, trimmed, and for a single-select question the chosen option's
+    /// preview. A question with neither is left out.
+    static func annotations(
+        questions: [UserQuestion], selections: [String: Set<String>], notes: [String: String]
+    ) -> [String: QuestionAnnotation] {
+        var result: [String: QuestionAnnotation] = [:]
         for question in questions {
             let note = (notes[question.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            if !note.isEmpty { result[question.question] = note }
+            let chosen = selections[question.question] ?? []
+            let preview = question.multiSelect
+                ? nil : question.options.first { chosen.contains($0.label) }?.preview
+            let annotation = QuestionAnnotation(notes: note.isEmpty ? nil : note, preview: preview)
+            if annotation.notes != nil || annotation.preview != nil { result[question.question] = annotation }
         }
+        return result
+    }
+}
+
+/// The server's QuestionAnnotation: what goes with one answer besides the answer.
+struct QuestionAnnotation: Equatable, Hashable {
+    var notes: String?
+    var preview: String?
+
+    var wire: [String: String] {
+        var result: [String: String] = [:]
+        if let notes { result["notes"] = notes }
+        if let preview { result["preview"] = preview }
         return result
     }
 }

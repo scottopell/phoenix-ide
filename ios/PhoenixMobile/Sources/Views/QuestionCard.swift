@@ -19,7 +19,7 @@ struct QuestionCard: View {
             acceptsActions: session.acceptsConversationActions,
             busy: session.actionInFlight != nil,
             onAnswer: {
-                session.perform(.respondToQuestions(requestId: requestId, answers: $0, notes: $1))
+                session.perform(.respondToQuestions(requestId: requestId, answers: $0, annotations: $1))
             },
             onDismiss: { session.perform(.dismissQuestion(requestId: requestId)) })
     }
@@ -30,8 +30,8 @@ struct QuestionCardBody: View {
     let isOnline: Bool
     let acceptsActions: Bool
     let busy: Bool
-    /// The answers, and the notes on them, by question text.
-    let onAnswer: ([String: String], [String: String]) -> Void
+    /// The answers, and what goes with them, by question text.
+    let onAnswer: ([String: String], [String: QuestionAnnotation]) -> Void
     let onDismiss: () -> Void
 
     /// Selected option labels per question text. Single-select questions
@@ -84,7 +84,8 @@ struct QuestionCardBody: View {
 
                 Button(StateCardText.sendAnswers) {
                     if let answers = encodedAnswers {
-                        onAnswer(answers, QuestionAnswers.notes(questions: questions, notes: notes))
+                        onAnswer(answers, QuestionAnswers.annotations(
+                            questions: questions, selections: selections, notes: notes))
                         // Selections deliberately kept: on success the state
                         // change unmounts this card; on failure the user's
                         // choices must survive for retry.

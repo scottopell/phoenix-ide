@@ -27,8 +27,9 @@ enum ConversationAction: Equatable {
     case provideTaskFeedback(TaskFeedback)
     /// Answer the agent's questions (awaiting_user_response). Answers are
     /// keyed by question text, encoded per QuestionAnswers.
-    /// `notes`: the user's note on each answer, by question text (`QuestionAnswers.notes`).
-    case respondToQuestions(requestId: String?, answers: [String: String], notes: [String: String] = [:])
+    /// `annotations`: what goes with each answer, by question text (`QuestionAnswers.annotations`).
+    case respondToQuestions(
+        requestId: String?, answers: [String: String], annotations: [String: QuestionAnnotation] = [:])
     /// Dismiss the questions without answering and return the conversation to idle.
     case dismissQuestion(requestId: String?)
 
