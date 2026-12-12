@@ -169,6 +169,12 @@ final class ConversationSession {
     }
 
     private var transcriptGeneration: Int64?
+    /// Whether the server has messages before the first one here, and their load's state.
+    private(set) var olderMessages = OlderMessages.none
+    /// Which loaded window an older-messages load belongs to: each snapshot starts another.
+    private var olderWindow = 0
+    /// The transcript here is known to reach the conversation's first message.
+    private var olderExhausted = false
     private var deliveryAllowed = true
     private(set) var snapshotSyncedAt: Date?
 
@@ -926,11 +932,30 @@ final class ConversationSession {
             }
             cancelNeedsAgentDoneFallback = false
             clearResolvedActionIfStateAdvanced(currentState: typedState)
+            let previousFirst = messages.map(\.sequence_id).min()
             messages = Self.reconcileTranscript(
                 existing: messages,
                 incoming: snap.messages,
                 coverage: snap.transcriptCoverage,
                 generationMatches: generationMatches)
+            // A load of older messages still out is of the window this replaces.
+            olderWindow += 1
+            switch snap.transcriptCoverage {
+            case .tail:
+                // A tail joined to a transcript already read to its start leaves nothing older.
+                let keptStart = generationMatches && olderExhausted && previousFirst != nil
+                    && messages.map(\.sequence_id).min() == previousFirst
+                olderExhausted = keptStart
+                olderMessages = OlderMessages(available: !keptStart)
+            case .complete:
+                olderExhausted = true
+                olderMessages = .none
+            case .preserve:
+                if !generationMatches {
+                    olderExhausted = false
+                    olderMessages = .none
+                }
+            }
             transcriptGeneration = snap.transcriptGeneration
             durableMessageSequenceCeiling = Self.durableCeilingAfterInit(
                 anchor: snap.pendingAnchorSequenceId,
@@ -1397,6 +1422,11 @@ final class ConversationSession {
         case .preserve:
             return existing.sorted { $0.sequence_id < $1.sequence_id }
         case .tail:
+            // A cache that does not reach the window would leave a gap no one sees: the
+            // transcript is the window, and what is older is loaded again.
+            guard let first = incoming.map(\.sequence_id).min(),
+                  existing.contains(where: { $0.sequence_id >= first })
+            else { return incoming.isEmpty ? existing.sorted { $0.sequence_id < $1.sequence_id } : incoming.sorted { $0.sequence_id < $1.sequence_id } }
             var byId = Dictionary(uniqueKeysWithValues: existing.map { ($0.message_id, $0) })
             for message in incoming {
                 byId[message.message_id] = message
@@ -1489,5 +1519,69 @@ enum PassagePlace: Equatable {
         case .notDrawn: "This passage is in a part of the table that is not shown."
         case .gone: "This passage is no longer in the conversation."
         }
+    }
+}
+
+/// The messages a transcript has before its first loaded one.
+struct OlderMessages: Equatable, Sendable {
+    enum Status: Equatable, Sendable {
+        case ready
+        case loading
+        case failed
+        /// Offline: nothing older can be read until the connection returns.
+        case unavailable
+    }
+
+    var available: Bool
+    var status = Status.ready
+
+    static let none = OlderMessages(available: false)
+    static let pageSize = 50
+}
+
+extension ConversationSession {
+    /// Loads the window before the first loaded message, keeping one contiguous range.
+    func loadOlder() async {
+        guard olderMessages.available, olderMessages.status != .loading,
+              let first = messages.map(\.sequence_id).min()
+        else { return }
+        guard connectivity.isOnline else {
+            olderMessages.status = .unavailable
+            return
+        }
+        olderMessages.status = .loading
+        let window = olderWindow
+        do {
+            let slice = try await api.getMessages(
+                conversationId: conversationId, before: first, limit: OlderMessages.pageSize)
+            // The window it was asked for was replaced, or no longer begins where it was
+            // asked: what came back may not adjoin it. The new window decides what is older.
+            guard window == olderWindow, messages.map(\.sequence_id).min() == first else {
+                if olderMessages.status == .loading { olderMessages.status = .ready }
+                return
+            }
+            guard let merged = Self.prependingOlder(slice, to: messages, generation: transcriptGeneration)
+            else {
+                // Another generation: older messages may still exist, so the reader can retry.
+                olderMessages.status = .failed
+                return
+            }
+            messages = merged
+            olderMessages = OlderMessages(available: slice.has_older_messages)
+            olderExhausted = !slice.has_older_messages
+            rebuildToolUseIndex()
+            persistSnapshot()
+        } catch {
+            olderMessages.status = connectivity.isOnline ? .failed : .unavailable
+        }
+    }
+
+    /// The window before `existing`, put in front of it; nil when it is of another generation.
+    nonisolated static func prependingOlder(_ slice: MessageSlice, to existing: [Message], generation: Int64?) -> [Message]? {
+        if let generation, let sliceGeneration = slice.transcript_generation, generation != sliceGeneration { return nil }
+        let first = existing.map(\.sequence_id).min() ?? .max
+        let known = Set(existing.map(\.message_id))
+        let older = slice.messages.filter { $0.sequence_id < first && !known.contains($0.message_id) }
+        return (older + existing).sorted { $0.sequence_id < $1.sequence_id }
     }
 }

@@ -1,1 +1,0 @@
-Part of 04007. Renderers for planning tools: `propose_task` (Explore mode: the proposed task's title and body, collapsed) and `skill` invocations (the skill name and arguments; the skill message itself is already rendered). Cover: proposed, rejected or error.
