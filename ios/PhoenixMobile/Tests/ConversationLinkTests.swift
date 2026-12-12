@@ -77,9 +77,13 @@ final class ConversationLinkTests: XCTestCase {
         model.listStore.upsert(row)
         model.connectivity.setOnlineForTesting(true)
 
-        XCTAssertEqual(await model.navigationId(forLinkedConversation: "row-2"), "row-2")
-        XCTAssertEqual(await model.navigationId(forLinkedConversation: "pc-1"), "row-2")
-        XCTAssertEqual(await model.navigationId(forLinkedConversation: "the-slug"), "row-2")
-        XCTAssertEqual(await model.navigationId(forLinkedConversation: "unknown"), "unknown")
+        let id_row_2 = await model.navigationId(forLinkedConversation: "row-2")
+        XCTAssertEqual(id_row_2, "row-2")
+        let id_pc_1 = await model.navigationId(forLinkedConversation: "pc-1")
+        XCTAssertEqual(id_pc_1, "row-2")
+        let id_the_slug = await model.navigationId(forLinkedConversation: "the-slug")
+        XCTAssertEqual(id_the_slug, "row-2")
+        let id_unknown = await model.navigationId(forLinkedConversation: "unknown")
+        XCTAssertEqual(id_unknown, "unknown")
     }
 }
