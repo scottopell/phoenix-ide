@@ -857,6 +857,8 @@ final class AppModel {
     private(set) var nudgeAuthorizationHint: String?
     /// Set by a notification tap; the list view navigates and clears it.
     var pendingOpenConversationId: String?
+    /// The message a followed link opens its transcript at; the transcript's view takes it.
+    var linkedMessage: LinkedMessage?
     /// How often a notification tap opened each conversation: a view that stays
     /// on screen through one learns of it here.
     private(set) var notificationOpens: [String: Int] = [:]
@@ -982,6 +984,19 @@ final class AppModel {
         deletedProductHistoryIds.remove(productConversationId)
         Self.supplyRelations(from: cached, productConversationId: productConversationId, onlyWhereMissing: false)
         return cached
+    }
+
+    /// Where a link's conversation opens: the list's row it names, by transcript id,
+    /// Product Conversation or slug, resolved as a list tap is; else the reference itself.
+    func navigationId(forLinkedConversation reference: String) -> String {
+        let rows = listStore.conversations
+        if let row = rows.first(where: { $0.id == reference })
+            ?? rows.first(where: { $0.aggregateIdentity == reference })
+            ?? rows.first(where: { $0.slug == reference })
+        {
+            return row.archived == true ? row.aggregateIdentity : navigationConversationId(for: row)
+        }
+        return notificationNavigationId(for: reference)
     }
 
     func navigationConversationId(for conversation: Conversation) -> String {

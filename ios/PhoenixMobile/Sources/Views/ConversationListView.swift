@@ -201,6 +201,35 @@ struct ConversationListView: View {
                 consumePendingNavigation()
             }
         }
+        .environment(\.openURL, OpenURLAction { url in
+            guard let link = ConversationLink(url: url) else { return .systemAction }
+            open(link)
+            return .handled
+        })
+    }
+
+    /// A link into Phoenix opens over the conversation it was followed from, so going
+    /// back returns there.
+    private func open(_ link: ConversationLink) {
+        let target: String
+        switch link.destination {
+        case .conversation(let reference): target = model.navigationId(forLinkedConversation: reference)
+        case .transcript(let id): target = id
+        case .coordinator:
+            guard !openingCoordinator else { return }
+            openingCoordinator = true
+            Task {
+                defer { openingCoordinator = false }
+                if let id = await model.openCoordinator() {
+                    navPath = Self.path(navPath, pushing: id)
+                }
+            }
+            return
+        }
+        if let messageID = link.messageID {
+            model.linkedMessage = LinkedMessage(conversationId: target, messageID: messageID)
+        }
+        navPath = Self.path(navPath, pushing: target)
     }
 
     private var closeConfirmationTitle: String {

@@ -54,6 +54,8 @@ struct ConversationView: View {
         } message: {
             Text(session.lastErrorToast ?? "")
         }
+        .onChange(of: model.linkedMessage, initial: true) { showLinkedMessage() }
+        .onChange(of: session.messages.count) { showLinkedMessage() }
         .onAppear {
             readOtherDrafts()
             session.start()
@@ -110,6 +112,15 @@ struct ConversationView: View {
         emphasized = [number]
         showsNotes = false
         return .drawn
+    }
+
+    /// The message a followed link names, once this transcript has it.
+    private func showLinkedMessage() {
+        guard let linked = model.linkedMessage, linked.conversationId == session.conversationId,
+              session.messages.contains(where: { $0.message_id == linked.messageID })
+        else { return }
+        model.linkedMessage = nil
+        jump = MarkdownJump(messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0))
     }
 
     /// Focus goes to the chip, or to the composer when no notes are left; the

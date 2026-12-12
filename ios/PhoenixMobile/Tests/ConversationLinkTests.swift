@@ -1,0 +1,68 @@
+import XCTest
+
+@testable import PhoenixMobile
+
+/// Links into Phoenix from conversation Markdown open in the app, as on the web.
+@MainActor
+final class ConversationLinkTests: XCTestCase {
+    private func link(_ string: String) -> ConversationLink? {
+        URL(string: string).flatMap { ConversationLink(url: $0) }
+    }
+
+    func testTheWebsInAppPathsAreLinks() {
+        XCTAssertEqual(link("/c/slug"), ConversationLink(destination: .conversation("slug"), messageID: nil))
+        XCTAssertEqual(link("/c/slug/")?.destination, .conversation("slug"))
+        XCTAssertEqual(link("/product-conversations/pc-1")?.destination, .conversation("pc-1"))
+        XCTAssertEqual(link("/chains/root")?.destination, .conversation("root"))
+        XCTAssertEqual(link("/c/a%20b")?.destination, .conversation("a b"))
+        XCTAssertEqual(link("/global")?.destination, .coordinator)
+        XCTAssertEqual(link("/global/g")?.destination, .coordinator)
+        XCTAssertEqual(
+            link("/transcript?source_transcript=r%2F1#message-m%3A2"),
+            ConversationLink(destination: .transcript("r/1"), messageID: "m:2"))
+        XCTAssertEqual(
+            link("/c/slug?source_transcript=row-1#message-m"),
+            ConversationLink(destination: .transcript("row-1"), messageID: "m"))
+    }
+
+    func testWhatTheWebDoesNotRouteIsNotALink() {
+        for string in [
+            "https://phoenix.local/c/slug", "//phoenix.local/c/slug", "/settings", "/c", "/c/a/b", "/c/..",
+            "/transcript", "/transcript?source_transcript=", "/transcript?source_transcript=a&source_transcript=b",
+            "/transcript?source_transcript=a%20b", "/c/x#m-1", "/c/x#message-", "c/x", "mailto:a@b.co",
+        ] {
+            XCTAssertNil(link(string), string)
+        }
+    }
+
+    /// What the Markdown parser makes of each citation is a link the app opens.
+    func testCitationsFromTheParserAreLinks() throws {
+        let uuid = "123e4567-e89b-12d3-a456-426614174000"
+        let block = try XCTUnwrap(MarkdownParser.parse(
+            "[a](@conv:\(uuid)) [b](@transcript:row-1#message-m-2) [c](/c/slug)").blocks.first)
+        guard case .paragraph(let paragraph) = block else { return XCTFail("paragraph") }
+        let links = paragraph.spans.compactMap { span -> ConversationLink? in
+            guard case .link(let url) = span.target else { return nil }
+            return ConversationLink(url: url)
+        }
+        XCTAssertEqual(links.map(\.destination), [.conversation(uuid), .transcript("row-1"), .conversation("slug")])
+        XCTAssertEqual(links.map(\.messageID), [nil, "m-2", nil])
+    }
+
+    func testALinkedConversationOpensAtTheRowAListTapWould() throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-link-tests-\(UUID().uuidString)")
+        let model = AppModel()
+        model.connectivity.stopObservingForTesting()
+        var row = try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"row-2"}"#.utf8))
+        row.product_conversation_id = "pc-1"
+        row.slug = "the-slug"
+        model.listStore.upsert(row)
+        model.connectivity.setOnlineForTesting(true)
+
+        XCTAssertEqual(model.navigationId(forLinkedConversation: "row-2"), "row-2")
+        XCTAssertEqual(model.navigationId(forLinkedConversation: "pc-1"), "row-2")
+        XCTAssertEqual(model.navigationId(forLinkedConversation: "the-slug"), "row-2")
+        XCTAssertEqual(model.navigationId(forLinkedConversation: "unknown"), "unknown")
+    }
+}
