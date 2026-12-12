@@ -1099,6 +1099,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case notes
         case patch
         case readFile = "read-file"
+        case coordinator
         case presentSvg = "present-svg"
         case images
         case subAgents = "subagents"
