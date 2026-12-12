@@ -267,4 +267,15 @@ enum QuestionAnswers {
         }
         return result
     }
+
+    /// The notes to send with the answers: each question's note, trimmed, for the
+    /// questions asked; blank notes are left out.
+    static func notes(questions: [UserQuestion], notes: [String: String]) -> [String: String] {
+        var result: [String: String] = [:]
+        for question in questions {
+            let note = (notes[question.question] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            if !note.isEmpty { result[question.question] = note }
+        }
+        return result
+    }
 }
