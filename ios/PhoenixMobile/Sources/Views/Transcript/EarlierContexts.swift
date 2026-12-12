@@ -156,3 +156,36 @@ struct ContextBoundaryRow: View {
         .padding(.vertical, 4)
     }
 }
+
+/// The row above the live transcript's first loaded message while older ones exist. It
+/// loads them as the reader reaches it; a failed load offers to try again.
+struct OlderLoadRow: View {
+    let older: OlderMessages
+    let load: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            switch older.status {
+            case .ready, .loading:
+                ProgressView().controlSize(.small)
+                Text("Loading earlier messages…").font(.callout).foregroundStyle(.secondary)
+            case .failed:
+                Label("Earlier messages didn't load", systemImage: "exclamationmark.triangle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Retry", action: load).font(.callout.bold())
+            case .unavailable:
+                Label("Earlier messages unavailable offline", systemImage: "icloud.slash")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Retry", action: load).font(.callout.bold())
+            }
+            Spacer(minLength: 0)
+        }
+        .frame(minHeight: 44)
+        .onAppear { if older.status == .ready { load() } }
+        .onChange(of: older) { if older.status == .ready { load() } }
+        .accessibilityElement(children: .combine)
+        .accessibilityIdentifier("transcript.loadOlder")
+    }
+}
