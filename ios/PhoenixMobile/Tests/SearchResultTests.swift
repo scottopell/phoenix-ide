@@ -1,0 +1,91 @@
+import XCTest
+
+@testable import PhoenixMobile
+
+/// The search tools' results, read as the web reads them.
+final class SearchResultTests: XCTestCase {
+    private func card(_ tool: String, _ text: String, error: Bool = false) -> ToolResultCard {
+        ToolResultCard(
+            content: .object(["tool_use_id": .string("t"), "content": .string(text), "is_error": .bool(error)]),
+            toolUse: ToolUseRef(name: tool, input: nil),
+            displayData: nil)
+    }
+
+    func testSearchHitsAreGroupedByFileWithTheToolsNotes() throws {
+        let text = "a/b.swift:3: let x = 1\na/b.swift:9:let y = 2\nc:d.rs:12: weird: path\n\n[Results limited to 3 matches. Use a more specific pattern or path to narrow results.]"
+        let result = try XCTUnwrap(SearchResult(.search, text: text))
+        guard case .matches(let groups, let notes) = result else { return XCTFail("matches") }
+        XCTAssertEqual(groups.map(\.path), ["a/b.swift", "c:d.rs"])
+        XCTAssertEqual(groups[0].hits.map(\.line), [3, 9])
+        XCTAssertEqual(groups[0].hits.map(\.content), ["let x = 1", "let y = 2"])
+        XCTAssertEqual(groups[1].hits.map(\.content), ["weird: path"])
+        XCTAssertEqual(notes, ["Results limited to 3 matches. Use a more specific pattern or path to narrow results."])
+        XCTAssertEqual(result.summary, "3 matches in 2 files")
+    }
+
+    func testSearchWithoutMatches() throws {
+        XCTAssertEqual(SearchResult(.search, text: "No matches found."), SearchResult.none(notes: []))
+        XCTAssertEqual(
+            SearchResult(.search, text: "\n\n[Walk truncated at 50000 entries. Narrow `path` or `include`.]"),
+            SearchResult.none(notes: ["Walk truncated at 50000 entries. Narrow `path` or `include`."]))
+        XCTAssertEqual(SearchResult.none(notes: []).summary, "no matches")
+    }
+
+    func testOutputNotShapedAsTheToolsIsShownAsItIs() {
+        XCTAssertNil(SearchResult(.search, text: "something else entirely"))
+        XCTAssertNil(SearchResult(.search, text: "path/only.swift:12"))
+        XCTAssertNil(SearchResult(.search, text: ""))
+        XCTAssertNil(SearchResult(.keywordSearch, text: "no colon here\nnor here"))
+        XCTAssertNil(SearchResult(.toolSearch, text: "{\"tools\":[1]}"))
+        XCTAssertNil(SearchResult(.toolSearch, text: "not json"))
+        guard case .generic = card("search", "Invalid regex pattern: x", error: true) else { return XCTFail("error") }
+        guard case .generic = card("search", "something else") else { return XCTFail("unshaped") }
+        guard case .search = card("search", "No matches found.") else { return XCTFail("none") }
+    }
+
+    func testKeywordSearchFilesAndNotes() throws {
+        let text = "Sources/A.swift: Defines the store.\n  Sources/B.swift:   Calls it nightly.\n\n[note: 1 search term(s) skipped as too broad — narrow them to include their matches.]"
+        let result = try XCTUnwrap(SearchResult(.keywordSearch, text: text))
+        guard case .files(let files, let notes) = result else { return XCTFail("files") }
+        XCTAssertEqual(files.map(\.path), ["Sources/A.swift", "Sources/B.swift"])
+        XCTAssertEqual(files.map(\.why), ["Defines the store.", "Calls it nightly."])
+        XCTAssertEqual(notes, ["note: 1 search term(s) skipped as too broad — narrow them to include their matches."])
+        XCTAssertEqual(result.summary, "2 relevant files")
+    }
+
+    func testKeywordSearchWithoutMatchesKeepsItsNotes() {
+        XCTAssertEqual(
+            SearchResult(.keywordSearch, text: "No matches found for the given search terms.\n\n[results truncated: search scope is large — use more specific search terms for complete results.]"),
+            SearchResult.none(notes: ["results truncated: search scope is large — use more specific search terms for complete results."]))
+        XCTAssertEqual(SearchResult(.keywordSearch, text: "No relevant files found for that."), SearchResult.none(notes: []))
+    }
+
+    func testKeywordSearchRawRipgrepFallback() throws {
+        let text = "a.swift:4:  call()\nb.swift-5-  context\n--\nc.swift:9:def\nd.swift: Some reason."
+        guard case .raw(let raw, let notes) = try XCTUnwrap(SearchResult(.keywordSearch, text: text)) else {
+            return XCTFail("raw")
+        }
+        XCTAssertEqual(raw, text)
+        XCTAssertEqual(notes, [])
+    }
+
+    func testToolSearch() throws {
+        XCTAssertEqual(
+            SearchResult(.toolSearch, text: #"{"tools":["github__create_issue","github__list_issues"]}"#),
+            SearchResult.tools(["github__create_issue", "github__list_issues"]))
+        XCTAssertEqual(SearchResult(.toolSearch, text: #"{"tools":[]}"#), SearchResult.none(notes: []))
+        XCTAssertEqual(SearchResult.tools(["a"]).summary, "1 tool")
+    }
+
+    func testACallShowsWhatItAskedFor() {
+        XCTAssertEqual(
+            SearchTool.query(.search, input: .object(["pattern": .string("fn x"), "path": .string("src"), "include": .string("*.rs")])),
+            "\"fn x\" in src (*.rs)")
+        XCTAssertEqual(
+            SearchTool.query(.keywordSearch, input: .object([
+                "query": .string("where"), "search_terms": .array(["a", "b", "c", "d"].map(JSONValue.string)),
+            ])),
+            "\"where\" [a, b, c...]")
+        XCTAssertEqual(SearchTool.query(.toolSearch, input: .object(["query": .string("issues")])), "\"issues\"")
+    }
+}

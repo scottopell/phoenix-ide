@@ -24,6 +24,9 @@ enum ToolRenderer: Equatable, CaseIterable {
     case images
     case patch
     case readFile
+    case search
+    case keywordSearch
+    case toolSearch
     case spawnAgents
     case continueSubagent
     case submit
@@ -62,7 +65,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "decide_task_proposal": .plain,
         "external_skill": .plain,
         "inspect_task_proposal": .plain,
-        "keyword_search": .plain,
+        "keyword_search": .keywordSearch,
         "list_user_questions": .plain,
         "list_watched_conversations": .plain,
         "patch": .patch,
@@ -82,7 +85,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "reminders": .plain,
         "rename_conversation": .plain,
         "resolve_reference": .plain,
-        "search": .plain,
+        "search": .search,
         "search_conversations": .plain,
         "send_conversation_message": .plain,
         "set_authority": .plain,
@@ -98,7 +101,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "think": .think,
         "tmux": .tmux,
         "tmux_run": .tmuxRun,
-        "tool_search": .plain,
+        "tool_search": .toolSearch,
         "tracking": .plain,
         "unwatch_conversation": .plain,
         "watch_conversation": .plain,
@@ -110,6 +113,15 @@ enum ToolRenderer: Equatable, CaseIterable {
 
     init(toolName: String?) {
         self = toolName.flatMap { Self.byName[$0] } ?? .generic
+    }
+
+    var searchTool: SearchTool? {
+        switch self {
+        case .search: .search
+        case .keywordSearch: .keywordSearch
+        case .toolSearch: .toolSearch
+        default: nil
+        }
     }
 }
 
@@ -147,6 +159,7 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case search(SearchTool)
     case generic
 
     init(_ block: JSONValue) {
@@ -160,6 +173,8 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
+        case .search, .keywordSearch, .toolSearch:
+            self = ToolRenderer(toolName: name).searchTool.map(ToolCallCard.search) ?? .generic
         case .images, .readFile, .terminalCommands, .plain, .generic: self = .generic
         }
     }
@@ -180,6 +195,7 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .search(let tool): SearchUseCard(tool: tool, block: block)
         case .generic: GenericToolUseCard(block: block)
         }
     }
@@ -228,6 +244,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case search(SearchResult)
     case generic
     case hidden
 
@@ -291,6 +308,13 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
+        case .search, .keywordSearch, .toolSearch:
+            // A failed search, and output not shaped as the tool's, is shown as it is.
+            if !isError, let tool = renderer.searchTool, let result = SearchResult(tool, text: text) {
+                self = .search(result)
+            } else {
+                self = .generic
+            }
         case .plain, .generic:
             self = .generic
         }
@@ -313,6 +337,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .search(let result): SearchResultCard(result: result)
         case .generic, .hidden: EmptyView()
         }
     }
