@@ -626,6 +626,15 @@ struct ProductHistoryLoadKey: Equatable {
 private struct ProductHistoryView: View {
     @Environment(AppModel.self) private var model
     let productConversationId: String
+
+    /// The message a followed link names, once the history has it.
+    private func showLinkedMessage(_ proxy: ScrollViewProxy, in cached: CachedProductHistory) {
+        guard let linked = model.linkedMessage, linked.conversationId == productConversationId,
+              cached.snapshot.segments.contains(where: { $0.messages.contains { $0.message_id == linked.messageID } })
+        else { return }
+        model.linkedMessage = nil
+        proxy.scrollTo(linked.messageID, anchor: .center)
+    }
     @State private var cached: CachedProductHistory?
     @State private var error: ProductHistoryLoadError?
     @State private var onlineRefreshSucceeded = false
@@ -659,16 +668,20 @@ private struct ProductHistoryView: View {
             OtherDrafts(drafts: otherDrafts, maxHeight: 240)
             Group {
                 if let cached {
-                    List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
-                        Section(segment.title ?? segment.slug ?? "Conversation") {
-                            ForEach(segment.messages, id: \.id) { message in
-                                MessageView(message: message)
-                                    .environment(rowState)
-                            }
-                            if let handoff = segment.handoff {
-                                ProductHistoryHandoffView(handoff: handoff)
+                    ScrollViewReader { proxy in
+                        List(cached.snapshot.segments, id: \.segment_ordinal) { segment in
+                            Section(segment.title ?? segment.slug ?? "Conversation") {
+                                ForEach(segment.messages, id: \.id) { message in
+                                    MessageView(message: message)
+                                        .environment(rowState)
+                                }
+                                if let handoff = segment.handoff {
+                                    ProductHistoryHandoffView(handoff: handoff)
+                                }
                             }
                         }
+                        .onChange(of: model.linkedMessage, initial: true) { showLinkedMessage(proxy, in: cached) }
+                        .onChange(of: cached) { showLinkedMessage(proxy, in: cached) }
                     }
                 } else if error == .notFound {
                     ContentUnavailableView(

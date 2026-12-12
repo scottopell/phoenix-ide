@@ -998,6 +998,12 @@ final class AppModel {
         {
             return row.archived == true ? row.aggregateIdentity : navigationConversationId(for: row)
         }
+        // An earlier transcript of a conversation the list has: its current row.
+        if let aggregate = listStore.aggregateId(forTranscriptRowId: reference),
+           let row = rows.first(where: { $0.aggregateIdentity == aggregate })
+        {
+            return row.archived == true ? row.aggregateIdentity : navigationConversationId(for: row)
+        }
         if listStore.aggregateId(forTranscriptRowId: reference) == nil, let api, connectivity.isOnline,
            let snapshot = try? await api.getProductConversation(reference: reference, messageLimit: 1)
         {

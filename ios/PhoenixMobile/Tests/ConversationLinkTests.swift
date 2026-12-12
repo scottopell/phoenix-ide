@@ -106,4 +106,23 @@ final class ConversationLinkTests: XCTestCase {
         let id_unknown = await model.navigationId(forLinkedConversation: "unknown")
         XCTAssertEqual(id_unknown, "unknown")
     }
+
+    /// A conversation continued from its root: a link to the root opens the current row.
+    func testALinkToAnEarlierTranscriptOpensTheConversationsCurrentRow() async throws {
+        DiskStore.baseDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("phoenix-link-tests-\(UUID().uuidString)")
+        let model = AppModel()
+        model.connectivity.stopObservingForTesting()
+        var root = try JSONDecoder().decode(Conversation.self, from: Data(#"{"id":"row-1"}"#.utf8))
+        root.product_conversation_id = "pc-1"
+        var latest = root
+        latest.id = "row-2"
+        model.listStore.upsert(root)
+        model.listStore.upsert(latest)
+        model.connectivity.setOnlineForTesting(true)
+        XCTAssertEqual(model.listStore.conversations.map(\.id), ["row-2"])
+
+        let opened = await model.navigationId(forLinkedConversation: "row-1")
+        XCTAssertEqual(opened, "row-2")
+    }
 }
