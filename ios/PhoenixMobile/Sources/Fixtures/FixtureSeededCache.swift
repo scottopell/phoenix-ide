@@ -10,24 +10,33 @@ enum FixtureSeededCache {
     static let countFlag = "-seed-heavy-count"
     static let conversationId = "seeded-heavy"
     static let title = "Seeded heavy conversation"
+    /// `-seed-continued`: the conversation is the latest context of a ProductConversation
+    /// continued twice; its cached Product History holds the two earlier contexts.
+    static let continuedFlag = "-seed-continued"
+    static let productId = "seeded-product"
+    static let earlierRowIds = ["seeded-first", "seeded-second"]
 
     @MainActor
     static func seedIfRequested() {
         guard ProcessInfo.processInfo.arguments.contains(flag) else { return }
         let args = ProcessInfo.processInfo.arguments
-        seed(count: args.firstIndex(of: countFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? 51)
+        seed(count: args.firstIndex(of: countFlag).flatMap { args.indices.contains($0 + 1) ? Int(args[$0 + 1]) : nil } ?? 51,
+             continued: args.contains(continuedFlag))
     }
 
     /// Seeds the cache with the last `count` of the 484 messages.
     @MainActor
-    static func seed(count: Int) {
+    static func seed(count: Int, continued: Bool = false) {
         let messages = FixtureScenario.heavyMessages().suffix(count).map { message -> Message in
             var copy = message
             copy.conversation_id = conversationId
             return copy
         }
+        let continuation = continued
+            ? #""product_conversation_id":"\#(productId)","chain_root_id":"\#(earlierRowIds[0])","#
+            : ""
         let json = """
-            {"id":"\(conversationId)","slug":"\(conversationId)","title":"\(title)","transcript_generation":1,
+            {"id":"\(conversationId)","slug":"\(conversationId)","title":"\(title)","transcript_generation":1,\(continuation)
              "message_count":\(messages.count),"state":{"type":"idle"},"created_at":"2025-01-02T03:04:05Z",
              "updated_at":"2025-01-02T03:04:05Z"}
             """
@@ -37,6 +46,49 @@ enum FixtureSeededCache {
         }
         ConversationListStore.seedForUITesting([conversation])
         ConversationSession.seedForUITesting(conversation: conversation, messages: Array(messages))
+        if continued { seedHistory(latest: Array(messages)) }
+    }
+
+    /// The Product History of the continued conversation: two earlier contexts, each a
+    /// few messages ending in its handoff, then the latest.
+    @MainActor
+    private static func seedHistory(latest: [Message]) {
+        func message(_ row: String, _ index: Int, _ type: String, _ text: String) -> Message {
+            Message(
+                message_id: "\(row)-\(index)", conversation_id: row, sequence_id: Int64(index), message_type: type,
+                content: type == "user" ? .object(["text": .string(text)]) : .array([.object(["type": .string("text"), "text": .string(text)])]),
+                display_data: nil, created_at: "2025-01-01T0\(index):00:00Z")
+        }
+        let titles = ["Plan the drafts store", "Build the drafts store"]
+        var segments: [ProductConversationSegment] = []
+        for (ordinal, row) in earlierRowIds.enumerated() {
+            let next = ordinal + 1 < earlierRowIds.count ? earlierRowIds[ordinal + 1] : conversationId
+            segments.append(ProductConversationSegment(
+                segment_ordinal: Int64(ordinal), transcript_row_id: row, slug: row, title: titles[ordinal],
+                messages: [
+                    message(row, 1, "user", "Context \(ordinal + 1): \(titles[ordinal].lowercased())."),
+                    message(row, 2, "agent", "Working through context \(ordinal + 1). The store keeps a draft per row, with its relation and its notes."),
+                    message(row, 3, "user", "Continue in a new context."),
+                ],
+                handoff: .completed(
+                    predecessorTranscriptRowId: row, successorTranscriptRowId: next,
+                    continuationMessageId: "\(row)-3", acceptedSuccessorMessageId: "\(next)-0",
+                    summary: "Context \(ordinal + 1) handed off: \(titles[ordinal].lowercased()) is done.")))
+        }
+        segments.append(ProductConversationSegment(
+            segment_ordinal: Int64(earlierRowIds.count), transcript_row_id: conversationId, slug: conversationId,
+            title: title, messages: latest, handoff: nil))
+        let snapshot = ProductConversationSnapshot(
+            product_conversation_id: productId, close: nil, canonical_route: "/product-conversations/\(productId)",
+            requested_transcript_row_id: conversationId,
+            canonical_root: ProductConversationTranscriptRow(transcript_row_id: earlierRowIds[0], slug: earlierRowIds[0], title: titles[0]),
+            ordinary_lifecycle: .open, latest_transcript_row_id: conversationId, writable_transcript_row_id: conversationId,
+            updated_at: "2025-01-02T03:04:05Z", presentation: .state(displayName: title, presentationMode: "idle"),
+            work_identity: nil, source: nil, chain_qa_compatibility: nil, segments: segments, before: nil, has_older: false)
+        _ = DiskStore.saveVersioned(
+            CachedProductHistory(snapshot: snapshot, fetchedAt: Date()),
+            name: ProductHistorySnapshotStore.cacheName(productConversationId: productId),
+            version: ProductHistorySnapshotStore.schemaVersion)
     }
 }
 #endif
