@@ -672,7 +672,7 @@ struct FixtureConversationScreen: View {
     private var fixtureOutbox: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(FixtureScenario.outboxEntries) { entry in
-                OutboxEntryBody(entry: entry, onRetry: {}, onDiscard: {})
+                OutboxEntryBody(entry: entry, onRetry: {}, onDiscard: {}, onWithdraw: {})
             }
         }
         .padding(.horizontal, 12)

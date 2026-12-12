@@ -463,6 +463,14 @@ struct PhoenixAPI: Sendable {
         _ = try await send(req, as: JSONValue.self)
     }
 
+    /// Takes a message queued for after the current turn out of the queue. The server
+    /// answers success also when it is no longer queued.
+    func withdrawSteeringMessage(conversationId: String, messageId: String) async throws {
+        var req = try request(path: "api/conversations/\(conversationId)/steering-queue/\(messageId)")
+        req.httpMethod = "DELETE"
+        _ = try await send(req, as: JSONValue.self)
+    }
+
     func cancel(conversationId: String) async throws -> CancelResponse {
         try await post(
             "api/conversations/\(conversationId)/cancel", body: [:], as: CancelResponse.self)
