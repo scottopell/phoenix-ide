@@ -571,7 +571,7 @@ extension FixtureBoundedCardScreen {
         case .awaitingUserResponse(let questions, _):
             QuestionCardBody(
                 questions: questions, isOnline: true, acceptsActions: true, busy: false,
-                onAnswer: { _ in }, onDismiss: {})
+                onAnswer: { _, _ in }, onDismiss: {})
         case .awaitingTaskApproval(let title, let priority, let plan):
             TaskApprovalCardBody(
                 title: title, priority: priority, plan: plan, isOnline: true,
@@ -672,7 +672,7 @@ struct FixtureConversationScreen: View {
     private var fixtureOutbox: some View {
         VStack(alignment: .leading, spacing: 8) {
             ForEach(FixtureScenario.outboxEntries) { entry in
-                OutboxEntryBody(entry: entry, onRetry: {}, onDiscard: {})
+                OutboxEntryBody(entry: entry, onRetry: {}, onDiscard: {}, onWithdraw: {})
             }
         }
         .padding(.horizontal, 12)

@@ -463,6 +463,14 @@ struct PhoenixAPI: Sendable {
         _ = try await send(req, as: JSONValue.self)
     }
 
+    /// Takes a message queued for after the current turn out of the queue. The server
+    /// answers success also when it is no longer queued.
+    func withdrawSteeringMessage(conversationId: String, messageId: String) async throws {
+        var req = try request(path: "api/conversations/\(conversationId)/steering-queue/\(messageId)")
+        req.httpMethod = "DELETE"
+        _ = try await send(req, as: JSONValue.self)
+    }
+
     func cancel(conversationId: String) async throws -> CancelResponse {
         try await post(
             "api/conversations/\(conversationId)/cancel", body: [:], as: CancelResponse.self)
@@ -582,11 +590,14 @@ struct PhoenixAPI: Sendable {
     func respondToQuestion(
         conversationId: String,
         requestId: String?,
-        answers: [String: String]
+        answers: [String: String],
+        notes: [String: String] = [:]
     ) async throws {
         struct SuccessResponse: Codable { var success: Bool? }
         var body: [String: Any] = ["answers": answers]
         if let requestId { body["request_id"] = requestId }
+        // The server's QuestionAnnotation: a note per answer, by question text.
+        if !notes.isEmpty { body["annotations"] = notes.mapValues { ["notes": $0] } }
         _ = try await post(
             "api/conversations/\(conversationId)/respond",
             body: body,
