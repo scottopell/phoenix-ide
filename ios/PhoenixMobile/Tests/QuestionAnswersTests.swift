@@ -100,7 +100,39 @@ final class QuestionAnswersTests: XCTestCase {
             UserQuestion(question: "Why?", header: "B", options: [], multiSelect: false),
         ]
         XCTAssertEqual(
-            QuestionAnswers.notes(questions: questions, notes: ["Which?": "  only on main  ", "Why?": " \n", "Gone?": "x"]),
-            ["Which?": "only on main"])
+            QuestionAnswers.annotations(
+                questions: questions, selections: [:],
+                notes: ["Which?": "  only on main  ", "Why?": " \n", "Gone?": "x"]),
+            ["Which?": QuestionAnnotation(notes: "only on main")])
+    }
+
+    /// The chosen option's preview goes with a single-select answer, as the web sends it;
+    /// not with Other text or a multi-select answer.
+    func testTheChosenOptionsPreviewGoesWithItsAnswer() {
+        let options = [
+            UserQuestion.Option(label: "Grid", description: "", preview: "[ ][ ]"),
+            UserQuestion.Option(label: "List", description: "", preview: nil),
+        ]
+        let questions = [
+            UserQuestion(question: "Layout?", header: "", options: options, multiSelect: false),
+            UserQuestion(question: "Plain?", header: "", options: options, multiSelect: false),
+            UserQuestion(question: "Many?", header: "", options: options, multiSelect: true),
+        ]
+        let annotations = QuestionAnswers.annotations(
+            questions: questions,
+            selections: ["Layout?": ["Grid"], "Plain?": ["List"], "Many?": ["Grid"]],
+            notes: ["Plain?": "keep it short"])
+        XCTAssertEqual(annotations, [
+            "Layout?": QuestionAnnotation(preview: "[ ][ ]"),
+            "Plain?": QuestionAnnotation(notes: "keep it short"),
+        ])
+    }
+
+    /// Options decode their preview.
+    func testOptionsDecodeTheirPreview() throws {
+        let json = try JSONDecoder().decode(JSONValue.self, from: Data(
+            #"{"question":"Layout?","options":[{"label":"Grid","description":"d","preview":"[ ][ ]"},{"label":"List"}]}"#.utf8))
+        let question = try XCTUnwrap(UserQuestion.parse(json))
+        XCTAssertEqual(question.options.map(\.preview), ["[ ][ ]", nil])
     }
 }
