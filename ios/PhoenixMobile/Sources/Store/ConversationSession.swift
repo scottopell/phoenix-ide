@@ -173,6 +173,8 @@ final class ConversationSession {
     private(set) var olderMessages = OlderMessages.none
     /// Which loaded window an older-messages load belongs to: each snapshot starts another.
     private var olderWindow = 0
+    /// The transcript here is known to reach the conversation's first message.
+    private var olderExhausted = false
     private var deliveryAllowed = true
     private(set) var snapshotSyncedAt: Date?
 
@@ -930,6 +932,7 @@ final class ConversationSession {
             }
             cancelNeedsAgentDoneFallback = false
             clearResolvedActionIfStateAdvanced(currentState: typedState)
+            let previousFirst = messages.map(\.sequence_id).min()
             messages = Self.reconcileTranscript(
                 existing: messages,
                 incoming: snap.messages,
@@ -938,9 +941,20 @@ final class ConversationSession {
             // A load of older messages still out is of the window this replaces.
             olderWindow += 1
             switch snap.transcriptCoverage {
-            case .tail: olderMessages = OlderMessages(available: true)
-            case .complete: olderMessages = .none
-            case .preserve: if !generationMatches { olderMessages = .none }
+            case .tail:
+                // A tail joined to a transcript already read to its start leaves nothing older.
+                let keptStart = generationMatches && olderExhausted && previousFirst != nil
+                    && messages.map(\.sequence_id).min() == previousFirst
+                olderExhausted = keptStart
+                olderMessages = OlderMessages(available: !keptStart)
+            case .complete:
+                olderExhausted = true
+                olderMessages = .none
+            case .preserve:
+                if !generationMatches {
+                    olderExhausted = false
+                    olderMessages = .none
+                }
             }
             transcriptGeneration = snap.transcriptGeneration
             durableMessageSequenceCeiling = Self.durableCeilingAfterInit(
@@ -1554,6 +1568,7 @@ extension ConversationSession {
             }
             messages = merged
             olderMessages = OlderMessages(available: slice.has_older_messages)
+            olderExhausted = !slice.has_older_messages
             rebuildToolUseIndex()
             persistSnapshot()
         } catch {
