@@ -99,6 +99,28 @@ final class QuestionToolTests: XCTestCase {
         }
     }
 
+    func testALabelWithACommaStaysOneChoice() {
+        let question = UserQuestion(
+            question: "Which?", header: "",
+            options: [.init(label: "Read, write", description: ""), .init(label: "Search", description: "")],
+            multiSelect: true)
+        let answer = QuestionAnswers.encode(
+            questions: [question], selections: ["Which?": ["Read, write", "Search"]], otherTexts: [:])?["Which?"]
+        XCTAssertEqual(answer, "Read, write, Search")
+        let both = QuestionSettlements.chosen(question, answer: "Read, write, Search")
+        XCTAssertEqual(both.labels, ["Read, write", "Search"])
+        XCTAssertNil(both.own)
+        let withOwn = QuestionSettlements.chosen(question, answer: "Read, write, my own, words")
+        XCTAssertEqual(withOwn.labels, ["Read, write"])
+        XCTAssertEqual(withOwn.own, "my own, words")
+        let prefixed = UserQuestion(
+            question: "P?", header: "",
+            options: [.init(label: "Read", description: ""), .init(label: "Read, write", description: "")],
+            multiSelect: true)
+        XCTAssertEqual(QuestionSettlements.chosen(prefixed, answer: "Read, write").labels, ["Read, write"])
+        XCTAssertEqual(QuestionSettlements.chosen(prefixed, answer: "Read, Read, write").labels, ["Read", "Read, write"])
+    }
+
     func testWhatWasChosenIsReadFromTheAnswerLine() throws {
         let store = try XCTUnwrap(UserQuestion.parse(.object([
             "question": .string("Q?"), "header": .string(""),
