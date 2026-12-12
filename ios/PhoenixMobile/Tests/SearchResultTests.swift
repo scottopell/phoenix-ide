@@ -71,6 +71,21 @@ final class SearchResultTests: XCTestCase {
         XCTAssertEqual(SearchResult(.keywordSearch, text: "No relevant files found for that."), SearchResult.none(notes: []))
     }
 
+    func testShortRawKeywordOutputIsNotReadAsFiles() throws {
+        let text = "a.swift-1-let x: Int = 1\na.swift:2:print(x)"
+        guard case .raw(let raw, _) = try XCTUnwrap(SearchResult(.keywordSearch, text: text)) else { return XCTFail("raw") }
+        XCTAssertEqual(raw, text)
+        let bracketed = "[draft].py:3: values = [1, 2]"
+        guard case .raw = try XCTUnwrap(SearchResult(.keywordSearch, text: bracketed)) else { return XCTFail("a hit, not a note") }
+    }
+
+    func testALongLineIsCutWhereItIsDrawnButCopiedWhole() {
+        let long = String(repeating: "x", count: 5_000)
+        XCTAssertEqual(SearchResultCard.shown(long).count, SearchResultCard.shownCharacters + 1)
+        XCTAssertEqual(SearchResultCard.plain([.line(number: 1, text: long)]).count, 5_003)
+        XCTAssertLessThan(SearchResultCard.plain([.line(number: 1, text: long)], cut: true).count, 500)
+    }
+
     func testKeywordSearchRawRipgrepFallback() throws {
         let text = "a.swift:4:  call()\nb.swift-5-  context\n--\nc.swift:9:def\nd.swift: Some reason."
         guard case .raw(let raw, let notes) = try XCTUnwrap(SearchResult(.keywordSearch, text: text)) else {

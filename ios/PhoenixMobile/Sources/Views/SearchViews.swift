@@ -105,7 +105,8 @@ enum SearchResult: Equatable {
         for raw in text.split(separator: "\n", omittingEmptySubsequences: false).map(String.init) {
             let line = raw.trimmingCharacters(in: .whitespaces)
             guard !line.isEmpty else { continue }
-            if line.hasPrefix("["), line.hasSuffix("]") {
+            // A ripgrep line first: a file's path may start with "[" and its line end with "]".
+            if line.hasPrefix("["), line.hasSuffix("]"), !Self.isRipgrepLine(raw) {
                 notes.append(Self.note(line))
             } else {
                 lines.append(raw)
@@ -119,7 +120,9 @@ enum SearchResult: Equatable {
             return
         }
         let ripgrepShaped = lines.filter { $0 == "--" || Self.isRipgrepLine($0) }.count
-        if lines.count >= 4, Double(ripgrepShaped) / Double(lines.count) > 0.25 {
+        // Short raw output too: a context line such as `a.swift-1-let x: Int` must not
+        // pass for a file and its reason.
+        if Double(ripgrepShaped) / Double(lines.count) > 0.25 {
             self = .raw(lines.joined(separator: "\n"), notes: notes)
             return
         }
@@ -307,7 +310,7 @@ struct SearchResultCard: View {
                 .background(Color(.secondarySystemBackground))
                 .clipShape(RoundedRectangle(cornerRadius: 6))
                 .accessibilityElement(children: .ignore)
-                .accessibilityLabel(Self.plain(shown))
+                .accessibilityLabel(Self.plain(shown, cut: true))
                 if rows.count > Self.collapsedRows {
                     Button(expanded ? "Show less" : "Show all \(rows.count) lines") {
                         withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
@@ -327,6 +330,14 @@ struct SearchResultCard: View {
         .accessibilityIdentifier("tool.search.result")
     }
 
+    /// What a row draws of a line: a minified file's line can be megabytes long. The
+    /// whole of it is copied.
+    static let shownCharacters = 400
+
+    static func shown(_ text: String) -> String {
+        text.count > shownCharacters ? String(text.prefix(shownCharacters)) + "…" : text
+    }
+
     @ViewBuilder
     private func rowView(_ row: SearchRow) -> some View {
         switch row {
@@ -339,17 +350,17 @@ struct SearchResultCard: View {
                 Text(String(number))
                     .foregroundStyle(.tertiary)
                     .frame(minWidth: 28, alignment: .trailing)
-                Text(text.isEmpty ? " " : text)
+                Text(text.isEmpty ? " " : Self.shown(text))
             }
             .font(.caption.monospaced())
         case .text(let text):
-            Text(text)
+            Text(Self.shown(text))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .frame(maxWidth: 320, alignment: .leading)
                 .fixedSize(horizontal: false, vertical: true)
         case .code(let text):
-            Text(text.isEmpty ? " " : text)
+            Text(text.isEmpty ? " " : Self.shown(text))
                 .font(.caption.monospaced())
         }
     }
@@ -361,12 +372,13 @@ struct SearchResultCard: View {
         return shown
     }
 
-    static func plain(_ rows: [SearchRow]) -> String {
-        rows.map { row in
+    static func plain(_ rows: [SearchRow], cut: Bool = false) -> String {
+        let fit = { (text: String) in cut ? shown(text) : text }
+        return rows.map { row in
             switch row {
             case .heading(let path): return path
-            case .line(let number, let text): return "\(number): \(text)"
-            case .text(let text), .code(let text): return text
+            case .line(let number, let text): return "\(number): \(fit(text))"
+            case .text(let text), .code(let text): return fit(text)
             }
         }.joined(separator: "\n")
     }
