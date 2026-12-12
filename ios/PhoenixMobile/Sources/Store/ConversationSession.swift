@@ -1510,6 +1510,8 @@ struct OlderMessages: Equatable, Sendable {
         case ready
         case loading
         case failed
+        /// Offline: nothing older can be read until the connection returns.
+        case unavailable
     }
 
     var available: Bool
@@ -1525,6 +1527,10 @@ extension ConversationSession {
         guard olderMessages.available, olderMessages.status != .loading,
               let first = messages.map(\.sequence_id).min()
         else { return }
+        guard connectivity.isOnline else {
+            olderMessages.status = .unavailable
+            return
+        }
         olderMessages.status = .loading
         do {
             let slice = try await api.getMessages(
@@ -1541,7 +1547,7 @@ extension ConversationSession {
             rebuildToolUseIndex()
             persistSnapshot()
         } catch {
-            olderMessages.status = .failed
+            olderMessages.status = connectivity.isOnline ? .failed : .unavailable
         }
     }
 

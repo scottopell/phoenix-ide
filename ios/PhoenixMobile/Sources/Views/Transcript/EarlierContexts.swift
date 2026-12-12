@@ -174,6 +174,11 @@ struct OlderLoadRow: View {
                     .font(.callout)
                     .foregroundStyle(.secondary)
                 Button("Retry", action: load).font(.callout.bold())
+            case .unavailable:
+                Label("Earlier messages unavailable offline", systemImage: "icloud.slash")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                Button("Retry", action: load).font(.callout.bold())
             }
             Spacer(minLength: 0)
         }
