@@ -25,6 +25,7 @@ enum ToolRenderer: Equatable, CaseIterable {
     case patch
     case presentSvg
     case readFile
+    case browser
     case coordinator
     case proposeTask
     case skill
@@ -47,18 +48,18 @@ enum ToolRenderer: Equatable, CaseIterable {
         "apply_goal": .plain,
         "ask_user_question": .plain,
         "bash": .bash,
-        "browser_clear_console_logs": .plain,
-        "browser_click": .plain,
-        "browser_eval": .plain,
-        "browser_key_press": .plain,
-        "browser_navigate": .plain,
+        "browser_clear_console_logs": .browser,
+        "browser_click": .browser,
+        "browser_eval": .browser,
+        "browser_key_press": .browser,
+        "browser_navigate": .browser,
         "browser_profile": .plain,
-        "browser_recent_console_logs": .plain,
-        "browser_resize": .plain,
-        "browser_snapshot": .plain,
+        "browser_recent_console_logs": .browser,
+        "browser_resize": .browser,
+        "browser_snapshot": .browser,
         "browser_take_screenshot": .images,
-        "browser_type": .plain,
-        "browser_wait_for_selector": .plain,
+        "browser_type": .browser,
+        "browser_wait_for_selector": .browser,
         "close_conversation": .coordinator,
         "continue_conversation": .coordinator,
         "continue_subagent": .continueSubagent,
@@ -151,6 +152,7 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case browser
     case coordinator
     case proposeTask
     case skill
@@ -167,8 +169,9 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
-        case .coordinator: self = .coordinator
+        case .browser: self = .browser
         case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
+        case .coordinator: self = .coordinator
         case .proposeTask: self = .proposeTask
         case .skill: self = .skill
         }
@@ -190,6 +193,7 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .browser: BrowserUseCard(block: block)
         case .coordinator: CoordinatorUseCard(block: block)
         case .proposeTask: ProposeTaskUseCard(block: block)
         case .skill: SkillUseCard(block: block)
@@ -245,6 +249,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case browser(String)
     case coordinator(String)
     case planning(PlanningResult)
     case svgArtifact(SvgArtifact, messageID: String)
@@ -326,6 +331,9 @@ enum ToolResultCard {
             } else {
                 self = .generic
             }
+        case .browser:
+            // A failed action is shown as it is.
+            self = !isError && !text.isEmpty ? .browser(text) : .generic
         case .coordinator:
             // A refusal is shown as it is; an empty result has nothing to collapse.
             self = !isError && !text.isEmpty ? .coordinator(text) : .generic
@@ -351,6 +359,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .browser(let text): BrowserResultCard(text: text)
         case .coordinator(let text): CoordinatorResultCard(text: text)
         case .planning(let result): PlanningResultCard(result: result)
         case .svgArtifact(let artifact, let messageID): SvgArtifactCard(artifact: artifact, messageID: messageID)
