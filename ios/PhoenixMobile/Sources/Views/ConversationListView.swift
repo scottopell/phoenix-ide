@@ -13,6 +13,30 @@ struct ConversationListView: View {
     init(path: [String] = []) { _navPath = State(initialValue: path) }
 
     @State private var openingCoordinator = false
+    @State private var scope = ListScope.active
+    @State private var query = ""
+
+    /// Which conversations the list shows: those open, or those closed (archived).
+    enum ListScope: String, CaseIterable, Identifiable {
+        case active = "Active"
+        case archived = "Archived"
+        var id: Self { self }
+    }
+
+    /// The rows shown for `scope` and `query`: the ordinary rows in that scope whose
+    /// title or slug holds every word of the query, in the list's order.
+    static func shownRows(
+        _ conversations: [Conversation], coordinatorConversationId: String?, scope: ListScope, query: String
+    ) -> [Conversation] {
+        let words = query.split(whereSeparator: \.isWhitespace).map(String.init)
+        return ordinaryRows(from: conversations, coordinatorConversationId: coordinatorConversationId).filter { row in
+            (row.archived == true) == (scope == .archived)
+                && words.allSatisfy { word in
+                    row.displayTitle.localizedCaseInsensitiveContains(word)
+                        || row.displaySlug.localizedCaseInsensitiveContains(word)
+                }
+        }
+    }
 
     static func ordinaryRows(from conversations: [Conversation], coordinatorConversationId: String?) -> [Conversation] {
         conversations.filter {
@@ -271,16 +295,38 @@ struct ConversationListView: View {
                 }
             }
         } else {
-            List {
-                TimelineView(.periodic(from: .now, by: 30)) { context in
-                    if let stale = staleness(at: context.date) {
-                        Text(stale)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
-                            .listRowSeparator(.hidden)
-                    }
+            // Above the list, not a row of it: a row with nothing in it still takes a row's
+            // height, which left a band under Ember whenever the cache was fresh.
+            TimelineView(.periodic(from: .now, by: 30)) { context in
+                if let stale = staleness(at: context.date) {
+                    Text(stale)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 16)
+                        .padding(.vertical, 4)
                 }
-                ForEach(Self.ordinaryRows(from: model.listStore.conversations, coordinatorConversationId: model.coordinatorConversationId), id: \.aggregateIdentity) { conversation in
+            }
+            List {
+                Picker("Show", selection: $scope) {
+                    ForEach(ListScope.allCases) { Text($0.rawValue).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .listRowSeparator(.hidden)
+                .accessibilityIdentifier("conversationList.scope")
+                let shown = Self.shownRows(
+                    model.listStore.conversations, coordinatorConversationId: model.coordinatorConversationId,
+                    scope: scope, query: query)
+                if shown.isEmpty {
+                    Text(query.isEmpty
+                         ? (scope == .archived ? "No archived conversations." : "No active conversations.")
+                         : "No \(scope.rawValue.lowercased()) conversation matches \u{201C}\(query)\u{201D}.")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                        .listRowSeparator(.hidden)
+                        .accessibilityIdentifier("conversationList.noMatch")
+                }
+                ForEach(shown, id: \.aggregateIdentity) { conversation in
                     let transcriptRowId = conversation.transcriptRowIdentity
                     let navigationId = conversation.archived == true
                         ? conversation.aggregateIdentity
@@ -323,6 +369,7 @@ struct ConversationListView: View {
                 }
             }
             .listStyle(.plain)
+            .searchable(text: $query, prompt: "Search titles")
             .refreshable {
                 await model.refreshList()
             }
