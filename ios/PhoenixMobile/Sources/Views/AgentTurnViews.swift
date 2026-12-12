@@ -26,7 +26,8 @@ private struct AgentTurnContent: View {
             ForEach(turn.asides, id: \.message_id) { aside in
                 ToolResultMessageView(
                     content: aside.content, toolUse: aside.content["tool_use_id"]?.stringValue.flatMap { toolIndex[$0] },
-                    displayData: aside.display_data)
+                    displayData: aside.display_data,
+                    origin: ToolResultOrigin(messageID: aside.message_id, conversationID: aside.conversation_id))
                     .rowScope(aside.message_id)
             }
             ChipFlow(spacing: 6) {
@@ -38,7 +39,9 @@ private struct AgentTurnContent: View {
                 VStack(alignment: .leading, spacing: 6) {
                     ToolUseBlockView(block: call.block)
                     if let result = turn.results[call.id] {
-                        ToolResultMessageView(content: result.content, toolUse: toolIndex[call.id], displayData: result.display_data)
+                        ToolResultMessageView(
+                            content: result.content, toolUse: toolIndex[call.id], displayData: result.display_data,
+                            origin: ToolResultOrigin(messageID: result.message_id, conversationID: result.conversation_id))
                     }
                 }
                 .accessibilityElement(children: .contain)
