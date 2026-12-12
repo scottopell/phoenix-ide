@@ -138,6 +138,18 @@ final class ContinuationTests: XCTestCase {
         XCTAssertEqual(ContinuationProtocol.captured.first?.url?.path, "/api/conversations/c/trigger-continuation")
     }
 
+    /// Continued from another client while open here: the card offers the continuation.
+    func testAContinuationMadeElsewhereReachesTheOpenSession() throws {
+        let session = try session()
+        session.receive(.conversationUpdate(seq: 2, conversation: .object(["continued_in_conv_id": .string("elsewhere")])))
+        XCTAssertEqual(session.conversation?.continued_in_conv_id, "elsewhere")
+        XCTAssertEqual(
+            StateDetail.resolve(
+                state: session.typedState, presentationMode: "needs_action", agentWorking: false, payload: nil,
+                continuedIn: session.conversation?.continued_in_conv_id),
+            .openConversation("elsewhere"))
+    }
+
     func testAContextExhaustedConversationShowsItsHandoff() throws {
         let session = try session()
         XCTAssertNotNil(session.current)

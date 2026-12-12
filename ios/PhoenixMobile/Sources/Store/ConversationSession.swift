@@ -1272,6 +1272,7 @@ final class ConversationSession {
                 if let v = update["slug"]?.stringValue { conv.slug = v }
                 if let v = update["title"]?.stringValue { conv.title = v }
                 if let v = update["updated_at"]?.stringValue { conv.updated_at = v }
+                if let v = update["continued_in_conv_id"]?.stringValue { conv.continued_in_conv_id = v }
                 conversation = conv
                 persistSnapshot(authoritative: true)
                 onConversationUpdate?(conv)
