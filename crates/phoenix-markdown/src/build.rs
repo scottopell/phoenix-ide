@@ -808,6 +808,18 @@ impl Targets {
     /// `None` when the URL is not allowed.
     fn intern(&mut self, url: &str) -> Option<SpanTarget> {
         let url = crate::allowed_link(url)?;
+        self.interned(url)
+    }
+
+    /// A link's destination: a web or mail URL, or a link into Phoenix.
+    fn intern_link(&mut self, url: &str) -> Option<SpanTarget> {
+        match crate::allowed_link(url) {
+            Some(url) => self.interned(url),
+            None => self.interned(&crate::conversation_link(url)?),
+        }
+    }
+
+    fn interned(&mut self, url: &str) -> Option<SpanTarget> {
         let next = u32::try_from(self.ids.len()).ok()?;
         let id = match self.ids.get(url) {
             Some(id) => *id,
@@ -866,7 +878,7 @@ impl TextBuilder {
     }
 
     fn open_link(&mut self, url: &str) {
-        let target = self.targets.intern(url);
+        let target = self.targets.intern_link(url);
         self.links.push(target);
     }
 
