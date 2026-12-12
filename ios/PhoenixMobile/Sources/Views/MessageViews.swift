@@ -170,18 +170,43 @@ struct SkillRow: View {
 struct UserMessageView: View {
     let content: JSONValue
     let origin: InputOrigin
+    @Environment(\.dynamicTypeSize) private var size
+    @Environment(\.legibilityWeight) private var legibility
+    @Environment(\.displayScale) private var scale
+
+    /// What one text of the whole message puts between a paragraph's last line and the
+    /// next one's first, beyond the separate texts' heights. A text's lines are spaced by
+    /// the font's line height plus its leading; its first line is the line height alone,
+    /// rounded up to the pixel grid.
+    private var paragraphGap: CGFloat {
+        var traits = UITraitCollection(preferredContentSizeCategory: UIContentSizeCategory(size))
+        if legibility == .bold { traits = UITraitCollection(traitsFrom: [traits, UITraitCollection(legibilityWeight: .bold)]) }
+        let font = UIFont.preferredFont(forTextStyle: .body, compatibleWith: traits)
+        let pixels = max(scale, 1)
+        return font.lineHeight + font.leading - (font.lineHeight * pixels).rounded(.up) / pixels
+    }
 
     var body: some View {
         HStack {
             if origin.isUserApiInput { Spacer(minLength: 40) }
             VStack(alignment: origin.isUserApiInput ? .trailing : .leading, spacing: 4) {
                 InputOriginHeader(origin: origin)
-                Text(content["text"]?.stringValue ?? content.compactDescription)
-                    .font(.body)
-                    .padding(10)
-                    .background(origin.isUserApiInput ? Color.accentColor : Color.secondary.opacity(0.12))
-                    .foregroundStyle(origin.isUserApiInput ? Color.white : Color.primary)
-                    .clipShape(RoundedRectangle(cornerRadius: 12))
+                VStack(alignment: .leading, spacing: paragraphGap) {
+                    let paragraphs = Self.paragraphs(content["text"]?.stringValue ?? content.compactDescription)
+                    ForEach(Array(paragraphs.enumerated()), id: \.offset) { index, paragraph in
+                        // The blank line after a paragraph is drawn as its own last line, as
+                        // one Text of the whole message draws it.
+                        Text(index < paragraphs.count - 1 ? paragraph + "\n" : paragraph)
+                            .accessibilityLabel(paragraph)
+                            // The message's element is its first paragraph: one per bubble.
+                            .accessibilityIdentifier(index > 0 ? "" : origin.isUserApiInput ? "message.user" : "message.input")
+                    }
+                }
+                .font(.body)
+                .padding(10)
+                .background(origin.isUserApiInput ? Color.accentColor : Color.secondary.opacity(0.12))
+                .foregroundStyle(origin.isUserApiInput ? Color.white : Color.primary)
+                .clipShape(RoundedRectangle(cornerRadius: 12))
                 if let images = content["images"]?.arrayValue, !images.isEmpty {
                     ImageStrip(images: images, maxHeight: 140)
                 }
@@ -201,8 +226,13 @@ struct UserMessageView: View {
             }
             if !origin.isUserApiInput { Spacer(minLength: 40) }
         }
-        .accessibilityElement(children: .combine)
-        .accessibilityIdentifier(origin.isUserApiInput ? "message.user" : "message.input")
+        .accessibilityElement(children: .contain)
+    }
+
+    /// The message's paragraphs, split at blank lines, a CRLF line end read as a newline:
+    /// each is its own text, so VoiceOver moves through a long message a paragraph at a time.
+    static func paragraphs(_ text: String) -> [String] {
+        text.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: "\n\n")
     }
 }
 
