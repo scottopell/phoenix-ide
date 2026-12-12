@@ -26,6 +26,7 @@ enum ToolRenderer: Equatable, CaseIterable {
     case presentSvg
     case readFile
     case browser
+    case browserProfile
     case coordinator
     case proposeTask
     case skill
@@ -53,7 +54,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "browser_eval": .browser,
         "browser_key_press": .browser,
         "browser_navigate": .browser,
-        "browser_profile": .plain,
+        "browser_profile": .browserProfile,
         "browser_recent_console_logs": .browser,
         "browser_resize": .browser,
         "browser_snapshot": .browser,
@@ -169,7 +170,7 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
-        case .browser: self = .browser
+        case .browser, .browserProfile: self = .browser
         case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
         case .coordinator: self = .coordinator
         case .proposeTask: self = .proposeTask
@@ -250,6 +251,7 @@ enum ToolResultCard {
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
     case browser(String)
+    case profile(ProfileSummary)
     case coordinator(String)
     case planning(PlanningResult)
     case svgArtifact(SvgArtifact, messageID: String)
@@ -334,6 +336,14 @@ enum ToolResultCard {
         case .browser:
             // A failed action is shown as it is.
             self = !isError && !text.isEmpty ? .browser(text) : .generic
+        case .browserProfile:
+            // An action, or a payload, without figures of its own is a browser action's result.
+            if let action = toolUse?.input?["action"]?.stringValue,
+               let summary = ProfileSummary(action: action, displayData: displayData, text: text, isError: isError) {
+                self = .profile(summary)
+            } else {
+                self = !isError && !text.isEmpty ? .browser(text) : .generic
+            }
         case .coordinator:
             // A refusal is shown as it is; an empty result has nothing to collapse.
             self = !isError && !text.isEmpty ? .coordinator(text) : .generic
@@ -360,6 +370,7 @@ private struct NativeToolResult: View {
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
         case .browser(let text): BrowserResultCard(text: text)
+        case .profile(let summary): ProfileResultCard(summary: summary)
         case .coordinator(let text): CoordinatorResultCard(text: text)
         case .planning(let result): PlanningResultCard(result: result)
         case .svgArtifact(let artifact, let messageID): SvgArtifactCard(artifact: artifact, messageID: messageID)

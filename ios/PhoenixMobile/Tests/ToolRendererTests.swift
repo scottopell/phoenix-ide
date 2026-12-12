@@ -16,6 +16,7 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "read_file"), .readFile)
         XCTAssertEqual(ToolRenderer(toolName: "browser_navigate"), .browser)
         XCTAssertEqual(ToolRenderer(toolName: "browser_snapshot"), .browser)
+        XCTAssertEqual(ToolRenderer(toolName: "browser_profile"), .browserProfile)
         XCTAssertEqual(ToolRenderer(toolName: "send_conversation_message"), .coordinator)
         XCTAssertEqual(ToolRenderer(toolName: "query_database"), .coordinator)
         XCTAssertEqual(ToolRenderer(toolName: "propose_task"), .proposeTask)
