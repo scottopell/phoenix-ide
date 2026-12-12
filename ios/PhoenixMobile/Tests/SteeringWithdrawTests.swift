@@ -46,7 +46,8 @@ final class SteeringWithdrawTests: XCTestCase {
     }
 
     private func queuedSteering(_ session: ConversationSession) async throws -> String {
-        let entry = try XCTUnwrap(await session.outbox.enqueue(text: "after this turn"))
+        let queued = await session.outbox.enqueue(text: "after this turn")
+        let entry = try XCTUnwrap(queued)
         session.outbox.markAccepted(entry.localId, steering: true)
         XCTAssertEqual(session.outbox.visibleEntries.first?.status, .steeringQueued)
         return entry.localId
