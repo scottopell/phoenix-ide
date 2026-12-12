@@ -165,6 +165,7 @@ struct MarkdownShowAllButton: View {
     @RowLocal private var jump: MarkdownJump? = nil
     @Environment(\.markdownAddNote) private var addNote
     @Environment(\.markdownMessageID) private var messageID
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         Button("Show all") { isShown = true }
@@ -179,6 +180,12 @@ struct MarkdownShowAllButton: View {
                     SelectableTextBlock(text: text, role: role, sizing: .scrolls)
                         .environment(\.markdownJump, jump)
                         .environment(\.markdownJumpTargets, nil)
+                        // A link into Phoenix leaves this sheet for what it opens.
+                        .environment(\.openURL, OpenURLAction { url in
+                            if ConversationLink(url: url) != nil { isShown = false }
+                            openURL(url)
+                            return .handled
+                        })
                         // A note is written in the dock, below this sheet.
                         .environment(\.markdownAddNote, addNote.map { add in
                             { selection in
