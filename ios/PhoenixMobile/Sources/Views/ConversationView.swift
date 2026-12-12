@@ -447,9 +447,12 @@ struct OutboxEntryBody: View {
                 if withdrawing {
                     ProgressView().controlSize(.mini)
                 } else if let onWithdraw {
-                    Button("Withdraw", action: onWithdraw)
-                        .font(.caption.bold())
-                        .frame(minHeight: 44)
+                    Button(action: onWithdraw) {
+                        Text("Withdraw")
+                            .font(.caption.bold())
+                            .frame(minHeight: 44)
+                            .contentShape(Rectangle())
+                    }
                         .accessibilityHint("Takes it out of the queue; it is not sent")
                         .accessibilityIdentifier("outbox.withdraw")
                 }

@@ -11,8 +11,12 @@ extension PhoenixMobileFixtureUITests {
             XCTAssertTrue(element("fixture.ready.normal").appears(within: 10))
             // The fixture's outbox names its entries' controls as itself: found by label.
             let withdraw = app.buttons["Withdraw"]
-            let shell = app.scrollViews.firstMatch
-            for _ in 0..<8 where !(withdraw.exists && withdraw.isHittable) { shell.swipeUp(velocity: .slow) }
+            // Dragged from below the transcript, so the screen scrolls and not the transcript.
+            let low = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.9))
+            let high = app.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.4))
+            for _ in 0..<10 where !(withdraw.exists && withdraw.isHittable) {
+                low.press(forDuration: 0.05, thenDragTo: high, withVelocity: .slow, thenHoldForDuration: 0.1)
+            }
             XCTAssertTrue(withdraw.exists && withdraw.isHittable, "the queued message offers Withdraw")
             assertTapTarget(withdraw.frame.height)
             attachScreenshot(named: "steering-withdraw-\(name)")
