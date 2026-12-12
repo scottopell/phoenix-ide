@@ -26,8 +26,27 @@ enum BrowserAction {
             let modifiers = input?["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             return "key: \((modifiers + [text("key")]).joined(separator: "+"))"
         case "browser_snapshot": return "snapshot"
+        case "browser_profile":
+            let action = text("action")
+            switch action {
+            case "run_scenario":
+                let steps = input?["steps"]?.arrayValue?.count ?? 0
+                let runs = input?["runs"].flatMap { $0.numberValue.map { String(Int($0)) } } ?? "1"
+                let warmup = input?["warmup"].flatMap { $0.numberValue.map { String(Int($0)) } } ?? "1"
+                let throttle = input?["throttle_rate"]?.numberValue.map { ", throttle \(BrowserAction.number($0))x" } ?? ""
+                let gc = input?["gc_per_run"]?.boolValue == false ? ", gc:off" : ""
+                return "profile: scenario (\(steps) steps × \(runs) runs, \(warmup) warmup\(throttle)\(gc))"
+            case "throttle": return "profile: throttle \(text("rate"))x"
+            case "trace_start": return "profile: trace_start" + (input?["categories"]?.stringValue.map { " [\($0)]" } ?? "")
+            case "heap_snapshot": return input?["baseline"] != nil ? "profile: heap_snapshot (diff)" : "profile: heap_snapshot"
+            default: return action.isEmpty ? "profile" : "profile: \(action)"
+            }
         default: return tool
         }
+    }
+
+    static func number(_ value: Double) -> String {
+        value == value.rounded() ? String(Int64(value)) : String(value)
     }
 
     /// What the result says, without the tags an evaluation's value comes in.

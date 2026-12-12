@@ -16,6 +16,7 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "read_file"), .readFile)
         XCTAssertEqual(ToolRenderer(toolName: "browser_navigate"), .browser)
         XCTAssertEqual(ToolRenderer(toolName: "browser_snapshot"), .browser)
+        XCTAssertEqual(ToolRenderer(toolName: "browser_profile"), .browserProfile)
         XCTAssertEqual(ToolRenderer(toolName: "read_image"), .images)
         XCTAssertEqual(ToolRenderer(toolName: "spawn_agents"), .spawnAgents)
         XCTAssertEqual(ToolRenderer(toolName: "continue_subagent"), .continueSubagent)
