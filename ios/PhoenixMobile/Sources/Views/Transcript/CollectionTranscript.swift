@@ -17,6 +17,8 @@ struct CollectionTranscript: View {
     var outboxSession: ConversationSession?
     var streamStartSequence: Int64?
     var jump: MarkdownJump?
+    var earlier = EarlierContexts.none
+    var loadEarlier: () -> Void = {}
     @State private var follow = TranscriptFollowState()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -28,7 +30,8 @@ struct CollectionTranscript: View {
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
             queuedIds: outboxSession?.outbox.visibleEntries.map(\.localId) ?? [],
-            streamStartSequence: streamStartSequence, jump: jump, follow: follow)
+            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier,
+            follow: follow)
             .overlay(alignment: .bottom) {
                 if follow.offersNew {
                     Button {
@@ -62,6 +65,8 @@ private struct CollectionTranscriptRepresentable: UIViewControllerRepresentable 
     var queuedIds: [String]
     var streamStartSequence: Int64?
     var jump: MarkdownJump?
+    var earlier: EarlierContexts
+    var loadEarlier: () -> Void
     let follow: TranscriptFollowState
     @Environment(AppModel.self) private var model: AppModel?
     @AppStorage(CompactToolActivity.key) private var compactToolActivity = CompactToolActivity.defaultOn
@@ -78,6 +83,6 @@ private struct CollectionTranscriptRepresentable: UIViewControllerRepresentable 
             streamingRequestId: streamingRequestId,
             environment: TranscriptRowEnvironment(values: context.environment, model: model),
             compact: compactToolActivity, outboxSession: outboxSession, queuedIds: queuedIds,
-            streamStartSequence: streamStartSequence, jump: jump)
+            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier)
     }
 }

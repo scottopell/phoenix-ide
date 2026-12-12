@@ -18,6 +18,10 @@ struct ConversationView: View {
     /// has focus.
     @State private var emphasized: Set<Int> = []
     @State private var composerFocus = false
+    /// The earlier contexts read from the Product History, oldest first, once asked for.
+    @State private var earlierSegments: [ProductConversationSegment] = []
+    @State private var earlierLoaded = 0
+    @State private var earlierStatus = EarlierContexts.Status.ready
     @AccessibilityFocusState private var chipFocused: Bool
 
     var body: some View {
@@ -162,7 +166,9 @@ struct ConversationView: View {
                     streamingRequestId: session.streamingRequestId,
                     outboxSession: session,
                     streamStartSequence: session.streamStartSequence,
-                    jump: jump)
+                    jump: jump,
+                    earlier: earlier,
+                    loadEarlier: loadEarlierContext)
                     .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
                         if !session.startNote(on: $0) {
                             AccessibilityNotification.Announcement("Add or discard the open note first").post()
@@ -184,6 +190,46 @@ struct ConversationView: View {
                     .background(.bar)
                 }
                 ComposerView(session: session, draft: session.draft, focusRequest: $composerFocus)
+            }
+        }
+    }
+
+    /// The earlier contexts as the transcript offers them. That there are any is known
+    /// from the row's chain root; which they are, once the Product History is read.
+    private var earlier: EarlierContexts {
+        let root = session.conversation?.chain_root_id
+        return EarlierContexts(
+            segments: earlierSegments,
+            exist: !earlierSegments.isEmpty || (root != nil && root != session.conversationId),
+            loaded: earlierLoaded, status: earlierStatus, currentRowId: session.conversationId)
+    }
+
+    private var productConversationId: String? {
+        session.conversation?.product_conversation_id
+            ?? model.listStore.serverAggregateId(forTranscriptRowId: session.conversationId)
+    }
+
+    /// Shows the next earlier context: from what is read, or else from the Product
+    /// History, the cached one first (43012).
+    private func loadEarlierContext() {
+        if earlierLoaded < earlierSegments.count {
+            earlierLoaded += 1
+            return
+        }
+        guard earlierStatus != .loading else { return }
+        guard let productConversationId else {
+            earlierStatus = .unavailable
+            return
+        }
+        earlierStatus = .loading
+        Task {
+            do {
+                let history = try await model.loadProductHistory(productConversationId: productConversationId)
+                earlierSegments = EarlierContexts.segments(before: session.conversationId, in: history.snapshot.segments)
+                earlierStatus = .ready
+                if earlierLoaded < earlierSegments.count { earlierLoaded += 1 }
+            } catch {
+                earlierStatus = .unavailable
             }
         }
     }
@@ -254,6 +300,9 @@ struct ConversationTranscriptView: View {
     /// A passage to bring into view: its message's row is brought in here, and the
     /// passage's text centres it.
     var jump: MarkdownJump?
+    /// The earlier contexts offered above the live one, and what loads the next.
+    var earlier = EarlierContexts.none
+    var loadEarlier: () -> Void = {}
 
     enum Seen {
         /// What arrives moves the view to it unless VoiceOver runs: its reader moves
@@ -288,7 +337,7 @@ struct ConversationTranscriptView: View {
         CollectionTranscript(
             messages: messages, toolIndex: toolIndex, streamingText: streamingText,
             streamingRequestId: streamingRequestId, outboxSession: outboxSession,
-            streamStartSequence: streamStartSequence, jump: jump)
+            streamStartSequence: streamStartSequence, jump: jump, earlier: earlier, loadEarlier: loadEarlier)
     }
 }
 

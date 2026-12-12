@@ -8,6 +8,12 @@ enum TranscriptRow: Hashable, Sendable {
     case streaming
     /// What is queued to send, below everything else.
     case queue
+    /// Loads the next earlier context, above everything else (43012).
+    case loadEarlier
+    /// Where a context begins, by its transcript row: an earlier one, or the live one.
+    case contextBoundary(String)
+    /// A unit of an earlier context, by its id: read only.
+    case earlierUnit(String)
 }
 
 /// Owns the collection view, its rows, their measured heights and its offset.
@@ -18,6 +24,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var dataSource: UICollectionViewDiffableDataSource<Int, TranscriptRow>!
 
     private var units: [String: TranscriptUnit] = [:]
+    /// The units of the earlier contexts shown, by id.
+    private var earlierUnits: [String: TranscriptUnit] = [:]
+    private var earlier = EarlierContexts.none
+    private var loadEarlier: () -> Void = {}
     private var rows: [TranscriptRow] = []
     /// The reply as it streams, observed by its one cell.
     private let streaming = StreamingReply()
@@ -58,6 +68,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private(set) var rowsConfigured: Set<TranscriptRow> = []
     /// Heights reported that changed what was known.
     private(set) var heightsChanged = 0
+    /// The rows, in order.
+    var rowsForTesting: [TranscriptRow] { rows }
     /// Hosting controllers the cells made.
     var hostingsMade = 0
     /// Snapshots applied.
@@ -137,9 +149,14 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         messages list: [Message], toolIndex: [String: ToolUseRef], streamingText: String,
         streamingRequestId: String?, environment: TranscriptRowEnvironment, compact: Bool = false,
         outboxSession: ConversationSession? = nil, queuedIds: [String] = [],
-        streamStartSequence: Int64? = nil, jump: MarkdownJump? = nil
+        streamStartSequence: Int64? = nil, jump: MarkdownJump? = nil,
+        earlier: EarlierContexts = .none, loadEarlier: @escaping () -> Void = {}
     ) {
         loadViewIfNeeded()
+        self.loadEarlier = loadEarlier
+        let earlierRows = earlierRows(earlier, compact: compact)
+        let earlierChanged = earlier != self.earlier
+        self.earlier = earlier
         context.take(environment, toolIndex: toolIndex)
         // While a reply streams, a message that arrived after it started is drawn below
         // it, so that nothing is inserted above a reader inside it (REQ-IOS-028).
@@ -166,8 +183,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         self.outboxSession = outboxSession
         let queued = outboxSession != nil && !queuedIds.isEmpty
         if !queued { heights[.queue] = nil }
-        rows = built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
+        rows = earlierRows + built.map { .unit($0.id) } + (streamingText.isEmpty ? [] : [.streaming])
             + below.map { .unit($0.id) } + (queued ? [.queue] : [])
+        // The load row and the boundaries draw the earlier contexts' state.
+        if earlierChanged {
+            changed += earlierRows.filter { if case .earlierUnit = $0 { return false } else { return true } }
+        }
         // What is queued when the transcript opens was not just sent; a new last entry
         // afterwards was, since entries are made on this device only.
         let opened = dataSource.snapshot().numberOfItems > 0
@@ -186,6 +207,8 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         for row in changed { heights[row] = nil }
 
         let shown = dataSource.snapshot().itemIdentifiers
+        // Rows put above the reader keep what they read where it is.
+        let anchor = earlierChanged && !placement.keepsEnd ? readingAnchor(in: shown) : nil
         layout.rows = rows
         matchWidth()
         // Nothing the rows draw from changed (the connection's state, say): no snapshot.
@@ -211,11 +234,52 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         applies += 1
         #endif
         dataSource.apply(snapshot, animatingDifferences: false)
+        if let anchor { restore(anchor) }
         #if DEBUG
         MainThreadWatchdog.mark("transcript settle")
         #endif
         settle()
         jumpIfNew(jump, compact: compact)
+    }
+
+    /// The rows of the earlier contexts shown, and the row that loads more, in order; their
+    /// units are kept apart from the live ones, so they never count as arrivals.
+    private func earlierRows(_ earlier: EarlierContexts, compact: Bool) -> [TranscriptRow] {
+        var result: [TranscriptRow] = earlier.offersMore || earlier.status != .ready ? [.loadEarlier] : []
+        var next: [String: TranscriptUnit] = [:]
+        for segment in earlier.shown {
+            result.append(.contextBoundary(segment.transcript_row_id))
+            for unit in TranscriptUnit.build(segment.messages, compact: compact) {
+                next[unit.id] = unit
+                result.append(.earlierUnit(unit.id))
+            }
+        }
+        if !earlier.shown.isEmpty { result.append(.contextBoundary(earlier.currentRowId)) }
+        for id in earlierUnits.keys where next[id] == nil { heights[.earlierUnit(id)] = nil }
+        earlierUnits = next
+        return result
+    }
+
+    /// The first row in view that stays, and how far below the view's top it begins.
+    private func readingAnchor(in shown: [TranscriptRow]) -> (row: TranscriptRow, below: CGFloat)? {
+        let view = collectionView!
+        let top = view.contentOffset.y + view.adjustedContentInset.top
+        let staying = Set(rows)
+        guard let row = shown.first(where: { row in
+            staying.contains(row) && row != .loadEarlier && layout.frame(of: row).maxY > top
+        }) else { return nil }
+        return (row, layout.frame(of: row).minY - top)
+    }
+
+    /// Puts the anchor row back where it was in the view.
+    private func restore(_ anchor: (row: TranscriptRow, below: CGFloat)) {
+        let view = collectionView!
+        layout.invalidateLayout()
+        layout.prepare()
+        let target = layout.frame(of: anchor.row).minY - anchor.below - view.adjustedContentInset.top
+        let top = -view.adjustedContentInset.top
+        let end = max(top, layout.collectionViewContentSize.height + view.adjustedContentInset.bottom - view.bounds.height)
+        view.contentOffset.y = min(end, max(top, target))
     }
 
     private func jumpIfNew(_ jump: MarkdownJump?, compact: Bool) {
@@ -284,6 +348,29 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             let streaming = streaming
             return AnyView(MeasuredRow(report: report) {
                 ContextualRow(context: context) { _ in StreamingReplyRow(reply: streaming) }
+            })
+        case .loadEarlier:
+            let earlier = earlier
+            let load = loadEarlier
+            return AnyView(MeasuredRow(report: report) { EarlierLoadRow(earlier: earlier, load: load) })
+        case .contextBoundary(let rowId):
+            let earlier = earlier
+            let title = earlier.segments.first { $0.transcript_row_id == rowId }?.title
+            return AnyView(MeasuredRow(report: report) {
+                ContextBoundaryRow(
+                    number: earlier.number(of: rowId), total: earlier.total, title: title,
+                    isCurrent: rowId == earlier.currentRowId, handoff: earlier.handoff(into: rowId))
+            })
+        case .earlierUnit(let id):
+            guard let unit = earlierUnits[id] else { return nil }
+            return AnyView(MeasuredRow(report: report) {
+                ReadOnlyRow(context: context) {
+                    switch unit {
+                    case .message(let message): MessageView(message: message, toolIndex: $0.toolIndex)
+                    case .toolRun(let run): ToolRunRow(run: run, toolIndex: $0.toolIndex)
+                    case .agentTurn(let turn): AgentTurnRow(turn: turn, toolIndex: $0.toolIndex)
+                    }
+                }
             })
         case .queue:
             guard let session = outboxSession else { return nil }
@@ -553,6 +640,20 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownAnnotationMarks, context.annotationMarks)
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)
+            .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(context.model)
+            .environment(context.rowState)
+    }
+}
+
+/// A row of an earlier context: the transcript's environment without its notes or its
+/// jumps, so nothing is added to or jumped into it (43012).
+private struct ReadOnlyRow<Content: View>: View {
+    let context: TranscriptRowContext
+    @ViewBuilder let content: (TranscriptRowContext) -> Content
+
+    var body: some View {
+        content(context)
             .environment(\.sourceServerURL, context.sourceServerURL)
             .environment(context.model)
             .environment(context.rowState)
