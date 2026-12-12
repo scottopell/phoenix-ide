@@ -25,6 +25,7 @@ enum ToolRenderer: Equatable, CaseIterable {
     case patch
     case presentSvg
     case readFile
+    case browser
     case spawnAgents
     case continueSubagent
     case submit
@@ -44,18 +45,18 @@ enum ToolRenderer: Equatable, CaseIterable {
         "apply_goal": .plain,
         "ask_user_question": .plain,
         "bash": .bash,
-        "browser_clear_console_logs": .plain,
-        "browser_click": .plain,
-        "browser_eval": .plain,
-        "browser_key_press": .plain,
-        "browser_navigate": .plain,
+        "browser_clear_console_logs": .browser,
+        "browser_click": .browser,
+        "browser_eval": .browser,
+        "browser_key_press": .browser,
+        "browser_navigate": .browser,
         "browser_profile": .plain,
-        "browser_recent_console_logs": .plain,
-        "browser_resize": .plain,
-        "browser_snapshot": .plain,
+        "browser_recent_console_logs": .browser,
+        "browser_resize": .browser,
+        "browser_snapshot": .browser,
         "browser_take_screenshot": .images,
-        "browser_type": .plain,
-        "browser_wait_for_selector": .plain,
+        "browser_type": .browser,
+        "browser_wait_for_selector": .browser,
         "close_conversation": .plain,
         "continue_conversation": .plain,
         "continue_subagent": .continueSubagent,
@@ -148,6 +149,7 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case browser
     case generic
 
     init(_ block: JSONValue) {
@@ -161,6 +163,7 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
+        case .browser: self = .browser
         case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
         }
     }
@@ -181,6 +184,7 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .browser: BrowserUseCard(block: block)
         case .generic: GenericToolUseCard(block: block)
         }
     }
@@ -233,6 +237,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case browser(String)
     case svgArtifact(SvgArtifact, messageID: String)
     case generic
     case hidden
@@ -305,6 +310,9 @@ enum ToolResultCard {
             } else {
                 self = .generic
             }
+        case .browser:
+            // A failed action is shown as it is.
+            self = !isError && !text.isEmpty ? .browser(text) : .generic
         case .plain, .generic:
             self = .generic
         }
@@ -327,6 +335,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .browser(let text): BrowserResultCard(text: text)
         case .svgArtifact(let artifact, let messageID): SvgArtifactCard(artifact: artifact, messageID: messageID)
         case .generic, .hidden: EmptyView()
         }
