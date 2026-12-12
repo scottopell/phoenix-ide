@@ -658,6 +658,8 @@ private struct ProductHistoryView: View {
               cached.snapshot.segments.contains(where: { $0.messages.contains { $0.message_id == linked.messageID } })
         else { return }
         model.linkedMessage = nil
+        // A collapsed input, such as a sub-agent's result or a handoff, opens to show it.
+        rowState.set(.collapsed(linked.messageID), open: true)
         proxy.scrollTo(linked.messageID, anchor: .center)
     }
     @State private var cached: CachedProductHistory?
