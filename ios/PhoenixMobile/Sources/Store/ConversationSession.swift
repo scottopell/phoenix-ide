@@ -1170,11 +1170,11 @@ final class ConversationSession {
             }
 
         case .steerMessageQueued(let seq, let messageId):
-            guard applyIfNewer(seq) else { return }
+            guard isCurrentProjection(seq) else { return }
             outbox.markAccepted(messageId, steering: true)
 
         case .steerMessageCancelled(let seq, let messageId):
-            guard applyIfNewer(seq) else { return }
+            guard isCurrentProjection(seq) else { return }
             Task { await outbox.dismiss(messageId) }
 
         case .errorEvent(let seq, let message, let retryable):
@@ -1241,6 +1241,17 @@ final class ConversationSession {
         outbox.clear()
         onHardDeleted(conversationId)
     }
+
+    /// A live projection (the steering queue's events) carries the stream's sequence as it
+    /// stands, not a new one: it is applied at that sequence or later, and moves nothing.
+    /// Applying one twice changes nothing.
+    private func isCurrentProjection(_ seq: Int64) -> Bool {
+        seq >= lastSequenceId
+    }
+
+    #if DEBUG
+    var lastSequenceIdForTesting: Int64 { lastSequenceId }
+    #endif
 
     private func applyIfNewer(_ seq: Int64) -> Bool {
         guard seq > lastSequenceId else { return false }

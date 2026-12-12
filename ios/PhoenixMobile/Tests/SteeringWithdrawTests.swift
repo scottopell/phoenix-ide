@@ -89,4 +89,30 @@ final class SteeringWithdrawTests: XCTestCase {
         }
         XCTAssertTrue(session.outbox.visibleEntries.isEmpty)
     }
+
+    /// The server sends the steering queue's events as live projections, at the stream's
+    /// current sequence: one at the session's own watermark is applied, and moves nothing.
+    func testProjectionsAtTheWatermarkAreApplied() async throws {
+        let session = try makeSession()
+        let conversation = try JSONDecoder().decode(
+            Conversation.self, from: Data(#"{"id":"conversation-a","slug":"a","state":{"type":"idle"}}"#.utf8))
+        session.receive(.initSnapshot(.init(
+            conversation: conversation, messages: [], agentWorking: false, presentationMode: "idle",
+            lastSequenceId: 7, pendingAnchorSequenceId: 7, pendingEvents: [], pendingTruncated: false)))
+        let queued = await session.outbox.enqueue(text: "after this turn")
+        let localId = try XCTUnwrap(queued).localId
+        func event(_ type: String) throws -> PhoenixEvent {
+            try XCTUnwrap(PhoenixEvent.decode(pendingEntry: .object([
+                "type": .string(type), "sequence_id": .number(7), "message_id": .string(localId),
+            ])))
+        }
+        session.receive(try event("steer_message_queued"))
+        XCTAssertEqual(session.outbox.visibleEntries.first?.status, .steeringQueued, "queued at the watermark")
+        session.receive(try event("steer_message_cancelled"))
+        for _ in 0..<40 where !session.outbox.visibleEntries.isEmpty {
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        XCTAssertTrue(session.outbox.visibleEntries.isEmpty, "withdrawn at the watermark")
+        XCTAssertEqual(session.lastSequenceIdForTesting, 7, "the cursor does not move")
+    }
 }
