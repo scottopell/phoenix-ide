@@ -1,3 +1,4 @@
+import SwiftUI
 import XCTest
 
 @testable import PhoenixMobile
@@ -16,7 +17,7 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(link("/chains/root")?.destination, .conversation("root"))
         XCTAssertEqual(link("/c/a%20b")?.destination, .conversation("a b"))
         XCTAssertEqual(link("/global")?.destination, .coordinator)
-        XCTAssertEqual(link("/global/g")?.destination, .coordinator)
+        XCTAssertEqual(link("/global/g")?.destination, .transcript("g"))
         XCTAssertEqual(
             link("/transcript?source_transcript=r%2F1#message-m%3A2"),
             ConversationLink(destination: .transcript("r/1"), messageID: "m:2"))
@@ -49,6 +50,22 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(links.map(\.messageID), [nil, "m-2", nil])
     }
 
+    /// Each transcript cell is its own hosting root: the transcript's link action reaches
+    /// it through the row context, as the latest one set.
+    func testTheTranscriptsLinkActionReachesItsRows() {
+        let context = TranscriptRowContext()
+        var opened: [URL] = []
+        var values = EnvironmentValues()
+        values.openURL = OpenURLAction { opened.append($0); return .handled }
+        context.take(TranscriptRowEnvironment(values: values, model: nil), toolIndex: [:])
+        let action = context.openURLAction
+        action(URL(string: "/c/a")!)
+        values.openURL = OpenURLAction { opened.append(URL(string: "/later\($0.path)")!); return .handled }
+        context.take(TranscriptRowEnvironment(values: values, model: nil), toolIndex: [:])
+        action(URL(string: "/c/b")!)
+        XCTAssertEqual(opened.map(\.relativeString), ["/c/a", "/later/c/b"])
+    }
+
     func testALinkGoesBackToAConversationAlreadyOpenAndPushesAnyOther() {
         XCTAssertEqual(ConversationListView.path(["a", "b"], following: "a"), ["a"])
         XCTAssertEqual(ConversationListView.path(["a", "b"], following: "c"), ["a", "b", "c"])
@@ -64,6 +81,9 @@ final class ConversationLinkTests: XCTestCase {
             link("/global?source_transcript=old#message-m"),
             ConversationLink(destination: .transcript("old"), messageID: "m"))
         XCTAssertEqual(link("/global#message-m"), ConversationLink(destination: .coordinator, messageID: "m"))
+        XCTAssertEqual(
+            link("/global/old-coordinator#message-source"),
+            ConversationLink(destination: .transcript("old-coordinator"), messageID: "source"))
     }
 
     func testALinkedConversationOpensAtTheRowAListTapWould() async throws {

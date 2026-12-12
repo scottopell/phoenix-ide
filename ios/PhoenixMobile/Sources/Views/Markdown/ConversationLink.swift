@@ -10,7 +10,7 @@ struct ConversationLink: Equatable {
         case conversation(String)
         /// `source_transcript=<id>`: exactly that transcript.
         case transcript(String)
-        /// `/global` and `/global/<ref>` without a pinned transcript: the coordinator.
+        /// `/global` without a pinned transcript: the current coordinator.
         case coordinator
     }
 
@@ -54,9 +54,12 @@ struct ConversationLink: Equatable {
         case ("transcript", 1):
             guard let pin else { return nil }
             destination = .transcript(pin)
-        case ("global", 1), ("global", 2):
-            if segments.count == 2, named(segments[1]) == nil { return nil }
+        case ("global", 1):
             destination = pin.map(Destination.transcript) ?? .coordinator
+        case ("global", 2):
+            // `/global/<ref>` names a coordinator transcript, as the web's route does.
+            guard let reference = named(segments[1]) else { return nil }
+            destination = .transcript(pin ?? reference)
         default:
             return nil
         }

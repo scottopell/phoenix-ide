@@ -602,6 +602,7 @@ struct TranscriptRowEnvironment {
     let annotationMarks: [MarkdownAnnotationMark]
     let emphasized: Set<Int>
     let sourceServerURL: String
+    let openURL: OpenURLAction
     let model: AppModel?
 
     init(values: EnvironmentValues, model: AppModel?) {
@@ -609,6 +610,7 @@ struct TranscriptRowEnvironment {
         annotationMarks = values.markdownAnnotationMarks
         emphasized = values.markdownEmphasized
         sourceServerURL = values.sourceServerURL
+        openURL = values.openURL
         self.model = model
     }
 }
@@ -627,6 +629,9 @@ final class TranscriptRowContext {
     /// The text blocks the rows draw, which the transcript's jumps are handed to.
     @ObservationIgnored let jumpTargets = MarkdownJumpTargets()
     @ObservationIgnored private var addNote: ((MarkdownSelection) -> Void)?
+    /// The transcript's link action, which opens links into Phoenix in the app: each
+    /// cell's hosting root would otherwise have the system's.
+    @ObservationIgnored private var openURL: OpenURLAction?
 
     func take(_ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef]) {
         if self.toolIndex != toolIndex { self.toolIndex = toolIndex }
@@ -636,6 +641,14 @@ final class TranscriptRowContext {
         if acceptsNotes != (values.addNote != nil) { acceptsNotes = values.addNote != nil }
         if model !== values.model { model = values.model }
         addNote = values.addNote
+        openURL = values.openURL
+    }
+
+    /// The latest link action, through one that does not change.
+    @ObservationIgnored private(set) lazy var openURLAction = OpenURLAction { [weak self] url in
+        guard let action = self?.openURL else { return .systemAction }
+        action(url)
+        return .handled
     }
 
     /// The latest note action, through one that does not change while notes are accepted.
@@ -656,6 +669,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)
             .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(\.openURL, context.openURLAction)
             .environment(context.model)
             .environment(context.rowState)
     }
@@ -670,6 +684,7 @@ private struct ReadOnlyRow<Content: View>: View {
     var body: some View {
         content(context)
             .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(\.openURL, context.openURLAction)
             .environment(context.model)
             .environment(context.rowState)
     }
