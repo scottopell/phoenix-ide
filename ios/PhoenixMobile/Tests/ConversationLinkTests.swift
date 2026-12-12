@@ -196,5 +196,10 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(step(.earlierThanLoaded, .none), .earlierThanLoaded, "nothing older")
         XCTAssertEqual(step(.earlierThanLoaded, OlderMessages(available: true, status: .failed)), .earlierThanLoaded)
         XCTAssertEqual(step(.earlierThanLoaded, OlderMessages(available: true, status: .unavailable)), .earlierThanLoaded)
+        XCTAssertEqual(step(.notYet, more), .wait, "before the snapshot")
+        XCTAssertEqual(step(.notYet, OlderMessages(available: true, status: .unavailable), pages: 1), .earlierThanLoaded,
+                       "a search that went offline ends")
+        XCTAssertEqual(step(.notYet, OlderMessages(available: true, status: .loading), pages: 1), .wait,
+                       "its window is on its way")
     }
 }

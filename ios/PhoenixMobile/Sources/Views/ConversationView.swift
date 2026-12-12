@@ -163,8 +163,10 @@ struct ConversationView: View {
                 messageID: linked.messageID, blockIndex: 0, range: NSRange(location: 0, length: 0),
                 toolCallID: linked.toolCallID)
         case .loadOlder:
-            citationSearch = (pages: search.pages + 1, startCount: search.startCount)
-            Task { await session.loadOlder() }
+            // Counted only when a load starts: it is under way at once, so the next look waits.
+            if session.startLoadingOlder() {
+                citationSearch = (pages: search.pages + 1, startCount: search.startCount)
+            }
         case .earlierThanLoaded:
             model.linkedMessage = nil
             citationSearch = nil

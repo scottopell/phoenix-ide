@@ -127,7 +127,10 @@ struct LinkedMessage: Equatable {
     ) -> Step {
         switch place {
         case .loaded: return .jump
-        case .notYet: return .wait
+        case .notYet:
+            // Before the snapshot it is not known to be missing. A search that has begun and
+            // lost the live transcript (offline) ends once no window is on its way.
+            return pagesLoaded > 0 && older.status != .loading ? .earlierThanLoaded : .wait
         case .earlierThanLoaded:
             if older.status == .loading { return .wait }
             guard older.available, older.status == .ready,
