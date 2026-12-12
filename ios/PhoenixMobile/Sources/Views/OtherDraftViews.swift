@@ -127,7 +127,8 @@ struct QueuedEntryBlock: View {
     let entry: OutboxEntry
     let rowId: String
     @Environment(AppModel.self) private var model
-    @State private var shownImage: Int?
+    /// The image shown full screen, held itself: the entry can change under it.
+    @State private var shownImage: ShownEntryImage?
 
     /// "Queued message · failed".
     static func summary(_ entry: OutboxEntry) -> String {
@@ -155,7 +156,7 @@ struct QueuedEntryBlock: View {
                 ScrollView(.horizontal, showsIndicators: false) {
                     HStack(spacing: 6) {
                         ForEach(Array(entry.images.enumerated()), id: \.offset) { index, image in
-                            Button { shownImage = index } label: {
+                            Button { shownImage = ShownEntryImage(image: image) } label: {
                                 Base64ImageView(base64: image.data)
                                     .frame(height: 56)
                                     .clipShape(RoundedRectangle(cornerRadius: 6))
@@ -166,9 +167,8 @@ struct QueuedEntryBlock: View {
                         }
                     }
                 }
-                .fullScreenCover(item: Binding(
-                    get: { shownImage.map { ShownIndex(id: $0) } }, set: { shownImage = $0?.id })) { shown in
-                    DraftImageViewer(image: entry.images[shown.id]) { shownImage = nil }
+                .fullScreenCover(item: $shownImage) { shown in
+                    DraftImageViewer(image: shown.image) { shownImage = nil }
                 }
             }
             Button("Copy text") { Clipboard.pasteboard.string = entry.text }
@@ -185,7 +185,10 @@ struct QueuedEntryBlock: View {
         .accessibilityIdentifier("otherDraft.entry")
     }
 
-    private struct ShownIndex: Identifiable { let id: Int }
+    private struct ShownEntryImage: Identifiable {
+        let id = UUID()
+        let image: ImagePayload
+    }
 }
 
 /// One unsent draft of another row: its text, notes, images and a submission being
