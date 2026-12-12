@@ -215,9 +215,7 @@ struct ConversationListView: View {
         let show = { (route: ConversationRoute) in
             // A view of the same transcript already in the path is gone back to, not
             // opened twice over one session; a history keeps a route of its own.
-            let target = showsHistory(route)
-                ? route
-                : navPath.last { $0.id == route.id && !showsHistory($0) } ?? route
+            let target = Self.route(route, in: navPath, showsHistory: showsHistory)
             if let messageID = link.messageID {
                 model.linkedMessage = LinkedMessage(
                     conversationId: target.id, messageID: messageID, toolCallID: link.toolCallID)
@@ -247,6 +245,15 @@ struct ConversationListView: View {
     private func showsHistory(_ route: ConversationRoute) -> Bool {
         !route.exactTranscript
             && model.listStore.conversations.contains { $0.archived == true && $0.aggregateIdentity == route.id }
+    }
+
+    /// The route a link opens: a view of the same transcript already in the path, unless
+    /// either shows an archived history; else the link's own.
+    static func route(
+        _ route: ConversationRoute, in path: [ConversationRoute], showsHistory: (ConversationRoute) -> Bool
+    ) -> ConversationRoute {
+        guard !showsHistory(route) else { return route }
+        return path.last { $0.id == route.id && !showsHistory($0) } ?? route
     }
 
     /// A link's conversation already in the path is gone back to; any other is pushed.

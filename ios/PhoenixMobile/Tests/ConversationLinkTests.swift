@@ -85,6 +85,24 @@ final class ConversationLinkTests: XCTestCase {
         XCTAssertEqual(LinkedMessage.place("old", in: [message], live: true), .earlierThanLoaded)
     }
 
+    /// `/c/R` after `@transcript:R` goes back to that view: one view, one session start.
+    func testALinkToAnOpenTranscriptGoesBackToItsView() {
+        let exact = ConversationRoute("r", exactTranscript: true)
+        let path = [ConversationRoute("a"), exact]
+        let noHistory: (ConversationRoute) -> Bool = { _ in false }
+        let opened = ConversationListView.route(ConversationRoute("r"), in: path, showsHistory: noHistory)
+        XCTAssertEqual(opened, exact)
+        XCTAssertEqual(ConversationListView.path(path, following: opened), path, "nothing pushed")
+        // Back from another conversation: the path returns to it.
+        XCTAssertEqual(
+            ConversationListView.path(path + [ConversationRoute("b")], following: opened), path)
+        // An archived history with the same id keeps a route of its own.
+        let history = ConversationRoute("r")
+        let historyOpen: (ConversationRoute) -> Bool = { !$0.exactTranscript }
+        XCTAssertEqual(ConversationListView.route(exact, in: [history], showsHistory: historyOpen), exact)
+        XCTAssertEqual(ConversationListView.path([history], following: exact), [history, exact])
+    }
+
     func testASourceToolNamesTheCallToOpen() {
         XCTAssertEqual(link("/c/row?source_transcript=row&source_tool=call-1#message-agent")?.toolCallID, "call-1")
         XCTAssertNil(link("/c/row")?.toolCallID)
