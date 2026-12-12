@@ -863,14 +863,31 @@ final class ConversationSession {
     private(set) var latestOpening: ContinuationOpening?
 
     /// Reads whether the continuation's opening was sent, from the product conversation.
+    /// A pending opening may still be on its way (another client's Continue publishes the
+    /// link before it sends the opening), so it is read again, later each time, until it is
+    /// accepted or the reads run out; a newer read replaces this one.
     func readContinuationOpening() async {
-        guard conversation?.continued_in_conv_id != nil || answeredOpeningPending,
-              let snapshot = try? await api.getProductConversation(reference: conversationId, messageLimit: 1)
-        else { return }
-        latestOpening = snapshot.latest_opening
-        // The server's read replaces what an answer here said.
-        answeredOpeningPending = false
+        openingReads += 1
+        let read = openingReads
+        for (attempt, delay) in ([Duration.zero] + Self.openingRereadDelays).enumerated() {
+            if attempt > 0 {
+                try? await Task.sleep(for: delay)
+                guard read == openingReads, !isHardDeleted else { return }
+            }
+            guard conversation?.continued_in_conv_id != nil || answeredOpeningPending,
+                  let snapshot = try? await api.getProductConversation(reference: conversationId, messageLimit: 1),
+                  read == openingReads
+            else { return }
+            latestOpening = snapshot.latest_opening
+            // The server's read replaces what an answer here said.
+            answeredOpeningPending = false
+            guard snapshot.latest_opening.isPending(after: conversationId) else { return }
+        }
     }
+
+    /// The waits before each further read of a pending opening.
+    static var openingRereadDelays: [Duration] = [.seconds(2), .seconds(5), .seconds(15), .seconds(30), .seconds(60)]
+    private var openingReads = 0
 
     private func continuationAnswered(_ result: PhoenixAPI.ContinuationResult) {
         if result.status == "dispatch_failed" {

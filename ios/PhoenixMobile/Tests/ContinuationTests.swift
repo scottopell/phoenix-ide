@@ -209,6 +209,29 @@ final class ContinuationTests: XCTestCase {
         XCTAssertFalse(session.continuationOpeningPending, "the server read the opening as sent")
     }
 
+    /// Read while another client was still sending the opening: a later read sees it sent.
+    func testAPendingOpeningIsReadAgainUntilItIsSent() async throws {
+        ConversationSession.openingRereadDelays = [.milliseconds(50), .milliseconds(50)]
+        defer { ConversationSession.openingRereadDelays = [.seconds(2), .seconds(5), .seconds(15), .seconds(30), .seconds(60)] }
+        func snapshot(_ status: String) -> String {
+            let opening = status == "pending"
+                ? #"{"status":"pending","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"client_turn_key":"k","opening_authority":"generated_predecessor_context"}"#
+                : #"{"status":"accepted","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"accepted_message_id":"m","opening_authority":"generated_predecessor_context","presentation":"boundary"}"#
+            return #"{"product_conversation_id":"pc","close":null,"canonical_route":"/product-conversations/pc","requested_transcript_row_id":"c","canonical_root":{"transcript_row_id":"c","slug":"c","title":"C"},"ordinary_lifecycle":"open","latest_transcript_row_id":"next","writable_transcript_row_id":"next","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"C","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[],"before":null,"has_older":false,"latest_opening":"# + opening + "}"
+        }
+        ContinuationProtocol.snapshot = (200, snapshot("pending"))
+        let session = try session(continuedIn: "next")
+        for _ in 0..<200 where !session.continuationOpeningPending {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertTrue(session.continuationOpeningPending, "read while it was on its way")
+        ContinuationProtocol.snapshot = (200, snapshot("accepted"))
+        for _ in 0..<200 where session.continuationOpeningPending {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertFalse(session.continuationOpeningPending, "read again once sent")
+    }
+
     func testAnAcceptedOpeningIsALink() throws {
         let opening = try JSONDecoder().decode(ContinuationOpening.self, from: Data(
             #"{"status":"accepted","edge":{"product_conversation_id":"pc","predecessor_transcript_row_id":"c","successor_transcript_row_id":"next","continuation_message_id":"open-1"},"accepted_message_id":"m","opening_authority":"generated_predecessor_context","presentation":"boundary"}"#.utf8))
