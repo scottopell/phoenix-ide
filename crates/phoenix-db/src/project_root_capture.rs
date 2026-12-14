@@ -29,6 +29,10 @@ pub struct DirectoryIdentity {
 }
 
 impl DirectoryIdentity {
+    /// Observes the filesystem identity metadata for a directory.
+    ///
+    /// # Errors
+    /// Returns an I/O error when the path is not a directory or its identity cannot be read.
     pub fn observe(path: &Path) -> std::io::Result<Self> {
         #[cfg(unix)]
         {
@@ -263,6 +267,9 @@ fn physically_overlaps(left: &Path, right: &Path) -> std::io::Result<bool> {
 
 impl RootCapture {
     /// Resolve and validate the complete ordered root set without mutating it.
+    ///
+    /// # Errors
+    /// Returns [`RootCaptureError`] when a root is invalid, overlaps another root, or cannot be inspected.
     pub fn new(configured_paths: &[PathBuf]) -> Result<Self, RootCaptureError> {
         if configured_paths.is_empty() {
             return Err(RootCaptureError::Empty);
@@ -350,34 +357,41 @@ impl RootCapture {
         Ok(Self { roots })
     }
 
+    #[must_use]
     pub fn roots(&self) -> &[CapturedRoot] {
         &self.roots
     }
 }
 
 impl CapturedRoot {
+    #[must_use]
     pub fn ordinal(&self) -> usize {
         self.ordinal
     }
 
+    #[must_use]
     pub fn configured_path(&self) -> &Path {
         &self.configured_path
     }
 
+    #[must_use]
     pub fn resolved_path(&self) -> &Path {
         &self.resolved_path
     }
 
+    #[must_use]
     pub fn identity(&self) -> &DirectoryIdentity {
         &self.identity
     }
 
+    #[must_use]
     pub fn classification(&self) -> &RootClassification {
         &self.classification
     }
 }
 
 impl GitCheckout {
+    #[must_use]
     pub fn checkout_root(&self) -> &Path {
         &self.checkout_root
     }
@@ -386,10 +400,10 @@ impl GitCheckout {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::process::Command;
-
+    #[cfg(unix)]
+    use std::os::unix::ffi::OsStrExt;
     fn git(cwd: &Path, args: &[&str]) {
-        let output = Command::new("git")
+        let output = phoenix_core::git::test_command(&[])
             .args(args)
             .current_dir(cwd)
             .output()
@@ -434,15 +448,15 @@ mod tests {
             ),
             Ok(None)
         ));
-        assert!(matches!(
+        assert!(
             parse_checkout_root(
                 false,
                 b"",
                 "fatal: bad config file line 2 in .git/config\\n"
-            ),
-            Err(_)
-        ));
-        assert!(matches!(parse_checkout_root(true, b"", ""), Err(_)));
+            )
+            .is_err()
+        );
+        assert!(parse_checkout_root(true, b"", "").is_err());
     }
 
     #[test]
@@ -452,7 +466,7 @@ mod tests {
         git_repo(&repo);
         std::fs::write(repo.join(".git/config"), "[broken\n").unwrap();
 
-        let error = RootCapture::new(&[repo.clone()]).unwrap_err();
+        let error = RootCapture::new(std::slice::from_ref(&repo)).unwrap_err();
         assert!(matches!(error, RootCaptureError::GitDetection { .. }));
         assert!(error.to_string().contains("could not be determined"));
     }
@@ -484,7 +498,7 @@ mod tests {
             roots[1].classification(),
             RootClassification::NonGitDirectory
         ));
-        let nested_capture = RootCapture::new(&[nested.clone()]).unwrap();
+        let nested_capture = RootCapture::new(std::slice::from_ref(&nested)).unwrap();
         assert!(matches!(
             nested_capture.roots()[0].classification(),
             RootClassification::NonGitDirectory
@@ -501,7 +515,6 @@ mod tests {
     fn checkout_output_preserves_non_utf8_path_bytes_and_strips_only_final_newline() {
         let raw = b"/tmp/path-\xff\n";
         let path = parse_checkout_root(true, raw, "").unwrap().unwrap();
-        use std::os::unix::ffi::OsStrExt;
         assert_eq!(path.as_os_str().as_bytes(), b"/tmp/path-\xff");
         let with_spaces = parse_checkout_root(true, b"/tmp/path \n", "")
             .unwrap()
@@ -531,11 +544,11 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path().join("unreadable");
         std::fs::create_dir(&root).unwrap();
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o0)).unwrap();
         let enumeration_denied = std::fs::read_dir(&root).is_err();
         if enumeration_denied {
             assert!(matches!(
-                RootCapture::new(&[root.clone()]),
+                RootCapture::new(std::slice::from_ref(&root)),
                 Err(RootCaptureError::Enumerate { .. })
             ));
         }

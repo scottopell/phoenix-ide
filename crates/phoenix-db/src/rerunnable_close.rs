@@ -66,6 +66,42 @@ async fn in_history_tx(
     }
 }
 
+async fn validate_scope_retirement_tx(
+    tx: &mut Transaction<'_, Sqlite>,
+    product: &ProductConversationId,
+    expected: &RerunnableCloseTarget,
+    proofs: &[WorkScopeRetirementPrecondition],
+) -> DbResult<()> {
+    let actual: Vec<String> = sqlx::query_scalar("SELECT s.id FROM work_scopes s WHERE s.lifecycle = 'active' AND (EXISTS(SELECT 1 FROM conversations c WHERE c.work_scope_id = s.id AND c.product_conversation_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scopes m WHERE m.work_scope_id = s.id AND m.product_conversation_id = ?1)) ORDER BY s.id")
+        .bind(product.as_str()).fetch_all(&mut **tx).await?;
+    let mut inspected: Vec<String> = expected
+        .scopes
+        .iter()
+        .map(|scope| scope.scope.as_str().to_owned())
+        .collect();
+    let mut proven: Vec<String> = proofs
+        .iter()
+        .map(|proof| proof.scope_id().as_str().to_owned())
+        .collect();
+    inspected.sort();
+    proven.sort();
+    if actual != inspected || actual != proven {
+        return Err(DbError::CloseFoundationConflict(
+            "Close scope inventory changed or runtime proof missing".into(),
+        ));
+    }
+    for id in &actual {
+        let invalid: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM product_conversation_work_scopes WHERE work_scope_id = ?1 AND product_conversation_id = ?2) OR EXISTS(SELECT 1 FROM conversations WHERE work_scope_id = ?1 AND product_conversation_id <> ?2 AND archived = 0) OR EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs WHERE work_scope_id = ?1)")
+            .bind(id).bind(product.as_str()).fetch_one(&mut **tx).await?;
+        if invalid {
+            return Err(DbError::CloseFoundationConflict(format!(
+                "scope {id} has foreign or missing ownership"
+            )));
+        }
+    }
+    Ok(())
+}
+
 impl Database {
     /// The aggregate's current participants and attached `WorkScope`s.
     ///
@@ -135,6 +171,9 @@ impl Database {
 
     /// Finalize an inspected aggregate and its exact runtime-inventoried scopes atomically.
     /// The caller must hold the aggregate admission fence through inspection and this call.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] when the aggregate changed, scope retirement is refused, or persistence fails.
     pub async fn finish_rerunnable_close_with_retirement(
         &self,
         product: &ProductConversationId,
@@ -168,33 +207,7 @@ impl Database {
                 "participant creation is active".into(),
             ));
         }
-        let actual: Vec<String> = sqlx::query_scalar("SELECT s.id FROM work_scopes s WHERE s.lifecycle = 'active' AND (EXISTS(SELECT 1 FROM conversations c WHERE c.work_scope_id = s.id AND c.product_conversation_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scopes m WHERE m.work_scope_id = s.id AND m.product_conversation_id = ?1)) ORDER BY s.id")
-            .bind(product.as_str()).fetch_all(&mut *tx).await?;
-        let mut inspected: Vec<String> = expected
-            .scopes
-            .iter()
-            .map(|s| s.scope.as_str().to_owned())
-            .collect();
-        let mut proven: Vec<String> = proofs
-            .iter()
-            .map(|p| p.scope_id().as_str().to_owned())
-            .collect();
-        inspected.sort();
-        proven.sort();
-        if actual != inspected || actual != proven {
-            return Err(DbError::CloseFoundationConflict(
-                "Close scope inventory changed or runtime proof missing".into(),
-            ));
-        }
-        for id in &actual {
-            let invalid: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM product_conversation_work_scopes WHERE work_scope_id = ?1 AND product_conversation_id = ?2) OR EXISTS(SELECT 1 FROM conversations WHERE work_scope_id = ?1 AND product_conversation_id <> ?2 AND archived = 0) OR EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs WHERE work_scope_id = ?1)")
-                .bind(id).bind(product.as_str()).fetch_one(&mut *tx).await?;
-            if invalid {
-                return Err(DbError::CloseFoundationConflict(format!(
-                    "scope {id} has foreign or missing ownership"
-                )));
-            }
-        }
+        validate_scope_retirement_tx(&mut tx, product, expected, &proofs).await?;
         let children = sqlx::query("SELECT id, state FROM conversations WHERE product_conversation_id = ?1 AND runtime_role = 'sub_agent' AND archived = 0")
             .bind(product.as_str()).fetch_all(&mut *tx).await?;
         for child in children {
@@ -215,10 +228,11 @@ impl Database {
         for proof in proofs {
             match Self::retire_work_scope_lifecycle_tx(&mut tx, proof, "closed").await? {
                 WorkScopeRetirementOutcome::Retired => {}
-                other => {
+                other @ WorkScopeRetirementOutcome::AlreadyRetired
+                | other @ WorkScopeRetirementOutcome::Blocked(_) => {
                     return Err(DbError::CloseFoundationConflict(format!(
                         "scope retirement refused: {other:?}"
-                    )))
+                    )));
                 }
             }
         }

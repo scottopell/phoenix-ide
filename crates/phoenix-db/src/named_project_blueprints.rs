@@ -43,6 +43,9 @@ pub struct ProjectBlueprint {
 
 impl Database {
     /// Atomically creates or edits a blueprint. Existing legacy `projects` rows are untouched.
+    ///
+    /// # Errors
+    /// Returns [`crate::DbError`] when persistence fails or the roots violate database constraints.
     pub async fn put_project_blueprint(
         &self,
         id: &str,
@@ -55,6 +58,10 @@ impl Database {
         Ok(())
     }
 
+    /// Reads a named Project blueprint and its ordered roots.
+    ///
+    /// # Errors
+    /// Returns [`crate::DbError`] when persistence or row decoding fails.
     pub async fn get_project_blueprint(&self, id: &str) -> DbResult<Option<ProjectBlueprint>> {
         let mut tx = self.pool.begin().await?;
         let result = read_project_blueprint_tx(&mut tx, id).await?;
@@ -62,6 +69,10 @@ impl Database {
         Ok(result)
     }
 
+    /// Archives an active named Project blueprint.
+    ///
+    /// # Errors
+    /// Returns [`crate::DbError`] when persistence fails.
     pub async fn archive_project_blueprint(&self, id: &str) -> DbResult<bool> {
         let mut tx = self.pool.begin().await?;
         let changed = archive_project_blueprint_tx(&mut tx, id).await?;
@@ -71,7 +82,10 @@ impl Database {
 }
 
 /// Transaction-scoped primitives let creation acceptance check and capture the blueprint
-/// in the very same SQLite write transaction that accepts the member intent.
+/// in the very same `SQLite` write transaction that accepts the member intent.
+///
+/// # Errors
+/// Returns [`crate::DbError`] when persistence fails or the roots violate database constraints.
 pub async fn put_project_blueprint_tx(
     tx: &mut Transaction<'_, Sqlite>,
     id: &str,
@@ -117,6 +131,10 @@ async fn put_project_blueprint_savepoint(
     Ok(())
 }
 
+/// Reads a blueprint and its ordered roots inside the caller's transaction.
+///
+/// # Errors
+/// Returns [`crate::DbError`] when persistence or row decoding fails.
 pub async fn read_project_blueprint_tx(
     tx: &mut Transaction<'_, Sqlite>,
     id: &str,
@@ -149,6 +167,10 @@ pub async fn read_project_blueprint_tx(
     }))
 }
 
+/// Archives an active blueprint inside the caller's transaction.
+///
+/// # Errors
+/// Returns [`crate::DbError`] when persistence fails.
 pub async fn archive_project_blueprint_tx(
     tx: &mut Transaction<'_, Sqlite>,
     id: &str,
@@ -165,6 +187,9 @@ pub async fn archive_project_blueprint_tx(
 
 /// Returns this request's immutable ordered capture only while the Project is active.
 /// Call inside the authoritative acceptance transaction; `None` means absent or archived.
+///
+/// # Errors
+/// Returns [`crate::DbError`] when persistence or row decoding fails.
 pub async fn capture_active_project_blueprint_tx(
     tx: &mut Transaction<'_, Sqlite>,
     id: &str,
@@ -218,17 +243,21 @@ mod tests {
         );
 
         let mut tx = db.pool.begin().await.unwrap();
-        assert!(capture_active_project_blueprint_tx(&mut tx, "stable-id")
-            .await
-            .unwrap()
-            .is_some());
+        assert!(
+            capture_active_project_blueprint_tx(&mut tx, "stable-id")
+                .await
+                .unwrap()
+                .is_some()
+        );
         archive_project_blueprint_tx(&mut tx, "stable-id")
             .await
             .unwrap();
-        assert!(capture_active_project_blueprint_tx(&mut tx, "stable-id")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            capture_active_project_blueprint_tx(&mut tx, "stable-id")
+                .await
+                .unwrap()
+                .is_none()
+        );
         tx.commit().await.unwrap();
         let archived = db
             .get_project_blueprint("stable-id")
@@ -268,10 +297,11 @@ mod tests {
     #[tokio::test]
     async fn rootless_blueprint_rejected_without_partial_project() {
         let db = Database::open_in_memory().await.unwrap();
-        assert!(db
-            .put_project_blueprint("empty", "Empty", &[])
-            .await
-            .is_err());
+        assert!(
+            db.put_project_blueprint("empty", "Empty", &[])
+                .await
+                .is_err()
+        );
         assert!(db.get_project_blueprint("empty").await.unwrap().is_none());
     }
 }
