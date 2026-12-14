@@ -3163,8 +3163,18 @@ mod tests {
                     ServiceTierCapabilities::Supported,
                     "{id}",
                 );
-                assert_eq!(registry.get(id).unwrap().uses_codex_bridge(), uses_codex);
+                let service = registry.get(id).unwrap();
+                assert_eq!(service.uses_codex_bridge(), uses_codex);
+                assert_eq!(service.max_input_tokens(), (!uses_codex).then_some(922_000));
             }
+        }
+        let compatible = ModelRegistry::new(&LlmConfig {
+            openai_api_key: Some("test-key".into()),
+            openai_responses_base_url: Some("https://gateway.example/v1/responses".into()),
+            ..Default::default()
+        });
+        for id in astra_models {
+            assert_eq!(compatible.get(id).unwrap().max_input_tokens(), None);
         }
     }
 

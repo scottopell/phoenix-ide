@@ -10860,6 +10860,12 @@ where
         let request_output_tokens = u32::try_from(self.context.output_budget).map_err(|_| {
             "Resolved output budget cannot be represented by provider APIs".to_string()
         })?;
+        let context_window = capacity::planning_context_window(
+            llm_client.as_ref(),
+            self.context.context_window,
+            self.context.output_budget,
+        );
+        let input_limit = context_window.saturating_sub(self.context.output_budget);
         let is_sub_agent = self.context.is_sub_agent;
         let uses_work_scope_targets = self.context.is_coordinator
             || (is_sub_agent && self.context.execution_environment.working_dir().is_none());
@@ -10969,11 +10975,7 @@ where
                 &responses_replay,
             ));
         let mut counting = CountingBudget::new();
-        let clearing_room = self
-            .context
-            .context_window
-            .saturating_sub(self.context.output_budget)
-            .saturating_sub(trusted_token_reserve);
+        let clearing_room = input_limit.saturating_sub(trusted_token_reserve);
         let reported_pressure = self.storage.get_last_turn_prompt_tokens(&conv_id).await.unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to read last-turn usage; holding proactive clearing watermark");
             None
@@ -11009,16 +11011,14 @@ where
                 llm_client.as_ref(),
                 planning_request,
                 fixed_tokens.saturating_add(estimate_messages_tokens(&frozen_messages)),
-                self.context
-                    .context_window
-                    .saturating_sub(self.context.output_budget),
+                input_limit,
                 proposed_sweep,
             )
             .await;
         let exceeds_capacity = accounting
             .occupancy()
             .saturating_add(self.context.output_budget)
-            > self.context.context_window;
+            > context_window;
         let sweep_pressure = accounting
             .provider
             .map(|count| i64::try_from(count.tokens()).unwrap_or(i64::MAX))
@@ -11085,9 +11085,7 @@ where
                         llm_client.as_ref(),
                         planned_request.clone(),
                         fixed_tokens.saturating_add(estimate_messages_tokens(&frozen_messages)),
-                        self.context
-                            .context_window
-                            .saturating_sub(self.context.output_budget),
+                        input_limit,
                     )
                     .await
                     .with_superseded(previous_accounting);
@@ -11095,13 +11093,13 @@ where
             if accounting
                 .occupancy()
                 .saturating_add(self.context.output_budget)
-                > self.context.context_window
+                > context_window
             {
                 let mut plan = accounting.plan(
                     &telemetry,
                     llm_client.as_ref(),
                     RequestPlanKind::Ordinary,
-                    self.context.context_window,
+                    context_window,
                     initial_local,
                     if clearing_changed {
                         InputReductionAction::Clearing
@@ -11134,7 +11132,7 @@ where
             &telemetry,
             llm_client.as_ref(),
             RequestPlanKind::Ordinary,
-            self.context.context_window,
+            context_window,
             initial_local,
             if clearing_changed {
                 InputReductionAction::Clearing
@@ -12606,7 +12604,11 @@ where
         };
         let mut counting = CountingBudget::new();
         let capacity = SuccessorCapacity {
-            context_window: self.context.context_window,
+            context_window: capacity::planning_context_window(
+                client.as_ref(),
+                self.context.context_window,
+                self.context.output_budget,
+            ),
             ordinary_overhead_tokens: estimate_fixed_request_tokens(&system, &tool_availability)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS),
             output_tokens: self.context.output_budget,
@@ -12904,7 +12906,11 @@ where
             retry_attempt,
             attempt_capture: phoenix_llm::LlmAttemptCapture::new(),
         };
-        let context_window = self.context.context_window;
+        let context_window = capacity::planning_context_window(
+            llm_client.as_ref(),
+            self.context.context_window,
+            self.context.output_budget,
+        );
         let continuation_limits = llm_client.continuation_request_limits();
         let model_id = self.context.model_id.clone();
         let access_plan = self.context.access_plan.clone();
@@ -36302,6 +36308,87 @@ mod stale_tool_result_clearing_tests {
 
     fn clearable(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn ordinary_dispatch_keeps_input_ceiling_when_output_is_capped() {
+        struct AstraCountClient;
+
+        #[async_trait::async_trait]
+        impl LlmClient for AstraCountClient {
+            fn model_id(&self) -> &'static str {
+                "gpt-6.3-astra"
+            }
+
+            fn freeze_for_request(
+                self: Arc<Self>,
+            ) -> Result<Arc<dyn LlmClient>, phoenix_llm::LlmError> {
+                Ok(self)
+            }
+
+            fn max_input_tokens(&self) -> Option<usize> {
+                Some(922_000)
+            }
+
+            async fn count_input(
+                &self,
+                _request: &LlmRequest,
+            ) -> Result<Option<phoenix_llm::ProviderInputCount>, phoenix_llm::LlmError>
+            {
+                Ok(Some(phoenix_llm::ProviderInputCount::OpenAiCompleteInput {
+                    tokens: 950_000,
+                }))
+            }
+
+            async fn complete(
+                &self,
+                _request: &LlmRequest,
+            ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+                panic!("planned capacity failure must precede provider generation")
+            }
+        }
+
+        let cwd = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let conv = "astra-independent-input-limit";
+        add(&storage, conv, MessageContent::user("data".repeat(950_000))).await;
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let mut runtime = ConversationRuntime::new(
+            ConvContext::new(
+                conv,
+                cwd.path().into(),
+                "gpt-6.3-astra",
+                1_050_000,
+                32_000,
+                None,
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            storage.clone(),
+            Arc::new(AstraCountClient),
+            Arc::new(crate::runtime::testing::MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            SseBroadcaster::new(16, 0),
+        );
+        let outcome = runtime.execute_effect(Effect::RequestLlm).await.unwrap();
+        assert!(matches!(
+            outcome,
+            Some(Event::LlmError {
+                error_kind: crate::db::ErrorKind::PlannedContextPressure,
+                ..
+            })
+        ));
+        assert!(runtime.llm_task_handle.is_none());
+        let plans = storage.capacity_plans.lock().unwrap();
+        assert_eq!(plans[0].provider_input_tokens, Some(950_000));
+        assert_eq!(plans[0].output_reservation_tokens, 32_000);
+        assert_eq!(plans[0].outcome, RequestPlanOutcome::NeedsCompaction);
+        assert_eq!(runtime.context.context_window, 1_050_000);
     }
 
     #[tokio::test]

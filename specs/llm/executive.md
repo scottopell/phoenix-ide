@@ -12,6 +12,10 @@ unknown from turn totals. [OpenAI model reference](https://developers.openai.com
 A live Codex probe completed native tool discovery, a tool round trip, and
 the first request of a follow-up turn over both HTTP/SSE and WebSocket.
 
+On their official Responses routes, GPT-6.2 and GPT-6.3 Astra have a separate
+922,000-token input ceiling. Request planning applies it even when the access
+plan reserves less than 128,000 output tokens. [GPT-6.2 Astra limits](https://developers.openai.com/api/docs/models/gpt-6.2-astra) · [GPT-6.3 Astra limits](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+
 Built-in Astra parents qualify for parallel Work by lineage under
 [ADR-378](../adrs/378_qualify-astra-lineage-for-parallel-work.md).
 `tool_definition_uses_one_qualification_for_description_and_schema` verifies the
