@@ -305,7 +305,7 @@ describe('create / rename / continue cards', () => {
 });
 
 describe('every new card keeps its full result inspectable', () => {
-  it.each(Object.values(calls).filter((call) => !call.isError && !('displayData' in call) && !call.id.includes('local')))('$id', (call) => {
+  it.each((Object.values(calls) as CoordinatorFixtureCall[]).filter((call) => !call.isError && !call.id.includes('local')))('$id', (call) => {
     const { container } = renderCall(call);
     const raw = summaryClosed(container, 'Raw result');
     expect(raw.querySelector('pre')!.textContent).toBe(call.result);
