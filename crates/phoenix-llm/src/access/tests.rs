@@ -412,6 +412,10 @@ fn request_tags_are_rejected_on_official_provider_urls() {
         ("anthropic", "https://api.anthropic.com/v1/messages"),
         ("openai_responses", "https://api.openai.com/v1/responses"),
         (
+            "openai_responses",
+            "https://api.openai.com:443/v1/responses",
+        ),
+        (
             "openai_chat_completions",
             "https://api.openai.com/v1/chat/completions",
         ),

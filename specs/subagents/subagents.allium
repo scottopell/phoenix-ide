@@ -284,9 +284,7 @@ rule WorkSubAgentRequiresWriteableParent {
         reason: "Work sub-agents require parent Work authority")
 }
 
--- REQ-PROJ-008: qualification is an exact allowlist over the parent's resolved
--- model. No Opus 5+ identifier exists in the supported catalog represented by
--- this specification, so no Anthropic identifier is qualified.
+-- REQ-PROJ-008: qualification follows the parent's resolved built-in model.
 rule UnqualifiedParentRejectsMultipleWorkInBatch {
     when: SpawnAgentsToolInvoked(invocation, tasks)
     let parent = invocation.parent
@@ -926,7 +924,7 @@ invariant UnqualifiedParentsHaveSequentialWorkAdmission {
 invariant QualificationIsExplicitAndFailClosed {
     for p in bedrock.Conversation:
         parallel_work_qualified(p.resolved_model_id)
-            = (p.resolved_model_id in { "gpt-6.2-sol" })
+            = (p.resolved_model_id = "gpt-6.2-sol" or is_builtin_astra_model(p.resolved_model_id))
 }
 
 invariant AdmittedRunStartsAtMostOnce {
@@ -1115,9 +1113,10 @@ surface NativeSpawnAdoptionBoundary {
 --   ownership was established and before cancellation won.
 -- fresh_run_id() -> String: unique across every sub-agent admission.
 -- parallel_work_qualified(model_id: String) -> Boolean
---   True exactly for gpt-6.2-sol.
---   False for every other built-in identifier, every retired built-in identifier, custom
---   routes, unknown identifiers, and newly introduced identifiers.
+--   True for gpt-6.2-sol and built-in Astra models.
+-- is_builtin_astra_model(model_id: String) -> Boolean
+--   True when the built-in catalog contains model_id and its canonical ID
+--   starts with "gpt-" and ends with "-astra".
 -- pending_work_admissions(parent: Conversation) -> Integer
 --   Counts durable write-capable admissions whose parent_terminal_disposition is owed.
 -- batch_is_otherwise_valid(parent: Conversation, tasks: List<SubAgentTask>) -> Boolean

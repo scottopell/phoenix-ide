@@ -40,13 +40,17 @@ mod tool_search;
 /// Priority: `base_url_override` (used as-is) > provider default.
 fn resolve_endpoint(base_url_override: Option<&str>) -> String {
     base_url_override.map_or_else(
-        || "https://api.openai.com/v1/responses".to_string(),
+        || OFFICIAL_RESPONSES_URL.to_string(),
         std::string::ToString::to_string,
     )
 }
 
+const OFFICIAL_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+
 pub(crate) fn is_official_responses_route(base_url_override: Option<&str>) -> bool {
-    base_url_override.is_none_or(|url| url == "https://api.openai.com/v1/responses")
+    base_url_override.is_none_or(|url| {
+        reqwest::Url::parse(url).is_ok_and(|parsed| parsed.as_str() == OFFICIAL_RESPONSES_URL)
+    })
 }
 
 pub(crate) const OFFICIAL_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
@@ -1882,7 +1886,9 @@ fn translate_to_responses_request_for_model(
     if !use_codex_backend
         && matches!(
             spec.builtin_model(),
-            Some(BuiltinModelId::Gpt62Astra | BuiltinModelId::Gpt62Sol)
+            Some(
+                BuiltinModelId::Gpt62Astra | BuiltinModelId::Gpt62Sol | BuiltinModelId::Gpt63Astra
+            )
         )
     {
         if let Some(text) = instructions.take() {
@@ -2451,7 +2457,8 @@ fn is_known_gpt_6(spec: &ModelSpec) -> bool {
     matches!(
         spec.builtin_model(),
         Some(
-            BuiltinModelId::Gpt62Astra
+            BuiltinModelId::Gpt63Astra
+                | BuiltinModelId::Gpt62Astra
                 | BuiltinModelId::Gpt62Sol
                 | BuiltinModelId::Gpt61Terra
                 | BuiltinModelId::Gpt6Luna
@@ -7261,6 +7268,7 @@ mod tests {
             "gpt-6-luna",
             "gpt-6.2-astra",
             "gpt-6.2-sol",
+            "gpt-6.3-astra",
             "gpt-6.1-terra",
         ] {
             let mut request = empty_request();
@@ -7274,10 +7282,14 @@ mod tests {
             assert_eq!(direct["reasoning"]["effort"], "max");
             assert_eq!(direct["service_tier"], "priority");
             assert!(direct.get("prompt_cache_options").is_some());
-            assert!(matches!(
-                translate_to_backend_request(model, &request, true, false),
-                ResponsesBackendRequest::CodexLite(_)
-            ));
+            let codex = translate_to_backend_request(model, &request, true, false);
+            assert!(matches!(&codex, ResponsesBackendRequest::CodexLite(_)));
+            let codex = serde_json::to_value(codex).unwrap();
+            assert_eq!(codex["model"], model);
+            assert_eq!(codex["reasoning"]["effort"], "max");
+            assert_eq!(codex["service_tier"], "priority");
+            assert!(codex.get("prompt_cache_options").is_none());
+            assert!(codex.get("max_output_tokens").is_none());
             assert!(supports_responses_lite(&test_model_spec(model)));
             let custom =
                 serde_json::to_value(translate_to_backend_request(model, &request, false, false))
@@ -7288,13 +7300,13 @@ mod tests {
     }
 
     #[test]
-    fn gpt_62_keeps_stable_instructions_at_the_start_of_input() {
+    fn gpt_62_and_63_keep_stable_instructions_at_the_start_of_input() {
         let mut request = empty_request();
         request.system = vec![crate::types::SystemContent {
             text: "Stable guidance".into(),
             cache: false,
         }];
-        for model in ["gpt-6.2-astra", "gpt-6.2-sol"] {
+        for model in ["gpt-6.2-astra", "gpt-6.2-sol", "gpt-6.3-astra"] {
             let wire =
                 serde_json::to_value(translate_to_backend_request(model, &request, false, true))
                     .unwrap();
@@ -7378,10 +7390,21 @@ mod tests {
     }
 
     #[test]
-    fn astra_fast_tier_is_supported_on_explicit_canonical_route() {
-        assert!(is_official_responses_route(Some(
-            "https://api.openai.com/v1/responses"
-        )));
+    fn equivalent_official_responses_endpoints_are_classified_as_direct() {
+        for url in [
+            OFFICIAL_RESPONSES_URL,
+            "https://API.OPENAI.COM:443/v1/responses",
+        ] {
+            assert!(is_official_responses_route(Some(url)), "{url}");
+        }
+        for url in [
+            "https://api.openai.com:444/v1/responses",
+            "https://api.openai.com/v1/responses?preview=1",
+            "https://api.openai.com/v1/responses/",
+            "https://gateway.example/v1/responses",
+        ] {
+            assert!(!is_official_responses_route(Some(url)), "{url}");
+        }
     }
 
     #[test]

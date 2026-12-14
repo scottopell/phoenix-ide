@@ -63,9 +63,15 @@ THE SYSTEM SHALL NOT fail startup or configuration validation for that reason
 AND SHALL use the replacement for `[routing].default_model`
 AND SHALL ignore, with a logged warning, per-model entries for that identifier in `[routing].models`, exact `include` / `exclude` entries, name overrides, output caps, and request-model overrides
 
-THE built-in OpenAI Responses catalog SHALL contain exactly `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`
+THE built-in OpenAI Responses catalog SHALL contain exactly `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`
 AND SHALL NOT contain `gpt-5.3-codex`, `gpt-5.4-mini`, `gpt-5.4`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, or `gpt-6.1-sol`
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs
+
+WHEN a configured route serves `gpt-6.3-astra`
+THE SYSTEM SHALL use 128,000 tokens as the model's output ceiling for request planning (REQ-LLM-004f)
+AND SHALL expose its low, medium, high, xhigh, and max reasoning efforts
+AND SHALL expose a 1,050,000-token context window on direct Responses routes and a 272,000-token window on the Codex bridge
+AND SHALL offer Fast mode on the official OpenAI Responses endpoint and the Codex bridge
 
 THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, `google/gemini-4-argon`, and `google/gemini-3.8-flash`
 AND SHALL use an explicitly configured OpenAI Chat Completions-compatible endpoint with Google provider-family metadata
@@ -92,7 +98,7 @@ AND SHALL NOT drop or substitute an explicit reasoning-effort override the repla
 AND SHALL instead fail the turn or worker selection with an error that names the unsupported effort and asks for a supported effort or a reset (REQ-LLM-004c)
 
 THE SYSTEM SHALL preserve the original model identity on historical turns and requests or runtimes whose model was already resolved
-AND SHALL NOT use catalog family or version ordering to infer orchestration qualification for an unlisted model
+AND SHALL derive parallel Work qualification from the resolved built-in model under `specs/subagents/requirements.md` REQ-PROJ-008
 
 WHEN a model specification describes its output capability
 THE SYSTEM SHALL treat the model's declared supported output maximum as the authoritative source of its output budget (REQ-LLM-004f)
@@ -394,6 +400,10 @@ THE SYSTEM SHALL distinguish consumed input context from reserved output budget 
 WHEN the input plus the preferred reserved output budget does not fit the context window
 THE SYSTEM SHALL first trim or compact available input to recover room for the preferred output budget rather than silently shrinking the request to a tiny output budget
 AND SHALL, when a fixed prompt plus the reserved output budget still cannot fit, surface the condition through the context-management policy rather than dispatching a request whose output budget exceeds the model or context limit
+
+WHEN an official OpenAI Responses route serves GPT-6.2 Astra or GPT-6.3 Astra
+THE SYSTEM SHALL budget at most 922,000 input tokens for ordinary generation and continuation planning, including handoff review and shortening
+AND SHALL apply that input ceiling independently of any smaller output reservation
 
 Bounded utility requests such as titles, search interpretation, and structured QA MAY declare a smaller output limit for their specific contract. They SHALL use that same explicit limit for their own request accounting and SHALL NOT change the ordinary or continuation agent-turn default.
 
@@ -937,6 +947,7 @@ AND SHALL let the plan serve a catalog model only when it declares an endpoint f
 
 WHEN a plan declares an official provider endpoint
 THE SYSTEM SHALL treat requests on it exactly as direct provider access
+AND SHALL classify any URL that parses to the canonical OpenAI Responses endpoint as official Responses access
 
 THE SYSTEM SHALL send a plan's `headers` and `request_tags` only on that plan's requests and listing calls
 AND SHALL reject blank header or tag keys, headers the plan's auth sets (`authorization`, `x-api-key`, case-insensitive), and `request_tags` on a plan with any official provider endpoint
