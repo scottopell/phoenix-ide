@@ -314,11 +314,13 @@ mod tests {
             let _lock = acquire_workspace_lock(&contender_parent, &contender_destination).unwrap();
             let _ = acquired_tx.send(());
         });
-        assert!(tokio::time::timeout(Duration::from_millis(50), acquired_rx)
-            .await
-            .is_err());
+        assert!(
+            phoenix_time::timer::timeout(Duration::from_millis(50), acquired_rx)
+                .await
+                .is_err()
+        );
         let _ = tokio::task::spawn_blocking(move || release.wait()).await;
-        tokio::time::timeout(Duration::from_secs(5), contender)
+        phoenix_time::timer::timeout(Duration::from_secs(5), contender)
             .await
             .expect("contender must acquire lock after owner exits")
             .unwrap();

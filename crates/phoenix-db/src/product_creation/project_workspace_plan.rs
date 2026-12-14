@@ -89,7 +89,14 @@ impl Database {
         }
         let encoded = serde_json::to_vec(&plan).map_err(|error| serialization(&error))?;
         use sha2::Digest as _;
-        let fingerprint = format!("{:x}", sha2::Sha256::digest(encoded));
+        let fingerprint = sha2::Sha256::digest(encoded).iter().fold(
+            String::with_capacity(64),
+            |mut output, byte| {
+                use std::fmt::Write as _;
+                write!(output, "{byte:02x}").expect("writing to String cannot fail");
+                output
+            },
+        );
         let workspace_path = plan.owned_workspace_path.as_deref().unwrap();
         sqlx::query(
             "INSERT OR IGNORE INTO project_workspace_composition_authorities
@@ -268,7 +275,14 @@ impl Database {
             .ok_or_else(|| invalid("request has no persisted Project plan"))?;
         let encoded = serde_json::to_vec(&plan).map_err(|error| serialization(&error))?;
         use sha2::Digest as _;
-        let fingerprint = format!("{:x}", sha2::Sha256::digest(encoded));
+        let fingerprint = sha2::Sha256::digest(encoded).iter().fold(
+            String::with_capacity(64),
+            |mut output, byte| {
+                use std::fmt::Write as _;
+                write!(output, "{byte:02x}").expect("writing to String cannot fail");
+                output
+            },
+        );
         let product_id: String = sqlx::query_scalar(
             "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
         )
