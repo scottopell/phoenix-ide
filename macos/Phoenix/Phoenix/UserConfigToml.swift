@@ -1081,6 +1081,63 @@ enum UserConfigTomlParser {
         return result
     }
 
+    // The server still owns TOML validation. This only visits structural keys,
+    // reusing the snippet scanner without running its [llm] field rules.
+    static func visitDocumentKeys(_ content: String, visit: ([String]) throws -> Void) throws {
+        var scalars = content.unicodeScalars[...]
+        if scalars.first == "\u{FEFF}" { scalars.removeFirst() }
+        // The scanner uses Character. Keep non-ASCII scalars from forming a
+        // grapheme with syntax such as a comment marker or an escape delimiter.
+        let source = String(String.UnicodeScalarView(scalars.map { scalar in
+            if scalar.isASCII { return scalar }
+            return scalar.properties.isWhitespace ? " " : "~"
+        })).replacingOccurrences(of: "\r\n", with: "\n")
+        let whitespace = CharacterSet.whitespacesAndNewlines
+        var table: [String] = []
+        var tracker = TomlMultilineTracker()
+        var statement = ""
+        var startLine = 1
+
+        for (offset, line) in source.components(separatedBy: "\n").enumerated() {
+            if !tracker.isInsideMultilineValue {
+                let clean = stripComment(line).trimmingCharacters(in: whitespace)
+                guard !clean.isEmpty else { continue }
+                if clean.hasPrefix("["), clean.hasSuffix("]") {
+                    let length = clean.hasPrefix("[[") && clean.hasSuffix("]]") ? 2 : 1
+                    table = try parseKeyPath(String(clean.dropFirst(length).dropLast(length)), line: offset + 1)
+                    try visit(table)
+                    continue
+                }
+                startLine = offset + 1
+            }
+            statement += line + "\n"
+            tracker.consume(line: line)
+            if tracker.isInsideMultilineValue { continue }
+            defer { statement = "" }
+            guard let (key, value) = splitKeyValue(stripComment(statement)) else {
+                throw UserConfigTomlError.invalidSyntax(line: startLine, detail: "expected 'key = value'")
+            }
+            let path = table + (try parseKeyPath(key, line: startLine))
+            var pending = [(path, value)]
+            while let (path, rawValue) = pending.popLast() {
+                try visit(path)
+                let value = rawValue.trimmingCharacters(in: whitespace)
+                if value.hasPrefix("{") && value.hasSuffix("}") {
+                    for (segments, childValue) in try parseInlineTableEntries(value, field: "inline table", line: startLine) {
+                        pending.append((path + segments, childValue))
+                    }
+                } else if value.hasPrefix("[") && value.hasSuffix("]") {
+                    for element in splitTopLevel(String(value.dropFirst().dropLast()), delimiter: ",") {
+                        pending.append((path, element))
+                    }
+                }
+            }
+        }
+        if tracker.isInsideMultilineValue {
+            throw UserConfigTomlError.invalidSyntax(line: startLine, detail: "unterminated value")
+        }
+    }
+
     static func splitKeyValue(_ line: String) -> (String, String)? {
         var inDouble = false
         var inSingle = false

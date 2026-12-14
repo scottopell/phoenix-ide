@@ -37,6 +37,7 @@ struct SettingsView: View {
     @State private var llmTomlText = ""
     @State private var savedLlmTomlText = ""
     @State private var loadedExistingToml = false
+    @State private var attemptedBundledConfigLoad = false
     @State private var userConfigRestartState = PendingUserConfigRestartState()
     @StateObject private var helperTestRunner = AuthHelperTestRunner()
     private let persistence = SettingsPersistence()
@@ -65,7 +66,7 @@ struct SettingsView: View {
     }
 
     private var canApply: Bool {
-        guard draft.mode != nil else { return false }
+        guard draft.mode != nil, !serverManager.managedBusy else { return false }
         if selectedKind == .bundled {
             let trimmed = llmTomlText.trimmingCharacters(in: .whitespacesAndNewlines)
             if !trimmed.isEmpty, (try? UserConfigTomlParser.parseSnippet(llmTomlText)) == nil {
@@ -147,16 +148,8 @@ struct SettingsView: View {
                 if !hasSavedModeSelection {
                     modeMessage = "Choose a mode before Phoenix.app can connect."
                 }
-                if let existing = try UserConfigStore.loadExistingLLMConfig(at: configURL) {
-                    let serialized = UserConfigTomlParser.serializeLLMBlock(existing)
-                    llmTomlText = serialized
-                    savedLlmTomlText = serialized
-                    loadedExistingToml = true
-                } else {
-                    llmTomlText = ""
-                    savedLlmTomlText = ""
-                    loadedExistingToml = false
-                }
+                attemptedBundledConfigLoad = false
+                if draft.mode == .bundled { try loadBundledConfigOnce() }
             } catch {
                 feedback = .failure(error)
             }
@@ -167,6 +160,7 @@ struct SettingsView: View {
     }
 
     private func applySettings() {
+        guard !serverManager.managedBusy else { return }
         helperTestRunner.cancel()
         do {
             guard let mode = draft.mode else { throw ConfigurationError.missingModeSelection }
@@ -258,10 +252,11 @@ struct SettingsView: View {
     private func selectMode(_ mode: PendingServerModeKind?) {
         draft.mode = mode
         modeMessage = nil
-        guard mode == .bundled,
-              let savedAppliedSnapshot,
-              savedAppliedSnapshot.secrets.values.contains(.unloaded) || savedAppliedSnapshot.secrets.values.contains(.preserveUnloaded) else { return }
+        guard mode == .bundled else { return }
         do {
+            try loadBundledConfigOnce()
+            guard let savedAppliedSnapshot,
+                  savedAppliedSnapshot.secrets.values.contains(.unloaded) || savedAppliedSnapshot.secrets.values.contains(.preserveUnloaded) else { return }
             self.savedAppliedSnapshot = try persistence.loadBundledSecrets(
                 into: &draft,
                 appliedSnapshot: savedAppliedSnapshot
@@ -271,14 +266,59 @@ struct SettingsView: View {
         }
     }
 
+    private func loadBundledConfigOnce() throws {
+        guard !attemptedBundledConfigLoad else { return }
+        attemptedBundledConfigLoad = true
+        let existing = try UserConfigStore.loadExistingLLMConfig(at: configURL)
+        let serialized = existing.map(UserConfigTomlParser.serializeLLMBlock) ?? ""
+        llmTomlText = serialized
+        savedLlmTomlText = serialized
+        loadedExistingToml = existing != nil
+    }
+
+    private var activeManagedOrigin: PhoenixOrigin? {
+        guard let active = serverManager.managedConnectedOrigin,
+              active == (try? PhoenixOrigin(draft.attachedOrigin)) else { return nil }
+        return active
+    }
+
     private var attachedSettings: some View {
         VStack(alignment: .leading, spacing: 8) {
             Text("Managed deployment origin").font(.headline)
             TextField("http://localhost:8031", text: $draft.attachedOrigin)
                 .textFieldStyle(.roundedBorder)
-            Text("Phoenix.app connects through the API and normal Phoenix login. It never starts, stops, configures, or updates this deployment.")
-                .font(.caption)
-                .foregroundStyle(.secondary)
+                .disabled(serverManager.managedBusy)
+
+            if let progress = serverManager.managedRestartProgress {
+                ProgressView(progress == .requesting ? "Requesting restart…" : "Restarting local server…")
+                if case .reconnecting = progress {
+                    Text("Launchd confirmed the restart. Verifying the new connection…")
+                        .font(.caption).foregroundStyle(.secondary)
+                } else if case .statusUnavailable = progress {
+                    Text("Waiting for launchd status…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else if activeManagedOrigin != nil {
+                if let editor = serverManager.managedEditor,
+                   editor.operation == serverManager.currentOperationToken {
+                    ManagedConfigEditor(editor: editor, manager: serverManager)
+                        .id(editor.id)
+                } else if let reason = serverManager.managedReadOnlyReason {
+                    Text(reason).font(.caption).foregroundStyle(.secondary)
+                    Button("Check again") { Task { await serverManager.refreshManagedEditor() } }
+                        .disabled(serverManager.managedBusy)
+                } else {
+                    Text("Checking for the local LaunchAgent…").font(.caption).foregroundStyle(.secondary)
+                }
+            } else {
+                Text("Connect and sign in to this origin to check whether it is the local LaunchAgent.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let feedback = serverManager.managedFeedback {
+                Text(feedback).font(.caption).textSelection(.enabled)
+            }
+        }
+        .task(id: activeManagedOrigin.map { _ in serverManager.currentOperationToken }) {
+            if activeManagedOrigin != nil { await serverManager.refreshManagedEditor() }
         }
     }
 
@@ -359,6 +399,54 @@ struct SettingsView: View {
         case .ready: .green
         case .failed, .unavailable, .wrongService, .tlsFailure: .red
         default: .secondary
+        }
+    }
+}
+
+
+private struct ManagedConfigEditor: View {
+    let editor: ServerManager.ManagedEditor
+    @ObservedObject var manager: ServerManager
+    @State private var text: String
+
+    init(editor: ServerManager.ManagedEditor, manager: ServerManager) {
+        self.editor = editor
+        self.manager = manager
+        _text = State(initialValue: editor.document.text)
+    }
+
+    private var dirty: Bool { !text.utf8.elementsEqual(editor.document.text.utf8) }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("config.toml").font(.headline)
+            Text(editor.document.url.path)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+            if editor.document.resolvedURL.path != editor.document.url.path {
+                Text("Resolves to: \(editor.document.resolvedURL.path)")
+                    .font(.system(.caption, design: .monospaced))
+                    .textSelection(.enabled)
+            }
+            TextEditor(text: $text)
+                .font(.system(.body, design: .monospaced))
+                .autocorrectionDisabled()
+                .frame(minHeight: 180)
+                .border(Color.secondary.opacity(0.3))
+                .disabled(manager.managedBusy)
+                .accessibilityLabel("Full config.toml contents")
+            HStack {
+                Button("Save") { manager.saveManagedConfig(text, from: editor) }
+                    .disabled(!dirty || manager.managedBusy)
+                Button("Reload file") { Task { await manager.refreshManagedEditor() } }
+                    .disabled(manager.managedBusy)
+                Spacer()
+                Button("Restart local server") { manager.restartManagedServer(from: editor) }
+                    .disabled(dirty || manager.managedBusy)
+            }
+            if manager.managedPendingConfig == editor.document.url {
+                Text("Saved — restart local server to apply").font(.caption).foregroundStyle(.orange)
+            }
         }
     }
 }
