@@ -32,7 +32,7 @@ function resultFor(messages: Message[], id: string) {
   return toolResults(messages).find(({ content }) => content.tool_use_id === id);
 }
 
-const expectedFamilies: ToolResultsScenarioFamily[] = ['shell', 'execution', 'discovery', 'media', 'profiling', 'grid', 'subagents'];
+const expectedFamilies: ToolResultsScenarioFamily[] = ['shell', 'execution', 'discovery', 'media', 'profiling', 'grid', 'subagents', 'coordinator-management'];
 
 const expectedIds = [...expectedFamilies.flatMap((family) => [`${family}-full`, `${family}-compact`]), 'mobile-spacing-compact'];
 
@@ -76,6 +76,7 @@ describe('tool results fixture scenarios', () => {
       profiling: ['profile-run-missing'],
       grid: [],
       subagents: [],
+      'coordinator-management': [],
       'mobile-spacing': [],
     };
 

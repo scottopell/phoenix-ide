@@ -56,6 +56,10 @@ import { ConversationMarkdownTable } from './conversationMarkdownTable';
 import { inlineCodeTokenKind } from './conversationMarkdownTableSemantics';
 import { CONVERSATION_MARKDOWN_COMPONENTS, CONVERSATION_MARKDOWN_URL_TRANSFORM, createConversationMarkdownComponents, resolveConversationMarkdownImageSrc } from './conversationMarkdownImages';
 import { MermaidDiagram } from './MermaidDiagram';
+import { CoordinatorToolViewCard } from './CoordinatorManagementToolViews';
+import { parseCoordinatorToolResult } from './coordinatorToolSummary';
+
+export { SendConversationMessageView, UnwatchResultView, WatchingResultView } from './CoordinatorManagementToolViews';
 import { StreamingBlocks } from './StreamingMessage';
 import './ReadFileResultView.css';
 import './MessageComponents.css';
@@ -1783,91 +1787,6 @@ function BashOutputView({
   );
 }
 
-type SendConversationOutcome = {
-  outcome: 'delivered' | 'queued_as_steering' | 'rejected';
-  target?: string;
-  conversation_id?: string;
-  message_id: string;
-  display_name?: string;
-  transcript_slug?: string;
-  reason_code?: string;
-  message?: string;
-};
-
-type WatchSnapshot = {
-  product_conversation_id: string;
-  current_transcript_id: string;
-  current_state: { type?: string };
-  display_name?: string;
-  transcript_slug?: string;
-  project_path?: string;
-};
-
-function canonicalTargetLink(target: string | undefined, conversationId: string | undefined) {
-  if (!conversationId) return null;
-  if (target?.startsWith('@conv:')) {
-    return `/c/${encodeURIComponent(target.slice('@conv:'.length))}`;
-  }
-  const transcript = target?.startsWith('@transcript:') ? target.slice('@transcript:'.length) : conversationId;
-  return transcript ? `/c/${encodeURIComponent(transcript)}?source_transcript=${encodeURIComponent(transcript)}` : null;
-}
-
-export function SendConversationMessageView({ response }: { response: SendConversationOutcome }) {
-  const link = canonicalTargetLink(response.target, response.conversation_id);
-  const label = response.outcome === 'queued_as_steering'
-    ? 'Queued as steering'
-    : response.outcome === 'delivered'
-      ? 'Delivered'
-      : 'Rejected';
-  return (
-    <div className={`coordinator-result-card coordinator-send-${response.outcome}`}>
-      <div className="coordinator-result-heading"><strong>{label}</strong></div>
-      <div className="coordinator-result-row">
-        <span>Recipient</span>
-        {link ? <Link to={link}>{response.display_name ?? 'Open conversation'}</Link> : <code>{response.target ?? 'Unresolved'}</code>}
-      </div>
-      {response.conversation_id && <div className="coordinator-result-row"><span>Transcript</span><Link to={`/c/${encodeURIComponent(response.conversation_id)}?source_transcript=${encodeURIComponent(response.conversation_id)}`}>{response.outcome === 'rejected' ? 'Open target transcript' : 'Open receiving transcript'}</Link></div>}
-      <details><summary>IDs</summary><code>{response.target ?? 'Unresolved'}</code>{response.conversation_id && <code>{response.conversation_id}</code>}<code>{response.message_id}</code>{response.reason_code && <code>{response.reason_code}</code>}</details>
-      {response.outcome !== 'rejected' && <p className="coordinator-result-note">Accepted by Phoenix; recipient understanding or completion is not implied.</p>}
-      {response.outcome === 'rejected' && <p className="coordinator-result-error">{response.message ?? response.reason_code ?? 'Message rejected'}</p>}
-    </div>
-  );
-}
-
-function WatchLink({ watch }: { watch: WatchSnapshot }) {
-  return (
-    <li className="coordinator-watch-row">
-      <Link to={`/c/${encodeURIComponent(watch.product_conversation_id)}`}>{watch.display_name ?? 'Open conversation'}</Link>
-      <Link to={`/c/${encodeURIComponent(watch.current_transcript_id)}?source_transcript=${encodeURIComponent(watch.current_transcript_id)}`}>current transcript</Link>
-      <span>{watch.current_state?.type ?? 'active'}</span>
-      {watch.project_path && <code>{watch.project_path}</code>}
-      <details><summary>IDs</summary><code>{watch.product_conversation_id}</code><code>{watch.current_transcript_id}</code></details>
-    </li>
-  );
-}
-
-type UnwatchOutcome = { product_conversation_id: string; ended: boolean };
-
-export function UnwatchResultView({ response }: { response: UnwatchOutcome }) {
-  return (
-    <div className="coordinator-result-card">
-      <strong>{response.ended ? 'Watch ended' : 'Watch not found'}</strong>
-      <Link to={`/c/${encodeURIComponent(response.product_conversation_id)}`}>@conv:{response.product_conversation_id}</Link>
-    </div>
-  );
-}
-
-export function WatchingResultView({ response }: { response: unknown }) {
-  const watches = Array.isArray(response) ? response : [response];
-  const valid = watches.filter((value): value is WatchSnapshot => {
-    if (!value || typeof value !== 'object') return false;
-    const row = value as Record<string, unknown>;
-    return typeof row['product_conversation_id'] === 'string' && typeof row['current_transcript_id'] === 'string';
-  });
-  if (valid.length === 0) return <div className="coordinator-result-card">No active watches.</div>;
-  return <div className="coordinator-result-card"><strong>Watching</strong><ul className="coordinator-watch-list">{valid.map((watch) => <WatchLink key={watch.product_conversation_id} watch={watch} />)}</ul></div>;
-}
-
 function CoordinatorEnvironment({ displayData }: { displayData: Record<string, unknown> | null | undefined }) {
   const environment = displayData?.['coordinator_environment'];
   if (!environment || typeof environment !== 'object') return null;
@@ -3055,29 +2974,8 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
 
 
   const svgArtifact = svgArtifactFromResult(name, result);
-  const watchTool = name === 'list_watched_conversations'
-    || name === 'watch_conversation'
-    || name === 'unwatch_conversation';
-  let watchJson: unknown = null;
-  if (!isError && watchTool) {
-    try { watchJson = JSON.parse(resultText); } catch { watchJson = null; }
-  }
-  const structuredResult = !isError ? tryParseJson(resultText) : null;
-  const recipientIdentity = result?.display_data && typeof result.display_data === 'object'
-    ? (result.display_data as Record<string, unknown>)['recipient_identity']
-    : null;
-  const sendOutcome = name === 'send_conversation_message' && structuredResult && !Array.isArray(structuredResult)
-    && typeof structuredResult === 'object' && 'outcome' in structuredResult
-    ? {
-        ...structuredResult as SendConversationOutcome,
-        ...(recipientIdentity && typeof recipientIdentity === 'object' ? recipientIdentity as Record<string, string> : {}),
-      } as SendConversationOutcome
-    : null;
-  const watchingResult = name !== 'unwatch_conversation' && watchJson !== null ? watchJson : null;
-  const unwatchOutcome = name === 'unwatch_conversation' && watchJson && typeof watchJson === 'object'
-    && typeof (watchJson as Record<string, unknown>)['product_conversation_id'] === 'string'
-    && typeof (watchJson as Record<string, unknown>)['ended'] === 'boolean'
-    ? watchJson as UnwatchOutcome
+  const coordinatorView = !isError
+    ? parseCoordinatorToolResult(name, input as Record<string, unknown>, resultText, { displayData: result?.display_data })
     : null;
   return (
     <>
@@ -3129,12 +3027,8 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
                 className="message-image"
               />
             </div>
-          ) : sendOutcome ? (
-            <SendConversationMessageView response={sendOutcome} />
-          ) : unwatchOutcome ? (
-            <UnwatchResultView response={unwatchOutcome} />
-          ) : watchingResult ? (
-            <WatchingResultView response={watchingResult} />
+          ) : coordinatorView ? (
+            <CoordinatorToolViewCard view={coordinatorView} input={input as Record<string, unknown>} resultText={resultText} />
           ) : bashResponse ? (
             <><CoordinatorEnvironment displayData={result?.display_data as Record<string, unknown> | undefined} /><BashResponseView response={bashResponse} /></>
           ) : tmuxResponse ? (

@@ -13,6 +13,7 @@ import type { BashToolProgress } from '../generated/sse';
 import { safePrefix } from '../utils/textBounds';
 import { bashResultLineTexts } from './bashResultLines';
 import { bashOperation } from './toolInputDisplay';
+import { isCoordinatorManagementTool, summarizeCoordinatorToolInput, summarizeCoordinatorToolResult } from './coordinatorToolSummary';
 
 export interface ToolStripItem {
   svgArtifact?: SvgArtifact | null;
@@ -95,6 +96,10 @@ function summarizeBrowserInput(name: string, input: Record<string, unknown>): st
 
 function summarizeToolInput(name: string, input: Record<string, unknown>, display?: string): string {
   if (display) return truncate(display.replace(/^\$\s*/, ''));
+  if (isCoordinatorManagementTool(name)) {
+    const coordinatorSummary = summarizeCoordinatorToolInput(name, input);
+    if (coordinatorSummary) return truncate(coordinatorSummary);
+  }
   switch (name) {
     case 'search': {
       const pattern = stringInput(input, 'pattern');
@@ -302,9 +307,17 @@ function summarizeBashCompactCard(
   };
 }
 
-function summarizeToolResult(name: string, result: Message | undefined): string | null {
+function summarizeToolResult(
+  name: string,
+  result: Message | undefined,
+  input: Record<string, unknown>,
+  isError: boolean,
+): string | null {
   if (!result) return null;
   const text = resultText(result);
+  if (isCoordinatorManagementTool(name)) {
+    return summarizeCoordinatorToolResult(name, input, text, { isError, displayData: result.display_data });
+  }
   switch (name) {
     case 'search': return summarizeSearchResult(text);
     case 'keyword_search': return summarizeKeywordSearchResult(text);
@@ -359,7 +372,7 @@ export function deriveToolStripItems(
       name,
       toolId,
       inputSummary: summarizeToolInput(name, input, block.display),
-      resultSummary: summarizeToolResult(name, result),
+      resultSummary: summarizeToolResult(name, result, input, isError),
       commandIdentity: bashCompact.commandIdentity,
       finalStatus: bashCompact.finalStatus,
       startedAtMs: toolStartedAt(message, toolId, activity) ?? null,

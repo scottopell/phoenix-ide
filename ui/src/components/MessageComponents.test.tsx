@@ -5,6 +5,7 @@ import mermaid from 'mermaid';
 import { describe, expect, it, vi, beforeEach, afterEach } from 'vitest';
 import { fireEvent, render, screen, waitFor, act, within } from '@testing-library/react';
 import { MemoryRouter } from 'react-router-dom';
+import { coordinatorManagementCalls, type CoordinatorFixtureCall } from '../fixtures/toolResults/coordinatorManagement';
 import { SubAgentTranscript, SubAgentStatus, AgentMessage, SendConversationMessageView, ToolOnlyAgentTurnGroup, ToolUseBlock, UnwatchResultView, UserMessage, QueuedUserMessage, TerminalToolResultHighlight, WatchingResultView } from './MessageComponents';
 import { readReactionSelection } from './inlineReactionSelection';
 import { FilePathContextMenu } from './FilePathContextMenu';
@@ -115,6 +116,75 @@ describe('Global coordinator tool results', () => {
     expect(screen.getByRole('link', { name: 'current transcript' })).toHaveAttribute('href', '/c/transcript-3?source_transcript=transcript-3');
     expect(screen.getByText('product-3')).toBeInTheDocument();
     expect(screen.getByText('Idle')).toBeInTheDocument();
+  });
+
+  function renderToolCall(call: CoordinatorFixtureCall, options: { result?: string | null } = {}) {
+    const resultText = options.result === undefined ? call.result : options.result;
+    return render(
+      <MemoryRouter>
+        <ToolUseBlock
+          block={{ type: 'tool_use', id: call.id, name: call.name, input: call.input }}
+          result={resultText === null ? undefined : {
+            event_presentation: null,
+            message_id: `result-${call.id}`, sequence_id: 2, conversation_id: 'coordinator', message_type: 'tool', created_at: new Date().toISOString(),
+            content: { tool_use_id: call.id, content: resultText, is_error: call.isError ?? false },
+            display_data: call.displayData ?? {},
+          } as never}
+          onOpenFile={undefined}
+        />
+      </MemoryRouter>,
+    );
+  }
+
+  it('renders a federated send receipt as a card instead of raw JSON', () => {
+    const { container } = renderToolCall(coordinatorManagementCalls.sendRemoteDelivered);
+    const card = container.querySelector('[data-coordinator-tool="send_conversation_message"]');
+    expect(card).not.toBeNull();
+    expect(container.querySelector('.tool-block-input')).toHaveTextContent('→ @conv:7c1d0e52');
+    expect(container.querySelector('.tool-block-input')).toHaveTextContent('Please rebase onto main before the review');
+    expect(card).toHaveTextContent('Accepted by Phoenix; recipient understanding or completion is not implied.');
+    const rawResult = Array.from(container.querySelectorAll('summary')).find((node) => node.textContent === 'Raw result')!.parentElement!;
+    expect(rawResult).not.toHaveAttribute('open');
+    expect(container.querySelector('.tool-block-output > pre, .tool-block-output-content')).toBeNull();
+    expect(screen.getByRole('link', { name: /Open accepted message/ })).toHaveAttribute('rel', 'noopener noreferrer');
+  });
+
+  it('shows the full request text and the structured result for inspect and decide calls', () => {
+    const inspect = renderToolCall(coordinatorManagementCalls.inspectPendingRemote);
+    expect(inspect.container.querySelector('.cmt-title')).toHaveTextContent('Fix login redirect');
+    expect(inspect.container.querySelector('.tool-block-input')).toHaveTextContent('Inspect plan · conversation 7c1d0e52 · on peer 3f2a9c1b');
+    expect(inspect.container.querySelector('.tool-block-input')?.textContent).not.toMatch(/^\{/);
+    inspect.unmount();
+    const decide = renderToolCall(coordinatorManagementCalls.decideRequestChangesRemote);
+    expect(decide.container).toHaveTextContent('Recorded as a decision by a Coordinator, not by the user.');
+  });
+
+  it('never claims a remote watch list or unwatch is an empty local list', () => {
+    for (const call of [coordinatorManagementCalls.listRemote, coordinatorManagementCalls.watchRemote, coordinatorManagementCalls.unwatchRemote]) {
+      const { container, unmount } = renderToolCall(call);
+      expect(container).not.toHaveTextContent('No active watches');
+      expect(container.querySelector('.coordinator-result-card')).not.toBeNull();
+      unmount();
+    }
+  });
+
+  it('falls back to the raw result for errors, cleared results, and unexpected shapes', () => {
+    const failed = renderToolCall(coordinatorManagementCalls.sendRemoteError);
+    expect(failed.container.querySelector('[data-coordinator-tool]')).toBeNull();
+    expect(failed.container).toHaveTextContent('delivery may be uncertain');
+    failed.unmount();
+    const unexpected = renderToolCall(coordinatorManagementCalls.decideApproveApplied, { result: '{"outcome":"vaporized"}' });
+    expect(unexpected.container.querySelector('[data-coordinator-tool]')).toBeNull();
+    expect(unexpected.container).toHaveTextContent('vaporized');
+    unexpected.unmount();
+    const pending = renderToolCall(coordinatorManagementCalls.inspectPendingLocal, { result: null });
+    expect(pending.container.querySelector('[data-coordinator-tool]')).toBeNull();
+    expect(pending.container.querySelector('.tool-block-input')).toHaveTextContent('Inspect plan · conversation 7c1d0e52');
+  });
+
+  it('keeps the copy button on the raw request JSON', () => {
+    const { container } = renderToolCall(coordinatorManagementCalls.decideApproveApplied);
+    expect(container.querySelector('.tool-block-input button')).not.toBeNull();
   });
 });
 
