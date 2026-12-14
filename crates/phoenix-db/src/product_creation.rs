@@ -5783,7 +5783,7 @@ mod product_creation_tests {
         assert!(error
             .to_string()
             .contains("Project managed scope cannot enter repair"));
-        sqlx::query("UPDATE work_scopes SET lifecycle = 'retired' WHERE id = ?1")
+        sqlx::query("UPDATE work_scopes SET lifecycle = 'retired', retired_at = '2026-01-01T00:00:00Z' WHERE id = ?1")
             .bind(scope.as_str())
             .execute(db.pool())
             .await
@@ -5803,7 +5803,7 @@ mod product_creation_tests {
             .to_string()
             .contains("Project managed scope rejects foreign or retired attachment"));
         assert!(
-            sqlx::query("UPDATE work_scopes SET lifecycle = 'active' WHERE id = ?1")
+            sqlx::query("UPDATE work_scopes SET lifecycle = 'active', retired_at = NULL WHERE id = ?1")
                 .bind(scope.as_str())
                 .execute(db.pool())
                 .await
