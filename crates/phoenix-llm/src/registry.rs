@@ -3083,7 +3083,6 @@ mod tests {
             .iter()
             .chain(MID_TIER_MODELS)
             .chain(CHEAP_MODELS)
-            .chain(phoenix_core::subagent_qualification::PARALLEL_WORK_QUALIFIED_MODELS)
         {
             assert!(catalog.iter().any(|id| id == model.as_str()), "{model}");
         }

@@ -343,17 +343,19 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
     fn tool_definition_uses_one_qualification_for_description_and_schema() {
         let catalog =
             SpawnCatalog::resolve(&AgentConfig::default(), vec![route("gpt-6.2-sol", "codex")]);
-        let qualified = catalog.tool_definition("gpt-6.2-sol", true, false);
-        assert!(qualified.description.contains("may run in parallel"));
-        assert!(qualified
-            .input_schema
-            .to_string()
-            .contains("may run in parallel"));
+        for model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
+            let qualified = catalog.tool_definition(model, true, false);
+            assert!(qualified.description.contains("may run in parallel"));
+            assert!(qualified
+                .input_schema
+                .to_string()
+                .contains("may run in parallel"));
+        }
 
         for definition in [
             catalog.tool_definition("gpt-6-luna", true, false),
-            catalog.tool_definition("gpt-6.2-astra", true, false),
-            catalog.tool_definition("gpt-6.3-astra", true, false),
+            catalog.tool_definition("gpt-9-astra", false, false),
+            catalog.tool_definition("gpt-6.3-astra", false, false),
             catalog.tool_definition("gpt-6-sol", true, false),
             catalog.tool_definition("gpt-6.1-sol", true, false),
             catalog.tool_definition("gpt-6.2-sol", false, false),

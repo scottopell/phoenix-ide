@@ -33577,36 +33577,38 @@ mod work_subagent_cwd_guard_tests {
 
     #[tokio::test]
     async fn qualified_parent_model_admits_multiple_luna_work_children() {
-        let parent_model = "gpt-6.2-sol";
-        let worktree = TempDir::new().expect("worktree tempdir");
-        let (spawn_tx, spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(2);
-        let (cancel_tx, _cancel_rx) = mpsc::channel(1);
-        let mut rt = runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
-        rt.context.model_id = parent_model.to_string();
+        for parent_model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
+            let worktree = TempDir::new().expect("worktree tempdir");
+            let (spawn_tx, spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(2);
+            let (cancel_tx, _cancel_rx) = mpsc::channel(1);
+            let mut rt =
+                runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
+            rt.context.model_id = parent_model.to_string();
 
-        let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
-        let result = rt
-            .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
-                tasks: vec![
-                    luna_work_task("first partition"),
-                    luna_work_task("second partition"),
-                ],
-            }))
-            .await
-            .expect("qualified spawn validation");
-        let specs = responder.await.expect("spawn batch responder");
+            let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
+            let result = rt
+                .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
+                    tasks: vec![
+                        luna_work_task("first partition"),
+                        luna_work_task("second partition"),
+                    ],
+                }))
+                .await
+                .expect("qualified spawn validation");
+            let specs = responder.await.expect("spawn batch responder");
 
-        assert!(
-            matches!(
-                result,
-                Some(Event::SpawnAgentsComplete { ref spawned, .. }) if spawned.len() == 2
-            ),
-            "{parent_model}: {result:?}"
-        );
-        assert_eq!(specs.len(), 2);
-        for spec in &specs {
-            assert_eq!(spec.model_id, "gpt-6-luna");
-            assert_eq!(spec.mode, SubAgentMode::Work);
+            assert!(
+                matches!(
+                    result,
+                    Some(Event::SpawnAgentsComplete { ref spawned, .. }) if spawned.len() == 2
+                ),
+                "{parent_model}: {result:?}"
+            );
+            assert_eq!(specs.len(), 2);
+            for spec in &specs {
+                assert_eq!(spec.model_id, "gpt-6-luna");
+                assert_eq!(spec.mode, SubAgentMode::Work);
+            }
         }
     }
 
@@ -33641,8 +33643,10 @@ mod work_subagent_cwd_guard_tests {
             ..Default::default()
         }));
         let unqualified = BuiltinModelId::ALL.iter().filter(|model| {
-            !phoenix_core::subagent_qualification::PARALLEL_WORK_QUALIFIED_MODELS.contains(model)
-                && **model != BuiltinModelId::Mock
+            **model != BuiltinModelId::Mock
+                && !phoenix_core::subagent_qualification::supports_parallel_work_subagents(
+                    model.as_str(),
+                )
         });
         for parent_model in unqualified.map(|model| model.as_str()) {
             let worktree = TempDir::new().expect("worktree tempdir");

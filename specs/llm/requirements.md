@@ -97,7 +97,7 @@ AND SHALL NOT drop or substitute an explicit reasoning-effort override the repla
 AND SHALL instead fail the turn or worker selection with an error that names the unsupported effort and asks for a supported effort or a reset (REQ-LLM-004c)
 
 THE SYSTEM SHALL preserve the original model identity on historical turns and requests or runtimes whose model was already resolved
-AND SHALL NOT use catalog family or version ordering to infer orchestration qualification for an unlisted model
+AND SHALL derive parallel Work qualification from the resolved built-in model under `specs/subagents/requirements.md` REQ-PROJ-008
 
 WHEN a model specification describes its output capability
 THE SYSTEM SHALL treat the model's declared supported output maximum as the authoritative source of its output budget (REQ-LLM-004f)
