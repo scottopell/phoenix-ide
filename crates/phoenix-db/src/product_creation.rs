@@ -5802,13 +5802,13 @@ mod product_creation_tests {
         assert!(error
             .to_string()
             .contains("Project managed scope rejects foreign or retired attachment"));
-        assert!(
-            sqlx::query("UPDATE work_scopes SET lifecycle = 'active', retired_at = NULL WHERE id = ?1")
-                .bind(scope.as_str())
-                .execute(db.pool())
-                .await
-                .is_err()
-        );
+        assert!(sqlx::query(
+            "UPDATE work_scopes SET lifecycle = 'active', retired_at = NULL WHERE id = ?1"
+        )
+        .bind(scope.as_str())
+        .execute(db.pool())
+        .await
+        .is_err());
     }
 
     #[tokio::test]
