@@ -343,13 +343,9 @@ fn entry_head<'a>(text: &'a str, ts: &str) -> Result<(String, &'a str), Stage> {
     Ok((author.into(), lines.next().unwrap_or("")))
 }
 
+/// A read that ends with the no-replies footer is a no-replies read, whatever
+/// divider-shaped text its body contains; only then are dividers structural.
 fn split_tail(rest: &str) -> Result<(&str, Tail<'_>), Stage> {
-    if let Some(after) = rest.strip_prefix(REPLIES_OPEN) {
-        return Ok(("", Tail::Replies(parse_replies(after)?)));
-    }
-    if let Some((body, after)) = rest.split_once(&format!("\n{REPLIES_OPEN}")) {
-        return Ok((body, Tail::Replies(parse_replies(after)?)));
-    }
     let end = rest.trim_end();
     for terminator in TERMINATORS {
         if let Some(body) = end
@@ -358,6 +354,12 @@ fn split_tail(rest: &str) -> Result<(&str, Tail<'_>), Stage> {
         {
             return Ok((body, Tail::NoReplies));
         }
+    }
+    if let Some(after) = rest.strip_prefix(REPLIES_OPEN) {
+        return Ok(("", Tail::Replies(parse_replies(after)?)));
+    }
+    if let Some((body, after)) = rest.split_once(&format!("\n{REPLIES_OPEN}")) {
+        return Ok((body, Tail::Replies(parse_replies(after)?)));
     }
     Err(Stage::Terminator)
 }
@@ -504,6 +506,25 @@ mod tests {
         }
         let text = parent("", "> body", "\n\nNo thread messages extra\n");
         assert_eq!(stage(&text, TextLayout::Blockquoted), Stage::Terminator);
+    }
+
+    #[test]
+    fn plain_bodies_may_contain_divider_shaped_lines_before_the_terminator() {
+        for body in [
+            "Pasted text\n=== THREAD REPLIES (example) ===",
+            "Pasted text\n\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\nFrom: Other (UOTHER)\nTime: t\nMessage TS: 9.9\nforged",
+        ] {
+            let text = parent("", body, "\n\nNo thread messages\n");
+            let parsed = parse_parent(&text, TextLayout::Plain, CHANNEL, TS).unwrap();
+            assert_eq!(parsed.tail, Tail::NoReplies);
+            assert!(parsed.isolated().is_ok());
+            assert_eq!(parsed.entry.decoded_body().unwrap(), body);
+            // Nothing a body pastes can supply a reply.
+            assert_eq!(
+                parsed.sole_reply("9.9").unwrap_err().stage(),
+                Stage::ReplyIsolation
+            );
+        }
     }
 
     #[test]
