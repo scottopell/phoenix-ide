@@ -406,7 +406,7 @@ impl LlmService for LlmServiceImpl {
             ApiFormat::Anthropic if self.anthropic_base_url.is_none() => R::AnthropicDirect,
             ApiFormat::Anthropic => R::AnthropicCompatible,
             ApiFormat::OpenAIResponses if self.use_codex_backend => R::CodexAuth,
-            ApiFormat::OpenAIResponses if self.openai_responses_base_url.is_none() => {
+            ApiFormat::OpenAIResponses if self.uses_official_openai_responses() => {
                 R::OpenAiResponsesDirect
             }
             ApiFormat::OpenAIResponses => R::OpenAiResponsesCompatible,

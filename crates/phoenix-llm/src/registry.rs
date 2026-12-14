@@ -3133,6 +3133,8 @@ mod tests {
 
     #[test]
     fn astra_registration_is_independent_across_direct_and_codex_routes() {
+        use phoenix_core::domain::request_capacity::SafeRouteClass;
+
         let direct = ModelRegistry::new(&LlmConfig {
             openai_api_key: Some("test-key".to_string()),
             openai_responses_base_url: Some("https://api.openai.com:443/v1/responses".into()),
@@ -3167,6 +3169,14 @@ mod tests {
                 let service = registry.get(id).unwrap();
                 assert_eq!(service.uses_codex_bridge(), uses_codex);
                 assert_eq!(service.max_input_tokens(), (!uses_codex).then_some(922_000));
+                assert_eq!(
+                    service.diagnostic_route_class(),
+                    if uses_codex {
+                        SafeRouteClass::CodexAuth
+                    } else {
+                        SafeRouteClass::OpenAiResponsesDirect
+                    }
+                );
             }
         }
         let compatible = ModelRegistry::new(&LlmConfig {
@@ -3175,7 +3185,12 @@ mod tests {
             ..Default::default()
         });
         for id in astra_models {
-            assert_eq!(compatible.get(id).unwrap().max_input_tokens(), None);
+            let service = compatible.get(id).unwrap();
+            assert_eq!(service.max_input_tokens(), None);
+            assert_eq!(
+                service.diagnostic_route_class(),
+                SafeRouteClass::OpenAiResponsesCompatible
+            );
         }
     }
 
