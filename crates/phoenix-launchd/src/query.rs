@@ -87,11 +87,14 @@ pub fn query(target: &Target, transaction: Option<&str>) -> StatusReport {
                 report.transaction = Some(*status);
                 report
             }
-            StatusRead::Missing => fail(
-                report,
-                ErrorCode::TransactionNotFound,
-                "no restart status exists for that transaction",
-            ),
+            StatusRead::Missing => {
+                report.unresolved = restart_claim.is_owned_by(&id);
+                fail(
+                    report,
+                    ErrorCode::TransactionNotFound,
+                    "no restart status exists for that transaction",
+                )
+            }
             StatusRead::Unreadable => {
                 report.unresolved = restart_claim.is_owned_by(&id);
                 fail(
@@ -206,6 +209,17 @@ mod tests {
             "2026-01-01T00:00:09+00:00",
         );
         assert_eq!(query(&world.target, Some("tx-1")).terminal, Some(true));
+    }
+
+    #[test]
+    fn a_marker_owned_by_a_transaction_without_a_status_is_unresolved() {
+        let world = World::installed();
+        fs::create_dir_all(world.target.restart_dir()).unwrap();
+        fs::write(world.restart_active(), "ghost\n").unwrap();
+        let report = query(&world.target, Some("ghost"));
+        assert!(!report.ok && report.unresolved);
+        assert_eq!(report.error.unwrap().code, ErrorCode::TransactionNotFound);
+        assert!(!query(&world.target, Some("another")).unresolved);
     }
 
     #[test]

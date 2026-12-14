@@ -43,7 +43,7 @@ impl HealthEndpoint {
         if !loopback {
             return Err(invalid("host is not loopback"));
         }
-        if url.port() != Some(port) {
+        if url.port_or_known_default() != Some(port) {
             return Err(invalid("port does not match the listener"));
         }
         if !url.username().is_empty() || url.password().is_some() {
@@ -167,6 +167,18 @@ mod tests {
         assert!(HealthEndpoint::parse("http://localhost:8031/api/version", false, 8031).is_ok());
         assert!(HealthEndpoint::parse("https://127.0.0.1:8031/api/version", true, 8031).is_ok());
         assert!(HealthEndpoint::parse("https://[::1]:8031/api/version", true, 8031).is_ok());
+        for (tls, port) in [(false, 80), (true, 443)] {
+            let local = HealthEndpoint::local(tls, port);
+            assert!(
+                HealthEndpoint::parse(local.url(), tls, port).is_ok(),
+                "{}",
+                local.url()
+            );
+            assert_eq!(
+                local.origin().rsplit(':').next(),
+                Some(port.to_string().as_str())
+            );
+        }
         for bad in [
             "http://example.com:8031/api/version",
             "http://localhost:8032/api/version",

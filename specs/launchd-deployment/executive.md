@@ -50,7 +50,7 @@ retired.
 | --- | --- |
 | REQ-LDD-001–007,009–012,029 | `launchd_prod_deploy`, helper `validate_pre_disruption_handoff`/`activate`, `_preflight_backup_capacity`, `_first_install_capacity`, `sqlite_writer_guard`, `clone_database`, `_reserve_before_boundary`; WAL, writer-fencing and clone-failure regressions |
 | REQ-LDD-013 | Disposable native launchd harness rejects production resources |
-| REQ-LDD-014–016, 036 | `phoenix-launchd` crate (handoff, helper, fence, inspection, status); 60 unit and state-machine tests that run on Linux and macOS, a disposable real-launchd integration test, and the harness restart journey after initiator SIGKILL |
+| REQ-LDD-014–016, 036 | `phoenix-launchd` crate (handoff, helper, fence, inspection, status); 61 unit and state-machine tests that run on Linux and macOS, a disposable real-launchd integration test, and the harness restart journey after initiator SIGKILL |
 | REQ-LDD-030–031 | `capture_predecessor`, `restore_predecessor`, `write_proof`, `prod status`; preboundary recovery proof and postboundary fail-stop, old-manifest refusal and UI/API unresolved-recovery block |
 | REQ-LDD-032 | Claim-release, reporting and cleanup failures preserve committed status and the healthy runtime; warning output is best effort |
 | REQ-LDD-008,017–028 | Withdrawn by ADR-230; no active guarantee |
