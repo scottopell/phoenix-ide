@@ -631,7 +631,8 @@ fn verify_thread_reply(
     }
     let reply = parent.sole_reply(&hit.ts).map_err(|e| e.report("reply"))?;
     let reply_body = reply.decoded_body().map_err(|e| e.report("reply"))?;
-    if reply.author != author || reactions.split_footers(&reply_body, false)?.whole.trim() != body.trim()
+    if reply.author != author
+        || reactions.split_footers(&reply_body, false)?.whole.trim() != body.trim()
     {
         return Err("Thread reply differs from the exact source".into());
     }
@@ -886,6 +887,7 @@ fn parse_search_hits(results: &str, c: &Config) -> Result<Vec<Hit>, String> {
             .find_map(|l| l.strip_prefix("Permalink: "))
             .ok_or("Missing permalink")?;
         let url = url_line
+            .trim_end()
             .split("](")
             .nth(1)
             .and_then(|s| s.strip_suffix(')'))
@@ -2148,6 +2150,15 @@ mod tests {
         let p = parse_page(&v, &config()).unwrap();
         assert_eq!(p.hits[0].root, "120.000");
         assert!(parse_page(&json!({"results":v["results"]}), &config()).is_err());
+    }
+    #[test]
+    fn search_header_lines_tolerate_trailing_spaces() {
+        let v = json!({"results":"### Result 1 of 1 \nChannel: #test (ID: C123) \nMessage_ts: 123.456 \nPermalink: [link](https://example.slack.com/archives/C123/p123456) \nText: ask","pagination_info":"End of results "});
+        let p = parse_page(&v, &config()).unwrap();
+        assert_eq!(
+            (p.hits[0].channel.as_str(), p.hits[0].ts.as_str()),
+            ("C123", "123.456")
+        );
     }
     #[test]
     fn rejects_another_workspace() {

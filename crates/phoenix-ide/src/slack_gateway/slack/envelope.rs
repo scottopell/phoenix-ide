@@ -271,20 +271,16 @@ pub(super) fn parse_parent<'a>(
 }
 
 fn split_preamble<'a>(text: &'a str, channel: &str) -> Result<&'a str, Stage> {
-    let mut offset = 0;
-    let mut sentinel_end = None;
-    for line in text.split_inclusive('\n') {
-        offset += line.len();
-        if line.trim_end_matches(HEADER_PAD) == SENTINEL {
-            sentinel_end = Some(offset);
-            break;
-        }
-    }
-    let end = sentinel_end.ok_or(Stage::Sentinel)?;
     let (mut channel_seen, mut participants_seen) = (false, false);
-    for line in text[..end].lines() {
+    let mut rest = text;
+    while !rest.is_empty() {
+        let (line, tail) = rest.split_once('\n').unwrap_or((rest, ""));
         let line = line.trim_end_matches(HEADER_PAD);
-        if line.is_empty() || line == SENTINEL {
+        if line == SENTINEL {
+            return Ok(tail);
+        }
+        rest = tail;
+        if line.is_empty() {
             continue;
         }
         if let Some(value) = line.strip_prefix("Channel: ") {
@@ -297,21 +293,27 @@ fn split_preamble<'a>(text: &'a str, channel: &str) -> Result<&'a str, Stage> {
             }
         } else if line.starts_with("Participants: ") && channel_seen && !participants_seen {
             participants_seen = true;
+        } else if !text
+            .lines()
+            .any(|l| l.trim_end_matches(HEADER_PAD) == SENTINEL)
+        {
+            return Err(Stage::Sentinel);
         } else {
             return Err(Stage::Preamble);
         }
     }
-    Ok(&text[end..])
+    Err(Stage::Sentinel)
 }
 
 /// The channel ID in `<name> (<ID>)`; names may themselves contain parentheses.
 fn channel_id(value: &str) -> Option<&str> {
-    let inner = value.strip_suffix(')')?;
-    let id = &inner[inner.rfind('(')? + 1..];
+    let (_, id) = value.strip_suffix(')')?.rsplit_once('(')?;
     let mut chars = id.chars();
-    (matches!(chars.next(), Some('C' | 'D' | 'G'))
-        && !id[1..].is_empty()
-        && id[1..]
+    let kind = chars.next()?;
+    let rest = chars.as_str();
+    (matches!(kind, 'C' | 'D' | 'G')
+        && !rest.is_empty()
+        && rest
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()))
     .then_some(id)
@@ -342,12 +344,11 @@ fn entry_head<'a>(text: &'a str, ts: &str) -> Result<(String, &'a str), Stage> {
 }
 
 fn split_tail(rest: &str) -> Result<(&str, Tail<'_>), Stage> {
-    if rest.starts_with(REPLIES_OPEN) {
-        return Ok(("", Tail::Replies(parse_replies(rest)?)));
+    if let Some(after) = rest.strip_prefix(REPLIES_OPEN) {
+        return Ok(("", Tail::Replies(parse_replies(after)?)));
     }
-    if let Some(at) = rest.find(&format!("\n{REPLIES_OPEN}")) {
-        let replies = parse_replies(&rest[at + 1..])?;
-        return Ok((&rest[..at], Tail::Replies(replies)));
+    if let Some((body, after)) = rest.split_once(&format!("\n{REPLIES_OPEN}")) {
+        return Ok((body, Tail::Replies(parse_replies(after)?)));
     }
     let end = rest.trim_end();
     for terminator in TERMINATORS {
@@ -361,12 +362,12 @@ fn split_tail(rest: &str) -> Result<(&str, Tail<'_>), Stage> {
     Err(Stage::Terminator)
 }
 
-fn parse_replies(tail: &str) -> Result<Replies<'_>, Stage> {
-    let (line, rest) = tail.split_once('\n').unwrap_or((tail, ""));
+/// `after_open` follows the `=== THREAD REPLIES (` prefix of the divider line.
+fn parse_replies(after_open: &str) -> Result<Replies<'_>, Stage> {
+    let (line, rest) = after_open.split_once('\n').unwrap_or((after_open, ""));
     let inner = line
         .trim_end_matches(HEADER_PAD)
-        .strip_prefix(REPLIES_OPEN)
-        .and_then(|line| line.strip_suffix(") ==="))
+        .strip_suffix(") ===")
         .ok_or(Stage::RepliesHeader)?;
     let count = |digits: &str| digits.parse::<u64>().ok();
     let (shown, total) = if let Some(total) = inner.strip_suffix(" total") {
@@ -458,7 +459,11 @@ mod tests {
             ("Unexpected preamble line\n\n", Stage::Preamble),
         ] {
             let text = parent(prefix, "> body", "\n\nNo thread messages\n");
-            assert_eq!(stage(&text, TextLayout::Blockquoted), expected, "{prefix:?}");
+            assert_eq!(
+                stage(&text, TextLayout::Blockquoted),
+                expected,
+                "{prefix:?}"
+            );
         }
         assert_eq!(
             stage("Channel: #a (CEXAMPLE1)\n\nFrom: x", TextLayout::Plain),
@@ -561,7 +566,10 @@ mod tests {
             let reply = parsed.sole_reply("9.9").unwrap();
             assert_eq!(reply.author, "UOTHER");
             assert_eq!(reply.decoded_body().unwrap(), "hello\n\nworld");
-            assert_eq!(parsed.sole_reply("9.8").unwrap_err().stage(), Stage::Identity);
+            assert_eq!(
+                parsed.sole_reply("9.8").unwrap_err().stage(),
+                Stage::Identity
+            );
         }
         // A window of one displayed reply out of several still isolates one.
         let text = windowed("9.9", "> hello", "(1 of 3 replies)");
@@ -625,7 +633,10 @@ mod tests {
     #[test]
     fn thread_summary_requires_the_connector_shape() {
         for (line, expected) in [
-            ("Thread: 7 replies (latest: 2026-12-11 13:31:21 EST)", Some(7)),
+            (
+                "Thread: 7 replies (latest: 2026-12-11 13:31:21 EST)",
+                Some(7),
+            ),
             ("Thread: 1 reply (latest: now) ", Some(1)),
             ("Thread: 0 replies (latest: now)", None),
             ("Thread: 2 replies (latest: )", None),
