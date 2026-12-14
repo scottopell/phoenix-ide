@@ -17,6 +17,41 @@ use crate::db::{
 };
 use crate::runtime::{AdmittedOperation, RuntimeManager};
 
+/// Internal-only entry point; Project jobs remain unavailable to public creation surfaces.
+#[allow(dead_code)]
+pub(crate) async fn accept_project_creation(
+    db: &crate::db::Database,
+    request_id: &str,
+    project_id: &str,
+    intent: &ProductCreationIntent,
+) -> Result<ProductCreationAcceptOutcome, DbError> {
+    use crate::db::project_root_capture::RootCapture;
+    use crate::db::ProjectCreationCapture;
+
+    if db.get_product_creation_job(request_id).await?.is_some() {
+        return db
+            .accept_project_product_creation(
+                request_id,
+                &ProjectCreationCapture::replay(project_id.to_owned()),
+                |_| Ok(intent.clone()),
+            )
+            .await;
+    }
+    let blueprint = db.get_project_blueprint(project_id).await?.ok_or_else(|| {
+        DbError::ProductCreationIntentInvalid("Project is missing or archived".into())
+    })?;
+    let paths = blueprint
+        .roots
+        .iter()
+        .map(|root| std::path::PathBuf::from(&root.location))
+        .collect::<Vec<_>>();
+    let validated = RootCapture::new(&paths)
+        .map_err(|error| DbError::ProductCreationIntentInvalid(error.to_string()))?;
+    let capture = ProjectCreationCapture::from_validated_roots(project_id.to_owned(), &validated)?;
+    db.accept_project_product_creation(request_id, &capture, |_| Ok(intent.clone()))
+        .await
+}
+
 fn normalized_product_conversation_title(
     title: &str,
 ) -> Result<NormalizedConversationTitle, AppError> {
