@@ -524,7 +524,7 @@ fn propose_project_workspace_paths(
                     if path.file_name().and_then(|leaf| leaf.to_str())
                         != Some(expected_leaf.as_str())
                     {
-                        return Err("Project root exposure has an unexpected leaf".into());
+                        return Err("Project root exposure has an unexpected leaf".to_owned());
                     }
                     Ok(path.to_string_lossy().into_owned())
                 })

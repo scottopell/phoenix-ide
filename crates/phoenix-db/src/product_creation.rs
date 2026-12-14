@@ -1518,6 +1518,10 @@ impl Database {
     }
 
     /// Reserve exactly the captured managed root, preserving identity across claims.
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Reservation validation and mutation share one immediate transaction"
+    )]
     pub async fn reserve_project_managed_root(
         &self,
         input: ReserveProjectManagedRoot<'_>,
@@ -5848,6 +5852,10 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One integration scenario checks replay and durable conflict outcomes"
+    )]
     async fn project_plan_replays_exact_paths_and_detects_durable_conflicts() {
         use crate::ProjectRootKind::{Directory, GitCheckout};
         let db = Database::open_in_memory().await.unwrap();
@@ -6031,6 +6039,10 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One integration scenario verifies rollback for distinct invalidation causes"
+    )]
     async fn project_plan_rolls_back_invalid_proposals_foreign_reservations_and_expired_planning() {
         use crate::ProjectRootKind::{Directory, GitCheckout};
         let db = Database::open_in_memory().await.unwrap();

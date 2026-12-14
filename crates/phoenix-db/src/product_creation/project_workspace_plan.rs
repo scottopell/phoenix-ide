@@ -81,7 +81,7 @@ impl Database {
                AND resource_identity IN (SELECT value FROM json_each(?2)))",
         )
         .bind(request_id)
-        .bind(serde_json::to_string(&owned_paths).map_err(serialization)?)
+        .bind(serde_json::to_string(&owned_paths).map_err(|error| serialization(&error))?)
         .fetch_one(&mut *tx)
         .await?;
         if foreign {
@@ -463,6 +463,6 @@ fn invalid(message: &str) -> DbError {
     DbError::ProductCreationIntentInvalid(message.into())
 }
 
-fn serialization(error: serde_json::Error) -> DbError {
+fn serialization(error: &serde_json::Error) -> DbError {
     DbError::Serialization(format!("Project workspace plan: {error}"))
 }
