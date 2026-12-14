@@ -6030,12 +6030,14 @@ mod product_creation_tests {
             .is_err());
         sqlx::query("UPDATE product_creation_resource_reservations SET resource_identity = ?2 WHERE request_id = ?1")
             .bind(request).bind(legacy_path).execute(db.pool()).await.unwrap();
-        sqlx::query("UPDATE product_creation_project_roots SET identity_birth = 'changed' WHERE request_id = ?1 AND ordinal = 1")
-            .bind(request).execute(db.pool()).await.unwrap();
-        assert!(db
-            .load_or_create_project_workspace_plan(request, &replacement, no_proposal)
-            .await
-            .is_err());
+        assert!(sqlx::query("UPDATE product_creation_project_roots SET identity_birth = 'changed' WHERE request_id = ?1 AND ordinal = 1")
+            .bind(request).execute(db.pool()).await.is_err());
+        assert_eq!(
+            db.load_or_create_project_workspace_plan(request, &replacement, no_proposal)
+                .await
+                .unwrap(),
+            plan
+        );
     }
 
     #[tokio::test]

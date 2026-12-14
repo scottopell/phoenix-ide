@@ -37,3 +37,14 @@ BEGIN SELECT RAISE(ABORT, 'Project workspace plan roots must be inserted in ordi
 CREATE TRIGGER project_workspace_plan_root_no_direct_delete BEFORE DELETE ON project_workspace_plan_roots
 WHEN EXISTS (SELECT 1 FROM project_workspace_plans WHERE request_id = OLD.request_id)
 BEGIN SELECT RAISE(ABORT, 'Project workspace plan roots belong to a retained plan'); END;
+CREATE TRIGGER project_workspace_plan_capture_no_identity_update
+BEFORE UPDATE OF request_id, ordinal, kind, configured_location, resolved_path,
+                 identity_device, identity_file, identity_birth
+ON product_creation_project_roots
+WHEN EXISTS (
+    SELECT 1 FROM project_workspace_plans
+    WHERE request_id = OLD.request_id
+)
+BEGIN
+    SELECT RAISE(ABORT, 'Project workspace plan capture is immutable');
+END;

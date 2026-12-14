@@ -4349,7 +4349,7 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            self.verify_unrelated_workspace_paths(
+            Self::verify_unrelated_workspace_paths(
                 claimed,
                 &occupied,
                 &first_workspace,
@@ -4378,7 +4378,6 @@ mod product_creation_delivery_replay_tests {
         }
 
         fn verify_unrelated_workspace_paths(
-            &self,
             claimed: &crate::db::ClaimedProductCreationJob,
             occupied: &crate::db::ClaimedProductCreationJob,
             first_workspace: &crate::db::AcceptedProjectWorkspace,
@@ -4603,7 +4602,7 @@ mod product_creation_delivery_replay_tests {
                 .unwrap()
                 .expect("successor persisted exact pin");
             assert!(destination.is_dir());
-            validate_detached_worktree(&destination, &pin).unwrap();
+            validate_detached_worktree(&destination, &pin.0).unwrap();
             let reservation = db
                 .claimed_project_managed_reservation("worker-project-request", &successor.claim, 0)
                 .await
