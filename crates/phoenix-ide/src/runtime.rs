@@ -5734,7 +5734,9 @@ impl RuntimeManager {
                         crate::state_machine::event::CancelCause::Timeout => {
                             phoenix_db::SubAgentTerminalCause::TimedOut
                         }
-                        crate::state_machine::event::CancelCause::UserRequested => {
+                        crate::state_machine::event::CancelCause::UserRequested
+                        | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+                        | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                             phoenix_db::SubAgentTerminalCause::Cancelled
                         }
                     },
@@ -5767,7 +5769,7 @@ impl RuntimeManager {
                                         crate::state_machine::event::CancelCause::Timeout => {
                                             SubAgentOutcome::TimedOut
                                         }
-                                        crate::state_machine::event::CancelCause::UserRequested => {
+                                        crate::state_machine::event::CancelCause::UserRequested | crate::state_machine::event::CancelCause::RuntimeToolCycleCap | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                                             SubAgentOutcome::Failure {
                                                 error: "Sub-agent cancelled before initial dispatch"
                                                     .to_string(),
@@ -6425,6 +6427,13 @@ impl RuntimeManager {
                 turn_id: obligation.turn_id,
                 expected_generation: obligation.expected_generation,
             },
+            phoenix_workflow::TurnTerminal::CancelledWithSource { source } => {
+                phoenix_workflow::TurnCommand::CancelWithSource {
+                    turn_id: obligation.turn_id,
+                    expected_generation: obligation.expected_generation,
+                    source,
+                }
+            }
             phoenix_workflow::TurnTerminal::Failed { ref reason } => {
                 phoenix_workflow::TurnCommand::Fail {
                     turn_id: obligation.turn_id,
@@ -7104,6 +7113,11 @@ impl RuntimeManager {
                     }
                     phoenix_workflow::TurnTerminal::Cancelled => {
                         crate::runtime::traits::ActiveDirectTurnTerminal::Cancelled
+                    }
+                    phoenix_workflow::TurnTerminal::CancelledWithSource { source } => {
+                        crate::runtime::traits::ActiveDirectTurnTerminal::CancelledWithSource {
+                            source,
+                        }
                     }
                     phoenix_workflow::TurnTerminal::Failed { reason } => {
                         crate::runtime::traits::ActiveDirectTurnTerminal::Failed { reason }

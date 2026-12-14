@@ -63,7 +63,7 @@ use axum::{
     middleware,
     response::{Html, IntoResponse, Redirect, Response},
     routing::{delete, get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use chrono::Datelike;
 use chrono::Timelike;
@@ -305,7 +305,10 @@ pub(crate) fn create_router_with_inventory(
             post(upload_conversation_attachments)
                 .layer(DefaultBodyLimit::max(MAX_MULTIPART_BODY_BYTES)),
         )
-        .route("/api/conversations/{id}/cancel", post(cancel_conversation))
+        .route(
+            "/api/conversations/{id}/cancel",
+            post(cancel_conversation_route),
+        )
         // Steering queue management (task 01001)
         .route(
             "/api/conversations/{id}/steering-queue/{message_id}",
@@ -5819,6 +5822,14 @@ pub(super) async fn cancel_active_direct_turn(
     state: &AppState,
     conversation_id: &str,
 ) -> Result<Option<phoenix_workflow::Materialization>, AppError> {
+    cancel_active_direct_turn_with_source(state, conversation_id, None).await
+}
+
+async fn cancel_active_direct_turn_with_source(
+    state: &AppState,
+    conversation_id: &str,
+    source: Option<phoenix_workflow::CancellationSource>,
+) -> Result<Option<phoenix_workflow::Materialization>, AppError> {
     let repo = state.db.workflow_repository();
     let Some(turn) = repo
         .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
@@ -5833,12 +5844,20 @@ pub(super) async fn cancel_active_direct_turn(
     span.record("turn_id", turn.id.0);
     span.record("generation", turn.generation);
     let materialization = turn.materialization.clone();
-    repo.terminate_authoritative_turn(phoenix_workflow::TurnCommand::Cancel {
-        turn_id: turn.id,
-        expected_generation: turn.generation,
-    })
-    .await
-    .map_err(|error| AppError::Internal(error.to_string()))?;
+    let command = match source {
+        Some(source) => phoenix_workflow::TurnCommand::CancelWithSource {
+            turn_id: turn.id,
+            expected_generation: turn.generation,
+            source,
+        },
+        None => phoenix_workflow::TurnCommand::Cancel {
+            turn_id: turn.id,
+            expected_generation: turn.generation,
+        },
+    };
+    repo.terminate_authoritative_turn(command)
+        .await
+        .map_err(|error| AppError::Internal(error.to_string()))?;
     Ok(Some(materialization))
 }
 
@@ -5884,20 +5903,34 @@ fn record_cancel_outcome(
     );
 }
 
+fn cancel_conversation_route(
+    state: State<AppState>,
+    id: Path<String>,
+    ingress: Option<Extension<super::auth::OwnerIngress>>,
+) -> BoxFuture<'static, Result<Json<CancelResponse>, AppError>> {
+    Box::pin(cancel_conversation_boxed_body(
+        state,
+        id,
+        ingress.map(|Extension(proof)| proof),
+    ))
+}
+
+#[cfg(test)]
 fn cancel_conversation(
     state: State<AppState>,
     id: Path<String>,
 ) -> BoxFuture<'static, Result<Json<CancelResponse>, AppError>> {
-    Box::pin(cancel_conversation_boxed_body(state, id))
+    cancel_conversation_route(state, id, None)
 }
 
 #[allow(clippy::too_many_lines)]
 async fn cancel_conversation_boxed_body(
     State(state): State<AppState>,
     Path(id): Path<String>,
+    ingress: Option<super::auth::OwnerIngress>,
 ) -> Result<Json<CancelResponse>, AppError> {
     let span = crate::logging::conversation_cancel_span(&id);
-    let result = cancel_conversation_inner(state, id)
+    let result = cancel_conversation_inner(state, id, ingress)
         .instrument(span.clone())
         .await;
     if let Err(error) = &result {
@@ -5928,6 +5961,7 @@ async fn cancel_conversation_boxed_body(
 async fn cancel_conversation_inner(
     state: AppState,
     id: String,
+    ingress: Option<super::auth::OwnerIngress>,
 ) -> Result<Json<CancelResponse>, AppError> {
     let admission = state
         .runtime
@@ -5993,8 +6027,15 @@ async fn cancel_conversation_inner(
         .unwrap_or_else(|| conversation.state.clone());
     tracing::Span::current().record("observed_state", effective_state.variant_name());
 
+    use super::auth::OwnerIngress;
+    use phoenix_workflow::CancellationSource;
     if matches!(effective_state, ConvState::Idle) || effective_state.is_terminal() {
-        let cancelled_direct_turn = cancel_active_direct_turn(&state, &id).await?;
+        let source = ingress.map(|proof| match proof {
+            OwnerIngress::CredentialVerified => CancellationSource::OwnerAuthenticatedStop,
+            OwnerIngress::Passwordless => CancellationSource::OwnerChannelStop,
+        });
+        let cancelled_direct_turn =
+            cancel_active_direct_turn_with_source(&state, &id, source).await?;
         if state
             .runtime
             .effective_conversation_state(&id)
@@ -6087,16 +6128,24 @@ async fn cancel_conversation_inner(
         ))));
     }
 
-    let direct_turn_action = match load_active_direct_turn_authority(&state, &id).await {
-        Ok(Some(_)) => "observed",
-        Ok(None) => "absent",
+    use crate::state_machine::event::CancelCause;
+    let (direct_turn_action, cause) = match load_active_direct_turn_authority(&state, &id).await {
+        Ok(Some(turn)) => (
+            "observed",
+            ingress.map_or(CancelCause::UserRequested, |proof| CancelCause::OwnerStop {
+                turn_id: turn.turn_id.0,
+                generation: turn.generation,
+                authenticated: matches!(proof, OwnerIngress::CredentialVerified),
+            }),
+        ),
+        Ok(None) => ("absent", CancelCause::UserRequested),
         Err(error) => {
             tracing::warn!(
                 conv_id = %id,
                 ?error,
                 "Active direct-turn lookup failed while enriching cancellation telemetry"
             );
-            "lookup_failed"
+            ("lookup_failed", CancelCause::UserRequested)
         }
     };
     tracing::Span::current().record("direct_turn_action", direct_turn_action);
@@ -6107,7 +6156,7 @@ async fn cancel_conversation_inner(
             &id,
             Event::UserCancel {
                 reason: None,
-                cause: crate::state_machine::event::CancelCause::UserRequested,
+                cause,
             },
         )
         .await
@@ -13855,6 +13904,78 @@ pub(crate) mod hard_delete_cascade_tests {
             .established()
             .expect("acceptance durability is established")
             .expect("accept direct turn");
+    }
+
+    #[tokio::test]
+    async fn stop_route_persists_only_server_proven_ingress_on_unmaterialized_turn() {
+        use phoenix_workflow::{
+            CancellationSource, ConversationAuthority, TurnLifecycle, TurnTerminal,
+        };
+        use tower::ServiceExt as _;
+
+        for (password_protected, source) in [
+            (false, CancellationSource::OwnerChannelStop),
+            (true, CancellationSource::OwnerAuthenticatedStop),
+        ] {
+            let mut state = make_test_state().await;
+            if password_protected {
+                state.password = Some(
+                    phoenix_core::domain::instance_identity::OwnerPassword::parse(
+                        "test-password".into(),
+                    )
+                    .unwrap(),
+                );
+            }
+            let id = "stop-source";
+            state
+                .db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            accept_unmaterialized_direct_turn(&state, id).await;
+            let repo = state.db.workflow_repository();
+            let turn = repo
+                .load_active_runtime_turn(&ConversationAuthority(id.into()))
+                .await
+                .unwrap()
+                .unwrap();
+            let app = create_router(state.clone());
+            let request = || {
+                axum::http::Request::builder()
+                    .method("POST")
+                    .uri("/api/conversations/stop-source/cancel")
+            };
+            if password_protected {
+                let rejected = app
+                    .clone()
+                    .oneshot(request().body(axum::body::Body::empty()).unwrap())
+                    .await
+                    .unwrap();
+                assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+                assert_eq!(
+                    repo.load_authoritative_turn(turn.id).await.unwrap(),
+                    Some(turn.clone())
+                );
+            }
+            let mut request = request();
+            if password_protected {
+                request = request.header("authorization", "Bearer test-password");
+            }
+            let response = app
+                .oneshot(request.body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let settled = repo
+                .load_authoritative_turn(turn.id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(settled.generation, turn.generation + 1);
+            assert!(matches!(settled.lifecycle, TurnLifecycle::Terminal {
+                terminal: TurnTerminal::CancelledWithSource { source: actual }, ..
+            } if actual == source));
+        }
     }
 
     #[tokio::test]

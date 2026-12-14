@@ -64,14 +64,19 @@ pub enum AuthoritativeUserMessageMaterialization {
 pub enum ActiveDirectTurnTerminal {
     Completed,
     Cancelled,
-    Failed { reason: String },
+    CancelledWithSource {
+        source: phoenix_workflow::CancellationSource,
+    },
+    Failed {
+        reason: String,
+    },
 }
 
 impl ActiveDirectTurnTerminal {
     pub(crate) const fn variant_name(&self) -> &'static str {
         match self {
             Self::Completed => "completed",
-            Self::Cancelled => "cancelled",
+            Self::Cancelled | Self::CancelledWithSource { .. } => "cancelled",
             Self::Failed { .. } => "failed",
         }
     }
@@ -1936,6 +1941,13 @@ fn direct_turn_terminal_command(
             turn_id: turn.turn_id,
             expected_generation: turn.generation,
         },
+        ActiveDirectTurnTerminal::CancelledWithSource { source } => {
+            phoenix_workflow::TurnCommand::CancelWithSource {
+                turn_id: turn.turn_id,
+                expected_generation: turn.generation,
+                source,
+            }
+        }
         ActiveDirectTurnTerminal::Failed { reason } => phoenix_workflow::TurnCommand::Fail {
             turn_id: turn.turn_id,
             expected_generation: turn.generation,
@@ -2119,6 +2131,9 @@ impl MessageStore for DatabaseStorage {
         let terminal = match &settlement.terminal {
             ActiveDirectTurnTerminal::Completed => phoenix_workflow::TurnTerminal::Completed,
             ActiveDirectTurnTerminal::Cancelled => phoenix_workflow::TurnTerminal::Cancelled,
+            ActiveDirectTurnTerminal::CancelledWithSource { source } => {
+                phoenix_workflow::TurnTerminal::CancelledWithSource { source: *source }
+            }
             ActiveDirectTurnTerminal::Failed { reason } => phoenix_workflow::TurnTerminal::Failed {
                 reason: reason.clone(),
             },
@@ -2846,6 +2861,9 @@ pub(super) fn terminal_obligation(
     let terminal = match &settlement.terminal {
         ActiveDirectTurnTerminal::Completed => phoenix_workflow::TurnTerminal::Completed,
         ActiveDirectTurnTerminal::Cancelled => phoenix_workflow::TurnTerminal::Cancelled,
+        ActiveDirectTurnTerminal::CancelledWithSource { source } => {
+            phoenix_workflow::TurnTerminal::CancelledWithSource { source: *source }
+        }
         ActiveDirectTurnTerminal::Failed { reason } => phoenix_workflow::TurnTerminal::Failed {
             reason: reason.clone(),
         },

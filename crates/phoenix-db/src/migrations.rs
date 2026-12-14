@@ -1085,6 +1085,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "product_creation_workspace",
         sql: include_str!("migrations/product_creation_workspace.sql"),
     },
+    Migration {
+        version: 207,
+        name: "direct_turn_cancellation_sources",
+        sql: include_str!("migrations/direct_turn_cancellation_sources.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -1239,8 +1244,7 @@ async fn run_migration_193(pool: &SqlitePool, migration: &Migration) -> DbResult
     const SPACED_OLD: &str = "'scheduled_reminder', 'coordinator_question_reply'))";
     const SPACED_NEW: &str =
         "'scheduled_reminder', 'coordinator_question_reply', 'sub_agent_task'))";
-    const COMPACT_OLD: &str =
-        "origin_kind IN ('unknown_historical','user_api','system_generated','coordinator_question_reply'))";
+    const COMPACT_OLD: &str = "origin_kind IN ('unknown_historical','user_api','system_generated','coordinator_question_reply'))";
     const COMPACT_NEW: &str = "origin_kind IN ('unknown_historical','user_api','system_generated','coordinator_question_reply','sub_agent_task'))";
     let mut guard = WritableSchemaGuard::enable(pool).await?;
     let result = async {
@@ -25069,7 +25073,10 @@ mod close_completion_allowance_tests {
             "DELETE FROM close_retirement_anchor_exclusions WHERE attempt_id = 'historical'",
             "INSERT OR REPLACE INTO close_retirement_anchor_exclusions VALUES ('historical')",
         ] {
-            assert!(sqlx::query(statement).execute(&pool).await.is_err(), "{statement}");
+            assert!(
+                sqlx::query(statement).execute(&pool).await.is_err(),
+                "{statement}"
+            );
         }
         for (statement, message) in [
             (
@@ -25082,7 +25089,10 @@ mod close_completion_allowance_tests {
             ),
         ] {
             let refused = sqlx::query(statement).execute(&pool).await.unwrap_err();
-            assert!(refused.to_string().contains(message), "{statement}: {refused}");
+            assert!(
+                refused.to_string().contains(message),
+                "{statement}: {refused}"
+            );
         }
         let anchor_pair: (String, String) = sqlx::query_as(
             "SELECT inspection_generation, inspection_fingerprint

@@ -599,6 +599,14 @@ enum TerminalFactDurability {
     Durable { state_updated_at: DateTime<Utc> },
 }
 
+enum DirectTurnCancellation {
+    Unknown,
+    Proven {
+        turn: crate::runtime::traits::ActiveDirectTurn,
+        source: phoenix_workflow::CancellationSource,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalTerminalAuthority {
     Classified,
@@ -3179,7 +3187,7 @@ where
     pending_direct_turn_terminal: Option<Box<crate::runtime::traits::ActiveDirectTurnTerminal>>,
     direct_turn_terminal_fact: TerminalFactDurability,
     local_terminal_authority: LocalTerminalAuthority,
-    direct_turn_cancellation_initiated: bool,
+    direct_turn_cancellation_initiated: Option<DirectTurnCancellation>,
     direct_turn_materialization_aborted: bool,
     proposed_direct_turn_state: Option<ProposedDirectTurnState>,
     proposed_approval_state: Option<ConvState>,
@@ -3404,7 +3412,7 @@ where
             pending_direct_turn_terminal: None,
             direct_turn_terminal_fact: TerminalFactDurability::ProcessOnly,
             local_terminal_authority: LocalTerminalAuthority::Classified,
-            direct_turn_cancellation_initiated: false,
+            direct_turn_cancellation_initiated: None,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
             sub_agent_credential_recovery_bound_secs: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS,
@@ -5064,9 +5072,9 @@ where
             && matches!(
                 &event,
                 Event::UserCancel {
-                    cause: crate::state_machine::event::CancelCause::UserRequested,
+                    cause,
                     ..
-                }
+                } if cause.behavior() == crate::state_machine::event::CancelCause::UserRequested
             )
         {
             let turn_id = self.active_direct_turn.as_ref().map(|turn| turn.turn_id.0);
@@ -5204,6 +5212,13 @@ where
             }
             // Pure state transition
             let terminal_event = current_event.clone();
+            let current_event = match current_event {
+                Event::UserCancel { reason, cause } => Event::UserCancel {
+                    reason,
+                    cause: cause.behavior(),
+                },
+                event => event,
+            };
             let authoritative_event =
                 matches!(current_event, Event::AuthoritativeUserMessage { .. });
             let result = match transition(&self.state, &self.context, current_event) {
@@ -5248,9 +5263,9 @@ where
             if matches!(
                 terminal_event,
                 Event::UserCancel {
-                    cause: phoenix_core::domain::sm_event::CancelCause::UserRequested,
+                    cause,
                     reason: _,
-                }
+                } if cause.behavior() == phoenix_core::domain::sm_event::CancelCause::UserRequested
             ) && self.active_direct_turn.is_none()
                 && !matches!(self.state, ConvState::Idle)
                 && matches!(
@@ -6886,7 +6901,7 @@ where
             self.active_direct_turn = None;
             self.pending_direct_turn_terminal = None;
             self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
-            self.direct_turn_cancellation_initiated = false;
+            self.direct_turn_cancellation_initiated = None;
             self.settle_turn_span();
         }
         let _ = self
@@ -7115,7 +7130,7 @@ where
                 self.pending_direct_turn_terminal = None;
                 self.pending_provider_replay_update = None;
                 self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
-                self.direct_turn_cancellation_initiated = false;
+                self.direct_turn_cancellation_initiated = None;
                 Ok(())
             }
             Err(error) => {
@@ -7184,7 +7199,7 @@ where
         self.state_updated_at = snapshot.state_updated_at;
         self.active_direct_turn = None;
         self.pending_direct_turn_terminal = None;
-        self.direct_turn_cancellation_initiated = false;
+        self.direct_turn_cancellation_initiated = None;
         self.settle_turn_span();
         let _ = self
             .broadcast_tx
@@ -7282,7 +7297,7 @@ where
             self.active_direct_turn = None;
             self.pending_direct_turn_terminal = None;
             self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
-            self.direct_turn_cancellation_initiated = false;
+            self.direct_turn_cancellation_initiated = None;
             return Ok(());
         }
 
@@ -7730,7 +7745,9 @@ where
                 crate::state_machine::event::CancelCause::Timeout => {
                     phoenix_db::SubAgentTerminalCause::TimedOut
                 }
-                crate::state_machine::event::CancelCause::UserRequested => {
+                crate::state_machine::event::CancelCause::UserRequested
+                | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+                | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                     phoenix_db::SubAgentTerminalCause::Cancelled
                 }
             };
@@ -7811,7 +7828,7 @@ where
                     matches!(scope.cancellation_notice, CancellationNoticeReceipt::Ready)
                 });
         if drain_established
-            && (cause == crate::state_machine::event::CancelCause::UserRequested
+            && (cause.behavior() == crate::state_machine::event::CancelCause::UserRequested
                 || forced_notice_ready)
         {
             self.required_settlement_authority
@@ -7955,7 +7972,9 @@ where
         };
         let cause = match cause {
             crate::state_machine::event::CancelCause::Timeout => SubAgentTerminalCause::TimedOut,
-            crate::state_machine::event::CancelCause::UserRequested => {
+            crate::state_machine::event::CancelCause::UserRequested
+            | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+            | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                 SubAgentTerminalCause::Cancelled
             }
         };
@@ -8117,7 +8136,7 @@ where
 
         Ok(Event::UserCancel {
             reason: Some(format!("parent_tool_cycle_cap_exceeded ({cap})")),
-            cause: crate::state_machine::event::CancelCause::UserRequested,
+            cause: crate::state_machine::event::CancelCause::RuntimeToolCycleCap,
         })
     }
 
@@ -8591,11 +8610,52 @@ where
 
     /// Execute an effect and optionally return a generated event
     fn classify_active_direct_turn_terminal(&mut self, event: &Event, new_state: &ConvState) {
-        if self.active_direct_turn.is_none() {
+        use crate::state_machine::event::CancelCause;
+        use phoenix_workflow::CancellationSource;
+        let Some(turn) = self.active_direct_turn.as_ref() else {
             return;
-        }
-        if matches!(event, Event::UserCancel { .. }) {
-            self.direct_turn_cancellation_initiated = true;
+        };
+        if let Event::UserCancel { cause, .. } = event {
+            if self.direct_turn_cancellation_initiated.is_none() {
+                let entered_cancellation = !matches!(
+                    self.state,
+                    ConvState::Idle
+                        | ConvState::CancellingTool { .. }
+                        | ConvState::CancellingSubAgents { .. }
+                ) && matches!(
+                    new_state,
+                    ConvState::Idle
+                        | ConvState::CancellingTool { .. }
+                        | ConvState::CancellingSubAgents { .. }
+                );
+                let source = match *cause {
+                    CancelCause::OwnerStop {
+                        turn_id,
+                        generation,
+                        authenticated,
+                    } if entered_cancellation
+                        && turn.turn_id.0 == turn_id
+                        && turn.generation == generation =>
+                    {
+                        Some(if authenticated {
+                            CancellationSource::OwnerAuthenticatedStop
+                        } else {
+                            CancellationSource::OwnerChannelStop
+                        })
+                    }
+                    CancelCause::RuntimeToolCycleCap if entered_cancellation => {
+                        Some(CancellationSource::RuntimeToolCycleCap)
+                    }
+                    _ => None,
+                };
+                self.direct_turn_cancellation_initiated = Some(match source {
+                    Some(source) => DirectTurnCancellation::Proven {
+                        turn: (**turn).clone(),
+                        source,
+                    },
+                    None => DirectTurnCancellation::Unknown,
+                });
+            }
         }
         self.classify_active_direct_turn_state_terminal(new_state);
     }
@@ -8605,20 +8665,20 @@ where
     }
 
     fn classify_active_direct_turn_state_terminal(&mut self, new_state: &ConvState) {
-        if self.active_direct_turn.is_none() {
+        use crate::runtime::traits::ActiveDirectTurnTerminal;
+        let Some(active) = self.active_direct_turn.as_deref() else {
             return;
-        }
+        };
         self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
         if matches!(new_state, ConvState::Idle) {
-            if self.direct_turn_cancellation_initiated {
-                self.pending_direct_turn_terminal = Some(Box::new(
-                    crate::runtime::traits::ActiveDirectTurnTerminal::Cancelled,
-                ));
-            } else {
-                self.pending_direct_turn_terminal = Some(Box::new(
-                    crate::runtime::traits::ActiveDirectTurnTerminal::Completed,
-                ));
-            }
+            let terminal = match &self.direct_turn_cancellation_initiated {
+                Some(DirectTurnCancellation::Proven { turn, source }) if turn == active => {
+                    ActiveDirectTurnTerminal::CancelledWithSource { source: *source }
+                }
+                Some(_) => ActiveDirectTurnTerminal::Cancelled,
+                None => ActiveDirectTurnTerminal::Completed,
+            };
+            self.pending_direct_turn_terminal = Some(Box::new(terminal));
             return;
         }
         if let ConvState::Error { message, .. } = new_state {
@@ -8889,6 +8949,7 @@ where
                         self.state = proposed.state;
                         self.state_updated_at = proposed.updated_at;
                         self.active_direct_turn = Some(Box::new(active));
+                        self.direct_turn_cancellation_initiated = None;
                         self.reset_turn_guidance();
                         self.publish_live_state_admitted();
                         let mut materialization_owner = materialization_owner;
@@ -9046,7 +9107,7 @@ where
                         | crate::db::ContinuationCommitOutcome::Duplicate => {
                             self.active_direct_turn = None;
                             self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = false;
+                            self.direct_turn_cancellation_initiated = None;
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
@@ -9115,7 +9176,7 @@ where
                                 ) {
                                     self.active_direct_turn = None;
                                     self.pending_direct_turn_terminal = None;
-                                    self.direct_turn_cancellation_initiated = false;
+                                    self.direct_turn_cancellation_initiated = None;
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
@@ -9190,7 +9251,7 @@ where
                         {
                             self.active_direct_turn = None;
                             self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = false;
+                            self.direct_turn_cancellation_initiated = None;
                         }
                         self.continuation_effect_disposition =
                             ContinuationEffectDisposition::AbortRemaining;
@@ -9479,7 +9540,7 @@ where
                                 }
                                 self.active_direct_turn = None;
                                 self.pending_direct_turn_terminal = None;
-                                self.direct_turn_cancellation_initiated = false;
+                                self.direct_turn_cancellation_initiated = None;
                                 self.settle_turn_span();
                             } else {
                                 self.storage
@@ -9521,7 +9582,7 @@ where
                             );
                         self.active_direct_turn = None;
                         self.pending_direct_turn_terminal = None;
-                        self.direct_turn_cancellation_initiated = false;
+                        self.direct_turn_cancellation_initiated = None;
                         if used_direct_turn_settlement {
                             self.settle_turn_span();
                         }
@@ -9535,7 +9596,7 @@ where
                         {
                             self.active_direct_turn = None;
                             self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = false;
+                            self.direct_turn_cancellation_initiated = None;
                         }
                         let persisted = self
                             .storage
@@ -10322,6 +10383,7 @@ where
                 "Suppressing stale restart baton after durable ownership changed"
             );
             self.active_direct_turn = None;
+            self.direct_turn_cancellation_initiated = None;
             let committed = self
                 .storage
                 .get_state_snapshot(&self.context.conversation_id)
@@ -27210,7 +27272,7 @@ mod steer_drain_detector_tests {
                 SseBroadcaster::new(128, 1),
             );
             runtime.active_direct_turn = Some(Box::new(turn));
-            runtime.direct_turn_cancellation_initiated = true;
+            runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
             runtime.state_updated_at = original_at;
             let trigger = if reject_acceptance {
                 "CREATE TRIGGER reject_terminal_step BEFORE UPDATE OF parent_accepted_at_unix_micros ON sub_agent_runs BEGIN SELECT RAISE(ABORT, 'known acceptance rollback'); END"
@@ -27306,7 +27368,7 @@ mod steer_drain_detector_tests {
         };
         storage.set_active_direct_turn(Some(turn.clone()));
         runtime.active_direct_turn = Some(Box::new(turn));
-        runtime.direct_turn_cancellation_initiated = true;
+        runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
         runtime.state_updated_at = chrono::DateTime::from_timestamp(1, 0).unwrap();
         storage.set_settle_active_direct_turn_failures(1);
         runtime
@@ -27363,7 +27425,7 @@ mod steer_drain_detector_tests {
                 };
                 storage.set_active_direct_turn(Some(turn.clone()));
                 runtime.active_direct_turn = Some(Box::new(turn));
-                runtime.direct_turn_cancellation_initiated = true;
+                runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
                 let (watch_tx, watch_rx) = watch::channel(runtime.state.clone());
                 runtime = runtime.with_state_watcher(watch_tx);
                 if queued {
@@ -27468,7 +27530,7 @@ mod steer_drain_detector_tests {
                 };
                 storage.set_active_direct_turn(Some(turn.clone()));
                 runtime.active_direct_turn = Some(Box::new(turn));
-                runtime.direct_turn_cancellation_initiated = true;
+                runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
                 if queued {
                     let entry = mk_entry("terminal-followup-steer", "queued next turn");
                     runtime.steering_queue = vec![entry.clone()];
@@ -27638,6 +27700,64 @@ mod steer_drain_detector_tests {
     }
 
     #[allow(clippy::type_complexity)]
+    #[test]
+    fn cancellation_classification_requires_exact_authority_and_keeps_the_first_source() {
+        use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal};
+        use crate::state_machine::event::CancelCause;
+        use phoenix_workflow::{CancellationSource, TurnAuthorityId};
+
+        let requesting = ConvState::LlmRequesting { attempt: 1 };
+        let (mut runtime, _) =
+            build_runtime_with_state_and_queue("exact-stop", requesting.clone(), vec![]);
+        let turn_id = TurnAuthorityId(914);
+        let stop = |generation| Event::UserCancel {
+            reason: None,
+            cause: CancelCause::OwnerStop {
+                turn_id: turn_id.0,
+                generation,
+                authenticated: true,
+            },
+        };
+        let cap = Event::UserCancel {
+            reason: None,
+            cause: CancelCause::RuntimeToolCycleCap,
+        };
+        for (event, expected) in [
+            (stop(3), ActiveDirectTurnTerminal::Cancelled),
+            (
+                stop(4),
+                ActiveDirectTurnTerminal::CancelledWithSource {
+                    source: CancellationSource::OwnerAuthenticatedStop,
+                },
+            ),
+            (
+                cap.clone(),
+                ActiveDirectTurnTerminal::CancelledWithSource {
+                    source: CancellationSource::RuntimeToolCycleCap,
+                },
+            ),
+        ] {
+            runtime.active_direct_turn = Some(Box::new(ActiveDirectTurn {
+                turn_id,
+                generation: 4,
+            }));
+            runtime.direct_turn_cancellation_initiated = None;
+            assert!(runtime.pending_direct_turn_terminal.is_none());
+            runtime.classify_active_direct_turn_terminal(&event, &ConvState::Idle);
+            assert_eq!(
+                runtime.pending_direct_turn_terminal.as_deref(),
+                Some(&expected)
+            );
+            runtime.state = ConvState::Idle;
+            runtime.classify_active_direct_turn_terminal(&cap, &ConvState::Idle);
+            assert_eq!(
+                runtime.pending_direct_turn_terminal.take().as_deref(),
+                Some(&expected)
+            );
+            runtime.state = requesting.clone();
+        }
+    }
+
     fn build_runtime_with_state_and_queue(
         conv_id: &str,
         initial_state: ConvState,

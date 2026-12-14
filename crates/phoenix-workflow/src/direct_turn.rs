@@ -133,11 +133,52 @@ pub enum AcceptedDisposition {
     Steering,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CancellationSource {
+    OwnerAuthenticatedStop,
+    OwnerChannelStop,
+    RuntimeToolCycleCap,
+}
+
+impl CancellationSource {
+    #[must_use]
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::OwnerAuthenticatedStop => "owner_authenticated_stop",
+            Self::OwnerChannelStop => "owner_channel_stop",
+            Self::RuntimeToolCycleCap => "runtime_tool_cycle_cap",
+        }
+    }
+
+    #[must_use]
+    pub fn from_code(code: &str) -> Option<Self> {
+        [
+            Self::OwnerAuthenticatedStop,
+            Self::OwnerChannelStop,
+            Self::RuntimeToolCycleCap,
+        ]
+        .into_iter()
+        .find(|source| source.code() == code)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TurnTerminal {
     Completed,
     Cancelled,
+    CancelledWithSource { source: CancellationSource },
     Failed { reason: String },
+}
+
+impl TurnTerminal {
+    #[must_use]
+    pub const fn cancellation_source(&self) -> Option<CancellationSource> {
+        match self {
+            Self::CancelledWithSource { source } => Some(*source),
+            Self::Completed | Self::Cancelled | Self::Failed { .. } => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -213,6 +254,11 @@ pub enum TurnCommand {
     Cancel {
         turn_id: TurnAuthorityId,
         expected_generation: u64,
+    },
+    CancelWithSource {
+        turn_id: TurnAuthorityId,
+        expected_generation: u64,
+        source: CancellationSource,
     },
     Fail {
         turn_id: TurnAuthorityId,
@@ -380,6 +426,15 @@ impl DurableTurnModel {
                 turn_id,
                 expected_generation,
             } => self.terminate(turn_id, expected_generation, TurnTerminal::Cancelled),
+            TurnCommand::CancelWithSource {
+                turn_id,
+                expected_generation,
+                source,
+            } => self.terminate(
+                turn_id,
+                expected_generation,
+                TurnTerminal::CancelledWithSource { source },
+            ),
             TurnCommand::Fail {
                 turn_id,
                 expected_generation,
@@ -625,12 +680,20 @@ impl DurableTurnModel {
         } = &turn.lifecycle
         {
             if turn.generation == expected_generation.saturating_add(1) {
-                if stored == &terminal {
+                let exact_replay = stored == &terminal;
+                let unsourced_cancellation_retry = matches!(
+                    (&terminal, stored),
+                    (
+                        TurnTerminal::Cancelled,
+                        TurnTerminal::CancelledWithSource { .. }
+                    )
+                );
+                if exact_replay || unsourced_cancellation_retry {
                     return Ok(TurnStep {
                         outcome: TurnOutcome::TerminalReplay {
                             turn_id,
                             generation: turn.generation,
-                            terminal,
+                            terminal: stored.clone(),
                             disposition: *disposition,
                         },
                         owed_effects: Vec::new(),

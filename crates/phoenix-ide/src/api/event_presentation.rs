@@ -222,7 +222,9 @@ impl From<WatchEventPresentation> for EventPresentationPayload {
                 WatchOutcome::Completed => EventOutcome::TurnFinished,
                 WatchOutcome::Failed { reason } => EventOutcome::Failed { reason },
                 WatchOutcome::CleanupFailed { reason } => EventOutcome::CleanupFailed { reason },
-                WatchOutcome::Cancelled => EventOutcome::Cancelled,
+                WatchOutcome::Cancelled | WatchOutcome::CancelledWithSource { .. } => {
+                    EventOutcome::Cancelled
+                }
                 WatchOutcome::AwaitingUserResponse => EventOutcome::AwaitingUserResponse,
                 WatchOutcome::AwaitingTaskApproval => EventOutcome::AwaitingTaskApproval,
                 WatchOutcome::GoalChanged => EventOutcome::GoalChanged,

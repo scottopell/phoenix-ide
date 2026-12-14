@@ -841,7 +841,7 @@ impl WorkflowRepository {
         }
         let updated = sqlx::query(
             "UPDATE durable_turns
-             SET generation = ?2, terminal_kind = NULL, terminal_reason = NULL,
+             SET generation = ?2, terminal_kind = NULL, terminal_reason = NULL, cancellation_source = NULL,
                  owns_conversation = 1
              WHERE turn_id = ?1 AND generation = ?3 AND terminal_kind IS NOT NULL
                AND disposition = 'Runtime' AND canonical_message_id IS NULL
@@ -2295,7 +2295,7 @@ impl WorkflowRepository {
         conversation: &ConversationAuthority,
     ) -> DbResult<Option<DirectTurnTerminalObligation>> {
         let row = sqlx::query(
-            "SELECT o.turn_id, o.expected_generation, o.terminal_kind, o.terminal_reason,
+            "SELECT o.turn_id, o.expected_generation, o.terminal_kind, o.terminal_reason, o.cancellation_source,
                     o.target_state, o.target_state_updated_at_us, o.response_message_id
              FROM direct_turn_terminal_obligations AS o
              JOIN durable_turns AS t ON t.turn_id = o.turn_id
@@ -2390,7 +2390,7 @@ impl WorkflowRepository {
                 .fetch_one(&mut *tx)
                 .await?;
         let row = sqlx::query(
-            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason,
+            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason, cancellation_source,
                     target_state, target_state_updated_at_us, response_message_id
              FROM direct_turn_terminal_obligations WHERE turn_id = ?1",
         )
@@ -2401,7 +2401,7 @@ impl WorkflowRepository {
             .map(|row| parse_terminal_obligation_row(&row))
             .transpose()?;
         let settled_row = sqlx::query(
-            "SELECT t.generation, t.terminal_kind, t.terminal_reason, t.owns_conversation,
+            "SELECT t.generation, t.terminal_kind, t.terminal_reason, t.cancellation_source, t.owns_conversation,
                     c.state, c.state_updated_at, c.transcript_generation
              FROM durable_turns AS t
              JOIN conversations AS c ON c.id = t.conversation_id
@@ -2443,6 +2443,9 @@ impl WorkflowRepository {
         let settled_terminal = terminal_from_sql(
             settled_terminal_kind.as_deref(),
             settled_row.try_get("terminal_reason")?,
+            settled_row
+                .try_get::<Option<String>, _>("cancellation_source")?
+                .as_deref(),
         )?;
         let settled_state_json: String = settled_row.try_get("state")?;
         let settled_state = serde_json::from_str(&settled_state_json).map_err(|error| {
@@ -2499,7 +2502,7 @@ impl WorkflowRepository {
     ) -> DbResult<TerminalProjectionProbe> {
         let mut tx = self.pool.begin().await?;
         let row = sqlx::query(
-            "SELECT t.generation, t.disposition, t.terminal_kind, t.terminal_reason,
+            "SELECT t.generation, t.disposition, t.terminal_kind, t.terminal_reason, t.cancellation_source,
                     t.owns_conversation, t.conversation_id,
                     c.state, c.state_updated_at,
                     EXISTS(
@@ -2526,6 +2529,8 @@ impl WorkflowRepository {
             row.try_get::<Option<String>, _>("terminal_kind")?
                 .as_deref(),
             row.try_get("terminal_reason")?,
+            row.try_get::<Option<String>, _>("cancellation_source")?
+                .as_deref(),
         )?;
         if generation == expected.expected_generation
             && disposition == "Runtime"
@@ -2790,13 +2795,18 @@ impl WorkflowRepository {
         let updated = sqlx::query(
             "UPDATE durable_turns
              SET generation = generation + 1, terminal_kind = ?3,
-                 terminal_reason = ?4, owns_conversation = 0
+                 terminal_reason = ?4, cancellation_source = ?5, owns_conversation = 0
              WHERE turn_id = ?1 AND generation = ?2 AND terminal_kind IS NULL",
         )
         .bind(to_i64(turn_id.0, "turn_id")?)
         .bind(to_i64(expected_generation, "generation")?)
         .bind(terminal_kind)
         .bind(reason)
+        .bind(
+            terminal
+                .cancellation_source()
+                .map(phoenix_workflow::CancellationSource::code),
+        )
         .execute(&mut *tx.tx)
         .await?;
         if updated.rows_affected() != 1 {
@@ -2844,6 +2854,7 @@ impl WorkflowRepository {
                 Some(ConvState::ContextExhausted { .. })
             ),
             ending_response,
+            terminal.cancellation_source(),
         )
         .await?;
         sqlx::query("DELETE FROM direct_turn_terminal_obligations WHERE turn_id = ?1")
@@ -3156,8 +3167,8 @@ async fn persist_terminal_obligation_tx(
     let updated = sqlx::query(
         "INSERT INTO direct_turn_terminal_obligations
          (turn_id, expected_generation, terminal_kind, terminal_reason, target_state,
-          target_state_updated_at_us, response_message_id)
-         SELECT turn_id, generation, ?3, ?4, ?5, ?6, ?7
+          target_state_updated_at_us, response_message_id, cancellation_source)
+         SELECT turn_id, generation, ?3, ?4, ?5, ?6, ?7, ?8
          FROM durable_turns
          WHERE turn_id = ?1 AND generation = ?2 AND terminal_kind IS NULL
            AND owns_conversation = 1
@@ -3170,11 +3181,17 @@ async fn persist_terminal_obligation_tx(
     .bind(target_state)
     .bind(input.projection.state_updated_at.timestamp_micros())
     .bind(&input.response_message_id)
+    .bind(
+        input
+            .terminal
+            .cancellation_source()
+            .map(phoenix_workflow::CancellationSource::code),
+    )
     .execute(&mut **tx)
     .await?;
     if updated.rows_affected() != 1 {
         let row = sqlx::query(
-            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason,
+            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason, cancellation_source,
                     target_state, target_state_updated_at_us, response_message_id
              FROM direct_turn_terminal_obligations WHERE turn_id = ?1",
         )
@@ -3224,11 +3241,12 @@ fn projections_match(
 fn terminal_from_sql(
     terminal_kind: Option<&str>,
     terminal_reason: Option<String>,
+    cancellation_source: Option<&str>,
 ) -> DbResult<Option<TurnTerminal>> {
     match terminal_kind {
         None => Ok(None),
         Some("Completed") => Ok(Some(TurnTerminal::Completed)),
-        Some("Cancelled") => Ok(Some(TurnTerminal::Cancelled)),
+        Some("Cancelled") => Ok(Some(cancelled_from_sql(cancellation_source))),
         Some("Failed") => Ok(Some(TurnTerminal::Failed {
             reason: terminal_reason.ok_or_else(|| {
                 DbError::Serialization("failed terminal turn missing reason".to_string())
@@ -3319,20 +3337,27 @@ async fn has_execution_occurrence_for_turn_tx(
     .map_err(Into::into)
 }
 
+fn cancelled_from_sql(code: Option<&str>) -> TurnTerminal {
+    code.and_then(phoenix_workflow::CancellationSource::from_code)
+        .map_or(TurnTerminal::Cancelled, |source| {
+            TurnTerminal::CancelledWithSource { source }
+        })
+}
+
 async fn persisted_turn_terminal_tx(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     command: &TurnCommand,
 ) -> DbResult<TurnTerminal> {
     let (turn_id, _, _) = terminal_command_parts(command)?;
-    let (kind, reason): (String, Option<String>) = sqlx::query_as(
-        "SELECT terminal_kind, terminal_reason FROM durable_turns WHERE turn_id = ?1",
+    let (kind, reason, source): (String, Option<String>, Option<String>) = sqlx::query_as(
+        "SELECT terminal_kind, terminal_reason, cancellation_source FROM durable_turns WHERE turn_id = ?1",
     )
     .bind(to_i64(turn_id.0, "turn_id")?)
     .fetch_one(&mut **tx)
     .await?;
     match kind.as_str() {
         "Completed" => Ok(TurnTerminal::Completed),
-        "Cancelled" => Ok(TurnTerminal::Cancelled),
+        "Cancelled" => Ok(cancelled_from_sql(source.as_deref())),
         "Failed" => Ok(TurnTerminal::Failed {
             reason: reason.unwrap_or_else(|| "turn failed".to_string()),
         }),
@@ -3350,7 +3375,7 @@ async fn settle_captured_execution_occurrence_tx(
 ) -> DbResult<()> {
     let (terminal_kind, terminal_reason) = match terminal {
         TurnTerminal::Completed => ("Completed", None),
-        TurnTerminal::Cancelled => ("Cancelled", None),
+        TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. } => ("Cancelled", None),
         TurnTerminal::Failed { reason } => ("Failed", Some(reason.as_str())),
     };
     let source_kind =
@@ -3394,6 +3419,15 @@ fn terminal_command_parts(command: &TurnCommand) -> DbResult<(TurnAuthorityId, u
             turn_id,
             expected_generation,
         } => Ok((*turn_id, *expected_generation, TurnTerminal::Cancelled)),
+        TurnCommand::CancelWithSource {
+            turn_id,
+            expected_generation,
+            source,
+        } => Ok((
+            *turn_id,
+            *expected_generation,
+            TurnTerminal::CancelledWithSource { source: *source },
+        )),
         TurnCommand::Fail {
             turn_id,
             expected_generation,
@@ -3417,10 +3451,15 @@ fn parse_terminal_obligation_row(
     row: &sqlx::sqlite::SqliteRow,
 ) -> DbResult<DirectTurnTerminalObligation> {
     let terminal_kind: String = row.try_get("terminal_kind")?;
-    let terminal = terminal_from_sql(Some(&terminal_kind), row.try_get("terminal_reason")?)?
-        .ok_or_else(|| {
-            DbError::Serialization("terminal obligation is missing terminal kind".to_string())
-        })?;
+    let terminal = terminal_from_sql(
+        Some(&terminal_kind),
+        row.try_get("terminal_reason")?,
+        row.try_get::<Option<String>, _>("cancellation_source")?
+            .as_deref(),
+    )?
+    .ok_or_else(|| {
+        DbError::Serialization("terminal obligation is missing terminal kind".to_string())
+    })?;
     let target_state_json: String = row.try_get("target_state")?;
     let state = serde_json::from_str(&target_state_json).map_err(|error| {
         DbError::Serialization(format!("decode direct-turn terminal target state: {error}"))
@@ -4187,7 +4226,7 @@ fn row_to_turn_stub(
         other => {
             return Err(DbError::Serialization(format!(
                 "unknown disposition {other}"
-            )))
+            )));
         }
     };
     let terminal_kind = row.get::<Option<String>, _>("terminal_kind");
@@ -4220,7 +4259,10 @@ fn row_to_turn_stub(
                 ));
             }
             TurnLifecycle::Terminal {
-                terminal: TurnTerminal::Cancelled,
+                terminal: cancelled_from_sql(
+                    row.get::<Option<String>, _>("cancellation_source")
+                        .as_deref(),
+                ),
                 disposition,
             }
         }
@@ -4235,7 +4277,7 @@ fn row_to_turn_stub(
         Some(other) => {
             return Err(DbError::Serialization(format!(
                 "unknown terminal kind {other}"
-            )))
+            )));
         }
     };
     let expected_owns_conversation = matches!(
@@ -4321,7 +4363,7 @@ fn disposition_sql(disposition: AcceptedDisposition) -> &'static str {
 fn terminal_sql(terminal: &TurnTerminal) -> (&'static str, Option<&str>) {
     match terminal {
         TurnTerminal::Completed => ("Completed", None),
-        TurnTerminal::Cancelled => ("Cancelled", None),
+        TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. } => ("Cancelled", None),
         TurnTerminal::Failed { reason } => ("Failed", Some(reason.as_str())),
     }
 }
@@ -4329,7 +4371,9 @@ fn terminal_sql(terminal: &TurnTerminal) -> (&'static str, Option<&str>) {
 fn workflow_status_for_terminal(terminal: &TurnTerminal) -> WorkflowStatus {
     match terminal {
         TurnTerminal::Completed => WorkflowStatus::Completed,
-        TurnTerminal::Cancelled => WorkflowStatus::Cancelled,
+        TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. } => {
+            WorkflowStatus::Cancelled
+        }
         TurnTerminal::Failed { .. } => WorkflowStatus::Failed,
     }
 }
@@ -4337,7 +4381,9 @@ fn workflow_status_for_terminal(terminal: &TurnTerminal) -> WorkflowStatus {
 fn terminal_event_kind(terminal: &TurnTerminal) -> direct_turn_profile::DirectTurnTerminalKind {
     match terminal {
         TurnTerminal::Completed => direct_turn_profile::DirectTurnTerminalKind::Completed,
-        TurnTerminal::Cancelled => direct_turn_profile::DirectTurnTerminalKind::Cancelled,
+        TurnTerminal::Cancelled | TurnTerminal::CancelledWithSource { .. } => {
+            direct_turn_profile::DirectTurnTerminalKind::Cancelled
+        }
         TurnTerminal::Failed { reason } => direct_turn_profile::DirectTurnTerminalKind::Failed {
             reason: reason.clone(),
         },
@@ -4656,7 +4702,7 @@ mod tests {
         };
         assert!(repo.persist_terminal_obligation(&differing).await.is_err());
         let row = sqlx::query(
-            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason,
+            "SELECT turn_id, expected_generation, terminal_kind, terminal_reason, cancellation_source,
                     target_state, target_state_updated_at_us, response_message_id
              FROM direct_turn_terminal_obligations WHERE turn_id = ?1",
         )
@@ -7387,6 +7433,7 @@ mod tests {
                     reason,
                 },
                 TurnCommand::Accept { .. }
+                | TurnCommand::CancelWithSource { .. }
                 | TurnCommand::Materialize { .. }
                 | TurnCommand::Rearm { .. } => unreachable!(),
             };
@@ -7561,6 +7608,137 @@ mod tests {
             workflow_status_version_generation_transition_count(&repo, workflow_id).await,
             ("Failed".to_string(), 2, 1, 2)
         );
+    }
+
+    #[tokio::test]
+    async fn exact_cancellation_source_survives_reload_and_conflicting_requests() {
+        use phoenix_workflow::CancellationSource;
+        for terminal in [
+            TurnTerminal::CancelledWithSource {
+                source: CancellationSource::OwnerAuthenticatedStop,
+            },
+            TurnTerminal::CancelledWithSource {
+                source: CancellationSource::RuntimeToolCycleCap,
+            },
+            TurnTerminal::Cancelled,
+            TurnTerminal::Completed,
+        ] {
+            let db = Database::open_in_memory().await.unwrap();
+            let conv = db
+                .create_conversation("conv-a", "A", "/tmp", true, None, None)
+                .await
+                .unwrap();
+            db.watch_product_conversation(&conv.product_conversation_id)
+                .await
+                .unwrap();
+            let repo = db.workflow_repository();
+            let (turn_id, _) = created_turn(&repo, "source", 14).await;
+            let stale = repo
+                .terminate_authoritative_turn(TurnCommand::CancelWithSource {
+                    turn_id,
+                    expected_generation: 42,
+                    source: CancellationSource::OwnerChannelStop,
+                })
+                .await;
+            assert!(matches!(
+                stale,
+                Err(DbError::DirectTurnConflict(
+                    TurnConflict::StaleGeneration { .. }
+                ))
+            ));
+            assert!(db
+                .pending_coordinator_watch_events(16)
+                .await
+                .unwrap()
+                .is_empty());
+            let command = match &terminal {
+                TurnTerminal::CancelledWithSource { source } => TurnCommand::CancelWithSource {
+                    turn_id,
+                    expected_generation: 0,
+                    source: *source,
+                },
+                TurnTerminal::Cancelled => TurnCommand::Cancel {
+                    turn_id,
+                    expected_generation: 0,
+                },
+                TurnTerminal::Completed => TurnCommand::Complete {
+                    turn_id,
+                    expected_generation: 0,
+                },
+                TurnTerminal::Failed { .. } => unreachable!(),
+            };
+            let winning = repo
+                .terminate_authoritative_turn(command.clone())
+                .await
+                .unwrap();
+            assert!(
+                matches!(winning.outcome, TurnOutcome::Terminal { terminal: actual, .. } if actual == terminal)
+            );
+            let late = repo
+                .terminate_authoritative_turn(TurnCommand::Cancel {
+                    turn_id,
+                    expected_generation: 0,
+                })
+                .await;
+            match &terminal {
+                TurnTerminal::CancelledWithSource { source } => assert!(matches!(
+                    late.unwrap().outcome,
+                    TurnOutcome::TerminalReplay { terminal: TurnTerminal::CancelledWithSource { source: actual }, .. }
+                        if actual == *source
+                )),
+                TurnTerminal::Cancelled => assert!(matches!(
+                    late.unwrap().outcome,
+                    TurnOutcome::TerminalReplay {
+                        terminal: TurnTerminal::Cancelled,
+                        ..
+                    }
+                )),
+                TurnTerminal::Completed => assert!(matches!(
+                    late,
+                    Err(DbError::DirectTurnConflict(TurnConflict::AlreadyTerminal))
+                )),
+                TurnTerminal::Failed { .. } => unreachable!(),
+            }
+            if let TurnTerminal::CancelledWithSource { source } = &terminal {
+                let conflicting_source = match *source {
+                    CancellationSource::OwnerAuthenticatedStop => {
+                        CancellationSource::OwnerChannelStop
+                    }
+                    _ => CancellationSource::OwnerAuthenticatedStop,
+                };
+                let conflict = repo
+                    .terminate_authoritative_turn(TurnCommand::CancelWithSource {
+                        turn_id,
+                        expected_generation: 0,
+                        source: conflicting_source,
+                    })
+                    .await;
+                assert!(matches!(
+                    conflict,
+                    Err(DbError::DirectTurnConflict(TurnConflict::AlreadyTerminal))
+                ));
+            }
+            let replay = repo.terminate_authoritative_turn(command).await.unwrap();
+            assert!(
+                matches!(replay.outcome, TurnOutcome::TerminalReplay { terminal: actual, .. } if actual == terminal)
+            );
+            let events = db.pending_coordinator_watch_events(16).await.unwrap();
+            assert_eq!(events.len(), 1);
+            let expected = match terminal {
+                TurnTerminal::CancelledWithSource { source } => {
+                    crate::WatchOutcome::CancelledWithSource { source }
+                }
+                TurnTerminal::Cancelled => crate::WatchOutcome::Cancelled,
+                TurnTerminal::Completed => crate::WatchOutcome::Completed,
+                TurnTerminal::Failed { .. } => unreachable!(),
+            };
+            assert_eq!(events[0].outcome, expected);
+            let loaded = db
+                .coordinator_watch_event_presentations(&[events[0].event_id.clone()])
+                .await
+                .unwrap();
+            assert_eq!(loaded[&events[0].event_id].outcome, expected);
+        }
     }
 
     #[tokio::test]

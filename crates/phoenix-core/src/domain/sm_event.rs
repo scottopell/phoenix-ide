@@ -863,6 +863,22 @@ pub enum CancelCause {
     #[default]
     UserRequested,
     Timeout,
+    OwnerStop {
+        turn_id: u64,
+        generation: u64,
+        authenticated: bool,
+    },
+    RuntimeToolCycleCap,
+}
+
+impl CancelCause {
+    #[must_use]
+    pub const fn behavior(self) -> Self {
+        match self {
+            Self::OwnerStop { .. } | Self::RuntimeToolCycleCap => Self::UserRequested,
+            cause => cause,
+        }
+    }
 }
 
 /// Why a credential helper run left an `AwaitingRecovery` conversation failed.

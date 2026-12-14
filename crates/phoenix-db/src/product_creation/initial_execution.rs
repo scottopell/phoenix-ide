@@ -21,7 +21,8 @@ pub(crate) async fn record_initial_execution_receipt_tx(
 ) -> DbResult<()> {
     let (terminal_kind, reason) = match terminal {
         phoenix_workflow::TurnTerminal::Completed => ("Completed", None),
-        phoenix_workflow::TurnTerminal::Cancelled => ("Cancelled", None),
+        phoenix_workflow::TurnTerminal::Cancelled
+        | phoenix_workflow::TurnTerminal::CancelledWithSource { .. } => ("Cancelled", None),
         phoenix_workflow::TurnTerminal::Failed { reason } => ("Failed", Some(reason.as_str())),
     };
     sqlx::query(

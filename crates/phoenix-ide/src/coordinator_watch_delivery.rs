@@ -22,6 +22,13 @@ pub(crate) fn notification(event: &PendingWatchEvent) -> String {
         text.push_str(" Reason: ");
         text.push_str(reason);
     }
+    match &event.outcome {
+        phoenix_db::WatchOutcome::Cancelled => text.push_str(" Cancellation source: unknown."),
+        phoenix_db::WatchOutcome::CancelledWithSource { source } => {
+            let _ = write!(text, " Cancellation source: {}.", source.code());
+        }
+        _ => {}
+    }
     text
 }
 
@@ -171,6 +178,38 @@ mod tests {
     };
 
     use std::sync::Arc;
+
+    #[test]
+    fn terminal_notification_distinguishes_known_and_unknown_cancellation() {
+        use phoenix_db::WatchOutcome;
+        use phoenix_workflow::CancellationSource;
+
+        let mut event = PendingWatchEvent {
+            event_id: "stop-1".into(),
+            product_conversation_id:
+                phoenix_core::domain::product_conversation::ProductConversationId::parse(
+                    "product-1",
+                )
+                .unwrap(),
+            source_transcript_id: "worker-1".into(),
+            source_occurrence_kind: "direct_turn".into(),
+            source_occurrence_id: "42".into(),
+            source_generation: 3,
+            outcome: WatchOutcome::Cancelled,
+            occurred_at_us: 20,
+        };
+        let text = notification(&event);
+        assert!(text.contains("Source generation: 3. Outcome: cancelled."));
+        assert!(text.contains("Cancellation source: unknown."));
+        event.outcome = WatchOutcome::CancelledWithSource {
+            source: CancellationSource::OwnerAuthenticatedStop,
+        };
+        let text = notification(&event);
+        assert!(text.contains("Source generation: 3. Outcome: cancelled."));
+        assert!(text.contains("Cancellation source: owner_authenticated_stop."));
+        event.outcome = WatchOutcome::Completed;
+        assert!(!notification(&event).contains("Cancellation source:"));
+    }
 
     #[tokio::test]
     async fn plan_review_event_names_the_tools_and_never_carries_the_plan() {

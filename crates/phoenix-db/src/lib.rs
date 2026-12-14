@@ -12321,11 +12321,13 @@ impl Database {
                     Some(other) => {
                         return Err(DbError::Serialization(format!(
                             "Unexpected continuation cancellation cause {other}"
-                        )))
+                        )));
                     }
                 };
                 let (cause, error_kind, error) = match cancellation {
-                    Some(CancelCause::UserRequested) => (
+                    Some(CancelCause::UserRequested)
+                    | Some(CancelCause::OwnerStop { .. })
+                    | Some(CancelCause::RuntimeToolCycleCap) => (
                         SubAgentTerminalCause::Cancelled,
                         ErrorKind::Cancelled,
                         "Sub-agent cancelled",
@@ -13316,7 +13318,9 @@ impl Database {
                         phoenix_core::domain::sm_event::CancelCause::Timeout => {
                             ConvState::LlmRequesting { attempt: 1 }
                         }
-                        phoenix_core::domain::sm_event::CancelCause::UserRequested => {
+                        phoenix_core::domain::sm_event::CancelCause::UserRequested
+                        | phoenix_core::domain::sm_event::CancelCause::RuntimeToolCycleCap
+                        | phoenix_core::domain::sm_event::CancelCause::OwnerStop { .. } => {
                             ConvState::Idle
                         }
                     },
@@ -16962,7 +16966,8 @@ pub(crate) async fn record_initial_execution_outcome_with_response_tx(
             }
             let (kind, reason) = match &terminal {
                 phoenix_workflow::TurnTerminal::Completed => ("Completed", None),
-                phoenix_workflow::TurnTerminal::Cancelled => ("Cancelled", None),
+                phoenix_workflow::TurnTerminal::Cancelled
+                | phoenix_workflow::TurnTerminal::CancelledWithSource { .. } => ("Cancelled", None),
                 phoenix_workflow::TurnTerminal::Failed { reason } => {
                     ("Failed", Some(reason.as_str()))
                 }
