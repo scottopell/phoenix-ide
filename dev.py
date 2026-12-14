@@ -905,18 +905,18 @@ LAUNCHD_DEPLOY_HELPER_PREFIX = "com.phoenix-ide.deploy"
 LAUNCHD_RESTART_DIR = Path.home() / ".phoenix-ide" / "restart"
 LAUNCHD_RESTART_TRANSACTIONS_DIR = LAUNCHD_RESTART_DIR / "transactions"
 LAUNCHD_RESTART_ACTIVE_PATH = LAUNCHD_RESTART_DIR / "active"
-LAUNCHD_RESTART_HELPER_PREFIX = "com.phoenix-ide.restart"
-LAUNCHD_RESTART_HELPER_SOURCE = ROOT / "scripts" / "launchd_restart_helper.py"
 # How long launchd or systemd lets Phoenix exit after a stop request before killing it.
 # Shutdown drains for up to 30 s, then stops child process trees and browsers.
 SERVICE_STOP_TIMEOUT_SECS = 45
 # Helpers wait longer than the service manager, or a slow clean stop reads as a failure.
 LAUNCHD_TRANSITION_TIMEOUT_SECS = 60.0
 LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS = 60.0
+LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS = 120
 LAUNCHD_HEALTH_TIMEOUT_SECS = 120.0
 LAUNCHD_STALE_HANDOFF_ALLOWANCE_SECS = 30.0
 LAUNCHD_HANDOFF_PROTOCOL_VERSION = 4
-LAUNCHD_RESTART_HANDOFF_PROTOCOL_VERSION = 2
+# Schema of the JSON the installed binary prints for `launchd restart --json`.
+LAUNCHD_RESTART_OUTPUT_SCHEMA_VERSION = 1
 NEWSYSLOG_CONF_PATH = Path("/etc/newsyslog.d") / f"{LAUNCHD_LABEL}.conf"
 
 # Dev ports are assigned deterministically from the worktree path hash. Keep
@@ -11435,43 +11435,6 @@ class RuntimeIdentity:
 
 
 @dataclasses.dataclass(frozen=True)
-class ValidatedLaunchdArtifact:
-    path: Path
-    sha256: str
-
-    def is_unchanged(self) -> bool:
-        try:
-            return self.path.is_file() and _file_sha256(self.path) == self.sha256
-        except OSError:
-            return False
-
-
-@dataclasses.dataclass(frozen=True)
-class InstalledLaunchdRuntime:
-    binary: ValidatedLaunchdArtifact
-    plist: ValidatedLaunchdArtifact
-    deployed_sha: ValidatedLaunchdArtifact
-    identity: RuntimeIdentity
-    pid: int
-    health_url: str
-    health_insecure_tls: bool
-
-
-def _require_installed_launchd_artifacts_unchanged(
-    installed: InstalledLaunchdRuntime,
-) -> None:
-    for description, artifact in (
-        ("binary", installed.binary),
-        ("plist", installed.plist),
-        ("deployed SHA", installed.deployed_sha),
-    ):
-        if not artifact.is_unchanged():
-            raise SystemExit(
-                f"installed launchd {description} changed during restart preparation"
-            )
-
-
-@dataclasses.dataclass(frozen=True)
 class LoadedLaunchdJob:
     state: str
     pid: int | None
@@ -11500,10 +11463,6 @@ class ConcurrentLaunchdOperation(SystemExit):
 
 
 class ActiveLaunchdRestart(ConcurrentLaunchdOperation):
-    pass
-
-
-class LaunchdClaimAcquisitionFailed(SystemExit):
     pass
 
 
@@ -11756,11 +11715,7 @@ def _launchd_env_from_plist(path: Path) -> dict[str, str]:
 
 
 
-def _current_prod_identity(
-    env: dict[str, str],
-    *,
-    require_socket_activated: bool = False,
-) -> RuntimeIdentity | None:
+def _current_prod_identity(env: dict[str, str]) -> RuntimeIdentity | None:
     import ssl
     import urllib.request
     try:
@@ -11768,8 +11723,6 @@ def _current_prod_identity(
         context = ssl._create_unverified_context() if insecure_tls else None
         with urllib.request.urlopen(url, timeout=2, context=context) as response:
             value = json.load(response)
-        if require_socket_activated and value.get("socket_activated") is not True:
-            return None
         identity = RuntimeIdentity(version=str(value["version"]), git_sha=str(value["git_sha"]))
         return identity if identity.is_exact() else None
     except Exception:
@@ -11826,143 +11779,6 @@ def _inspect_launchd_job() -> LaunchdJobInspection:
         program_path=program_path,
         socket_services=tuple(socket_services),
     )
-
-
-def _same_file(first: str | None, second: Path) -> bool:
-    if first is None:
-        return False
-    try:
-        return Path(first).samefile(second)
-    except OSError:
-        return False
-
-
-def _installed_launchd_runtime_for_restart() -> InstalledLaunchdRuntime:
-    binary = LAUNCHD_INSTALL_DIR / "phoenix-ide"
-    if not binary.is_file() or not LAUNCHD_PLIST_PATH.is_file():
-        raise SystemExit(
-            "no complete launchd production installation to restart; "
-            "run './dev.py prod deploy' first"
-        )
-    binary_artifact = ValidatedLaunchdArtifact(binary, _file_sha256(binary))
-    plist_artifact = ValidatedLaunchdArtifact(
-        LAUNCHD_PLIST_PATH,
-        _file_sha256(LAUNCHD_PLIST_PATH),
-    )
-    try:
-        with LAUNCHD_PLIST_PATH.open("rb") as stream:
-            plist = plistlib.load(stream)
-    except (OSError, plistlib.InvalidFileException, ValueError) as exc:
-        raise SystemExit(
-            "installed launchd plist is unreadable; run './dev.py prod deploy' first"
-        ) from exc
-
-    if plist.get("Label") != LAUNCHD_LABEL:
-        raise SystemExit("installed launchd plist has the wrong service label")
-    if plist.get("ProgramArguments") != [str(binary)]:
-        raise SystemExit("installed launchd plist does not target the installed Phoenix binary")
-    if plist.get("KeepAlive") is not True:
-        raise SystemExit(
-            "installed launchd service is not restartable in place; "
-            "run './dev.py prod deploy' first"
-        )
-    try:
-        listener = plist["Sockets"]["Listeners"]
-        socket_port = str(listener["SockServiceName"])
-    except (KeyError, TypeError) as exc:
-        raise SystemExit(
-            "installed launchd service is not socket-activated; "
-            "run './dev.py prod deploy' first"
-        ) from exc
-    if not isinstance(listener, dict) or listener.get("SockType") != "stream":
-        raise SystemExit(
-            "installed launchd service is not socket-activated with a stream listener; "
-            "run './dev.py prod deploy' first"
-        )
-
-    inspection = _inspect_launchd_job()
-    if isinstance(inspection, LaunchdJobInspectionFailed):
-        raise SystemExit(
-            f"could not inspect launchd production (exit {inspection.exit_code}): "
-            f"{inspection.detail}"
-        )
-    if isinstance(inspection, LaunchdJobNotLoaded):
-        raise SystemExit(
-            "launchd production is not loaded; run './dev.py prod deploy' first"
-        )
-    if inspection.state not in {"running", "active"} or inspection.pid is None:
-        raise SystemExit(
-            f"launchd production is not running (state={inspection.state}, "
-            f"pid={inspection.pid}); "
-            "run './dev.py prod deploy' first"
-        )
-    if inspection.keep_alive is not True:
-        raise SystemExit(
-            "loaded launchd service does not report KeepAlive; "
-            "run './dev.py prod deploy' to reload its installed configuration"
-        )
-    if (
-        not _same_file(inspection.plist_path, LAUNCHD_PLIST_PATH)
-        or not _same_file(inspection.program_path, binary)
-        or inspection.socket_services != (socket_port,)
-    ):
-        raise SystemExit(
-            "loaded launchd program or listener does not match the installed plist; "
-            "run './dev.py prod deploy' to reload its installed configuration"
-        )
-
-    env = {
-        str(key): str(value)
-        for key, value in plist.get("EnvironmentVariables", {}).items()
-    }
-    env["PHOENIX_PORT"] = socket_port
-    identity = _current_prod_identity(env, require_socket_activated=True)
-    if identity is None:
-        raise SystemExit(
-            "installed launchd runtime has no exact socket-activated /api/version identity; "
-            "refusing an unverifiable restart"
-        )
-    binary_identity = RuntimeIdentity.from_value(_binary_identity(binary))
-    if binary_identity != identity:
-        raise SystemExit(
-            "installed binary identity does not match the running launchd runtime; "
-            "refusing restart"
-        )
-    if not PROD_SHA_PATH.is_file():
-        raise SystemExit(
-            "installed launchd runtime has no recorded source commit; "
-            "run './dev.py prod deploy' first"
-        )
-    deployed_sha_artifact = ValidatedLaunchdArtifact(
-        PROD_SHA_PATH,
-        _file_sha256(PROD_SHA_PATH),
-    )
-    source_commit = PROD_SHA_PATH.read_text().strip()
-    if re.fullmatch(r"[0-9a-f]{40}", source_commit) is None:
-        raise SystemExit(
-            "installed launchd runtime has a malformed source commit; "
-            "run './dev.py prod deploy' first"
-        )
-    if re.fullmatch(r"[0-9a-f]{40}", identity.git_sha) is None or identity.git_sha != source_commit:
-        raise SystemExit(
-            "installed launchd runtime identity does not exactly match its recorded source commit; "
-            "run './dev.py prod deploy' first"
-        )
-    health_url, health_insecure_tls = _launchd_health_probe(env)
-    installed = InstalledLaunchdRuntime(
-        binary=binary_artifact,
-        plist=plist_artifact,
-        deployed_sha=deployed_sha_artifact,
-        identity=identity,
-        pid=inspection.pid,
-        health_url=health_url,
-        health_insecure_tls=health_insecure_tls,
-    )
-    _require_installed_launchd_artifacts_unchanged(installed)
-    return installed
-
-
-
 
 
 def _linux_musl_target() -> str:
@@ -12251,10 +12067,6 @@ def _restart_claim_owner() -> str | None:
     return _claim_owner(LAUNCHD_RESTART_ACTIVE_PATH)
 
 
-def _restart_transaction_status_path(transaction_id: str) -> Path:
-    return LAUNCHD_RESTART_TRANSACTIONS_DIR / transaction_id / "status.json"
-
-
 def _release_launchd_deploy_claim_unlocked(transaction_id: str) -> bool:
     if _deploy_claim_owner() != transaction_id:
         return False
@@ -12269,22 +12081,6 @@ def _release_launchd_deploy_claim_unlocked(transaction_id: str) -> bool:
 def _release_launchd_deploy_claim(transaction_id: str) -> bool:
     with _launchd_claim_lock():
         return _release_launchd_deploy_claim_unlocked(transaction_id)
-
-
-def _release_launchd_restart_claim_unlocked(transaction_id: str) -> bool:
-    if _restart_claim_owner() != transaction_id:
-        return False
-    try:
-        LAUNCHD_RESTART_ACTIVE_PATH.unlink()
-        _fsync_directory(LAUNCHD_RESTART_ACTIVE_PATH.parent)
-        return True
-    except FileNotFoundError:
-        return False
-
-
-def _release_launchd_restart_claim(transaction_id: str) -> bool:
-    with _launchd_claim_lock():
-        return _release_launchd_restart_claim_unlocked(transaction_id)
 
 
 def _claim_launchd_deploy(transaction_id: str, *, initial_status: dict | None = None) -> None:
@@ -12311,51 +12107,6 @@ def _claim_launchd_deploy(transaction_id: str, *, initial_status: dict | None = 
             stream.flush()
             os.fsync(stream.fileno())
         _fsync_directory(LAUNCHD_DEPLOY_ACTIVE_PATH.parent)
-
-
-def _claim_launchd_restart(transaction_id: str) -> None:
-    claim_fd: int | None = None
-    try:
-        LAUNCHD_RESTART_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
-        LAUNCHD_RESTART_DIR.chmod(0o700)
-        with _launchd_claim_lock():
-            deploy_owner = _deploy_claim_owner()
-            if deploy_owner is not None or LAUNCHD_DEPLOY_ACTIVE_PATH.exists():
-                raise ConcurrentLaunchdOperation(
-                    f"another launchd deployment ({deploy_owner or 'unknown'}) is active or needs recovery. "
-                    "Run './dev.py prod status'; remove the deploy marker only after confirming no helper is running."
-                )
-
-            owner = _restart_claim_owner()
-            if owner is not None or LAUNCHD_RESTART_ACTIVE_PATH.exists():
-                raise ConcurrentLaunchdOperation(
-                    f"another launchd restart ({owner or 'unknown'}) is active or needs recovery. "
-                    "Run './dev.py prod status'; remove the restart marker only after confirming no helper is running."
-                )
-            try:
-                claim_fd = os.open(
-                    LAUNCHD_RESTART_ACTIVE_PATH,
-                    os.O_WRONLY | os.O_CREAT | os.O_EXCL,
-                    0o600,
-                )
-            except FileExistsError as exc:
-                raise ConcurrentLaunchdOperation(
-                    "another launchd restart (unknown) acquired the claim concurrently. "
-                    "Run './dev.py prod status'; remove the restart marker only after confirming no helper is running."
-                ) from exc
-            with os.fdopen(claim_fd, "w") as stream:
-                stream.write(transaction_id + "\n")
-                stream.flush()
-                os.fsync(stream.fileno())
-            _fsync_directory(LAUNCHD_RESTART_ACTIVE_PATH.parent)
-    except (ConcurrentLaunchdOperation, LaunchdClaimAcquisitionFailed):
-        raise
-    except OSError as exc:
-        if claim_fd is not None:
-            raise
-        raise LaunchdClaimAcquisitionFailed(
-            f"could not acquire the launchd operation claim: {exc}"
-        ) from exc
 
 
 def _fsync_directory(path: Path) -> None:
@@ -12463,25 +12214,6 @@ def _helper_plist(
         "Label": label,
         "ProgramArguments": [
             str(python_executable), str(helper), "activate", "--manifest", str(manifest),
-            "--helper-label", label, "--uid", str(os.getuid()),
-        ],
-        "RunAtLoad": True,
-        "StandardOutPath": str(log_path),
-        "StandardErrorPath": str(log_path),
-    }, fmt=plistlib.FMT_XML)
-
-
-def _restart_helper_plist(
-    label: str,
-    helper: Path,
-    manifest: Path,
-    log_path: Path,
-    python_executable: Path,
-) -> bytes:
-    return plistlib.dumps({
-        "Label": label,
-        "ProgramArguments": [
-            str(python_executable), str(helper), "restart", "--manifest", str(manifest),
             "--helper-label", label, "--uid", str(os.getuid()),
         ],
         "RunAtLoad": True,
@@ -12672,225 +12404,54 @@ def launchd_prod_deploy(
     _report_launchd_handoff(transaction_id, prepared.identity)
 
 
-def _report_launchd_restart_handoff(
-    transaction_id: str,
-    identity: RuntimeIdentity,
-) -> None:
+def _installed_binary_launchd_command(*arguments: str) -> tuple[dict | None, str]:
+    """Run a `launchd` subcommand of the installed binary; return its JSON document and stderr."""
+    binary = LAUNCHD_INSTALL_DIR / "phoenix-ide"
+    if not binary.is_file():
+        raise SystemExit(
+            "no complete launchd production installation to restart; "
+            "run './dev.py prod deploy' first"
+        )
+    result = subprocess.run(
+        [str(binary), "launchd", *arguments],
+        capture_output=True,
+        text=True,
+        stdin=subprocess.DEVNULL,
+        timeout=LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS,
+    )
+    try:
+        document = json.loads(result.stdout)
+    except json.JSONDecodeError:
+        return None, result.stderr.strip()
+    return document if isinstance(document, dict) else None, result.stderr.strip()
+
+
+def launchd_prod_restart() -> None:
+    """Hand a restart to the installed binary; it preserves every installed artifact."""
+    document, stderr = _installed_binary_launchd_command("restart", "--json")
+    if document is None or document.get("schema_version") != LAUNCHD_RESTART_OUTPUT_SCHEMA_VERSION:
+        detail = f": {stderr}" if stderr else ""
+        raise SystemExit(
+            "the installed Phoenix binary does not support 'launchd restart' "
+            f"(it predates native restart){detail}; run './dev.py prod deploy' to install one that does"
+        )
+    if document.get("ok") is not True:
+        error = document.get("error") or {}
+        message = error.get("message") or "restart failed before handoff"
+        if error.get("code") == "concurrent_operation":
+            raise ConcurrentLaunchdOperation(message)
+        raise SystemExit(f"restart was not handed off ({document.get('state')}): {message}")
+
+    expected = document.get("expected") or {}
     try:
         print("\n✓ Restart handed to an independent launchd helper")
-        print(f"  Transaction: {transaction_id}")
-        print(f"  Installed runtime: {identity.version} ({identity.git_sha})")
+        print(f"  Transaction: {document.get('transaction_id')}")
+        print(f"  Installed runtime: {expected.get('version')} ({expected.get('git_sha')})")
         print("  Binary, configuration, deployed SHA, and listener remain installed in place.")
         print("  The Phoenix connection may close while the process is restarted.")
         print("  After reconnecting, run: ./dev.py prod status")
     except BrokenPipeError:
         pass
-
-
-def _prune_launchd_restart_transactions(current_transaction_id: str) -> None:
-    preserved = {current_transaction_id}
-    owner = _restart_claim_owner()
-    if owner is not None:
-        preserved.add(owner)
-    old_transactions = sorted(
-        (
-            path
-            for path in LAUNCHD_RESTART_TRANSACTIONS_DIR.iterdir()
-            if path.is_dir() and path.name not in preserved
-        ),
-        key=lambda path: path.stat().st_mtime,
-        reverse=True,
-    )
-    for old in old_transactions[5:]:
-        shutil.rmtree(old, ignore_errors=True)
-
-
-def launchd_prod_restart() -> None:
-    """Restart the installed LaunchAgent without replacing installed state."""
-    import uuid
-
-    transaction_id = (
-        f"{datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%SZ')}-"
-        f"{uuid.uuid4().hex[:8]}"
-    )
-    created_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-    staging = LAUNCHD_RESTART_TRANSACTIONS_DIR / transaction_id
-    status_path = _restart_transaction_status_path(transaction_id)
-    _mkdir_durable(staging, mode=0o700)
-    staging.chmod(0o700)
-    _write_json_atomic(status_path, {
-        "transaction_id": transaction_id,
-        "state": "preparing",
-        "source_kind": ProdSourceKind.INSTALLED_RESTART.value,
-        "expected_version": None,
-        "expected_git_sha": None,
-        "previous_pid": None,
-        "running_pid": None,
-        "created_at": created_at,
-        "updated_at": created_at,
-        "failure": None,
-    })
-    try:
-        _claim_launchd_restart(transaction_id)
-    except ConcurrentLaunchdOperation as exc:
-        _write_json_atomic(status_path, {
-            "transaction_id": transaction_id,
-            "state": "rejected_concurrent",
-            "source_kind": ProdSourceKind.INSTALLED_RESTART.value,
-            "expected_version": None,
-            "expected_git_sha": None,
-            "previous_pid": None,
-            "running_pid": None,
-            "created_at": created_at,
-            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "failure": str(exc),
-        })
-        raise
-    except LaunchdClaimAcquisitionFailed as exc:
-        _write_json_atomic(status_path, {
-            "transaction_id": transaction_id,
-            "state": "precondition_failed",
-            "source_kind": ProdSourceKind.INSTALLED_RESTART.value,
-            "expected_version": None,
-            "expected_git_sha": None,
-            "previous_pid": None,
-            "running_pid": None,
-            "created_at": created_at,
-            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "failure": str(exc),
-        })
-        raise
-
-    installed: InstalledLaunchdRuntime | None = None
-    bootstrap_attempted = False
-    bootstrap_rejected = False
-    try:
-        installed = _installed_launchd_runtime_for_restart()
-
-        _prune_launchd_restart_transactions(transaction_id)
-
-        helper = staging / "restart.py"
-        shutil.copy2(LAUNCHD_RESTART_HELPER_SOURCE, helper)
-        helper.chmod(0o700)
-        python_executable = Path(sys.executable).resolve()
-        protocol = subprocess.run(
-            [str(python_executable), str(helper), "--protocol-version"],
-            capture_output=True,
-            text=True,
-        )
-        if (
-            protocol.returncode != 0
-            or protocol.stdout.strip() != str(LAUNCHD_RESTART_HANDOFF_PROTOCOL_VERSION)
-        ):
-            raise SystemExit(
-                f"restart helper uses incompatible handoff protocol {protocol.stdout.strip()!r}; "
-                f"expected {LAUNCHD_RESTART_HANDOFF_PROTOCOL_VERSION}"
-            )
-        interpreter_check = subprocess.run(
-            [
-                str(python_executable),
-                "-c",
-                "import fcntl, hashlib, json, plistlib, ssl, urllib.request",
-            ],
-            capture_output=True,
-        )
-        if interpreter_check.returncode != 0:
-            raise SystemExit(
-                f"active Python interpreter cannot run the launchd restart helper: {python_executable}"
-            )
-
-        helper_label = f"{LAUNCHD_RESTART_HELPER_PREFIX}.{transaction_id}"
-        helper_log = LAUNCHD_RESTART_DIR / "restart.log"
-        helper_plist = staging / "helper.plist"
-        helper_plist.write_bytes(
-            _restart_helper_plist(
-                helper_label,
-                helper,
-                staging / "manifest.json",
-                helper_log,
-                python_executable,
-            )
-        )
-        helper_plist.chmod(0o600)
-        subprocess.run(
-            ["plutil", "-lint", str(helper_plist)],
-            check=True,
-            capture_output=True,
-        )
-
-        manifest = {
-            "manifest_version": LAUNCHD_RESTART_HANDOFF_PROTOCOL_VERSION,
-            "transaction_id": transaction_id,
-            "expected": installed.identity.as_dict(),
-            "previous_pid": installed.pid,
-            "binary_path": str(installed.binary.path),
-            "binary_sha256": installed.binary.sha256,
-            "plist_path": str(installed.plist.path),
-            "plist_sha256": installed.plist.sha256,
-            "socket_service": urlsplit(installed.health_url).port,
-            "deployed_sha_path": str(installed.deployed_sha.path),
-            "deployed_sha256": installed.deployed_sha.sha256,
-            "label": LAUNCHD_LABEL,
-            "helper_label": helper_label,
-            "uid": os.getuid(),
-            "health_url": installed.health_url,
-            "health_insecure_tls": installed.health_insecure_tls,
-            "active_path": str(LAUNCHD_RESTART_ACTIVE_PATH),
-            "status_path": str(status_path),
-            "lock_path": str(LAUNCHD_DEPLOY_LOCK_PATH),
-            "claim_lock_path": str(LAUNCHD_DEPLOY_CLAIM_LOCK_PATH),
-            "shutdown_timeout_secs": LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS,
-            "transition_timeout_secs": LAUNCHD_TRANSITION_TIMEOUT_SECS,
-            "health_timeout_secs": LAUNCHD_HEALTH_TIMEOUT_SECS,
-            "created_at": created_at,
-        }
-        _write_json_atomic(staging / "manifest.json", manifest)
-        (staging / "manifest.json").chmod(0o400)
-        helper.chmod(0o400)
-        _require_installed_launchd_artifacts_unchanged(installed)
-        _write_json_atomic(status_path, {
-            "transaction_id": transaction_id,
-            "state": "prepared",
-            "source_kind": ProdSourceKind.INSTALLED_RESTART.value,
-            "expected_version": installed.identity.version,
-            "expected_git_sha": installed.identity.git_sha,
-            "previous_pid": installed.pid,
-            "running_pid": None,
-            "created_at": created_at,
-            "updated_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
-            "failure": None,
-        })
-        bootstrap_attempted = True
-        result = subprocess.run(
-            ["launchctl", "bootstrap", f"gui/{os.getuid()}", str(helper_plist)],
-            capture_output=True,
-            text=True,
-        )
-        if result.returncode != 0:
-            bootstrap_rejected = True
-            detail = (result.stderr or result.stdout).strip()
-            suffix = f": {detail}" if detail else ""
-            raise SystemExit(f"could not hand restart to launchd{suffix}")
-    except BaseException as exc:
-        if bootstrap_attempted and not bootstrap_rejected:
-            raise
-        failed_at = datetime.datetime.now(datetime.timezone.utc).isoformat()
-        _write_json_atomic(status_path, {
-            "transaction_id": transaction_id,
-            "state": "precondition_failed",
-            "source_kind": ProdSourceKind.INSTALLED_RESTART.value,
-            "expected_version": installed.identity.version if installed else None,
-            "expected_git_sha": installed.identity.git_sha if installed else None,
-            "previous_pid": installed.pid if installed else None,
-            "running_pid": None,
-            "created_at": created_at,
-            "updated_at": failed_at,
-            "failure": f"{type(exc).__name__}: preparation failed before handoff",
-        })
-        _release_launchd_restart_claim(transaction_id)
-        raise
-
-    _report_launchd_restart_handoff(transaction_id, installed.identity)
 
 
 def _read_launchd_restart_statuses() -> list[dict]:

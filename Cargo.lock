@@ -3245,6 +3245,7 @@ dependencies = [
  "phoenix-browser",
  "phoenix-core",
  "phoenix-db",
+ "phoenix-launchd",
  "phoenix-llm",
  "phoenix-skills",
  "phoenix-state-machine",

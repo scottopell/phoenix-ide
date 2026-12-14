@@ -2,6 +2,8 @@
 //! signal layer, the clock, the runtime's `/api/version` and the installed
 //! executable's self-reports, over real files in a temporary directory.
 
+#![allow(clippy::pedantic)]
+
 use std::cell::{Cell, RefCell};
 use std::fs;
 use std::io;
@@ -86,15 +88,30 @@ impl World {
         fs::write(&target.binary_path, b"#!installed binary\n").unwrap();
         fs::write(&target.deployed_sha_path, format!("{}\n", sha('a'))).unwrap();
         let mut env = plist::Dictionary::new();
-        env.insert("PHOENIX_API_TOKEN".to_owned(), plist::Value::String(SECRET.to_owned()));
-        env.insert("PHOENIX_PORT".to_owned(), plist::Value::String("8031".to_owned()));
+        env.insert(
+            "PHOENIX_API_TOKEN".to_owned(),
+            plist::Value::String(SECRET.to_owned()),
+        );
+        env.insert(
+            "PHOENIX_PORT".to_owned(),
+            plist::Value::String("8031".to_owned()),
+        );
         let mut listener = plist::Dictionary::new();
-        listener.insert("SockServiceName".to_owned(), plist::Value::String("8031".to_owned()));
-        listener.insert("SockType".to_owned(), plist::Value::String("stream".to_owned()));
+        listener.insert(
+            "SockServiceName".to_owned(),
+            plist::Value::String("8031".to_owned()),
+        );
+        listener.insert(
+            "SockType".to_owned(),
+            plist::Value::String("stream".to_owned()),
+        );
         let mut sockets = plist::Dictionary::new();
         sockets.insert("Listeners".to_owned(), plist::Value::Dictionary(listener));
         let mut root = plist::Dictionary::new();
-        root.insert("Label".to_owned(), plist::Value::String(target.label.clone()));
+        root.insert(
+            "Label".to_owned(),
+            plist::Value::String(target.label.clone()),
+        );
         root.insert(
             "ProgramArguments".to_owned(),
             plist::Value::Array(vec![plist::Value::String(
@@ -102,7 +119,10 @@ impl World {
             )]),
         );
         root.insert("KeepAlive".to_owned(), plist::Value::Boolean(true));
-        root.insert("EnvironmentVariables".to_owned(), plist::Value::Dictionary(env));
+        root.insert(
+            "EnvironmentVariables".to_owned(),
+            plist::Value::Dictionary(env),
+        );
         root.insert("Sockets".to_owned(), plist::Value::Dictionary(sockets));
         plist::to_file_xml(&target.plist_path, &plist::Value::Dictionary(root)).unwrap();
         let job = JobSpec {
@@ -220,7 +240,8 @@ impl World {
         };
         fs::create_dir_all(self.target.restart_dir()).unwrap();
         fs::write(&manifest.active_path, "restart-tx\n").unwrap();
-        let mut status = RestartStatus::new(&transaction, &manifest.created_at, RestartState::Prepared);
+        let mut status =
+            RestartStatus::new(&transaction, &manifest.created_at, RestartState::Prepared);
         status.previous_pid = Some(100);
         write_status(&manifest.status_path, &status).unwrap();
         manifest
@@ -316,7 +337,11 @@ impl Clock for World {
 }
 
 impl IdentityProbe for World {
-    fn fetch(&self, endpoint: &HealthEndpoint, _timeout: Duration) -> std::result::Result<RuntimeReport, String> {
+    fn fetch(
+        &self,
+        endpoint: &HealthEndpoint,
+        _timeout: Duration,
+    ) -> std::result::Result<RuntimeReport, String> {
         self.fetched.borrow_mut().push(endpoint.url().to_owned());
         if let Some(hook) = self.on_fetch.borrow().as_ref() {
             hook(self);

@@ -94,3 +94,60 @@ pub fn same_file(first: &Path, second: &Path) -> bool {
         _ => false,
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod tests {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    #[test]
+    fn atomic_write_replaces_whole_files_with_the_requested_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("nested/deeper/value.json");
+        atomic_write(&path, b"one", 0o600).unwrap();
+        atomic_write(&path, b"two", 0o400).unwrap();
+        assert_eq!(fs::read(&path).unwrap(), b"two");
+        assert_eq!(
+            fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        assert_eq!(
+            fs::metadata(path.parent().unwrap())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        let leftovers: Vec<_> = fs::read_dir(path.parent().unwrap()).unwrap().collect();
+        assert_eq!(leftovers.len(), 1, "no temporary file remains");
+    }
+
+    #[test]
+    fn digests_are_lowercase_hex_sha256() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("empty");
+        fs::write(&path, b"").unwrap();
+        assert_eq!(
+            sha256_file(&path).unwrap().as_str(),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn same_file_follows_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a");
+        fs::write(&file, b"x").unwrap();
+        fs::hard_link(&file, dir.path().join("b")).unwrap();
+        std::os::unix::fs::symlink(&file, dir.path().join("c")).unwrap();
+        fs::write(dir.path().join("d"), b"x").unwrap();
+        assert!(same_file(&file, &dir.path().join("b")) && same_file(&file, &dir.path().join("c")));
+        assert!(
+            !same_file(&file, &dir.path().join("d"))
+                && !same_file(&file, &dir.path().join("missing"))
+        );
+    }
+}

@@ -158,6 +158,7 @@ impl IdentityProbe for HttpProbe {
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use super::*;
 
@@ -218,5 +219,51 @@ mod tests {
             HealthEndpoint::local(false, 8031).origin(),
             "http://localhost:8031"
         );
+    }
+
+    fn serve_once(body: &'static str) -> u16 {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0_u8; 1024];
+            let read = stream.read(&mut request).unwrap();
+            assert!(String::from_utf8_lossy(&request[..read]).starts_with("GET /api/version "));
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).unwrap();
+        });
+        port
+    }
+
+    #[test]
+    fn the_http_probe_reads_the_reported_identity() {
+        let port = serve_once(
+            r#"{"version":"1.2.3","git_sha":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","socket_activated":true,"extra":1}"#,
+        );
+        let endpoint =
+            HealthEndpoint::parse(&format!("http://127.0.0.1:{port}/api/version"), false, port)
+                .unwrap();
+        let report = HttpProbe.fetch(&endpoint, Duration::from_secs(5)).unwrap();
+        assert_eq!(report.socket_activated, Some(true));
+        assert_eq!(
+            exact_identity(&report).unwrap().git_sha.as_str(),
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+    }
+
+    #[test]
+    fn the_http_probe_reports_connection_failures() {
+        let port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+        let endpoint =
+            HealthEndpoint::parse(&format!("http://127.0.0.1:{port}/api/version"), false, port)
+                .unwrap();
+        assert!(HttpProbe.fetch(&endpoint, Duration::from_secs(2)).is_err());
     }
 }

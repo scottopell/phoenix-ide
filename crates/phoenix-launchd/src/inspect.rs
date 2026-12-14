@@ -238,3 +238,139 @@ fn inspect_runtime(report: &mut InspectReport, deps: &Deps<'_>, endpoint: &Healt
         }
     }
 }
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::*;
+    use crate::testing::{identity, report_for, World, SECRET};
+
+    fn resolver(xdg: Option<&Path>, home: &Path) -> Result<PathBuf, String> {
+        let root = xdg
+            .filter(|path| !path.as_os_str().is_empty())
+            .map_or_else(|| home.join(".config"), Path::to_path_buf);
+        if root.is_absolute() {
+            Ok(root.join("phoenix-ide/config.toml"))
+        } else {
+            Err("Phoenix config directory must be absolute".to_owned())
+        }
+    }
+
+    #[test]
+    fn a_healthy_installation_is_verified_without_emitting_environment_values() {
+        let world = World::installed();
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert!(report.ok, "{:?}", report.problems);
+        assert_eq!(report.label, world.target.label);
+        assert!(report.loaded);
+        assert_eq!(
+            (report.pid, report.keep_alive, report.socket_activated),
+            (Some(100), Some(true), Some(true))
+        );
+        assert_eq!(report.origin.as_deref(), Some("http://localhost:8031"));
+        assert_eq!(report.runtime, Some(identity()));
+        assert_eq!(
+            report.binary_path,
+            world.target.binary_path.to_str().unwrap()
+        );
+        assert!(!serde_json::to_string(&report).unwrap().contains(SECRET));
+        assert!(world.signals.borrow().is_empty() && world.bootstraps.borrow().is_empty());
+    }
+
+    #[test]
+    fn the_config_path_comes_from_the_launch_agents_own_environment() {
+        let world = World::installed();
+        let home = world.target.home.clone();
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert_eq!(
+            report.config_toml.unwrap().path,
+            home.join(".config/phoenix-ide/config.toml")
+                .to_str()
+                .unwrap()
+        );
+
+        world.set_plist_env(&[
+            ("HOME", "/Users/agent"),
+            ("XDG_CONFIG_HOME", "/Users/agent/xdg"),
+        ]);
+        let report = inspect(&world.target, &world.deps(), resolver);
+        let config = report.config_toml.unwrap();
+        assert_eq!(config.path, "/Users/agent/xdg/phoenix-ide/config.toml");
+        assert!(!config.exists);
+
+        world.set_plist_env(&[("XDG_CONFIG_HOME", "")]);
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert_eq!(
+            report.config_toml.unwrap().path,
+            "/Users/agent/.config/phoenix-ide/config.toml"
+        );
+
+        world.set_plist_env(&[("XDG_CONFIG_HOME", "relative/dir")]);
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert!(report.config_toml.is_none());
+        assert!(
+            !report.ok
+                && report
+                    .problems
+                    .iter()
+                    .any(|problem| problem.message.contains("absolute"))
+        );
+    }
+
+    #[test]
+    fn an_existing_config_file_is_reported_as_existing() {
+        let world = World::installed();
+        let path = world.target.home.join(".config/phoenix-ide/config.toml");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "").unwrap();
+        assert!(
+            inspect(&world.target, &world.deps(), resolver)
+                .config_toml
+                .unwrap()
+                .exists
+        );
+    }
+
+    #[test]
+    fn tls_is_reflected_in_the_origin_only() {
+        let world = World::installed();
+        world.set_plist_env(&[("PHOENIX_TLS", "auto")]);
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert_eq!(report.origin.as_deref(), Some("https://localhost:8031"));
+        assert!(world
+            .fetched
+            .borrow()
+            .iter()
+            .all(|url| url.starts_with("https://localhost:8031/")));
+    }
+
+    #[test]
+    fn problems_are_reported_not_hidden() {
+        let world = World::installed();
+        *world.job.borrow_mut() = None;
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert!(!report.ok && !report.loaded);
+        assert_eq!(report.problems[0].code, ErrorCode::NotLoaded);
+        assert!(
+            world.fetched.borrow().is_empty(),
+            "an unloaded job is not probed"
+        );
+
+        let world = World::installed();
+        *world.report.borrow_mut() = Ok(report_for(&identity(), false));
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert!(!report.ok);
+        assert_eq!(report.socket_activated, Some(false));
+        assert!(report
+            .problems
+            .iter()
+            .any(|problem| problem.code == ErrorCode::NotSocketActivated));
+
+        let world = World::installed();
+        std::fs::remove_file(&world.target.plist_path).unwrap();
+        let report = inspect(&world.target, &world.deps(), resolver);
+        assert!(!report.ok && report.config_toml.is_none());
+    }
+}

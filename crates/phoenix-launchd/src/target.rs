@@ -17,6 +17,9 @@ pub struct Target {
     pub state_dir: PathBuf,
     pub plist_path: PathBuf,
     pub binary_path: PathBuf,
+    /// The executable the one-shot helper job runs. It is `binary_path` in
+    /// production; only a disposable test target points elsewhere.
+    pub helper_binary: PathBuf,
     pub deployed_sha_path: PathBuf,
 }
 
@@ -51,6 +54,7 @@ impl Target {
                 .join("LaunchAgents")
                 .join(format!("{label}.plist")),
             binary_path: state_dir.join("phoenix-ide"),
+            helper_binary: state_dir.join("phoenix-ide"),
             deployed_sha_path: state_dir.join("deployed.sha"),
             state_dir,
         }

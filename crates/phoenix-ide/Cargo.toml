@@ -13,6 +13,10 @@ phoenix-time = { workspace = true }
 # Shared domain vocabulary (acyclic base crate)
 phoenix-core = { workspace = true }
 
+# Installed-state-preserving LaunchAgent restart (`phoenix_ide launchd …`).
+# A leaf crate: no server dependencies.
+phoenix-launchd = { workspace = true }
+
 # LLM provider abstraction (LlmService trait, Anthropic/OpenAI/codex/mock
 # providers, model registry, credential + gateway resolution, SSE parsing).
 # Extracted so provider churn no longer recompiles the api/runtime layers.

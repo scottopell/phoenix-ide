@@ -195,3 +195,236 @@ fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {
     let position = args.iter().position(|argument| argument == flag)?;
     args.get(position + 1).map(String::as_str)
 }
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod tests {
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    use super::*;
+    use crate::testing::World;
+
+    fn resolver(_: Option<&Path>, home: &Path) -> Result<PathBuf, String> {
+        Ok(home.join(".config/phoenix-ide/config.toml"))
+    }
+
+    fn invoke(world: &World, args: &[&str]) -> (i32, String, String) {
+        let args: Vec<String> = args.iter().map(|argument| (*argument).to_owned()).collect();
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run_with(
+            &world.target,
+            &world.deps(),
+            world.target.uid,
+            resolver,
+            &args,
+            &mut out,
+            &mut err,
+        );
+        (
+            code,
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        )
+    }
+
+    fn json(world: &World, args: &[&str]) -> (i32, Value) {
+        let (code, out, _) = invoke(world, args);
+        assert_eq!(out.lines().count(), 1, "exactly one JSON object: {out:?}");
+        (code, serde_json::from_str(&out).unwrap())
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        let mut keys: Vec<&str> = value
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(String::as_str)
+            .collect();
+        keys.sort_unstable();
+        keys
+    }
+
+    #[test]
+    fn inspect_document_shape() {
+        let world = World::installed();
+        let (code, value) = json(&world, &["inspect", "--json"]);
+        assert_eq!(code, 0);
+        assert_eq!(
+            keys(&value),
+            [
+                "binary_path",
+                "config_toml",
+                "keep_alive",
+                "label",
+                "loaded",
+                "ok",
+                "origin",
+                "pid",
+                "plist_path",
+                "problems",
+                "runtime",
+                "schema_version",
+                "socket_activated",
+                "state"
+            ]
+        );
+        assert_eq!(value["schema_version"], 1);
+        assert_eq!(keys(&value["runtime"]), ["git_sha", "version"]);
+        assert_eq!(keys(&value["config_toml"]), ["exists", "path"]);
+    }
+
+    #[test]
+    fn inspect_failure_keeps_the_document_and_sets_the_exit_status() {
+        let world = World::installed();
+        *world.job.borrow_mut() = None;
+        let (code, value) = json(&world, &["inspect", "--json"]);
+        assert_eq!(code, 1);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["problems"][0]["code"], "not_loaded");
+    }
+
+    #[test]
+    fn restart_success_document_shape() {
+        let world = World::installed();
+        let (code, value) = json(&world, &["restart", "--json"]);
+        assert_eq!(code, 0);
+        assert_eq!(
+            keys(&value),
+            [
+                "error",
+                "expected",
+                "helper_label",
+                "ok",
+                "previous_pid",
+                "schema_version",
+                "state",
+                "status_path",
+                "transaction_id"
+            ]
+        );
+        assert_eq!(
+            (value["ok"].clone(), value["state"].clone()),
+            (true.into(), "prepared".into())
+        );
+        assert_eq!(value["previous_pid"], 100);
+        assert!(value["error"].is_null());
+        assert!(Path::new(value["status_path"].as_str().unwrap()).is_file());
+    }
+
+    #[test]
+    fn restart_rejection_is_structured_json_with_a_stable_code() {
+        let world = World::installed();
+        std::fs::create_dir_all(world.target.deploy_dir()).unwrap();
+        std::fs::write(world.deploy_active(), "deploy-1\n").unwrap();
+        let (code, value) = json(&world, &["restart", "--json"]);
+        assert_eq!(code, 1);
+        assert_eq!(value["ok"], false);
+        assert_eq!(value["state"], "rejected_concurrent");
+        assert_eq!(value["error"]["code"], "concurrent_operation");
+        assert!(value["transaction_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty()));
+        assert!(value["helper_label"].is_null());
+
+        let world = World::installed();
+        *world.report.borrow_mut() = Err("refused".to_owned());
+        let (_, value) = json(&world, &["restart", "--json"]);
+        assert_eq!(value["state"], "precondition_failed");
+        assert_eq!(value["error"]["code"], "no_exact_identity");
+    }
+
+    #[test]
+    fn status_polls_a_transaction_until_terminal() {
+        let world = World::installed();
+        let (_, started) = json(&world, &["restart", "--json"]);
+        let id = started["transaction_id"].as_str().unwrap();
+        let (code, value) = json(&world, &["status", "--json", "--transaction", id]);
+        assert_eq!(code, 0);
+        assert_eq!(value["transaction"]["state"], "prepared");
+        assert_eq!(value["terminal"], false);
+        assert_eq!(
+            keys(&value),
+            [
+                "active_deploy_claim",
+                "active_restart_claim",
+                "deploy",
+                "error",
+                "ok",
+                "schema_version",
+                "terminal",
+                "transaction",
+                "unresolved"
+            ]
+        );
+        let (code, value) = json(&world, &["status", "--transaction", "nope", "--json"]);
+        assert_eq!(
+            (code, value["error"]["code"].clone()),
+            (1, "transaction_not_found".into())
+        );
+    }
+
+    #[test]
+    fn the_helper_entry_runs_a_prepared_restart_to_commit() {
+        let world = World::installed();
+        world.replace_on_signal(200);
+        let (_, started) = json(&world, &["restart", "--json"]);
+        let id = started["transaction_id"].as_str().unwrap();
+        let manifest =
+            Path::new(started["status_path"].as_str().unwrap()).with_file_name("manifest.json");
+        let label = started["helper_label"].as_str().unwrap();
+        let uid = world.target.uid.to_string();
+        let (code, out, _) = invoke(
+            &world,
+            &[
+                "restart-helper",
+                "--manifest",
+                manifest.to_str().unwrap(),
+                "--helper-label",
+                label,
+                "--uid",
+                &uid,
+            ],
+        );
+        assert_eq!((code, out.trim()), (0, "committed"));
+        let (_, value) = json(&world, &["status", "--json", "--transaction", id]);
+        assert_eq!(value["transaction"]["state"], "committed");
+        assert_eq!(value["terminal"], true);
+        assert_eq!(value["transaction"]["running_pid"], 200);
+        assert!(value["active_restart_claim"].is_null());
+    }
+
+    #[test]
+    fn malformed_invocations_print_usage_to_stderr_only() {
+        let world = World::installed();
+        for args in [
+            &[][..],
+            &["inspect"],
+            &["inspect", "--json", "extra"],
+            &["restart"],
+            &["status"],
+            &["status", "--json", "--transaction"],
+            &["restart-helper", "--manifest", "x"],
+            &["unknown", "--json"],
+        ] {
+            let (code, out, err) = invoke(&world, args);
+            assert_eq!((code, out.as_str()), (2, ""), "{args:?}");
+            assert!(err.starts_with("usage:"), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn the_protocol_probe_needs_no_installation() {
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = run(
+            &["--protocol-version".to_owned()],
+            resolver,
+            &mut out,
+            &mut err,
+        );
+        assert_eq!(code, 0);
+        let value: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(value["handoff_protocol_version"], HANDOFF_PROTOCOL_VERSION);
+    }
+}

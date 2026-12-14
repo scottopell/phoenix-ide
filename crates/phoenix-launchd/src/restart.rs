@@ -457,6 +457,7 @@ fn helper_body(
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use std::fs;
 
@@ -505,10 +506,16 @@ mod tests {
         assert_eq!((code, out.trim()), (0, "committed"));
         let status = world.status(&manifest);
         assert_eq!(status.state, RestartState::Committed);
-        assert_eq!((status.previous_pid, status.running_pid), (Some(100), Some(200)));
+        assert_eq!(
+            (status.previous_pid, status.running_pid),
+            (Some(100), Some(200))
+        );
         assert_eq!(*world.signals.borrow(), [100]);
         assert!(world.bootstraps.borrow().is_empty());
-        assert_eq!(*world.bootouts.borrow(), [format!("gui/{}/{}", manifest.uid, manifest.helper_label)]);
+        assert_eq!(
+            *world.bootouts.borrow(),
+            [format!("gui/{}/{}", manifest.uid, manifest.helper_label)]
+        );
         assert_eq!(
             before,
             [
@@ -517,7 +524,10 @@ mod tests {
                 sha256_file(&manifest.deployed_sha_path).unwrap(),
             ]
         );
-        assert!(!manifest.active_path.exists(), "terminal result releases its own claim");
+        assert!(
+            !manifest.active_path.exists(),
+            "terminal result releases its own claim"
+        );
     }
 
     #[test]
@@ -558,7 +568,10 @@ mod tests {
         let manifest = world.manifest();
         run(&world, &manifest);
         assert!(world.signals.borrow().is_empty());
-        assert_eq!(state_of(&world, &manifest), RestartState::PreconditionFailed);
+        assert_eq!(
+            state_of(&world, &manifest),
+            RestartState::PreconditionFailed
+        );
     }
 
     #[test]
@@ -579,11 +592,18 @@ mod tests {
         let manifest = world.manifest();
         let (code, _, _) = run(&world, &manifest);
         assert_eq!(code, 1);
-        assert!(world.monotonic() >= Duration::from_secs(120), "{:?}", world.monotonic());
+        assert!(
+            world.monotonic() >= Duration::from_secs(120),
+            "{:?}",
+            world.monotonic()
+        );
         assert!(world.monotonic() < Duration::from_secs(125));
         let status = world.status(&manifest);
         assert_eq!(status.state, RestartState::RestartFailed);
-        assert!(status.failure.unwrap().contains("timed out waiting for launchd to replace PID 100"));
+        assert!(status
+            .failure
+            .unwrap()
+            .contains("timed out waiting for launchd to replace PID 100"));
         assert_eq!(*world.signals.borrow(), [100]);
         assert!(!manifest.active_path.exists());
     }
@@ -593,7 +613,12 @@ mod tests {
         let world = World::installed();
         world.replace_on_signal(200);
         let hook: crate::testing::SignalHook = Box::new(|world: &World| {
-            if world.job.borrow().as_ref().is_some_and(|job| job.pid == 200) {
+            if world
+                .job
+                .borrow()
+                .as_ref()
+                .is_some_and(|job| job.pid == 200)
+            {
                 world.set_pid(300);
             }
         });
@@ -638,23 +663,38 @@ mod tests {
         fs::write(&manifest.binary_path, b"replaced").unwrap();
         run(&world, &manifest);
         assert!(world.signals.borrow().is_empty());
-        assert!(world.status(&manifest).failure.unwrap().contains("binary checksum mismatch"));
+        assert!(world
+            .status(&manifest)
+            .failure
+            .unwrap()
+            .contains("binary checksum mismatch"));
 
         let world = World::installed();
         let manifest = world.manifest();
         let plist = manifest.plist_path.clone();
-        *world.on_fetch.borrow_mut() = Some(Box::new(move |_| fs::write(&plist, b"changed").unwrap()));
+        *world.on_fetch.borrow_mut() =
+            Some(Box::new(move |_| fs::write(&plist, b"changed").unwrap()));
         run(&world, &manifest);
         assert!(world.signals.borrow().is_empty());
-        assert!(world.status(&manifest).failure.unwrap().contains("plist checksum mismatch"));
+        assert!(world
+            .status(&manifest)
+            .failure
+            .unwrap()
+            .contains("plist checksum mismatch"));
     }
 
     #[test]
     fn a_loaded_job_that_differs_from_the_installation_is_never_signalled() {
         type Edit = Box<dyn Fn(&mut crate::testing::JobSpec)>;
         let edits: Vec<(&str, Edit)> = vec![
-            ("keepalive", Box::new(|job| job.properties = "runatload".to_owned())),
-            ("listener", Box::new(|job| job.socket_services = vec!["9999".to_owned()])),
+            (
+                "keepalive",
+                Box::new(|job| job.properties = "runatload".to_owned()),
+            ),
+            (
+                "listener",
+                Box::new(|job| job.socket_services = vec!["9999".to_owned()]),
+            ),
             (
                 "program",
                 Box::new(|job| job.program_path = "/elsewhere/phoenix".into()),
@@ -666,7 +706,11 @@ mod tests {
             let manifest = world.manifest();
             run(&world, &manifest);
             assert!(world.signals.borrow().is_empty(), "{name}");
-            assert_eq!(state_of(&world, &manifest), RestartState::PreconditionFailed, "{name}");
+            assert_eq!(
+                state_of(&world, &manifest),
+                RestartState::PreconditionFailed,
+                "{name}"
+            );
         }
     }
 
@@ -676,14 +720,21 @@ mod tests {
         *world.job.borrow_mut() = None;
         let manifest = world.manifest();
         run(&world, &manifest);
-        assert!(world.status(&manifest).failure.unwrap().contains("state=not_loaded"));
+        assert!(world
+            .status(&manifest)
+            .failure
+            .unwrap()
+            .contains("state=not_loaded"));
 
         let world = World::installed();
         *world.print_failure.borrow_mut() = Some((64, "domain temporarily unavailable".to_owned()));
         let manifest = world.manifest();
         run(&world, &manifest);
         let failure = world.status(&manifest).failure.unwrap();
-        assert!(failure.contains("exit 64") && failure.contains("temporarily unavailable"), "{failure}");
+        assert!(
+            failure.contains("exit 64") && failure.contains("temporarily unavailable"),
+            "{failure}"
+        );
     }
 
     #[test]
@@ -693,8 +744,14 @@ mod tests {
         fs::write(&manifest.active_path, "someone-else\n").unwrap();
         run(&world, &manifest);
         assert!(world.signals.borrow().is_empty());
-        assert_eq!(state_of(&world, &manifest), RestartState::PreconditionFailed);
-        assert_eq!(fs::read_to_string(&manifest.active_path).unwrap(), "someone-else\n");
+        assert_eq!(
+            state_of(&world, &manifest),
+            RestartState::PreconditionFailed
+        );
+        assert_eq!(
+            fs::read_to_string(&manifest.active_path).unwrap(),
+            "someone-else\n"
+        );
     }
 
     #[test]
@@ -708,7 +765,10 @@ mod tests {
         assert_eq!(code, 1);
         assert!(err.contains("another production operation is activating"));
         assert!(world.signals.borrow().is_empty());
-        assert_eq!(state_of(&world, &manifest), RestartState::RejectedConcurrent);
+        assert_eq!(
+            state_of(&world, &manifest),
+            RestartState::RejectedConcurrent
+        );
         assert!(!manifest.active_path.exists());
     }
 
@@ -743,9 +803,17 @@ mod tests {
         let world = World::installed();
         let manifest = world.manifest();
         let other = TransactionId::parse("other").unwrap();
-        assert!(!release_restart_claim(&manifest.active_path, &manifest.claim_lock_path, &other).unwrap());
+        assert!(
+            !release_restart_claim(&manifest.active_path, &manifest.claim_lock_path, &other)
+                .unwrap()
+        );
         assert!(manifest.active_path.exists());
-        assert!(release_restart_claim(&manifest.active_path, &manifest.claim_lock_path, &manifest.transaction_id).unwrap());
+        assert!(release_restart_claim(
+            &manifest.active_path,
+            &manifest.claim_lock_path,
+            &manifest.transaction_id
+        )
+        .unwrap());
         assert!(!manifest.active_path.exists());
     }
 
@@ -762,7 +830,10 @@ mod tests {
         assert!(load(&value).is_ok());
 
         value["manifest_version"] = 2.into();
-        assert!(load(&value).unwrap_err().message.contains("unsupported handoff protocol 2"));
+        assert!(load(&value)
+            .unwrap_err()
+            .message
+            .contains("unsupported handoff protocol 2"));
         value["manifest_version"] = 3.into();
 
         let mut with_env = value.clone();
@@ -778,10 +849,16 @@ mod tests {
         assert!(load(&remote).is_err());
 
         fs::write(&manifest.deployed_sha_path, format!("{}\n", sha('b'))).unwrap();
-        assert!(load(&value).unwrap_err().message.contains("deployed source commit"));
+        assert!(load(&value)
+            .unwrap_err()
+            .message
+            .contains("deployed source commit"));
         fs::write(&manifest.deployed_sha_path, format!("{}\n", sha('a'))).unwrap();
 
-        assert!(Manifest::load(&path, manifest.uid + 1).unwrap_err().message.contains("UID"));
+        assert!(Manifest::load(&path, manifest.uid + 1)
+            .unwrap_err()
+            .message
+            .contains("UID"));
     }
 
     #[test]
@@ -790,7 +867,15 @@ mod tests {
         let manifest = world.manifest();
         let path = world.write_manifest(&manifest);
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = run_helper(&path, "some.other.helper", manifest.uid, manifest.uid, &world.deps(), &mut out, &mut err);
+        let code = run_helper(
+            &path,
+            "some.other.helper",
+            manifest.uid,
+            manifest.uid,
+            &world.deps(),
+            &mut out,
+            &mut err,
+        );
         assert_eq!(code, 1);
         assert!(world.signals.borrow().is_empty());
         assert_eq!(state_of(&world, &manifest), RestartState::Prepared);

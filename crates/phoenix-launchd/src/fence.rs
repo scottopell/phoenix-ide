@@ -184,6 +184,7 @@ pub fn release_restart_claim(
 }
 
 #[cfg(test)]
+#[allow(clippy::pedantic)]
 mod tests {
     use std::fs;
 
@@ -204,15 +205,31 @@ mod tests {
         let paths = paths(&world);
         claim_restart(&paths, &id("restart-one")).unwrap();
         fs::create_dir_all(&paths.deploy_dir).unwrap();
-        assert_eq!(fs::read_to_string(&paths.restart_active).unwrap(), "restart-one\n");
-        assert!(matches!(claim_restart(&paths, &id("restart-two")), Err(ClaimError::Concurrent(message)) if message.contains("restart-one")));
-        assert!(release_restart_claim(&paths.restart_active, &paths.claim_lock, &id("restart-one")).unwrap());
+        assert_eq!(
+            fs::read_to_string(&paths.restart_active).unwrap(),
+            "restart-one\n"
+        );
+        assert!(
+            matches!(claim_restart(&paths, &id("restart-two")), Err(ClaimError::Concurrent(message)) if message.contains("restart-one"))
+        );
+        assert!(release_restart_claim(
+            &paths.restart_active,
+            &paths.claim_lock,
+            &id("restart-one")
+        )
+        .unwrap());
 
         fs::write(&paths.deploy_active, "deploy-one\n").unwrap();
         let error = claim_restart(&paths, &id("restart-three")).unwrap_err();
-        assert!(matches!(&error, ClaimError::Concurrent(message) if message.contains("deploy-one")), "{error:?}");
+        assert!(
+            matches!(&error, ClaimError::Concurrent(message) if message.contains("deploy-one")),
+            "{error:?}"
+        );
         assert!(!paths.restart_active.exists());
-        assert_eq!(fs::read_to_string(&paths.deploy_active).unwrap(), "deploy-one\n");
+        assert_eq!(
+            fs::read_to_string(&paths.deploy_active).unwrap(),
+            "deploy-one\n"
+        );
     }
 
     #[test]
@@ -220,11 +237,17 @@ mod tests {
         let world = World::installed();
         let paths = paths(&world);
         let manifest = world.manifest();
-        assert_eq!(fs::read_to_string(&paths.restart_active).unwrap().trim(), manifest.transaction_id.as_str());
+        assert_eq!(
+            fs::read_to_string(&paths.restart_active).unwrap().trim(),
+            manifest.transaction_id.as_str()
+        );
         let mut status = world.status(&manifest);
         status.state = crate::status::RestartState::Committed;
         crate::status::write_status(&manifest.status_path, &status).unwrap();
-        assert!(matches!(claim_restart(&paths, &id("next")), Err(ClaimError::Concurrent(_))));
+        assert!(matches!(
+            claim_restart(&paths, &id("next")),
+            Err(ClaimError::Concurrent(_))
+        ));
         assert!(paths.restart_active.exists());
     }
 
@@ -234,15 +257,26 @@ mod tests {
         let paths = paths(&world);
         fs::create_dir_all(&paths.deploy_dir).unwrap();
         fs::create_dir(&paths.deploy_active).unwrap();
-        assert_eq!(ClaimOwner::read(&paths.deploy_active), ClaimOwner::Unreadable);
-        assert!(matches!(claim_restart(&paths, &id("x")), Err(ClaimError::Concurrent(message)) if message.contains("<unreadable-claim>")));
+        assert_eq!(
+            ClaimOwner::read(&paths.deploy_active),
+            ClaimOwner::Unreadable
+        );
+        assert!(
+            matches!(claim_restart(&paths, &id("x")), Err(ClaimError::Concurrent(message)) if message.contains("<unreadable-claim>"))
+        );
 
         fs::remove_dir(&paths.deploy_active).unwrap();
         fs::write(&paths.deploy_active, "  \n").unwrap();
-        assert_eq!(ClaimOwner::read(&paths.deploy_active), ClaimOwner::Unreadable);
+        assert_eq!(
+            ClaimOwner::read(&paths.deploy_active),
+            ClaimOwner::Unreadable
+        );
         fs::remove_file(&paths.deploy_active).unwrap();
         std::os::unix::fs::symlink("/nonexistent", &paths.deploy_active).unwrap();
-        assert_eq!(ClaimOwner::read(&paths.deploy_active), ClaimOwner::Unreadable);
+        assert_eq!(
+            ClaimOwner::read(&paths.deploy_active),
+            ClaimOwner::Unreadable
+        );
     }
 
     #[test]
@@ -250,7 +284,9 @@ mod tests {
         let world = World::installed();
         let paths = paths(&world);
         fs::create_dir_all(&paths.claim_lock).unwrap();
-        assert!(matches!(claim_restart(&paths, &id("x")), Err(ClaimError::Acquisition(message)) if message.contains("could not acquire")));
+        assert!(
+            matches!(claim_restart(&paths, &id("x")), Err(ClaimError::Acquisition(message)) if message.contains("could not acquire"))
+        );
         assert!(!paths.restart_active.exists());
     }
 }

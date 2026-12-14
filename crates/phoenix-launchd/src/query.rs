@@ -118,3 +118,126 @@ pub fn query(target: &Target, transaction: Option<&str>) -> StatusReport {
     report.deploy = read_deploy_summary(target);
     report
 }
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod tests {
+    use std::fs;
+
+    use super::*;
+    use crate::status::{write_status, RestartState};
+    use crate::testing::World;
+
+    fn put(world: &World, id: &str, state: RestartState, created: &str, updated: &str) {
+        let transaction = TransactionId::parse(id).unwrap();
+        let mut status = RestartStatus::new(&transaction, created, state);
+        status.updated_at = updated.to_owned();
+        write_status(&status_path(&world.target, &transaction), &status).unwrap();
+    }
+
+    #[test]
+    fn latest_uses_completion_chronology_not_creation_order() {
+        let world = World::installed();
+        put(
+            &world,
+            "owner",
+            RestartState::Committed,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:03+00:00",
+        );
+        put(
+            &world,
+            "rejected",
+            RestartState::RejectedConcurrent,
+            "2026-01-01T00:00:01+00:00",
+            "2026-01-01T00:00:02+00:00",
+        );
+        let report = query(&world.target, None);
+        assert!(report.ok);
+        assert_eq!(report.transaction.unwrap().transaction_id.as_str(), "owner");
+        assert_eq!(report.terminal, Some(true));
+        assert!(!report.unresolved);
+    }
+
+    #[test]
+    fn nothing_recorded_is_a_successful_empty_answer() {
+        let world = World::installed();
+        let report = query(&world.target, None);
+        assert!(report.ok);
+        assert!(report.transaction.is_none() && report.terminal.is_none() && !report.unresolved);
+        assert!(report.deploy.is_none());
+    }
+
+    #[test]
+    fn a_live_marker_without_a_readable_status_is_unresolved() {
+        let world = World::installed();
+        let transaction = world.target.transactions_dir().join("owner");
+        fs::create_dir_all(&transaction).unwrap();
+        fs::write(transaction.join("status.json"), "not-json\n").unwrap();
+        fs::create_dir_all(world.target.restart_dir()).unwrap();
+        fs::write(world.restart_active(), "owner\n").unwrap();
+        let report = query(&world.target, None);
+        assert!(report.unresolved);
+        assert_eq!(report.active_restart_claim.as_deref(), Some("owner"));
+
+        let report = query(&world.target, Some("owner"));
+        assert!(!report.ok && report.unresolved);
+        assert_eq!(report.error.unwrap().code, ErrorCode::StatusUnreadable);
+    }
+
+    #[test]
+    fn a_transaction_is_reported_until_it_is_terminal() {
+        let world = World::installed();
+        put(
+            &world,
+            "tx-1",
+            RestartState::Restarting,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:01+00:00",
+        );
+        let report = query(&world.target, Some("tx-1"));
+        assert!(report.ok);
+        assert_eq!(report.terminal, Some(false));
+        put(
+            &world,
+            "tx-1",
+            RestartState::Committed,
+            "2026-01-01T00:00:00+00:00",
+            "2026-01-01T00:00:09+00:00",
+        );
+        assert_eq!(query(&world.target, Some("tx-1")).terminal, Some(true));
+    }
+
+    #[test]
+    fn invalid_and_unknown_transactions_are_structured_errors() {
+        let world = World::installed();
+        for (id, code) in [
+            ("../../etc/passwd", ErrorCode::InvalidTransaction),
+            ("", ErrorCode::InvalidTransaction),
+            ("missing", ErrorCode::TransactionNotFound),
+        ] {
+            let report = query(&world.target, Some(id));
+            assert!(!report.ok, "{id}");
+            assert_eq!(report.error.unwrap().code, code, "{id}");
+        }
+    }
+
+    #[test]
+    fn deploy_state_and_claims_are_summarized_without_the_deploy_helper() {
+        let world = World::installed();
+        fs::create_dir_all(world.target.deploy_dir()).unwrap();
+        fs::write(world.deploy_active(), "deploy-1\n").unwrap();
+        fs::write(
+            world.target.deploy_dir().join("status.json"),
+            r#"{"transaction_id":"deploy-1","state":"activating","source_kind":"local_head","expected_version":"1.0.0","expected_git_sha":"abc","updated_at":"2026-01-01T00:00:00+00:00","failure":null,"manifest_version":4,"unrelated":{"a":1}}"#,
+        )
+        .unwrap();
+        let report = query(&world.target, None);
+        assert_eq!(report.active_deploy_claim.as_deref(), Some("deploy-1"));
+        let deploy = report.deploy.unwrap();
+        assert_eq!(
+            (deploy.state.as_deref(), deploy.transaction_id.as_deref()),
+            (Some("activating"), Some("deploy-1"))
+        );
+    }
+}

@@ -46,7 +46,7 @@ fn helper_plist(
     manifest_path: &std::path::Path,
 ) -> Result<Vec<u8>, Error> {
     let arguments: Vec<plist::Value> = [
-        target.binary_path.to_string_lossy().into_owned(),
+        target.helper_binary.to_string_lossy().into_owned(),
         "launchd".to_owned(),
         "restart-helper".to_owned(),
         "--manifest".to_owned(),
@@ -127,7 +127,7 @@ impl Handoff<'_> {
         let installed = verify_installed_runtime(target, self.deps)?;
         prune_transactions(target, self.transaction, self.fence);
 
-        let protocol = self.deps.host.helper_protocol(&target.binary_path)?;
+        let protocol = self.deps.host.helper_protocol(&target.helper_binary)?;
         if protocol != HANDOFF_PROTOCOL_VERSION {
             return Err(Error::new(
                 ErrorCode::NotRestartable,
@@ -331,4 +331,341 @@ pub fn prepare(target: &Target, deps: &Deps<'_>) -> Result<Prepared, PrepareFail
         }
         failure
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::pedantic)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::Path;
+
+    use super::*;
+    use crate::launchctl::CommandOutput;
+    use crate::status::{read_status, StatusRead};
+    use crate::testing::{identity, report_for, sha, World, SECRET};
+
+    fn only_transaction(world: &World) -> RestartStatus {
+        let mut statuses = crate::status::read_all_statuses(&world.target);
+        assert_eq!(statuses.len(), 1, "{statuses:?}");
+        statuses.remove(0)
+    }
+
+    fn files_under(root: &Path) -> Vec<PathBuf> {
+        let mut found = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(directory) = pending.pop() {
+            for entry in fs::read_dir(directory).unwrap().filter_map(Result::ok) {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else {
+                    found.push(path);
+                }
+            }
+        }
+        found
+    }
+
+    fn failure(world: &World) -> PrepareFailure {
+        prepare(&world.target, &world.deps()).unwrap_err()
+    }
+
+    #[test]
+    fn hands_off_to_a_helper_running_the_installed_binary_with_a_secret_free_manifest() {
+        let world = World::installed();
+        let prepared = prepare(&world.target, &world.deps()).unwrap();
+
+        assert_eq!(prepared.previous_pid, 100);
+        assert_eq!(prepared.expected, identity());
+        assert_eq!(only_transaction(&world).state, RestartState::Prepared);
+        assert_eq!(
+            fs::read_to_string(world.restart_active()).unwrap().trim(),
+            prepared.transaction_id.as_str()
+        );
+
+        let staging = prepared.status_path.parent().unwrap();
+        let manifest_path = staging.join("manifest.json");
+        assert_eq!(
+            fs::metadata(&manifest_path).unwrap().permissions().mode() & 0o777,
+            0o400
+        );
+        let manifest = Manifest::load(&manifest_path, world.target.uid).unwrap();
+        assert_eq!(manifest.previous_pid, 100);
+        assert_eq!(manifest.label, world.target.label);
+        assert_eq!(manifest.health_url, "http://localhost:8031/api/version");
+
+        let helper_plist = plist::Value::from_file(staging.join("helper.plist")).unwrap();
+        let helper_plist = helper_plist.as_dictionary().unwrap();
+        let arguments: Vec<&str> = helper_plist["ProgramArguments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_string().unwrap())
+            .collect();
+        assert_eq!(arguments[0], world.target.binary_path.to_str().unwrap());
+        assert_eq!(&arguments[1..3], ["launchd", "restart-helper"]);
+        assert_eq!(
+            helper_plist["Label"].as_string().unwrap(),
+            prepared.helper_label
+        );
+        assert_eq!(*world.bootstraps.borrow(), [staging.join("helper.plist")]);
+
+        assert!(
+            world.signals.borrow().is_empty(),
+            "preparing never signals the target"
+        );
+        for path in files_under(&world.target.restart_dir()) {
+            assert!(
+                !fs::read_to_string(&path).unwrap().contains(SECRET),
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    #[test]
+    fn leaves_the_installed_artifacts_untouched() {
+        let world = World::installed();
+        let before: Vec<_> = [
+            &world.target.binary_path,
+            &world.target.plist_path,
+            &world.target.deployed_sha_path,
+        ]
+        .iter()
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+        prepare(&world.target, &world.deps()).unwrap();
+        let after: Vec<_> = [
+            &world.target.binary_path,
+            &world.target.plist_path,
+            &world.target.deployed_sha_path,
+        ]
+        .iter()
+        .map(|path| fs::read(path).unwrap())
+        .collect();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn refuses_installations_it_cannot_restart_and_releases_only_its_own_claim() {
+        type Setup = Box<dyn Fn(&World)>;
+        let cases: Vec<(&str, ErrorCode, Setup)> = vec![
+            (
+                "not installed",
+                ErrorCode::NotInstalled,
+                Box::new(|world| fs::remove_file(&world.target.binary_path).unwrap()),
+            ),
+            (
+                "not loaded",
+                ErrorCode::NotLoaded,
+                Box::new(|world| *world.job.borrow_mut() = None),
+            ),
+            (
+                "launchctl failure",
+                ErrorCode::LaunchctlFailed,
+                Box::new(|world| {
+                    *world.print_failure.borrow_mut() = Some((64, "permission denied".to_owned()))
+                }),
+            ),
+            (
+                "not running",
+                ErrorCode::NotRunning,
+                Box::new(|world| world.edit_job(|job| job.state = "waiting".to_owned())),
+            ),
+            (
+                "loaded without keepalive",
+                ErrorCode::NotRestartable,
+                Box::new(|world| world.edit_job(|job| job.properties = "runatload".to_owned())),
+            ),
+            (
+                "listener mismatch",
+                ErrorCode::NotRestartable,
+                Box::new(|world| world.edit_job(|job| job.socket_services = vec!["1".to_owned()])),
+            ),
+            (
+                "runtime not socket activated",
+                ErrorCode::NotSocketActivated,
+                Box::new(|world| *world.report.borrow_mut() = Ok(report_for(&identity(), false))),
+            ),
+            (
+                "short runtime sha",
+                ErrorCode::NoExactIdentity,
+                Box::new(|world| {
+                    *world.report.borrow_mut() = Ok(crate::identity::RuntimeReport {
+                        git_sha: Some("abc1234".to_owned()),
+                        ..report_for(&identity(), true)
+                    });
+                }),
+            ),
+            (
+                "runtime unreachable",
+                ErrorCode::NoExactIdentity,
+                Box::new(|world| *world.report.borrow_mut() = Err("connection refused".to_owned())),
+            ),
+            (
+                "binary differs from runtime",
+                ErrorCode::NoExactIdentity,
+                Box::new(|world| {
+                    *world.build_identity.borrow_mut() = Ok(crate::ids::RuntimeIdentity {
+                        version: "1.2.3".to_owned(),
+                        git_sha: sha('b'),
+                    });
+                }),
+            ),
+            (
+                "deployed sha differs",
+                ErrorCode::NoExactIdentity,
+                Box::new(|world| {
+                    fs::write(&world.target.deployed_sha_path, format!("{}\n", sha('b'))).unwrap()
+                }),
+            ),
+            (
+                "short deployed sha",
+                ErrorCode::NoExactIdentity,
+                Box::new(|world| fs::write(&world.target.deployed_sha_path, "abc1234\n").unwrap()),
+            ),
+            (
+                "helper protocol mismatch",
+                ErrorCode::NotRestartable,
+                Box::new(|world| world.protocol.set(2)),
+            ),
+        ];
+        for (name, code, setup) in cases {
+            let world = World::installed();
+            setup(&world);
+            let failed = failure(&world);
+            assert_eq!(failed.error.code, code, "{name}: {}", failed.error);
+            assert_eq!(failed.state, RestartState::PreconditionFailed, "{name}");
+            let status = only_transaction(&world);
+            assert_eq!(status.state, RestartState::PreconditionFailed, "{name}");
+            assert_eq!(
+                status.failure.as_deref(),
+                Some(failed.error.message.as_str()),
+                "{name}"
+            );
+            assert!(!world.restart_active().exists(), "{name}: claim released");
+            assert!(world.bootstraps.borrow().is_empty(), "{name}");
+            assert!(world.signals.borrow().is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_rejected_bootstrap_is_a_precondition_failure_that_releases_the_claim() {
+        let world = World::installed();
+        *world.bootstrap_result.borrow_mut() = Ok(CommandOutput {
+            status: Some(5),
+            stdout: String::new(),
+            stderr: "Bootstrap failed: 5: Input/output error".to_owned(),
+        });
+        let failed = failure(&world);
+        assert_eq!(failed.error.code, ErrorCode::HandoffRejected);
+        assert!(failed.error.message.contains("Input/output error"));
+        assert_eq!(
+            only_transaction(&world).state,
+            RestartState::PreconditionFailed
+        );
+        assert!(!world.restart_active().exists());
+    }
+
+    #[test]
+    fn a_concurrent_deploy_or_restart_is_rejected_durably_without_touching_the_owner() {
+        let world = World::installed();
+        fs::create_dir_all(world.target.deploy_dir()).unwrap();
+        fs::write(world.deploy_active(), "deploy-owner\n").unwrap();
+        let failed = failure(&world);
+        assert_eq!(failed.state, RestartState::RejectedConcurrent);
+        assert_eq!(failed.error.code, ErrorCode::ConcurrentOperation);
+        assert!(failed.error.message.contains("deploy-owner"));
+        let status = only_transaction(&world);
+        assert_eq!(status.state, RestartState::RejectedConcurrent);
+        assert_eq!(
+            fs::read_to_string(world.deploy_active()).unwrap(),
+            "deploy-owner\n"
+        );
+        assert!(!world.restart_active().exists());
+        assert!(world.bootstraps.borrow().is_empty());
+
+        let world = World::installed();
+        fs::create_dir_all(world.target.restart_dir()).unwrap();
+        fs::write(world.restart_active(), "restart-owner\n").unwrap();
+        let failed = failure(&world);
+        assert_eq!(failed.state, RestartState::RejectedConcurrent);
+        assert_eq!(
+            fs::read_to_string(world.restart_active()).unwrap(),
+            "restart-owner\n"
+        );
+    }
+
+    #[test]
+    fn a_claim_lock_failure_is_terminal_and_holds_no_marker() {
+        let world = World::installed();
+        fs::create_dir_all(world.target.deploy_dir().join("claim.lock")).unwrap();
+        let failed = failure(&world);
+        assert_eq!(failed.state, RestartState::PreconditionFailed);
+        assert!(failed.error.message.contains("claim"));
+        assert!(!world.restart_active().exists());
+    }
+
+    #[test]
+    fn the_claim_is_retained_when_the_failure_cannot_be_recorded() {
+        if nix::unistd::geteuid().is_root() {
+            return;
+        }
+        let world = World::installed();
+        let transactions = world.target.transactions_dir();
+        *world.on_fetch.borrow_mut() = Some(Box::new(move |_| {
+            for entry in fs::read_dir(&transactions).unwrap().filter_map(Result::ok) {
+                fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o500)).unwrap();
+            }
+        }));
+        *world.report.borrow_mut() = Err("down".to_owned());
+        let failed = failure(&world);
+        assert_eq!(failed.state, RestartState::Preparing);
+        assert!(
+            world.restart_active().exists(),
+            "an unrecordable failure keeps the marker for an operator"
+        );
+        for entry in fs::read_dir(world.target.transactions_dir())
+            .unwrap()
+            .filter_map(Result::ok)
+        {
+            fs::set_permissions(entry.path(), fs::Permissions::from_mode(0o700)).unwrap();
+            assert!(
+                matches!(read_status(&entry.path().join("status.json")), StatusRead::Found(status) if status.state == RestartState::Preparing)
+            );
+        }
+    }
+
+    #[test]
+    fn retention_keeps_the_current_and_active_transactions_and_five_others() {
+        let world = World::installed();
+        let transactions = world.target.transactions_dir();
+        fs::create_dir_all(&transactions).unwrap();
+        for name in ["active-owner", "current-request"] {
+            fs::create_dir(transactions.join(name)).unwrap();
+        }
+        for index in 0..7 {
+            let path = transactions.join(format!("rejected-{index}"));
+            fs::create_dir(&path).unwrap();
+            let time = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1000 + index);
+            fs::File::open(&path).unwrap().set_modified(time).unwrap();
+        }
+        fs::create_dir_all(world.target.restart_dir()).unwrap();
+        fs::write(world.restart_active(), "active-owner\n").unwrap();
+        let current = TransactionId::parse("current-request").unwrap();
+        prune_transactions(
+            &world.target,
+            &current,
+            &FencePaths::for_target(&world.target),
+        );
+        assert!(
+            transactions.join("active-owner").is_dir()
+                && transactions.join("current-request").is_dir()
+        );
+        let kept: Vec<_> = (0..7)
+            .filter(|index| transactions.join(format!("rejected-{index}")).is_dir())
+            .collect();
+        assert_eq!(kept, [2, 3, 4, 5, 6]);
+    }
 }
