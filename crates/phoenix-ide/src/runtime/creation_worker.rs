@@ -4547,6 +4547,10 @@ mod product_creation_delivery_replay_tests {
             assert!(!Path::new(plan.owned_workspace_path.as_deref().unwrap()).exists());
         }
 
+        #[allow(
+            clippy::too_many_lines,
+            reason = "keeps the recovery sequence and evidence together"
+        )]
         async fn verify_workspace_plan_recovery_by_successor_worker(&self) {
             let Self {
                 db,
@@ -4918,6 +4922,10 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keeps interruption and replacement evidence together"
+    )]
     async fn successor_worker_recovers_mixed_plan_after_git_add_and_witness() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
