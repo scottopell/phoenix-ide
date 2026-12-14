@@ -9,7 +9,7 @@ import type { PendingUserMessage } from '../../hooks/useMessageQueue';
 import type { RenderUnit } from '../../conversation/renderUnits';
 import { findLiteralMatches, type ViewerFindMatch } from './literalMatch';
 import { formatToolInput, skillResultVisibleText } from '../toolInputDisplay';
-import { summarizeTrackingBlock, trackingTitleHintsFor } from '../trackingToolSummary';
+import { summarizeTrackingBlock, trackingTitleHintsFor, trackingVisibleFragments } from '../trackingToolSummary';
 import { buildBrowserProfileVisibleText } from '../BrowserProfileResponseView';
 import { safePrefix } from '../../utils/textBounds';
 import { bashResultLineTexts } from '../bashResultLines';
@@ -1486,9 +1486,11 @@ function agentTurnSources(
     }
     if (block.type === 'tool_use') {
       const toolUseId = block.id ?? '';
-      const trackingBlock = block.name === 'tracking';
-      const inputText = trackingBlock
-        ? summarizeTrackingBlock(block, toolResultsByUseId.get(toolUseId), trackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResultsByUseId }])).line
+      const trackingSummary = block.name === 'tracking'
+        ? summarizeTrackingBlock(block, toolResultsByUseId.get(toolUseId), trackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResultsByUseId }]))
+        : null;
+      const inputText = trackingSummary
+        ? trackingSummary.line
         : formatToolInput(block.name || 'tool', block.input ?? {}, block.display).display;
       if (inputText && block.name !== 'think') {
         const fragmentId = 'tool-use-input';
@@ -1500,7 +1502,17 @@ function agentTurnSources(
         });
       }
       const toolResult = toolResultsByUseId.get(toolUseId);
-      if (trackingBlock) return;
+      if (trackingSummary) {
+        for (const fragment of trackingVisibleFragments(trackingSummary)) {
+          out.push({
+            role: `tool-use-result-${index}:${fragment.id}`,
+            text: fragment.text,
+            fragmentId: fragment.id,
+            revealTarget: { kind: 'tool-result-terminal', toolUseId, fragmentId: fragment.id, family: 'opaque' },
+          });
+        }
+        return;
+      }
       if (block.name === 'bash') {
         const visibleText = bashVisibleSearchText(block, toolResult, liveBashProgress[toolUseId]?.progress, density);
         if (visibleText) {

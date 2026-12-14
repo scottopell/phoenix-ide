@@ -218,3 +218,13 @@
   padding-left: 10px;
   border-left: 2px solid var(--border-color);
 }
+
+.tracking-read-group-anchor {
+  display: block;
+  height: 0;
+  overflow: hidden;
+}
+
+.tracking-read-group:has(.tracking-read-group-anchor.jump-highlight) > .compact-tool-card {
+  box-shadow: 0 0 0 2px var(--accent-blue);
+}

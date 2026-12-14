@@ -496,6 +496,30 @@ export function summarizeTrackingCall(call: TrackingCallInput): TrackingSummary 
   return summary;
 }
 
+// ---- Searchable visible content ------------------------------------------
+
+export interface TrackingVisibleFragment {
+  id: string;
+  text: string;
+}
+
+/**
+ * Dynamic text the expanded card renders outside collapsed disclosures (the
+ * headline is indexed separately as the tool-use input). The card and the
+ * find-in-conversation projection both read this list so a match always lands
+ * on visible text.
+ */
+export function trackingVisibleFragments(summary: TrackingSummary): TrackingVisibleFragment[] {
+  const out: TrackingVisibleFragment[] = [];
+  summary.facts.forEach((fact, i) => out.push({ id: `tracking-fact-${i}`, text: fact.text }));
+  summary.notes.forEach((note, i) => out.push({ id: `tracking-note-${i}`, text: note.text }));
+  summary.rows.forEach((row, i) => {
+    out.push({ id: `tracking-row-${i}-title`, text: row.title });
+    out.push({ id: `tracking-row-${i}-meta`, text: `${row.kindLabel} · ${row.status}` });
+  });
+  return out;
+}
+
 // ---- Title hints --------------------------------------------------------
 
 export interface TrackingCallRef {

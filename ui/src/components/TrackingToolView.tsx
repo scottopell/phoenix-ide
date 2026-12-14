@@ -42,6 +42,12 @@ function HighlightedLine({ text, highlight }: { text: string; highlight: { start
   );
 }
 
+interface FragmentHighlight {
+  fragmentId?: string;
+  start: number;
+  end: number;
+}
+
 export interface TrackingToolViewProps {
   summary: TrackingSummary;
   toolId: string;
@@ -52,10 +58,17 @@ export interface TrackingToolViewProps {
   rawInput: string;
   rawOutput: string;
   inputHighlight?: { start: number; end: number } | null;
+  /** Active find match on one of the card's visible result fragments. */
+  resultHighlight?: FragmentHighlight | null;
 }
 
-export function TrackingToolView({ summary, toolId, statusNode, copyNode, rawInput, rawOutput, inputHighlight = null }: TrackingToolViewProps) {
+export function TrackingToolView({ summary, toolId, statusNode, copyNode, rawInput, rawOutput, inputHighlight = null, resultHighlight = null }: TrackingToolViewProps) {
   const { error } = summary;
+  const fragment = (id: string, text: string) => (
+    <span data-fragment-id={id}>
+      <HighlightedLine text={text} highlight={resultHighlight?.fragmentId === id ? resultHighlight : null} />
+    </span>
+  );
   return (
     <div className={`tool-block tracking-tool-block ${summary.tone}`} data-tool-id={toolId}>
       <div className="tool-block-header">
@@ -78,8 +91,8 @@ export function TrackingToolView({ summary, toolId, statusNode, copyNode, rawInp
       )}
       {summary.facts.length > 0 && (
         <dl className="tracking-tool-facts">
-          {summary.facts.map((fact) => (
-            <div key={fact.label}><dt>{fact.label}</dt><dd>{fact.text}</dd></div>
+          {summary.facts.map((fact, index) => (
+            <div key={fact.label}><dt>{fact.label}</dt><dd>{fragment(`tracking-fact-${index}`, fact.text)}</dd></div>
           ))}
         </dl>
       )}
@@ -88,17 +101,17 @@ export function TrackingToolView({ summary, toolId, statusNode, copyNode, rawInp
           {summary.notes.map((note, index) => (
             <div key={`${note.label}-${index}`} className="tracking-tool-note">
               <span className="tracking-tool-note-label">{note.label}</span>
-              <span className="tracking-tool-note-text">{note.text}</span>
+              <span className="tracking-tool-note-text">{fragment(`tracking-note-${index}`, note.text)}</span>
             </div>
           ))}
         </div>
       )}
       {summary.rows.length > 0 && (
         <ul className="tracking-tool-rows">
-          {summary.rows.map((row) => (
+          {summary.rows.map((row, index) => (
             <li key={row.id}>
-              <span className="tracking-tool-row-title">{row.title}</span>
-              <span className="tracking-tool-row-meta">{row.kindLabel} · {row.status}</span>
+              <span className="tracking-tool-row-title">{fragment(`tracking-row-${index}-title`, row.title)}</span>
+              <span className="tracking-tool-row-meta">{fragment(`tracking-row-${index}-meta`, `${row.kindLabel} · ${row.status}`)}</span>
             </li>
           ))}
         </ul>
@@ -160,11 +173,14 @@ export function TrackingReadGroup<T>({
   titles,
   renderCard,
   collapsedExtras,
+  anchorOf,
 }: {
   group: TrackingReadGroupEntry<T>;
   titles: readonly string[];
   renderCard: (item: T, index: number) => ReactNode;
   collapsedExtras?: ReactNode;
+  /** Message/tool identity of a grouped call, kept addressable while the group is collapsed. */
+  anchorOf: (item: T) => { messageId: string; toolId: string; sequenceId: number };
 }) {
   const [expanded, setExpanded] = useState(false);
   const titleList = titles.join('\n');
@@ -189,6 +205,19 @@ export function TrackingReadGroup<T>({
           {!expanded && <span className="compact-tool-card-summary tracking-read-group-titles">{preview}</span>}
         </button>
         {!expanded && collapsedExtras}
+        {!expanded && group.entries.map(({ item }) => {
+          const anchor = anchorOf(item);
+          return (
+            <span
+              key={`${anchor.messageId}-${anchor.toolId}`}
+              className="tracking-read-group-anchor"
+              aria-hidden="true"
+              data-sequence-id={anchor.sequenceId}
+              data-message-id={anchor.messageId}
+              data-tool-id={anchor.toolId}
+            />
+          );
+        })}
       </div>
       {expanded && (
         <div className="tracking-read-group-items">

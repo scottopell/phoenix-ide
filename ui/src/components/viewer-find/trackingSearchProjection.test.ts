@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { RenderUnit } from '../../conversation/renderUnits';
 import { buildConversationSearchProjection } from './searchProjections';
 import {
-  agentWith, ITEM_ID, readDetail, receipt, resultMessage, REVISION_CONFLICT, trackingInput,
+  agentWith, ITEM_ID, listPage, readDetail, receipt, resultMessage, REVISION_CONFLICT, trackingInput,
 } from '../../testFixtures/trackingTool';
 
 const use = (id: string, request: Record<string, unknown>) => ({ type: 'tool_use', id, name: 'tracking', input: trackingInput(request) });
@@ -46,5 +46,24 @@ describe('tracking tool find-in-conversation projection', () => {
     }];
     expect(buildConversationSearchProjection(units, 'Revision conflict — reread needed', { density: 'full' }).matches).toHaveLength(1);
     expect(buildConversationSearchProjection(units, 'Serialization error', { density: 'full' }).matches).toHaveLength(0);
+  });
+
+  it('indexes visible list rows and notes with fragment reveal targets, still excluding hidden JSON', () => {
+    const agent = agentWith('a1', [use('t-list', { op: 'list' }), use('t-read', { op: 'read', id: ITEM_ID })]);
+    const units: RenderUnit[] = [{
+      kind: 'agent_turn', key: 'a1', isFirstInTurn: true, agent,
+      toolResultsByUseId: new Map([
+        ['t-list', resultMessage('t-list', listPage())],
+        ['t-read', resultMessage('t-read', readDetail({ reviewRequired: true }))],
+      ]),
+    }];
+    const list = buildConversationSearchProjection(units, 'Ask about retention', { density: 'full' });
+    expect(list.matches).toHaveLength(1);
+    const rowSource = list.sources.find((s) => s.fragmentId === 'tracking-row-1-title');
+    expect(rowSource?.revealTarget).toEqual({ kind: 'tool-result-terminal', toolUseId: 't-list', fragmentId: 'tracking-row-1-title', family: 'opaque' });
+    expect(buildConversationSearchProjection(units, 'Resume with the old plan', { density: 'full' }).matches).toHaveLength(1);
+    expect(buildConversationSearchProjection(units, 'Historical note body', { density: 'full' }).sources.find((s) => s.fragmentId === 'tracking-note-0')).toBeDefined();
+    // evidence quotations and revisions are inside collapsed disclosures
+    expect(buildConversationSearchProjection(units, 'user_typed', { density: 'full' }).matches).toHaveLength(0);
   });
 });

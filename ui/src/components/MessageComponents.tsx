@@ -809,6 +809,7 @@ function CompactToolStripImpl({
             group={entry}
             titles={entry.entries.map(({ item }) => item.tracking?.label ?? item.inputSummary)}
             renderCard={renderCard}
+            anchorOf={(item) => ({ messageId: item.ownerMessage.message_id, toolId: item.toolId, sequenceId: item.ownerMessage.sequence_id })}
             collapsedExtras={entry.entries.filter(({ item, index }) => isFirstCardForOwner(item, index)).map(({ item }) => ownerCopy(item))}
           />
         )
@@ -3078,6 +3079,7 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
         rawInput={JSON.stringify(input, null, 2)}
         rawOutput={rawResultText}
         inputHighlight={inputActiveHighlight}
+        resultHighlight={activeHighlight?.owner === 'tool-result' && activeHighlight.toolUseId === toolId ? activeHighlight : null}
       />
     );
   }

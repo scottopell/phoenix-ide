@@ -115,6 +115,34 @@ describe('expanded tracking card', () => {
     expect(malformed.container.querySelector('details:last-of-type pre')!.textContent).toBe('{"item": ');
   });
 
+  it('highlights a find match inside visible notes and list rows', () => {
+    const note = render(
+      <MemoryRouter>
+        <ToolUseBlock
+          block={block('t1', { op: 'read', id: ITEM_ID })}
+          result={resultMessage('t1', readDetail())}
+          onOpenFile={undefined}
+          showMissingResult={false}
+          activeHighlight={{ owner: 'tool-result', toolUseId: 't1', fragmentId: 'tracking-note-0', start: 0, end: 10 }}
+        />
+      </MemoryRouter>,
+    );
+    expect(note.container.querySelector('[data-fragment-id="tracking-note-0"] mark')).toHaveTextContent('Historical');
+    note.unmount();
+    const row = render(
+      <MemoryRouter>
+        <ToolUseBlock
+          block={block('t2', { op: 'list' })}
+          result={resultMessage('t2', listPage())}
+          onOpenFile={undefined}
+          showMissingResult={false}
+          activeHighlight={{ owner: 'tool-result', toolUseId: 't2', fragmentId: 'tracking-row-1-title', start: 4, end: 9 }}
+        />
+      </MemoryRouter>,
+    );
+    expect(row.container.querySelector('[data-fragment-id="tracking-row-1-title"] mark')).toHaveTextContent('about');
+  });
+
   it('highlights a find match inside the visible summary line', () => {
     const { container } = render(
       <MemoryRouter>
@@ -178,8 +206,13 @@ describe('compact tracking strip', () => {
     // one copy button per owner message even while the group is collapsed
     expect(strip.querySelectorAll('.compact-tool-owner-copy')).toHaveLength(2);
 
+    // collapsed members stay addressable for message jumps and deep links
+    const anchors = Array.from(strip.querySelectorAll('.tracking-read-group-anchor'));
+    expect(anchors.map((a) => [a.getAttribute('data-message-id'), a.getAttribute('data-tool-id')])).toEqual([['m1', 'r1'], ['m1', 'r2'], ['m2', 'r3']]);
+
     fireEvent.click(chip);
     expect(chip).toHaveAttribute('aria-expanded', 'true');
+    expect(strip.querySelectorAll('.tracking-read-group-anchor')).toHaveLength(0);
     const cards = strip.querySelectorAll('.tracking-read-group .compact-tool-card[data-tool-id]');
     expect(Array.from(cards).map((c) => c.getAttribute('data-tool-id'))).toEqual(['r1', 'r2', 'r3']);
     expect(cards[1]).toHaveTextContent('Read tracking item · Second item · rev 4');
