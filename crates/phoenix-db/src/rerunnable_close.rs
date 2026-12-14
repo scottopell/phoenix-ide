@@ -228,8 +228,8 @@ impl Database {
         for proof in proofs {
             match Self::retire_work_scope_lifecycle_tx(&mut tx, proof, "closed").await? {
                 WorkScopeRetirementOutcome::Retired => {}
-                other @ WorkScopeRetirementOutcome::AlreadyRetired
-                | other @ WorkScopeRetirementOutcome::Blocked(_) => {
+                other @ (WorkScopeRetirementOutcome::AlreadyRetired
+                | WorkScopeRetirementOutcome::Blocked(_)) => {
                     return Err(DbError::CloseFoundationConflict(format!(
                         "scope retirement refused: {other:?}"
                     )));

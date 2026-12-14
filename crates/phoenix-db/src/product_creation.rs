@@ -2276,6 +2276,85 @@ impl Database {
         Ok(())
     }
 
+    async fn handle_new_product_creation_insert_race(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        local_instance_id: &str,
+        current_gc_transcript_id: Option<&str>,
+        authority: Option<&FederationConversationAuthority>,
+        intent: &ProductCreationIntent,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>> {
+        use crate::workflow::LocalAuthorityResult;
+
+        if tx.rollback().await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        let race_tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return LocalAuthorityResult::DurableFactEstablished(Err(error.into()));
+            }
+        };
+        self.handle_product_creation_insert_race(
+            race_tx,
+            request_id,
+            local_instance_id,
+            current_gc_transcript_id,
+            authority,
+            intent,
+        )
+        .await
+    }
+
+    async fn finish_new_product_creation_acceptance(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        commit: ProductCreationCommit,
+        request_id: &str,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>> {
+        use crate::workflow::LocalAuthorityResult;
+
+        if commit.execute(tx).await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        let record = match self.load_product_creation_job(request_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return LocalAuthorityResult::DurableFactEstablished(Err(DbError::Serialization(
+                    "accepted product creation job missing".to_string(),
+                )));
+            }
+            Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error)),
+        };
+        LocalAuthorityResult::DurableFactEstablished(Ok(ProductCreationAcceptOutcome::Accepted(
+            record,
+        )))
+    }
+
+    async fn insert_new_product_creation_records(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        accepted_product_conversation_id: &ProductConversationId,
+        intent: &ProductCreationIntent,
+        now: i64,
+        project_capture: Option<&ProjectCreationCapture>,
+    ) -> DbResult<u64> {
+        let inserted = Self::insert_product_creation_job_on(
+            tx,
+            request_id,
+            accepted_product_conversation_id,
+            intent,
+            now,
+        )
+        .await?;
+        if let Some(capture) = project_capture {
+            Self::insert_product_creation_project_capture_on(tx, request_id, capture, intent)
+                .await?;
+        }
+        Ok(inserted)
+    }
+
     async fn accept_new_product_creation_authorized<F>(
         &self,
         mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
@@ -2285,6 +2364,8 @@ impl Database {
     where
         F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
+        use crate::workflow::LocalAuthorityResult;
+
         let NewProductCreationContext {
             request_id,
             current_gc_transcript_id,
@@ -2295,7 +2376,6 @@ impl Database {
             accepted_product_conversation_id,
             now,
         } = context;
-        use crate::workflow::LocalAuthorityResult;
         macro_rules! rollback_try {
             ($result:expr) => {
                 match $result {
@@ -2346,36 +2426,20 @@ impl Database {
         );
         rollback_try!(normalize_product_creation_intent(&intent));
         let inserted = rollback_try!(
-            Self::insert_product_creation_job_on(
+            Self::insert_new_product_creation_records(
                 &mut tx,
                 request_id,
                 &accepted_product_conversation_id,
                 &intent,
                 now,
+                project_capture,
             )
             .await
         );
-        if let Some(capture) = project_capture {
-            rollback_try!(
-                Self::insert_product_creation_project_capture_on(
-                    &mut tx, request_id, capture, &intent,
-                )
-                .await
-            );
-        }
         if inserted == 0 {
-            if tx.rollback().await.is_err() {
-                return LocalAuthorityResult::DurableFactUnclassified;
-            }
-            let race_tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
-                Ok(tx) => tx,
-                Err(error) => {
-                    return LocalAuthorityResult::DurableFactEstablished(Err(error.into()));
-                }
-            };
             return self
-                .handle_product_creation_insert_race(
-                    race_tx,
+                .handle_new_product_creation_insert_race(
+                    tx,
                     request_id,
                     local_instance_id,
                     current_gc_transcript_id,
@@ -2384,21 +2448,8 @@ impl Database {
                 )
                 .await;
         }
-        if commit.execute(tx).await.is_err() {
-            return LocalAuthorityResult::DurableFactUnclassified;
-        }
-        let record = match self.load_product_creation_job(request_id).await {
-            Ok(Some(record)) => record,
-            Ok(None) => {
-                return LocalAuthorityResult::DurableFactEstablished(Err(DbError::Serialization(
-                    "accepted product creation job missing".to_string(),
-                )));
-            }
-            Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error)),
-        };
-        LocalAuthorityResult::DurableFactEstablished(Ok(ProductCreationAcceptOutcome::Accepted(
-            record,
-        )))
+        self.finish_new_product_creation_acceptance(tx, commit, request_id)
+            .await
     }
 
     async fn accept_product_creation_authorized<F>(
@@ -5758,7 +5809,7 @@ mod product_creation_tests {
             .bind(product.as_str()).bind(wrong_scope.as_str()).execute(&mut *other_tx).await.unwrap();
         other_tx.commit().await.unwrap();
         assert!(db
-            .bound_project_managed_retirement_targets(&product, &wrong_scope)
+            .bound_project_managed_retirement_targets(product, &wrong_scope)
             .await
             .unwrap()
             .is_none());
@@ -5786,7 +5837,7 @@ mod product_creation_tests {
                 .bind(&id).execute(db.pool()).await.unwrap();
         }
         let targets = db
-            .bound_project_managed_retirement_targets(&product, &scope)
+            .bound_project_managed_retirement_targets(product, scope)
             .await
             .unwrap()
             .unwrap();
@@ -5799,7 +5850,7 @@ mod product_creation_tests {
         );
         sqlx::query("DELETE FROM product_creation_project_realized_roots WHERE reservation_id = 'binding-request:project-root:2'").execute(db.pool()).await.unwrap();
         assert!(db
-            .bound_project_managed_retirement_targets(&product, &scope)
+            .bound_project_managed_retirement_targets(product, scope)
             .await
             .unwrap()
             .is_none());
@@ -5816,7 +5867,7 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert!(db
-            .bound_project_managed_retirement_targets(&product, &scope)
+            .bound_project_managed_retirement_targets(product, scope)
             .await
             .unwrap()
             .is_none());
@@ -5835,7 +5886,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db
-            .bound_project_managed_retirement_targets(&product, &scope)
+            .bound_project_managed_retirement_targets(product, scope)
             .await
             .unwrap()
             .is_none());

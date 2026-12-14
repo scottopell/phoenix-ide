@@ -374,8 +374,8 @@ async fn finish_rejects_a_transcript_that_is_no_longer_latest() {
         .unwrap()
     {
         crate::ContinueOutcome::Created(conversation) => conversation,
-        other @ crate::ContinueOutcome::AlreadyContinued(_)
-        | other @ crate::ContinueOutcome::ParentNotContextExhausted { .. } => {
+        other @ (crate::ContinueOutcome::AlreadyContinued(_)
+        | crate::ContinueOutcome::ParentNotContextExhausted { .. }) => {
             panic!("expected continuation, got {other:?}");
         }
     };
