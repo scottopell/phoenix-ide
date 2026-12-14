@@ -4468,6 +4468,19 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap();
             assert_eq!(ready.roots.len(), 2);
+            let plan = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &claimed.claim,
+                    |_, _| panic!("the persisted mixed-root plan must replay"),
+                )
+                .await
+                .unwrap();
+            let workspace = plan.owned_workspace_path.as_deref().unwrap();
+            assert!(
+                !Path::new(workspace).exists(),
+                "readiness observation must not realize the persisted workspace plan"
+            );
             assert!(matches!(
                 &ready.roots[0],
                 ReadyProjectRoot::Managed { ordinal: 0, .. }
@@ -4580,6 +4593,20 @@ mod product_creation_delivery_replay_tests {
                 .unwrap();
             assert!(successor.claim.generation > claimed.claim.generation);
 
+            let replay_before_first_git_effect = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &successor.claim,
+                    |_, _| panic!("successor must replay the persisted replacement plan"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(replay_before_first_git_effect, initial_plan);
+            assert!(
+                !destination.exists(),
+                "replacement plan replay must precede Git"
+            );
+
             let outcome = process_product_creation_until_closed(manager, successor.clone()).await;
             assert!(outcome.unwrap_err().contains("publication is blocked"));
 
@@ -4623,6 +4650,10 @@ mod product_creation_delivery_replay_tests {
                     .unwrap()
                     .as_deref(),
                 Some(token)
+            );
+            assert!(
+                !Path::new(replay.owned_workspace_path.as_deref().unwrap()).exists(),
+                "the first managed Git effect must not expose an unverified workspace"
             );
         }
 
@@ -4884,6 +4915,197 @@ mod product_creation_delivery_replay_tests {
 
     fn path_leaf(path: &str) -> &str {
         Path::new(path).file_name().unwrap().to_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn successor_worker_recovers_mixed_plan_after_git_add_and_witness() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            first,
+            second,
+            claimed,
+            ..
+        } = &state;
+        let request = "worker-project-request";
+        let accepted = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let pins = resolve_project_root_pins(manager, claimed, &accepted)
+            .await
+            .unwrap();
+        let initial_plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(
+            initial_plan.roots[0]
+                .managed_checkout_path
+                .as_deref()
+                .unwrap(),
+        );
+        let (pin, _) = pins[0].clone().expect("managed root has a pin");
+        let repository = first.to_str().unwrap();
+        let reservation = db
+            .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+                request_id: request,
+                claim: &claimed.claim,
+                ordinal: 0,
+                repository,
+                destination: destination.to_str().unwrap(),
+                oid: &pin,
+                expected_token: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let token = reservation
+            .reservation
+            .ownership_token
+            .as_deref()
+            .unwrap()
+            .to_owned();
+        create_project_managed_worktree_if_missing(
+            &accepted,
+            &accepted.roots[0],
+            repository,
+            &destination,
+            destination.to_str().unwrap(),
+            &pin,
+            &token,
+        )
+        .unwrap();
+        let interrupted_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+        let shared_identity = match &accepted.roots[1] {
+            crate::db::ProjectRootIntent::SharedDirectory { identity, .. } => identity.clone(),
+            other => panic!("expected shared directory, got {other:?}"),
+        };
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+
+        let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(successor_time);
+        let successor = db
+            .claim_product_creation(
+                request,
+                "successor-worker",
+                "successor-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(successor.claim.generation > claimed.claim.generation);
+
+        let stale_marked = db
+            .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+                request_id: request,
+                claim: &claimed.claim,
+                ordinal: 0,
+                repository,
+                destination: destination.to_str().unwrap(),
+                oid: &pin,
+                token: &token,
+                identity: &interrupted_identity,
+            })
+            .await
+            .unwrap();
+        assert!(!stale_marked, "interrupted worker's claim is fenced");
+        assert_eq!(
+            process_product_creation_until_closed(manager, claimed.clone())
+                .await
+                .unwrap_err(),
+            "product creation claim was lost before processing"
+        );
+        let unpublished = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert!(unpublished.published_product_id.is_none());
+        assert!(unpublished.published_conversation_id.is_none());
+
+        let replay = db
+            .load_or_create_project_workspace_plan(request, &successor.claim, |_, _| {
+                panic!("successor must use the persisted mixed-root plan")
+            })
+            .await
+            .unwrap();
+        assert_eq!(replay, initial_plan);
+        assert_eq!(
+            replay.roots[0].managed_checkout_path.as_deref(),
+            Some(destination.to_str().unwrap())
+        );
+        let outcome = process_product_creation_until_closed(manager, successor.clone()).await;
+        assert!(outcome.unwrap_err().contains("publication is blocked"));
+
+        let (successor_pin, _) = db
+            .claimed_project_root_pin(request, &successor.claim, 0)
+            .await
+            .unwrap()
+            .expect("successor retains the persisted exact pin");
+        assert_eq!(successor_pin, pin);
+        let observed = db
+            .claimed_project_managed_reservation(request, &successor.claim, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.reservation.resource_identity,
+            destination.to_string_lossy()
+        );
+        assert_eq!(
+            observed.reservation.ownership_token.as_deref(),
+            Some(token.as_str())
+        );
+        assert_eq!(observed.reservation.status, "present");
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            interrupted_identity,
+            "successor must retain the physical checkout created before interruption"
+        );
+        assert_eq!(
+            std::fs::read_to_string(product_creation_owner_marker_path(&destination).unwrap())
+                .unwrap(),
+            token
+        );
+        let lock = RepositoryMutationLock::acquire(Path::new(repository)).unwrap();
+        observe_registered_project_worktree(
+            &lock,
+            &ProjectWorktreeObservationInput {
+                reservation: &observed.reservation,
+                request_id: request,
+                ordinal: 0,
+                generation: successor.claim.generation,
+            },
+            Path::new(repository),
+            &destination,
+            &pin,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity,
+            "shared root identity survives managed-root recovery"
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
     }
 
     #[tokio::test]
