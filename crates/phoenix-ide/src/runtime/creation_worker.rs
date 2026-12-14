@@ -3772,7 +3772,7 @@ mod product_creation_delivery_replay_tests {
             let (repository_dir, first) = initialized_product_repository();
             let temp = tempfile::tempdir().unwrap();
             let second = temp.path().join("shared");
-            std::fs::create_dir(second).unwrap();
+            std::fs::create_dir(&second).unwrap();
             std::fs::write(second.join("keep"), b"shared original").unwrap();
             let roots = vec![
                 crate::db::ProjectBlueprintRoot {
