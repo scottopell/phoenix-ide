@@ -63,9 +63,14 @@ THE SYSTEM SHALL NOT fail startup or configuration validation for that reason
 AND SHALL use the replacement for `[routing].default_model`
 AND SHALL ignore, with a logged warning, per-model entries for that identifier in `[routing].models`, exact `include` / `exclude` entries, name overrides, output caps, and request-model overrides
 
-THE built-in OpenAI Responses catalog SHALL contain exactly `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`
+THE built-in OpenAI Responses catalog SHALL contain exactly `gpt-6.3-astra`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gpt-6.1-terra`, and `gpt-6-luna`
 AND SHALL NOT contain `gpt-5.3-codex`, `gpt-5.4-mini`, `gpt-5.4`, `gpt-5.5`, `gpt-5.6-sol`, `gpt-5.6-luna`, `gpt-5.6-terra`, `gpt-6-astra`, `gpt-6-sol`, or `gpt-6.1-sol`
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs
+
+WHEN a configured route serves `gpt-6.3-astra`
+THE SYSTEM SHALL expose its 128,000-token output ceiling and its low, medium, high, xhigh, and max reasoning efforts
+AND SHALL expose a 1,050,000-token context window on direct Responses routes and a 272,000-token window on the Codex bridge
+AND SHALL offer Fast mode on the official OpenAI Responses endpoint and the Codex bridge
 
 THE built-in Google gateway catalog SHALL include `google/gemini-4-neon`, `google/gemini-4-hydrogen`, `google/gemini-4-carbon`, `google/gemini-4-argon`, and `google/gemini-3.8-flash`
 AND SHALL use an explicitly configured OpenAI Chat Completions-compatible endpoint with Google provider-family metadata

@@ -3138,9 +3138,6 @@ mod tests {
             openai_api_key: Some("test-key".to_string()),
             ..Default::default()
         });
-        assert!(direct.get("gpt-6.2-astra").is_some());
-        assert_eq!(direct.context_window("gpt-6.2-astra"), 1_050_000);
-
         let dir = tempfile::tempdir().unwrap();
         let codex_config = LlmConfig {
             use_codex_auth: true,
@@ -3148,14 +3145,28 @@ mod tests {
             ..Default::default()
         };
         let omitted = ModelRegistry::new_with_codex_catalog(&codex_config, Some(&HashSet::new()));
-        assert!(omitted.get("gpt-6.2-astra").is_some());
         assert!(omitted.get("gpt-6.2-sol").is_some());
-        assert_eq!(omitted.context_window("gpt-6.2-astra"), 272_000);
 
-        let catalog = HashSet::from(["gpt-6.2-astra".to_string()]);
+        let astra_models = ["gpt-6.2-astra", "gpt-6.3-astra"];
+        let catalog = HashSet::from(astra_models.map(str::to_owned));
         let listed = ModelRegistry::new_with_codex_catalog(&codex_config, Some(&catalog));
-        assert!(listed.get("gpt-6.2-astra").is_some());
-        assert_eq!(listed.context_window("gpt-6.2-astra"), 272_000);
+        for (registry, context_window, uses_codex) in [
+            (&direct, 1_050_000, false),
+            (&omitted, 272_000, true),
+            (&listed, 272_000, true),
+        ] {
+            let models = registry.available_model_info();
+            for id in astra_models {
+                let model = models.iter().find(|model| model.id == id).unwrap();
+                assert_eq!(model.context_window, context_window, "{id}");
+                assert_eq!(
+                    model.service_tier_capabilities,
+                    ServiceTierCapabilities::Supported,
+                    "{id}",
+                );
+                assert_eq!(registry.get(id).unwrap().uses_codex_bridge(), uses_codex);
+            }
+        }
     }
 
     #[test]
@@ -3877,6 +3888,7 @@ mod tests {
         for id in [
             "gpt-6.2-sol",
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "gpt-6.1-terra",
             "gpt-6-luna",
         ] {
@@ -3916,6 +3928,7 @@ mod tests {
         assert!(outcome.credential_loaded);
         for id in [
             "gpt-6.2-astra",
+            "gpt-6.3-astra",
             "gpt-6.2-sol",
             "gpt-6.1-terra",
             "gpt-6-luna",

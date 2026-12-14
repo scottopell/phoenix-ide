@@ -353,6 +353,7 @@ execution = [{model = "luna", connection = "codex", reasoning_effort = "low"}]
         for definition in [
             catalog.tool_definition("gpt-6-luna", true, false),
             catalog.tool_definition("gpt-6.2-astra", true, false),
+            catalog.tool_definition("gpt-6.3-astra", true, false),
             catalog.tool_definition("gpt-6-sol", true, false),
             catalog.tool_definition("gpt-6.1-sol", true, false),
             catalog.tool_definition("gpt-6.2-sol", false, false),

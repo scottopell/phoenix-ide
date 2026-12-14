@@ -362,6 +362,47 @@
         "auth_style": "ApiKey",
         "headers": [],
         "request_tags": {}
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://api.openai.com/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_direct",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": true,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiHosted",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": null,
+        "auth_style": "ApiKey",
+        "headers": [],
+        "request_tags": {}
       }
     }
   },
@@ -698,6 +739,47 @@
         },
         "outbound_model_name": "gpt-6.2-sol",
         "continuation_route_key": "openai:gpt-6.2-sol:https://api.openai.com/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_direct",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": true,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiHosted",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": null,
+        "auth_style": "ApiKey",
+        "headers": [],
+        "request_tags": {}
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://api.openai.com/v1/responses",
         "diagnostic_route_class": "open_ai_responses_direct",
         "uses_codex_bridge": false,
         "uses_official_openai_responses": true,
@@ -1269,6 +1351,47 @@
         "auth_style": "ApiKey",
         "headers": [],
         "request_tags": {}
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://api.openai.com/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_direct",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": true,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiHosted",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": null,
+        "auth_style": "ApiKey",
+        "headers": [],
+        "request_tags": {}
       }
     }
   },
@@ -1674,6 +1797,64 @@
         },
         "outbound_model_name": "gpt-6.2-sol",
         "continuation_route_key": "openai:gpt-6.2-sol:https://chatgpt.com/backend-api/codex/responses:codex-account=\"acc-1\"",
+        "diagnostic_route_class": "codex_auth",
+        "uses_codex_bridge": true,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiClient",
+        "continuation_request_limits": "MaxInputItems { total: 901, prefix_items: 2 }",
+        "context_window": 272000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "chatgpt-account-id",
+            "acc-1"
+          ],
+          [
+            "OpenAI-Beta",
+            "responses=experimental"
+          ],
+          [
+            "originator",
+            "phoenix-ide"
+          ]
+        ],
+        "request_tags": {}
+      },
+      "gpt-6.3-astra": {
+        "connection": "codex",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://chatgpt.com/backend-api/codex/responses:codex-account=\"acc-1\"",
         "diagnostic_route_class": "codex_auth",
         "uses_codex_bridge": true,
         "uses_official_openai_responses": false,
@@ -2456,6 +2637,68 @@
           ]
         ],
         "request_tags": {}
+      },
+      "gpt-6.3-astra": {
+        "connection": "codex",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://chatgpt.com/backend-api/codex/responses:codex-account=\"acc-1\"",
+        "diagnostic_route_class": "codex_auth",
+        "uses_codex_bridge": true,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiClient",
+        "continuation_request_limits": "MaxInputItems { total: 901, prefix_items: 2 }",
+        "context_window": 272000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ],
+          [
+            "chatgpt-account-id",
+            "acc-1"
+          ],
+          [
+            "OpenAI-Beta",
+            "responses=experimental"
+          ],
+          [
+            "originator",
+            "phoenix-ide"
+          ]
+        ],
+        "request_tags": {}
       }
     }
   },
@@ -2649,6 +2892,60 @@
         },
         "outbound_model_name": "gpt-6.2-sol",
         "continuation_route_key": "openai:gpt-6.2-sol:https://chatgpt.com/backend-api/codex/responses:codex-account=\"acc-1\"",
+        "diagnostic_route_class": "codex_auth",
+        "uses_codex_bridge": true,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiClient",
+        "continuation_request_limits": "MaxInputItems { total: 901, prefix_items: 2 }",
+        "context_window": 272000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "chatgpt-account-id",
+            "acc-1"
+          ],
+          [
+            "OpenAI-Beta",
+            "responses=experimental"
+          ],
+          [
+            "originator",
+            "phoenix-ide"
+          ]
+        ],
+        "request_tags": {}
+      },
+      "gpt-6.3-astra": {
+        "connection": "codex",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://chatgpt.com/backend-api/codex/responses:codex-account=\"acc-1\"",
         "diagnostic_route_class": "codex_auth",
         "uses_codex_bridge": true,
         "uses_official_openai_responses": false,
@@ -3389,6 +3686,59 @@
           "env": "dev",
           "team": "ide"
         }
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://gateway.example.test/openai/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Eager",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://gateway.example.test/openai/v1/responses",
+        "auth_style": "ApiKey",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
       }
     }
   },
@@ -4091,6 +4441,59 @@
           "env": "dev",
           "team": "ide"
         }
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://gateway.example.test/openai/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Eager",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://gateway.example.test/openai/v1/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
       }
     }
   },
@@ -4441,6 +4844,49 @@
         },
         "outbound_model_name": "gpt-6.2-sol",
         "continuation_route_key": "openai:gpt-6.2-sol:https://api.openai.com/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": true,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiHosted",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://api.openai.com/v1/responses",
+        "auth_style": "PlainBearer",
+        "headers": [],
+        "request_tags": {
+          "team": "ide"
+        }
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://api.openai.com/v1/responses",
         "diagnostic_route_class": "open_ai_responses_compatible",
         "uses_codex_bridge": false,
         "uses_official_openai_responses": true,
@@ -5133,6 +5579,59 @@
         },
         "outbound_model_name": "gpt-6.2-sol",
         "continuation_route_key": "openai:gpt-6.2-sol:https://gateway.example.test/openai/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Eager",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://gateway.example.test/openai/v1/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://gateway.example.test/openai/v1/responses",
         "diagnostic_route_class": "open_ai_responses_compatible",
         "uses_codex_bridge": false,
         "uses_official_openai_responses": false,
@@ -6252,6 +6751,59 @@
           "env": "dev",
           "team": "ide"
         }
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://gateway.example.test/openai/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Eager",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://gateway.example.test/openai/v1/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
       }
     }
   },
@@ -7084,6 +7636,60 @@
         ],
         "request_tags": {}
       },
+      "gpt-6.3-astra": {
+        "connection": "codex",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://chatgpt.com/backend-api/codex/responses:codex-account=\"acc-1\"",
+        "diagnostic_route_class": "codex_auth",
+        "uses_codex_bridge": true,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "OpenAiClient",
+        "continuation_request_limits": "MaxInputItems { total: 901, prefix_items: 2 }",
+        "context_window": 272000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": true,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://chatgpt.com/backend-api/codex/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "chatgpt-account-id",
+            "acc-1"
+          ],
+          [
+            "OpenAI-Beta",
+            "responses=experimental"
+          ],
+          [
+            "originator",
+            "phoenix-ide"
+          ]
+        ],
+        "request_tags": {}
+      },
       "openai-compatible/custom": {
         "connection": "openai_responses",
         "route_efforts": {
@@ -7861,6 +8467,59 @@
         },
         "outbound_model_name": "gpt-6.2-sol",
         "continuation_route_key": "openai:gpt-6.2-sol:https://gateway.example.test/openai/v1/responses",
+        "diagnostic_route_class": "open_ai_responses_compatible",
+        "uses_codex_bridge": false,
+        "uses_official_openai_responses": false,
+        "uses_official_anthropic": false,
+        "tool_discovery_mode": "Eager",
+        "continuation_request_limits": "TokenWindowOnly",
+        "context_window": 1050000,
+        "effort_capabilities": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "supports_fast": false,
+        "output_token_limit": 128000,
+        "provider_display_name": "OpenAI",
+        "endpoint": "https://gateway.example.test/openai/v1/responses",
+        "auth_style": "PlainBearer",
+        "headers": [
+          [
+            "X-Org",
+            "eng"
+          ],
+          [
+            "X-Trace",
+            "on"
+          ]
+        ],
+        "request_tags": {
+          "env": "dev",
+          "team": "ide"
+        }
+      },
+      "gpt-6.3-astra": {
+        "connection": "openai_responses",
+        "route_efforts": {
+          "support": "supported",
+          "levels": [
+            "low",
+            "medium",
+            "high",
+            "xhigh",
+            "max"
+          ],
+          "native_default": "unknown"
+        },
+        "outbound_model_name": "gpt-6.3-astra",
+        "continuation_route_key": "openai:gpt-6.3-astra:https://gateway.example.test/openai/v1/responses",
         "diagnostic_route_class": "open_ai_responses_compatible",
         "uses_codex_bridge": false,
         "uses_official_openai_responses": false,
