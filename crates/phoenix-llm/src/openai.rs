@@ -40,13 +40,17 @@ mod tool_search;
 /// Priority: `base_url_override` (used as-is) > provider default.
 fn resolve_endpoint(base_url_override: Option<&str>) -> String {
     base_url_override.map_or_else(
-        || "https://api.openai.com/v1/responses".to_string(),
+        || OFFICIAL_RESPONSES_URL.to_string(),
         std::string::ToString::to_string,
     )
 }
 
+const OFFICIAL_RESPONSES_URL: &str = "https://api.openai.com/v1/responses";
+
 pub(crate) fn is_official_responses_route(base_url_override: Option<&str>) -> bool {
-    base_url_override.is_none_or(|url| url == "https://api.openai.com/v1/responses")
+    base_url_override.is_none_or(|url| {
+        reqwest::Url::parse(url).is_ok_and(|parsed| parsed.as_str() == OFFICIAL_RESPONSES_URL)
+    })
 }
 
 pub(crate) const OFFICIAL_CHAT_COMPLETIONS_URL: &str = "https://api.openai.com/v1/chat/completions";
@@ -7386,10 +7390,21 @@ mod tests {
     }
 
     #[test]
-    fn astra_fast_tier_is_supported_on_explicit_canonical_route() {
-        assert!(is_official_responses_route(Some(
-            "https://api.openai.com/v1/responses"
-        )));
+    fn equivalent_official_responses_endpoints_are_classified_as_direct() {
+        for url in [
+            OFFICIAL_RESPONSES_URL,
+            "https://API.OPENAI.COM:443/v1/responses",
+        ] {
+            assert!(is_official_responses_route(Some(url)), "{url}");
+        }
+        for url in [
+            "https://api.openai.com:444/v1/responses",
+            "https://api.openai.com/v1/responses?preview=1",
+            "https://api.openai.com/v1/responses/",
+            "https://gateway.example/v1/responses",
+        ] {
+            assert!(!is_official_responses_route(Some(url)), "{url}");
+        }
     }
 
     #[test]

@@ -3135,6 +3135,7 @@ mod tests {
     fn astra_registration_is_independent_across_direct_and_codex_routes() {
         let direct = ModelRegistry::new(&LlmConfig {
             openai_api_key: Some("test-key".to_string()),
+            openai_responses_base_url: Some("https://api.openai.com:443/v1/responses".into()),
             ..Default::default()
         });
         let dir = tempfile::tempdir().unwrap();

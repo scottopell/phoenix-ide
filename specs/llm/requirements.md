@@ -68,7 +68,8 @@ AND SHALL NOT contain `gpt-5.3-codex`, `gpt-5.4-mini`, `gpt-5.4`, `gpt-5.5`, `gp
 AND provider discovery SHALL NOT introduce a model that is absent from both the built-in and operator-configured catalogs
 
 WHEN a configured route serves `gpt-6.3-astra`
-THE SYSTEM SHALL expose its 128,000-token output ceiling and its low, medium, high, xhigh, and max reasoning efforts
+THE SYSTEM SHALL use 128,000 tokens as the model's output ceiling for request planning (REQ-LLM-004f)
+AND SHALL expose its low, medium, high, xhigh, and max reasoning efforts
 AND SHALL expose a 1,050,000-token context window on direct Responses routes and a 272,000-token window on the Codex bridge
 AND SHALL offer Fast mode on the official OpenAI Responses endpoint and the Codex bridge
 
@@ -946,6 +947,7 @@ AND SHALL let the plan serve a catalog model only when it declares an endpoint f
 
 WHEN a plan declares an official provider endpoint
 THE SYSTEM SHALL treat requests on it exactly as direct provider access
+AND SHALL classify any URL that parses to the canonical OpenAI Responses endpoint as official Responses access
 
 THE SYSTEM SHALL send a plan's `headers` and `request_tags` only on that plan's requests and listing calls
 AND SHALL reject blank header or tag keys, headers the plan's auth sets (`authorization`, `x-api-key`, case-insensitive), and `request_tags` on a plan with any official provider endpoint
