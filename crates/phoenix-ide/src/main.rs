@@ -48,7 +48,7 @@ fn exit_after_fatal_record<T>(finish: impl FnOnce(), exit: impl FnOnce(i32) -> T
     exit(phoenix_ide::FATAL_LOCAL_AUTHORITY_EXIT)
 }
 
-/// The arguments after `launchd` when this invocation is the LaunchAgent
+/// The arguments after `launchd` when this invocation is the `LaunchAgent`
 /// restart command. It is recognized before any other startup work.
 fn launchd_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
     let mut args = args.into_iter().skip(1);

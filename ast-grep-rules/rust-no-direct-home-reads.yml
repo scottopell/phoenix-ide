@@ -26,3 +26,6 @@ ignores:
   # The one sanctioned place that reads these vars: it is the type every other
   # subsystem resolves through.
   - "**/phoenix-core/src/runtime_env.rs"
+  # The installed LaunchAgent layout is fixed under the user's home by the
+  # deployment, not by this process's environment overrides.
+  - "**/phoenix-launchd/src/target.rs"

@@ -67,6 +67,16 @@ pub fn run(
         );
         return 0;
     }
+    if args.first().map(String::as_str) == Some("restart-helper") {
+        let system = System::new();
+        return helper_entry(
+            &args[1..],
+            nix::unistd::getuid().as_raw(),
+            &system.deps(),
+            out,
+            err,
+        );
+    }
     let target = match Target::production() {
         Ok(target) => target,
         Err(error) => {
@@ -166,29 +176,41 @@ pub fn run_with(
             print_json(out, &report);
             exit_code(report.ok)
         }
-        "restart-helper" => {
-            let (Some(manifest), Some(label), Some(uid)) = (
-                flag_value(rest, "--manifest"),
-                flag_value(rest, "--helper-label"),
-                flag_value(rest, "--uid").and_then(|uid| uid.parse::<u32>().ok()),
-            ) else {
-                return usage(err);
-            };
-            if rest.len() != 6 {
-                return usage(err);
-            }
-            run_helper(
-                &PathBuf::from(manifest),
-                label,
-                uid,
-                current_uid,
-                deps,
-                out,
-                err,
-            )
-        }
+        "restart-helper" => helper_entry(rest, current_uid, deps, out, err),
         _ => usage(err),
     }
+}
+
+/// The helper job's entry. It needs no production target: everything it acts
+/// on comes from its immutable manifest.
+fn helper_entry(
+    args: &[String],
+    current_uid: u32,
+    deps: &Deps<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> i32 {
+    let (Some(manifest), Some(label), Some(uid)) = (
+        flag_value(args, "--manifest"),
+        flag_value(args, "--helper-label"),
+        flag_value(args, "--uid").and_then(|uid| uid.parse::<u32>().ok()),
+    ) else {
+        let _ = writeln!(err, "{USAGE}");
+        return 2;
+    };
+    if args.len() != 6 {
+        let _ = writeln!(err, "{USAGE}");
+        return 2;
+    }
+    run_helper(
+        &PathBuf::from(manifest),
+        label,
+        uid,
+        current_uid,
+        deps,
+        out,
+        err,
+    )
 }
 
 fn flag_value<'a>(args: &'a [String], flag: &str) -> Option<&'a str> {

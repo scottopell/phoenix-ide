@@ -11,7 +11,6 @@ use std::io::{Read, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{Duration, Instant};
 
 use phoenix_launchd::cli::run_with;
 use phoenix_launchd::deps::System;
@@ -20,6 +19,7 @@ use phoenix_launchd::prepare::prepare;
 use phoenix_launchd::query::query;
 use phoenix_launchd::status::RestartState;
 use phoenix_launchd::target::Target;
+use phoenix_time::{Duration, Instant};
 
 const SHA: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
 const LIVE_LABEL: &str = "com.phoenix-ide.server";
@@ -153,6 +153,7 @@ fn wait_for<T>(what: &str, timeout: Duration, mut check: impl FnMut() -> Option<
             return value;
         }
         assert!(Instant::now() < deadline, "timed out waiting for {what}");
+        // test-timing-allow: polls a real launchd job whose state changes only as time passes
         phoenix_time::sleep_blocking(Duration::from_millis(100));
     }
 }
