@@ -225,7 +225,32 @@ describe('create / rename / continue cards', () => {
     expect(container).toHaveTextContent('Use this checkout');
     expect(container).toHaveTextContent('/home/dev/projects/phoenix-ide');
     expect(container).toHaveTextContent('not necessarily ready');
+    expect(container.querySelector('a')).toBeNull();
+  });
+
+  it('links a published creation but never a historical one', () => {
+    const published = renderCall(calls.createRead);
     expect(screen.getByRole('link', { name: 'Open conversation' })).toHaveAttribute('href', '/c/7c1d0e52-9b3a-4c8e-a1f4-2d6b8e0a3c91');
+    published.unmount();
+    const historical = JSON.stringify({ ...JSON.parse(calls.createRead.result), publication: { kind: 'historical', conversation_id: 'gone' } });
+    const view = renderCall(calls.createRead, historical);
+    expect(view.container.querySelector('a')).toBeNull();
+    expect(view.container).toHaveTextContent('historical and has no live route');
+    view.unmount();
+    const unpublished = JSON.stringify({ ...JSON.parse(calls.createRead.result), status: 'accepted', publication: null });
+    expect(renderCall(calls.createRead, unpublished).container.querySelector('a')).toBeNull();
+  });
+
+  it('keeps the full payload inspectable on action cards', () => {
+    const failed = JSON.stringify({ ...JSON.parse(calls.createRead.result), initial_objective_execution: { status: 'failed', reason: 'model quota exhausted' } });
+    const { container } = renderCall(calls.createRead, failed);
+    expect(container).toHaveTextContent('Failed: model quota exhausted');
+    const raw = summaryClosed(container, 'Raw result');
+    expect(raw.querySelector('pre')!.textContent).toBe(failed);
+    expect(raw.querySelector('button')).not.toBeNull();
+    const detail = JSON.stringify({ status: 'detail', canonical_route: '/c/slug', detail: { title: 'Old title', can_rename: true }, allowed_actions: ['detail', 'rename'] });
+    const rename = renderCall({ ...calls.renameApplied, input: { request: { op: 'detail', reference: 'slug' } } }, detail);
+    expect(summaryClosed(rename.container, 'Raw result').querySelector('pre')!.textContent).toBe(detail);
   });
 
   it('labels the default workspace as a managed worktree', () => {

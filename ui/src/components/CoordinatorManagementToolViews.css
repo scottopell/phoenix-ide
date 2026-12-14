@@ -141,3 +141,7 @@
 .cmt-subscription .cmt-details {
   flex-basis: 100%;
 }
+
+.cmt-raw {
+  position: relative;
+}

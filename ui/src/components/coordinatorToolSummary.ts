@@ -715,17 +715,20 @@ function parseCreate(input: Json, result: unknown): ActionView | null {
       statusLabel: accepted ? 'Accepted' : titleCase(status),
       tone: accepted ? 'ok' : 'neutral',
       rows,
-      linkConversationId: local ? productId : null,
+      linkConversationId: null,
       linkLabel: 'Open conversation',
       note: accepted ? 'Accepted; the conversation is not necessarily ready or started.' : null,
       summary: joinParts(['Create', cwd && clip(cwd, 50), workspace, titleCase(status), onPeer(peer)]),
     };
   }
   const stage = str(result['provisioning_stage']);
-  const execution = isRecord(result['initial_objective_execution']) ? str(result['initial_objective_execution']['status']) : null;
+  const executionRecord = isRecord(result['initial_objective_execution']) ? result['initial_objective_execution'] : null;
+  const execution = executionRecord ? str(executionRecord['status']) : null;
+  const executionReason = executionRecord ? str(executionRecord['reason']) : null;
   if (stage) rows.push({ label: 'Stage', value: titleCase(stage) });
-  if (execution) rows.push({ label: 'Objective', value: titleCase(execution) });
+  if (execution) rows.push({ label: 'Objective', value: executionReason ? `${titleCase(execution)}: ${clip(executionReason, 300)}` : titleCase(execution) });
   if (productId) rows.push({ label: 'Conversation', value: productId, mono: true });
+  const historical = publication !== null && publication['kind'] === 'historical';
   const error = str(result['error']);
   return {
     ...base,
@@ -733,9 +736,9 @@ function parseCreate(input: Json, result: unknown): ActionView | null {
     statusLabel: titleCase(status),
     tone: error ? 'bad' : status === 'published' || published ? 'ok' : 'neutral',
     rows,
-    linkConversationId: local ? published ?? productId : null,
+    linkConversationId: local && published !== null ? productId : null,
     linkLabel: 'Open conversation',
-    note: null,
+    note: historical ? 'The original publication is historical and has no live route.' : null,
     error,
     summary: joinParts(['Creation', titleCase(status), stage && titleCase(stage), execution && `objective ${execution.replace(/_/g, ' ')}`, onPeer(peer)]),
   };

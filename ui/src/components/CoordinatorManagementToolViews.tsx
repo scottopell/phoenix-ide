@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react';
 import { Link } from 'react-router-dom';
+import { CopyButton } from './CopyButton';
 import { safePrefix } from '../utils/textBounds';
 import './CoordinatorManagementToolViews.css';
 import {
@@ -114,7 +115,14 @@ function Disclosure({ summary, children }: { summary: string; children: ReactNod
 }
 
 function RawResult({ text }: { text: string }) {
-  return <Disclosure summary="Raw result"><pre className="cmt-pre">{safePrefix(text, RAW_RESULT_LIMIT)}</pre></Disclosure>;
+  return (
+    <Disclosure summary="Raw result">
+      <div className="cmt-raw">
+        <pre className="cmt-pre">{safePrefix(text, RAW_RESULT_LIMIT)}</pre>
+        <CopyButton text={text} title="Copy output" />
+      </div>
+    </Disclosure>
+  );
 }
 
 function IdList({ rows }: { rows: Array<[string, string | null | undefined]> }) {
@@ -377,7 +385,7 @@ function RemoteWatchCard({ view, resultText }: { view: Exclude<WatchView, { shap
   }
 }
 
-function ActionCard({ view }: { view: ActionView }) {
+function ActionCard({ view, resultText }: { view: ActionView; resultText: string }) {
   const link = view.linkConversationId;
   return (
     <div className={`coordinator-result-card cmt-card cmt-${view.tone}`} data-coordinator-tool={view.tool}>
@@ -394,6 +402,7 @@ function ActionCard({ view }: { view: ActionView }) {
       {link && <Row label="Link"><LocalConversationLink id={link} label={view.linkLabel} /></Row>}
       {view.note && <p className="coordinator-result-note">{view.note}</p>}
       {view.error && <p className="coordinator-result-error">{clip(view.error, 400)}</p>}
+      <RawResult text={resultText} />
     </div>
   );
 }
@@ -405,7 +414,7 @@ export function CoordinatorToolViewCard({ view, input, resultText }: { view: Coo
     case 'decide': return <DecideCard view={view} input={input} resultText={resultText} />;
     case 'send': return view.local ? <SendConversationMessageView response={view.local} /> : <RemoteSendCard view={view} resultText={resultText} />;
     case 'answer': return <AnswerCard view={view} resultText={resultText} />;
-    case 'action': return <ActionCard view={view} />;
+    case 'action': return <ActionCard view={view} resultText={resultText} />;
     case 'watch':
       if (view.shape === 'local_unwatch') return <UnwatchResultView response={view.outcome} />;
       if (view.shape === 'local_list') return <WatchingResultView response={view.watches} />;
