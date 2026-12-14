@@ -59,6 +59,8 @@ async function captureCoordinatorManagement({ page, id, outDir, viewport }) {
   return true;
 }
 
+process.env.CAPTURE_STORIES ??= 'coordinator-management-full,coordinator-management-compact';
+
 runSurfaceCapture({
   surface: 'tool-results',
   readyAttribute: 'data-tool-results-fixture-ready',

@@ -703,7 +703,7 @@ function parseCreate(input: Json, result: unknown): ActionView | null {
   const published = publication && publication['kind'] === 'available' ? str(publication['conversation_id']) : null;
   const objective = str(request['objective']);
   const op = str(request['op']);
-  if (op === 'create' || status === 'accepted') {
+  if (op === 'create' || (op === null && status === 'accepted')) {
     const workspace = workspaceLabel(request['workspace']);
     rows.push({ label: 'Workspace', value: workspace });
     if (objective) rows.push({ label: 'Objective', value: clip(objective, 240) });
@@ -775,7 +775,8 @@ function parseRename(input: Json, result: unknown): ActionView | null {
   if (operationId) rows.push({ label: 'Operation', value: operationId, mono: true });
   const op = str(request['op']);
   const verb = op === 'detail' || status === 'detail' ? 'Rename detail' : 'Rename';
-  const next = str(result['next']);
+  const historical = result['historical'] === true;
+  const next = historical ? 'Historical receipt: the conversation may no longer exist, so no link is offered.' : str(result['next']);
   return {
     kind: 'action',
     tool: 'rename_conversation',
@@ -784,7 +785,7 @@ function parseRename(input: Json, result: unknown): ActionView | null {
     statusLabel: meta.label,
     tone: meta.tone,
     rows,
-    linkConversationId: local ? productId : null,
+    linkConversationId: local && status === 'applied' && !historical ? productId : null,
     linkLabel: 'Open conversation',
     note: next,
     error: null,

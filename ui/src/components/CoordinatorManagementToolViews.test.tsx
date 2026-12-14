@@ -35,6 +35,9 @@ describe('inspect_task_proposal card', () => {
     expect(card.firstElementChild?.textContent).not.toMatch(/3f2a9c1b-5d4e/);
     const plan = summaryClosed(container, 'Reviewed plan');
     summaryClosed(container, 'Guard');
+    const raw = summaryClosed(container, 'Raw result');
+    expect(raw.querySelector('pre')!.textContent).toBe(calls.inspectPendingRemote.result);
+    expect(raw.querySelector('button')).not.toBeNull();
     expect(plan.querySelector('pre')!.textContent).toContain('<script>alert("plan")</script> [click](javascript:alert(1))');
     expect(container.querySelector('script')).toBeNull();
     expect(container.querySelector('a[href^="javascript"]')).toBeNull();
@@ -239,6 +242,25 @@ describe('create / rename / continue cards', () => {
     view.unmount();
     const unpublished = JSON.stringify({ ...JSON.parse(calls.createRead.result), status: 'accepted', publication: null });
     expect(renderCall(calls.createRead, unpublished).container.querySelector('a')).toBeNull();
+  });
+
+  it('keeps an accepted creation read on the status path without inventing a workspace', () => {
+    const accepted = JSON.stringify({ ...JSON.parse(calls.createRead.result), status: 'accepted', publication: null });
+    const { container } = renderCall(calls.createRead, accepted);
+    expect(container.querySelector('strong')).toHaveTextContent('Creation status');
+    expect(container).not.toHaveTextContent('Workspace');
+    expect(container).not.toHaveTextContent('Managed worktree');
+  });
+
+  it('offers a rename link only for a fresh application, not a historical replay', () => {
+    const applied = renderCall(calls.renameApplied);
+    expect(screen.getByRole('link', { name: 'Open conversation' })).toHaveAttribute('href', '/c/7c1d0e52-9b3a-4c8e-a1f4-2d6b8e0a3c91');
+    applied.unmount();
+    const replayed = JSON.stringify({ ...JSON.parse(calls.renameApplied.result), status: 'replayed', historical: true });
+    const { container } = renderCall(calls.renameApplied, replayed);
+    expect(container.querySelector('a')).toBeNull();
+    expect(container).toHaveTextContent('Replayed');
+    expect(container).toHaveTextContent('Historical receipt');
   });
 
   it('keeps the full payload inspectable on action cards', () => {

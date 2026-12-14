@@ -206,6 +206,7 @@ function InspectCard({ view, resultText }: { view: InspectView; resultText: stri
         </Disclosure>
       )}
       <IdList rows={[['Conversation', view.productConversationId], ['Peer instance', view.peer?.full]]} />
+      <RawResult text={resultText} />
     </div>
   );
 }
