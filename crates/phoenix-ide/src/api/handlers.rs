@@ -5822,14 +5822,16 @@ pub(super) async fn cancel_active_direct_turn(
     state: &AppState,
     conversation_id: &str,
 ) -> Result<Option<phoenix_workflow::Materialization>, AppError> {
-    cancel_active_direct_turn_with_source(state, conversation_id, None).await
+    cancel_active_direct_turn_with_source(state, conversation_id, None)
+        .await
+        .map(|turn| turn.map(|cancelled| cancelled.materialization))
 }
 
 async fn cancel_active_direct_turn_with_source(
     state: &AppState,
     conversation_id: &str,
     source: Option<phoenix_workflow::CancellationSource>,
-) -> Result<Option<phoenix_workflow::Materialization>, AppError> {
+) -> Result<Option<phoenix_workflow::DurableTurn>, AppError> {
     let repo = state.db.workflow_repository();
     let Some(turn) = repo
         .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
@@ -5843,7 +5845,6 @@ async fn cancel_active_direct_turn_with_source(
     let span = tracing::Span::current();
     span.record("turn_id", turn.id.0);
     span.record("generation", turn.generation);
-    let materialization = turn.materialization.clone();
     let command = match source {
         Some(source) => phoenix_workflow::TurnCommand::CancelWithSource {
             turn_id: turn.id,
@@ -5858,7 +5859,7 @@ async fn cancel_active_direct_turn_with_source(
     repo.terminate_authoritative_turn(command)
         .await
         .map_err(|error| AppError::Internal(error.to_string()))?;
-    Ok(Some(materialization))
+    Ok(Some(turn))
 }
 
 async fn load_active_direct_turn_authority(
@@ -6036,12 +6037,21 @@ async fn cancel_conversation_inner(
         });
         let cancelled_direct_turn =
             cancel_active_direct_turn_with_source(&state, &id, source).await?;
-        if state
+        let runtime_cause = match (ingress, &cancelled_direct_turn) {
+            (Some(proof), Some(turn)) => Some(CancelCause::OwnerStop {
+                turn_id: turn.id.0,
+                generation: turn.generation,
+                authenticated: matches!(proof, OwnerIngress::CredentialVerified),
+            }),
+            (Some(_), None) => None,
+            (None, _) => Some(CancelCause::UserRequested),
+        };
+        let runtime_busy = state
             .runtime
             .effective_conversation_state(&id)
             .await
-            .is_some_and(|state| state.is_busy())
-        {
+            .is_some_and(|state| state.is_busy());
+        if let Some(cause) = runtime_cause.filter(|_| runtime_busy) {
             let handle = state.runtime.get_or_create(&id).await.map_err(|error| {
                 AppError::Internal(format!("failed to get conversation runtime: {error}"))
             })?;
@@ -6049,7 +6059,7 @@ async fn cancel_conversation_inner(
                 .event_tx
                 .send(Event::UserCancel {
                     reason: None,
-                    cause: crate::state_machine::event::CancelCause::UserRequested,
+                    cause,
                 })
                 .await
                 .map_err(|error| {

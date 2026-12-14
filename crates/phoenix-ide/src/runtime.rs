@@ -10213,6 +10213,41 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    async fn stale_owner_stop_ack_keeps_current_runtime() {
+        use crate::state_machine::event::CancelCause;
+
+        let manager = Arc::new(test_manager().await);
+        let conversation_id = "stale-owner-stop-runtime";
+        manager
+            .db()
+            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let current = manager.get_or_create(conversation_id).await.unwrap();
+        let receipt = manager
+            .send_acknowledged_event(
+                conversation_id,
+                Event::UserCancel {
+                    reason: None,
+                    cause: CancelCause::OwnerStop {
+                        turn_id: 9,
+                        generation: 1,
+                        authenticated: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt, AcknowledgedEventOutcome::Settled);
+        let runtimes = manager.runtimes.read().await;
+        assert!(Arc::ptr_eq(
+            &runtimes.get(conversation_id).unwrap().identity,
+            &current.identity
+        ));
+        assert_eq!(*current.state_rx.borrow(), ConvState::Idle);
+    }
+
+    #[tokio::test]
     async fn stale_creation_ack_evicts_runtime_before_authoritative_reload() {
         let manager = Arc::new(test_manager().await);
         let conversation_id = "stale-creation-runtime";
