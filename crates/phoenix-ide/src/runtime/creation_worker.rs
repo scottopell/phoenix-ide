@@ -282,16 +282,30 @@ fn create_project_managed_worktree_if_missing(
     Ok(())
 }
 
-async fn observe_ready_managed_project_root(
-    manager: &Arc<RuntimeManager>,
-    claimed: &crate::db::ClaimedProductCreationJob,
-    workspace: &crate::db::AcceptedProjectWorkspace,
+struct ReadyManagedProjectRootInput<'a> {
+    manager: &'a Arc<RuntimeManager>,
+    claimed: &'a crate::db::ClaimedProductCreationJob,
+    workspace: &'a crate::db::AcceptedProjectWorkspace,
     ordinal: usize,
-    root: &crate::db::ProjectRootIntent,
-    repository: &str,
-    pin: &(String, String),
-    planned_checkout_path: &str,
+    root: &'a crate::db::ProjectRootIntent,
+    repository: &'a str,
+    pin: &'a (String, String),
+    planned_checkout_path: &'a str,
+}
+
+async fn observe_ready_managed_project_root(
+    input: ReadyManagedProjectRootInput<'_>,
 ) -> Result<ReadyProjectRoot, String> {
+    let ReadyManagedProjectRootInput {
+        manager,
+        claimed,
+        workspace,
+        ordinal,
+        root,
+        repository,
+        pin,
+        planned_checkout_path,
+    } = input;
     let ordinal = i64::try_from(ordinal).map_err(|error| error.to_string())?;
     observe_project_root_identity(root)?;
     let destination = PathBuf::from(planned_checkout_path);
@@ -386,16 +400,17 @@ async fn observe_ready_project_root(
     match root {
         crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
             let pin = pin.ok_or("Project managed root pin missing")?;
-            observe_ready_managed_project_root(
+            observe_ready_managed_project_root(ReadyManagedProjectRootInput {
                 manager,
                 claimed,
                 workspace,
                 ordinal,
                 root,
-                resolved,
+                repository: resolved,
                 pin,
-                planned_checkout_path.ok_or("Project managed root lacks a planned checkout")?,
-            )
+                planned_checkout_path: planned_checkout_path
+                    .ok_or("Project managed root lacks a planned checkout")?,
+            })
             .await
         }
         crate::db::ProjectRootIntent::SharedGit {
@@ -516,6 +531,7 @@ fn propose_project_workspace_paths(
                 crate::db::ProjectRootIntent::SharedGit { .. }
                 | crate::db::ProjectRootIntent::SharedDirectory { .. } => None,
             };
+            let ordinal_i64 = i64::try_from(ordinal).map_err(|error| error.to_string())?;
             let exposure_path = composed_workspace_path
                 .as_ref()
                 .map(|path| {
@@ -530,7 +546,7 @@ fn propose_project_workspace_paths(
                 })
                 .transpose()?;
             Ok(crate::db::ProposedProjectRootPaths {
-                ordinal: ordinal as i64,
+                ordinal: ordinal_i64,
                 exposure_path,
                 managed_checkout_path,
             })
@@ -4333,19 +4349,54 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            self.verify_unrelated_workspace_paths(
+                claimed,
+                &occupied,
+                &first_workspace,
+                &second_workspace,
+            );
+            assert!(propose_project_workspace_paths(
+                &first_workspace,
+                "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+                &[None, None],
+            )
+            .is_err());
+            let canonical_repo = std::fs::canonicalize(first).unwrap();
+            let occupied_path = deterministic_worktree_path(
+                canonical_repo.to_str().unwrap(),
+                &format!("{}-root-0", occupied.job.product_conversation_id),
+            );
+            std::fs::create_dir_all(&occupied_path).unwrap();
+            std::fs::write(occupied_path.join("foreign"), b"keep").unwrap();
+            assert!(process_claimed_product_creation(manager, &occupied)
+                .await
+                .is_err());
+            assert_eq!(
+                std::fs::read(occupied_path.join("foreign")).unwrap(),
+                b"keep"
+            );
+        }
+
+        fn verify_unrelated_workspace_paths(
+            &self,
+            claimed: &crate::db::ClaimedProductCreationJob,
+            occupied: &crate::db::ClaimedProductCreationJob,
+            first_workspace: &crate::db::AcceptedProjectWorkspace,
+            second_workspace: &crate::db::AcceptedProjectWorkspace,
+        ) {
             assert_eq!(first_workspace.roots, second_workspace.roots);
             assert_ne!(
                 claimed.job.product_conversation_id,
                 occupied.job.product_conversation_id
             );
             let first_paths = propose_project_workspace_paths(
-                &first_workspace,
+                first_workspace,
                 claimed.job.product_conversation_id.as_str(),
                 &[None, None],
             )
             .unwrap();
             let second_paths = propose_project_workspace_paths(
-                &second_workspace,
+                second_workspace,
                 occupied.job.product_conversation_id.as_str(),
                 &[None, None],
             )
@@ -4396,26 +4447,6 @@ mod product_creation_delivery_replay_tests {
             }
             assert!(uuid::Uuid::parse_str(claimed.job.product_conversation_id.as_str()).is_ok());
             assert!(uuid::Uuid::parse_str(occupied.job.product_conversation_id.as_str()).is_ok());
-            assert!(propose_project_workspace_paths(
-                &first_workspace,
-                "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
-                &[None, None],
-            )
-            .is_err());
-            let canonical_repo = std::fs::canonicalize(first).unwrap();
-            let occupied_path = deterministic_worktree_path(
-                canonical_repo.to_str().unwrap(),
-                &format!("{}-root-0", occupied.job.product_conversation_id),
-            );
-            std::fs::create_dir_all(&occupied_path).unwrap();
-            std::fs::write(occupied_path.join("foreign"), b"keep").unwrap();
-            assert!(process_claimed_product_creation(manager, &occupied)
-                .await
-                .is_err());
-            assert_eq!(
-                std::fs::read(occupied_path.join("foreign")).unwrap(),
-                b"keep"
-            );
         }
 
         async fn verify_worker_readiness_without_publication(&self) {
