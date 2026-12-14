@@ -448,14 +448,12 @@ mod tests {
             ),
             Ok(None)
         ));
-        assert!(
-            parse_checkout_root(
-                false,
-                b"",
-                "fatal: bad config file line 2 in .git/config\\n"
-            )
-            .is_err()
-        );
+        assert!(parse_checkout_root(
+            false,
+            b"",
+            "fatal: bad config file line 2 in .git/config\\n"
+        )
+        .is_err());
         assert!(parse_checkout_root(true, b"", "").is_err());
     }
 

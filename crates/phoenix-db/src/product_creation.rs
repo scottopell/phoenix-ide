@@ -11,8 +11,8 @@ use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
 mod initial_execution;
-pub use initial_execution::ProductCreationInitialExecution;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
+pub use initial_execution::ProductCreationInitialExecution;
 
 const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
@@ -4273,12 +4273,11 @@ mod product_creation_tests {
         assert_eq!(peer_second.len(), 6);
         assert_eq!(peer_second.first().unwrap().0, "project-064");
         assert_eq!(peer_second.last().unwrap().0, "project-069");
-        assert!(
-            db.product_creation_project_options_as_federation(&authority, Some("project-999"))
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db
+            .product_creation_project_options_as_federation(&authority, Some("project-999"))
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]
@@ -4295,12 +4294,11 @@ mod product_creation_tests {
         )
         .into();
         let replacement = enroll_test_peer(&db, caller, b"options-replacement").await;
-        assert!(
-            db.product_creation_project_options_as_federation(&replacement, None)
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db
+            .product_creation_project_options_as_federation(&replacement, None)
+            .await
+            .unwrap()
+            .is_empty());
 
         // Missing projects would make an attempted read fail with SQLx rather than authority failure.
         sqlx::query("DROP TABLE projects")
@@ -4407,12 +4405,11 @@ mod product_creation_tests {
         assert!(
             matches!(native.origin.input_origin(), InputOrigin::RemoteCoordinator { instance_id, .. } if instance_id == caller)
         );
-        assert!(
-            db.read_public_product_creation_status(&request)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .read_public_product_creation_status(&request)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(
             db.get_product_creation_job(&request)
                 .await
@@ -4426,16 +4423,14 @@ mod product_creation_tests {
             .get_or_create_coordinator(None, LlmLanguage::default())
             .await
             .unwrap();
-        assert!(
-            db.get_product_creation_job_as_coordinator(&gc.id, &request)
-                .await
-                .is_err()
-        );
-        assert!(
-            db.read_product_creation_status_as_coordinator(&gc.id, &request)
-                .await
-                .is_err()
-        );
+        assert!(db
+            .get_product_creation_job_as_coordinator(&gc.id, &request)
+            .await
+            .is_err());
+        assert!(db
+            .read_product_creation_status_as_coordinator(&gc.id, &request)
+            .await
+            .is_err());
         assert!(matches!(
             db.accept_product_creation_as_federation(&authority, &request, |_| Ok(native.clone()))
                 .await
@@ -4510,16 +4505,14 @@ mod product_creation_tests {
                 .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
-        assert!(
-            db.get_product_creation_job_as_federation(&other, &request)
-                .await
-                .is_err()
-        );
-        assert!(
-            db.read_product_creation_status_as_federation(&other, &request)
-                .await
-                .is_err()
-        );
+        assert!(db
+            .get_product_creation_job_as_federation(&other, &request)
+            .await
+            .is_err());
+        assert!(db
+            .read_product_creation_status_as_federation(&other, &request)
+            .await
+            .is_err());
         assert!(matches!(
             db.accept_product_creation_as_federation(&other, &request, |_| panic!(
                 "must not expose another owner's receipt"
@@ -4546,29 +4539,25 @@ mod product_creation_tests {
                 .status,
             "accepted"
         );
-        assert!(
-            db.accept_product_creation(&uuid::Uuid::new_v4().to_string(), &native)
-                .await
-                .is_err()
-        );
+        assert!(db
+            .accept_product_creation(&uuid::Uuid::new_v4().to_string(), &native)
+            .await
+            .is_err());
         let replacement = enroll_test_peer(&db, caller, b"rotated-create-peer").await;
-        assert!(
-            db.get_product_creation_job_as_federation(&authority, &request)
-                .await
-                .is_err()
-        );
-        assert!(
-            db.read_product_creation_status_as_federation(&authority, &request)
-                .await
-                .is_err()
-        );
-        assert!(
-            db.accept_product_creation_as_federation(&authority, &request, |_| Ok(native.clone()))
-                .await
-                .established()
-                .expect("pre-durability error classified")
-                .is_err()
-        );
+        assert!(db
+            .get_product_creation_job_as_federation(&authority, &request)
+            .await
+            .is_err());
+        assert!(db
+            .read_product_creation_status_as_federation(&authority, &request)
+            .await
+            .is_err());
+        assert!(db
+            .accept_product_creation_as_federation(&authority, &request, |_| Ok(native.clone()))
+            .await
+            .established()
+            .expect("pre-durability error classified")
+            .is_err());
         assert!(matches!(
             db.accept_product_creation_as_federation(
                 &replacement,
@@ -4850,11 +4839,10 @@ mod product_creation_tests {
             Stage::FinalizeAttachments,
             Stage::CommitMetadata,
         ] {
-            assert!(
-                db.advance_product_creation_provisioning_stage(request_id, claim, stage)
-                    .await
-                    .unwrap()
-            );
+            assert!(db
+                .advance_product_creation_provisioning_stage(request_id, claim, stage)
+                .await
+                .unwrap());
         }
     }
 
@@ -4904,8 +4892,8 @@ mod product_creation_tests {
             .unwrap();
         let conversation_id = format!("history-{}", uuid::Uuid::new_v4());
         advance_to_metadata(&db, &request_id, &claimed.claim).await;
-        assert!(
-            db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: request_id.clone(),
                 claim: claimed.claim,
                 conversation: published_conversation(
@@ -4921,8 +4909,7 @@ mod product_creation_tests {
                 git_publication: None,
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
 
         db.delete_conversation(&conversation_id).await.unwrap();
         let snapshot = db
@@ -4970,8 +4957,8 @@ mod product_creation_tests {
             .unwrap(),
             ProductCreationAcceptOutcome::Conflict
         ));
-        assert!(
-            db.claim_next_product_creation(
+        assert!(db
+            .claim_next_product_creation(
                 "history-replay-worker",
                 "history-replay-token",
                 phoenix_time::utc_now(),
@@ -4979,8 +4966,7 @@ mod product_creation_tests {
             )
             .await
             .unwrap()
-            .is_none()
-        );
+            .is_none());
     }
 
     #[tokio::test]
@@ -5015,28 +5001,26 @@ mod product_creation_tests {
         assert!(matches!(history.publication,
             Some(ProductCreationPublicationRead::Historical { conversation_id: original })
                 if original == conversation_id));
-        assert!(
-            db.append_product_creation_steering_entry(
+        assert!(db
+            .append_product_creation_steering_entry(
                 &delivery,
                 &delivery_entry(&delivery),
                 &format!("product-create:{}", delivery.job.request_id),
             )
             .await
-            .is_err()
-        );
+            .is_err());
 
-        assert!(
-            !db.renew_product_creation_claim(
+        assert!(!db
+            .renew_product_creation_claim(
                 &delivery.job.request_id,
                 &delivery.claim,
                 phoenix_time::utc_now(),
                 chrono::Duration::minutes(1),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.complete_product_creation_delivery(
+            .unwrap());
+        assert!(!db
+            .complete_product_creation_delivery(
                 &delivery.job.request_id,
                 &delivery.claim,
                 &SteeringAcceptanceFingerprint::Exact(format!(
@@ -5046,20 +5030,18 @@ mod product_creation_tests {
                 &delivery.job.intent.live_intent().unwrap(),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.schedule_product_creation_delivery_retry(
+            .unwrap());
+        assert!(!db
+            .schedule_product_creation_delivery_retry(
                 &delivery.job.request_id,
                 &delivery.claim,
                 "target deleted",
                 phoenix_time::utc_now(),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.claim_next_product_creation_delivery(
+            .unwrap());
+        assert!(db
+            .claim_next_product_creation_delivery(
                 "history-recovery",
                 "history-token",
                 phoenix_time::utc_now(),
@@ -5067,25 +5049,21 @@ mod product_creation_tests {
             )
             .await
             .unwrap()
-            .is_none()
-        );
-        assert!(
-            !db.retry_failed_product_creation_delivery(&delivery.job.request_id)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.product_creation_delivery_retryable(&delivery.job.request_id)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.list_product_creation_recovery_jobs(None)
-                .await
-                .unwrap()
-                .iter()
-                .any(|job| job.request_id == delivery.job.request_id)
-        );
+            .is_none());
+        assert!(!db
+            .retry_failed_product_creation_delivery(&delivery.job.request_id)
+            .await
+            .unwrap());
+        assert!(!db
+            .product_creation_delivery_retryable(&delivery.job.request_id)
+            .await
+            .unwrap());
+        assert!(!db
+            .list_product_creation_recovery_jobs(None)
+            .await
+            .unwrap()
+            .iter()
+            .any(|job| job.request_id == delivery.job.request_id));
     }
 
     #[tokio::test]
@@ -5167,12 +5145,11 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(status.status, "accepted");
         assert_eq!(status.request_id, request_id);
-        assert!(
-            db.read_product_creation_status_as_coordinator(&successor.id, "missing-request")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .read_product_creation_status_as_coordinator(&successor.id, "missing-request")
+            .await
+            .unwrap()
+            .is_none());
         sqlx::query("UPDATE conversations SET coordinator_head = 0 WHERE id = ?1")
             .bind(&successor.id)
             .execute(db.pool())
@@ -5196,27 +5173,25 @@ mod product_creation_tests {
         )
         .await
         .unwrap();
-        assert!(
-            db.complete_product_creation_delivery(
+        assert!(db
+            .complete_product_creation_delivery(
                 &delivery.job.request_id,
                 &delivery.claim,
                 &SteeringAcceptanceFingerprint::Exact(fingerprint),
                 &delivery.job.intent.live_intent().unwrap(),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     #[tokio::test]
     async fn public_creation_status_retains_original_after_deletion() {
         let db = Database::open_in_memory().await.unwrap();
-        assert!(
-            db.read_public_product_creation_status("unknown")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .read_public_product_creation_status("unknown")
+            .await
+            .unwrap()
+            .is_none());
         let request_id = uuid::Uuid::new_v4().to_string();
         let delivery = staged_delivery(&db, &request_id).await;
         let original = delivery.job.published_conversation_id.clone().unwrap();
@@ -5698,11 +5673,10 @@ mod product_creation_tests {
         ));
         let mut stale = claimed.claim.clone();
         stale.token = "other".into();
-        assert!(
-            db.claimed_project_workspace("claim-project-request", &stale)
-                .await
-                .is_err()
-        );
+        assert!(db
+            .claimed_project_workspace("claim-project-request", &stale)
+            .await
+            .is_err());
     }
 
     #[tokio::test]
@@ -5783,12 +5757,11 @@ mod product_creation_tests {
         sqlx::query("INSERT INTO product_conversation_work_scopes (product_conversation_id, work_scope_id) VALUES (?1, ?2)")
             .bind(product.as_str()).bind(wrong_scope.as_str()).execute(&mut *other_tx).await.unwrap();
         other_tx.commit().await.unwrap();
-        assert!(
-            db.bound_project_managed_retirement_targets(&product, &wrong_scope)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .bound_project_managed_retirement_targets(&product, &wrong_scope)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     async fn assert_project_managed_scope_binding_roots(
@@ -5825,12 +5798,11 @@ mod product_creation_tests {
             vec![0, 2]
         );
         sqlx::query("DELETE FROM product_creation_project_realized_roots WHERE reservation_id = 'binding-request:project-root:2'").execute(db.pool()).await.unwrap();
-        assert!(
-            db.bound_project_managed_retirement_targets(&product, &scope)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .bound_project_managed_retirement_targets(&product, &scope)
+            .await
+            .unwrap()
+            .is_none());
         sqlx::query("INSERT INTO product_creation_project_realized_roots VALUES ('binding-request:project-root:2', '1', '2', '3')").execute(db.pool()).await.unwrap();
         sqlx::query("DROP TRIGGER project_managed_roots_immutable_delete")
             .execute(db.pool())
@@ -5843,12 +5815,11 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(
-            db.bound_project_managed_retirement_targets(&product, &scope)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .bound_project_managed_retirement_targets(&product, &scope)
+            .await
+            .unwrap()
+            .is_none());
         sqlx::query("INSERT INTO project_managed_scope_roots VALUES (?1, 'binding-request', 2)")
             .bind(scope.as_str())
             .execute(db.pool())
@@ -5863,12 +5834,11 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(
-            db.bound_project_managed_retirement_targets(&product, &scope)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .bound_project_managed_retirement_targets(&product, &scope)
+            .await
+            .unwrap()
+            .is_none());
         sqlx::query(
             "DELETE FROM project_managed_scope_roots WHERE work_scope_id = ?1 AND ordinal = 1",
         )
@@ -5942,26 +5912,23 @@ mod product_creation_tests {
         )
         .await
         .unwrap();
-        assert!(
-            bind_fresh_project_scope(
-                pair,
-                "binding-request",
-                &claimed.claim,
-                db.product_creation_fence_now()
-            )
-            .await
-            .unwrap()
-        );
+        assert!(bind_fresh_project_scope(
+            pair,
+            "binding-request",
+            &claimed.claim,
+            db.product_creation_fence_now()
+        )
+        .await
+        .unwrap());
         tx.commit().await.unwrap();
         let ordinals: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id = ?1 ORDER BY ordinal")
             .bind(scope.as_str()).fetch_all(db.pool()).await.unwrap();
         assert_eq!(ordinals, vec![0, 2]);
-        assert!(
-            db.bound_project_managed_retirement_targets(&product, &scope)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .bound_project_managed_retirement_targets(&product, &scope)
+            .await
+            .unwrap()
+            .is_none());
         assert_project_managed_scope_binding_roots(&db, &product, &scope, &conversation).await;
         (db, product, scope, conversation)
     }
@@ -5978,46 +5945,37 @@ mod product_creation_tests {
                 .execute(db.pool())
                 .await
                 .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Project managed scope owner is durable")
-        );
+        assert!(error
+            .to_string()
+            .contains("Project managed scope owner is durable"));
         let error = sqlx::query("INSERT INTO product_conversation_work_scope_repairs(work_scope_id, first_product_conversation_id, second_product_conversation_id, state) VALUES (?1, 'first', 'second', 'needs_repair')")
             .bind(scope.as_str()).execute(db.pool()).await.unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Project managed scope cannot enter repair")
-        );
+        assert!(error
+            .to_string()
+            .contains("Project managed scope cannot enter repair"));
         sqlx::query("UPDATE work_scopes SET lifecycle = 'retired', retired_at = '2026-01-01T00:00:00Z' WHERE id = ?1")
             .bind(scope.as_str()).execute(db.pool()).await.unwrap();
-        assert!(
-            db.bound_project_managed_retirement_targets(product, scope)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .bound_project_managed_retirement_targets(product, scope)
+            .await
+            .unwrap()
+            .is_none());
         let error = sqlx::query("UPDATE conversations SET work_scope_id = ?1 WHERE id = ?2")
             .bind(scope.as_str())
             .bind(&conversation.id)
             .execute(db.pool())
             .await
             .unwrap_err();
-        assert!(
-            error
-                .to_string()
-                .contains("Project managed scope rejects foreign or retired attachment")
-        );
-        assert!(
-            sqlx::query(
-                "UPDATE work_scopes SET lifecycle = 'active', retired_at = NULL WHERE id = ?1"
-            )
-            .bind(scope.as_str())
-            .execute(db.pool())
-            .await
-            .is_err()
-        );
+        assert!(error
+            .to_string()
+            .contains("Project managed scope rejects foreign or retired attachment"));
+        assert!(sqlx::query(
+            "UPDATE work_scopes SET lifecycle = 'active', retired_at = NULL WHERE id = ?1"
+        )
+        .bind(scope.as_str())
+        .execute(db.pool())
+        .await
+        .is_err());
     }
 
     #[tokio::test]
@@ -6142,12 +6100,11 @@ mod product_creation_tests {
             archived,
             Err(DbError::ProductCreationIntentInvalid(_))
         ));
-        assert!(
-            db.get_product_creation_job("project-archived")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .get_product_creation_job("project-archived")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     fn intent(request_cwd: &str, objective: &str) -> ProductCreationIntent {
@@ -6256,13 +6213,11 @@ mod product_creation_tests {
             counts,
             (expected, expected, expected, expected, expected, expected)
         );
-        assert!(
-            sqlx::query("PRAGMA foreign_key_check")
-                .fetch_all(db.pool())
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+            .is_empty());
     }
 
     async fn staged_delivery(db: &Database, request_id: &str) -> ClaimedProductCreationJob {
@@ -6296,8 +6251,8 @@ mod product_creation_tests {
             "/repo/a",
         );
         conversation.archived = true;
-        assert!(
-            db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: request_id.to_string(),
                 claim: claimed.claim.clone(),
                 conversation,
@@ -6308,8 +6263,7 @@ mod product_creation_tests {
                 git_publication: None,
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         ClaimedProductCreationJob {
             claim: claimed.claim,
             job: db
@@ -6344,16 +6298,15 @@ mod product_creation_tests {
         )
         .await
         .unwrap();
-        assert!(
-            db.complete_product_creation_delivery(
+        assert!(db
+            .complete_product_creation_delivery(
                 &request_id,
                 &delivery.claim,
                 &SteeringAcceptanceFingerprint::Exact(fingerprint),
                 &delivery.job.intent.live_intent().unwrap()
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert_eq!(
             db.product_creation_initial_execution(&request_id)
                 .await
@@ -7121,13 +7074,11 @@ mod product_creation_tests {
         ));
         assert_single_image_conflicts(&db, &request, &accepted).await;
         assert_eq!(db.next_product_creation_deadline().await.unwrap(), None);
-        assert!(
-            sqlx::query("PRAGMA foreign_key_check")
-                .fetch_all(db.pool())
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(db.pool())
+            .await
+            .unwrap()
+            .is_empty());
         assert_eq!(successor_inputs, 0);
     }
 
@@ -7465,18 +7416,16 @@ mod product_creation_tests {
                 .await,
             Err(DbError::ProductCreationClaimLost)
         ));
-        assert!(
-            db.get_steering_queue(conversation_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            db.get_steering_acceptance_fingerprint(conversation_id, &entry.message_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .get_steering_queue(conversation_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation_id, &entry.message_id)
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -7493,11 +7442,10 @@ mod product_creation_tests {
             .unwrap();
         seed_staged_dependents(&db, conversation_id).await;
         assert_staged_dependents(&db, conversation_id, 1).await;
-        assert!(
-            db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         let cancelling = db
             .get_product_creation_job(&delivery.job.request_id)
             .await
@@ -7509,14 +7457,13 @@ mod product_creation_tests {
         assert_eq!(cancelling.claim_generation, delivery.claim.generation + 1);
         assert!(db.get_conversation(conversation_id).await.unwrap().archived);
         assert_staged_dependents(&db, conversation_id, 1).await;
-        assert!(
-            db.list_ordinary_product_conversation_projections(
+        assert!(db
+            .list_ordinary_product_conversation_projections(
                 crate::ProductConversationListScope::All
             )
             .await
             .unwrap()
-            .is_empty()
-        );
+            .is_empty());
         for reference in [
             delivery.job.product_conversation_id.as_str(),
             conversation_id,
@@ -7553,28 +7500,25 @@ mod product_creation_tests {
                 .await,
             Err(DbError::ProductCreationClaimLost)
         ));
-        assert!(
-            !db.renew_product_creation_claim(
+        assert!(!db
+            .renew_product_creation_claim(
                 &delivery.job.request_id,
                 &delivery.claim,
                 phoenix_time::utc_now(),
                 chrono::Duration::seconds(30)
             )
             .await
+            .unwrap());
+        assert!(db
+            .get_steering_queue(conversation_id)
+            .await
             .unwrap()
-        );
-        assert!(
-            db.get_steering_queue(conversation_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            db.get_steering_acceptance_fingerprint(conversation_id, &delivery.job.request_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+            .is_empty());
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation_id, &delivery.job.request_id)
+            .await
+            .unwrap()
+            .is_none());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
@@ -7585,11 +7529,10 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
+            .await
+            .unwrap());
         let job = db
             .get_product_creation_job(&delivery.job.request_id)
             .await
@@ -7627,16 +7570,14 @@ mod product_creation_tests {
             .attached_work_scope_id
             .unwrap();
         seed_staged_dependents(&db, conversation_id).await;
-        assert!(
-            db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
-        assert!(
-            db.request_product_creation_deletion(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
+        assert!(db
+            .request_product_creation_deletion(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
@@ -7648,17 +7589,15 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert_eq!(cleanup.job.status, "deletion_pending");
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
-        assert!(
-            db.get_product_creation_job(&delivery.job.request_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
+            .await
+            .unwrap());
+        assert!(db
+            .get_product_creation_job(&delivery.job.request_id)
+            .await
+            .unwrap()
+            .is_none());
         let remnants: (i64, i64, i64) = sqlx::query_as(
             "SELECT (SELECT COUNT(*) FROM conversations WHERE id = ?1),
              (SELECT COUNT(*) FROM product_conversations WHERE id = ?2),
@@ -7684,11 +7623,10 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(
-            !db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
             .bind(conversation_id)
             .execute(db.pool())
@@ -7711,11 +7649,10 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(
-            !db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         sqlx::query(
             "UPDATE product_creation_jobs SET published_product_id = ?1 WHERE request_id = ?2",
         )
@@ -7727,11 +7664,10 @@ mod product_creation_tests {
         sqlx::query("INSERT INTO steering_acceptance_receipts (conversation_id, message_id, request_fingerprint)
             VALUES (?1, 'not-the-creation-request', 'fp')")
             .bind(conversation_id).execute(db.pool()).await.unwrap();
-        assert!(
-            !db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         let unchanged = db
             .get_product_creation_job(&delivery.job.request_id)
             .await
@@ -7761,16 +7697,15 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(
-            db.schedule_product_creation_delivery_retry(
+        assert!(db
+            .schedule_product_creation_delivery_retry(
                 &delivery.job.request_id,
                 &delivery.claim,
                 "injected delivery failure",
                 phoenix_time::utc_now()
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let failed = db
             .get_product_creation_job(&delivery.job.request_id)
             .await
@@ -7785,22 +7720,20 @@ mod product_creation_tests {
             failed.published_conversation_id,
             delivery.job.published_conversation_id
         );
-        assert!(
-            db.list_ordinary_product_conversation_projections(
+        assert!(db
+            .list_ordinary_product_conversation_projections(
                 crate::ProductConversationListScope::All
             )
             .await
             .unwrap()
-            .is_empty()
-        );
+            .is_empty());
 
         let delivery = staged_delivery(&db, "staged-ambiguity").await;
         let conversation_id = delivery.job.published_conversation_id.as_deref().unwrap();
-        assert!(
-            db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
@@ -7811,15 +7744,14 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.mark_claimed_product_creation_cleanup_ambiguous(
+        assert!(db
+            .mark_claimed_product_creation_cleanup_ambiguous(
                 &cleanup,
                 "ownership conflict",
                 phoenix_time::utc_now()
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let ambiguous = db
             .get_product_creation_job(&delivery.job.request_id)
             .await
@@ -7829,14 +7761,13 @@ mod product_creation_tests {
         assert!(ambiguous.published_product_id.is_none());
         assert!(ambiguous.published_conversation_id.is_none());
         assert!(db.get_conversation(conversation_id).await.unwrap().archived);
-        assert!(
-            db.list_ordinary_product_conversation_projections(
+        assert!(db
+            .list_ordinary_product_conversation_projections(
                 crate::ProductConversationListScope::All
             )
             .await
             .unwrap()
-            .is_empty()
-        );
+            .is_empty());
     }
 
     #[tokio::test]
@@ -7856,23 +7787,20 @@ mod product_creation_tests {
                 .await,
             Err(DbError::Sqlx(_))
         ));
-        assert!(
-            db.get_steering_queue(conversation_id)
-                .await
-                .unwrap()
-                .is_empty()
-        );
-        assert!(
-            db.get_steering_acceptance_fingerprint(conversation_id, &delivery.job.request_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .get_steering_queue(conversation_id)
+            .await
+            .unwrap()
+            .is_empty());
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation_id, &delivery.job.request_id)
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job(&delivery.job.request_id)
                 .await
@@ -7894,16 +7822,14 @@ mod product_creation_tests {
                 .unwrap(),
             0
         );
-        assert!(
-            db.remove_steering_entry(conversation_id, &delivery.job.request_id)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .remove_steering_entry(conversation_id, &delivery.job.request_id)
+            .await
+            .unwrap());
+        assert!(!db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job(&delivery.job.request_id)
                 .await
@@ -7967,25 +7893,22 @@ mod product_creation_tests {
         let product_id = &delivery.job.product_conversation_id;
         let conversation_id = delivery.job.published_conversation_id.as_deref().unwrap();
         seed_staged_dependents(&db, conversation_id).await;
-        assert!(
-            db.list_archived_conversations()
-                .await
-                .unwrap()
-                .iter()
-                .all(|row| row.id != conversation_id)
-        );
-        assert!(
-            !db.list_conversation_search_ids()
-                .await
-                .unwrap()
-                .contains(&conversation_id.to_string())
-        );
-        assert!(
-            !db.get_conversation_search_metadata(&[conversation_id.to_string()])
-                .await
-                .unwrap()
-                .contains_key(conversation_id)
-        );
+        assert!(db
+            .list_archived_conversations()
+            .await
+            .unwrap()
+            .iter()
+            .all(|row| row.id != conversation_id));
+        assert!(!db
+            .list_conversation_search_ids()
+            .await
+            .unwrap()
+            .contains(&conversation_id.to_string()));
+        assert!(!db
+            .get_conversation_search_metadata(&[conversation_id.to_string()])
+            .await
+            .unwrap()
+            .contains_key(conversation_id));
         for reference in [product_id.as_str(), conversation_id] {
             assert!(matches!(
                 db.resolve_ordinary_product_conversation(reference).await,
@@ -8009,43 +7932,37 @@ mod product_creation_tests {
         )
         .await
         .unwrap();
-        assert!(
-            db.complete_product_creation_delivery(
+        assert!(db
+            .complete_product_creation_delivery(
                 &delivery.job.request_id,
                 &delivery.claim,
                 &SteeringAcceptanceFingerprint::Exact(fingerprint),
                 &delivery.job.intent.live_intent().unwrap()
             )
             .await
+            .unwrap());
+        assert!(db
+            .resolve_ordinary_product_conversation(product_id.as_str())
+            .await
+            .is_ok());
+        assert!(db
+            .get_ordinary_product_conversation(product_id)
+            .await
+            .is_ok());
+        assert!(db
+            .read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 10)
+            .await
+            .is_ok());
+        assert!(db
+            .list_conversation_search_ids()
+            .await
             .unwrap()
-        );
-        assert!(
-            db.resolve_ordinary_product_conversation(product_id.as_str())
-                .await
-                .is_ok()
-        );
-        assert!(
-            db.get_ordinary_product_conversation(product_id)
-                .await
-                .is_ok()
-        );
-        assert!(
-            db.read_ordinary_product_conversation_snapshot(product_id.as_str(), None, 10)
-                .await
-                .is_ok()
-        );
-        assert!(
-            db.list_conversation_search_ids()
-                .await
-                .unwrap()
-                .contains(&conversation_id.to_string())
-        );
-        assert!(
-            db.get_conversation_search_metadata(&[conversation_id.to_string()])
-                .await
-                .unwrap()
-                .contains_key(conversation_id)
-        );
+            .contains(&conversation_id.to_string()));
+        assert!(db
+            .get_conversation_search_metadata(&[conversation_id.to_string()])
+            .await
+            .unwrap()
+            .contains_key(conversation_id));
     }
 
     #[tokio::test]
@@ -8054,11 +7971,10 @@ mod product_creation_tests {
         let delivery = staged_delivery(&db, "cleanup-rollback").await;
         let conversation_id = delivery.job.published_conversation_id.as_deref().unwrap();
         seed_staged_dependents(&db, conversation_id).await;
-        assert!(
-            db.cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation(&delivery.job.request_id, phoenix_time::utc_now())
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleaner",
@@ -8071,28 +7987,25 @@ mod product_creation_tests {
             .unwrap();
         let mut mismatched = cleanup.clone();
         mismatched.job.published_conversation_id = Some("another-conversation".to_string());
-        assert!(
-            db.finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
-                .await
-                .is_err()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
+            .await
+            .is_err());
         mismatched = cleanup.clone();
         mismatched.job.product_conversation_id = ProductConversationId::new();
-        assert!(
-            db.finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
-                .await
-                .is_err()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
+            .await
+            .is_err());
         sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
             .bind(conversation_id)
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
-                .await
-                .is_err()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
+            .await
+            .is_err());
         sqlx::query("UPDATE conversations SET archived = 1 WHERE id = ?1")
             .bind(conversation_id)
             .execute(db.pool())
@@ -8101,11 +8014,10 @@ mod product_creation_tests {
         sqlx::query("INSERT INTO steering_acceptance_receipts (conversation_id, message_id, request_fingerprint)
             VALUES (?1, ?2, 'fp')").bind(conversation_id).bind(&delivery.job.request_id)
             .execute(db.pool()).await.unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
-                .await
-                .is_err()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
+            .await
+            .is_err());
         sqlx::query("DELETE FROM steering_acceptance_receipts WHERE conversation_id = ?1")
             .bind(conversation_id)
             .execute(db.pool())
@@ -8118,11 +8030,10 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
-                .await
-                .is_err()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
+            .await
+            .is_err());
         let pending = db
             .get_product_creation_job(&delivery.job.request_id)
             .await
@@ -8137,11 +8048,10 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, phoenix_time::utc_now())
+            .await
+            .unwrap());
         assert_staged_dependents(&db, conversation_id, 0).await;
     }
 
@@ -8230,25 +8140,19 @@ mod product_creation_tests {
             .unwrap();
         let mut stale = claimed.claim.clone();
         stale.generation += 1;
-        assert!(
-            !db.advance_product_creation_provisioning_stage(
+        assert!(!db
+            .advance_product_creation_provisioning_stage(
                 "stage-request",
                 &stale,
                 ProductCreationProvisioningStage::ResolveRepository,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         for stage in [Stage::ResolveStartingPin, Stage::CommitMetadata] {
-            assert!(
-                !db.advance_product_creation_provisioning_stage(
-                    "stage-request",
-                    &claimed.claim,
-                    stage
-                )
+            assert!(!db
+                .advance_product_creation_provisioning_stage("stage-request", &claimed.claim, stage)
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
         assert_eq!(
             db.get_product_creation_job("stage-request")
@@ -8258,15 +8162,10 @@ mod product_creation_tests {
             claimed.job,
         );
         for stage in [Stage::ResolveRepository, Stage::ResolveStartingPin] {
-            assert!(
-                db.advance_product_creation_provisioning_stage(
-                    "stage-request",
-                    &claimed.claim,
-                    stage
-                )
+            assert!(db
+                .advance_product_creation_provisioning_stage("stage-request", &claimed.claim, stage)
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
         let advanced = db
             .get_product_creation_job("stage-request")
@@ -8274,24 +8173,22 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert!(advanced.stage_updated_at >= accepted.stage_updated_at);
-        assert!(
-            !db.advance_product_creation_provisioning_stage(
+        assert!(!db
+            .advance_product_creation_provisioning_stage(
                 "stage-request",
                 &claimed.claim,
                 Stage::ResolveRepository,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.advance_product_creation_provisioning_stage(
+            .unwrap());
+        assert!(db
+            .advance_product_creation_provisioning_stage(
                 "stage-request",
                 &claimed.claim,
                 Stage::ResolveStartingPin,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("stage-request")
                 .await
@@ -8299,16 +8196,10 @@ mod product_creation_tests {
                 .unwrap(),
             advanced,
         );
-        assert!(
-            db.schedule_product_creation_retry(
-                "stage-request",
-                &claimed.claim,
-                "fetch failed",
-                now
-            )
+        assert!(db
+            .schedule_product_creation_retry("stage-request", &claimed.claim, "fetch failed", now)
             .await
-            .unwrap()
-        );
+            .unwrap());
         let failed = db
             .get_product_creation_job("stage-request")
             .await
@@ -8363,15 +8254,14 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            !db.advance_product_creation_provisioning_stage(
+        assert!(!db
+            .advance_product_creation_provisioning_stage(
                 "stage-clock",
                 &claimed.claim,
                 Stage::ResolveRepository
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("stage-clock")
                 .await
@@ -8394,15 +8284,10 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         for stage in [Stage::ValidateIntent, Stage::ResolveRepository] {
-            assert!(
-                !db.advance_product_creation_provisioning_stage(
-                    "stage-clock",
-                    &claimed.claim,
-                    stage
-                )
+            assert!(!db
+                .advance_product_creation_provisioning_stage("stage-clock", &claimed.claim, stage)
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
         assert_eq!(
             db.get_product_creation_job("stage-clock")
@@ -8537,11 +8422,10 @@ mod product_creation_tests {
                 .product_conversation_id,
             existing.product_conversation_id
         );
-        assert!(
-            db.resolve_ordinary_product_conversation(&reserved_slug)
-                .await
-                .is_err()
-        );
+        assert!(db
+            .resolve_ordinary_product_conversation(&reserved_slug)
+            .await
+            .is_err());
         sqlx::query(
             "UPDATE product_creation_jobs SET status = 'published',
                  claim_worker_id = NULL, claim_token = NULL, claim_lease_until_unix_micros = NULL,
@@ -8601,11 +8485,10 @@ mod product_creation_tests {
             },
             git_publication: None,
         };
-        assert!(
-            !db.publish_product_creation_atomically(&input)
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .publish_product_creation_atomically(&input)
+            .await
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("stage-publish")
                 .await
@@ -8614,15 +8497,14 @@ mod product_creation_tests {
             claimed.job
         );
         advance_to_metadata(&db, "stage-publish", &claimed.claim).await;
-        assert!(
-            !db.advance_product_creation_provisioning_stage(
+        assert!(!db
+            .advance_product_creation_provisioning_stage(
                 "stage-publish",
                 &claimed.claim,
                 ProductCreationProvisioningStage::BootstrapInitialTurn,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let ready = db
             .get_product_creation_job("stage-publish")
             .await
@@ -8636,11 +8518,10 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(
-            !db.publish_product_creation_atomically(&input)
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .publish_product_creation_atomically(&input)
+            .await
+            .unwrap());
         sqlx::query(
             "UPDATE product_creation_jobs SET stage_updated_at_unix_micros = ?1
              WHERE request_id = 'stage-publish'",
@@ -8649,11 +8530,10 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(
-            db.publish_product_creation_atomically(&input)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .publish_product_creation_atomically(&input)
+            .await
+            .unwrap());
         let published = db
             .get_product_creation_job("stage-publish")
             .await
@@ -8664,15 +8544,14 @@ mod product_creation_tests {
             ProductCreationProvisioningStage::BootstrapInitialTurn
         );
         assert!(published.stage_updated_at >= ready.stage_updated_at);
-        assert!(
-            !db.advance_product_creation_provisioning_stage(
+        assert!(!db
+            .advance_product_creation_provisioning_stage(
                 "stage-publish",
                 &claimed.claim,
                 ProductCreationProvisioningStage::FinalizePublication,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     #[tokio::test]
@@ -8724,15 +8603,14 @@ mod product_creation_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
-                !db.advance_product_creation_provisioning_stage(
+            assert!(!db
+                .advance_product_creation_provisioning_stage(
                     request_id,
                     claim,
                     ProductCreationProvisioningStage::ResolveRepository,
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
             let scope = WorkScopeId::new();
             let input = ProductCreationPublishInput {
                 request_id: request_id.to_string(),
@@ -8749,11 +8627,10 @@ mod product_creation_tests {
                 },
                 git_publication: None,
             };
-            assert!(
-                !db.publish_product_creation_atomically(&input)
-                    .await
-                    .unwrap()
-            );
+            assert!(!db
+                .publish_product_creation_atomically(&input)
+                .await
+                .unwrap());
             assert_eq!(
                 db.get_product_creation_job(request_id)
                     .await
@@ -9046,15 +8923,15 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
-    async fn product_creation_initial_objective_replay_classification_respects_fingerprint_authority()
-     {
+    async fn product_creation_initial_objective_replay_classification_respects_fingerprint_authority(
+    ) {
         let db = Database::open_in_memory().await.unwrap();
         let accepted_intent = intent("/repo/a", "ship it");
         db.accept_product_creation("req-replay", &accepted_intent)
             .await
             .unwrap();
-        assert!(
-            db.product_creation_objective_already_durably_accepted(
+        assert!(db
+            .product_creation_objective_already_durably_accepted(
                 "req-replay",
                 Some(&SteeringAcceptanceFingerprint::Exact(
                     "product-create:req-replay".to_string(),
@@ -9062,19 +8939,17 @@ mod product_creation_tests {
                 &accepted_intent,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.product_creation_objective_already_durably_accepted(
+            .unwrap());
+        assert!(!db
+            .product_creation_objective_already_durably_accepted(
                 "req-replay",
                 Some(&SteeringAcceptanceFingerprint::LegacyUnknown),
                 &accepted_intent,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.product_creation_objective_already_durably_accepted(
+            .unwrap());
+        assert!(!db
+            .product_creation_objective_already_durably_accepted(
                 "req-replay",
                 Some(&SteeringAcceptanceFingerprint::Exact(
                     "different-payload".to_string(),
@@ -9082,10 +8957,9 @@ mod product_creation_tests {
                 &accepted_intent,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.product_creation_objective_already_durably_accepted(
+            .unwrap());
+        assert!(!db
+            .product_creation_objective_already_durably_accepted(
                 "req-replay",
                 Some(&SteeringAcceptanceFingerprint::Exact(
                     "product-create:req-replay".to_string(),
@@ -9093,8 +8967,7 @@ mod product_creation_tests {
                 &intent("/repo/a", "different"),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     #[tokio::test]
@@ -9110,16 +8983,15 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         for (expected_attempt_count, expected_delay_secs) in [(2, 2_i64), (3, 10), (4, 30)] {
-            assert!(
-                db.schedule_product_creation_retry(
+            assert!(db
+                .schedule_product_creation_retry(
                     "req-retry",
                     &claim.claim,
                     "temporary failure",
                     now
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
             let job = db
                 .get_product_creation_job("req-retry")
                 .await
@@ -9145,16 +9017,10 @@ mod product_creation_tests {
                 .unwrap();
         }
         let final_claim = claim;
-        assert!(
-            db.schedule_product_creation_retry(
-                "req-retry",
-                &final_claim.claim,
-                "final failure",
-                now
-            )
+        assert!(db
+            .schedule_product_creation_retry("req-retry", &final_claim.claim, "final failure", now)
             .await
-            .unwrap()
-        );
+            .unwrap());
         let final_job = db
             .get_product_creation_job("req-retry")
             .await
@@ -9193,16 +9059,15 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(current.attempt_count, 1);
         assert!(claim.claim.generation > current.attempt_count);
-        assert!(
-            db.schedule_product_creation_retry(
+        assert!(db
+            .schedule_product_creation_retry(
                 "req-attempts",
                 &claim.claim,
                 "retry after generation drift",
                 now
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let scheduled = db
             .get_product_creation_job("req-attempts")
             .await
@@ -9233,16 +9098,15 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            !db.mark_product_creation_cleanup_ambiguous(
+        assert!(!db
+            .mark_product_creation_cleanup_ambiguous(
                 "req-cleanup-lease",
                 &claimed.claim,
                 "cleanup reason",
                 now + chrono::Duration::seconds(1),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("req-cleanup-lease")
                 .await
@@ -9266,16 +9130,15 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.mark_product_creation_cleanup_ambiguous(
+        assert!(db
+            .mark_product_creation_cleanup_ambiguous(
                 "req-cleanup-reason",
                 &live_claim.claim,
                 "owner marker does not match durable token",
                 now + chrono::Duration::seconds(1),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let ambiguous = db
             .get_product_creation_job("req-cleanup-reason")
             .await
@@ -9314,16 +9177,15 @@ mod product_creation_tests {
             .await
             .unwrap()
             .expect("claim accepted job");
-        assert!(
-            db.schedule_product_creation_retry(
+        assert!(db
+            .schedule_product_creation_retry(
                 "req-language",
                 &claimed.claim,
                 "transient provisioning failure",
                 now,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let retried = db
             .get_product_creation_job("req-language")
             .await
@@ -9352,8 +9214,8 @@ mod product_creation_tests {
             "/repo/a",
         );
         advance_to_metadata(&db, "req-language", &publish_claim.claim).await;
-        assert!(
-            db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: "req-language".to_string(),
                 claim: publish_claim.claim,
                 conversation,
@@ -9370,8 +9232,7 @@ mod product_creation_tests {
                 }),
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         let delivery_pending = db
             .get_product_creation_job("req-language")
             .await
@@ -9394,21 +9255,19 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.product_creation_claim_is_live("req-renew", &claim.claim, now)
-                .await
-                .unwrap()
-        );
-        assert!(
-            db.renew_product_creation_claim(
+        assert!(db
+            .product_creation_claim_is_live("req-renew", &claim.claim, now)
+            .await
+            .unwrap());
+        assert!(db
+            .renew_product_creation_claim(
                 "req-renew",
                 &claim.claim,
                 now + chrono::Duration::seconds(5),
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let job = db
             .get_product_creation_job("req-renew")
             .await
@@ -9420,25 +9279,23 @@ mod product_creation_tests {
                 (now + chrono::Duration::seconds(35)).timestamp_micros()
             )
         );
-        assert!(
-            !db.renew_product_creation_claim(
+        assert!(!db
+            .renew_product_creation_claim(
                 "req-renew",
                 &claim.claim,
                 now + chrono::Duration::seconds(36),
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.product_creation_claim_is_live(
+            .unwrap());
+        assert!(!db
+            .product_creation_claim_is_live(
                 "req-renew",
                 &claim.claim,
                 now + chrono::Duration::seconds(36),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     #[allow(clippy::too_many_lines)]
@@ -9488,8 +9345,8 @@ mod product_creation_tests {
         })
         .await
         .unwrap();
-        assert!(
-            db.claim_next_product_creation_delivery(
+        assert!(db
+            .claim_next_product_creation_delivery(
                 "delivery-worker-early",
                 "delivery-token-early",
                 phoenix_time::utc_now(),
@@ -9497,20 +9354,18 @@ mod product_creation_tests {
             )
             .await
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         let now = phoenix_time::utc_now();
         let mut delivery_claim = claim.claim;
-        assert!(
-            db.schedule_product_creation_delivery_retry(
+        assert!(db
+            .schedule_product_creation_delivery_retry(
                 "req-delivery",
                 &delivery_claim,
                 "delivery failed",
                 now,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let pending = db
             .get_product_creation_job("req-delivery")
             .await
@@ -9523,8 +9378,8 @@ mod product_creation_tests {
                 (now + chrono::Duration::seconds(2)).timestamp_micros()
             )
         );
-        assert!(
-            db.claim_next_product_creation_delivery(
+        assert!(db
+            .claim_next_product_creation_delivery(
                 "delivery-worker-mid",
                 "delivery-token-mid",
                 phoenix_time::utc_now(),
@@ -9532,8 +9387,7 @@ mod product_creation_tests {
             )
             .await
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         for (worker, token, seconds) in [
             ("delivery-worker-2", "delivery-token-2", 3),
             ("delivery-worker-3", "delivery-token-3", 11),
@@ -9549,16 +9403,15 @@ mod product_creation_tests {
                 .unwrap()
                 .unwrap()
                 .claim;
-            assert!(
-                db.schedule_product_creation_delivery_retry(
+            assert!(db
+                .schedule_product_creation_delivery_retry(
                     "req-delivery",
                     &delivery_claim,
                     "delivery failed",
                     now,
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
         let fourth = db
             .get_product_creation_job("req-delivery")
@@ -9584,16 +9437,15 @@ mod product_creation_tests {
             .unwrap()
             .unwrap()
             .claim;
-        assert!(
-            db.schedule_product_creation_delivery_retry(
+        assert!(db
+            .schedule_product_creation_delivery_retry(
                 "req-delivery",
                 &delivery_claim,
                 "delivery failed",
                 now,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let exhausted = db
             .get_product_creation_job("req-delivery")
             .await
@@ -9603,16 +9455,15 @@ mod product_creation_tests {
         assert_eq!(exhausted.status, "delivery_failed");
         assert!(exhausted.delivery_retry_at.is_none());
         assert_eq!(exhausted.last_error.as_deref(), Some("delivery failed"));
-        assert!(
-            !db.schedule_product_creation_delivery_retry(
+        assert!(!db
+            .schedule_product_creation_delivery_retry(
                 "req-delivery",
                 &delivery_claim,
                 "delivery failed",
                 now,
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     #[tokio::test]
@@ -9634,8 +9485,8 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         let resource = "/repo/a/.phoenix/worktrees/owner-fence";
-        assert!(
-            db.reserve_product_creation_resource(
+        assert!(db
+            .reserve_product_creation_resource(
                 "reservation-owner-fence",
                 "req-owner-fence",
                 &claimed.claim,
@@ -9644,10 +9495,9 @@ mod product_creation_tests {
                 now,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.record_product_creation_resource_ownership(
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
                 "req-owner-fence",
                 &claimed.claim,
                 resource,
@@ -9655,10 +9505,9 @@ mod product_creation_tests {
                 now,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.record_product_creation_resource_ownership(
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
                 "req-owner-fence",
                 &claimed.claim,
                 resource,
@@ -9666,11 +9515,10 @@ mod product_creation_tests {
                 now + chrono::Duration::seconds(1),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
 
-        assert!(
-            db.mark_product_creation_resource_present(
+        assert!(db
+            .mark_product_creation_resource_present(
                 "req-owner-fence",
                 &claimed.claim,
                 resource,
@@ -9678,10 +9526,9 @@ mod product_creation_tests {
                 now + chrono::Duration::seconds(1),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.record_product_creation_resource_ownership(
+            .unwrap());
+        assert!(db
+            .record_product_creation_resource_ownership(
                 "req-owner-fence",
                 &claimed.claim,
                 resource,
@@ -9689,10 +9536,9 @@ mod product_creation_tests {
                 now + chrono::Duration::seconds(1),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.record_product_creation_resource_ownership(
+            .unwrap());
+        assert!(!db
+            .record_product_creation_resource_ownership(
                 "req-owner-fence",
                 &claimed.claim,
                 resource,
@@ -9700,16 +9546,14 @@ mod product_creation_tests {
                 now + chrono::Duration::seconds(1),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
 
-        assert!(
-            db.cancel_product_creation("req-owner-fence", now + chrono::Duration::seconds(2))
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.record_product_creation_resource_ownership(
+        assert!(db
+            .cancel_product_creation("req-owner-fence", now + chrono::Duration::seconds(2))
+            .await
+            .unwrap());
+        assert!(!db
+            .record_product_creation_resource_ownership(
                 "req-owner-fence",
                 &claimed.claim,
                 resource,
@@ -9717,8 +9561,7 @@ mod product_creation_tests {
                 now + chrono::Duration::seconds(3),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     #[tokio::test]
@@ -9740,11 +9583,10 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
 
-        assert!(
-            db.cancel_product_creation("req-cancel", now + chrono::Duration::seconds(1))
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation("req-cancel", now + chrono::Duration::seconds(1))
+            .await
+            .unwrap());
         let cancelling = db
             .get_product_creation_job("req-cancel")
             .await
@@ -9764,11 +9606,10 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(2))
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(2))
+            .await
+            .unwrap());
         let cancelled = db
             .get_product_creation_job("req-cancel")
             .await
@@ -9796,8 +9637,8 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.reserve_product_creation_resource(
+        assert!(db
+            .reserve_product_creation_resource(
                 "reservation-resolved",
                 "req-resolved",
                 &claimed.claim,
@@ -9806,13 +9647,11 @@ mod product_creation_tests {
                 now,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.cancel_product_creation("req-resolved", now + chrono::Duration::seconds(1))
-                .await
-                .unwrap()
-        );
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("req-resolved", now + chrono::Duration::seconds(1))
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleanup-worker",
@@ -9823,29 +9662,26 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.mark_product_creation_resource_cleanup_conflict(
+        assert!(db
+            .mark_product_creation_resource_cleanup_conflict(
                 &cleanup,
                 "reservation-resolved",
                 now + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.release_product_creation_resource(
+            .unwrap());
+        assert!(db
+            .release_product_creation_resource(
                 &cleanup,
                 "reservation-resolved",
                 now + chrono::Duration::seconds(3),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(3))
-                .await
-                .unwrap()
-        );
+            .unwrap());
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(3))
+            .await
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("req-resolved")
                 .await
@@ -9874,8 +9710,8 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.reserve_product_creation_resource(
+        assert!(db
+            .reserve_product_creation_resource(
                 "reservation-conflict",
                 "req-conflict",
                 &claimed.claim,
@@ -9884,10 +9720,9 @@ mod product_creation_tests {
                 now,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.mark_product_creation_resource_present(
+            .unwrap());
+        assert!(db
+            .mark_product_creation_resource_present(
                 "req-conflict",
                 &claimed.claim,
                 "/repo/a/.phoenix/worktrees/conflict",
@@ -9895,13 +9730,11 @@ mod product_creation_tests {
                 now,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.cancel_product_creation("req-conflict", now + chrono::Duration::seconds(1))
-                .await
-                .unwrap()
-        );
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("req-conflict", now + chrono::Duration::seconds(1))
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleanup-worker",
@@ -9916,24 +9749,22 @@ mod product_creation_tests {
             cleanup.reservations[0].ownership_token.as_deref(),
             Some("owner-token")
         );
-        assert!(
-            db.mark_product_creation_resource_cleanup_conflict(
+        assert!(db
+            .mark_product_creation_resource_cleanup_conflict(
                 &cleanup,
                 "reservation-conflict",
                 now + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.mark_claimed_product_creation_cleanup_ambiguous(
+            .unwrap());
+        assert!(db
+            .mark_claimed_product_creation_cleanup_ambiguous(
                 &cleanup,
                 "ownership conflict",
                 now + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
 
         let reservation = db
             .get_product_creation_resource_reservations("req-conflict")
@@ -9950,11 +9781,10 @@ mod product_creation_tests {
             .unwrap();
         assert_eq!(ambiguous.status, "cleanup_ambiguous");
         assert_eq!(ambiguous.last_error.as_deref(), Some("ownership conflict"));
-        assert!(
-            !db.finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(3))
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(3))
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -9975,8 +9805,8 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.reserve_product_creation_resource(
+        assert!(db
+            .reserve_product_creation_resource(
                 "reservation-requeue",
                 "req-requeue",
                 &claimed.claim,
@@ -9985,13 +9815,11 @@ mod product_creation_tests {
                 now,
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.cancel_product_creation("req-requeue", now + chrono::Duration::seconds(1))
-                .await
-                .unwrap()
-        );
+            .unwrap());
+        assert!(db
+            .cancel_product_creation("req-requeue", now + chrono::Duration::seconds(1))
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleanup-worker",
@@ -10002,33 +9830,30 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.mark_product_creation_resource_cleanup_conflict(
+        assert!(db
+            .mark_product_creation_resource_cleanup_conflict(
                 &cleanup,
                 "reservation-requeue",
                 now + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.mark_product_creation_resource_cleanup_conflict(
+            .unwrap());
+        assert!(db
+            .mark_product_creation_resource_cleanup_conflict(
                 &cleanup,
                 "reservation-requeue",
                 now + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.mark_claimed_product_creation_cleanup_ambiguous(
+            .unwrap());
+        assert!(db
+            .mark_claimed_product_creation_cleanup_ambiguous(
                 &cleanup,
                 "ownership conflict",
                 now + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert!(db
             .request_product_creation_deletion("req-requeue", now + chrono::Duration::seconds(3),)
             .await
@@ -10043,26 +9868,23 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.release_product_creation_resource(
+        assert!(db
+            .release_product_creation_resource(
                 &deletion,
                 "reservation-requeue",
                 now + chrono::Duration::seconds(4),
             )
             .await
+            .unwrap());
+        assert!(db
+            .finish_product_creation_cleanup(&deletion, now + chrono::Duration::seconds(4))
+            .await
+            .unwrap());
+        assert!(db
+            .get_product_creation_job("req-requeue")
+            .await
             .unwrap()
-        );
-        assert!(
-            db.finish_product_creation_cleanup(&deletion, now + chrono::Duration::seconds(4))
-                .await
-                .unwrap()
-        );
-        assert!(
-            db.get_product_creation_job("req-requeue")
-                .await
-                .unwrap()
-                .is_none()
-        );
+            .is_none());
     }
 
     #[tokio::test]
@@ -10073,11 +9895,10 @@ mod product_creation_tests {
             .await
             .unwrap();
 
-        assert!(
-            db.request_product_creation_deletion("req-delete", now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .request_product_creation_deletion("req-delete", now)
+            .await
+            .unwrap());
         let tombstone = db
             .get_product_creation_job("req-delete")
             .await
@@ -10096,17 +9917,15 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(1))
-                .await
-                .unwrap()
-        );
-        assert!(
-            db.get_product_creation_job("req-delete")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(1))
+            .await
+            .unwrap());
+        assert!(db
+            .get_product_creation_job("req-delete")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -10263,11 +10082,10 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert_eq!(retryable_lifecycle, "open");
-        assert!(
-            db.retry_failed_product_creation_delivery("req-delivery-complete")
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .retry_failed_product_creation_delivery("req-delivery-complete")
+            .await
+            .unwrap());
         let delivery = db
             .claim_next_product_creation_delivery(
                 "delivery-worker",
@@ -10278,16 +10096,15 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            !db.complete_product_creation_delivery(
+        assert!(!db
+            .complete_product_creation_delivery(
                 "req-delivery-complete",
                 &delivery.claim,
                 &SteeringAcceptanceFingerprint::Exact("wrong-fingerprint".to_string()),
                 &delivery.job.intent.live_intent().unwrap(),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         db.append_product_creation_steering_entry(
             &delivery,
             &phoenix_core::domain::sm_event::SteerEntry {
@@ -10310,8 +10127,8 @@ mod product_creation_tests {
             generation: delivery.claim.generation,
             lease_until: delivery.claim.lease_until,
         };
-        assert!(
-            !db.complete_product_creation_delivery(
+        assert!(!db
+            .complete_product_creation_delivery(
                 "req-delivery-complete",
                 &stale_claim,
                 &SteeringAcceptanceFingerprint::Exact(
@@ -10320,8 +10137,7 @@ mod product_creation_tests {
                 &delivery.job.intent.live_intent().unwrap(),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         if closed {
             let (archived, lifecycle) = (true, "history");
             sqlx::query("UPDATE product_conversations SET ordinary_lifecycle = ?2 WHERE id = ?1")
@@ -10337,8 +10153,8 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
-            assert!(
-                !db.complete_product_creation_delivery(
+            assert!(!db
+                .complete_product_creation_delivery(
                     "req-delivery-complete",
                     &delivery.claim,
                     &SteeringAcceptanceFingerprint::Exact(
@@ -10347,8 +10163,7 @@ mod product_creation_tests {
                     &delivery.job.intent.live_intent().unwrap(),
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
             assert_eq!(
                 db.get_conversation("conv-delivery-complete")
                     .await
@@ -10403,8 +10218,8 @@ mod product_creation_tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert!(
-                !db.complete_product_creation_delivery(
+            assert!(!db
+                .complete_product_creation_delivery(
                     "req-delivery-complete",
                     &delivery.claim,
                     &SteeringAcceptanceFingerprint::Exact(
@@ -10413,8 +10228,7 @@ mod product_creation_tests {
                     &delivery.job.intent.live_intent().unwrap(),
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
             assert_eq!(
                 db.get_product_creation_job("req-delivery-complete")
                     .await
@@ -10438,8 +10252,8 @@ mod product_creation_tests {
         .await
         .unwrap();
 
-        assert!(
-            db.complete_product_creation_delivery(
+        assert!(db
+            .complete_product_creation_delivery(
                 "req-delivery-complete",
                 &delivery.claim,
                 &SteeringAcceptanceFingerprint::Exact(
@@ -10448,8 +10262,7 @@ mod product_creation_tests {
                 &delivery.job.intent.live_intent().unwrap(),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert!(
             !db.get_conversation("conv-delivery-complete")
                 .await
@@ -10540,21 +10353,18 @@ mod product_creation_tests {
         .await
         .unwrap();
 
-        assert!(
-            !db.cancel_product_creation("req-published-lifecycle", now)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.request_product_creation_deletion("req-published-lifecycle", now)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.retry_failed_product_creation_delivery("req-published-lifecycle")
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .cancel_product_creation("req-published-lifecycle", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .request_product_creation_deletion("req-published-lifecycle", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .retry_failed_product_creation_delivery("req-published-lifecycle")
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -10594,16 +10404,14 @@ mod product_creation_tests {
                 .unwrap();
         }
 
-        assert!(
-            !db.cancel_product_creation("federated-cancel", now)
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.request_product_creation_deletion("federated-delete", now)
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .cancel_product_creation("federated-cancel", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .request_product_creation_deletion("federated-delete", now)
+            .await
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("federated-cancel")
                 .await
@@ -10667,16 +10475,14 @@ mod product_creation_tests {
         .execute(&db.pool)
         .await
         .unwrap();
-        assert!(
-            !db.product_creation_delivery_retryable("federated-delivery")
-                .await
-                .unwrap()
-        );
-        assert!(
-            !db.retry_failed_product_creation_delivery("federated-delivery")
-                .await
-                .unwrap()
-        );
+        assert!(!db
+            .product_creation_delivery_retryable("federated-delivery")
+            .await
+            .unwrap());
+        assert!(!db
+            .retry_failed_product_creation_delivery("federated-delivery")
+            .await
+            .unwrap());
         assert_eq!(
             db.get_product_creation_job("federated-delivery")
                 .await
@@ -10689,19 +10495,17 @@ mod product_creation_tests {
         db.accept_product_creation("ordinary-cancel", &intent("/repo/a", "ordinary"))
             .await
             .unwrap();
-        assert!(
-            db.cancel_product_creation("ordinary-cancel", now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation("ordinary-cancel", now)
+            .await
+            .unwrap());
         db.accept_product_creation("ordinary-delete", &intent("/repo/a", "ordinary"))
             .await
             .unwrap();
-        assert!(
-            db.request_product_creation_deletion("ordinary-delete", now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .request_product_creation_deletion("ordinary-delete", now)
+            .await
+            .unwrap());
     }
 
     #[tokio::test]
@@ -10762,8 +10566,8 @@ mod product_creation_tests {
                         .unwrap()
                         .unwrap();
                     advance_to_metadata(&db, request_id, &claimed.claim).await;
-                    assert!(
-                        db.publish_product_creation_atomically(&ProductCreationPublishInput {
+                    assert!(db
+                        .publish_product_creation_atomically(&ProductCreationPublishInput {
                             request_id: request_id.clone(),
                             claim: claimed.claim,
                             conversation: published_conversation(
@@ -10785,8 +10589,7 @@ mod product_creation_tests {
                             }),
                         })
                         .await
-                        .unwrap()
-                    );
+                        .unwrap());
                 }
                 sqlx::query(
                     "UPDATE product_creation_jobs
@@ -10859,11 +10662,10 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.schedule_product_creation_retry("req-retry", &retry_claim.claim, "boom", now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .schedule_product_creation_retry("req-retry", &retry_claim.claim, "boom", now)
+            .await
+            .unwrap());
 
         db.accept_product_creation("req-failed", &intent("/repo/failed", "failed"))
             .await
@@ -10885,25 +10687,18 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(
-            db.schedule_product_creation_retry(
-                "req-failed",
-                &failed_claim.claim,
-                "failed badly",
-                now
-            )
+        assert!(db
+            .schedule_product_creation_retry("req-failed", &failed_claim.claim, "failed badly", now)
             .await
-            .unwrap()
-        );
+            .unwrap());
 
         db.accept_product_creation("req-cancelled", &intent("/repo/cancelled", "cancelled"))
             .await
             .unwrap();
-        assert!(
-            db.cancel_product_creation("req-cancelled", now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation("req-cancelled", now)
+            .await
+            .unwrap());
         let cleanup = db
             .claim_next_product_creation_cleanup(
                 "cleanup-worker",
@@ -10914,11 +10709,10 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.finish_product_creation_cleanup(&cleanup, now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .finish_product_creation_cleanup(&cleanup, now)
+            .await
+            .unwrap());
 
         db.accept_product_creation("req-delivery", &intent("/repo/delivery", "delivery"))
             .await
@@ -10976,16 +10770,15 @@ mod product_creation_tests {
             .unwrap();
         let mut active_delivery_claim = delivery_claim.claim;
         for i in 1..=4 {
-            assert!(
-                db.schedule_product_creation_delivery_retry(
+            assert!(db
+                .schedule_product_creation_delivery_retry(
                     "req-delivery",
                     &active_delivery_claim,
                     &format!("delivery failure {i}"),
                     now + chrono::Duration::seconds(i),
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
             if i < 4 {
                 active_delivery_claim = db
                     .claim_next_product_creation_delivery(
@@ -11047,11 +10840,10 @@ mod product_creation_tests {
         db.accept_product_creation("req-delete-hidden", &intent("/repo/delete", "delete"))
             .await
             .unwrap();
-        assert!(
-            db.request_product_creation_deletion("req-delete-hidden", now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .request_product_creation_deletion("req-delete-hidden", now)
+            .await
+            .unwrap());
 
         let rows = db.list_product_creation_recovery_jobs(None).await.unwrap();
         let statuses: std::collections::HashMap<_, _> = rows
@@ -11093,8 +10885,8 @@ mod product_creation_tests {
     #[tokio::test]
     async fn product_creation_pins_reject_invalid_permanent_values() {
         let db = Database::open_in_memory().await.unwrap();
-        assert!(
-            db.pin_product_creation_once(
+        assert!(db
+            .pin_product_creation_once(
                 "missing",
                 &ProductCreationClaim {
                     worker_id: "worker".into(),
@@ -11107,10 +10899,9 @@ mod product_creation_tests {
                 "fresh"
             )
             .await
-            .is_err()
-        );
-        assert!(
-            db.pin_product_creation_once(
+            .is_err());
+        assert!(db
+            .pin_product_creation_once(
                 "missing",
                 &ProductCreationClaim {
                     worker_id: "worker".into(),
@@ -11123,8 +10914,7 @@ mod product_creation_tests {
                 "stale"
             )
             .await
-            .is_err()
-        );
+            .is_err());
     }
 
     #[tokio::test]
@@ -11260,14 +11050,13 @@ mod product_creation_tests {
             })
             .await;
         assert!(outcome.is_err());
-        assert!(
-            db.get_product_creation_job("req-3")
-                .await
-                .unwrap()
-                .unwrap()
-                .published_conversation_id
-                .is_none()
-        );
+        assert!(db
+            .get_product_creation_job("req-3")
+            .await
+            .unwrap()
+            .unwrap()
+            .published_conversation_id
+            .is_none());
         let exists: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM product_conversation_work_scopes WHERE product_conversation_id = ?1")
             .bind(conv.product_conversation_id.as_str())
             .fetch_one(db.pool())
@@ -11377,12 +11166,11 @@ mod product_creation_tests {
                 .unwrap(),
             crate::AutoContinueOnContextExhaustion::Enabled
         );
-        assert!(
-            db.automatic_continuation_admission("conv-owner")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .automatic_continuation_admission("conv-owner")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
@@ -11419,8 +11207,8 @@ mod product_creation_tests {
             "/repo/hidden",
         );
         advance_to_metadata(&db, "req-cascade", &claim.claim).await;
-        assert!(
-            db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: "req-cascade".to_string(),
                 claim: claim.claim,
                 conversation: conv,
@@ -11437,8 +11225,7 @@ mod product_creation_tests {
                 }),
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         let environment: (String, String, String) = sqlx::query_as(
             "SELECT environment_kind, cwd, worktree_path
              FROM work_scope_environments WHERE work_scope_id = ?1",
@@ -11501,8 +11288,8 @@ mod product_creation_tests {
             panic!("same creation intent must replay the retained receipt");
         };
         assert_eq!(replay.product_conversation_id, product_id);
-        assert!(
-            db.claim_next_product_creation(
+        assert!(db
+            .claim_next_product_creation(
                 "worker-replay",
                 "token-replay",
                 phoenix_time::utc_now(),
@@ -11510,8 +11297,7 @@ mod product_creation_tests {
             )
             .await
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         assert!(matches!(
             db.accept_product_creation("req-cascade", &intent("/repo/hidden", "changed"))
                 .await

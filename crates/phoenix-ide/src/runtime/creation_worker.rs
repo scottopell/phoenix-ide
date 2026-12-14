@@ -2937,18 +2937,16 @@ mod temporary_creation_branch_tests {
 
         delete_temporary_creation_branch(&repo.path().to_string_lossy(), "task-pending-conversa")
             .unwrap();
-        assert!(
-            crate::git_ops::run_git(
-                repo.path(),
-                &[
-                    "show-ref",
-                    "--verify",
-                    "--quiet",
-                    "refs/heads/task-pending-conversa"
-                ]
-            )
-            .is_err()
-        );
+        assert!(crate::git_ops::run_git(
+            repo.path(),
+            &[
+                "show-ref",
+                "--verify",
+                "--quiet",
+                "refs/heads/task-pending-conversa"
+            ]
+        )
+        .is_err());
     }
 
     fn test_cleanup_job() -> crate::db::CreationCleanupJob {
@@ -3074,15 +3072,14 @@ mod product_creation_delivery_replay_tests {
             Stage::FinalizeAttachments,
             Stage::CommitMetadata,
         ] {
-            assert!(
-                db.advance_product_creation_provisioning_stage(
+            assert!(db
+                .advance_product_creation_provisioning_stage(
                     &claimed.job.request_id,
                     &claimed.claim,
                     stage,
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
     }
 
@@ -3134,26 +3131,20 @@ mod product_creation_delivery_replay_tests {
             Stage::MaterializeWorktree,
             Stage::FinalizeAttachments,
         ] {
-            assert!(
-                db.advance_product_creation_provisioning_stage(
-                    "later-stage",
-                    &claimed.claim,
-                    stage
-                )
+            assert!(db
+                .advance_product_creation_provisioning_stage("later-stage", &claimed.claim, stage)
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
-        assert!(
-            db.schedule_product_creation_retry(
+        assert!(db
+            .schedule_product_creation_retry(
                 "later-stage",
                 &claimed.claim,
                 "retry",
                 phoenix_time::utc_now()
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let retry = product_creation_job(&db, "later-stage").await;
         let claimed = db
             .claim_product_creation(
@@ -3240,16 +3231,15 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.schedule_product_creation_retry(
+        assert!(db
+            .schedule_product_creation_retry(
                 "skipped-fence",
                 &old.claim,
                 "retry",
                 phoenix_time::utc_now(),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let retry = db
             .get_product_creation_job("skipped-fence")
             .await
@@ -3267,16 +3257,14 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         let mut stage = old.job.provisioning_stage;
-        assert!(
-            checkpoint_product_creation_stage(
-                &manager,
-                &old,
-                &mut stage,
-                Stage::ResolveStartingPin,
-            )
-            .await
-            .is_err()
-        );
+        assert!(checkpoint_product_creation_stage(
+            &manager,
+            &old,
+            &mut stage,
+            Stage::ResolveStartingPin,
+        )
+        .await
+        .is_err());
         assert_eq!(stage, Stage::CommitMetadata);
         assert_eq!(
             db.get_product_creation_job("skipped-fence")
@@ -3286,27 +3274,24 @@ mod product_creation_delivery_replay_tests {
             replacement.job
         );
 
-        assert!(
-            db.cancel_product_creation("skipped-fence", phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation("skipped-fence", phoenix_time::utc_now())
+            .await
+            .unwrap());
         let cancelled = db
             .get_product_creation_job("skipped-fence")
             .await
             .unwrap()
             .unwrap();
         let mut stage = replacement.job.provisioning_stage;
-        assert!(
-            checkpoint_product_creation_stage(
-                &manager,
-                &replacement,
-                &mut stage,
-                Stage::ValidateIntent,
-            )
-            .await
-            .is_err()
-        );
+        assert!(checkpoint_product_creation_stage(
+            &manager,
+            &replacement,
+            &mut stage,
+            Stage::ValidateIntent,
+        )
+        .await
+        .is_err());
         assert_eq!(
             db.get_product_creation_job("skipped-fence")
                 .await
@@ -3473,11 +3458,10 @@ mod product_creation_delivery_replay_tests {
         .await
         .unwrap();
         assert!(!worker.is_finished());
-        assert!(
-            db.cancel_product_creation("cancel-lock", phoenix_time::utc_now())
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation("cancel-lock", phoenix_time::utc_now())
+            .await
+            .unwrap());
         let cancelled = db
             .get_product_creation_job("cancel-lock")
             .await
@@ -3485,13 +3469,11 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert!(cancelled.claim_generation > claimed.claim.generation);
         drop(lock);
-        assert!(
-            phoenix_time::timer::timeout(Duration::from_secs(5), worker)
-                .await
-                .unwrap()
-                .unwrap()
-                .is_err()
-        );
+        assert!(phoenix_time::timer::timeout(Duration::from_secs(5), worker)
+            .await
+            .unwrap()
+            .unwrap()
+            .is_err());
         assert_eq!(
             db.get_product_creation_job("cancel-lock")
                 .await
@@ -3504,25 +3486,22 @@ mod product_creation_delivery_replay_tests {
         assert!(cancelled.staging_path.is_none());
         assert!(cancelled.published_conversation_id.is_none());
         assert!(cancelled.published_product_id.is_none());
-        assert!(
-            db.get_product_creation_resource_reservations("cancel-lock")
-                .await
-                .unwrap()
-                .is_empty()
-        );
+        assert!(db
+            .get_product_creation_resource_reservations("cancel-lock")
+            .await
+            .unwrap()
+            .is_empty());
         assert!(!worktree.exists());
         assert_eq!(product_repository_refs(repo.as_path()), before_refs);
         let mut stage = Stage::ResolveStartingPin;
-        assert!(
-            checkpoint_product_creation_stage(
-                &manager,
-                &claimed,
-                &mut stage,
-                Stage::MaterializeWorktree,
-            )
-            .await
-            .is_err()
-        );
+        assert!(checkpoint_product_creation_stage(
+            &manager,
+            &claimed,
+            &mut stage,
+            Stage::MaterializeWorktree,
+        )
+        .await
+        .is_err());
         assert_eq!(
             db.get_product_creation_job("cancel-lock")
                 .await
@@ -3565,19 +3544,17 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         write_product_creation_owner_marker(&destination, "owner").unwrap();
         let lock = RepositoryMutationLock::acquire(&repo).unwrap();
-        assert!(
-            observe_registered_project_worktree(
-                &lock,
-                &reservation,
-                "request",
-                0,
-                1,
-                &repo,
-                &destination,
-                &oid
-            )
-            .is_err()
-        );
+        assert!(observe_registered_project_worktree(
+            &lock,
+            &reservation,
+            "request",
+            0,
+            1,
+            &repo,
+            &destination,
+            &oid
+        )
+        .is_err());
         std::fs::remove_dir_all(&destination).unwrap();
         crate::git_ops::run_git_for_test(
             &repo,
@@ -3591,19 +3568,17 @@ mod product_creation_delivery_replay_tests {
         )
         .unwrap();
         write_product_creation_owner_marker(&destination, "owner").unwrap();
-        assert!(
-            observe_registered_project_worktree(
-                &lock,
-                &reservation,
-                "request",
-                0,
-                1,
-                &repo,
-                &destination,
-                &oid
-            )
-            .is_ok()
-        );
+        assert!(observe_registered_project_worktree(
+            &lock,
+            &reservation,
+            "request",
+            0,
+            1,
+            &repo,
+            &destination,
+            &oid
+        )
+        .is_ok());
     }
 
     #[tokio::test]
@@ -3683,8 +3658,8 @@ mod product_creation_delivery_replay_tests {
             &publication_claim.job.product_conversation_id,
             &intent.cwd,
         );
-        assert!(
-            !db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(!db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: "publication-fence".into(),
                 claim: publication_claim.claim,
                 conversation,
@@ -3695,8 +3670,7 @@ mod product_creation_delivery_replay_tests {
                 git_publication: None,
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         let blocked = db
             .get_product_creation_job("publication-fence")
             .await
@@ -3745,24 +3719,20 @@ mod product_creation_delivery_replay_tests {
                     .await
                     .is_err()
             );
-            assert!(
-                process_claimed_product_creation(&manager, &preflight_claim)
-                    .await
-                    .is_err()
-            );
+            assert!(process_claimed_product_creation(&manager, &preflight_claim)
+                .await
+                .is_err());
             assert!(!expected_path.exists());
-            assert!(
-                db.get_product_creation_resource_reservations(request)
-                    .await
-                    .unwrap()
-                    .is_empty()
-            );
-            assert!(
-                db.claimed_project_root_pin(request, &preflight_claim.claim, 0)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(db
+                .get_product_creation_resource_reservations(request)
+                .await
+                .unwrap()
+                .is_empty());
+            assert!(db
+                .claimed_project_root_pin(request, &preflight_claim.claim, 0)
+                .await
+                .unwrap()
+                .is_none());
             let job = db.get_product_creation_job(request).await.unwrap().unwrap();
             assert!(job.published_product_id.is_none() && job.published_conversation_id.is_none());
             if replace {
@@ -3801,11 +3771,10 @@ mod product_creation_delivery_replay_tests {
             let repo = std::fs::canonicalize(&first).unwrap();
             let repository = repo.to_str().unwrap();
             let (oid, base) = strict_product_creation_pin(&repo).unwrap();
-            assert!(
-                db.observe_project_creation_root_pin(request, 0, &old.claim, &oid, &base)
-                    .await
-                    .unwrap()
-            );
+            assert!(db
+                .observe_project_creation_root_pin(request, 0, &old.claim, &oid, &base)
+                .await
+                .unwrap());
             let destination = deterministic_worktree_path(
                 repository,
                 &format!("{}-root-0", old.job.product_conversation_id),
@@ -3830,12 +3799,11 @@ mod product_creation_delivery_replay_tests {
                 &["worktree", "add", "--detach", destination_str, &oid],
             )
             .unwrap();
-            assert!(
-                db.project_managed_retirement_target(request, 0)
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(db
+                .project_managed_retirement_target(request, 0)
+                .await
+                .unwrap()
+                .is_none());
             if witnessed {
                 write_project_creation_owner_witness(
                     &destination,
@@ -3893,8 +3861,8 @@ mod product_creation_delivery_replay_tests {
             assert_eq!(blocked.status, "cleanup_ambiguous");
             assert!(blocked.last_error.unwrap().contains(&error));
             assert!(destination.exists());
-            assert!(
-                db.claim_product_creation(
+            assert!(db
+                .claim_product_creation(
                     request,
                     "third",
                     "third-claim",
@@ -3903,13 +3871,11 @@ mod product_creation_delivery_replay_tests {
                 )
                 .await
                 .unwrap()
-                .is_none()
-            );
-            assert!(
-                db.request_product_creation_deletion(request, successor_time)
-                    .await
-                    .unwrap()
-            );
+                .is_none());
+            assert!(db
+                .request_product_creation_deletion(request, successor_time)
+                .await
+                .unwrap());
             let cleanup = db
                 .claim_next_product_creation_cleanup(
                     "cleanup",
@@ -3926,12 +3892,10 @@ mod product_creation_delivery_replay_tests {
                 .unwrap();
             let blocked = db.get_product_creation_job(request).await.unwrap().unwrap();
             assert_eq!(blocked.status, "cleanup_ambiguous");
-            assert!(
-                blocked
-                    .last_error
-                    .unwrap()
-                    .contains("legacy cleanup is disabled")
-            );
+            assert!(blocked
+                .last_error
+                .unwrap()
+                .contains("legacy cleanup is disabled"));
             assert!(destination.exists());
             assert_eq!(
                 db.get_product_creation_resource_reservations(request)
@@ -3969,11 +3933,9 @@ mod product_creation_delivery_replay_tests {
         );
         std::fs::create_dir_all(&occupied_path).unwrap();
         std::fs::write(occupied_path.join("foreign"), b"keep").unwrap();
-        assert!(
-            process_claimed_product_creation(&manager, &occupied)
-                .await
-                .is_err()
-        );
+        assert!(process_claimed_product_creation(&manager, &occupied)
+            .await
+            .is_err());
         assert_eq!(
             std::fs::read(occupied_path.join("foreign")).unwrap(),
             b"keep"
@@ -4045,8 +4007,8 @@ mod product_creation_delivery_replay_tests {
         );
         let mut wrong = target.identity.clone();
         wrong.file.push('x');
-        assert!(
-            !db.mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+        assert!(!db
+            .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
                 request_id: "worker-project-request",
                 claim: &claimed.claim,
                 ordinal: 0,
@@ -4057,8 +4019,7 @@ mod product_creation_delivery_replay_tests {
                 identity: &wrong,
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         assert_eq!(
             db.project_managed_retirement_target("worker-project-request", 0)
                 .await
@@ -4088,8 +4049,8 @@ mod product_creation_delivery_replay_tests {
             observe_managed_retirement_target(&target).unwrap(),
             ManagedRetirementObservation::Present
         );
-        assert!(
-            !db.mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+        assert!(!db
+            .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
                 request_id: "worker-project-request",
                 claim: &claimed.claim,
                 ordinal: 0,
@@ -4103,10 +4064,9 @@ mod product_creation_delivery_replay_tests {
                 .unwrap(),
             })
             .await
-            .unwrap()
-        );
-        assert!(
-            db.reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+            .unwrap());
+        assert!(db
+            .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
                 request_id: "worker-project-request",
                 claim: &claimed.claim,
                 ordinal: 0,
@@ -4117,10 +4077,9 @@ mod product_creation_delivery_replay_tests {
             })
             .await
             .unwrap()
-            .is_none()
-        );
-        assert!(
-            db.reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+            .is_none());
+        assert!(db
+            .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
                 request_id: "worker-project-request",
                 claim: &claimed.claim,
                 ordinal: 0,
@@ -4131,8 +4090,7 @@ mod product_creation_delivery_replay_tests {
             })
             .await
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         let reused = db
             .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
                 request_id: "worker-project-request",
@@ -4162,8 +4120,8 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(reused.reservation.ownership_token.as_deref(), Some(token));
         let mut invalid_claim = claimed.claim.clone();
         invalid_claim.token = "stale".into();
-        assert!(
-            db.reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+        assert!(db
+            .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
                 request_id: "worker-project-request",
                 claim: &invalid_claim,
                 ordinal: 0,
@@ -4174,10 +4132,9 @@ mod product_creation_delivery_replay_tests {
             })
             .await
             .unwrap()
-            .is_none()
-        );
-        assert!(
-            !db.mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+            .is_none());
+        assert!(!db
+            .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
                 request_id: "worker-project-request",
                 claim: &invalid_claim,
                 ordinal: 0,
@@ -4191,8 +4148,7 @@ mod product_creation_delivery_replay_tests {
                 .unwrap(),
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         let job = db
             .get_product_creation_job("worker-project-request")
             .await
@@ -4206,11 +4162,10 @@ mod product_creation_delivery_replay_tests {
         );
         let mut stale = claimed.claim.clone();
         stale.token = "not-the-owner".into();
-        assert!(
-            db.claimed_project_workspace("worker-project-request", &stale)
-                .await
-                .is_err()
-        );
+        assert!(db
+            .claimed_project_workspace("worker-project-request", &stale)
+            .await
+            .is_err());
         db.archive_project_blueprint("worker-project")
             .await
             .unwrap();
@@ -4452,8 +4407,8 @@ mod product_creation_delivery_replay_tests {
         let conversation =
             stale_delivery_conversation(conversation_id, &accepted_product_id, &intent.cwd);
         advance_product_metadata_for_test(db, &provisioning).await;
-        assert!(
-            db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: request_id.to_string(),
                 claim: provisioning.claim,
                 conversation,
@@ -4464,8 +4419,7 @@ mod product_creation_delivery_replay_tests {
                 git_publication: None,
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         (intent, accepted_product_id, publish_claim_lease_until)
     }
 
@@ -4506,16 +4460,15 @@ mod product_creation_delivery_replay_tests {
         let delivery =
             seed_live_delivery(&db, directory.path(), "renew-delivery", "renew-root").await;
         let now = phoenix_time::utc_now();
-        assert!(
-            db.renew_product_creation_claim(
+        assert!(db
+            .renew_product_creation_claim(
                 "renew-delivery",
                 &delivery.claim,
                 now,
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         for wrong_field in 0..3 {
             let mut stale = delivery.claim.clone();
             match wrong_field {
@@ -4523,16 +4476,15 @@ mod product_creation_delivery_replay_tests {
                 1 => stale.worker_id.push_str("-wrong"),
                 _ => stale.token.push_str("-wrong"),
             }
-            assert!(
-                !db.renew_product_creation_claim(
+            assert!(!db
+                .renew_product_creation_claim(
                     "renew-delivery",
                     &stale,
                     now + chrono::Duration::seconds(1),
                     chrono::Duration::seconds(30),
                 )
                 .await
-                .unwrap()
-            );
+                .unwrap());
         }
         let expiry = db
             .get_product_creation_job("renew-delivery")
@@ -4545,16 +4497,15 @@ mod product_creation_delivery_replay_tests {
             expiry.timestamp_micros(),
             (now + chrono::Duration::seconds(30)).timestamp_micros()
         );
-        assert!(
-            !db.renew_product_creation_claim(
+        assert!(!db
+            .renew_product_creation_claim(
                 "renew-delivery",
                 &delivery.claim,
                 expiry,
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
         let replacement = db
             .claim_next_product_creation_delivery(
                 "replacement",
@@ -4566,46 +4517,42 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         assert!(replacement.claim.generation > delivery.claim.generation);
-        assert!(
-            !db.renew_product_creation_claim(
+        assert!(!db
+            .renew_product_creation_claim(
                 "renew-delivery",
                 &delivery.claim,
                 expiry,
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.renew_product_creation_claim(
+            .unwrap());
+        assert!(db
+            .renew_product_creation_claim(
                 "renew-delivery",
                 &replacement.claim,
                 expiry + chrono::Duration::seconds(1),
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            db.schedule_product_creation_delivery_retry(
+            .unwrap());
+        assert!(db
+            .schedule_product_creation_delivery_retry(
                 "renew-delivery",
                 &replacement.claim,
                 "retry",
                 expiry + chrono::Duration::seconds(2),
             )
             .await
-            .unwrap()
-        );
-        assert!(
-            !db.renew_product_creation_claim(
+            .unwrap());
+        assert!(!db
+            .renew_product_creation_claim(
                 "renew-delivery",
                 &replacement.claim,
                 expiry + chrono::Duration::seconds(3),
                 chrono::Duration::seconds(30),
             )
             .await
-            .unwrap()
-        );
+            .unwrap());
     }
 
     struct ControlledClaimGuard {
@@ -4726,8 +4673,8 @@ mod product_creation_delivery_replay_tests {
         assert!(current.claim_lease_until.unwrap() > first_lease);
         assert_eq!(current.status, "delivery_pending");
         assert!(!worker.is_finished());
-        assert!(
-            db.claim_next_product_creation_delivery(
+        assert!(db
+            .claim_next_product_creation_delivery(
                 "competitor",
                 "competitor-token",
                 clock.now,
@@ -4735,8 +4682,7 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap()
-            .is_none()
-        );
+            .is_none());
         let refused_expiry = match lease {
             EnqueueLease::Renewed => None,
             EnqueueLease::MissingExtension => Some(first_lease),
@@ -4766,12 +4712,11 @@ mod product_creation_delivery_replay_tests {
             let refused = product_creation_job(&db, "slow-delivery").await;
             assert_eq!(refused.status, "delivery_pending");
             assert_eq!(refused.claim_lease_until, refused_expiry);
-            assert!(
-                db.get_steering_acceptance_fingerprint("slow-root", "slow-delivery")
-                    .await
-                    .unwrap()
-                    .is_none()
-            );
+            assert!(db
+                .get_steering_acceptance_fingerprint("slow-root", "slow-delivery")
+                .await
+                .unwrap()
+                .is_none());
             assert!(db.get_conversation("slow-root").await.unwrap().archived);
             return;
         }
@@ -4868,11 +4813,10 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(
-            db.cancel_product_creation("cancel-heartbeat", clock.now)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .cancel_product_creation("cancel-heartbeat", clock.now)
+            .await
+            .unwrap());
         clock.heartbeat_after(chrono::Duration::seconds(10));
         let error = phoenix_time::timer::timeout(Duration::from_secs(1), worker)
             .await
@@ -5089,12 +5033,11 @@ mod product_creation_delivery_replay_tests {
         );
         assert_eq!(job.last_error.as_deref(), Some("steering queue is full"));
         assert_eq!(job.status, expected_status);
-        assert!(
-            db.get_steering_acceptance_fingerprint(conversation_id, request_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation_id, request_id)
+            .await
+            .unwrap()
+            .is_none());
         job
     }
 
@@ -5454,12 +5397,10 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
             assert_eq!(expanded.display_text, "/probe-skill read @notes.md");
-            assert!(
-                expanded
-                    .llm_text
-                    .as_deref()
-                    .is_some_and(|text| text.contains("published root contents read @notes.md"))
-            );
+            assert!(expanded
+                .llm_text
+                .as_deref()
+                .is_some_and(|text| text.contains("published root contents read @notes.md")));
         }
     }
 
@@ -5499,8 +5440,8 @@ mod product_creation_delivery_replay_tests {
             &intent.cwd,
         );
         advance_product_metadata_for_test(&db, &provisioning).await;
-        assert!(
-            db.publish_product_creation_atomically(&ProductCreationPublishInput {
+        assert!(db
+            .publish_product_creation_atomically(&ProductCreationPublishInput {
                 request_id: "req-stale-delivery".to_string(),
                 claim: provisioning.claim.clone(),
                 conversation,
@@ -5517,8 +5458,7 @@ mod product_creation_delivery_replay_tests {
                 }),
             })
             .await
-            .unwrap()
-        );
+            .unwrap());
         let delivery = crate::db::ClaimedProductCreationJob {
             claim: provisioning.claim,
             job: db
@@ -5576,8 +5516,8 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
-    async fn explicit_retry_after_queue_full_reuses_published_identities_without_duplicate_aggregate()
-     {
+    async fn explicit_retry_after_queue_full_reuses_published_identities_without_duplicate_aggregate(
+    ) {
         let root = tempfile::tempdir().unwrap();
         let cwd = root.path().to_string_lossy().to_string();
         let db = Database::open_in_memory().await.unwrap();
@@ -5635,22 +5575,19 @@ mod product_creation_delivery_replay_tests {
             },
         )
         .await;
-        assert!(
-            db.get_steering_acceptance_fingerprint(conversation_id, request_id)
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(db
+            .get_steering_acceptance_fingerprint(conversation_id, request_id)
+            .await
+            .unwrap()
+            .is_none());
         capacity_full.store(false, std::sync::atomic::Ordering::SeqCst);
-        assert!(
-            db.test_unblock_steering_conversation(conversation_id)
-                .is_some()
-        );
-        assert!(
-            db.retry_failed_product_creation_delivery(request_id)
-                .await
-                .unwrap()
-        );
+        assert!(db
+            .test_unblock_steering_conversation(conversation_id)
+            .is_some());
+        assert!(db
+            .retry_failed_product_creation_delivery(request_id)
+            .await
+            .unwrap());
         Box::pin(assert_explicit_retry_publish_success(
             &db,
             &manager,

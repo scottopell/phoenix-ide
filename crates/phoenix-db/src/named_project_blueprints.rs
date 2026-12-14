@@ -243,21 +243,17 @@ mod tests {
         );
 
         let mut tx = db.pool.begin().await.unwrap();
-        assert!(
-            capture_active_project_blueprint_tx(&mut tx, "stable-id")
-                .await
-                .unwrap()
-                .is_some()
-        );
+        assert!(capture_active_project_blueprint_tx(&mut tx, "stable-id")
+            .await
+            .unwrap()
+            .is_some());
         archive_project_blueprint_tx(&mut tx, "stable-id")
             .await
             .unwrap();
-        assert!(
-            capture_active_project_blueprint_tx(&mut tx, "stable-id")
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(capture_active_project_blueprint_tx(&mut tx, "stable-id")
+            .await
+            .unwrap()
+            .is_none());
         tx.commit().await.unwrap();
         let archived = db
             .get_project_blueprint("stable-id")
@@ -297,11 +293,10 @@ mod tests {
     #[tokio::test]
     async fn rootless_blueprint_rejected_without_partial_project() {
         let db = Database::open_in_memory().await.unwrap();
-        assert!(
-            db.put_project_blueprint("empty", "Empty", &[])
-                .await
-                .is_err()
-        );
+        assert!(db
+            .put_project_blueprint("empty", "Empty", &[])
+            .await
+            .is_err());
         assert!(db.get_project_blueprint("empty").await.unwrap().is_none());
     }
 }

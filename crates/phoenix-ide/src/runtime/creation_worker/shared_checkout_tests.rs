@@ -8,8 +8,8 @@ use crate::db::{
     ProductCreationWorkspace,
 };
 use crate::platform::PlatformCapability;
-use crate::runtime::RuntimeManager;
 use crate::runtime::close_simple::CloseResult;
+use crate::runtime::RuntimeManager;
 use crate::tools::mcp::McpClientManager;
 use phoenix_core::llm_language::LlmLanguage;
 use phoenix_llm::ModelRegistry;
@@ -179,12 +179,11 @@ async fn assert_no_git_ownership(db: &Database, request_id: &str) {
     assert!(job.pin_exact_checkout_oid.is_none());
     assert!(job.staging_repo_root.is_none());
     assert!(job.staging_exact_oid.is_none());
-    assert!(
-        db.get_product_creation_resource_reservations(request_id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(db
+        .get_product_creation_resource_reservations(request_id)
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -301,18 +300,15 @@ async fn cancelling_a_shared_request_leaves_the_checkout_alone() {
         &intent(&fixture.cwd, ProductCreationWorkspace::UseThisCheckout),
     )
     .await;
-    assert!(
-        db.cancel_product_creation("shared-cancel-early", phoenix_time::utc_now())
-            .await
-            .unwrap()
-    );
+    assert!(db
+        .cancel_product_creation("shared-cancel-early", phoenix_time::utc_now())
+        .await
+        .unwrap());
     drain_pending_jobs(&manager).await.unwrap();
-    assert!(
-        job(&db, "shared-cancel-early")
-            .await
-            .published_conversation_id
-            .is_none()
-    );
+    assert!(job(&db, "shared-cancel-early")
+        .await
+        .published_conversation_id
+        .is_none());
 
     // Cancelled after the aggregate was staged but before objective acceptance.
     accept(
@@ -428,12 +424,10 @@ async fn shared_checkout_keeps_ordinary_path_validation_and_never_creates_direct
         if let Some(expected) = expected {
             assert!(error.contains(expected), "{error}");
         }
-        assert!(
-            job(&db, request_id)
-                .await
-                .published_conversation_id
-                .is_none()
-        );
+        assert!(job(&db, request_id)
+            .await
+            .published_conversation_id
+            .is_none());
         assert_no_git_ownership(&db, request_id).await;
     }
     assert!(!missing.exists());

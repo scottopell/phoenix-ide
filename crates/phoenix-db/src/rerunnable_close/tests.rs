@@ -17,12 +17,10 @@ async fn open_aggregate_reports_latest_transcript_and_participants() {
     };
     assert_eq!(target.latest_transcript_id, "close-open");
     assert_eq!(target.participant_ids, vec!["close-open".to_string()]);
-    assert!(
-        target
-            .scopes
-            .iter()
-            .all(|scope| scope.worktree_path.is_none())
-    );
+    assert!(target
+        .scopes
+        .iter()
+        .all(|scope| scope.worktree_path.is_none()));
 }
 
 #[tokio::test]
@@ -110,11 +108,9 @@ async fn foreign_product_cannot_attach_another_aggregates_work_scope() {
             .execute(db.pool())
             .await
             .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("work scope belongs to a different ordinary product conversation")
-    );
+    assert!(error
+        .to_string()
+        .contains("work scope belongs to a different ordinary product conversation"));
     assert_eq!(
         db.rerunnable_close_target(&owner).await.unwrap(),
         RerunnableCloseLookup::Open(RerunnableCloseTarget {
