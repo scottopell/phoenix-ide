@@ -112,11 +112,19 @@ struct CompleteProjectReadiness {
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "Project retirement observation is not wired into Close"
+)]
 enum ManagedRetirementObservation {
     Present,
     Absent,
 }
 
+#[allow(
+    dead_code,
+    reason = "Project retirement observation is not wired into Close"
+)]
 fn observe_managed_retirement_target(
     target: &crate::db::ProjectManagedRetirementTarget,
 ) -> Result<ManagedRetirementObservation, String> {
@@ -1538,6 +1546,10 @@ fn validate_detached_worktree(worktree_path: &Path, expected_oid: &str) -> Resul
     Ok(())
 }
 
+#[allow(
+    dead_code,
+    reason = "Project worktree evidence is retained for the unwired retirement seam"
+)]
 struct ObservedProjectWorktree {
     reservation_id: String,
     request_id: String,
