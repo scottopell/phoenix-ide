@@ -45,6 +45,7 @@ phoenix-browser/       # Headless-browser (CDP) engine
 phoenix-agents/ phoenix-skills/       # Sub-agent + skill discovery/metadata
 phoenix-workflow/ phoenix-drive-turn/ # Durable-workflow core; one-shot turn driver
 phoenix-bash-display/  # Bash command display simplification (UI)
+phoenix-launchd/       # macOS LaunchAgent restart: handoff, helper, fence, inspection
 ```
 
 ```

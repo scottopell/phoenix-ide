@@ -34,8 +34,13 @@ stop attempt. Committed cleanup remains best effort. There is no resume, repair,
 finalization or replay. All active markers fence new operations regardless of
 terminal status; old manifests remain diagnostic evidence only.
 
-Installed-runtime restart remains a separate protocol-2 helper that preserves
-installed state and verifies exact identity on a new PID. ADR-263 qualifies the
+Installed-runtime restart is a native command of the installed `phoenix_ide`
+executable (`phoenix_ide launchd restart|status|inspect --json`, ADR-379). Its
+independent one-shot helper runs that same executable, so restart needs no
+checkout, Python or `uv`; `./dev.py prod restart` only calls it, and an installed
+binary that predates the command is refused with a deploy instruction rather than
+bypassed. It preserves installed state and verifies exact identity on a new PID
+under handoff protocol 3. ADR-263 qualifies the
 backup and preboundary recovery exclusions of ADR-230; other retired routes stay
 retired.
 
@@ -45,7 +50,7 @@ retired.
 | --- | --- |
 | REQ-LDD-001–007,009–012,029 | `launchd_prod_deploy`, helper `validate_pre_disruption_handoff`/`activate`, `_preflight_backup_capacity`, `_first_install_capacity`, `sqlite_writer_guard`, `clone_database`, `_reserve_before_boundary`; WAL, writer-fencing and clone-failure regressions |
 | REQ-LDD-013 | Disposable native launchd harness rejects production resources |
-| REQ-LDD-014–016 | Installed-state restart helper; 38 focused tests and real initiator-death journey |
+| REQ-LDD-014–016, 036 | `phoenix-launchd` crate (handoff, helper, fence, inspection, status); 60 unit and state-machine tests that run on Linux and macOS, a disposable real-launchd integration test, and the harness restart journey after initiator SIGKILL |
 | REQ-LDD-030–031 | `capture_predecessor`, `restore_predecessor`, `write_proof`, `prod status`; preboundary recovery proof and postboundary fail-stop, old-manifest refusal and UI/API unresolved-recovery block |
 | REQ-LDD-032 | Claim-release, reporting and cleanup failures preserve committed status and the healthy runtime; warning output is best effort |
 | REQ-LDD-008,017–028 | Withdrawn by ADR-230; no active guarantee |
@@ -77,8 +82,12 @@ controller and its prepared validation harness are retired separately, not adopt
 The Rust `current_schema_controller_accepts_compiled_123_and_128_shapes` and its
 single-use embedded Python hook are retired with deployment-side schema admission;
 migration128 data/constraint and migration-lineage tests remain. The maintained
-macOS app workflow runs ordinary helper, installer, harness-safety and restart
-tests instead of the removed prepared-upgrade module.
+macOS app workflow runs ordinary helper, installer, harness-safety and `dev.py`
+restart-wiring tests instead of the removed prepared-upgrade module. Its
+`native launchd restart (macOS)` job compiles and lints `phoenix-launchd`,
+builds `phoenix_ide`, runs the crate tests with a disposable real-launchd
+restart through the public command path, and runs the harness helper journey
+with the built executable.
 
 ### Fifteen-minute candidate qualification (2026-11-22)
 

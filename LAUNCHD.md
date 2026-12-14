@@ -43,7 +43,7 @@ After an attempted or uncertain candidate boundary, the candidate may have commi
 ./dev.py prod restart
 ```
 
-Restart uses a separate independent protocol-2 helper and the shared operation fence. It preserves installed binary, plist, environment, listener and deployed SHA, sends SIGHUP without unloading the socket-activated job, and verifies a new PID with the same complete identity. It does not build or read `.phoenix-ide.env`. Restart status is retained under `~/.phoenix-ide/restart/` and shown by `prod status`.
+Restart is a command of the installed `phoenix_ide` executable, so it needs no checkout, Python or `uv`: `./dev.py prod restart` calls `~/.phoenix-ide/phoenix-ide launchd restart --json`, which hands the work to an independent one-shot LaunchAgent running that same executable, under the shared operation fence. A binary installed before this command existed is refused; run `./dev.py prod deploy` once to install one that has it. It preserves installed binary, plist, environment, listener and deployed SHA, sends SIGHUP without unloading the socket-activated job, and verifies a new PID with the same complete identity. It does not build or read `.phoenix-ide.env`. Restart status is retained under `~/.phoenix-ide/restart/` and shown by `prod status`.
 
 ## Child process environment
 
