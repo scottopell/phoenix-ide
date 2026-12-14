@@ -303,3 +303,17 @@ describe('create / rename / continue cards', () => {
     expect(screen.getByRole('link', { name: 'Open successor' })).toHaveAttribute('href', '/c/successor-transcript-1');
   });
 });
+
+describe('every new card keeps its full result inspectable', () => {
+  it.each(Object.values(calls).filter((call) => !call.isError && !('displayData' in call) && !call.id.includes('local')))('$id', (call) => {
+    const { container } = renderCall(call);
+    const raw = summaryClosed(container, 'Raw result');
+    expect(raw.querySelector('pre')!.textContent).toBe(call.result);
+    expect(raw.querySelector('button')).not.toBeNull();
+  });
+
+  it('shows which subscription a remote unwatch stopped', () => {
+    const { container } = renderCall(calls.unwatchRemote);
+    expect(container).toHaveTextContent('c2f1e0d9-8b7a-4695-a4b3-c2d1e0f9a8b7');
+  });
+});

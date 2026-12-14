@@ -555,7 +555,7 @@ export type WatchView =
   | { kind: 'watch'; shape: 'local_list'; watches: WatchSnapshot[] }
   | { kind: 'watch'; shape: 'local_unwatch'; outcome: UnwatchOutcome }
   | { kind: 'watch'; shape: 'remote_subscription'; peer: PeerLabel | null; row: RemoteSubscriptionRow }
-  | { kind: 'watch'; shape: 'remote_unwatch'; peer: PeerLabel | null; instanceId: string; productConversationId: string; localStopped: boolean; remoteConfirmed: boolean }
+  | { kind: 'watch'; shape: 'remote_unwatch'; peer: PeerLabel | null; instanceId: string; subscriptionId: string | null; productConversationId: string; localStopped: boolean; remoteConfirmed: boolean }
   | { kind: 'watch'; shape: 'remote_list'; peer: PeerLabel | null; rows: RemoteSubscriptionRow[]; hasMore: boolean; nextCursor: string | null };
 
 export function isWatchSnapshot(value: unknown): value is WatchSnapshot {
@@ -611,6 +611,7 @@ function parseWatch(name: string, input: Json, result: unknown): WatchView | nul
         shape: 'remote_unwatch',
         peer: peerLabel(instance, reference['instance_id']),
         instanceId: String(reference['instance_id']),
+        subscriptionId: str(result['subscription_id']),
         productConversationId: String(reference['product_conversation_id']),
         localStopped: result['local_stopped'] as boolean,
         remoteConfirmed: result['remote_confirmed'] as boolean,

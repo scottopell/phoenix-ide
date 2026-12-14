@@ -366,7 +366,8 @@ function RemoteWatchCard({ view, resultText }: { view: Exclude<WatchView, { shap
           <PeerRow peer={view.peer} />
           <Row label="Conversation"><code title={view.productConversationId}>{shortId(view.productConversationId)}</code></Row>
           {!view.remoteConfirmed && <p className="coordinator-result-note">The peer has not confirmed the unsubscribe; it may still send events until it does.</p>}
-          <IdList rows={[['Conversation', view.productConversationId], ['Peer instance', view.instanceId]]} />
+          <IdList rows={[['Conversation', view.productConversationId], ['Peer instance', view.instanceId], ['Subscription', view.subscriptionId]]} />
+          <RawResult text={resultText} />
         </div>
       );
     case 'remote_list':
