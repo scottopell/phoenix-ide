@@ -2280,7 +2280,7 @@ impl Database {
         &self,
         tx: sqlx::Transaction<'_, sqlx::Sqlite>,
         request_id: &str,
-        local_instance_id: &str,
+        local_instance_id: InstanceId,
         current_gc_transcript_id: Option<&str>,
         authority: Option<&FederationConversationAuthority>,
         intent: &ProductCreationIntent,
