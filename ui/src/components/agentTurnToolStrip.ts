@@ -13,6 +13,7 @@ import type { BashToolProgress } from '../generated/sse';
 import { safePrefix } from '../utils/textBounds';
 import { bashResultLineTexts } from './bashResultLines';
 import { bashOperation } from './toolInputDisplay';
+import { summarizeTrackingBlock, trackingStripInfo, trackingTitleHintsFor, type TrackingStripInfo } from './trackingToolSummary';
 
 export interface ToolStripItem {
   svgArtifact?: SvgArtifact | null;
@@ -40,6 +41,8 @@ export interface ToolStripItem {
   hasResult: boolean;
   /** Whether the paired result reported an error. */
   isError: boolean;
+  /** `tracking` calls: plain-language facts used for tone and grouping. */
+  tracking?: TrackingStripInfo | undefined;
 }
 
 const SUMMARY_LIMIT = 96;
@@ -337,9 +340,11 @@ export function deriveToolStripItems(
   toolResultsByUseId: ReadonlyMap<string, Message>,
   liveBashProgress: Readonly<Record<string, { progress: BashToolProgress }>> = {},
   activity?: ToolActivity,
+  trackingTitleHints?: ReadonlyMap<string, string>,
 ): ToolStripItem[] {
   const blocks = Array.isArray(message.content) ? (message.content as ContentBlock[]) : [];
   const items: ToolStripItem[] = [];
+  const titleHints = trackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResultsByUseId }]);
   for (const block of blocks) {
     if (block.type !== 'tool_use') continue;
     const name = block.name || 'tool';
@@ -353,12 +358,13 @@ export function deriveToolStripItems(
     const bashCompact = name === 'bash'
       ? summarizeBashCompactCard(input, result, liveBashProgress[toolId]?.progress, block.display)
       : { commandIdentity: null, finalStatus: null, outputTail: null };
+    const trackingSummary = name === 'tracking' ? summarizeTrackingBlock(block, result, titleHints) : null;
     items.push({
       svgArtifact: svgArtifactFromResult(name, result),
       ownerMessage: message,
       name,
       toolId,
-      inputSummary: summarizeToolInput(name, input, block.display),
+      inputSummary: trackingSummary ? truncate(trackingSummary.line, 160) : summarizeToolInput(name, input, block.display),
       resultSummary: summarizeToolResult(name, result),
       commandIdentity: bashCompact.commandIdentity,
       finalStatus: bashCompact.finalStatus,
@@ -367,6 +373,7 @@ export function deriveToolStripItems(
       isSubAgent: name === 'spawn_agents',
       hasResult: result !== undefined,
       isError,
+      ...(trackingSummary ? { tracking: trackingStripInfo(trackingSummary) } : {}),
     });
   }
   return items;

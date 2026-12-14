@@ -1,5 +1,6 @@
 import type { BashToolInput } from '../generated/sse';
 import { safePrefix } from '../utils/textBounds';
+import { summarizeTrackingCall } from './trackingToolSummary';
 
 export function cleanToolThoughts(raw: string): string {
   let text = raw.replace(/^\s*<thinking>\s*/i, '');
@@ -145,6 +146,7 @@ export function formatToolInput(name: string, input: Record<string, unknown>, di
       if (legacyCommand) return { display: `$ ${displayOverride || legacyCommand}`, isMultiline: legacyCommand.includes('\n') };
       return { display: `bash ${JSON.stringify(input)}`, isMultiline: false };
     }
+    case 'tracking': return { display: summarizeTrackingCall({ input, resultText: '', isError: false, hasResult: false }).line, isMultiline: false };
     case 'tmux': return { display: `tmux ${((input['args'] as unknown[] | undefined) ?? []).map(String).join(' ')}`, isMultiline: false };
     case 'think': {
       const display = cleanToolThoughts(String(input['thoughts'] || ''));
