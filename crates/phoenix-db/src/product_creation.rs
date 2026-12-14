@@ -67,7 +67,7 @@ async fn bind_fresh_project_scope(
         AND EXISTS(SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = j.request_id AND r.kind = 'git_checkout')
         AND NOT EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs r WHERE r.work_scope_id = scope.id)
         AND NOT EXISTS(SELECT 1 FROM product_conversation_work_scope_missing_owners m WHERE m.work_scope_id = scope.id)
-        AND NOT EXISTS(SELECT 1 FROM coordinator_work_scope c WHERE c.work_scope_id = scope.id)")
+        AND NOT EXISTS(SELECT 1 FROM coordinator_work_scope c WHERE c.work_scope_id = scope.id))")
         .bind(request).bind(pair.product.as_str()).bind(pair.scope.as_str()).bind(claim.generation)
         .bind(&claim.worker_id).bind(&claim.token).bind(now).fetch_one(&mut **pair.tx).await?;
     if !valid {
