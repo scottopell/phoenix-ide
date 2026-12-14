@@ -168,7 +168,7 @@ jobs:
 
   native-launchd-restart:
     name: native launchd restart (macOS)
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 60
     env:
       CARGO_TERM_COLOR: always
