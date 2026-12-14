@@ -5688,7 +5688,7 @@ mod product_creation_tests {
             } else {
                 "/resolved/repo-two"
             };
-            sqlx::query("UPDATE product_creation_project_roots SET exact_checkout_oid = ?1, logical_base = 'main' WHERE request_id = 'binding-request' AND ordinal = ?2")
+            sqlx::query("UPDATE product_creation_project_roots SET exact_checkout_oid = ?1, logical_base = 'main', freshness = 'fresh' WHERE request_id = 'binding-request' AND ordinal = ?2")
                 .bind("a".repeat(40)).bind(ordinal).execute(db.pool()).await.unwrap();
             let id = format!("binding-request:project-root:{ordinal}");
             sqlx::query("INSERT INTO product_creation_resource_reservations(id, request_id, generation, repository_identity, resource_identity, status, ownership_token, created_at_unix_micros, updated_at_unix_micros) VALUES (?1, 'binding-request', 1, ?2, ?3, 'present', 'witness', 1, 1)")
