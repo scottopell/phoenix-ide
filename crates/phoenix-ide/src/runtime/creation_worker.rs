@@ -290,16 +290,12 @@ async fn observe_ready_managed_project_root(
     root: &crate::db::ProjectRootIntent,
     repository: &str,
     pin: &(String, String),
+    planned_checkout_path: &str,
 ) -> Result<ReadyProjectRoot, String> {
     let ordinal = i64::try_from(ordinal).map_err(|error| error.to_string())?;
     observe_project_root_identity(root)?;
-    let destination = deterministic_worktree_path(
-        repository,
-        &format!("{}-root-{ordinal}", claimed.job.product_conversation_id),
-    );
-    let destination_str = destination
-        .to_str()
-        .ok_or("Project destination is not UTF-8")?;
+    let destination = PathBuf::from(planned_checkout_path);
+    let destination_str = planned_checkout_path;
     let lock = tokio::task::spawn_blocking({
         let repository = repository.to_owned();
         move || RepositoryMutationLock::acquire(Path::new(&repository)).map_err(|e| e.0)
@@ -385,12 +381,20 @@ async fn observe_ready_project_root(
     ordinal: usize,
     root: &crate::db::ProjectRootIntent,
     pin: Option<&(String, String)>,
+    planned_checkout_path: Option<&str>,
 ) -> Result<ReadyProjectRoot, String> {
     match root {
         crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
             let pin = pin.ok_or("Project managed root pin missing")?;
             observe_ready_managed_project_root(
-                manager, claimed, workspace, ordinal, root, resolved, pin,
+                manager,
+                claimed,
+                workspace,
+                ordinal,
+                root,
+                resolved,
+                pin,
+                planned_checkout_path.ok_or("Project managed root lacks a planned checkout")?,
             )
             .await
         }
@@ -440,6 +444,104 @@ async fn verify_complete_project_readiness(
     Ok(CompleteProjectReadiness { roots })
 }
 
+fn propose_project_workspace_paths(
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    product_conversation_id: &str,
+    reserved: &[Option<String>],
+) -> Result<crate::db::ProposedProjectWorkspacePaths, String> {
+    let parsed_id = uuid::Uuid::parse_str(product_conversation_id)
+        .map_err(|_| "Project product conversation id is not a UUID".to_string())?;
+    if parsed_id.hyphenated().to_string() != product_conversation_id {
+        return Err("Project product conversation id is not a canonical UUID".into());
+    }
+    if workspace.roots.is_empty() || workspace.roots.len() != reserved.len() {
+        return Err("Project reservations do not match captured roots".into());
+    }
+    let composed = workspace.roots.len() > 1;
+    let composed_workspace_path = if composed {
+        let source = workspace
+            .roots
+            .iter()
+            .find_map(|root| match root {
+                crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
+                    Some(Path::new(resolved.as_str()))
+                }
+                crate::db::ProjectRootIntent::SharedGit { .. }
+                | crate::db::ProjectRootIntent::SharedDirectory { .. } => None,
+            })
+            .or_else(|| match &workspace.roots[0] {
+                crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => {
+                    Path::new(resolved).parent()
+                }
+            })
+            .ok_or("captured Project root has no filesystem parent")?;
+        let path = deterministic_worktree_path(
+            &source.to_string_lossy(),
+            &format!("{product_conversation_id}-workspace"),
+        );
+        let expected_leaf = format!("{product_conversation_id}-workspace");
+        if path.file_name().and_then(|leaf| leaf.to_str()) != Some(expected_leaf.as_str()) {
+            return Err("Project workspace destination has an unexpected leaf".into());
+        }
+        Some(path.to_string_lossy().into_owned())
+    } else {
+        None
+    };
+    let roots = workspace
+        .roots
+        .iter()
+        .enumerate()
+        .map(|(ordinal, intent)| {
+            let managed_checkout_path = match intent {
+                crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
+                    let fresh = deterministic_worktree_path(
+                        resolved,
+                        &format!("{product_conversation_id}-root-{ordinal}"),
+                    );
+                    let expected_leaf = format!("{product_conversation_id}-root-{ordinal}");
+                    if reserved[ordinal].is_none()
+                        && fresh.file_name().and_then(|leaf| leaf.to_str())
+                            != Some(expected_leaf.as_str())
+                    {
+                        return Err("Project checkout destination has an unexpected leaf".into());
+                    }
+                    Some(
+                        reserved[ordinal]
+                            .clone()
+                            .unwrap_or_else(|| fresh.to_string_lossy().into_owned()),
+                    )
+                }
+                crate::db::ProjectRootIntent::SharedGit { .. }
+                | crate::db::ProjectRootIntent::SharedDirectory { .. } => None,
+            };
+            let exposure_path = composed_workspace_path
+                .as_ref()
+                .map(|path| {
+                    let path = Path::new(path).join(format!("root-{ordinal}"));
+                    let expected_leaf = format!("root-{ordinal}");
+                    if path.file_name().and_then(|leaf| leaf.to_str())
+                        != Some(expected_leaf.as_str())
+                    {
+                        return Err("Project root exposure has an unexpected leaf".into());
+                    }
+                    Ok(path.to_string_lossy().into_owned())
+                })
+                .transpose()?;
+            Ok(crate::db::ProposedProjectRootPaths {
+                ordinal: ordinal as i64,
+                exposure_path,
+                managed_checkout_path,
+            })
+        })
+        .collect::<Result<Vec<_>, String>>()?;
+    Ok(crate::db::ProposedProjectWorkspacePaths {
+        composed_workspace_path,
+        roots,
+    })
+}
+
 async fn observe_complete_project_readiness(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
@@ -457,6 +559,22 @@ async fn observe_complete_project_readiness(
     for root in &accepted_workspace.roots {
         observe_project_root_identity(root)?;
     }
+    let plan = manager
+        .db()
+        .load_or_create_project_workspace_plan(
+            &claimed.job.request_id,
+            &claimed.claim,
+            |capture, reserved| {
+                propose_project_workspace_paths(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            },
+        )
+        .await
+        .map_err(|error| error.to_string())?;
     let pins = resolve_project_root_pins(manager, claimed, &accepted_workspace).await?;
     for root in &accepted_workspace.roots {
         observe_project_root_identity(root)?;
@@ -471,6 +589,7 @@ async fn observe_complete_project_readiness(
                 ordinal,
                 root,
                 pin.as_ref(),
+                plan.roots[ordinal].managed_checkout_path.as_deref(),
             )
             .await?,
         );
@@ -4180,6 +4299,7 @@ mod product_creation_delivery_replay_tests {
                 manager,
                 first,
                 intent,
+                claimed,
                 ..
             } = self;
             db.test_set_product_creation_now(phoenix_time::utc_now());
@@ -4203,6 +4323,85 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap()
                 .unwrap();
+            let first_workspace = db
+                .claimed_project_workspace("worker-project-request", &claimed.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            let second_workspace = db
+                .claimed_project_workspace("occupant-request", &occupied.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(first_workspace.roots, second_workspace.roots);
+            assert_ne!(
+                claimed.job.product_conversation_id,
+                occupied.job.product_conversation_id
+            );
+            let first_paths = propose_project_workspace_paths(
+                &first_workspace,
+                claimed.job.product_conversation_id.as_str(),
+                &[None, None],
+            )
+            .unwrap();
+            let second_paths = propose_project_workspace_paths(
+                &second_workspace,
+                occupied.job.product_conversation_id.as_str(),
+                &[None, None],
+            )
+            .unwrap();
+            assert_eq!(
+                path_leaf(first_paths.composed_workspace_path.as_deref().unwrap()),
+                format!("{}-workspace", claimed.job.product_conversation_id)
+            );
+            assert_eq!(
+                path_leaf(second_paths.composed_workspace_path.as_deref().unwrap()),
+                format!("{}-workspace", occupied.job.product_conversation_id)
+            );
+            assert_ne!(
+                first_paths.composed_workspace_path,
+                second_paths.composed_workspace_path
+            );
+            for (ordinal, (first_root, second_root)) in first_paths
+                .roots
+                .iter()
+                .zip(&second_paths.roots)
+                .enumerate()
+            {
+                assert_eq!(
+                    path_leaf(first_root.exposure_path.as_deref().unwrap()),
+                    format!("root-{ordinal}")
+                );
+                assert_eq!(
+                    path_leaf(second_root.exposure_path.as_deref().unwrap()),
+                    format!("root-{ordinal}")
+                );
+                if let (Some(first_checkout), Some(second_checkout)) = (
+                    first_root.managed_checkout_path.as_deref(),
+                    second_root.managed_checkout_path.as_deref(),
+                ) {
+                    assert_eq!(
+                        path_leaf(first_checkout),
+                        format!("{}-root-{ordinal}", claimed.job.product_conversation_id)
+                    );
+                    assert_eq!(
+                        path_leaf(second_checkout),
+                        format!("{}-root-{ordinal}", occupied.job.product_conversation_id)
+                    );
+                    assert_ne!(first_checkout, second_checkout);
+                } else {
+                    assert_eq!(first_root.managed_checkout_path, None);
+                    assert_eq!(second_root.managed_checkout_path, None);
+                }
+            }
+            assert!(uuid::Uuid::parse_str(claimed.job.product_conversation_id.as_str()).is_ok());
+            assert!(uuid::Uuid::parse_str(occupied.job.product_conversation_id.as_str()).is_ok());
+            assert!(propose_project_workspace_paths(
+                &first_workspace,
+                "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA",
+                &[None, None],
+            )
+            .is_err());
             let canonical_repo = std::fs::canonicalize(first).unwrap();
             let occupied_path = deterministic_worktree_path(
                 canonical_repo.to_str().unwrap(),
@@ -4273,12 +4472,172 @@ mod product_creation_delivery_replay_tests {
                     .unwrap(),
                 ready
             );
+            let no_proposal = |_: &crate::db::AcceptedProjectWorkspace, _: &[Option<String>]| {
+                panic!("stored Project plan must replay without a proposal")
+            };
+            let plan = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &claimed.claim,
+                    no_proposal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(plan.roots.len(), 2);
+            assert_eq!(
+                plan.owned_workspace_path.as_deref(),
+                plan.roots[0]
+                    .exposure_path
+                    .as_str()
+                    .rsplit_once('/')
+                    .map(|(parent, _)| parent)
+            );
+            let reservation = db
+                .claimed_project_managed_reservation("worker-project-request", &claimed.claim, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                plan.roots[0].managed_checkout_path.as_deref(),
+                Some(reservation.reservation.resource_identity.as_str())
+            );
+            assert!(!Path::new(plan.owned_workspace_path.as_deref().unwrap()).exists());
+        }
+
+        async fn verify_workspace_plan_recovery_by_successor_worker(&self) {
+            let Self {
+                db,
+                manager,
+                claimed,
+                ..
+            } = self;
+            let initial_plan = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &claimed.claim,
+                    |capture, reserved| {
+                        propose_project_workspace_paths(
+                            capture,
+                            claimed.job.product_conversation_id.as_str(),
+                            reserved,
+                        )
+                        .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+                    },
+                )
+                .await
+                .unwrap();
+            let destination = PathBuf::from(
+                initial_plan.roots[0]
+                    .managed_checkout_path
+                    .as_deref()
+                    .unwrap(),
+            );
+            assert!(!destination.exists(), "planning must precede git effects");
+            assert!(claimed.job.pin_exact_checkout_oid.is_none());
+
+            let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+            db.test_set_product_creation_now(successor_time);
+            let successor = db
+                .claim_product_creation(
+                    "worker-project-request",
+                    "successor-worker",
+                    "successor-token",
+                    successor_time,
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(successor.claim.generation > claimed.claim.generation);
+
+            let outcome = process_product_creation_until_closed(manager, successor.clone()).await;
+            assert!(outcome.unwrap_err().contains("publication is blocked"));
+
+            let replay = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &successor.claim,
+                    |_, _| panic!("successor must replay the persisted plan"),
+                )
+                .await
+                .unwrap();
+            assert_eq!(replay, initial_plan);
+            assert_eq!(
+                destination,
+                PathBuf::from(replay.roots[0].managed_checkout_path.as_deref().unwrap())
+            );
+            let (_, pin) = db
+                .claimed_project_root_pin("worker-project-request", &successor.claim, 0)
+                .await
+                .unwrap()
+                .expect("successor persisted exact pin");
+            assert!(destination.is_dir());
+            validate_detached_worktree(&destination, &pin).unwrap();
+            let reservation = db
+                .claimed_project_managed_reservation("worker-project-request", &successor.claim, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reservation.reservation.status, "present");
+            assert_eq!(
+                reservation.reservation.resource_identity,
+                destination.to_string_lossy()
+            );
+            let token = reservation
+                .reservation
+                .ownership_token
+                .as_deref()
+                .expect("successor persisted ownership token");
+            assert_eq!(
+                read_product_creation_owner_marker(&destination)
+                    .unwrap()
+                    .as_deref(),
+                Some(token)
+            );
         }
 
         async fn verify_managed_root_ownership_and_replay(&self) {
             self.verify_managed_root_retirement_observations().await;
             self.verify_managed_root_reservation_fences().await;
             self.verify_managed_root_stale_claim_and_replay().await;
+            let Self { db, claimed, .. } = self;
+            let no_proposal = |_: &crate::db::AcceptedProjectWorkspace, _: &[Option<String>]| {
+                panic!("stored Project plan must replay without a proposal")
+            };
+            let original = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &claimed.claim,
+                    no_proposal,
+                )
+                .await
+                .unwrap();
+            let next_claim_at = claimed.claim.lease_until + chrono::Duration::seconds(1);
+            db.test_set_product_creation_now(next_claim_at);
+            let successor = db
+                .claim_product_creation(
+                    "worker-project-request",
+                    "worker-replay",
+                    "worker-replay-token",
+                    next_claim_at,
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let no_replay_proposal = |_: &crate::db::AcceptedProjectWorkspace,
+                                      _: &[Option<String>]| {
+                panic!("stored Project plan must replay without a proposal")
+            };
+            let replay = db
+                .load_or_create_project_workspace_plan(
+                    "worker-project-request",
+                    &successor.claim,
+                    no_replay_proposal,
+                )
+                .await
+                .unwrap();
+            assert_eq!(replay, original);
         }
 
         async fn verify_managed_root_retirement_observations(&self) {
@@ -4491,6 +4850,18 @@ mod product_creation_delivery_replay_tests {
                 crate::db::ProductCreationAcceptOutcome::Replayed(_)
             ));
         }
+    }
+
+    fn path_leaf(path: &str) -> &str {
+        Path::new(path).file_name().unwrap().to_str().unwrap()
+    }
+
+    #[tokio::test]
+    async fn successor_worker_recovers_persisted_plan_before_git_materialization() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        state
+            .verify_workspace_plan_recovery_by_successor_worker()
+            .await;
     }
 
     #[tokio::test]

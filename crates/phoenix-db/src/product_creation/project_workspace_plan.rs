@@ -63,7 +63,7 @@ impl Database {
             .ok_or_else(|| invalid("request has no accepted Project workspace"))?;
         validate_capture(&capture)?;
         let reserved = reserved_destinations(&mut tx, request_id, claim, &capture).await?;
-        let stored = Self::project_workspace_plan_on(&mut tx, request_id).await?;
+        let stored = Self::project_workspace_plan_on(&mut tx, request_id, &capture).await?;
         let is_new = stored.is_none();
         let plan = match stored {
             Some(plan) => plan,
@@ -92,12 +92,29 @@ impl Database {
             .await?;
         if is_new {
             sqlx::query(
-                "INSERT INTO project_workspace_plans (request_id, plan_json) VALUES (?1, ?2)",
+                "INSERT INTO project_workspace_plans
+                 (request_id, project_id, owned_workspace_path, root_count)
+                 VALUES (?1, ?2, ?3, ?4)",
             )
             .bind(request_id)
-            .bind(serde_json::to_string(&plan).map_err(serialization)?)
+            .bind(&plan.project_id)
+            .bind(&plan.owned_workspace_path)
+            .bind(i64::try_from(plan.roots.len()).map_err(|_| invalid("too many planned roots"))?)
             .execute(&mut *tx)
             .await?;
+            for root in &plan.roots {
+                sqlx::query(
+                    "INSERT INTO project_workspace_plan_roots
+                     (request_id, ordinal, exposure_path, managed_checkout_path)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )
+                .bind(request_id)
+                .bind(root.ordinal)
+                .bind(&root.exposure_path)
+                .bind(&root.managed_checkout_path)
+                .execute(&mut *tx)
+                .await?;
+            }
         }
         tx.commit().await?;
         Ok(plan)
@@ -106,15 +123,60 @@ impl Database {
     pub(super) async fn project_workspace_plan_on(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         request_id: &str,
+        capture: &AcceptedProjectWorkspace,
     ) -> DbResult<Option<ProjectWorkspacePlan>> {
-        let json: Option<String> = sqlx::query_scalar(
-            "SELECT plan_json FROM project_workspace_plans WHERE request_id = ?1",
+        let parent = sqlx::query(
+            "SELECT project_id, owned_workspace_path, root_count
+             FROM project_workspace_plans WHERE request_id = ?1",
         )
         .bind(request_id)
         .fetch_optional(&mut **tx)
         .await?;
-        json.map(|json| serde_json::from_str(&json).map_err(serialization))
-            .transpose()
+        let Some(parent) = parent else {
+            return Ok(None);
+        };
+        let project_id: String = parent.try_get("project_id")?;
+        if project_id != capture.project_id {
+            return Err(invalid(
+                "persisted Project plan disagrees with accepted workspace",
+            ));
+        }
+        let owned_workspace_path: Option<String> = parent.try_get("owned_workspace_path")?;
+        let root_count: i64 = parent.try_get("root_count")?;
+        let rows = sqlx::query(
+            "SELECT ordinal, exposure_path, managed_checkout_path
+             FROM project_workspace_plan_roots WHERE request_id = ?1 ORDER BY ordinal",
+        )
+        .bind(request_id)
+        .fetch_all(&mut **tx)
+        .await?;
+        if i64::try_from(rows.len()).ok() != Some(root_count) || rows.len() != capture.roots.len() {
+            return Err(invalid(
+                "persisted Project plan disagrees with accepted roots",
+            ));
+        }
+        let roots = rows
+            .into_iter()
+            .enumerate()
+            .map(|(index, row)| {
+                let ordinal: i64 = row.try_get("ordinal")?;
+                if usize::try_from(ordinal).ok() != Some(index) {
+                    return Err(invalid("persisted Project plan has invalid root ordinal"));
+                }
+                Ok(PlannedProjectRoot {
+                    ordinal,
+                    intent: capture.roots[index].clone(),
+                    exposure_path: row.try_get("exposure_path")?,
+                    managed_checkout_path: row.try_get("managed_checkout_path")?,
+                })
+            })
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(Some(ProjectWorkspacePlan {
+            request_id: request_id.to_owned(),
+            project_id,
+            owned_workspace_path,
+            roots,
+        }))
     }
 }
 

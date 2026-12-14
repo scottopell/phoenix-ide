@@ -1564,7 +1564,14 @@ impl Database {
             tx.rollback().await?;
             return Ok(None);
         }
-        if Self::project_workspace_plan_on(&mut tx, request_id)
+        let capture = Self::accepted_project_workspace_on(&mut tx, request_id)
+            .await?
+            .ok_or_else(|| {
+                DbError::ProductCreationIntentInvalid(
+                    "Project workspace plan has no accepted workspace".into(),
+                )
+            })?;
+        if Self::project_workspace_plan_on(&mut tx, request_id, &capture)
             .await?
             .is_some_and(|plan| {
                 plan.request_id != request_id
@@ -1577,6 +1584,18 @@ impl Database {
                         })
             })
         {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let foreign_live_reservation: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_resource_reservations
+             WHERE request_id <> ?1 AND resource_identity = ?2 AND status <> 'released')",
+        )
+        .bind(request_id)
+        .bind(destination)
+        .fetch_one(&mut *tx)
+        .await?;
+        if foreign_live_reservation {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -5887,6 +5906,44 @@ mod product_creation_tests {
         assert_eq!(plan.roots[1].ordinal, 1);
         assert_eq!(plan.roots[1].exposure_path, "/spaces/request/shared");
         assert_eq!(plan.roots[1].managed_checkout_path, None);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM project_workspace_plan_roots WHERE request_id = ?1",
+            )
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            2
+        );
+        let persisted_ordinals: Vec<i64> = sqlx::query_scalar(
+            "SELECT ordinal FROM project_workspace_plan_roots WHERE request_id = ?1 ORDER BY ordinal",
+        )
+        .bind(request)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(persisted_ordinals, vec![0, 1]);
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM pragma_table_info('project_workspace_plan_roots')
+                 WHERE name = 'intent_json'",
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                r#"SELECT COUNT(DISTINCT id) FROM pragma_foreign_key_list('project_workspace_plan_roots')
+                 WHERE "table" = 'product_creation_project_roots'"#,
+            )
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            1
+        );
         assert!(
             matches!(&plan.roots[1].intent, ProjectRootIntent::SharedDirectory { resolved, .. } if resolved == "/resolved/root-1")
         );
@@ -5900,9 +5957,12 @@ mod product_creation_tests {
             .is_none());
 
         for sql in [
-            "UPDATE project_workspace_plans SET plan_json = '{}' WHERE request_id = 'mixed-plan'",
+            "UPDATE project_workspace_plans SET project_id = 'changed' WHERE request_id = 'mixed-plan'",
             "DELETE FROM project_workspace_plans WHERE request_id = 'mixed-plan'",
-            "INSERT OR REPLACE INTO project_workspace_plans VALUES ('mixed-plan', '{}')",
+            "INSERT OR REPLACE INTO project_workspace_plans
+             (request_id, project_id, owned_workspace_path, root_count)
+             VALUES ('mixed-plan', 'project', NULL, 2)",
+            "UPDATE project_workspace_plan_roots SET exposure_path = '/changed' WHERE request_id = 'mixed-plan'",
         ] {
             assert!(sqlx::query(sql).execute(db.pool()).await.is_err(), "{sql}");
         }
@@ -6026,6 +6086,34 @@ mod product_creation_tests {
             .is_err());
         sqlx::query("UPDATE product_creation_resource_reservations SET id = 'foreign-key' WHERE request_id = 'foreign-plan-job'")
             .execute(db.pool()).await.unwrap();
+        let oid = "b".repeat(40);
+        assert!(db
+            .observe_project_creation_root_pin(request, 0, &claim, &oid, "main")
+            .await
+            .unwrap());
+        assert!(db
+            .reserve_project_managed_root(ReserveProjectManagedRoot {
+                request_id: request,
+                claim: &claim,
+                ordinal: 0,
+                repository: "/resolved/root-0",
+                destination: "/checkout/fresh",
+                oid: &oid,
+                expected_token: None,
+            })
+            .await
+            .unwrap()
+            .is_none());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM product_creation_resource_reservations WHERE request_id = ?1",
+            )
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            0
+        );
         assert!(db
             .load_or_create_project_workspace_plan(
                 request,
