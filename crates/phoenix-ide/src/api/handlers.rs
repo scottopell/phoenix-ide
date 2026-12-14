@@ -5964,6 +5964,10 @@ async fn cancel_conversation_inner(
     id: String,
     ingress: Option<super::auth::OwnerIngress>,
 ) -> Result<Json<CancelResponse>, AppError> {
+    use super::auth::OwnerIngress;
+    use crate::state_machine::event::CancelCause;
+    use phoenix_workflow::CancellationSource;
+
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -6028,8 +6032,6 @@ async fn cancel_conversation_inner(
         .unwrap_or_else(|| conversation.state.clone());
     tracing::Span::current().record("observed_state", effective_state.variant_name());
 
-    use super::auth::OwnerIngress;
-    use phoenix_workflow::CancellationSource;
     if matches!(effective_state, ConvState::Idle) || effective_state.is_terminal() {
         let source = ingress.map(|proof| match proof {
             OwnerIngress::CredentialVerified => CancellationSource::OwnerAuthenticatedStop,
@@ -6138,7 +6140,6 @@ async fn cancel_conversation_inner(
         ))));
     }
 
-    use crate::state_machine::event::CancelCause;
     let (direct_turn_action, cause) = match load_active_direct_turn_authority(&state, &id).await {
         Ok(Some(turn)) => (
             "observed",
