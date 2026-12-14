@@ -18,6 +18,10 @@ const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
 const PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS: i64 = 4;
 
+#[allow(
+    dead_code,
+    reason = "Project binding consumes this pair only in tests until publication is enabled"
+)]
 struct FreshCreationPair<'a, 'db> {
     tx: &'a mut sqlx::Transaction<'db, sqlx::Sqlite>,
     scope: WorkScopeId,
@@ -1450,6 +1454,10 @@ impl Database {
     }
 
     /// Read the complete retirement inventory from one durable product/scope binding.
+    #[allow(
+        dead_code,
+        reason = "Project retirement inventory is not wired into Close"
+    )]
     pub(crate) async fn bound_project_managed_retirement_targets(
         &self,
         product: &ProductConversationId,
