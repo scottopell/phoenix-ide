@@ -23,18 +23,6 @@ export function WorkActionsFixture({ scenario }: Props) {
     };
   }, []);
 
-  const handle = {
-    state: scenario.prState,
-    refresh: async () => undefined,
-    refreshForSafety: async () => undefined,
-    refreshAfterMutation: async () => undefined,
-    activeSelection: null,
-    activePrSummary: null,
-    ambiguous: false,
-    pinActivePr: async () => undefined,
-    resumeInference: async () => undefined,
-  };
-
   return (
     <ThemeContext.Provider value={{ theme: 'dark', toggleTheme: noop }}>
       <MemoryRouter>
@@ -47,7 +35,7 @@ export function WorkActionsFixture({ scenario }: Props) {
             </header>
             <section className="work-actions-conversation-transcript" aria-label="Conversation transcript preview">
               <article className="work-actions-conversation-message">
-                <p>The implementation is complete and ready for review.</p>
+                <p>The workspace is ready for the next action.</p>
                 <p>The important nuance is that the workspace changes still belong to this conversation until its final work action is complete.</p>
                 <h2>{scenario.title}</h2>
                 <p>{scenario.description}</p>
@@ -58,8 +46,6 @@ export function WorkActionsFixture({ scenario }: Props) {
               convModeLabel={scenario.convModeLabel}
               phaseType={scenario.phaseType}
               continuedInConvId={scenario.continuedInConvId}
-              {...(scenario.canSendMessage ? { onSendMessage: async () => {} } : {})}
-              prStatusHandle={handle}
             />
             <section className="work-actions-conversation-input" aria-label="Message input preview">
               <span>Type a message…</span>

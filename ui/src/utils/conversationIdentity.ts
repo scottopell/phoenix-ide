@@ -13,11 +13,6 @@ export interface ConversationModeIdentity {
   desktopDetail?: string | null;
 }
 
-export interface ConversationBranchIdentity {
-  active: string | null;
-  base: string | null;
-}
-
 export interface ConversationPathIdentity {
   full: string | null;
   summary: string;
@@ -31,7 +26,6 @@ export interface ConversationIdentity {
   title: string;
   projectLabel: string | null;
   taskTitle: string | null;
-  branch: ConversationBranchIdentity;
   path: ConversationPathIdentity;
   mode: ConversationModeIdentity;
   modelLabel: string;
@@ -104,9 +98,9 @@ function modeIdentity(mode: string | null | undefined, role: Conversation['runti
     case 'approved-task':
       return { key, label, title: 'Approved Task mode: approved task provenance; effective access is not reported here', detail: 'Approved task', desktopDetail: null };
     case 'work':
-      return { key, label, title: 'Work mode: task branch', detail: 'Task branch', desktopDetail: 'task branch' };
+      return { key, label, title: 'Work mode: managed workspace', detail: 'Managed workspace', desktopDetail: 'managed workspace' };
     case 'branch':
-      return { key, label, title: 'Branch mode: existing branch', detail: 'Existing branch', desktopDetail: 'existing branch' };
+      return { key, label, title: 'Existing workspace', detail: 'Existing workspace', desktopDetail: 'existing workspace' };
     case 'direct':
       return {
         key, label, title: 'Direct mode: local writes; the available tool set depends on runtime role',
@@ -193,7 +187,7 @@ export function summarizeConversationPath(path: string | null | undefined): stri
 }
 
 export function getConversationDisplayTitle(
-  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'project_name' | 'worktree_path' | 'cwd'>,
+  conversation: Pick<Conversation, 'slug' | 'task_title' | 'project_name' | 'worktree_path' | 'cwd'>,
   fallback = 'Untitled conversation',
 ): string {
   const slug = conversation.slug?.trim();
@@ -201,14 +195,13 @@ export function getConversationDisplayTitle(
 
   const candidates = [
     conversation.task_title,
-    conversation.branch_name,
     getConversationProjectLabel(conversation),
   ];
   return candidates.find((candidate) => !isLowValueIdentifier(candidate))?.trim() || fallback;
 }
 
 export function getConversationIdentityDisplay(
-  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'project_name' | 'worktree_path' | 'cwd'>,
+  conversation: Pick<Conversation, 'slug' | 'task_title' | 'project_name' | 'worktree_path' | 'cwd'>,
   fallback = 'Untitled conversation',
 ): ConversationIdentityDisplay {
   return {
@@ -218,17 +211,13 @@ export function getConversationIdentityDisplay(
 }
 
 export function getConversationIdentity(
-  conversation: Pick<Conversation, 'slug' | 'task_title' | 'branch_name' | 'base_branch' | 'project_name' | 'worktree_path' | 'cwd' | 'conv_mode_label' | 'runtime_role' | 'model'>,
+  conversation: Pick<Conversation, 'slug' | 'task_title' | 'project_name' | 'worktree_path' | 'cwd' | 'conv_mode_label' | 'runtime_role' | 'model'>,
   fallback = 'Untitled conversation',
 ): ConversationIdentity {
   return {
     title: getConversationDisplayTitle(conversation, fallback),
     projectLabel: getConversationProjectLabel(conversation),
     taskTitle: conversation.task_title?.trim() || null,
-    branch: {
-      active: conversation.branch_name?.trim() || null,
-      base: conversation.base_branch?.trim() || null,
-    },
     path: {
       full: conversationRootPath(conversation),
       summary: summarizeConversationPath(conversationRootPath(conversation)),

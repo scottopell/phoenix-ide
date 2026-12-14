@@ -23,7 +23,6 @@ import {
   type ModelInfo,
   type ServiceTier,
 } from "../api";
-import type { ConversationPrStatusHandle } from "../hooks/useConversationPrStatus";
 import type { ConnectionState } from "../hooks";
 import { useIsCompactLayout } from "../hooks";
 import { formatElapsed, getCompactStateDescription, getStateDescription, isAgentWorking } from "../utils";
@@ -42,14 +41,7 @@ import { SelectionDialog } from "./SelectionDialog";
 import { AccessPlanField } from "./AccessPlanField";
 import "./StateBar.css";
 import { defaultAccessPlan, modelPlanNames, resolvePlanRoute, upgradeAccessPlan } from "../accessPlans";
-import { derivePrRailAvailability } from './prRailAvailability';
-import { unavailablePrHint } from "./prBadge";
-import {
-  ActivePrSelector,
-  StateBarMonitoredBadge,
-  StateBarPrBadge,
-  handleChoiceGroupKeyDown,
-} from "./StateBarPrControls";
+import { handleChoiceGroupKeyDown, StateBarMonitoredBadge } from "./StateBarPrControls";
 
 const CheckIcon = () => (
   <svg
@@ -175,8 +167,6 @@ interface StateBarProps {
     buttonRef: RefObject<HTMLButtonElement>;
   } | undefined;
   conversationExtension?: StateBarConversationExtension | undefined;
-  workActionsAvailable?: boolean;
-  prStatusHandle?: ConversationPrStatusHandle;
   /** Top-level conversation whose reminders drive the next-wake item.
    *  Omitted for sub-conversations, which own no reminders. */
   reminders?: { conversationId: string; readOnly: boolean } | undefined;
@@ -328,9 +318,7 @@ export function StateBar({
   turnRetryContext,
   onOpenFiles,
   terminalLauncher,
-  prStatusHandle,
   conversationExtension,
-  workActionsAvailable = true,
   reminders,
 }: StateBarProps) {
   // `toolExecutingStartedAt` is kept on the prop type for the
@@ -813,9 +801,7 @@ export function StateBar({
   // Derived display values
   const identity = conversation ? getConversationIdentity(conversation) : null;
   const mode = identity?.mode.key ?? conversation?.conv_mode_label?.toLowerCase() ?? 'unknown';
-  const isWork = mode === "work";
-  const isBranchMode = mode === "branch";
-  const modeLabel = identity?.mode.label ?? null;
+  const modeLabel = mode === "branch" ? null : identity?.mode.label ?? null;
   const modeClass = `statebar-mode statebar-mode--${mode}`;
   // Model picker: available when no operation is in flight (idle or error)
   // and we have models and a callback. Error-state switch lets the user
@@ -1036,64 +1022,13 @@ export function StateBar({
     }
   };
 
-  const baseBranch = identity?.branch.base ?? null;
-  const branchName = identity?.branch.active ?? null;
   const taskTitle = identity?.taskTitle ?? null;
   const projectName = identity?.projectLabel ?? null;
-  const prStatus =
-    prStatusHandle?.state.status === "ready" ? prStatusHandle.state.prStatus : null;
-  const prLoading = prStatusHandle?.state.status === "loading";
-  const prHint =
-    prStatus && !prStatus.found
-      ? unavailablePrHint(prStatus.unavailable_reason)
-      : null;
-  const prRailAvailability = prStatusHandle
-    ? derivePrRailAvailability(prStatusHandle, usesCompactLayout)
-    : null;
-  const workActionsPrRailOwnsSelection = Boolean(
-    workActionsAvailable
-    && (isWork || isBranchMode)
-    && ['idle', 'error', 'recoverable_continuation_failure', 'context_exhausted'].includes(convState.type)
-    && prRailAvailability?.shouldRender
-  );
 
   const cwdSummary = identity?.path.summary ?? '—';
   const displayedPath = identity?.path.full ?? null;
   const modeHelp = identity?.mode.title ?? 'Effective access is unavailable';
   const modeDetail = identity?.mode.detail ?? 'Access unavailable';
-
-  const selectorHasContent = Boolean(
-    prStatusHandle
-    && (
-      prStatusHandle.activePrSummary
-      || prStatusHandle.ambiguous
-      || prStatusHandle.activeSelection?.associated_prs.some(
-        (pr) => pr.display_state === 'open' || pr.display_state === 'draft',
-      )
-    ),
-  );
-  const prStatusContent = (
-    <>
-      <StateBarMonitoredBadge productConversationId={conversation?.product_conversation_id} />
-      {prStatus && prStatus.found && prStatus.url && <StateBarPrBadge pr={prStatus} />}
-      {!workActionsPrRailOwnsSelection && prStatusHandle && (
-        <ActivePrSelector key={conversation?.id} handle={prStatusHandle} />
-      )}
-      {prHint && !prLoading && (
-        <span
-          className="pr-hint"
-          title="Install and authenticate GitHub CLI to enable PR tracking"
-        >
-          {prHint}
-        </span>
-      )}
-    </>
-  );
-  const hasPrContent = Boolean(
-    (prStatus?.found && prStatus.url)
-    || (!workActionsPrRailOwnsSelection && selectorHasContent)
-    || (prHint && !prLoading),
-  );
 
   const modelDialog = pickerOpen
     && pickerConversationId === conversation?.id
@@ -1444,6 +1379,7 @@ export function StateBar({
                 className="statebar-mobile-section"
                 aria-label="Conversation identity"
               >
+                <StateBarMonitoredBadge productConversationId={conversation.product_conversation_id} />
                 {modeLabel && (
                   <div className="statebar-mobile-row">
                     <span className="statebar-mobile-label">Mode</span>
@@ -1466,22 +1402,6 @@ export function StateBar({
                   </div>
                 )}
               </section>
-
-              {branchName && (
-                <section
-                  className="statebar-mobile-section"
-                  aria-label="Branch and pull request"
-                >
-                  <span className="statebar-mobile-label">Branch</span>
-                  <code
-                    className="statebar-mobile-value statebar-mobile-branch"
-                    title={branchName}
-                  >
-                    {branchName}
-                  </code>
-                  <span className="statebar-mobile-pr">{prStatusContent}</span>
-                </section>
-              )}
 
               {reminderItems?.drawer}
 
@@ -1585,31 +1505,14 @@ export function StateBar({
                   </span>
                 )}
                 <span className="statebar-desktop-mode-detail" title={modeHelp}>{modeDetail}</span>
+                <StateBarMonitoredBadge productConversationId={conversation.product_conversation_id} />
               </div>
 
-              {(taskTitle || branchName || hasPrContent) && (
+              {taskTitle && taskTitle !== identity?.title && (
                 <div className="statebar-line2">
-                  {taskTitle && taskTitle !== identity?.title && (
-                    <span
-                      className="statebar-task-title"
-                      title={taskTitle}
-                    >
-                      {taskTitle}
-                    </span>
-                  )}
-                  {branchName && (
-                    <span className="git-branch-block" title={branchName}>
-                      <span className="git-label">Branch</span>
-                      <span className="git-branch">{branchName}</span>
-                    </span>
-                  )}
-                  {branchName && baseBranch && (
-                    <span className="git-base-block" title={baseBranch}>
-                      <span className="git-label">from</span>
-                      <span className="git-base">{baseBranch}</span>
-                    </span>
-                  )}
-                  {hasPrContent && <span className="statebar-pr-slot">{prStatusContent}</span>}
+                  <span className="statebar-task-title" title={taskTitle}>
+                    {taskTitle}
+                  </span>
                 </div>
               )}
             </>

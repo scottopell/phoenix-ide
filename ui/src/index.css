@@ -260,7 +260,6 @@ body.app-viewport-active #root {
   }
 
 
-
   .chain-page {
     padding-bottom: env(safe-area-inset-bottom, 0);
   }
@@ -270,7 +269,6 @@ body.app-viewport-active #root {
       padding-right: calc(12px + env(safe-area-inset-right, 0));
       padding-left: calc(12px + env(safe-area-inset-left, 0));
     }
-
 
 
     #conversation-nav {
@@ -2992,70 +2990,6 @@ pre:hover .copy-btn {
   flex-shrink: 0;
 }
 
-.git-branch {
-  color: var(--text-muted);
-  font-family: var(--font-mono);
-  font-size: 10px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  max-width: 220px;
-}
-
-.pr-badge {
-  display: inline-flex;
-  align-items: center;
-  gap: 3px;
-  font-size: 10px;
-  font-family: var(--font-mono);
-  padding: 0 5px;
-  border-radius: 999px;
-  line-height: 1.5;
-  text-decoration: none;
-  font-weight: 600;
-  white-space: nowrap;
-  flex-shrink: 0;
-  border: 0;
-  cursor: pointer;
-}
-
-.pr-badge--merged {
-  color: #c084fc;
-  background: color-mix(in srgb, #a855f7 18%, transparent);
-}
-
-.pr-badge--passing {
-  color: var(--accent-green);
-  background: color-mix(in srgb, var(--accent-green) 14%, transparent);
-}
-
-.pr-badge--pending,
-.pr-badge--unknown {
-  color: var(--accent-yellow);
-  background: color-mix(in srgb, var(--accent-yellow) 14%, transparent);
-}
-
-.pr-badge--failing {
-  color: var(--accent-red);
-  background: color-mix(in srgb, var(--accent-red) 14%, transparent);
-}
-
-.pr-badge:hover {
-  text-decoration: none;
-  filter: brightness(1.15);
-}
-
-.pr-control {
-  position: relative;
-  display: inline-flex;
-}
-
-.pr-hint {
-  font-size: 10px;
-  color: var(--text-muted);
-  opacity: 0.75;
-  white-space: nowrap;
-}
 
 /* StateBar mode indicator pill */
 .statebar-mode {
@@ -5620,7 +5554,6 @@ html * {
   }
 
 
-
   .new-conv-bottom-input {
     display: block;
   }
@@ -6196,13 +6129,6 @@ html * {
 
 /* --- Conversation Mode Badge --- */
 
-.sidebar-pr-badge {
-  margin-left: 6px;
-  font-size: 9px;
-  line-height: 1.4;
-  padding: 1px 5px;
-  vertical-align: middle;
-}
 
 /* --- Local Services --- */
 .local-services {
@@ -7473,98 +7399,6 @@ html * {
   background: color-mix(in srgb, var(--accent-red, #ef4444) 8%, transparent);
 }
 
-.work-actions-view-diff {
-  color: var(--text-secondary);
-  border-color: var(--border-color);
-}
-
-.work-actions-view-diff:hover:not(:disabled) {
-  color: var(--text-primary);
-  border-color: var(--text-secondary);
-  background: var(--bg-secondary);
-}
-
-/* ============================================================
- * Diff Viewer (Work-mode "View Diff" modal)
- * ============================================================ */
-
-/* Dead-CSS sweep: `.diff-viewer-overlay`, `.diff-viewer-panel`,
- * `.diff-viewer-header`, `.diff-viewer-title` (+ ` code`), and
- * `.diff-viewer-close` were the chrome of the old standalone DiffViewer
- * modal. After the viewer refactor (commits 12-15) DiffView is rendered
- * via `<ViewerShell>` and uses `.viewer-shell-*` classes instead. The
- * two classes still consumed by DiffView (`.diff-viewer-body`,
- * `.diff-viewer-empty`) remain below. */
-
-.diff-viewer-body {
-  flex: 1;
-  min-height: 0;
-
-  /* The Pierre CodeView owns diff scrolling/virtualization, so the body itself
-   * does not scroll — it is a fixed-height flex column whose CodeView child
-   * fills the remaining space and scrolls internally. */
-  overflow: hidden;
-  padding: 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 16px;
-}
-
-.diff-viewer-empty {
-  color: var(--text-muted);
-  font-style: italic;
-  text-align: center;
-  padding: 40px 0;
-}
-
-.diff-section-title {
-  font-size: 12px;
-  font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
-  color: var(--text-secondary);
-  margin: 0 0 8px;
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-}
-
-.diff-section-truncated {
-  font-size: 11px;
-  font-weight: 400;
-  text-transform: none;
-  letter-spacing: 0;
-  color: var(--accent-yellow, #eab308);
-}
-
-.diff-pre {
-  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Menlo, monospace);
-  font-size: 12px;
-  line-height: 1.5;
-  margin: 0;
-  background: var(--bg-secondary);
-  border: 1px solid var(--border-color);
-  border-radius: 4px;
-  padding: 8px 0;
-  overflow-x: auto;
-  white-space: pre;
-}
-
-.diff-line {
-  padding: 0 12px;
-}
-
-.diff-file-header {
-  color: var(--text-primary);
-  font-weight: 600;
-}
-
-/* Commit-log block sits above the diff surface; cap its height so a long log
- * doesn't crowd out the diff (which has its own scroll). */
-.diff-pre-log {
-  max-height: 160px;
-  overflow-y: auto;
-}
 
 /* === Pierre diff surface (PhoenixDiffCodeView) === */
 
@@ -9237,7 +9071,7 @@ html * {
 /* ============================================================
  * Shared viewer primitives (ViewerShell / NotesPanel /
  * AnnotationDialog). Aliases that inherit visual styling from the
- * existing .viewer-* selectors so FileView and DiffView render
+ * existing .viewer-* selectors so file and patch viewers render
  * identically.
  * ============================================================ */
 
@@ -9444,7 +9278,7 @@ html * {
 }
 
 /* Body must be a flex column so child viewers (.viewer-content,
- * .diff-viewer-body, .viewer-html-preview) can use `flex: 1` to
+ * .viewer-html-preview) can use `flex: 1` to
  * fill available height. Without `display: flex` the children's flex
  * properties have no effect and the HTML preview iframe collapses. */
 .viewer-shell-body {
@@ -11132,10 +10966,6 @@ button.keyword-search-filepath:hover {
   min-width: 0;
 }
 
-.mobile-list-density .sidebar-pr-badge {
-  font-size: 11px;
-  padding: 2px 7px;
-}
 
 .mobile-list-density .conv-item-main > .conv-item-meta:not(.secondary) {
   display: none;

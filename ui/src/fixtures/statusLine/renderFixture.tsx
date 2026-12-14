@@ -2,13 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { api, type ConversationState, type ModelInfo } from '../../api';
 import { StateBar } from '../../components/StateBar';
-import type { ConversationPrStatusHandle } from '../../hooks/useConversationPrStatus';
-import {
-  mobileMultiPrActiveSelection,
-  mobileMultiPrActiveStatus,
-  mobileMultiPrAssociatedPrs,
-  mobileMultiPrConversation,
-} from '../mobileMultiPrConversation/scenarios';
+import { mobileMultiPrConversation } from '../mobileMultiPrConversation/scenarios';
 import type { StatusLineScenarioId } from './scenarios';
 import '../../index.css';
 import '../../pages/CoordinatorPage.css';
@@ -19,18 +13,6 @@ const MODELS: ModelInfo[] = [{
   effort_capabilities: { support: 'supported', levels: ['low', 'medium', 'high'], native_default: { known: 'medium' } },
   service_tier_capabilities: 'supported',
 }];
-
-const PR_HANDLE: ConversationPrStatusHandle = {
-  state: { status: 'ready', prStatus: mobileMultiPrActiveStatus },
-  refresh: async () => mobileMultiPrActiveStatus,
-  refreshForSafety: async () => mobileMultiPrActiveStatus,
-  refreshAfterMutation: async () => mobileMultiPrActiveStatus,
-  activeSelection: mobileMultiPrActiveSelection,
-  activePrSummary: mobileMultiPrAssociatedPrs[1]!,
-  ambiguous: false,
-  pinActivePr: async () => undefined,
-  resumeInference: async () => undefined,
-};
 
 function convStateFor(id: StatusLineScenarioId): ConversationState {
   if (id.startsWith('idle-details') || id === 'coordinator-details') return { type: 'idle' };
@@ -100,7 +82,7 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
             conversation={isCoordinator
               ? { ...mobileMultiPrConversation, conv_mode_label: 'Coordinator', branch_name: null, base_branch: null, task_title: null, slug: 'ember', cwd: '/coordinator' }
               : mobileMultiPrConversation}
-            displayName={isCoordinator ? 'Ember' : 'Improve conversations with multiple pull requests'}
+            displayName={isCoordinator ? 'Ember' : 'A conversation with compact state details'}
             convState={convStateFor(scenario)}
             connectionState={connectionState}
             connectionAttempt={connectionState === 'reconnecting' ? 2 : 0}
@@ -113,7 +95,6 @@ export function StatusLineFixture({ scenario }: { scenario: StatusLineScenarioId
             lastSseEventAtRef={lastEvent}
             turnRetryContext={scenario === 'working-retry' ? { attempt: 2, maxAttempts: 5, reasonText: 'rate limit' } : null}
             reminders={{ conversationId: 'fixture', readOnly: false }}
-            {...(isCoordinator ? {} : { prStatusHandle: PR_HANDLE, workActionsAvailable: false })}
             onOpenFiles={window.matchMedia('(max-width: 1024px)').matches ? () => undefined : undefined}
             conversationExtension={isCoordinator ? {
               attention: scenario === 'coordinator-details' ? 'admission-failed:fixture' : null,

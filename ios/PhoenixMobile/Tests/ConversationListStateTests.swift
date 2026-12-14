@@ -62,44 +62,18 @@ final class ConversationListStateTests: XCTestCase {
 
     // MARK: - Row label
 
-    private let pr = ProductConversationPr(
-        number: 7, title: "t", url: "u", display_state: .merged, base: "b", head: "h",
-        feedback_status: .approved)
-
-    func testRowLabelOrderIsStateTitleUnreadPullRequest() {
+    func testRowLabelContainsConversationStateTitleAndUnreadOnly() {
         XCTAssertEqual(
             ConversationRow.accessibilityLabel(
-                state: .needsYou, title: "Fix it", unread: .newActivity, pr: pr),
-            "Needs you, Fix it, New activity, PR 7, merged, feedback approved")
+                state: .needsYou, title: "Fix it", unread: .newActivity),
+            "Needs you, Fix it, New activity")
         XCTAssertEqual(
             ConversationRow.accessibilityLabel(
-                state: .unknown, title: "Ember", unread: nil, pr: nil),
+                state: .unknown, title: "Ember", unread: nil),
             "State unknown, Ember")
         XCTAssertEqual(
             ConversationListState.allCases.map(\.words),
             ["Working", "Needs you", "Error", "Idle", "Done", "State unknown"])
-    }
-
-    func testPullRequestBadgeStaysVisibleAtLargestSizeOnNarrowScreen() throws {
-        let row = try XCTUnwrap(FixtureListRow.all.first { $0.cachedPr != nil })
-        func render(_ pr: ProductConversationPr?) throws -> Bitmap {
-            try Bitmap(
-                ConversationRow(conversation: row.conversation, cachedPr: pr)
-                    .frame(width: 320)
-                    .frame(minHeight: 200, alignment: .top)
-                    .environment(\.dynamicTypeSize, .accessibility5)
-                    .background(.white),
-                scale: 1)
-        }
-        let without = try render(nil), with = try render(row.cachedPr)
-        XCTAssertEqual(with.width, 320)
-        let purple = { (b: Bitmap) in
-            (0..<b.width * b.height).filter { b.isPurple($0) }
-        }
-        XCTAssertTrue(purple(without).isEmpty)
-        let badge = purple(with)
-        XCTAssertGreaterThan(badge.count, 50)
-        XCTAssertLessThan(try XCTUnwrap(badge.map { $0 % with.width }.max()), with.width - 1)
     }
 
     func testAClosedRowLooksReadWhateverItsReadState() throws {

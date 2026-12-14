@@ -54,7 +54,6 @@ import {
   derivePendingMessages,
   deriveDisplayedPendingMessages,
   deriveFailedMessages,
-  useConversationPrStatus,
   DraftLifecycle,
 } from '../hooks';
 import { useToast } from '../hooks/useToast';
@@ -75,7 +74,6 @@ import { ContextExhaustedHandoff } from '../components/ContextExhaustedHandoff';
 import {
   useConversationEventCursorRef,
   useConversationView,
-  useWorkScope,
   useCreateConversationWithStore,
   readCreateIntent,
   clearCreateIntent,
@@ -240,7 +238,7 @@ export function EmbeddedConversationPage({
   }, [location.hash, navigate, routePrefix, slug, suppressCanonicalization]);
   return (
     <EnsureReviewNotesProvider scopeKey={slug}>
-      {/* The viewer slot (prose / diff / browser) is provided by DesktopLayout,
+      {/* The viewer slot (prose / browser) is provided by DesktopLayout,
           which wraps every conversation route. Mounted above
           ConversationPageContent's viewer early-returns so draft persistence
           survives composer unmounts. */}
@@ -333,7 +331,6 @@ function ConversationPageContent({
   // read by <StreamingMessage>/<MessageList> via their own slice selectors;
   // the heartbeat clock by <ConnectedStateBar> via useLastSseEventAt.
   const [atom, dispatch] = useConversationView(slug!);
-  const workScopeInventory = useWorkScope(slug!);
 
   // Derived from atom
   const conversationId = atom.conversationId ?? undefined;
@@ -386,26 +383,6 @@ function ConversationPageContent({
       : aggregateLifecycleOpen
   );
   const readOnly = !canMutateCurrentConversation;
-  const prStatusHandle = useConversationPrStatus({
-    conversationId: confirmedLive ? conversationId : undefined,
-    convModeLabel: conversation?.conv_mode_label,
-    branchName: conversation?.branch_name,
-    cachedPr: conversation?.cached_pr,
-  });
-  const refreshPrStatus = prStatusHandle.refresh;
-  const activePrIdentity = prStatusHandle.activeSelection?.active_pr
-    ? `${prStatusHandle.activeSelection.active_pr.pr.repo_owner}/${prStatusHandle.activeSelection.active_pr.pr.repo_name}#${prStatusHandle.activeSelection.active_pr.pr.pr_number}`
-    : null;
-
-  const observedWorkScopeRef = useRef<string | null>(null);
-  useEffect(() => {
-    if (!workScopeInventory) return;
-    const previousScope = observedWorkScopeRef.current;
-    observedWorkScopeRef.current = workScopeInventory.scope_key;
-    if (previousScope !== workScopeInventory.scope_key || !confirmedLive) return;
-    void refreshPrStatus();
-  }, [workScopeInventory, confirmedLive, refreshPrStatus]);
-
   useEffect(() => {
     setConversationReadiness({
       conversationId: conversationId ?? null,
@@ -441,29 +418,22 @@ function ConversationPageContent({
   // unified viewer slot below.
   const fileExplorer = useFileExplorer();
   // Unified viewer slot (specs/viewer_slot): one mutually-exclusive surface
-  // (prose / diff / browser) derived from the URL. Mutual exclusion is
+  // (prose / browser) derived from the URL. Mutual exclusion is
   // structural — opening any viewer rewrites `?viewer=` and the others close.
   // No coordinating effects: the type system enforces the single slot.
   const viewerSlot = useViewerSlot();
   const viewerRestorationSettled = useViewerRestorationSettled();
   const { activeScope } = useFocusScope();
   const slotKind = viewerSlot.slot.kind;
-  const rawDiffPresentation = viewerSlot.slot.kind === 'diff' ? viewerSlot.slot.presentation : null;
-  const rawDiffTarget = viewerSlot.slot.kind === 'diff' ? viewerSlot.slot.target : 'workspace';
-  const diffPresentation = isArchived ? null : rawDiffPresentation;
-  const diffTarget = isArchived ? 'workspace' : rawDiffTarget;
-  const fullscreenDiffOpen = diffPresentation === 'fullscreen';
-  const paneDiffOpen = diffPresentation === 'pane';
   const browserOpen = slotKind === 'browser';
   // Process inspector (specs/process-inspector/, REQ-PINSP-007): a fourth slot
   // kind addressed by (scope_key, handle_id). Rendered alongside the prose /
-  // diff / browser viewers in each presentation branch below.
+  // browser viewer in each presentation branch below.
   const inspectSlot = viewerSlot.slot.kind === 'inspect' ? viewerSlot.slot : null;
   const inspectOpen = inspectSlot !== null;
   const messageSlot = viewerSlot.slot.kind === 'message' ? viewerSlot.slot : null;
   const messageOpen = messageSlot !== null;
   const proseSlot = viewerSlot.slot.kind === 'prose' ? viewerSlot.slot : null;
-  const handleCloseDiff = viewerSlot.close;
   const handleCloseBrowserView = viewerSlot.close;
   const handleCloseInspector = viewerSlot.close;
   const handleCloseMessageViewer = viewerSlot.close;
@@ -1921,7 +1891,6 @@ function ConversationPageContent({
       clearCreateIntent(conversationId);
     }
   }, [convStateForChildren.type, conversationId]);
-  const handleSendTextOnly = useCallback((text: string) => handleSend(text, []), [handleSend]);
   const grounding = conversationGroundingContext(conversation ?? null, routePrefix === '/global');
   const isCoordinatorHome = grounding.kind === 'coordinator_home';
   const fileRootPath = isArchived || !conversation
@@ -2100,7 +2069,6 @@ function ConversationPageContent({
 
   const hasNarrowDesktopViewer = isDesktop && !isWideDesktop && (
     openFileState !== null
-    || (paneDiffOpen && Boolean(conversationId))
     || (browserViewerOpen && Boolean(conversationId))
     || (messageViewerOpen && messageSlot !== null)
   );
@@ -2110,10 +2078,6 @@ function ConversationPageContent({
     isWideDesktop,
     openFileState,
     proseSlot,
-    paneDiffOpen,
-    fullscreenDiffOpen,
-    diffTarget,
-    activePrIdentity,
     browserViewerOpen,
     inspectViewerOpen,
     inspectSlot,
@@ -2122,7 +2086,6 @@ function ConversationPageContent({
     viewableMessages,
     writableComposerMounted,
     onCloseFileViewer: handleCloseFileViewer,
-    onCloseDiff: handleCloseDiff,
     onCloseBrowserView: handleCloseBrowserView,
     onCloseInspector: handleCloseInspector,
     onCloseMessageViewer: handleCloseMessageViewer,
@@ -2178,7 +2141,6 @@ function ConversationPageContent({
     && isWideDesktop
     && (
       splitPanePrs !== null
-      || paneDiffOpen
       || browserViewerOpen
       || inspectViewerOpen
       || (messageViewerOpen && messageSlot?.presentation === 'pane')
@@ -2464,9 +2426,6 @@ function ConversationPageContent({
         convModeLabel={conversation.conv_mode_label}
         phaseType={convStateForChildren.type}
         continuedInConvId={conversation.continued_in_conv_id}
-        {...(canMutateCurrentConversation && ordinaryComposerEligible ? { onSendMessage: handleSendTextOnly } : {})}
-        showError={showError}
-        prStatusHandle={prStatusHandle}
         {...(onCloseCompleted ? { onCloseCompleted } : {})}
       />}
       {convStateForChildren.type === 'awaiting_recovery' && (isArchived || readOnly) ? (
@@ -2684,9 +2643,7 @@ function ConversationPageContent({
           onOpen: handleOpenMobileTerminal,
           buttonRef: terminalLauncherRef,
         } : undefined}
-        workActionsAvailable={!isArchived}
         conversationExtension={stateBarExtension}
-        prStatusHandle={prStatusHandle}
         reminders={conversation.parent_conversation_id
           ? undefined
           : { conversationId: conversation.id, readOnly: isArchived || readOnly }}
@@ -2779,7 +2736,6 @@ function ConversationPageContent({
           conversationId={conversation.id}
           onClose={() => setShowFileBrowser(false)}
           onFileSelect={handleFileSelect}
-          canOpenWorkspaceDiff={conversation.conv_mode_label === 'Work' || conversation.conv_mode_label === 'Branch' || conversation.conv_mode_label === 'Approved Task'}
         />
       )}
 
