@@ -766,7 +766,7 @@ async fn publish_product_creation(
 }
 
 async fn deliver_published_product_creation(
-    manager: &RuntimeManager,
+    manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     let delivery = manager
