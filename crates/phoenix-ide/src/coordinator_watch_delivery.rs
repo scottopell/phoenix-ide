@@ -27,7 +27,12 @@ pub(crate) fn notification(event: &PendingWatchEvent) -> String {
         phoenix_db::WatchOutcome::CancelledWithSource { source } => {
             let _ = write!(text, " Cancellation source: {}.", source.code());
         }
-        _ => {}
+        phoenix_db::WatchOutcome::Completed
+        | phoenix_db::WatchOutcome::Failed { .. }
+        | phoenix_db::WatchOutcome::CleanupFailed { .. }
+        | phoenix_db::WatchOutcome::AwaitingUserResponse
+        | phoenix_db::WatchOutcome::AwaitingTaskApproval
+        | phoenix_db::WatchOutcome::GoalChanged => {}
     }
     text
 }

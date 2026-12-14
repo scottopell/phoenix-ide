@@ -5016,6 +5016,10 @@ where
             }
         }
         self.creation_settlement_disposition = CreationSettlementDisposition::Continue;
+        if matches!(&event, Event::UserCancel { cause, .. } if self.stale_owner_stop(cause)) {
+            self.creation_settlement_disposition = CreationSettlementDisposition::StaleAuthority;
+            return Ok(());
+        }
         let owes_parent_direct_turn_terminal = !self.context.is_sub_agent
             && self.terminal_transition_retry.is_some()
             && self.active_direct_turn.is_some()
@@ -8608,7 +8612,29 @@ where
         Ok(None)
     }
 
-    /// Execute an effect and optionally return a generated event
+    fn stale_owner_stop(&self, cause: &crate::state_machine::event::CancelCause) -> bool {
+        let crate::state_machine::event::CancelCause::OwnerStop {
+            turn_id,
+            generation,
+            ..
+        } = *cause
+        else {
+            return false;
+        };
+        let stale = self
+            .active_direct_turn
+            .as_ref()
+            .is_none_or(|turn| turn.turn_id.0 != turn_id || turn.generation != generation);
+        if stale {
+            tracing::debug!(
+                turn_id,
+                generation,
+                "ignoring Stop for a retired direct-turn authority"
+            );
+        }
+        stale
+    }
+
     fn classify_active_direct_turn_terminal(&mut self, event: &Event, new_state: &ConvState) {
         use crate::state_machine::event::CancelCause;
         use phoenix_workflow::CancellationSource;
@@ -8646,7 +8672,10 @@ where
                     CancelCause::RuntimeToolCycleCap if entered_cancellation => {
                         Some(CancellationSource::RuntimeToolCycleCap)
                     }
-                    _ => None,
+                    CancelCause::UserRequested
+                    | CancelCause::Timeout
+                    | CancelCause::OwnerStop { .. }
+                    | CancelCause::RuntimeToolCycleCap => None,
                 };
                 self.direct_turn_cancellation_initiated = Some(match source {
                     Some(source) => DirectTurnCancellation::Proven {
@@ -27700,8 +27729,8 @@ mod steer_drain_detector_tests {
     }
 
     #[allow(clippy::type_complexity)]
-    #[test]
-    fn cancellation_classification_requires_exact_authority_and_keeps_the_first_source() {
+    #[tokio::test]
+    async fn cancellation_classification_requires_exact_authority_and_keeps_the_first_source() {
         use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal};
         use crate::state_machine::event::CancelCause;
         use phoenix_workflow::{CancellationSource, TurnAuthorityId};
@@ -27722,8 +27751,30 @@ mod steer_drain_detector_tests {
             reason: None,
             cause: CancelCause::RuntimeToolCycleCap,
         };
+        runtime.active_direct_turn = Some(Box::new(ActiveDirectTurn {
+            turn_id,
+            generation: 4,
+        }));
+        let Event::UserCancel { reason, cause } = stop(3) else {
+            unreachable!()
+        };
+        runtime.retain_cancellation_input(
+            crate::runtime::cancellation_inbox::CancellationInput::Addressed(
+                crate::runtime::cancellation_inbox::UserCancellation { reason, cause },
+            ),
+        );
+        assert!(!runtime.has_pending_cancellation());
+        runtime.process_event(stop(3)).await.unwrap();
+        assert_eq!(runtime.state, requesting);
+        assert!(runtime.pending_direct_turn_terminal.is_none());
+        assert!(runtime.direct_turn_cancellation_initiated.is_none());
+        runtime.classify_active_direct_turn_outcome_terminal(&ConvState::Idle);
+        assert_eq!(
+            runtime.pending_direct_turn_terminal.take().as_deref(),
+            Some(&ActiveDirectTurnTerminal::Completed)
+        );
+
         for (event, expected) in [
-            (stop(3), ActiveDirectTurnTerminal::Cancelled),
             (
                 stop(4),
                 ActiveDirectTurnTerminal::CancelledWithSource {

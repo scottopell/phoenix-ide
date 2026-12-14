@@ -7704,7 +7704,10 @@ mod tests {
                     CancellationSource::OwnerAuthenticatedStop => {
                         CancellationSource::OwnerChannelStop
                     }
-                    _ => CancellationSource::OwnerAuthenticatedStop,
+                    CancellationSource::OwnerChannelStop
+                    | CancellationSource::RuntimeToolCycleCap => {
+                        CancellationSource::OwnerAuthenticatedStop
+                    }
                 };
                 let conflict = repo
                     .terminate_authoritative_turn(TurnCommand::CancelWithSource {

@@ -111,6 +111,16 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
     pub(super) fn retain_cancellation_input(&mut self, input: CancellationInput) {
         debug_assert!(!self.has_pending_cancellation());
+        if self.stale_owner_stop(input.cause()) {
+            let (_, receipt) = input.into_parts();
+            if let CancellationReceipt::Acknowledged {
+                acknowledgement, ..
+            } = receipt
+            {
+                let _ = acknowledgement.send(Ok(AcknowledgedEventOutcome::StaleAuthority));
+            }
+            return;
+        }
         let retained = self.cancellation_custody.take_closing().filter(|cutoff| {
             let current = self.foreground_dispatch.owns_batch_origin(&cutoff.origin);
             if !current {

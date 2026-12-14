@@ -876,7 +876,7 @@ impl CancelCause {
     pub const fn behavior(self) -> Self {
         match self {
             Self::OwnerStop { .. } | Self::RuntimeToolCycleCap => Self::UserRequested,
-            cause => cause,
+            cause @ (Self::UserRequested | Self::Timeout) => cause,
         }
     }
 }

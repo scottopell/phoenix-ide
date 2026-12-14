@@ -36,6 +36,14 @@ pub(crate) enum CancellationReceipt {
 }
 
 impl CancellationInput {
+    pub(crate) fn cause(&self) -> &CancelCause {
+        match self {
+            Self::Addressed(cancellation) | Self::Acknowledged { cancellation, .. } => {
+                &cancellation.cause
+            }
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (Event, CancellationReceipt) {
         match self {
             Self::Addressed(cancellation) => {
