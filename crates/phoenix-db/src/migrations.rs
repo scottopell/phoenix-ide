@@ -17360,6 +17360,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (207, "direct_turn_cancellation_sources"),
         (206, "product_creation_workspace"),
         (205, "task_proposal_decisions"),
         (204, "mcp_oauth_loopback_registrations"),
