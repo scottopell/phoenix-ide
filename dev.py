@@ -911,7 +911,7 @@ SERVICE_STOP_TIMEOUT_SECS = 45
 # Helpers wait longer than the service manager, or a slow clean stop reads as a failure.
 LAUNCHD_TRANSITION_TIMEOUT_SECS = 60.0
 LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS = 60.0
-LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS = 120
+LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS = 300
 LAUNCHD_HEALTH_TIMEOUT_SECS = 120.0
 LAUNCHD_STALE_HANDOFF_ALLOWANCE_SECS = 30.0
 LAUNCHD_HANDOFF_PROTOCOL_VERSION = 4
@@ -12404,36 +12404,50 @@ def launchd_prod_deploy(
     _report_launchd_handoff(transaction_id, prepared.identity)
 
 
-def _installed_binary_launchd_command(*arguments: str) -> tuple[dict | None, str]:
-    """Run a `launchd` subcommand of the installed binary; return its JSON document and stderr."""
+def _installed_binary_launchd_command(*arguments: str) -> tuple[subprocess.CompletedProcess, dict | None]:
+    """Run a `launchd` subcommand of the installed binary and parse its JSON document."""
     binary = LAUNCHD_INSTALL_DIR / "phoenix-ide"
     if not binary.is_file():
         raise SystemExit(
             "no complete launchd production installation to restart; "
             "run './dev.py prod deploy' first"
         )
-    result = subprocess.run(
-        [str(binary), "launchd", *arguments],
-        capture_output=True,
-        text=True,
-        stdin=subprocess.DEVNULL,
-        timeout=LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS,
-    )
+    try:
+        # A new session keeps a terminal interrupt from killing the command between
+        # claiming the operation fence and handing off; it finishes on its own.
+        result = subprocess.run(
+            [str(binary), "launchd", *arguments],
+            capture_output=True,
+            text=True,
+            stdin=subprocess.DEVNULL,
+            timeout=LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS,
+            start_new_session=True,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise SystemExit(
+            f"the installed Phoenix binary did not finish 'launchd {arguments[0]}' within "
+            f"{LAUNCHD_RESTART_COMMAND_TIMEOUT_SECS} seconds; run './dev.py prod status' before retrying"
+        ) from exc
     try:
         document = json.loads(result.stdout)
     except json.JSONDecodeError:
-        return None, result.stderr.strip()
-    return document if isinstance(document, dict) else None, result.stderr.strip()
+        return result, None
+    return result, document if isinstance(document, dict) else None
 
 
 def launchd_prod_restart() -> None:
     """Hand a restart to the installed binary; it preserves every installed artifact."""
-    document, stderr = _installed_binary_launchd_command("restart", "--json")
-    if document is None or document.get("schema_version") != LAUNCHD_RESTART_OUTPUT_SCHEMA_VERSION:
-        detail = f": {stderr}" if stderr else ""
+    result, document = _installed_binary_launchd_command("restart", "--json")
+    if document is None and "usage: phoenix_ide" in result.stderr:
         raise SystemExit(
             "the installed Phoenix binary does not support 'launchd restart' "
-            f"(it predates native restart){detail}; run './dev.py prod deploy' to install one that does"
+            "(it predates native restart); run './dev.py prod deploy' to install one that does"
+        )
+    if document is None or document.get("schema_version") != LAUNCHD_RESTART_OUTPUT_SCHEMA_VERSION:
+        detail = f": {result.stderr.strip()}" if result.stderr.strip() else ""
+        raise SystemExit(
+            f"the installed Phoenix binary gave no usable restart result (exit {result.returncode}){detail}; "
+            "run './dev.py prod status' to see whether a restart is in progress before retrying"
         )
     if document.get("ok") is not True:
         error = document.get("error") or {}

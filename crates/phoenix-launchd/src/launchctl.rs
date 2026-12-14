@@ -17,14 +17,11 @@ impl CommandOutput {
         self.status == Some(0)
     }
 
+    /// The diagnostic to show. Only stderr qualifies: `launchctl print` writes
+    /// the job's environment to stdout.
     #[must_use]
     pub fn detail(&self) -> String {
-        let text = if self.stderr.trim().is_empty() {
-            &self.stdout
-        } else {
-            &self.stderr
-        };
-        text.trim().to_owned()
+        self.stderr.trim().to_owned()
     }
 
     fn exit_description(&self) -> String {
@@ -229,6 +226,21 @@ gui/501/com.phoenix-ide.server = {
 \t}
 }
 ";
+
+    #[test]
+    fn a_diagnostic_never_falls_back_to_stdout() {
+        let output = CommandOutput {
+            status: Some(1),
+            stdout: "environment = {\n  TOKEN => hunter2\n}\n".to_owned(),
+            stderr: String::new(),
+        };
+        assert_eq!(output.detail(), "");
+        let output = CommandOutput {
+            stderr: " permission denied\n".to_owned(),
+            ..output
+        };
+        assert_eq!(output.detail(), "permission denied");
+    }
 
     #[test]
     fn parses_loaded_job() {

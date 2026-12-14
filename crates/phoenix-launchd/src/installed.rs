@@ -45,8 +45,12 @@ fn tls_enabled(env: &plist::Dictionary) -> bool {
     let mode = value("PHOENIX_TLS")
         .unwrap_or_default()
         .to_ascii_lowercase();
-    let manual = value("PHOENIX_TLS_CERT_PATH").is_some_and(|path| !path.is_empty())
-        && value("PHOENIX_TLS_KEY_PATH").is_some_and(|path| !path.is_empty());
+    let present = |key: &str| {
+        env.get(key)
+            .and_then(plist::Value::as_string)
+            .is_some_and(|path| !path.is_empty())
+    };
+    let manual = present("PHOENIX_TLS_CERT_PATH") && present("PHOENIX_TLS_KEY_PATH");
     manual || matches!(mode.as_str(), "1" | "true" | "on" | "auto" | "manual")
 }
 

@@ -254,16 +254,35 @@ class RestartCommandTests(unittest.TestCase):
     def test_an_installed_binary_that_predates_native_restart_is_not_bypassed(self):
         with tempfile.TemporaryDirectory() as td, self._isolated_operation_paths(Path(td)):
             self._installed_binary(Path(td))
+            result = self._command_result(
+                "", returncode=1, stderr='Error: "usage: phoenix_ide [--migrate-only]"'
+            )
+            with mock.patch.object(self.dev.subprocess, "run", return_value=result), \
+                 mock.patch.object(self.dev, "prod_build") as build:
+                with self.assertRaisesRegex(SystemExit, "predates native restart.*prod deploy"):
+                    self.dev.launchd_prod_restart()
+            build.assert_not_called()
+
+    def test_an_unusable_result_points_at_status_not_at_a_redeploy(self):
+        with tempfile.TemporaryDirectory() as td, self._isolated_operation_paths(Path(td)):
+            self._installed_binary(Path(td))
             for result in (
-                self._command_result("", returncode=1, stderr="usage: phoenix_ide [--migrate-only]"),
+                self._command_result("", returncode=101, stderr="thread panicked"),
                 self._command_result({"schema_version": 2, "ok": True}),
                 self._command_result([1, 2]),
             ):
-                with mock.patch.object(self.dev.subprocess, "run", return_value=result), \
-                     mock.patch.object(self.dev, "prod_build") as build:
-                    with self.assertRaisesRegex(SystemExit, "predates native restart.*prod deploy"):
+                with mock.patch.object(self.dev.subprocess, "run", return_value=result):
+                    with self.assertRaisesRegex(SystemExit, "no usable restart result.*prod status"):
                         self.dev.launchd_prod_restart()
-                build.assert_not_called()
+
+    def test_a_timed_out_command_asks_for_a_status_check(self):
+        with tempfile.TemporaryDirectory() as td, self._isolated_operation_paths(Path(td)):
+            self._installed_binary(Path(td))
+            timeout = subprocess.TimeoutExpired(["phoenix-ide"], 300)
+            with mock.patch.object(self.dev.subprocess, "run", side_effect=timeout) as run:
+                with self.assertRaisesRegex(SystemExit, "did not finish.*prod status"):
+                    self.dev.launchd_prod_restart()
+            self.assertTrue(run.call_args.kwargs["start_new_session"])
 
     def test_restart_without_an_installed_binary_asks_for_a_deploy(self):
         with tempfile.TemporaryDirectory() as td, self._isolated_operation_paths(Path(td)):
