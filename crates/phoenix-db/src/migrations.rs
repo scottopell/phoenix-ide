@@ -1100,6 +1100,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_workspace_plans",
         sql: include_str!("migrations/project_workspace_plans.sql"),
     },
+    Migration {
+        version: 210,
+        name: "project_workspace_composition_authority",
+        sql: include_str!("migrations/project_workspace_composition_authority.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"

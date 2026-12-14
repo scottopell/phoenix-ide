@@ -15,8 +15,8 @@ mod project_workspace_plan;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
 pub use project_workspace_plan::{
-    PlannedProjectRoot, ProjectWorkspacePlan, ProposedProjectRootPaths,
-    ProposedProjectWorkspacePaths,
+    PlannedProjectRoot, ProjectCompositionAuthority, ProjectWorkspacePlan,
+    ProposedProjectRootPaths, ProposedProjectWorkspacePaths,
 };
 
 const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;

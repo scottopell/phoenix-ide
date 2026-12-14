@@ -25,6 +25,7 @@ pub(crate) mod direct_turn_worker;
 mod exclusive_rename;
 pub(crate) mod executor;
 pub mod pr_status_poll;
+mod project_workspace_composition;
 mod recovery;
 #[cfg(test)]
 #[path = "coordinator_scanner/kick_tests.rs"]
