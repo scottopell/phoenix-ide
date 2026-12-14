@@ -5778,7 +5778,7 @@ mod product_creation_tests {
         assert!(error
             .to_string()
             .contains("Project managed scope owner is durable"));
-        let error = sqlx::query("INSERT INTO product_conversation_work_scope_repairs(work_scope_id, reason) VALUES (?1, 'missing_owner')")
+        let error = sqlx::query("INSERT INTO product_conversation_work_scope_repairs(work_scope_id, first_product_conversation_id, second_product_conversation_id, state) VALUES (?1, 'first', 'second', 'needs_repair')")
             .bind(scope.as_str()).execute(db.pool()).await.unwrap_err();
         assert!(error
             .to_string()
