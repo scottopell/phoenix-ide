@@ -509,6 +509,7 @@ mod tests {
             false,
             None,
             &response,
+            None,
         )
         .await
         .unwrap();
@@ -675,6 +676,7 @@ mod tests {
             false,
             None,
             &EndingResponse::NoCarrier,
+            None,
         )
         .await
         .unwrap();
@@ -694,6 +696,7 @@ mod tests {
             false,
             None,
             &EndingResponse::NoCarrier,
+            None,
         )
         .await
         .unwrap();
@@ -749,6 +752,7 @@ mod tests {
             false,
             Some("known-but-missing-input"),
             &EndingResponse::NoCarrier,
+            None,
         )
         .await
         .unwrap();

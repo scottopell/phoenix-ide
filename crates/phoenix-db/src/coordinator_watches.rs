@@ -42,14 +42,13 @@ impl WatchOutcome {
     fn decode(
         kind: &str,
         reason: Option<String>,
-        cancellation_source: Option<String>,
+        cancellation_source: Option<&str>,
     ) -> DbResult<Self> {
         match (kind, reason) {
             ("completed", None) => Ok(Self::Completed),
             ("failed", Some(reason)) => Ok(Self::Failed { reason }),
             ("cleanup_failed", Some(reason)) => Ok(Self::CleanupFailed { reason }),
             ("cancelled", None) => Ok(cancellation_source
-                .as_deref()
                 .and_then(CancellationSource::from_code)
                 .map_or(Self::Cancelled, |source| Self::CancelledWithSource {
                     source,
@@ -342,6 +341,7 @@ impl Database {
             .into_iter()
             .map(|row| {
                 let product_id: String = row.try_get("source_product_conversation_id")?;
+                let cancellation_source: Option<String> = row.try_get("cancellation_source")?;
                 Ok(PendingWatchEvent {
                     event_id: row.try_get("event_id")?,
                     product_conversation_id: ProductConversationId::parse(product_id)
@@ -353,7 +353,7 @@ impl Database {
                     outcome: WatchOutcome::decode(
                         row.try_get("terminal_kind")?,
                         row.try_get("terminal_reason")?,
-                        row.try_get("cancellation_source")?,
+                        cancellation_source.as_deref(),
                     )?,
                     occurred_at_us: row.try_get("occurred_at_us")?,
                 })
@@ -838,7 +838,7 @@ mod tests {
             WatchOutcome::decode(
                 "cancelled",
                 None,
-                Some(CancellationSource::RuntimeToolCycleCap.code().to_string())
+                Some(CancellationSource::RuntimeToolCycleCap.code())
             )
             .unwrap(),
             WatchOutcome::CancelledWithSource {
@@ -846,7 +846,7 @@ mod tests {
             }
         );
         assert_eq!(
-            WatchOutcome::decode("cancelled", None, Some("future_source".into())).unwrap(),
+            WatchOutcome::decode("cancelled", None, Some("future_source")).unwrap(),
             WatchOutcome::Cancelled
         );
         assert_eq!(

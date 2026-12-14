@@ -15400,6 +15400,74 @@ mod scope_liveness_tests {
         );
     }
 
+    #[tokio::test]
+    async fn recovery_settles_sourced_cancellation_and_emits_one_local_watch_event() {
+        use phoenix_db::workflow::{
+            DirectTurnTerminalObligationInput, PersistedConversationProjection,
+        };
+        use phoenix_workflow::{
+            CancellationSource, ConversationAuthority, TurnCommand, TurnOutcome, TurnTerminal,
+        };
+
+        let manager = test_manager().await;
+        let conversation_id = "restart-sourced-cancellation";
+        materialize_restart_direct_turn(&manager, conversation_id).await;
+        let db = manager.db();
+        let conv = db.get_conversation(conversation_id).await.unwrap();
+        db.watch_product_conversation(&conv.product_conversation_id)
+            .await
+            .unwrap();
+        let repo = db.workflow_repository();
+        let turn = repo
+            .load_owning_authoritative_turn(&ConversationAuthority(conversation_id.into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let source = CancellationSource::OwnerAuthenticatedStop;
+        let terminal = TurnTerminal::CancelledWithSource { source };
+        repo.persist_terminal_obligation(&DirectTurnTerminalObligationInput {
+            turn_id: turn.id,
+            expected_generation: turn.generation,
+            terminal: terminal.clone(),
+            projection: PersistedConversationProjection {
+                state: ConvState::Idle,
+                state_updated_at: phoenix_time::utc_now(),
+            },
+            response_message_id: None,
+        })
+        .await
+        .unwrap();
+        assert!(db
+            .pending_coordinator_watch_events(10)
+            .await
+            .unwrap()
+            .is_empty());
+        let recovery = manager
+            .settle_database_terminal_obligation(conversation_id)
+            .await
+            .unwrap();
+        assert!(recovery.committed());
+        let replay = repo
+            .terminate_authoritative_turn(TurnCommand::Cancel {
+                turn_id: turn.id,
+                expected_generation: turn.generation,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(replay.outcome, TurnOutcome::TerminalReplay { terminal: stored, .. } if stored == terminal)
+        );
+        let events = db.pending_coordinator_watch_events(10).await.unwrap();
+        let [event] = events.as_slice() else {
+            panic!("expected exactly one watch event")
+        };
+        assert_eq!(event.source_occurrence_id, turn.id.0.to_string());
+        assert_eq!(
+            event.outcome,
+            phoenix_db::WatchOutcome::CancelledWithSource { source }
+        );
+    }
+
     async fn materialize_restart_direct_turn(manager: &RuntimeManager, conversation_id: &str) {
         manager
             .db()

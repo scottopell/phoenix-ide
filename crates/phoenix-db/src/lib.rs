@@ -12325,9 +12325,11 @@ impl Database {
                     }
                 };
                 let (cause, error_kind, error) = match cancellation {
-                    Some(CancelCause::UserRequested)
-                    | Some(CancelCause::OwnerStop { .. })
-                    | Some(CancelCause::RuntimeToolCycleCap) => (
+                    Some(
+                        CancelCause::UserRequested
+                        | CancelCause::OwnerStop { .. }
+                        | CancelCause::RuntimeToolCycleCap,
+                    ) => (
                         SubAgentTerminalCause::Cancelled,
                         ErrorKind::Cancelled,
                         "Sub-agent cancelled",

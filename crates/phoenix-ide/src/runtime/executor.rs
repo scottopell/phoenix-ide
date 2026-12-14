@@ -5017,7 +5017,6 @@ where
         }
         self.creation_settlement_disposition = CreationSettlementDisposition::Continue;
         if matches!(&event, Event::UserCancel { cause, .. } if self.stale_owner_stop(cause)) {
-            self.creation_settlement_disposition = CreationSettlementDisposition::StaleAuthority;
             return Ok(());
         }
         let owes_parent_direct_turn_terminal = !self.context.is_sub_agent
@@ -8099,7 +8098,7 @@ where
         let msg_id = uuid::Uuid::new_v4().to_string();
         let text = format!(
             "Tool-use iteration limit reached: attempted LLM call #{attempted} exceeds the cap \
-             of {cap} consecutive calls without a user message. Halted to prevent a runaway \
+             of {cap} consecutive calls without a user message. The limit blocks this call to prevent a runaway \
              agent loop. Send another message to continue — the counter resets on every user \
              turn. If this keeps happening, check recent tool results for a stuck call. \
              Override via the PHOENIX_PARENT_TOOL_CYCLE_CAP env var (0 disables)."
@@ -27728,7 +27727,6 @@ mod steer_drain_detector_tests {
         );
     }
 
-    #[allow(clippy::type_complexity)]
     #[tokio::test]
     async fn cancellation_classification_requires_exact_authority_and_keeps_the_first_source() {
         use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal};
@@ -27758,14 +27756,34 @@ mod steer_drain_detector_tests {
         let Event::UserCancel { reason, cause } = stop(3) else {
             unreachable!()
         };
+        runtime.llm_task_handle = Some(tokio::spawn(std::future::pending()));
+        let (acknowledgement, receipt) = tokio::sync::oneshot::channel();
+        let (_retire, retirement) = tokio::sync::oneshot::channel();
         runtime.retain_cancellation_input(
-            crate::runtime::cancellation_inbox::CancellationInput::Addressed(
-                crate::runtime::cancellation_inbox::UserCancellation { reason, cause },
-            ),
+            crate::runtime::cancellation_inbox::CancellationInput::Acknowledged {
+                cancellation: crate::runtime::cancellation_inbox::UserCancellation {
+                    reason,
+                    cause,
+                },
+                acknowledgement,
+                retirement,
+            },
         );
         assert!(!runtime.has_pending_cancellation());
-        runtime.process_event(stop(3)).await.unwrap();
+        assert_eq!(
+            receipt.await.unwrap().unwrap(),
+            AcknowledgedEventOutcome::Settled
+        );
+        assert_eq!(
+            runtime.process_acknowledged_event(stop(3)).await.unwrap(),
+            AcknowledgedEventOutcome::Settled
+        );
         assert_eq!(runtime.state, requesting);
+        runtime
+            .llm_task_handle
+            .take()
+            .expect("successor LLM task was retained")
+            .abort();
         assert!(runtime.pending_direct_turn_terminal.is_none());
         assert!(runtime.direct_turn_cancellation_initiated.is_none());
         runtime.classify_active_direct_turn_outcome_terminal(&ConvState::Idle);
@@ -27809,6 +27827,7 @@ mod steer_drain_detector_tests {
         }
     }
 
+    #[allow(clippy::type_complexity)]
     fn build_runtime_with_state_and_queue(
         conv_id: &str,
         initial_state: ConvState,

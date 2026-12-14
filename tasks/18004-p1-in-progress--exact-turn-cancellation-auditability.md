@@ -21,3 +21,9 @@ A direct turn was durably reported as `Cancelled` without attribution. A bounded
 
 - Deterministic tests: explicit request and proven internal cancellation produce distinct typed sources, durable reload and normal watch projection agree, old/unproven/federated absent evidence stays unknown, and stale generation or late/duplicate request cannot tag successor work or replace the winning cause. Cover accepted/requested versus effective outcome and preserve normal completion, including non-terminal internal drain where applicable.
 - Run cheap source checks and existing hosted CI for the exact candidate; no heavy local Rust build on shared disk, new CI workflow, or spending. Review exact source and open a separate PR with linked checks and limits. Report what was independently verified, what remains unknown, and any concrete blocker. Do not merge, deploy, restart, touch Homelab, or test cancellation against a live conversation.
+
+## Review boundaries
+
+- A stale exact Stop is an acknowledged no-op, not an actor-retirement signal. It must be rejected before cancellation takes custody of the successor's running work.
+- Cancellation evidence becomes durable at terminal settlement or when an exact terminal obligation is committed. A crash during an earlier in-memory tool or sub-agent drain is not terminal proof and does not promise recovery of the ingress source.
+- The normal Coordinator notification carries the watch event ID, not the source code itself: notification text can enter a shared transcript. The authorized local database query resolves the code or NULL (unknown) from that event. Peer SQL cannot read the new source columns, and published event outcomes retain their existing shape.

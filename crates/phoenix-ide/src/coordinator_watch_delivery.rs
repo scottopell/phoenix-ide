@@ -23,9 +23,9 @@ pub(crate) fn notification(event: &PendingWatchEvent) -> String {
         text.push_str(reason);
     }
     match &event.outcome {
-        phoenix_db::WatchOutcome::Cancelled => text.push_str(" Cancellation source: unknown."),
-        phoenix_db::WatchOutcome::CancelledWithSource { source } => {
-            let _ = write!(text, " Cancellation source: {}.", source.code());
+        phoenix_db::WatchOutcome::Cancelled
+        | phoenix_db::WatchOutcome::CancelledWithSource { .. } => {
+            text.push_str(" Cancellation attribution can be checked with local query_database using this event ID in coordinator_watch_events. A NULL cancellation_source means unknown.");
         }
         phoenix_db::WatchOutcome::Completed
         | phoenix_db::WatchOutcome::Failed { .. }
@@ -185,7 +185,7 @@ mod tests {
     use std::sync::Arc;
 
     #[test]
-    fn terminal_notification_distinguishes_known_and_unknown_cancellation() {
+    fn terminal_notification_does_not_publish_cancellation_source() {
         use phoenix_db::WatchOutcome;
         use phoenix_workflow::CancellationSource;
 
@@ -205,15 +205,14 @@ mod tests {
         };
         let text = notification(&event);
         assert!(text.contains("Source generation: 3. Outcome: cancelled."));
-        assert!(text.contains("Cancellation source: unknown."));
+        assert!(text.contains("A NULL cancellation_source means unknown."));
         event.outcome = WatchOutcome::CancelledWithSource {
             source: CancellationSource::OwnerAuthenticatedStop,
         };
-        let text = notification(&event);
-        assert!(text.contains("Source generation: 3. Outcome: cancelled."));
-        assert!(text.contains("Cancellation source: owner_authenticated_stop."));
+        assert_eq!(notification(&event), text);
+        assert!(!text.contains("owner_authenticated_stop"));
         event.outcome = WatchOutcome::Completed;
-        assert!(!notification(&event).contains("Cancellation source:"));
+        assert!(!notification(&event).contains("cancellation_source"));
     }
 
     #[tokio::test]
