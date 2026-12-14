@@ -5587,7 +5587,9 @@ mod product_creation_tests {
     async fn project_managed_scope_binding_survives_reopen_and_refuses_release() {
         let temp = tempfile::tempdir().unwrap();
         let path = temp.path().join("binding.db");
-        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
         let roots = vec![
             crate::ProjectBlueprintRoot {
                 kind: crate::ProjectRootKind::GitCheckout,
