@@ -21,7 +21,7 @@ pub struct CapturedRoot {
 /// Filesystem-reported device, inode and birth time; this is not a cryptographic
 /// identity and depends on the filesystem preserving and reporting those values.
 /// Unsupported platforms and filesystems without birth time fail closed.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DirectoryIdentity {
     pub device: String,
     pub file: String,

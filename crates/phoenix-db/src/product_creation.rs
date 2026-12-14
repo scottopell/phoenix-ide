@@ -11,8 +11,13 @@ use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
 mod initial_execution;
+mod project_workspace_plan;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
+pub use project_workspace_plan::{
+    PlannedProjectRoot, ProjectWorkspacePlan, ProposedProjectRootPaths,
+    ProposedProjectWorkspacePaths,
+};
 
 const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
@@ -666,7 +671,7 @@ pub struct ProjectManagedRetirementTarget {
     pub identity: crate::project_root_capture::DirectoryIdentity,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ProjectRootIntent {
     ManagedGit {
         configured: String,
@@ -1410,30 +1415,48 @@ impl Database {
         claim: &ProductCreationClaim,
     ) -> DbResult<Option<AcceptedProjectWorkspace>> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        let current = sqlx::query_scalar::<_, i64>(
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let workspace = Self::accepted_project_workspace_on(&mut tx, request_id).await?;
+        tx.commit().await?;
+        Ok(workspace)
+    }
+
+    async fn require_project_creation_claim_on(
+        &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+    ) -> DbResult<()> {
+        let current: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?1 AND status = 'claimed' AND claim_worker_id = ?2 AND claim_token = ?3 AND claim_generation = ?4 AND claim_lease_until_unix_micros > ?5)",
         )
         .bind(request_id).bind(&claim.worker_id).bind(&claim.token).bind(claim.generation).bind(self.product_creation_fence_now())
-        .fetch_one(&mut *tx).await? != 0;
+        .fetch_one(&mut **tx).await?;
         if !current {
-            tx.rollback().await?;
             return Err(DbError::ProductCreationIntentInvalid(
                 "Project creation claim is no longer live".into(),
             ));
         }
+        Ok(())
+    }
+
+    async fn accepted_project_workspace_on(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+    ) -> DbResult<Option<AcceptedProjectWorkspace>> {
         let project = sqlx::query_as::<_, (String, Option<String>)>(
             "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
         )
         .bind(request_id)
-        .fetch_optional(&mut *tx)
+        .fetch_optional(&mut **tx)
         .await?;
         let Some((project_id, policy)) = project else {
-            tx.commit().await?;
             return Ok(None);
         };
         let rows = sqlx::query_as::<_, (i64, String, String, String, String, String, String)>(
             "SELECT ordinal, kind, configured_location, resolved_path, identity_device, identity_file, identity_birth FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal",
-        ).bind(request_id).fetch_all(&mut *tx).await?;
+        ).bind(request_id).fetch_all(&mut **tx).await?;
         let mut roots = Vec::with_capacity(rows.len());
         let mut has_git = false;
         for (ordinal, kind, configured, resolved, device, file, birth) in rows {
@@ -1481,7 +1504,6 @@ impl Database {
                 "invalid Project workspace policy".into(),
             ));
         }
-        tx.commit().await?;
         Ok(Some(AcceptedProjectWorkspace { project_id, roots }))
     }
 
@@ -1539,6 +1561,22 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
         if !valid {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        if Self::project_workspace_plan_on(&mut tx, request_id)
+            .await?
+            .is_some_and(|plan| {
+                plan.request_id != request_id
+                    || !usize::try_from(ordinal)
+                        .ok()
+                        .and_then(|i| plan.roots.get(i))
+                        .is_some_and(|root| {
+                            root.ordinal == ordinal
+                                && root.managed_checkout_path.as_deref() == Some(destination)
+                        })
+            })
+        {
             tx.rollback().await?;
             return Ok(None);
         }
@@ -5728,6 +5766,380 @@ mod product_creation_tests {
             .claimed_project_workspace("claim-project-request", &stale)
             .await
             .is_err());
+    }
+
+    async fn accept_plan_fixture(
+        db: &Database,
+        request: &str,
+        kinds: &[crate::ProjectRootKind],
+        workspace: ProductCreationWorkspace,
+        now: DateTime<Utc>,
+    ) -> ProductCreationClaim {
+        let roots: Vec<_> = kinds
+            .iter()
+            .enumerate()
+            .map(|(i, &kind)| crate::ProjectBlueprintRoot {
+                kind,
+                location: format!("/root-{i}"),
+            })
+            .collect();
+        let mut capture = project_capture(request, &roots);
+        for (i, root) in capture.roots.iter_mut().enumerate() {
+            root.identity.file = i.to_string();
+        }
+        db.put_project_blueprint(request, "Plan fixture", &roots)
+            .await
+            .unwrap();
+        db.accept_project_product_creation(request, &capture, |_| {
+            let mut value = intent("/root-0", "plan");
+            value.workspace = workspace;
+            Ok(value)
+        })
+        .await
+        .unwrap();
+        db.claim_product_creation(
+            request,
+            "worker-1",
+            "token-1",
+            now,
+            chrono::Duration::seconds(30),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .claim
+    }
+
+    fn mixed_plan_proposal() -> ProposedProjectWorkspacePaths {
+        ProposedProjectWorkspacePaths {
+            composed_workspace_path: Some("/spaces/request".into()),
+            roots: vec![
+                ProposedProjectRootPaths {
+                    ordinal: 0,
+                    exposure_path: Some("/spaces/request/git".into()),
+                    managed_checkout_path: Some("/checkout/fresh".into()),
+                },
+                ProposedProjectRootPaths {
+                    ordinal: 1,
+                    exposure_path: Some("/spaces/request/shared".into()),
+                    managed_checkout_path: None,
+                },
+            ],
+        }
+    }
+
+    #[tokio::test]
+    async fn project_plan_replays_exact_paths_and_detects_durable_conflicts() {
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let request = "mixed-plan";
+        let claim = accept_plan_fixture(
+            &db,
+            request,
+            &[GitCheckout, Directory],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let oid = "a".repeat(40);
+        assert!(db
+            .observe_project_creation_root_pin(request, 0, &claim, &oid, "main")
+            .await
+            .unwrap());
+        let legacy_path = "/resolved/root-0/.phoenix/worktrees/reserved";
+        let legacy = ReserveProjectManagedRoot {
+            request_id: request,
+            claim: &claim,
+            ordinal: 0,
+            repository: "/resolved/root-0",
+            destination: legacy_path,
+            oid: &oid,
+            expected_token: None,
+        };
+        let initial_reservation = db
+            .reserve_project_managed_root(legacy)
+            .await
+            .unwrap()
+            .unwrap();
+        db.archive_project_blueprint(request).await.unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claim, |capture, reserved| {
+                assert_eq!(capture.project_id, request);
+                assert_eq!(reserved, &[Some(legacy_path.to_owned()), None]);
+                // The old reservation, not a fresh proposal, supplies the checkout destination.
+                Ok(mixed_plan_proposal())
+            })
+            .await
+            .unwrap();
+        assert_eq!(plan.request_id, request);
+        assert_eq!(
+            plan.owned_workspace_path.as_deref(),
+            Some("/spaces/request")
+        );
+        assert_eq!(plan.roots[0].ordinal, 0);
+        assert_eq!(plan.roots[0].exposure_path, "/spaces/request/git");
+        assert_eq!(
+            plan.roots[0].managed_checkout_path.as_deref(),
+            Some(legacy_path)
+        );
+        assert_eq!(plan.roots[1].ordinal, 1);
+        assert_eq!(plan.roots[1].exposure_path, "/spaces/request/shared");
+        assert_eq!(plan.roots[1].managed_checkout_path, None);
+        assert!(
+            matches!(&plan.roots[1].intent, ProjectRootIntent::SharedDirectory { resolved, .. } if resolved == "/resolved/root-1")
+        );
+        assert!(db
+            .reserve_project_managed_root(ReserveProjectManagedRoot {
+                destination: "/checkout/fresh",
+                ..legacy
+            })
+            .await
+            .unwrap()
+            .is_none());
+
+        for sql in [
+            "UPDATE project_workspace_plans SET plan_json = '{}' WHERE request_id = 'mixed-plan'",
+            "DELETE FROM project_workspace_plans WHERE request_id = 'mixed-plan'",
+            "INSERT OR REPLACE INTO project_workspace_plans VALUES ('mixed-plan', '{}')",
+        ] {
+            assert!(sqlx::query(sql).execute(db.pool()).await.is_err(), "{sql}");
+        }
+        let later = now + chrono::Duration::seconds(30);
+        db.test_set_product_creation_now(later);
+        let no_proposal = |_: &AcceptedProjectWorkspace, _: &[Option<String>]| {
+            panic!("proposal called on replay or stale claim")
+        };
+        assert!(db
+            .load_or_create_project_workspace_plan(request, &claim, no_proposal)
+            .await
+            .is_err());
+        let replacement = db
+            .claim_product_creation(
+                request,
+                "worker-2",
+                "token-2",
+                later,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap()
+            .claim;
+        assert!(db
+            .load_or_create_project_workspace_plan(request, &claim, no_proposal)
+            .await
+            .is_err());
+        assert_eq!(
+            db.load_or_create_project_workspace_plan(request, &replacement, no_proposal)
+                .await
+                .unwrap(),
+            plan
+        );
+        assert_eq!(sqlx::query_scalar::<_, i64>("SELECT generation FROM product_creation_resource_reservations WHERE request_id = ?1")
+            .bind(request).fetch_one(db.pool()).await.unwrap(), claim.generation);
+        let adopted = db
+            .reserve_project_managed_root(ReserveProjectManagedRoot {
+                claim: &replacement,
+                ..legacy
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            adopted.reservation.ownership_token,
+            initial_reservation.reservation.ownership_token
+        );
+        assert_eq!(adopted.reservation.generation, replacement.generation);
+
+        // Unlike a proposal, a contradicting durable destination is a conflict.
+        sqlx::query("UPDATE product_creation_resource_reservations SET resource_identity = '/checkout/changed' WHERE request_id = ?1")
+            .bind(request).execute(db.pool()).await.unwrap();
+        assert!(db
+            .load_or_create_project_workspace_plan(request, &replacement, no_proposal)
+            .await
+            .is_err());
+        sqlx::query("UPDATE product_creation_resource_reservations SET resource_identity = ?2 WHERE request_id = ?1")
+            .bind(request).bind(legacy_path).execute(db.pool()).await.unwrap();
+        sqlx::query("UPDATE product_creation_project_roots SET identity_birth = 'changed' WHERE request_id = ?1 AND ordinal = 1")
+            .bind(request).execute(db.pool()).await.unwrap();
+        assert!(db
+            .load_or_create_project_workspace_plan(request, &replacement, no_proposal)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn project_plan_rolls_back_invalid_proposals_foreign_reservations_and_expired_planning() {
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let request = "invalid-plan";
+        let claim = accept_plan_fixture(
+            &db,
+            request,
+            &[GitCheckout, Directory],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let mut incomplete = mixed_plan_proposal();
+        incomplete.roots.pop();
+        let mut duplicate_exposure = mixed_plan_proposal();
+        duplicate_exposure.roots[1].exposure_path =
+            duplicate_exposure.roots[0].exposure_path.clone();
+        let mut duplicate_ordinal = mixed_plan_proposal();
+        duplicate_ordinal.roots[1].ordinal = 0;
+        let mut shared_checkout = mixed_plan_proposal();
+        shared_checkout.roots[1].managed_checkout_path = Some("/checkout/shared".into());
+        let mut source_overlap = mixed_plan_proposal();
+        source_overlap.roots[0].managed_checkout_path = Some("/resolved/root-1/checkout".into());
+        for bad in [
+            incomplete,
+            duplicate_exposure,
+            duplicate_ordinal,
+            shared_checkout,
+            source_overlap,
+        ] {
+            assert!(db
+                .load_or_create_project_workspace_plan(request, &claim, |_, _| Ok(bad))
+                .await
+                .is_err());
+        }
+
+        db.accept_product_creation("foreign-plan-job", &intent("/other", "foreign"))
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO product_creation_resource_reservations
+            (id, request_id, generation, repository_identity, resource_identity, status, ownership_token,
+             created_at_unix_micros, updated_at_unix_micros)
+            VALUES ('invalid-plan:project-root:0', 'foreign-plan-job', 1, '/resolved/root-0',
+                    '/checkout/fresh', 'reserved', 'foreign-token', 1, 1)")
+            .execute(db.pool()).await.unwrap();
+        assert!(db
+            .load_or_create_project_workspace_plan(request, &claim, |_, _| panic!(
+                "foreign key not rejected before proposing"
+            ))
+            .await
+            .is_err());
+        sqlx::query("UPDATE product_creation_resource_reservations SET id = 'foreign-key' WHERE request_id = 'foreign-plan-job'")
+            .execute(db.pool()).await.unwrap();
+        assert!(db
+            .load_or_create_project_workspace_plan(
+                request,
+                &claim,
+                |_, _| Ok(mixed_plan_proposal())
+            )
+            .await
+            .is_err());
+        sqlx::query("DELETE FROM product_creation_resource_reservations WHERE request_id = 'foreign-plan-job'")
+            .execute(db.pool()).await.unwrap();
+
+        assert!(db
+            .load_or_create_project_workspace_plan(request, &claim, |_, _| {
+                db.test_set_product_creation_now(now + chrono::Duration::seconds(30));
+                Ok(mixed_plan_proposal())
+            })
+            .await
+            .is_err());
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM project_workspace_plans")
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+            0
+        );
+    }
+
+    #[tokio::test]
+    async fn single_root_project_plan_preserves_cwd_and_eligible_job_deletion() {
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        for (request, kind, workspace, checkout) in [
+            (
+                "single-directory",
+                Directory,
+                ProductCreationWorkspace::ManagedWorktree,
+                None,
+            ),
+            (
+                "single-direct-git",
+                GitCheckout,
+                ProductCreationWorkspace::UseThisCheckout,
+                None,
+            ),
+            (
+                "single-managed",
+                GitCheckout,
+                ProductCreationWorkspace::ManagedWorktree,
+                Some("/checkout/single"),
+            ),
+        ] {
+            let claim = accept_plan_fixture(&db, request, &[kind], workspace, now).await;
+            let plan = db
+                .load_or_create_project_workspace_plan(request, &claim, |_, _| {
+                    Ok(ProposedProjectWorkspacePaths {
+                        composed_workspace_path: None,
+                        roots: vec![ProposedProjectRootPaths {
+                            ordinal: 0,
+                            exposure_path: None,
+                            managed_checkout_path: checkout.map(str::to_owned),
+                        }],
+                    })
+                })
+                .await
+                .unwrap();
+            assert_eq!(plan.owned_workspace_path.as_deref(), checkout);
+            assert_eq!(
+                plan.roots[0].exposure_path,
+                checkout.unwrap_or("/resolved/root-0")
+            );
+            assert_eq!(plan.roots[0].managed_checkout_path.as_deref(), checkout);
+            assert!(db
+                .request_product_creation_deletion(request, now)
+                .await
+                .unwrap());
+            assert!(
+                sqlx::query("DELETE FROM project_workspace_plans WHERE request_id = ?1")
+                    .bind(request)
+                    .execute(db.pool())
+                    .await
+                    .is_err()
+            );
+            let cleanup = db
+                .claim_next_product_creation_cleanup(
+                    "cleanup",
+                    "token",
+                    now,
+                    chrono::Duration::seconds(30),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(db
+                .finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(1))
+                .await
+                .unwrap());
+            assert!(db
+                .get_product_creation_job(request)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                sqlx::query_scalar::<_, i64>(
+                    "SELECT COUNT(*) FROM project_workspace_plans WHERE request_id = ?1"
+                )
+                .bind(request)
+                .fetch_one(db.pool())
+                .await
+                .unwrap(),
+                0
+            );
+        }
     }
 
     #[tokio::test]
