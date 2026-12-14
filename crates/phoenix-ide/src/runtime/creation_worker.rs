@@ -4596,13 +4596,13 @@ mod product_creation_delivery_replay_tests {
                 destination,
                 PathBuf::from(replay.roots[0].managed_checkout_path.as_deref().unwrap())
             );
-            let (_, pin) = db
+            let (pin, _) = db
                 .claimed_project_root_pin("worker-project-request", &successor.claim, 0)
                 .await
                 .unwrap()
                 .expect("successor persisted exact pin");
             assert!(destination.is_dir());
-            validate_detached_worktree(&destination, &pin.0).unwrap();
+            validate_detached_worktree(&destination, &pin).unwrap();
             let reservation = db
                 .claimed_project_managed_reservation("worker-project-request", &successor.claim, 0)
                 .await
