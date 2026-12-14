@@ -362,7 +362,7 @@ async fn stale_exact_stop_during_successor_commit_leaves_successor_running() {
     storage.set_active_direct_turn(Some(successor.clone()));
     runtime = runtime.with_active_direct_turn(Some(successor.clone()));
     // The batch is already in ToolExecuting, so only its follow-up response is needed.
-    let llm = Arc::new(MockLlmClient::new("test-model"));
+    let llm = Arc::new(Arc::new(MockLlmClient::new("test-model")));
     llm.queue_response(LlmResponse {
         provider_replay: None,
         content: vec![ContentBlock::text("successor finished")],
