@@ -7,7 +7,10 @@ use std::path::PathBuf;
 
 use phoenix_core::domain::close::ProductConversationId;
 use phoenix_core::domain::db_schema::{InputOrigin, Message, MessageContent, MessageType};
-use phoenix_core::work_scope::WorkScopeId;
+use phoenix_core::domain::sm_state::ConvState;
+use phoenix_core::work_scope::{
+    WorkScopeId, WorkScopeRetirementOutcome, WorkScopeRetirementPrecondition,
+};
 use sqlx::{Row, Sqlite, Transaction};
 
 use crate::product_admission::read_topology_tx;
@@ -130,6 +133,126 @@ impl Database {
         }))
     }
 
+    /// Finalize an inspected aggregate and its exact runtime-inventoried scopes atomically.
+    /// The caller must hold the aggregate admission fence through inspection and this call.
+    pub async fn finish_rerunnable_close_with_retirement(
+        &self,
+        product: &ProductConversationId,
+        expected: &RerunnableCloseTarget,
+        proofs: Vec<WorkScopeRetirementPrecondition>,
+        outcome: &str,
+    ) -> DbResult<RerunnableCloseFinish> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if in_history_tx(&mut tx, product).await? {
+            return Ok(RerunnableCloseFinish::AlreadyHistory);
+        }
+        let topology = read_topology_tx(&mut tx, product)
+            .await?
+            .ok_or_else(|| DbError::CloseFoundationNotFound(product.to_string()))?;
+        if topology.latest.id != expected.latest_transcript_id {
+            return Err(DbError::CloseFoundationConflict(
+                "latest transcript changed before Close".into(),
+            ));
+        }
+        let participants: Vec<String> = sqlx::query_scalar("SELECT id FROM conversations WHERE product_conversation_id = ?1 ORDER BY created_at, id")
+            .bind(product.as_str()).fetch_all(&mut *tx).await?;
+        if participants != expected.participant_ids || !expected.creating_ids.is_empty() {
+            return Err(DbError::CloseFoundationConflict(
+                "Close participant topology changed or creation is active".into(),
+            ));
+        }
+        let creating: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM conversation_creation_jobs job JOIN conversations c ON c.id = job.conversation_id WHERE c.product_conversation_id = ?1 AND job.status NOT IN ('ready', 'failed', 'cancelled'))")
+            .bind(product.as_str()).fetch_one(&mut *tx).await?;
+        if creating {
+            return Err(DbError::CloseFoundationConflict(
+                "participant creation is active".into(),
+            ));
+        }
+        let actual: Vec<String> = sqlx::query_scalar("SELECT s.id FROM work_scopes s WHERE s.lifecycle = 'active' AND (EXISTS(SELECT 1 FROM conversations c WHERE c.work_scope_id = s.id AND c.product_conversation_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scopes m WHERE m.work_scope_id = s.id AND m.product_conversation_id = ?1)) ORDER BY s.id")
+            .bind(product.as_str()).fetch_all(&mut *tx).await?;
+        let mut inspected: Vec<String> = expected
+            .scopes
+            .iter()
+            .map(|s| s.scope.as_str().to_owned())
+            .collect();
+        let mut proven: Vec<String> = proofs
+            .iter()
+            .map(|p| p.scope_id().as_str().to_owned())
+            .collect();
+        inspected.sort();
+        proven.sort();
+        if actual != inspected || actual != proven {
+            return Err(DbError::CloseFoundationConflict(
+                "Close scope inventory changed or runtime proof missing".into(),
+            ));
+        }
+        for id in &actual {
+            let invalid: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM product_conversation_work_scopes WHERE work_scope_id = ?1 AND product_conversation_id = ?2) OR EXISTS(SELECT 1 FROM conversations WHERE work_scope_id = ?1 AND product_conversation_id <> ?2 AND archived = 0) OR EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs WHERE work_scope_id = ?1)")
+                .bind(id).bind(product.as_str()).fetch_one(&mut *tx).await?;
+            if invalid {
+                return Err(DbError::CloseFoundationConflict(format!(
+                    "scope {id} has foreign or missing ownership"
+                )));
+            }
+        }
+        let children = sqlx::query("SELECT id, state FROM conversations WHERE product_conversation_id = ?1 AND runtime_role = 'sub_agent' AND archived = 0")
+            .bind(product.as_str()).fetch_all(&mut *tx).await?;
+        for child in children {
+            let state: ConvState = serde_json::from_str(&child.try_get::<String, _>("state")?)
+                .map_err(|e| DbError::Serialization(e.to_string()))?;
+            if !state.is_terminal() {
+                return Err(DbError::CloseFoundationConflict(format!(
+                    "active child {}",
+                    child.try_get::<String, _>("id")?
+                )));
+            }
+        }
+        let now = phoenix_time::utc_now();
+        let mut archived_conversation_ids: Vec<String> = crate::list_write::query_scalar(
+            "UPDATE conversations SET archived = 1, updated_at = ?2 WHERE product_conversation_id = ?1 RETURNING id")
+            .bind(product.as_str()).bind(now.to_rfc3339()).fetch_all(&mut *tx).await?;
+        archived_conversation_ids.sort();
+        for proof in proofs {
+            match Self::retire_work_scope_lifecycle_tx(&mut tx, proof, "closed").await? {
+                WorkScopeRetirementOutcome::Retired => {}
+                other => {
+                    return Err(DbError::CloseFoundationConflict(format!(
+                        "scope retirement refused: {other:?}"
+                    )))
+                }
+            }
+        }
+        let sequence: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(MAX(sequence_id), 0) + 1 FROM messages WHERE conversation_id = ?1",
+        )
+        .bind(&expected.latest_transcript_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let message = Message {
+            message_id: format!("close-outcome:{}", uuid::Uuid::new_v4()),
+            origin: InputOrigin::UnknownHistorical,
+            conversation_id: expected.latest_transcript_id.clone(),
+            sequence_id: sequence,
+            message_type: MessageType::System,
+            content: MessageContent::system(outcome),
+            display_data: None,
+            usage_data: None,
+            created_at: now,
+        };
+        crate::insert_message_tx(&mut tx, &message).await?;
+        let updated = crate::list_write::query("UPDATE product_conversations SET ordinary_lifecycle = 'history' WHERE id = ?1 AND kind = 'ordinary' AND ordinary_lifecycle = 'open'")
+            .bind(product.as_str()).execute(&mut *tx).await?;
+        if updated.rows_affected() != 1 {
+            return Err(DbError::CloseFoundationConflict(
+                "aggregate changed before History".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(RerunnableCloseFinish::Closed {
+            archived_conversation_ids,
+        })
+    }
+
     /// Move the aggregate to History with its Close outcome message, in one
     /// transaction.
     ///
@@ -144,6 +267,30 @@ impl Database {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if in_history_tx(&mut tx, product).await? {
             return Ok(RerunnableCloseFinish::AlreadyHistory);
+        }
+        let topology = read_topology_tx(&mut tx, product)
+            .await?
+            .ok_or_else(|| DbError::CloseFoundationNotFound(product.to_string()))?;
+        if topology.latest.id != latest_transcript_id {
+            return Err(DbError::CloseFoundationConflict(format!(
+                "latest transcript changed from {latest_transcript_id} to {} before Close finalization",
+                topology.latest.id
+            )));
+        }
+        let latest_transcript_is_member: bool = sqlx::query_scalar(
+            "SELECT EXISTS(
+                 SELECT 1 FROM conversations
+                 WHERE id = ?2 AND product_conversation_id = ?1
+             )",
+        )
+        .bind(product.as_str())
+        .bind(latest_transcript_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !latest_transcript_is_member {
+            return Err(DbError::CloseFoundationConflict(format!(
+                "latest transcript {latest_transcript_id} is not a participant of {product}"
+            )));
         }
         let now = phoenix_time::utc_now();
         let sequence: i64 = sqlx::query_scalar(
@@ -164,14 +311,16 @@ impl Database {
             created_at: now,
         };
         crate::insert_message_tx(&mut tx, &outcome).await?;
-        let archived_conversation_ids: Vec<String> = crate::list_write::query_scalar(
+        let mut archived_conversation_ids: Vec<String> = crate::list_write::query_scalar(
             "UPDATE conversations SET archived = 1, updated_at = ?2
-             WHERE product_conversation_id = ?1 RETURNING id",
+             WHERE product_conversation_id = ?1
+             RETURNING id",
         )
         .bind(product.as_str())
         .bind(now.to_rfc3339())
         .fetch_all(&mut *tx)
         .await?;
+        archived_conversation_ids.sort();
         crate::list_write::query(
             "UPDATE product_conversations SET ordinary_lifecycle = 'history'
              WHERE id = ?1 AND kind = 'ordinary' AND ordinary_lifecycle = 'open'",

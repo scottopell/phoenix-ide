@@ -1085,6 +1085,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "product_creation_workspace",
         sql: include_str!("migrations/product_creation_workspace.sql"),
     },
+    Migration {
+        version: 207,
+        name: "named_project_blueprints",
+        sql: include_str!("migrations/named_project_blueprints.sql"),
+    },
+    Migration {
+        version: 208,
+        name: "product_creation_project_capture",
+        sql: include_str!("migrations/product_creation_project_capture.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17356,6 +17366,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (207, "named_project_blueprints"),
         (206, "product_creation_workspace"),
         (205, "task_proposal_decisions"),
         (204, "mcp_oauth_loopback_registrations"),

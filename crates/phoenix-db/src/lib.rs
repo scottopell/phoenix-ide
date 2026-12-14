@@ -41,6 +41,11 @@ pub use coordinator_watches::{
 };
 pub use federation_peers::FederationPeerConnection;
 mod ddl;
+mod named_project_blueprints;
+pub use named_project_blueprints::{
+    archive_project_blueprint_tx, capture_active_project_blueprint_tx, put_project_blueprint_tx,
+    read_project_blueprint_tx, ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind,
+};
 mod in_memory_template;
 mod reminders;
 mod request_capacity;
@@ -59,6 +64,7 @@ pub use svg_artifacts::SvgArtifact;
 mod lineage;
 mod migrations;
 mod product_creation;
+pub mod project_root_capture;
 mod provider_replay;
 mod question_resolutions;
 pub use question_resolutions::{QuestionSettlementInput, QuestionSettlementOutcome};
