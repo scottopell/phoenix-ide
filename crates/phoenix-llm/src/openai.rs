@@ -2405,6 +2405,31 @@ fn translate_to_backend_request_for_model(
     }
 }
 
+#[cfg(feature = "test-support")]
+/// Render the routed Responses body without sending it to the provider.
+///
+/// # Errors
+/// Rejects discovery modes unsupported by the route, invalid replay, or an
+/// unserializable request.
+pub fn render_responses_request_for_test(
+    spec: &ModelSpec,
+    request: &LlmRequest,
+    use_codex_backend: bool,
+    endpoint: Option<&str>,
+) -> Result<serde_json::Value, LlmError> {
+    tool_search::validate_mode(spec, request, use_codex_backend, endpoint)?;
+    let name = spec.default_request_name.as_str();
+    validate_responses_replay(request, name)?;
+    serde_json::to_value(translate_to_backend_request_for_model(
+        spec,
+        name,
+        request,
+        use_codex_backend,
+        use_codex_backend || is_official_responses_route(endpoint),
+    ))
+    .map_err(|_| LlmError::invalid_request("Responses test request could not be serialized"))
+}
+
 #[cfg(test)]
 fn test_model_spec(id: &str) -> ModelSpec {
     let mut spec = crate::all_models()

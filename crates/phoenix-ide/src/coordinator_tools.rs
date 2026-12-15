@@ -9,6 +9,8 @@ pub(crate) mod close_conversation;
 mod goals;
 pub(crate) mod instance;
 mod task_proposal;
+#[cfg(test)]
+mod task_proposal_provider_tests;
 mod tracking;
 mod user_questions;
 

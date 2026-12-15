@@ -41,36 +41,116 @@ struct InspectInput {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
+struct DecideEnvelope {
+    product_conversation_id: ProductConversationId,
+    transcript_id: String,
+    guard: ProposalGuard,
+    decision: Value,
+    #[serde(default, deserialize_with = "present_feedback")]
+    feedback: Option<Value>,
+}
+
+fn present_feedback<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<Value>, D::Error> {
+    Value::deserialize(deserializer).map(Some)
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+enum ModelDecision {
+    Approve {},
+    Reject {},
+    RequestChanges { feedback: String },
+}
+
 struct DecideInput {
     product_conversation_id: ProductConversationId,
     transcript_id: String,
     guard: ProposalGuard,
-    decision: DecisionKind,
-    #[serde(default)]
-    feedback: Option<String>,
+    choice: DelegatedChoice,
 }
 
+const DECISION_SHAPES: &str = concat!(
+    "Use decision: {\"action\":\"approve\"}, {\"action\":\"reject\"}, or ",
+    "{\"action\":\"request_changes\",\"feedback\":\"your revision instructions\"}. ",
+    "Put feedback only inside request_changes."
+);
+
 impl DecideInput {
-    fn choice(&self) -> Result<DelegatedChoice, String> {
-        let choice = match (self.decision, &self.feedback) {
-            (DecisionKind::Approve, None) => DelegatedChoice::Approve,
-            (DecisionKind::Reject, None) => DelegatedChoice::Reject,
-            (DecisionKind::RequestChanges, Some(feedback)) => DelegatedChoice::RequestChanges {
-                feedback: feedback.clone(),
-            },
-            (DecisionKind::RequestChanges, None) => {
-                return Err("request_changes requires feedback".into())
+    fn parse(input: Value) -> Result<Self, String> {
+        let envelope: DecideEnvelope = serde_json::from_value(input).map_err(|_| {
+            format!("Pass product_conversation_id, transcript_id, and guard from inspect_task_proposal, and no extra fields. {DECISION_SHAPES}")
+        })?;
+        let choice = match envelope.decision {
+            decision @ Value::String(_) => legacy_choice(decision, envelope.feedback)?,
+            decision @ Value::Object(_) if envelope.feedback.is_none() => {
+                match serde_json::from_value::<ModelDecision>(decision)
+                    .map_err(|_| DECISION_SHAPES.to_string())?
+                {
+                    ModelDecision::Approve {} => DelegatedChoice::Approve,
+                    ModelDecision::Reject {} => DelegatedChoice::Reject,
+                    ModelDecision::RequestChanges { feedback } => {
+                        DelegatedChoice::RequestChanges { feedback }
+                    }
+                }
             }
-            (DecisionKind::Approve | DecisionKind::Reject, Some(_)) => {
-                return Err("feedback is only accepted with request_changes".into())
+            _ if envelope.feedback.is_some() => {
+                return Err(format!(
+                    "Remove the top-level feedback field. {DECISION_SHAPES}"
+                ));
             }
+            _ => return Err(DECISION_SHAPES.to_string()),
         };
         if !feedback_is_valid(&choice) {
             return Err(format!(
-                "feedback must be nonblank and at most {MAX_FEEDBACK_BYTES} bytes"
+                "request_changes feedback must be nonblank and at most {MAX_FEEDBACK_BYTES} UTF-8 bytes"
             ));
         }
-        Ok(choice)
+        Ok(Self {
+            product_conversation_id: envelope.product_conversation_id,
+            transcript_id: envelope.transcript_id,
+            guard: envelope.guard,
+            choice,
+        })
+    }
+}
+
+fn legacy_choice(decision: Value, feedback: Option<Value>) -> Result<DelegatedChoice, String> {
+    let decision: DecisionKind =
+        serde_json::from_value(decision).map_err(|_| DECISION_SHAPES.to_string())?;
+    match (decision, feedback) {
+        (DecisionKind::Approve, None | Some(Value::Null)) => Ok(DelegatedChoice::Approve),
+        (DecisionKind::Reject, None | Some(Value::Null)) => Ok(DelegatedChoice::Reject),
+        (DecisionKind::RequestChanges, Some(Value::String(feedback))) => {
+            Ok(DelegatedChoice::RequestChanges { feedback })
+        }
+        _ => Err(DECISION_SHAPES.to_string()),
+    }
+}
+
+fn decision_branch(kind: DecisionKind) -> Value {
+    let action = json!({"type": "string", "enum": [kind.as_str()]});
+    match kind {
+        DecisionKind::Approve | DecisionKind::Reject => json!({
+            "type": "object",
+            "properties": {"action": action},
+            "required": ["action"],
+            "additionalProperties": false,
+        }),
+        DecisionKind::RequestChanges => json!({
+            "type": "object",
+            "properties": {
+                "action": action,
+                "feedback": {
+                    "type": "string",
+                    "pattern": "[^ \\t-\\r]",
+                    "description": format!("Nonblank revision instructions, at most {MAX_FEEDBACK_BYTES} UTF-8 bytes"),
+                },
+            },
+            "required": ["action", "feedback"],
+            "additionalProperties": false,
+        }),
     }
 }
 
@@ -198,7 +278,7 @@ impl instance::RoutedTool for DecideTaskProposal {
     }
 
     fn description(&self) -> String {
-        "Approve, reject, or request changes on the plan a conversation is blocked on, exactly as you inspected it with inspect_task_proposal (optional instance selects one saved peer). Pass back its product_conversation_id, transcript_id, and guard unchanged. The decision applies only if that exact proposal is still pending; a replacement proposal, a new transcript, or a decision someone else already made is reported as stale or conflicting and nothing changes. Retrying the same call is safe and returns the original result. Approval keeps every existing gate (active WorkScope, lifecycle admission) and continues in the current conversation; Stop and pause are not bypassed, and a stopped plan is no longer pending. Your decision is recorded as made by a Coordinator, never as the user. Decide only what the assignment or your standing Authority settles; otherwise ask the user with post_user_question and pass their words on verbatim in request_changes feedback, saying they come from the user. Use request_changes with feedback to make the agent revise and propose again.".into()
+        "Approve, reject, or request changes on the plan a conversation is blocked on, exactly as you inspected it with inspect_task_proposal (optional instance selects one saved peer). Pass back its product_conversation_id, transcript_id, and guard unchanged. The decision applies only if that exact proposal is still pending; a replacement proposal, a new transcript, or a decision someone else already made is reported as stale or conflicting and nothing changes. Retrying the same call is safe and returns the original result. Approval keeps every existing gate (active WorkScope, lifecycle admission) and continues in the current conversation; Stop and pause are not bypassed, and a stopped plan is no longer pending. Your decision is recorded as made by a Coordinator, never as the user. Decide only what the assignment or your standing Authority settles; otherwise ask the user with post_user_question and pass their words on verbatim in request_changes feedback, saying they come from the user. Set decision.action to approve, reject, or request_changes. Only request_changes takes decision.feedback; it makes the agent revise and propose again.".into()
     }
 
     fn clearable(&self) -> bool {
@@ -228,8 +308,11 @@ impl instance::RoutedTool for DecideTaskProposal {
                     "required": ["occurrence", "body_sha256"],
                     "additionalProperties": false
                 },
-                "decision": {"type": "string", "enum": ["approve", "reject", "request_changes"]},
-                "feedback": {"type": "string", "minLength": 1, "description": "Required with request_changes, forbidden otherwise"}
+                "decision": {"anyOf": [
+                    decision_branch(DecisionKind::Approve),
+                    decision_branch(DecisionKind::Reject),
+                    decision_branch(DecisionKind::RequestChanges),
+                ]}
             },
             "required": ["product_conversation_id", "transcript_id", "guard", "decision"],
             "additionalProperties": false
@@ -254,16 +337,12 @@ impl instance::RoutedTool for DecideTaskProposal {
         route: instance::Route<crate::api::federation::ResolvedPeer>,
         ctx: ToolContext,
     ) -> ToolOutput {
-        let input = match serde_json::from_value::<DecideInput>(input) {
+        let input = match DecideInput::parse(input) {
             Ok(input) => input,
             Err(error) => return ToolOutput::error(format!("invalid input: {error}")),
         };
-        let choice = match input.choice() {
-            Ok(choice) => choice,
-            Err(error) => return ToolOutput::error(format!("invalid input: {error}")),
-        };
         match route {
-            instance::Route::Local => self.decide_local(input, choice, ctx).await,
+            instance::Route::Local => self.decide_local(input, ctx).await,
             instance::Route::Remote(peer) => {
                 match remote_decide(
                     &self.peer_db,
@@ -272,7 +351,7 @@ impl instance::RoutedTool for DecideTaskProposal {
                         product_conversation_id: input.product_conversation_id,
                         transcript_id: input.transcript_id,
                         guard: input.guard,
-                        choice,
+                        choice: input.choice,
                     },
                     &ctx,
                 )
@@ -288,12 +367,7 @@ impl instance::RoutedTool for DecideTaskProposal {
 }
 
 impl DecideTaskProposal {
-    async fn decide_local(
-        &self,
-        input: DecideInput,
-        choice: DelegatedChoice,
-        ctx: ToolContext,
-    ) -> ToolOutput {
+    async fn decide_local(&self, input: DecideInput, ctx: ToolContext) -> ToolOutput {
         let db = self.service.db();
         let Some(source_call) = ctx.source_tool_call() else {
             return ToolOutput::error("Trusted source tool-call identity unavailable");
@@ -329,7 +403,7 @@ impl DecideTaskProposal {
                     product_conversation_id: input.product_conversation_id,
                     transcript_id: input.transcript_id,
                     guard: input.guard,
-                    choice,
+                    choice: input.choice,
                     source: key,
                     origin,
                 },

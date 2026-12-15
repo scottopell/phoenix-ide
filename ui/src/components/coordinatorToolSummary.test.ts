@@ -131,8 +131,9 @@ describe('compact result summaries', () => {
 
   it('survives hostile and oversized fields', () => {
     const huge = 'x'.repeat(100_000);
-    const call = { ...calls.decideRequestChangesRemote, input: { ...calls.decideRequestChangesRemote.input, feedback: huge, instance: huge } };
-    const summary = summarizeCoordinatorToolResult(call.name, call.input, call.result);
+    const call = calls.decideRequestChangesRemote;
+    const summary = summarizeCoordinatorToolResult(call.name, { ...call.input, decision: { action: 'request_changes', feedback: huge }, instance: huge }, call.result);
+    expect(summary).toContain(`"${'x'.repeat(50)}…"`);
     expect(summary!.length).toBeLessThan(300);
     const garbage = { ...calls.sendRemoteDelivered, input: { instance: { not: 'a string' }, message: 42 } };
     expect(summarizeCoordinatorToolResult(garbage.name, garbage.input, garbage.result)).toContain('Delivered');
@@ -142,6 +143,37 @@ describe('compact result summaries', () => {
     const emoji = '😀'.repeat(200);
     const summary = summarizeCoordinatorToolResult('send_conversation_message', { target: '@conv:abc', message: emoji, message_id: 'm' }, JSON.stringify({ outcome: 'delivered', target: '@conv:abc', conversation_id: 't', message_id: 'm' }));
     expect(summary).not.toMatch(/[\ud800-\udbff](?![\udc00-\udfff])/);
+  });
+});
+
+describe('task proposal decision inputs', () => {
+  const name = 'decide_task_proposal';
+
+  it.each([
+    ['legacy', { decision: 'request_changes', feedback: 'tighten scope' }],
+    ['nested', { decision: { action: 'request_changes', feedback: 'tighten scope' } }],
+  ])('reads %s inputs without changing which result owns the recorded decision', (_, input) => {
+    expect(summarizeCoordinatorToolInput(name, input)).toBe('Request changes · "tighten scope"');
+    expect(summarizeCoordinatorToolResult(name, input, '{"outcome":"conflict","decision":"reject"}'))
+      .toBe('Request changes · Conflicting · "tighten scope"');
+    expect(summarizeCoordinatorToolResult(name, input, '{"outcome":"applied"}'))
+      .toBe('Requested changes · Applied · "tighten scope"');
+    expect(summarizeCoordinatorToolResult(name, input, '{"outcome":"replayed","decision":"reject"}'))
+      .toBe('Rejected · Replayed');
+  });
+
+  it.each([
+    [{ action: 'request_changes', feedback: 'nested' }, 'Request changes', 'nested'],
+    [{ action: 'request_changes' }, 'Request changes', null],
+    [{ action: 'approve', feedback: 'not for approval' }, 'Approve', null],
+    [{ action: 'unknown', feedback: 'not a decision' }, 'Decide', null],
+  ] as const)('does not borrow flat feedback for decision %j', (decision, label, feedback) => {
+    const input = { decision, feedback: 'flat' };
+    expect(summarizeCoordinatorToolInput(name, input)).toBe(feedback ? `${label} · "${feedback}"` : label);
+    expect(formatCoordinatorToolInputDisplay(name, input)).toEqual(feedback
+      ? { display: `${label}\n${feedback}`, isMultiline: true }
+      : { display: label, isMultiline: false });
+    expect(parseCoordinatorToolResult(name, input, '{"outcome":"stale"}')).toMatchObject({ feedback });
   });
 });
 
@@ -175,7 +207,7 @@ describe('input summaries before a result lands', () => {
   it.each([
     ['inspect_task_proposal', { instance: PEER_ID, product_conversation_id: 'p-1234567890' }, 'Inspect plan · conversation p-1234567890 · on peer 3f2a9c1b'],
     ['decide_task_proposal', { decision: 'approve', product_conversation_id: 'p1' }, 'Approve · conversation p1'],
-    ['decide_task_proposal', { decision: 'request_changes', feedback: 'tighten scope', instance: 'box' }, 'Request changes · "tighten scope" · on box'],
+    ['decide_task_proposal', { decision: { action: 'reject' }, product_conversation_id: 'p1', instance: 'box' }, 'Reject · conversation p1 · on box'],
     ['send_conversation_message', { target: '@conv:abc', message: 'hello', instance: 'box' }, '→ @conv:abc · on box · "hello"'],
     ['answer_conversation_question', { answers: { Q1: 'A1', Q2: 'A2' } }, '"Q1" → "A1" (+1 more)'],
     ['watch_conversation', { product_conversation_id: 'p1', instance: 'box' }, 'Watch · conversation p1 · on box'],
