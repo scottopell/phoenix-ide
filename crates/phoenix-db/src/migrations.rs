@@ -1120,6 +1120,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_composition_no_stage_cleanup",
         sql: include_str!("migrations/project_composition_no_stage_cleanup.sql"),
     },
+    Migration {
+        version: 214,
+        name: "project_composition_link_receipts",
+        sql: include_str!("migrations/project_composition_link_receipts.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17411,6 +17416,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (214, "project_composition_link_receipts"),
         (213, "project_composition_no_stage_cleanup"),
         (212, "project_composition_parent_binding"),
         (211, "project_workspace_composition_cleanup_intent"),

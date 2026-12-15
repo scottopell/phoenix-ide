@@ -92,13 +92,14 @@ async fn checkpoint_product_creation_stage(
 }
 
 #[allow(clippy::too_many_lines)]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadyProjectRoot {
     Managed {
         ordinal: i64,
         path: PathBuf,
         oid: String,
         token: String,
+        identity: crate::db::project_root_capture::DirectoryIdentity,
     },
     Shared {
         path: String,
@@ -106,7 +107,7 @@ enum ReadyProjectRoot {
     },
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CompleteProjectReadiness {
     roots: Vec<ReadyProjectRoot>,
 }
@@ -555,6 +556,7 @@ async fn observe_ready_managed_project_root(
         path: observation.destination,
         oid: observation.oid,
         token: observation.token,
+        identity: observation.identity,
     })
 }
 
@@ -871,6 +873,100 @@ async fn realize_owned_project_composition_with_test_hooks(
         .await
 }
 
+fn project_composition_link_entries(
+    plan: &crate::db::ProjectWorkspacePlan,
+    readiness: &CompleteProjectReadiness,
+) -> Result<Vec<(String, String)>, String> {
+    if plan.roots.len() != readiness.roots.len() {
+        return Err("Project composition plan does not match ready root witnesses".into());
+    }
+    let workspace = plan
+        .owned_workspace_path
+        .as_deref()
+        .ok_or("Project composition plan has no owned workspace")?;
+    plan.roots
+        .iter()
+        .zip(&readiness.roots)
+        .map(|(planned, ready)| {
+            let exposure = Path::new(&planned.exposure_path);
+            let entry = exposure
+                .strip_prefix(workspace)
+                .map_err(|_| "Project exposure is outside its owned workspace")?;
+            let mut components = entry.components();
+            let Some(std::path::Component::Normal(name)) = components.next() else {
+                return Err("Project exposure has no safe direct-child entry".into());
+            };
+            if components.next().is_some() {
+                return Err("Project exposure is not a direct workspace child".into());
+            }
+            let entry = name
+                .to_str()
+                .ok_or("Project exposure entry is not valid UTF-8")?
+                .to_owned();
+            let target = planned
+                .managed_checkout_path
+                .as_deref()
+                .unwrap_or_else(|| match &planned.intent {
+                    crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                    | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                    | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => resolved,
+                });
+            verify_project_composition_target_witness(planned, ready, target)?;
+            Ok((entry, target.to_owned()))
+        })
+        .collect()
+}
+
+fn verify_project_composition_target_witness(
+    planned: &crate::db::PlannedProjectRoot,
+    ready: &ReadyProjectRoot,
+    target: &str,
+) -> Result<(), String> {
+    let path = Path::new(target);
+    match ready {
+        ReadyProjectRoot::Managed {
+            ordinal,
+            path: ready_path,
+            oid,
+            token,
+            identity,
+        } => {
+            if planned.managed_checkout_path.as_deref() != Some(target)
+                || ready_path != path
+                || *ordinal != planned.ordinal
+            {
+                return Err(
+                    "managed Project composition target differs from its ready witness".into(),
+                );
+            }
+            if crate::db::project_root_capture::DirectoryIdentity::observe(path).map_err(
+                |error| format!("managed Project composition target is unavailable: {error}"),
+            )? != *identity
+            {
+                return Err("managed Project composition target identity changed".into());
+            }
+            verify_existing_product_creation_staging(path, oid, Some(token))?;
+        }
+        ReadyProjectRoot::Shared {
+            path: ready_path,
+            identity,
+        } => {
+            if ready_path != target {
+                return Err(
+                    "shared Project composition target differs from its ready witness".into(),
+                );
+            }
+            if crate::db::project_root_capture::DirectoryIdentity::observe(path).map_err(
+                |error| format!("shared Project composition target is unavailable: {error}"),
+            )? != *identity
+            {
+                return Err("shared Project composition target identity changed".into());
+            }
+        }
+    }
+    Ok(())
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "keeps claim authorization and filesystem lock lifecycle together"
@@ -1018,8 +1114,7 @@ async fn realize_owned_project_composition_inner(
     }
 
     let lock_parent = parent.clone();
-    let lock_destination = PathBuf::from(destination);
-    let expected_parent_identity = parent_identity.clone();
+    let lock_authority = authority.clone();
     #[cfg(test)]
     let on_lock_contention = hooks
         .as_ref()
@@ -1031,18 +1126,16 @@ async fn realize_owned_project_composition_inner(
     let lock = run_admitted_blocking(lock_admission, move || {
         #[cfg(test)]
         if let Some(on_lock_contention) = on_lock_contention {
-            return super::project_workspace_composition::acquire_workspace_lock_with_contention_hook_for_identity(
-                &expected_parent_identity,
+            return super::project_workspace_composition::acquire_workspace_effect_lock_with_contention_hook(
+                &lock_authority,
                 &lock_parent,
-                &lock_destination,
                 move || on_lock_contention(),
             )
             .map_err(|error| error.to_string());
         }
-        super::project_workspace_composition::acquire_workspace_lock_for_identity(
-            &expected_parent_identity,
+        super::project_workspace_composition::acquire_workspace_effect_lock(
+            &lock_authority,
             &lock_parent,
-            &lock_destination,
         )
         .map_err(|error| error.to_string())
     })
@@ -1112,6 +1205,88 @@ async fn realize_owned_project_composition_inner(
             .map_err(|error| error.to_string())?;
         (persisted, lock)
     };
+    let initial_receipts = manager
+        .db()
+        .project_composition_link_receipts(
+            &claimed.job.request_id,
+            &claimed.claim,
+            &authority,
+            &persisted_stage_identity,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+        .receipts()
+        .to_vec();
+    let entries = project_composition_link_entries(&plan, readiness)?;
+    let link_authority = authority.clone();
+    let link_parent = parent.clone();
+    let link_stage_identity = persisted_stage_identity.clone();
+    let link_manager = manager.clone();
+    let link_request_id = claimed.job.request_id.clone();
+    let link_claim = claimed.claim.clone();
+    let link_readiness = readiness.clone();
+    let link_plan = plan.clone();
+    let link_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Project composition link creation rejected after fatal local authority closure".to_string()
+    })?;
+    let (receipts, lock) = run_admitted_blocking(link_admission, move || {
+        let expected_receipts = std::cell::RefCell::new(initial_receipts.clone());
+        let receipts = super::project_workspace_composition::create_project_composition_links(
+            &link_authority,
+            &lock,
+            &link_parent,
+            &link_stage_identity,
+            &entries,
+            &initial_receipts,
+            |ordinal| {
+                let expected = expected_receipts.borrow();
+                let (planned, ready) = link_plan
+                    .roots
+                    .get(ordinal)
+                    .zip(link_readiness.roots.get(ordinal))
+                    .ok_or("Project composition link ordinal has no ready target witness")?;
+                let target = planned.managed_checkout_path.as_deref().unwrap_or_else(|| {
+                    match &planned.intent {
+                        crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                        | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                        | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => {
+                            resolved
+                        }
+                    }
+                });
+                verify_project_composition_target_witness(planned, ready, target)?;
+                tokio::runtime::Handle::current()
+                    .block_on(link_manager.db().admit_project_composition_link_creation(
+                        &link_request_id,
+                        &link_claim,
+                        &link_authority,
+                        &link_stage_identity,
+                        expected.as_slice(),
+                        ordinal,
+                        &entries[ordinal].0,
+                        &entries[ordinal].1,
+                    ))
+                    .map_err(|error| error.to_string())
+            },
+            |permit, receipt| {
+                tokio::runtime::Handle::current()
+                    .block_on(link_manager.db().record_project_composition_link_receipt(
+                        &link_request_id,
+                        &link_authority,
+                        &link_stage_identity,
+                        permit,
+                        receipt,
+                    ))
+                    .map_err(|error| error.to_string())?;
+                expected_receipts.borrow_mut().push(receipt.clone());
+                Ok(())
+            },
+        )?;
+        Ok::<_, String>((receipts, lock))
+    })
+    .await
+    .map_err(|error| format!("composition link creation join failed: {error}"))??;
+
     let parent_for_install = parent.clone();
     let manager_for_recheck = manager.clone();
     let request_id = claimed.job.request_id.clone();
@@ -1122,14 +1297,17 @@ async fn realize_owned_project_composition_inner(
         .and_then(|hooks| hooks.after_authorization.clone());
     #[cfg(test)]
     let after_install = hooks.as_ref().and_then(|hooks| hooks.after_install.clone());
+    let install_plan = plan.clone();
+    let install_readiness = readiness.clone();
     let install_admission = manager.acquire_local_authority_pass().map_err(|()| {
         "Project composition installation rejected after fatal local authority closure".to_string()
     })?;
     let install_result = run_admitted_blocking(install_admission, move || {
-        let result = super::project_workspace_composition::install(
+        let result = super::project_workspace_composition::install_with_receipts(
             &authority,
             &parent_for_install,
             &persisted_stage_identity,
+            &receipts,
             || {
                 #[cfg(test)]
                 if let Some(before_authorization) = hooks
@@ -1153,6 +1331,29 @@ async fn realize_owned_project_composition_inner(
                 #[cfg(test)]
                 if let Some(after_authorization) = &after_authorization {
                     after_authorization();
+                }
+                Ok(())
+            },
+            || {
+                super::project_workspace_composition::validate_project_composition_link_inventory(
+                    &authority,
+                    &parent_for_install,
+                    &persisted_stage_identity,
+                    &receipts,
+                )?;
+                for (planned, ready) in install_plan.roots.iter().zip(&install_readiness.roots) {
+                    let target =
+                        planned
+                            .managed_checkout_path
+                            .as_deref()
+                            .unwrap_or_else(|| match &planned.intent {
+                                crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                                | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                                | crate::db::ProjectRootIntent::SharedDirectory {
+                                    resolved, ..
+                                } => resolved,
+                            });
+                    verify_project_composition_target_witness(planned, ready, target)?;
                 }
                 Ok(())
             },
@@ -4170,25 +4371,158 @@ mod product_creation_delivery_replay_tests {
                 authority.ownership_token,
             )
         );
-        let entries = std::fs::read_dir(workspace)
+        let mut entries = std::fs::read_dir(workspace)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
-        assert_eq!(entries, [std::ffi::OsString::from(".phoenix-owner")]);
-        for root in &plan.roots {
-            let path = root.exposure_path.as_str();
-            let expected = workspace.join(format!("root-{}", root.ordinal));
-            assert_eq!(Path::new(path), expected);
-            assert!(matches!(
-                std::fs::symlink_metadata(path),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound
-            ));
+        entries.sort();
+        let mut expected_entries = vec![std::ffi::OsString::from(".phoenix-owner")];
+        expected_entries.extend(
+            (0..plan.roots.len())
+                .map(|ordinal| std::ffi::OsString::from(format!("root-{ordinal}"))),
+        );
+        expected_entries.sort();
+        assert_eq!(entries, expected_entries);
+
+        let authority = db
+            .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .expect("installed workspace has a persisted composition authority");
+        let batch = db
+            .project_composition_link_receipts(
+                &claimed.job.request_id,
+                &claimed.claim,
+                &authority,
+                &stage_identity,
+            )
+            .await
+            .unwrap();
+        assert!(
+            batch.is_complete(),
+            "every composed root has a durable receipt"
+        );
+        assert_eq!(batch.receipts().len(), plan.roots.len());
+        for (ordinal, root) in plan.roots.iter().enumerate() {
+            let path = Path::new(&root.exposure_path);
+            let expected = workspace.join(format!("root-{ordinal}"));
+            assert_eq!(path, expected);
+            let link = std::fs::symlink_metadata(path).unwrap();
+            assert!(
+                link.file_type().is_symlink(),
+                "root exposure must be a symlink"
+            );
+            let receipt = &batch.receipts()[ordinal];
+            let target =
+                root.managed_checkout_path
+                    .as_deref()
+                    .unwrap_or_else(|| match &root.intent {
+                        crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                        | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                        | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => {
+                            resolved
+                        }
+                    });
+            assert_eq!(receipt.ordinal, ordinal as i64);
+            assert_eq!(receipt.entry_path, format!("root-{ordinal}"));
+            assert_eq!(receipt.target_path, target);
+            assert_eq!(std::fs::read_link(path).unwrap(), Path::new(target));
         }
+        super::super::project_workspace_composition::validate_project_composition_link_inventory(
+            &authority,
+            parent,
+            &stage_identity,
+            batch.receipts(),
+        )
+        .expect("installed links match their exact durable receipts");
         assert!(plan.roots.iter().all(|root| {
             root.managed_checkout_path.as_deref().is_none_or(|path| {
                 Path::new(path) != workspace && !Path::new(path).starts_with(workspace)
             })
         }));
+    }
+
+    async fn create_test_composition_links(
+        db: &Database,
+        claimed: &crate::db::ClaimedProductCreationJob,
+        plan: &crate::db::ProjectWorkspacePlan,
+        readiness: &CompleteProjectReadiness,
+        authority: &crate::db::ProjectCompositionAuthority,
+        stage_identity: &crate::db::project_root_capture::DirectoryIdentity,
+    ) -> Vec<crate::db::ProjectCompositionLinkReceipt> {
+        let entries = project_composition_link_entries(plan, readiness).unwrap();
+        let parent = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap())
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let existing = db
+            .project_composition_link_receipts(
+                &claimed.job.request_id,
+                &claimed.claim,
+                authority,
+                stage_identity,
+            )
+            .await
+            .unwrap()
+            .receipts()
+            .to_vec();
+        let link_db = db.clone();
+        let request_id = claimed.job.request_id.clone();
+        let claim = claimed.claim.clone();
+        let link_authority = authority.clone();
+        let link_stage_identity = stage_identity.clone();
+        let entry_prefix = std::cell::RefCell::new(existing.clone());
+        tokio::task::spawn_blocking(move || {
+            let handle = tokio::runtime::Handle::current();
+            super::super::project_workspace_composition::create_project_composition_links_without_lock(
+                &link_authority,
+                &parent,
+                &link_stage_identity,
+                &entries,
+                &existing,
+                |ordinal| {
+                    let permit = handle
+                        .block_on(link_db.admit_project_composition_link_creation(
+                            &request_id,
+                            &claim,
+                            &link_authority,
+                            &link_stage_identity,
+                            entry_prefix.borrow().as_slice(),
+                            ordinal,
+                            &entries[ordinal].0,
+                            &entries[ordinal].1,
+                        ))
+                        .map_err(|error| error.to_string())?;
+                    Ok(permit)
+                },
+                |permit, receipt| {
+                    handle
+                        .block_on(link_db.record_project_composition_link_receipt(
+                            &request_id,
+                            &link_authority,
+                            &link_stage_identity,
+                            permit,
+                            receipt,
+                        ))
+                        .map_err(|error| error.to_string())?;
+                    entry_prefix.borrow_mut().push(receipt.clone());
+                    Ok(())
+                },
+            )
+        })
+        .await
+        .unwrap()
+        .unwrap();
+        db.project_composition_link_receipts(
+            &claimed.job.request_id,
+            &claimed.claim,
+            &authority,
+            &stage_identity,
+        )
+        .await
+        .unwrap()
+        .into_complete()
+        .unwrap()
     }
 
     fn stale_delivery_conversation(
@@ -6146,9 +6480,65 @@ mod product_creation_delivery_replay_tests {
         );
         let (pin, _) = pins[0].clone().expect("managed root has a pin");
         let repository = first.to_str().unwrap();
+        let unrelated_request = "unrelated-occupant-request";
+        crate::conversation_actions::accept_project_creation(
+            db,
+            unrelated_request,
+            "worker-project",
+            &state.intent,
+        )
+        .await
+        .unwrap();
+        let unrelated_job = db
+            .get_product_creation_job(unrelated_request)
+            .await
+            .unwrap()
+            .unwrap();
+        let unrelated_path = deterministic_worktree_path(
+            std::fs::canonicalize(first).unwrap().to_str().unwrap(),
+            &format!("{}-root-0", unrelated_job.product_conversation_id),
+        );
+        std::fs::create_dir_all(&unrelated_path).unwrap();
+        std::fs::write(unrelated_path.join("foreign"), b"unrelated occupant").unwrap();
+        assert_eq!(accepted.project_id, "worker-project");
+        assert_eq!(accepted.roots.len(), 2);
+        let accepted_repository_identity = match &accepted.roots[0] {
+            crate::db::ProjectRootIntent::ManagedGit {
+                configured,
+                resolved,
+                identity,
+            } => {
+                assert_eq!(configured, first.to_str().unwrap());
+                assert_eq!(
+                    resolved,
+                    std::fs::canonicalize(first).unwrap().to_str().unwrap()
+                );
+                assert_eq!(
+                    identity,
+                    &crate::db::project_root_capture::DirectoryIdentity::observe(first).unwrap()
+                );
+                identity.clone()
+            }
+            other => panic!("accepted root 0 must remain the managed checkout: {other:?}"),
+        };
         let shared_identity = match &accepted.roots[1] {
-            crate::db::ProjectRootIntent::SharedDirectory { identity, .. } => identity.clone(),
-            other => panic!("expected shared directory, got {other:?}"),
+            crate::db::ProjectRootIntent::SharedDirectory {
+                configured,
+                resolved,
+                identity,
+            } => {
+                assert_eq!(configured, second.to_str().unwrap());
+                assert_eq!(
+                    resolved,
+                    std::fs::canonicalize(second).unwrap().to_str().unwrap()
+                );
+                assert_eq!(
+                    identity,
+                    &crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap()
+                );
+                identity.clone()
+            }
+            other => panic!("accepted root 1 must remain the shared directory: {other:?}"),
         };
         let (_pause_guard, entered, resume_old_worker) =
             install_project_root_creation_pause(manager, request);
@@ -6307,6 +6697,16 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(
             std::fs::read(second.join("keep")).unwrap(),
             b"shared original"
+        );
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(first).unwrap(),
+            accepted_repository_identity,
+            "managed source identity is unchanged by successor recovery"
+        );
+        assert_eq!(
+            std::fs::read(unrelated_path.join("foreign")).unwrap(),
+            b"unrelated occupant",
+            "recovery must preserve an unrelated occupant at its deterministic checkout path"
         );
     }
 
@@ -6899,7 +7299,7 @@ mod product_creation_delivery_replay_tests {
         clippy::too_many_lines,
         reason = "one lifecycle test proves authorized install and cleanup serialize"
     )]
-    async fn real_cleanup_waits_for_authorized_install_then_removes_owned_workspace() {
+    async fn real_cleanup_preserves_installed_workspace_with_unknown_composition_entry() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
             db,
@@ -7004,25 +7404,11 @@ mod product_creation_delivery_replay_tests {
                 let _ = sender.send(());
             }
         });
-        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
-        let completed_tx = Arc::new(std::sync::Mutex::new(Some(completed_tx)));
-        let (resume_cleanup_tx, resume_cleanup_rx) = tokio::sync::oneshot::channel();
-        let resume_cleanup_rx = Arc::new(std::sync::Mutex::new(Some(resume_cleanup_rx)));
         let after_cleanup_completed: Arc<
             dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
                 + Send
                 + Sync,
-        > = Arc::new(move || {
-            if let Some(sender) = completed_tx.lock().unwrap().take() {
-                let _ = sender.send(());
-            }
-            let receiver = resume_cleanup_rx.lock().unwrap().take();
-            Box::pin(async move {
-                let _ = receiver
-                    .expect("cleanup resume receiver is used once")
-                    .await;
-            })
-        });
+        > = Arc::new(|| Box::pin(async {}));
         let manager_for_cleanup = manager.clone();
         let cleanup_for_worker = cleanup.clone();
         let cleanup_worker = tokio::spawn(async move {
@@ -7043,49 +7429,46 @@ mod product_creation_delivery_replay_tests {
         resume_tx.send(()).unwrap();
         let install_result =
             phoenix_time::timer::timeout(std::time::Duration::from_secs(10), install_worker).await;
-        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), completed_rx)
-            .await
-            .expect("cleanup records durable completion before returning")
-            .expect("cleanup completion hook runs under the real workspace lock");
-        assert!(
-            !destination.exists(),
-            "cleanup removes the installed owned workspace"
-        );
-        let destination_leaf = destination.file_name().unwrap().to_str().unwrap();
-        let completed_state = match db
-            .project_composition_cleanup_state(&cleanup)
-            .await
-            .unwrap()
-        {
-            crate::db::ProjectCompositionCleanupLookup::Authority(state) => *state,
-            other => panic!("cleanup authority remains durable before finalization: {other:?}"),
-        };
-        let stage_path = destination.with_file_name(format!(
-            ".{destination_leaf}.stage-{}",
-            completed_state.authority.ownership_token
-        ));
-        assert!(
-            !stage_path.exists(),
-            "the staging path is also absent after install and cleanup"
-        );
-        assert_eq!(
-            completed_state.stage_identity.as_ref(),
-            Some(&persisted_stage_identity)
-        );
-        assert!(
-            completed_state.cleanup_intent,
-            "cleanup intent is durably recorded"
-        );
-        assert!(
-            completed_state.cleanup_completed,
-            "cleanup completion is durably recorded"
-        );
-        resume_cleanup_tx.send(()).unwrap();
         phoenix_time::timer::timeout(std::time::Duration::from_secs(10), cleanup_worker)
             .await
-            .expect("real cleanup returns after durable completion")
+            .expect("real cleanup returns after observing nonempty composed roots")
             .unwrap()
             .unwrap();
+        assert!(
+            destination.is_dir(),
+            "cleanup preserves the installed workspace when aggregate roots remain"
+        );
+        assert_eq!(
+            phoenix_db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            persisted_stage_identity,
+            "the installed workspace remains intact"
+        );
+        let destination_leaf = destination.file_name().unwrap().to_str().unwrap();
+        let (ownership_token, cleanup_intent, cleanup_completed): (String, i64, i64) =
+            sqlx::query_as(
+                "SELECT a.ownership_token, s.cleanup_intent, s.cleanup_completed
+                 FROM project_workspace_composition_authorities a
+                 JOIN project_workspace_composition_stage_claims s USING (request_id)
+                 WHERE a.request_id = ?1",
+            )
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        let stage_path =
+            destination.with_file_name(format!(".{destination_leaf}.stage-{}", ownership_token));
+        assert!(
+            !stage_path.exists(),
+            "install moved the owned stage to the destination"
+        );
+        assert!(
+            cleanup_intent == 0,
+            "ambiguous composition cleanup does not record deletion intent"
+        );
+        assert!(
+            cleanup_completed == 0,
+            "ambiguous composition cleanup is not reported as complete"
+        );
         let install_error = install_result
             .expect("authorized install completes before cleanup proceeds")
             .unwrap()
@@ -7098,9 +7481,7 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(final_job.status, "cleanup_ambiguous");
         assert_eq!(
             final_job.last_error.as_deref(),
-            Some(
-                "Project resources other than the exact composition stage require aggregate-aware recovery"
-            )
+            Some("composition cleanup target contains an unknown entry")
         );
         assert!(state.first.is_dir());
         assert_eq!(
@@ -7670,6 +8051,14 @@ mod product_creation_delivery_replay_tests {
             })
             .await
             .unwrap();
+        let workspace = db
+            .claimed_project_workspace(request, &old.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, &old, workspace)
+            .await
+            .unwrap();
         let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
         let parent = destination.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&parent).unwrap();
@@ -7698,6 +8087,9 @@ mod product_creation_delivery_replay_tests {
             .claim_project_composition_stage(request, &old.claim, &authority, &stage_identity)
             .await
             .unwrap();
+        let receipts =
+            create_test_composition_links(db, &old, &plan, &readiness, &authority, &stage_identity)
+                .await;
         let staged_path = parent.join(format!(
             ".{}.stage-{}",
             destination.file_name().unwrap().to_str().unwrap(),
@@ -7731,11 +8123,16 @@ mod product_creation_delivery_replay_tests {
         let stage_for_install = stage_identity.clone();
         let install_authority = authority.clone();
         let install_parent = parent.clone();
+        let receipts_for_install = receipts.clone();
         let install = tokio::task::spawn_blocking(move || {
-            let result = super::super::project_workspace_composition::install(
+            let validation_authority = install_authority.clone();
+            let validation_parent = install_parent.clone();
+            let validation_stage = stage_for_install.clone();
+            let result = super::super::project_workspace_composition::install_with_receipts(
                 &install_authority,
                 &install_parent,
                 &stage_for_install,
+                &receipts_for_install,
                 || {
                     let _ = authorization_tx
                         .take()
@@ -7749,6 +8146,15 @@ mod product_creation_delivery_replay_tests {
                             &stage_for_install,
                         ))
                         .map_err(|error| error.to_string())
+                },
+                || {
+                    super::super::project_workspace_composition::validate_project_composition_link_inventory(
+                        &validation_authority,
+                        &validation_parent,
+                        &validation_stage,
+                        &receipts_for_install,
+                    )
+                    .map_err(|error| error.to_string())
                 },
             );
             drop(lock);
@@ -8064,6 +8470,15 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap();
+        let cancelled_workspace = db
+            .claimed_project_workspace(cancelled_request, &cancelled_claim.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let cancelled_readiness =
+            observe_complete_project_readiness(manager, &cancelled_claim, cancelled_workspace)
+                .await
+                .unwrap();
         let cancelled_path = PathBuf::from(cancelled_plan.owned_workspace_path.as_deref().unwrap());
         let cancelled_parent = cancelled_path.parent().unwrap();
         std::fs::create_dir_all(cancelled_parent).unwrap();
@@ -8099,6 +8514,15 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap();
+        let cancelled_receipts = create_test_composition_links(
+            db,
+            &cancelled_claim,
+            &cancelled_plan,
+            &cancelled_readiness,
+            &cancelled_authority,
+            &cancelled_stage,
+        )
+        .await;
         let cancelled_stage_path = cancelled_parent.join(format!(
             ".{}.stage-{}",
             cancelled_path.file_name().unwrap().to_str().unwrap(),
@@ -8122,11 +8546,16 @@ mod product_creation_delivery_replay_tests {
         let stage_for_cancelled_install = cancelled_stage.clone();
         let authority_for_cancelled_install_call = cancelled_authority.clone();
         let parent_for_cancelled_install = cancelled_parent.to_path_buf();
+        let receipts_for_cancelled_install = cancelled_receipts.clone();
         let cancelled_install = tokio::task::spawn_blocking(move || {
-            let result = super::super::project_workspace_composition::install(
+            let validation_authority = authority_for_cancelled_install_call.clone();
+            let validation_parent = parent_for_cancelled_install.clone();
+            let validation_stage = stage_for_cancelled_install.clone();
+            let result = super::super::project_workspace_composition::install_with_receipts(
                 &authority_for_cancelled_install_call,
                 &parent_for_cancelled_install,
                 &stage_for_cancelled_install,
+                &receipts_for_cancelled_install,
                 || {
                     let _ = callback_tx
                         .take()
@@ -8142,6 +8571,15 @@ mod product_creation_delivery_replay_tests {
                             ),
                         )
                         .map_err(|error| error.to_string())
+                },
+                || {
+                    super::super::project_workspace_composition::validate_project_composition_link_inventory(
+                        &validation_authority,
+                        &validation_parent,
+                        &validation_stage,
+                        &receipts_for_cancelled_install,
+                    )
+                    .map_err(|error| error.to_string())
                 },
             );
             drop(cancelled_lock);
@@ -8179,6 +8617,14 @@ mod product_creation_delivery_replay_tests {
             })
             .await
             .unwrap();
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace)
+            .await
+            .unwrap();
         let workspace_path = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
         let parent = workspace_path.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&parent).unwrap();
@@ -8209,6 +8655,16 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
 
         let rendezvous = Arc::new(Barrier::new(2));
+        let receipts = create_test_composition_links(
+            db,
+            claimed,
+            &plan,
+            &readiness,
+            &authority,
+            &stage_identity,
+        )
+        .await;
+
         let worker_rendezvous = Arc::clone(&rendezvous);
         let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel();
         let mut authorized_tx = Some(authorized_tx);
@@ -8218,11 +8674,16 @@ mod product_creation_delivery_replay_tests {
         let request_for_install = request.to_owned();
         let install_authority = authority.clone();
         let install_parent = parent.clone();
+        let receipts_for_install = receipts.clone();
         let worker = tokio::task::spawn_blocking(move || {
-            let result = super::super::project_workspace_composition::install(
+            let validation_authority = install_authority.clone();
+            let validation_parent = install_parent.clone();
+            let validation_stage = stage_identity.clone();
+            let result = super::super::project_workspace_composition::install_with_receipts(
                 &install_authority,
                 &install_parent,
                 &stage_identity,
+                &receipts_for_install,
                 || {
                     tokio::runtime::Handle::current()
                         .block_on(db_for_install.authorize_project_composition_install(
@@ -8238,6 +8699,15 @@ mod product_creation_delivery_replay_tests {
                         .send(());
                     worker_rendezvous.wait();
                     Ok(())
+                },
+                || {
+                    super::super::project_workspace_composition::validate_project_composition_link_inventory(
+                        &validation_authority,
+                        &validation_parent,
+                        &validation_stage,
+                        &receipts_for_install,
+                    )
+                    .map_err(|error| error.to_string())
                 },
             );
             drop(lock);
@@ -8309,6 +8779,15 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap();
+        let takeover_workspace = db
+            .claimed_project_workspace(takeover_request, &old.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let takeover_readiness =
+            observe_complete_project_readiness(manager, &old, takeover_workspace)
+                .await
+                .unwrap();
         let takeover_path = PathBuf::from(takeover_plan.owned_workspace_path.as_deref().unwrap());
         let takeover_parent = takeover_path.parent().unwrap().to_path_buf();
         std::fs::create_dir_all(&takeover_parent).unwrap();
@@ -8344,6 +8823,15 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap();
+        let takeover_receipts = create_test_composition_links(
+            db,
+            &old,
+            &takeover_plan,
+            &takeover_readiness,
+            &takeover_authority,
+            &takeover_stage,
+        )
+        .await;
         let rendezvous = Arc::new(Barrier::new(2));
         let install_rendezvous = Arc::clone(&rendezvous);
         let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel();
@@ -8355,11 +8843,16 @@ mod product_creation_delivery_replay_tests {
         let stage_for_install = takeover_stage.clone();
         let install_authority = takeover_authority.clone();
         let install_parent = takeover_parent.clone();
+        let receipts_for_install = takeover_receipts.clone();
         let takeover_worker = tokio::task::spawn_blocking(move || {
-            let result = super::super::project_workspace_composition::install(
+            let validation_authority = install_authority.clone();
+            let validation_parent = install_parent.clone();
+            let validation_stage = stage_for_install.clone();
+            let result = super::super::project_workspace_composition::install_with_receipts(
                 &install_authority,
                 &install_parent,
                 &stage_for_install,
+                &receipts_for_install,
                 || {
                     tokio::runtime::Handle::current()
                         .block_on(db_for_install.authorize_project_composition_install(
@@ -8375,6 +8868,15 @@ mod product_creation_delivery_replay_tests {
                         .send(());
                     install_rendezvous.wait();
                     Ok(())
+                },
+                || {
+                    super::super::project_workspace_composition::validate_project_composition_link_inventory(
+                        &validation_authority,
+                        &validation_parent,
+                        &validation_stage,
+                        &receipts_for_install,
+                    )
+                    .map_err(|error| error.to_string())
                 },
             );
             drop(takeover_lock);
@@ -8406,6 +8908,7 @@ mod product_creation_delivery_replay_tests {
         let claim_for_successor = successor.claim.clone();
         let stage_for_successor = takeover_stage.clone();
         let install_authority = takeover_authority.clone();
+        let receipts_for_successor = takeover_receipts.clone();
         let successor_worker = tokio::task::spawn_blocking(move || {
             let lock_was_held =
                 super::super::project_workspace_composition::workspace_lock_is_held(
@@ -8417,10 +8920,14 @@ mod product_creation_delivery_replay_tests {
                 &parent_for_successor,
                 &destination_for_successor,
             )?;
-            let result = super::super::project_workspace_composition::install(
+            let validation_authority = install_authority.clone();
+            let validation_parent = parent_for_successor.clone();
+            let validation_stage = stage_for_successor.clone();
+            let result = super::super::project_workspace_composition::install_with_receipts(
                 &install_authority,
                 &parent_for_successor,
                 &stage_for_successor,
+                &receipts_for_successor,
                 || {
                     tokio::runtime::Handle::current()
                         .block_on(db_for_successor.authorize_project_composition_install(
@@ -8430,6 +8937,15 @@ mod product_creation_delivery_replay_tests {
                             &stage_for_successor,
                         ))
                         .map_err(|error| error.to_string())
+                },
+                || {
+                    super::super::project_workspace_composition::validate_project_composition_link_inventory(
+                        &validation_authority,
+                        &validation_parent,
+                        &validation_stage,
+                        &receipts_for_successor,
+                    )
+                    .map_err(|error| error.to_string())
                 },
             );
             drop(lock);
@@ -8467,6 +8983,566 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert!(takeover_job.published_product_id.is_none());
         assert!(takeover_job.published_conversation_id.is_none());
+    }
+
+    #[tokio::test]
+    async fn admitted_private_link_records_exact_receipt_after_claim_revocation() {
+        use tokio::sync::oneshot;
+
+        let state = InternalProjectAcceptanceState::setup().await;
+        let db = &state.db;
+        let manager = &state.manager;
+        let claimed = &state.claimed;
+        let request = claimed.job.request_id.as_str();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace)
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        let parent = destination.parent().unwrap().to_path_buf();
+        let parent_identity =
+            super::super::project_workspace_composition::parent_identity(&parent).unwrap();
+        let authority = db
+            .establish_project_composition_authority(
+                request,
+                &claimed.job.product_conversation_id,
+                &claimed.claim,
+                &plan,
+                "link-admission-owner",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+        let lock = super::super::project_workspace_composition::acquire_workspace_lock(
+            &parent,
+            &destination,
+        )
+        .unwrap();
+        let stage_identity =
+            super::super::project_workspace_composition::prepare_stage(&authority, &parent)
+                .unwrap();
+        let stage_identity = db
+            .claim_project_composition_stage(request, &claimed.claim, &authority, &stage_identity)
+            .await
+            .unwrap();
+        let mut entries = project_composition_link_entries(&plan, &readiness).unwrap();
+        entries.truncate(1);
+        let entry = entries[0].clone();
+        let (after_cas_tx, after_cas_rx) = oneshot::channel();
+        let (release_after_cas_tx, release_after_cas_rx) = oneshot::channel();
+        let (before_receipt_tx, before_receipt_rx) = oneshot::channel();
+        let (release_before_receipt_tx, release_before_receipt_rx) = oneshot::channel();
+        let mut after_cas_tx = Some(after_cas_tx);
+        let mut release_after_cas_rx = Some(release_after_cas_rx);
+        let mut before_receipt_tx = Some(before_receipt_tx);
+        let mut release_before_receipt_rx = Some(release_before_receipt_rx);
+        let worker_db = db.clone();
+        let worker_authority = authority.clone();
+        let worker_claim = claimed.claim.clone();
+        let worker_request = request.to_owned();
+        let worker_stage = stage_identity.clone();
+        let worker_entries = entries.clone();
+        let worker_parent = parent.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let handle = tokio::runtime::Handle::current();
+            let create =
+                super::super::project_workspace_composition::create_project_composition_links_without_lock(
+                    &worker_authority,
+                    &worker_parent,
+                    &worker_stage,
+                    &worker_entries,
+                    &[],
+                    |ordinal| {
+                        let permit = handle
+                            .block_on(worker_db.admit_project_composition_link_creation(
+                                &worker_request,
+                                &worker_claim,
+                                &worker_authority,
+                                &worker_stage,
+                                &[],
+                                ordinal,
+                                &worker_entries[ordinal].0,
+                                &worker_entries[ordinal].1,
+                            ))
+                            .map_err(|error| error.to_string())?;
+                        after_cas_tx
+                            .take()
+                            .expect("admission callback runs once")
+                            .send(())
+                            .map_err(|_| {
+                                "test stopped before observing link admission".to_owned()
+                            })?;
+                        release_after_cas_rx
+                            .take()
+                            .expect("admission callback runs once")
+                            .blocking_recv()
+                            .map_err(|_| {
+                                "test stopped before releasing link admission".to_owned()
+                            })?;
+                        Ok(permit)
+                    },
+                    |permit, receipt| {
+                        before_receipt_tx
+                            .take()
+                            .expect("receipt callback runs once")
+                            .send(())
+                            .map_err(|_| {
+                                "test stopped before observing receipt recording".to_owned()
+                            })?;
+                        release_before_receipt_rx
+                            .take()
+                            .expect("receipt callback runs once")
+                            .blocking_recv()
+                            .map_err(|_| {
+                                "test stopped before releasing receipt recording".to_owned()
+                            })?;
+                        handle
+                            .block_on(worker_db.record_project_composition_link_receipt(
+                                &worker_request,
+                                &worker_authority,
+                                &worker_stage,
+                                permit,
+                                receipt,
+                            ))
+                            .map_err(|error| error.to_string())
+                    },
+                );
+            drop(lock);
+            create
+        });
+
+        after_cas_rx
+            .await
+            .expect("link admission callback pauses after its successful CAS");
+        assert!(db
+            .cancel_product_creation(request, phoenix_time::utc_now())
+            .await
+            .unwrap());
+        release_after_cas_tx
+            .send(())
+            .expect("admission callback is waiting to continue");
+        before_receipt_rx
+            .await
+            .expect("link creation reaches receipt recording after claim revocation");
+        let stage_path = parent.join(format!(
+            ".{}.stage-{}",
+            destination.file_name().unwrap().to_string_lossy(),
+            authority.ownership_token
+        ));
+        let link_path = stage_path.join(&entry.0);
+        assert!(std::fs::symlink_metadata(&link_path)
+            .expect("CAS winner creates the real private link before receipt")
+            .file_type()
+            .is_symlink());
+        release_before_receipt_tx
+            .send(())
+            .expect("receipt callback is waiting to continue");
+        let receipts = result
+            .await
+            .unwrap()
+            .expect("admitted link's exact receipt remains recordable after claim revocation");
+        assert_eq!(receipts.len(), 1);
+        let authorization_consumed: i64 = sqlx::query_scalar(
+            "SELECT consumed FROM project_workspace_composition_link_authorizations
+             WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            authorization_consumed, 1,
+            "receipt persistence consumes the durable admission"
+        );
+        let persisted_receipt: (String, String, String, String, String, String) = sqlx::query_as(
+            "SELECT entry_path, target_path, link_device, link_file, link_birth, authorization_token
+             FROM project_workspace_composition_link_receipts
+             WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(persisted_receipt.0, entry.0);
+        assert_eq!(persisted_receipt.1, entry.1);
+        assert_eq!(persisted_receipt.2, receipts[0].link_identity.device);
+        assert_eq!(persisted_receipt.3, receipts[0].link_identity.file);
+        assert_eq!(persisted_receipt.4, receipts[0].link_identity.birth);
+        assert!(!persisted_receipt.5.is_empty());
+        assert_eq!(receipts[0].entry_path, entry.0);
+        assert_eq!(receipts[0].target_path, entry.1);
+        assert_eq!(
+            std::fs::read_link(&link_path).unwrap(),
+            PathBuf::from(&entry.1)
+        );
+        assert_eq!(
+            super::super::project_workspace_composition::create_project_composition_links_without_lock::<()>(
+                &authority,
+                &parent,
+                &stage_identity,
+                &entries,
+                &receipts,
+                |_| Err(
+                    "a complete one-root receipt prefix must not admit another link".to_owned()
+                ),
+                |_, _| Err(
+                    "a complete one-root receipt prefix must not record another receipt".to_owned()
+                ),
+            )
+            .unwrap(),
+            receipts,
+            "replaying the single root receipt preserves its persisted link identity"
+        );
+        assert!(
+            stage_path.is_dir(),
+            "link receipt remains in the private stage"
+        );
+        assert!(
+            !destination.exists(),
+            "link admission alone must not install the stage"
+        );
+    }
+
+    #[tokio::test]
+    async fn cancellation_before_link_admission_cas_prevents_private_link_effect() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let db = &state.db;
+        let manager = &state.manager;
+        let claimed = &state.claimed;
+        let request = claimed.job.request_id.as_str();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace)
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        let parent = destination.parent().unwrap().to_path_buf();
+        let parent_identity =
+            super::super::project_workspace_composition::parent_identity(&parent).unwrap();
+        let authority = db
+            .establish_project_composition_authority(
+                request,
+                &claimed.job.product_conversation_id,
+                &claimed.claim,
+                &plan,
+                "pre-cas-cancel-owner",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+        let _lock = super::super::project_workspace_composition::acquire_workspace_lock(
+            &parent,
+            &destination,
+        )
+        .unwrap();
+        let stage_identity =
+            super::super::project_workspace_composition::prepare_stage(&authority, &parent)
+                .unwrap();
+        let stage_identity = db
+            .claim_project_composition_stage(request, &claimed.claim, &authority, &stage_identity)
+            .await
+            .unwrap();
+        let mut entries = project_composition_link_entries(&plan, &readiness).unwrap();
+        entries.truncate(1);
+        let stage_path = parent.join(format!(
+            ".{}.stage-{}",
+            destination.file_name().unwrap().to_string_lossy(),
+            authority.ownership_token
+        ));
+        let link_path = stage_path.join(&entries[0].0);
+
+        // Cancellation wins while this worker is poised immediately before the admission CAS.
+        assert!(db
+            .cancel_product_creation(request, phoenix_time::utc_now())
+            .await
+            .unwrap());
+        let worker_db = db.clone();
+        let worker_request = request.to_owned();
+        let worker_claim = claimed.claim.clone();
+        let worker_authority = authority.clone();
+        let worker_stage = stage_identity.clone();
+        let worker_entries = entries.clone();
+        let worker_parent = parent.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let handle = tokio::runtime::Handle::current();
+            super::super::project_workspace_composition::create_project_composition_links_without_lock(
+                &worker_authority,
+                &worker_parent,
+                &worker_stage,
+                &worker_entries,
+                &[],
+                |ordinal| {
+                    handle
+                        .block_on(worker_db.admit_project_composition_link_creation(
+                            &worker_request,
+                            &worker_claim,
+                            &worker_authority,
+                            &worker_stage,
+                            &[],
+                            ordinal,
+                            &worker_entries[ordinal].0,
+                            &worker_entries[ordinal].1,
+                        ))
+                        .map_err(|error| error.to_string())
+                },
+                |_, _| Err("receipt callback must not run after denied admission".to_owned()),
+            )
+        })
+        .await
+        .unwrap();
+        let error = result.expect_err("cancelled admission must fail before link creation");
+        assert!(
+            error.contains("claim"),
+            "unexpected admission error: {error}"
+        );
+        assert!(
+            std::fs::symlink_metadata(&link_path).is_err(),
+            "failed pre-CAS admission must have no filesystem effect"
+        );
+        assert!(stage_path.is_dir());
+        let authorization_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_workspace_composition_link_authorizations
+             WHERE request_id = ?1",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            authorization_rows, 0,
+            "denied admission stores no authorization"
+        );
+        let receipt_rows: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_workspace_composition_link_receipts
+             WHERE request_id = ?1",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(receipt_rows, 0, "denied admission stores no receipt");
+    }
+
+    #[tokio::test]
+    async fn successor_cannot_reissue_admitted_link_permit_without_receipt() {
+        // Exercise the genuine crash window: admission succeeds and symlink creation succeeds,
+        // but receipt persistence does not. The durable admission cannot be replayed by takeover.
+        let state = InternalProjectAcceptanceState::setup().await;
+        let db = &state.db;
+        let manager = &state.manager;
+        let claimed = &state.claimed;
+        let request = claimed.job.request_id.as_str();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace)
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        let parent = destination.parent().unwrap().to_path_buf();
+        let parent_identity =
+            super::super::project_workspace_composition::parent_identity(&parent).unwrap();
+        let authority = db
+            .establish_project_composition_authority(
+                request,
+                &claimed.job.product_conversation_id,
+                &claimed.claim,
+                &plan,
+                "missing-receipt-owner",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+        let _lock = super::super::project_workspace_composition::acquire_workspace_lock(
+            &parent,
+            &destination,
+        )
+        .unwrap();
+        let stage_identity =
+            super::super::project_workspace_composition::prepare_stage(&authority, &parent)
+                .unwrap();
+        let stage_identity = db
+            .claim_project_composition_stage(request, &claimed.claim, &authority, &stage_identity)
+            .await
+            .unwrap();
+        let mut entries = project_composition_link_entries(&plan, &readiness).unwrap();
+        entries.truncate(1);
+        let stage_path = parent.join(format!(
+            ".{}.stage-{}",
+            destination.file_name().unwrap().to_string_lossy(),
+            authority.ownership_token
+        ));
+        let link_path = stage_path.join(&entries[0].0);
+        let permit = db
+            .admit_project_composition_link_creation(
+                request,
+                &claimed.claim,
+                &authority,
+                &stage_identity,
+                &[],
+                0,
+                &entries[0].0,
+                &entries[0].1,
+            )
+            .await
+            .unwrap();
+        let mut permit = Some(permit);
+        let interrupted =
+            super::super::project_workspace_composition::create_project_composition_links_without_lock(
+                &authority,
+                &parent,
+                &stage_identity,
+                &entries,
+                &[],
+                |_| {
+                    Ok(permit
+                        .take()
+                        .expect("single admitted link consumes its permit once"))
+                },
+                |_, _| Err("simulated process loss before receipt commit".to_owned()),
+            );
+        assert!(interrupted.is_err());
+        assert!(std::fs::symlink_metadata(&link_path)
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        let before_takeover = db
+            .project_composition_link_receipts(request, &claimed.claim, &authority, &stage_identity)
+            .await
+            .unwrap();
+        assert!(
+            before_takeover.receipts().is_empty(),
+            "the simulated process loss leaves no durable receipt"
+        );
+        let stored_authorization: (String, i64) = sqlx::query_as(
+            "SELECT authorization_token, consumed
+             FROM project_workspace_composition_link_authorizations
+             WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .expect("successful admission remains stored without a receipt");
+        assert!(!stored_authorization.0.is_empty());
+        assert_eq!(
+            stored_authorization.1, 0,
+            "no receipt means authorization remains unconsumed"
+        );
+        let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(successor_time);
+        let successor = db
+            .claim_product_creation(
+                request,
+                "successor",
+                "successor-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let denied = db
+            .admit_project_composition_link_creation(
+                request,
+                &successor.claim,
+                &authority,
+                &stage_identity,
+                &[],
+                0,
+                &entries[0].0,
+                &entries[0].1,
+            )
+            .await;
+        let refusal =
+            denied.expect_err("successor must not reissue the admitted link authorization");
+        assert_eq!(
+            refusal.to_string(),
+            "Project creation claim is no longer live",
+            "successor must receive the exact stale-claim refusal"
+        );
+        let successor_receipts = db
+            .project_composition_link_receipts(
+                request,
+                &successor.claim,
+                &authority,
+                &stage_identity,
+            )
+            .await
+            .unwrap();
+        assert!(
+            successor_receipts.receipts().is_empty(),
+            "successor sees no receipt and cannot adopt the filesystem link"
+        );
+        let mut authorization_called = false;
+        let install = super::super::project_workspace_composition::install_with_receipts(
+            &authority,
+            &parent,
+            &stage_identity,
+            &[],
+            || {
+                authorization_called = true;
+                Ok(())
+            },
+            || Ok(()),
+        );
+        assert!(
+            install.is_err(),
+            "unreceipted link inventory must prevent install/adoption"
+        );
+        assert!(
+            !authorization_called,
+            "inventory rejection must precede the install authorization callback"
+        );
+        assert!(super::super::project_workspace_composition::validate_project_composition_link_inventory(
+            &authority, &parent, &stage_identity, &[],
+        ).is_err(), "unreceipted link must prevent cleanup inventory authorization");
+        assert!(link_path.is_symlink());
+        assert!(!destination.exists());
     }
 
     #[tokio::test]

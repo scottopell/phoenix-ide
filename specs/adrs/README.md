@@ -54,6 +54,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
 | [373](373_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md) | Coordinators review task proposals through guarded inspect and decide actions | Accepted; supersedes 287 | REQ-TAT-001–007, REQ-BW-001–005, REQ-FED-031 |
+| [383](383_project-composition-publishes-ordered-roots-and-close-preserves-composition.md) | Project composition publishes ordered roots; Close preserves the composition | Accepted | REQ-CCR-016, REQ-WL-002/002b |
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
 | [295](295_unpadded-read-file-line-numbers.md) | Number read_file lines without padding | Accepted | read_file output |
@@ -594,3 +595,5 @@ A singleton durable reservation binds the instance-owned Project composition par
 
 
 Composition-parent bootstrap failure does not block unrelated startup or legacy/single-root creation; new compositions require a verified ready parent, while existing authority remains bound to its persisted parent identity. Cancellation with no recorded stage has a separate locked absence-proof completion and performs no deletion: [382](382_composition-bootstrap-recovery-and-no-stage-cleanup.md), implementing REQ-CCR-016 and refining ADR-380/381.
+
+A multi-root composition is built under its destination lock with live-claim authorization, exact persisted exposure paths, safe partial replay, and a publication transaction registering all managed WorkScopes; Close follows the staged inspection/move/recheck/retry procedure and preserves shared roots and the published composition: [383](383_project-composition-publishes-ordered-roots-and-close-preserves-composition.md), refining ADR-380 and implementing REQ-CCR-016 with REQ-WL-002/002b.

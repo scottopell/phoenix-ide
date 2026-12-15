@@ -256,6 +256,11 @@ async fn seed_project_jobs(home: &IsolatedHome) {
     std::fs::create_dir_all(&single_root).unwrap();
     std::fs::create_dir_all(&mixed_managed).unwrap();
     std::fs::create_dir_all(&mixed_shared).unwrap();
+    std::fs::write(
+        mixed_shared.join("shared-sentinel.txt"),
+        "preserve shared root\n",
+    )
+    .unwrap();
     run_fixture_git(
         home,
         &mixed_managed,
@@ -583,6 +588,44 @@ async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
     assert_eq!(
         single_plan_count, 1,
         "single-root job must persist workspace realization"
+    );
+    let mixed_roots: Vec<(i64, String, String)> = sqlx::query_as(
+        "SELECT ordinal, kind, resolved_path FROM product_creation_project_roots WHERE request_id = 'startup-mixed-request' ORDER BY ordinal",
+    )
+    .fetch_all(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        mixed_roots,
+        vec![
+            (
+                0,
+                String::from("git_checkout"),
+                std::fs::canonicalize(home.temp.path().join("mixed-managed"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            (
+                1,
+                String::from("directory"),
+                std::fs::canonicalize(home.temp.path().join("mixed-shared"))
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+        ],
+        "restart must retain the accepted mixed-root order and resolved paths"
+    );
+    assert_eq!(
+        std::fs::read(home.temp.path().join("mixed-managed/README")).unwrap(),
+        b"fixture\n",
+        "a refused mixed-root recovery must preserve the managed fixture file"
+    );
+    assert_eq!(
+        std::fs::read(home.temp.path().join("mixed-shared/shared-sentinel.txt")).unwrap(),
+        b"preserve shared root\n",
+        "a refused mixed-root recovery must preserve the shared sentinel"
     );
     let published: i64 = sqlx::query_scalar(
         "SELECT COUNT(*) FROM product_creation_jobs WHERE request_id IN ('startup-single-request', 'startup-mixed-request') AND (published_product_id IS NOT NULL OR published_conversation_id IS NOT NULL)",

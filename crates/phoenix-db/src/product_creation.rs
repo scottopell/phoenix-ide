@@ -11,9 +11,14 @@ use phoenix_core::llm_language::LlmLanguage;
 use sqlx::SqliteConnection;
 
 mod initial_execution;
+mod project_composition_link_receipts;
 mod project_workspace_plan;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
+pub use project_composition_link_receipts::{
+    ProjectCompositionLinkObjectIdentity, ProjectCompositionLinkPermit,
+    ProjectCompositionLinkReceipt, ProjectCompositionLinkReceiptBatch,
+};
 pub use project_workspace_plan::{
     PlannedProjectRoot, ProjectCompositionAuthority, ProjectCompositionCleanupLookup,
     ProjectCompositionCleanupState, ProjectWorkspacePlan, ProposedProjectRootPaths,
@@ -5863,20 +5868,259 @@ mod product_creation_tests {
 
     fn mixed_plan_proposal() -> ProposedProjectWorkspacePaths {
         ProposedProjectWorkspacePaths {
-            composed_workspace_path: Some("/spaces/request".into()),
+            composed_workspace_path: Some("/workspace".into()),
             roots: vec![
                 ProposedProjectRootPaths {
                     ordinal: 0,
-                    exposure_path: Some("/spaces/request/git".into()),
+                    exposure_path: Some("/workspace/git".into()),
                     managed_checkout_path: Some("/checkout/fresh".into()),
                 },
                 ProposedProjectRootPaths {
                     ordinal: 1,
-                    exposure_path: Some("/spaces/request/shared".into()),
+                    exposure_path: Some("/workspace/shared".into()),
                     managed_checkout_path: None,
                 },
             ],
         }
+    }
+
+    #[tokio::test]
+    async fn managed_checkout_equal_to_exposure_is_rejected_only_for_multi_root_plans() {
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let request = "checkout-exposure-equality";
+        let claim = accept_plan_fixture(
+            &db,
+            request,
+            &[GitCheckout, Directory],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let temp = tempfile::tempdir().unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let checkout_exposure = workspace.join("git").to_string_lossy().into_owned();
+        let mut equal_checkout_exposure = mixed_plan_proposal();
+        equal_checkout_exposure.composed_workspace_path =
+            Some(workspace.to_string_lossy().into_owned());
+        equal_checkout_exposure.roots[0].exposure_path = Some(checkout_exposure.clone());
+        equal_checkout_exposure.roots[0].managed_checkout_path = Some(checkout_exposure);
+        equal_checkout_exposure.roots[1].exposure_path =
+            Some(workspace.join("shared").to_string_lossy().into_owned());
+        assert!(matches!(
+            db.load_or_create_project_workspace_plan(request, &claim, |_, _| {
+                Ok(equal_checkout_exposure)
+            })
+            .await,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM project_workspace_plans WHERE request_id = ?1",
+            )
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            0
+        );
+
+        let single_request = "single-checkout-exposure-equality";
+        let single_claim = accept_plan_fixture(
+            &db,
+            single_request,
+            &[GitCheckout],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let checkout = "/checkout/single";
+        let plan = db
+            .load_or_create_project_workspace_plan(single_request, &single_claim, |_, _| {
+                Ok(ProposedProjectWorkspacePaths {
+                    composed_workspace_path: None,
+                    roots: vec![ProposedProjectRootPaths {
+                        ordinal: 0,
+                        exposure_path: None,
+                        managed_checkout_path: Some(checkout.into()),
+                    }],
+                })
+            })
+            .await
+            .unwrap();
+        assert_eq!(plan.roots[0].exposure_path.as_str(), checkout);
+        assert_eq!(
+            plan.roots[0].managed_checkout_path.as_deref(),
+            Some(checkout)
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "Historical plan replay preserves all evidence"
+    )]
+    async fn historical_checkout_exposure_equality_fails_closed_without_mutation() {
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+
+        let temp = tempfile::tempdir().unwrap();
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let request = "persisted-checkout-exposure-equality";
+        let claim = accept_plan_fixture(
+            &db,
+            request,
+            &[GitCheckout, Directory],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let original_checkout = temp.path().join("original-checkout");
+        std::fs::create_dir(&original_checkout).unwrap();
+        let workspace = temp.path().join("workspace");
+        std::fs::create_dir(&workspace).unwrap();
+        let checkout = workspace.join("managed");
+        std::fs::create_dir(&checkout).unwrap();
+        let sentinel = checkout.join("sentinel.txt");
+        std::fs::write(&sentinel, "preserve occupant").unwrap();
+        let checkout = checkout.to_string_lossy().into_owned();
+        let original_checkout = original_checkout.to_string_lossy().into_owned();
+        let workspace_string = workspace.to_string_lossy().into_owned();
+        assert!(!std::path::Path::new(&original_checkout).starts_with(&workspace));
+        sqlx::query(
+            "UPDATE product_creation_project_roots SET resolved_path = ?2 WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .bind(&original_checkout)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let oid = "c".repeat(40);
+        assert!(db
+            .observe_project_creation_root_pin(request, 0, &claim, &oid, "main")
+            .await
+            .unwrap());
+        let reservation = db
+            .reserve_project_managed_root(ReserveProjectManagedRoot {
+                request_id: request,
+                claim: &claim,
+                ordinal: 0,
+                repository: &original_checkout,
+                destination: &original_checkout,
+                oid: &oid,
+                expected_token: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+        let mut proposal = mixed_plan_proposal();
+        proposal.composed_workspace_path = Some(workspace_string.clone());
+        proposal.roots[0].exposure_path =
+            Some(workspace.join("git").to_string_lossy().into_owned());
+        proposal.roots[0].managed_checkout_path = Some(checkout.clone());
+        proposal.roots[1].exposure_path =
+            Some(workspace.join("shared").to_string_lossy().into_owned());
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claim, |_, _| Ok(proposal))
+            .await
+            .unwrap();
+        assert_eq!(
+            plan.roots[0].exposure_path,
+            workspace.join("git").to_string_lossy().into_owned()
+        );
+        assert_eq!(
+            plan.roots[0].managed_checkout_path.as_deref(),
+            Some(original_checkout.as_str())
+        );
+        assert!(!std::path::Path::new(&original_checkout).starts_with(&workspace));
+
+        sqlx::query("DROP TRIGGER project_workspace_plan_root_no_update")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "UPDATE project_workspace_plan_roots
+             SET exposure_path = ?2, managed_checkout_path = ?2
+             WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .bind(&checkout)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query(
+            "UPDATE product_creation_resource_reservations SET resource_identity = ?2
+             WHERE request_id = ?1 AND status != 'released'",
+        )
+        .bind(request)
+        .bind(&checkout)
+        .execute(db.pool())
+        .await
+        .unwrap();
+        let persisted_equality: (String, Option<String>) = sqlx::query_as(
+            "SELECT exposure_path, managed_checkout_path FROM project_workspace_plan_roots WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        let reserved_destination: String = sqlx::query_scalar(
+            "SELECT resource_identity FROM product_creation_resource_reservations
+             WHERE request_id = ?1 AND status != 'released'",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            persisted_equality,
+            (checkout.clone(), Some(checkout.clone()))
+        );
+        assert_eq!(reserved_destination, checkout);
+        assert!(matches!(
+            db.load_or_create_project_workspace_plan(request, &claim, |_, _| {
+                panic!("persisted plans must be validated before proposing new effects")
+            })
+            .await,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM project_workspace_plans WHERE request_id = ?1",
+            )
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            1
+        );
+        assert_eq!(
+            sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM project_workspace_plan_roots WHERE request_id = ?1",
+            )
+            .bind(request)
+            .fetch_one(db.pool())
+            .await
+            .unwrap(),
+            2
+        );
+        let retained_reservation: Option<String> = sqlx::query_scalar(
+            "SELECT ownership_token FROM product_creation_resource_reservations WHERE request_id = ?1 AND status != 'released'",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            retained_reservation,
+            reservation.reservation.ownership_token
+        );
+        assert_eq!(std::fs::read(&sentinel).unwrap(), b"preserve occupant");
     }
 
     #[tokio::test]
@@ -5929,18 +6173,15 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert_eq!(plan.request_id, request);
-        assert_eq!(
-            plan.owned_workspace_path.as_deref(),
-            Some("/spaces/request")
-        );
+        assert_eq!(plan.owned_workspace_path.as_deref(), Some("/workspace"));
         assert_eq!(plan.roots[0].ordinal, 0);
-        assert_eq!(plan.roots[0].exposure_path, "/spaces/request/git");
+        assert_eq!(plan.roots[0].exposure_path, "/workspace/git");
         assert_eq!(
             plan.roots[0].managed_checkout_path.as_deref(),
             Some(legacy_path)
         );
         assert_eq!(plan.roots[1].ordinal, 1);
-        assert_eq!(plan.roots[1].exposure_path, "/spaces/request/shared");
+        assert_eq!(plan.roots[1].exposure_path, "/workspace/shared");
         assert_eq!(plan.roots[1].managed_checkout_path, None);
         assert_eq!(
             sqlx::query_scalar::<_, i64>(
@@ -10159,6 +10400,158 @@ mod product_creation_tests {
             )
             .await
             .unwrap());
+    }
+
+    #[tokio::test]
+    async fn project_composition_cleanup_refuses_stage_with_unreceipted_admission() {
+        use crate::project_root_capture::DirectoryIdentity;
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let request = "composition-cleanup-pending-link";
+        let claim = accept_plan_fixture(
+            &db,
+            request,
+            &[GitCheckout, Directory],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let plan =
+            db.load_or_create_project_workspace_plan(request, &claim, |_, _| {
+                Ok(mixed_plan_proposal())
+            })
+            .await
+            .unwrap();
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        let parent = DirectoryIdentity {
+            device: "parent-device".into(),
+            file: "parent-file".into(),
+            birth: "parent-birth".into(),
+        };
+        let authority = db
+            .establish_project_composition_authority(
+                request,
+                &job.product_conversation_id,
+                &claim,
+                &plan,
+                "composition-owner",
+                &parent,
+            )
+            .await
+            .unwrap();
+        let stage = DirectoryIdentity {
+            device: "stage-device".into(),
+            file: "stage-file".into(),
+            birth: "stage-birth".into(),
+        };
+        db.claim_project_composition_stage(request, &claim, &authority, &stage)
+            .await
+            .unwrap();
+        let workspace = std::path::Path::new(
+            plan.owned_workspace_path
+                .as_deref()
+                .expect("composition plan has an owned workspace"),
+        );
+        let exposure = std::path::Path::new(&plan.roots[0].exposure_path);
+        let relative = exposure
+            .strip_prefix(workspace)
+            .expect("planned exposure is under the owned workspace");
+        let mut components = relative.components();
+        let std::path::Component::Normal(entry) = components
+            .next()
+            .expect("planned exposure has a direct child entry")
+        else {
+            panic!("planned exposure has a normal direct child entry");
+        };
+        assert!(
+            components.next().is_none(),
+            "planned exposure is a direct child"
+        );
+        let entry = entry.to_str().expect("planned entry is valid UTF-8");
+        db.admit_project_composition_link_creation(
+            request,
+            &claim,
+            &authority,
+            &stage,
+            &[],
+            0,
+            entry,
+            plan.roots[0]
+                .managed_checkout_path
+                .as_deref()
+                .expect("managed root has a checkout target"),
+        )
+        .await
+        .unwrap();
+        let authorization: (String, i64) = sqlx::query_as(
+            "SELECT authorization_token, consumed
+             FROM project_workspace_composition_link_authorizations
+             WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+
+        let cancelled_at = now + chrono::Duration::seconds(1);
+        assert!(db
+            .cancel_product_creation(request, cancelled_at)
+            .await
+            .unwrap());
+        db.test_set_product_creation_now(now + chrono::Duration::seconds(2));
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cleanup-pending-link",
+                "cleanup-token-pending-link",
+                now + chrono::Duration::seconds(2),
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        assert!(!db
+            .authorize_project_composition_cleanup(&cleanup, &authority, &stage)
+            .await
+            .unwrap());
+        assert!(matches!(
+            db.project_composition_cleanup_state(&cleanup).await.unwrap(),
+            crate::ProjectCompositionCleanupLookup::Authority(state)
+                if state.authority == authority
+                    && state.stage_identity.as_ref() == Some(&stage)
+                    && !state.cleanup_intent
+                    && !state.cleanup_completed
+        ));
+        let persisted: (String, String, String, i64, i64) = sqlx::query_as(
+            "SELECT stage_device, stage_file, stage_birth, cleanup_intent, cleanup_completed
+             FROM project_workspace_composition_stage_claims WHERE request_id = ?1",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(persisted, (stage.device, stage.file, stage.birth, 0, 0));
+        let after: (String, i64) = sqlx::query_as(
+            "SELECT authorization_token, consumed
+             FROM project_workspace_composition_link_authorizations
+             WHERE request_id = ?1 AND ordinal = 0",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(after, authorization);
+        let receipts: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_workspace_composition_link_receipts WHERE request_id = ?1",
+        )
+        .bind(request)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(receipts, 0);
     }
 
     #[tokio::test]

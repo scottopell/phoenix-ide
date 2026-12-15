@@ -2,13 +2,16 @@ use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use fs2::FileExt;
 use sha2::Digest as _;
 
 use crate::db::project_root_capture::DirectoryIdentity;
-use crate::db::ProjectCompositionAuthority;
+use crate::db::{
+    ProjectCompositionAuthority, ProjectCompositionLinkObjectIdentity,
+    ProjectCompositionLinkReceipt,
+};
 
 #[derive(Debug)]
 pub(super) enum CompositionCleanupError {
@@ -127,6 +130,493 @@ fn open_child_directory(parent: &File, name: &CString) -> Result<File, String> {
         Err("directory-relative composition is unavailable".into())
     }
 }
+const MAX_COMPOSITION_LINKS: usize = 4096;
+const MAX_COMPOSITION_LINK_TEXT: usize = 16 * 1024;
+
+fn validate_link_component(entry: &str) -> Result<CString, String> {
+    if entry.is_empty()
+        || entry.len() > MAX_COMPOSITION_LINK_TEXT
+        || entry == "."
+        || entry == ".."
+        || entry.contains('/')
+        || entry.contains('\\')
+    {
+        return Err("composition link entry is not a bounded single component".into());
+    }
+    CString::new(entry).map_err(|_| "composition link entry contains NUL".into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn link_identity_at(
+    parent: &File,
+    name: &CString,
+) -> Result<ProjectCompositionLinkObjectIdentity, String> {
+    #[cfg(target_os = "linux")]
+    {
+        let mut metadata = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        // SAFETY: metadata is writable, name is NUL terminated, and the descriptor is retained.
+        let result = unsafe {
+            libc::statx(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+                libc::STATX_INO | libc::STATX_BTIME,
+                metadata.as_mut_ptr(),
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: statx succeeded and initialized the structure.
+        let metadata = unsafe { metadata.assume_init() };
+        if metadata.stx_mask & libc::STATX_BTIME == 0 {
+            return Err("composition link birth identity is unavailable".into());
+        }
+        if metadata.stx_mode & libc::S_IFMT != libc::S_IFLNK {
+            return Err("composition entry is not a symbolic link".into());
+        }
+        Ok(ProjectCompositionLinkObjectIdentity {
+            device: format!("{}:{}", metadata.stx_dev_major, metadata.stx_dev_minor),
+            file: metadata.stx_ino.to_string(),
+            birth: format!(
+                "{}:{:09}",
+                metadata.stx_btime.tv_sec, metadata.stx_btime.tv_nsec
+            ),
+        })
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut metadata = std::mem::MaybeUninit::<libc::stat>::zeroed();
+        // SAFETY: metadata is writable and fstatat does not follow the final symlink.
+        let result = unsafe {
+            libc::fstatat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                metadata.as_mut_ptr(),
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if result != 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: fstatat succeeded and initialized the structure.
+        let metadata = unsafe { metadata.assume_init() };
+        if metadata.st_mode & libc::S_IFMT != libc::S_IFLNK {
+            return Err("composition entry is not a symbolic link".into());
+        }
+        Ok(ProjectCompositionLinkObjectIdentity {
+            device: metadata.st_dev.to_string(),
+            file: metadata.st_ino.to_string(),
+            birth: format!(
+                "{}:{:09}",
+                metadata.st_birthtime, metadata.st_birthtime_nsec
+            ),
+        })
+    }
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn link_identity_at(
+    _parent: &File,
+    _name: &CString,
+) -> Result<ProjectCompositionLinkObjectIdentity, String> {
+    Err("directory-relative composition link identity is unavailable".into())
+}
+
+fn read_link_at(parent: &File, name: &CString) -> Result<Vec<u8>, String> {
+    #[cfg(unix)]
+    {
+        let mut buffer = vec![0u8; MAX_COMPOSITION_LINK_TEXT + 1];
+        // SAFETY: buffer is writable and name is a single NUL-terminated component.
+        let size = unsafe {
+            libc::readlinkat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+            )
+        };
+        if size < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let size = usize::try_from(size).map_err(|error| error.to_string())?;
+        if size > MAX_COMPOSITION_LINK_TEXT {
+            return Err("composition link target exceeds the supported bound".into());
+        }
+        buffer.truncate(size);
+        Ok(buffer)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, name);
+        Err("directory-relative composition links are unavailable".into())
+    }
+}
+
+fn enumerate_link_names(directory: &File) -> Result<Vec<Vec<u8>>, String> {
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    {
+        let dot = CString::new(".").expect("static directory component");
+        let duplicate = unsafe {
+            libc::openat(
+                directory.as_raw_fd(),
+                dot.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if duplicate < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let stream = unsafe { libc::fdopendir(duplicate) };
+        if stream.is_null() {
+            unsafe { libc::close(duplicate) };
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        let stream = DirectoryStream(stream);
+        let mut names = Vec::new();
+        loop {
+            unsafe { clear_readdir_errno() };
+            let entry = unsafe { libc::readdir(stream.0) };
+            if entry.is_null() {
+                let error = std::io::Error::last_os_error();
+                if error.raw_os_error().unwrap_or_default() != 0 {
+                    return Err(error.to_string());
+                }
+                break;
+            }
+            let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) }.to_bytes();
+            if name != b"." && name != b".." {
+                names.push(name.to_vec());
+                if names.len() > MAX_COMPOSITION_LINKS + 1 {
+                    return Err("composition stage exceeds the supported link count".into());
+                }
+            }
+        }
+        drop(stream);
+        Ok(names)
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        let _ = directory;
+        Err("directory-relative composition link inventory is unavailable".into())
+    }
+}
+
+fn validate_link_receipts_in_directory(
+    directory: &File,
+    stage_identity: &DirectoryIdentity,
+    receipts: &[ProjectCompositionLinkReceipt],
+) -> Result<(), String> {
+    if identity_of_directory(directory)? != *stage_identity {
+        return Err("composition stage identity changed during link inventory".into());
+    }
+    let mut expected = std::collections::BTreeMap::new();
+    for (ordinal, receipt) in receipts.iter().enumerate() {
+        if receipt.ordinal != i64::try_from(ordinal).map_err(|error| error.to_string())? {
+            return Err("composition link receipts are not a contiguous ordinal prefix".into());
+        }
+        let name = validate_link_component(&receipt.entry_path)?;
+        if receipt.target_path.is_empty() || receipt.target_path.len() > MAX_COMPOSITION_LINK_TEXT {
+            return Err("composition link target is absent or exceeds the supported bound".into());
+        }
+        if expected
+            .insert(receipt.entry_path.as_bytes().to_vec(), receipt)
+            .is_some()
+        {
+            return Err("composition link receipts contain duplicate entries".into());
+        }
+        let identity = link_identity_at(directory, &name)?;
+        if identity != receipt.link_identity
+            || read_link_at(directory, &name)? != receipt.target_path.as_bytes()
+        {
+            return Err("composition link does not match its durable receipt".into());
+        }
+        if link_identity_at(directory, &name)? != receipt.link_identity {
+            return Err("composition link was replaced during receipt verification".into());
+        }
+    }
+    let names = enumerate_link_names(directory)?;
+    let links: Vec<_> = names
+        .iter()
+        .filter(|name| name.as_slice() != b".phoenix-owner")
+        .collect();
+    if links.len() != expected.len() || links.iter().any(|name| !expected.contains_key(*name)) {
+        return Err(
+            "composition stage link inventory contains absent receipts or extra entries".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) fn validate_project_composition_link_inventory(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+    stage_identity: &DirectoryIdentity,
+    receipts: &[ProjectCompositionLinkReceipt],
+) -> Result<(), String> {
+    if receipts.is_empty() || receipts.len() > MAX_COMPOSITION_LINKS {
+        return Err("composition link receipts are absent or exceed the supported bound".into());
+    }
+    let (_, destination) = stage_path(authority, parent).map_err(|error| error.to_string())?;
+    let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
+    if identity_of_directory(&parent_file)? != authority.parent_identity {
+        return Err("owned composition parent physical identity changed".into());
+    }
+    let destination_name = CString::new(destination.as_str()).map_err(|error| error.to_string())?;
+    let directory = open_child_directory(&parent_file, &destination_name)?;
+    if identity_of_directory(&directory)? != *stage_identity {
+        return Err("composition destination identity changed during link inventory".into());
+    }
+    verify_owner_marker_fd(&directory, authority, false).map_err(|error| error.to_string())?;
+    let mut expected = std::collections::BTreeMap::new();
+    for (ordinal, receipt) in receipts.iter().enumerate() {
+        if receipt.ordinal != i64::try_from(ordinal).map_err(|error| error.to_string())? {
+            return Err("composition link receipts are not a contiguous ordinal prefix".into());
+        }
+        let name = validate_link_component(&receipt.entry_path)?;
+        if receipt.target_path.is_empty() || receipt.target_path.len() > MAX_COMPOSITION_LINK_TEXT {
+            return Err("composition link target is absent or exceeds the supported bound".into());
+        }
+        if expected
+            .insert(receipt.entry_path.as_bytes().to_vec(), receipt)
+            .is_some()
+        {
+            return Err("composition link receipts contain duplicate entries".into());
+        }
+        let identity = link_identity_at(&directory, &name)?;
+        if identity != receipt.link_identity
+            || read_link_at(&directory, &name)? != receipt.target_path.as_bytes()
+        {
+            return Err("composition link does not match its durable receipt".into());
+        }
+        if link_identity_at(&directory, &name)? != receipt.link_identity {
+            return Err("composition link was replaced during receipt verification".into());
+        }
+    }
+    let names = enumerate_link_names(&directory)?;
+    let links: Vec<_> = names
+        .iter()
+        .filter(|name| name.as_slice() != b".phoenix-owner")
+        .collect();
+    if links.len() != expected.len() || links.iter().any(|name| !expected.contains_key(*name)) {
+        return Err(
+            "composition stage link inventory contains absent receipts or extra entries".into(),
+        );
+    }
+    Ok(())
+}
+
+pub(super) struct WorkspaceEffectLock {
+    _file: File,
+    authority: ProjectCompositionAuthority,
+}
+
+impl WorkspaceEffectLock {
+    fn matches(&self, authority: &ProjectCompositionAuthority) -> bool {
+        self.authority == *authority
+    }
+}
+
+mod link_creation_permit_private {
+    pub trait Sealed {}
+
+    impl Sealed for crate::db::ProjectCompositionLinkPermit {}
+    #[cfg(test)]
+    impl Sealed for () {}
+}
+
+pub(super) trait LinkCreationPermit: link_creation_permit_private::Sealed {}
+impl LinkCreationPermit for crate::db::ProjectCompositionLinkPermit {}
+#[cfg(test)]
+impl LinkCreationPermit for () {}
+
+pub(super) fn create_project_composition_links<P: LinkCreationPermit>(
+    authority: &ProjectCompositionAuthority,
+    lock: &WorkspaceEffectLock,
+    parent: &Path,
+    stage_identity: &DirectoryIdentity,
+    entries: &[(String, String)],
+    existing_receipts: &[ProjectCompositionLinkReceipt],
+    authorize: impl FnMut(usize) -> Result<P, String>,
+    record: impl FnMut(P, &ProjectCompositionLinkReceipt) -> Result<(), String>,
+) -> Result<Vec<ProjectCompositionLinkReceipt>, String> {
+    if !lock.matches(authority) {
+        return Err("workspace effect lock does not match composition authority".into());
+    }
+    create_project_composition_links_inner(
+        authority,
+        parent,
+        stage_identity,
+        entries,
+        existing_receipts,
+        authorize,
+        record,
+    )
+}
+
+#[cfg(test)]
+pub(super) fn create_project_composition_links_without_lock<P: LinkCreationPermit>(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+    stage_identity: &DirectoryIdentity,
+    entries: &[(String, String)],
+    existing_receipts: &[ProjectCompositionLinkReceipt],
+    authorize: impl FnMut(usize) -> Result<P, String>,
+    record: impl FnMut(P, &ProjectCompositionLinkReceipt) -> Result<(), String>,
+) -> Result<Vec<ProjectCompositionLinkReceipt>, String> {
+    create_project_composition_links_inner(
+        authority,
+        parent,
+        stage_identity,
+        entries,
+        existing_receipts,
+        authorize,
+        record,
+    )
+}
+
+fn create_project_composition_links_inner<P: LinkCreationPermit>(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+    stage_identity: &DirectoryIdentity,
+    entries: &[(String, String)],
+    existing_receipts: &[ProjectCompositionLinkReceipt],
+    mut authorize: impl FnMut(usize) -> Result<P, String>,
+    mut record: impl FnMut(P, &ProjectCompositionLinkReceipt) -> Result<(), String>,
+) -> Result<Vec<ProjectCompositionLinkReceipt>, String> {
+    if entries.is_empty() || entries.len() > MAX_COMPOSITION_LINKS {
+        return Err("composition links are absent or exceed the supported bound".into());
+    }
+    let (stage, _) = stage_path(authority, parent).map_err(|error| error.to_string())?;
+    let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
+    if identity_of_directory(&parent_file)? != authority.parent_identity {
+        return Err("owned composition parent physical identity changed".into());
+    }
+    let stage_name = CString::new(
+        stage
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid stage name")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let destination_name = CString::new(
+        Path::new(&authority.workspace_path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid destination name")?,
+    )
+    .map_err(|error| error.to_string())?;
+    if let Some(destination) =
+        open_optional_child(&parent_file, &destination_name).map_err(|error| error.to_string())?
+    {
+        if open_optional_child(&parent_file, &stage_name)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("composition destination and stage both exist".into());
+        }
+        if identity_of_directory(&destination)? != *stage_identity {
+            return Err(
+                "installed composition destination does not match the persisted stage identity"
+                    .into(),
+            );
+        }
+        verify_owner_marker_fd(&destination, authority, false)
+            .map_err(|error| error.to_string())?;
+        validate_link_receipts_in_directory(&destination, stage_identity, existing_receipts)?;
+        if existing_receipts.len() != entries.len()
+            || existing_receipts.iter().zip(entries).enumerate().any(
+                |(ordinal, (receipt, (entry, target)))| {
+                    i64::try_from(ordinal).ok() != Some(receipt.ordinal)
+                        || receipt.entry_path != *entry
+                        || receipt.target_path != *target
+                },
+            )
+        {
+            return Err(
+                "installed composition destination lacks the complete planned receipt inventory"
+                    .into(),
+            );
+        }
+        return Ok(existing_receipts.to_vec());
+    }
+    let directory = open_child_directory(&parent_file, &stage_name)?;
+    if identity_of_directory(&directory)? != *stage_identity {
+        return Err("composition stage identity changed before link creation".into());
+    }
+    verify_owner_marker_fd(&directory, authority, false).map_err(|error| error.to_string())?;
+    validate_link_receipts_in_directory(&directory, stage_identity, existing_receipts)?;
+    if existing_receipts.len() > entries.len() {
+        return Err("composition stage has more receipts than planned links".into());
+    }
+    if existing_receipts.iter().zip(entries).enumerate().any(
+        |(ordinal, (receipt, (entry, target)))| {
+            i64::try_from(ordinal).ok() != Some(receipt.ordinal)
+                || receipt.entry_path.as_str() != entry.as_str()
+                || receipt.target_path.as_str() != target.as_str()
+        },
+    ) {
+        return Err("persisted composition receipts do not match the exact planned prefix".into());
+    }
+    let mut unique = std::collections::BTreeSet::new();
+    for (entry, target) in entries {
+        validate_link_component(entry)?;
+        if target.is_empty()
+            || target.len() > MAX_COMPOSITION_LINK_TEXT
+            || target.as_bytes().contains(&0)
+        {
+            return Err("composition link target is absent or exceeds the supported bound".into());
+        }
+        if !unique.insert(entry.as_bytes().to_vec()) {
+            return Err("composition link entries contain duplicates".into());
+        }
+    }
+    let mut receipts = existing_receipts.to_vec();
+    for (ordinal, (entry, target)) in entries.iter().enumerate().skip(existing_receipts.len()) {
+        let name = validate_link_component(entry)?;
+        if target.is_empty()
+            || target.len() > MAX_COMPOSITION_LINK_TEXT
+            || target.as_bytes().contains(&0)
+        {
+            return Err("composition link target is absent or exceeds the supported bound".into());
+        }
+        let permit = authorize(ordinal)?;
+        if identity_of_directory(&directory)? != *stage_identity
+            || parent_identity(parent)? != authority.parent_identity
+        {
+            return Err("composition parent or stage changed during link authorization".into());
+        }
+        #[cfg(unix)]
+        {
+            let target_c = CString::new(target.as_bytes()).map_err(|error| error.to_string())?;
+            let result =
+                unsafe { libc::symlinkat(target_c.as_ptr(), directory.as_raw_fd(), name.as_ptr()) };
+            if result != 0 {
+                return Err(std::io::Error::last_os_error().to_string());
+            }
+        }
+        #[cfg(not(unix))]
+        return Err("directory-relative composition links are unavailable".into());
+        let receipt = ProjectCompositionLinkReceipt {
+            ordinal: i64::try_from(ordinal).map_err(|error| error.to_string())?,
+            entry_path: entry.clone(),
+            target_path: target.clone(),
+            link_identity: link_identity_at(&directory, &name)?,
+        };
+        if read_link_at(&directory, &name)? != target.as_bytes()
+            || link_identity_at(&directory, &name)? != receipt.link_identity
+        {
+            return Err("composition link changed during creation".into());
+        }
+        directory.sync_all().map_err(|error| error.to_string())?;
+        if link_identity_at(&directory, &name)? != receipt.link_identity {
+            return Err("composition link was replaced before its receipt was recorded".into());
+        }
+        record(permit, &receipt)?;
+        receipts.push(receipt);
+    }
+    Ok(receipts)
+}
 
 fn workspace_lock_path(parent: &Path, destination: &Path) -> PathBuf {
     let mut hash = sha2::Sha256::new();
@@ -213,6 +703,38 @@ pub(super) fn acquire_workspace_lock_for_cleanup_with_contention_hook(
         destination,
         on_contention,
     )
+}
+
+pub(super) fn acquire_workspace_effect_lock(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+) -> Result<WorkspaceEffectLock, CompositionCleanupError> {
+    let file = acquire_workspace_lock_for_identity(
+        &authority.parent_identity,
+        parent,
+        Path::new(&authority.workspace_path),
+    )?;
+    Ok(WorkspaceEffectLock {
+        _file: file,
+        authority: authority.clone(),
+    })
+}
+
+pub(super) fn acquire_workspace_effect_lock_with_contention_hook(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+    on_contention: impl FnOnce(),
+) -> Result<WorkspaceEffectLock, CompositionCleanupError> {
+    let file = acquire_workspace_lock_with_contention_hook_for_identity(
+        &authority.parent_identity,
+        parent,
+        Path::new(&authority.workspace_path),
+        on_contention,
+    )?;
+    Ok(WorkspaceEffectLock {
+        _file: file,
+        authority: authority.clone(),
+    })
 }
 
 pub(super) fn acquire_workspace_lock_for_identity(
@@ -415,11 +937,30 @@ pub(super) fn prepare_stage(
     }
 }
 
+#[cfg(test)]
 pub(super) fn install(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
     persisted_stage_identity: &DirectoryIdentity,
     authorize: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    install_with_receipts(
+        authority,
+        parent,
+        persisted_stage_identity,
+        &[],
+        authorize,
+        || Ok(()),
+    )
+}
+
+pub(super) fn install_with_receipts(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+    persisted_stage_identity: &DirectoryIdentity,
+    receipts: &[ProjectCompositionLinkReceipt],
+    authorize: impl FnOnce() -> Result<(), String>,
+    validate_installed: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let (stage, leaf) = stage_path(authority, parent).map_err(|error| error.to_string())?;
     let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
@@ -442,7 +983,7 @@ pub(super) fn install(
                 "composition destination identity does not match the persisted stage claim".into(),
             );
         }
-        verify_owned_directory_fd(&destination_file, authority, false)
+        verify_owner_marker_fd(&destination_file, authority, false)
             .map_err(|error| error.to_string())?;
         if open_optional_child(&parent_file, &source_name)
             .map_err(|error| error.to_string())?
@@ -450,17 +991,28 @@ pub(super) fn install(
         {
             return Err("composition destination and stage both exist".into());
         }
+        validate_link_receipts_in_directory(&destination_file, persisted_stage_identity, receipts)?;
         authorize()?;
         if parent_identity(parent)? != authority.parent_identity {
             return Err("owned composition parent pathname was replaced before install".into());
         }
+        let installed = open_child_directory(&parent_file, &destination_name)?;
+        if identity_of_directory(&installed)? != *persisted_stage_identity {
+            return Err(
+                "composition destination identity changed during install authorization".into(),
+            );
+        }
+        verify_owner_marker_fd(&installed, authority, false).map_err(|error| error.to_string())?;
+        validate_link_receipts_in_directory(&installed, persisted_stage_identity, receipts)?;
+        validate_installed()?;
         return Ok(());
     }
     let source_file = open_child_directory(&parent_file, &source_name)?;
     if identity_of_directory(&source_file)? != *persisted_stage_identity {
         return Err("composition stage identity changed before install".into());
     }
-    verify_owned_directory_fd(&source_file, authority, false).map_err(|error| error.to_string())?;
+    verify_owner_marker_fd(&source_file, authority, false).map_err(|error| error.to_string())?;
+    validate_link_receipts_in_directory(&source_file, persisted_stage_identity, receipts)?;
 
     authorize()?;
     if parent_identity(parent)? != authority.parent_identity {
@@ -470,8 +1022,13 @@ pub(super) fn install(
     if identity_of_directory(&source_after_authorization)? != *persisted_stage_identity {
         return Err("composition stage identity changed during install authorization".into());
     }
-    verify_owned_directory_fd(&source_after_authorization, authority, false)
+    verify_owner_marker_fd(&source_after_authorization, authority, false)
         .map_err(|error| error.to_string())?;
+    validate_link_receipts_in_directory(
+        &source_after_authorization,
+        persisted_stage_identity,
+        receipts,
+    )?;
     // SAFETY: both descriptors are the retained verified parent directory; names contain no NUL.
     let result = unsafe {
         super::exclusive_rename::renameat_exclusive(
@@ -489,7 +1046,9 @@ pub(super) fn install(
     if identity_of_directory(&moved)? != *persisted_stage_identity {
         return Err("composition destination identity changed after rename".into());
     }
-    verify_owned_directory_fd(&moved, authority, false).map_err(|error| error.to_string())?;
+    verify_owner_marker_fd(&moved, authority, false).map_err(|error| error.to_string())?;
+    validate_link_receipts_in_directory(&moved, persisted_stage_identity, receipts)?;
+    validate_installed()?;
     Ok(())
 }
 
@@ -546,25 +1105,14 @@ impl Drop for DirectoryStream {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[allow(
-    clippy::too_many_lines,
-    reason = "Descriptor-relative validation keeps marker and directory ownership checks atomic"
-)]
-fn verify_owned_directory_fd(
+fn verify_owner_marker_fd(
     directory: &File,
     authority: &ProjectCompositionAuthority,
     marker_may_be_missing: bool,
 ) -> Result<bool, CompositionCleanupError> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
-    if directory
-        .metadata()
-        .map_err(CompositionCleanupError::from)?
-        .permissions()
-        .mode()
-        & 0o077
-        != 0
-    {
+    if directory.metadata()?.permissions().mode() & 0o077 != 0 {
         return Err(CompositionCleanupError::conflict(
             "composition cleanup target permissions are not private",
         ));
@@ -577,48 +1125,59 @@ fn verify_owned_directory_fd(
             libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
-    let marker_present = if marker_fd < 0 {
+    if marker_fd < 0 {
         let error = std::io::Error::last_os_error();
         if error.kind() == std::io::ErrorKind::NotFound {
             if marker_may_be_missing {
-                false
-            } else {
-                return Err(CompositionCleanupError::conflict(
-                    "composition owner marker is missing before durable cleanup intent",
-                ));
+                return Ok(false);
             }
-        } else {
-            return Err(error.into());
-        }
-    } else {
-        // SAFETY: openat returned a newly-owned file descriptor.
-        let marker_file = unsafe { File::from_raw_fd(marker_fd) };
-        let metadata = marker_file
-            .metadata()
-            .map_err(CompositionCleanupError::from)?;
-        if !metadata.is_file() {
             return Err(CompositionCleanupError::conflict(
-                "composition owner marker is not a regular file",
+                "composition owner marker is missing before durable cleanup intent",
             ));
         }
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err(CompositionCleanupError::conflict(
-                "composition owner marker permissions are not private",
-            ));
-        }
-        let expected = marker(authority);
-        let mut actual = Vec::with_capacity(expected.len());
-        marker_file
-            .take(expected.len() as u64 + 1)
-            .read_to_end(&mut actual)
-            .map_err(CompositionCleanupError::from)?;
-        if actual != expected.as_bytes() {
-            return Err(CompositionCleanupError::conflict(
-                "composition owner marker does not match persisted authority",
-            ));
-        }
-        true
-    };
+        return Err(error.into());
+    }
+    // SAFETY: openat returned a newly-owned file descriptor.
+    let marker_file = unsafe { File::from_raw_fd(marker_fd) };
+    let metadata = marker_file.metadata()?;
+    if !metadata.is_file() || metadata.permissions().mode() & 0o077 != 0 {
+        return Err(CompositionCleanupError::conflict(
+            "composition owner marker is not a private regular file",
+        ));
+    }
+    let expected = marker(authority);
+    let mut actual = Vec::with_capacity(expected.len());
+    marker_file
+        .take(expected.len() as u64 + 1)
+        .read_to_end(&mut actual)?;
+    if actual != expected.as_bytes() {
+        return Err(CompositionCleanupError::conflict(
+            "composition owner marker does not match persisted authority",
+        ));
+    }
+    Ok(true)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn verify_owner_marker_fd(
+    _directory: &File,
+    _authority: &ProjectCompositionAuthority,
+    _marker_may_be_missing: bool,
+) -> Result<bool, CompositionCleanupError> {
+    Err("directory-relative composition cleanup is unavailable".into())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Descriptor-relative validation keeps marker and directory ownership checks atomic"
+)]
+fn verify_owned_directory_fd(
+    directory: &File,
+    authority: &ProjectCompositionAuthority,
+    marker_may_be_missing: bool,
+) -> Result<bool, CompositionCleanupError> {
+    let marker_present = verify_owner_marker_fd(directory, authority, marker_may_be_missing)?;
 
     let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
     if duplicate < 0 {
@@ -887,6 +1446,212 @@ mod tests {
         (temp, authority)
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn link_creation_rejects_a_workspace_effect_lock_for_another_authority() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let stage_identity = prepare_stage(&authority, &parent).unwrap();
+        let lock = acquire_workspace_effect_lock(&authority, &parent).unwrap();
+        let mut other_authority = authority.clone();
+        other_authority.plan_fingerprint = "b".repeat(64);
+
+        let result = create_project_composition_links(
+            &other_authority,
+            &lock,
+            &parent,
+            &stage_identity,
+            &[("root-0".into(), "../sources/one".into())],
+            &[],
+            |_| Ok(()),
+            |_, _| Ok(()),
+        );
+
+        assert!(result
+            .unwrap_err()
+            .contains("does not match composition authority"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_creation_replays_only_the_exact_durable_receipt_prefix() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let stage_identity = prepare_stage(&authority, &parent).unwrap();
+        let entries = vec![
+            ("root-0".into(), "../sources/one".into()),
+            ("root-1".into(), "../sources/two".into()),
+        ];
+        let mut durable = Vec::new();
+        let interrupted = create_project_composition_links_without_lock(
+            &authority,
+            &parent,
+            &stage_identity,
+            &entries,
+            &[],
+            |ordinal| {
+                if ordinal == 1 {
+                    Err("simulated interruption after durable prefix".into())
+                } else {
+                    Ok(())
+                }
+            },
+            |_, receipt| {
+                durable.push(receipt.clone());
+                Ok(())
+            },
+        );
+        assert!(interrupted.is_err());
+        assert_eq!(durable.len(), 1);
+        let persisted_prefix = durable.clone();
+        let replayed = create_project_composition_links_without_lock(
+            &authority,
+            &parent,
+            &stage_identity,
+            &entries,
+            &persisted_prefix,
+            |_| Ok(()),
+            |_, receipt| {
+                durable.push(receipt.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(replayed, durable);
+        assert_eq!(replayed.len(), entries.len());
+        install_with_receipts(
+            &authority,
+            &parent,
+            &stage_identity,
+            &replayed,
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+        validate_project_composition_link_inventory(
+            &authority,
+            &parent,
+            &stage_identity,
+            &replayed,
+        )
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn link_creation_records_durable_receipts_and_inventory_rejects_extra_entries() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let stage_identity = prepare_stage(&authority, &parent).unwrap();
+        let entries = vec![("root-0".into(), "../sources/one".into())];
+        let mut authorizations = Vec::new();
+        let mut recorded = Vec::new();
+        let receipts = create_project_composition_links_without_lock(
+            &authority,
+            &parent,
+            &stage_identity,
+            &entries,
+            &[],
+            |ordinal| {
+                authorizations.push(ordinal);
+                Ok(())
+            },
+            |_, receipt| {
+                recorded.push(receipt.clone());
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(authorizations, vec![0]);
+        assert_eq!(receipts, recorded);
+        install_with_receipts(
+            &authority,
+            &parent,
+            &stage_identity,
+            &receipts,
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+        validate_project_composition_link_inventory(
+            &authority,
+            &parent,
+            &stage_identity,
+            &receipts,
+        )
+        .unwrap();
+
+        let destination = Path::new(&authority.workspace_path);
+        std::os::unix::fs::symlink("../unexpected", destination.join("extra")).unwrap();
+        assert!(validate_project_composition_link_inventory(
+            &authority,
+            &parent,
+            &stage_identity,
+            &receipts,
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn installed_destination_replay_requires_matching_identity_and_complete_receipts() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let stage_identity = prepare_stage(&authority, &parent).unwrap();
+        let entries = vec![("root-0".into(), "../sources/one".into())];
+        let receipts = create_project_composition_links_without_lock(
+            &authority,
+            &parent,
+            &stage_identity,
+            &entries,
+            &[],
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .unwrap();
+        install_with_receipts(
+            &authority,
+            &parent,
+            &stage_identity,
+            &receipts,
+            || Ok(()),
+            || Ok(()),
+        )
+        .unwrap();
+
+        assert_eq!(
+            create_project_composition_links_without_lock(
+                &authority,
+                &parent,
+                &stage_identity,
+                &entries,
+                &receipts,
+                |_| panic!("installed replay must not authorize new links"),
+                |_, _| panic!("installed replay must not record new receipts"),
+            )
+            .unwrap(),
+            receipts
+        );
+        validate_project_composition_link_inventory(
+            &authority,
+            &parent,
+            &stage_identity,
+            &receipts,
+        )
+        .unwrap();
+        assert!(create_project_composition_links_without_lock(
+            &authority,
+            &parent,
+            &stage_identity,
+            &[("root-0".into(), "../sources/changed".into())],
+            &receipts,
+            |_| Ok(()),
+            |_, _| Ok(()),
+        )
+        .is_err());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn install_replay_rejects_simultaneous_stage_and_destination() {
         let (temp, authority) = setup();

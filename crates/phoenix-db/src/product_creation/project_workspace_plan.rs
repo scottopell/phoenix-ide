@@ -176,6 +176,12 @@ impl Database {
                    AND a.workspace_path = ?6 AND a.plan_fingerprint = ?7
                    AND a.ownership_token = ?8 AND a.parent_device = ?9
                    AND a.parent_file = ?10 AND a.parent_birth = ?11)
+               AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_link_receipts r
+                 WHERE r.request_id = ?1)
+               AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_link_authorizations x
+                 LEFT JOIN project_workspace_composition_link_receipts r
+                   ON r.request_id = x.request_id AND r.ordinal = x.ordinal
+                 WHERE x.request_id = ?1 AND r.request_id IS NULL)
                AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = ?1
                  AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?12
                  AND j.cleanup_worker_id = ?13 AND j.cleanup_token = ?14
@@ -248,6 +254,10 @@ impl Database {
                AND a.parent_file = ?7 AND a.parent_birth = ?8
                AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_stage_claims s
                  WHERE s.request_id = a.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_link_authorizations x
+                 LEFT JOIN project_workspace_composition_link_receipts r
+                   ON r.request_id = x.request_id AND r.ordinal = x.ordinal
+                 WHERE x.request_id = a.request_id AND r.request_id IS NULL)
                AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = ?1
                  AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?9
                  AND j.cleanup_worker_id = ?10 AND j.cleanup_token = ?11
@@ -277,6 +287,10 @@ impl Database {
                AND a.parent_device = ?6 AND a.parent_file = ?7 AND a.parent_birth = ?8
                AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_stage_claims s
                  WHERE s.request_id = n.request_id)
+               AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_link_authorizations x
+                 LEFT JOIN project_workspace_composition_link_receipts r
+                   ON r.request_id = x.request_id AND r.ordinal = x.ordinal
+                 WHERE x.request_id = n.request_id AND r.request_id IS NULL)
                AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?9
                AND j.cleanup_worker_id = ?10 AND j.cleanup_token = ?11
                AND j.cleanup_lease_until_unix_micros > ?12)",
@@ -589,6 +603,14 @@ impl Database {
                 "Project composition plan changed before install authorization",
             ));
         }
+        super::project_composition_link_receipts::require_complete_receipts_on(
+            &mut tx,
+            &plan,
+            &fingerprint,
+            stage_identity,
+            request_id,
+        )
+        .await?;
         let changed = sqlx::query(
             "UPDATE project_workspace_composition_stage_claims
              SET install_authorized = 1
@@ -999,6 +1021,7 @@ fn validate_plan<'a>(
         if let (Some(path), Some(checkout)) = (&root.managed_checkout_path, checkout) {
             validate_owned_path(checkout, capture)?;
             if checkouts.iter().any(|prior| overlaps(prior, checkout))
+                || (composed && checkout == exposure)
                 || (composed
                     && workspace.is_some_and(|workspace| overlaps(workspace, checkout))
                     && checkout != exposure)
@@ -1062,10 +1085,10 @@ fn overlaps(a: &Path, b: &Path) -> bool {
     a.starts_with(b) || b.starts_with(a)
 }
 
-fn invalid(message: &str) -> DbError {
+pub(super) fn invalid(message: &str) -> DbError {
     DbError::ProductCreationIntentInvalid(message.into())
 }
 
-fn serialization(error: &serde_json::Error) -> DbError {
+pub(super) fn serialization(error: &serde_json::Error) -> DbError {
     DbError::Serialization(format!("Project workspace plan: {error}"))
 }
