@@ -4658,8 +4658,15 @@ mod product_creation_delivery_replay_tests {
                     .await
                     .expect("test fixture independently bootstraps the owned composition parent");
             }
-            let (repository_dir, first) = initialized_product_repository();
+            let (repository_dir, repository_first) = initialized_product_repository();
             let temp = tempfile::tempdir().unwrap();
+            let first = if all_shared {
+                let path = temp.path().join("shared-first");
+                std::fs::create_dir(&path).unwrap();
+                path
+            } else {
+                repository_first
+            };
             let second = temp.path().join("shared");
             std::fs::create_dir(&second).unwrap();
             std::fs::write(second.join("keep"), b"shared original").unwrap();
