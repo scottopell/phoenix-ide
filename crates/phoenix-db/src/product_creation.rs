@@ -29,16 +29,22 @@ const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
 const PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS: i64 = 4;
 
+pub(crate) type ProjectManagedRetirementTargets = Vec<(i64, ProjectManagedRetirementTarget)>;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ProjectManagedRetirementLookup {
     Absent,
-    Complete(Vec<(i64, ProjectManagedRetirementTarget)>),
+    Complete(ProjectManagedRetirementTargets),
     Inconsistent,
 }
 
 struct FreshCreationPair<'a, 'db> {
+    #[cfg(any(test, feature = "test-support"))]
     tx: &'a mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    #[cfg(any(test, feature = "test-support"))]
     scope: WorkScopeId,
+    #[cfg(not(any(test, feature = "test-support")))]
+    _lifetime: std::marker::PhantomData<&'a mut sqlx::Transaction<'db, sqlx::Sqlite>>,
     product: ProductConversationId,
 }
 
@@ -57,8 +63,12 @@ async fn insert_fresh_creation_pair<'a, 'db>(
     Database::insert_work_scope_tx(tx, &scope, authority, environment, now).await?;
     insert_conversation_tx(tx, conversation).await?;
     Ok(FreshCreationPair {
+        #[cfg(any(test, feature = "test-support"))]
         tx,
+        #[cfg(any(test, feature = "test-support"))]
         scope,
+        #[cfg(not(any(test, feature = "test-support")))]
+        _lifetime: std::marker::PhantomData,
         product: conversation.product_conversation_id.clone(),
     })
 }
@@ -128,10 +138,12 @@ async fn bind_fresh_project_scope(
         .roots
         .iter()
         .enumerate()
-        .filter_map(|(ordinal, root)| {
-            matches!(root, ProjectRootIntent::ManagedGit { .. }).then_some(ordinal as i64)
+        .filter(|(_, root)| matches!(root, ProjectRootIntent::ManagedGit { .. }))
+        .map(|(ordinal, _)| {
+            i64::try_from(ordinal)
+                .map_err(|_| DbError::Serialization("too many managed Project roots".into()))
         })
-        .collect::<Vec<_>>();
+        .collect::<DbResult<Vec<_>>>()?;
     let expected_count = i64::try_from(expected_ordinals.len())
         .map_err(|_| DbError::Serialization("too many managed Project roots".into()))?;
     let bound_ordinals: Vec<i64> = sqlx::query_scalar(
@@ -170,6 +182,7 @@ pub struct ProjectCreationPublicationSnapshot {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+#[allow(clippy::too_many_lines)]
 async fn validate_project_publication_composition_snapshot(
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     request_id: &str,
@@ -211,11 +224,14 @@ async fn validate_project_publication_composition_snapshot(
         .map_err(|error| DbError::Serialization(error.to_string()))?;
     let fingerprint = {
         use sha2::Digest as _;
+        const HEX: &[u8; 16] = b"0123456789abcdef";
         let digest = sha2::Sha256::digest(encoded);
-        digest
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect::<String>()
+        let mut fingerprint = String::with_capacity(digest.len() * 2);
+        for byte in digest {
+            fingerprint.push(char::from(HEX[usize::from(byte >> 4)]));
+            fingerprint.push(char::from(HEX[usize::from(byte & 0x0f)]));
+        }
+        fingerprint
     };
     if authority.plan_fingerprint != fingerprint {
         return Err(DbError::ProductCreationIntentInvalid(
@@ -3378,6 +3394,7 @@ impl Database {
             .await
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn publish_product_creation_atomically_with_project_snapshot(
         &self,
         input: &ProductCreationPublishInput,
@@ -6975,7 +6992,7 @@ mod product_creation_tests {
                 .iter()
                 .map(|(ordinal, _)| *ordinal)
                 .collect::<Vec<_>>(),
-            vec![0, 2]
+            vec![0_i64, 2]
         );
         sqlx::query("DELETE FROM product_creation_project_realized_roots WHERE reservation_id = 'binding-request:project-root:2'").execute(db.pool()).await.unwrap();
         assert_eq!(

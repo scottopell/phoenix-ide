@@ -14,6 +14,7 @@ impl Drop for ForeignKeysGuard {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 pub(super) async fn run(pool: &SqlitePool, migration: &Migration) -> DbResult<()> {
     let mut guard = ForeignKeysGuard {
         connection: pool.acquire().await?,
