@@ -17376,6 +17376,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (210, "project_workspace_composition_authority"),
         (209, "project_workspace_plans"),
         (208, "product_creation_project_capture"),
         (207, "named_project_blueprints"),

@@ -630,6 +630,10 @@ async fn observe_complete_project_readiness(
     verify_complete_project_readiness(manager, claimed, &accepted_workspace, roots).await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "keeps claim authorization and filesystem lock lifecycle together"
+)]
 async fn realize_owned_project_composition(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
@@ -651,7 +655,7 @@ async fn realize_owned_project_composition(
     if workspace.roots.len() == 1 {
         return Ok(());
     }
-    if workspace.roots.len() < 1 {
+    if workspace.roots.is_empty() {
         return Err("Project composition requires at least one accepted root".into());
     }
     let Some(destination) = plan.owned_workspace_path.as_deref() else {
@@ -3505,6 +3509,88 @@ mod product_creation_delivery_replay_tests {
     use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole};
     use phoenix_llm::ModelRegistry;
 
+    async fn assert_private_composed_workspace(
+        db: &Database,
+        claimed: &crate::db::ClaimedProductCreationJob,
+        plan: &crate::db::ProjectWorkspacePlan,
+    ) {
+        let workspace = Path::new(plan.owned_workspace_path.as_deref().unwrap());
+        let metadata = std::fs::symlink_metadata(workspace).unwrap();
+        assert!(metadata.file_type().is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o700);
+        }
+        let identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(workspace).unwrap();
+        let parent = workspace.parent().unwrap();
+        let parent_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(parent).unwrap();
+        let authority = db
+            .establish_project_composition_authority(
+                &claimed.job.request_id,
+                &claimed.job.product_conversation_id,
+                &claimed.claim,
+                plan,
+                "assertion-only-token",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+        let stage_identity = db
+            .project_composition_stage_identity(&claimed.job.request_id, &claimed.claim, &authority)
+            .await
+            .unwrap()
+            .expect("installed workspace has a persisted stage identity");
+        assert_eq!(identity, stage_identity);
+        let marker = workspace.join(".phoenix-owner");
+        assert!(std::fs::symlink_metadata(&marker)
+            .unwrap()
+            .file_type()
+            .is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(&marker).unwrap(),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                authority.request_id,
+                authority.product_conversation_id,
+                authority.plan_fingerprint,
+                authority.ownership_token,
+            )
+        );
+        let entries = std::fs::read_dir(workspace)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(entries, [std::ffi::OsString::from(".phoenix-owner")]);
+        for root in &plan.roots {
+            let path = root
+                .exposure_path
+                .as_deref()
+                .expect("composed root has a planned exposure path");
+            let expected = workspace.join(format!("root-{}", root.ordinal));
+            assert_eq!(Path::new(path), expected);
+            assert!(matches!(
+                std::fs::symlink_metadata(path),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ));
+        }
+        assert!(plan.roots.iter().all(|root| {
+            root.managed_checkout_path.as_deref().is_none_or(|path| {
+                Path::new(path) != workspace && !Path::new(path).starts_with(workspace)
+            })
+        }));
+    }
+
     fn stale_delivery_conversation(
         conversation_id: &str,
         product_conversation_id: &phoenix_core::domain::close::ProductConversationId,
@@ -4741,7 +4827,7 @@ mod product_creation_delivery_replay_tests {
                 plan.roots[0].managed_checkout_path.as_deref(),
                 Some(reservation.reservation.resource_identity.as_str())
             );
-            assert!(!Path::new(plan.owned_workspace_path.as_deref().unwrap()).exists());
+            assert_private_composed_workspace(db, claimed, &plan).await;
         }
 
         #[allow(
@@ -4853,10 +4939,7 @@ mod product_creation_delivery_replay_tests {
                     .as_deref(),
                 Some(token)
             );
-            assert!(
-                !Path::new(replay.owned_workspace_path.as_deref().unwrap()).exists(),
-                "the first managed Git effect must not expose an unverified workspace"
-            );
+            assert_private_composed_workspace(db, &successor, &replay).await;
         }
 
         async fn verify_managed_root_ownership_and_replay(&self) {
@@ -5502,8 +5585,7 @@ mod product_creation_delivery_replay_tests {
         assert!(db
             .claimed_project_workspace(request, &claimed.claim)
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
         assert!(db
             .claim_product_creation(
                 request,
@@ -5515,6 +5597,9 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap()
             .is_none());
+        let cancelled_job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert!(cancelled_job.published_product_id.is_none());
+        assert!(cancelled_job.published_conversation_id.is_none());
 
         let takeover_request = "takeover-request";
         crate::conversation_actions::accept_project_creation(
@@ -5531,7 +5616,7 @@ mod product_creation_delivery_replay_tests {
                 "old-worker",
                 "old-token",
                 phoenix_time::utc_now(),
-                chrono::Duration::seconds(1),
+                chrono::Duration::minutes(5),
             )
             .await
             .unwrap()
@@ -5646,13 +5731,19 @@ mod product_creation_delivery_replay_tests {
         assert!(db
             .claimed_project_workspace(takeover_request, &old.claim)
             .await
-            .unwrap()
-            .is_none());
+            .is_err());
         assert!(db
             .claimed_project_workspace(takeover_request, &successor.claim)
             .await
             .unwrap()
             .is_some());
+        let takeover_job = db
+            .get_product_creation_job(takeover_request)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(takeover_job.published_product_id.is_none());
+        assert!(takeover_job.published_conversation_id.is_none());
     }
 
     #[tokio::test]

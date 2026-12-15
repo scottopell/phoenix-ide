@@ -18,6 +18,71 @@ pub(super) fn parent_identity(parent: &Path) -> Result<DirectoryIdentity, String
     DirectoryIdentity::observe(parent).map_err(|e| e.to_string())
 }
 
+fn open_parent_directory(parent: &Path) -> Result<File, String> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
+    }
+    let file = options.open(parent).map_err(|e| e.to_string())?;
+    if !file.metadata().map_err(|e| e.to_string())?.is_dir() {
+        return Err("owned composition parent is not a real directory".into());
+    }
+    Ok(file)
+}
+
+fn identity_of_directory(file: &File) -> Result<DirectoryIdentity, String> {
+    let metadata = file.metadata().map_err(|e| e.to_string())?;
+    if !metadata.is_dir() {
+        return Err("owned composition parent is not a real directory".into());
+    }
+    let birth = metadata
+        .created()
+        .map_err(|e| e.to_string())?
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|e| e.to_string())?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Ok(DirectoryIdentity {
+            device: metadata.dev().to_string(),
+            file: metadata.ino().to_string(),
+            birth: format!("{}:{:09}", birth.as_secs(), birth.subsec_nanos()),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = birth;
+        Err("owned composition parent identity is unavailable".into())
+    }
+}
+
+fn open_child_directory(parent: &File, name: &CString) -> Result<File, String> {
+    #[cfg(unix)]
+    {
+        use std::os::fd::FromRawFd;
+        let fd = unsafe {
+            libc::openat(
+                parent.as_raw_fd(),
+                name.as_ptr(),
+                libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().to_string());
+        }
+        // SAFETY: openat returned a newly-owned file descriptor.
+        Ok(unsafe { File::from_raw_fd(fd) })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (parent, name);
+        Err("directory-relative composition is unavailable".into())
+    }
+}
+
 pub(super) fn acquire_workspace_lock(parent: &Path, destination: &Path) -> Result<File, String> {
     let mut hash = sha2::Sha256::new();
     hash.update(destination.as_os_str().as_encoded_bytes());
@@ -212,7 +277,10 @@ pub(super) fn install(
     verify_owned_empty_directory(&stage, authority)?;
 
     authorize()?;
-    let parent_file = File::open(parent).map_err(|e| e.to_string())?;
+    let parent_file = open_parent_directory(parent)?;
+    if identity_of_directory(&parent_file)? != authority.parent_identity {
+        return Err("owned composition parent physical identity changed".into());
+    }
     let source = CString::new(
         stage
             .file_name()
@@ -221,7 +289,11 @@ pub(super) fn install(
     )
     .map_err(|e| e.to_string())?;
     let destination_name = CString::new(leaf.as_str()).map_err(|e| e.to_string())?;
-    // SAFETY: both descriptors refer to the validated parent; names contain no NUL.
+    let source_file = open_child_directory(&parent_file, &source)?;
+    if identity_of_directory(&source_file)? != *persisted_stage_identity {
+        return Err("composition stage identity changed before exclusive rename".into());
+    }
+    // SAFETY: both descriptors are the verified parent directory; names contain no NUL.
     let result = unsafe {
         super::exclusive_rename::renameat_exclusive(
             parent_file.as_raw_fd(),
@@ -278,6 +350,25 @@ mod tests {
             fs::read_to_string(dest.join("valuable")).unwrap(),
             "occupant"
         );
+    }
+
+    #[test]
+    fn parent_replacement_after_identity_check_fences_install() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let stage_identity = prepare_stage(&authority, &parent).unwrap();
+        let original_parent = temp.path().join("managed-original");
+        let result = install(&authority, &parent, &stage_identity, || {
+            fs::rename(&parent, &original_parent).map_err(|error| error.to_string())?;
+            fs::create_dir(&parent).map_err(|error| error.to_string())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(!Path::new(&authority.workspace_path).exists());
+        assert!(original_parent
+            .join(".product-workspace.stage-owner-token")
+            .is_dir());
+        assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
     }
 
     #[test]
