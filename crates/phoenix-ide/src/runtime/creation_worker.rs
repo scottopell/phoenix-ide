@@ -5624,10 +5624,11 @@ mod product_creation_delivery_replay_tests {
                 .unwrap();
             let blocked = db.get_product_creation_job(request).await.unwrap().unwrap();
             assert_eq!(blocked.status, "cleanup_ambiguous");
-            assert!(blocked
-                .last_error
-                .unwrap()
-                .contains("aggregate-aware recovery"));
+            let last_error = blocked.last_error.as_deref();
+            assert!(
+                last_error.is_some_and(|error| error.contains("aggregate-aware recovery")),
+                "expected aggregate-aware recovery diagnostic; actual last_error={last_error:?}"
+            );
             assert!(destination.exists());
             assert_eq!(
                 db.get_product_creation_resource_reservations(request)
@@ -7164,7 +7165,6 @@ mod product_creation_delivery_replay_tests {
             std::fs::read(second.join("keep")).unwrap(),
             b"shared original"
         );
-
         let deletion_time = phoenix_time::utc_now();
         assert!(db
             .request_product_creation_deletion(request, deletion_time)
@@ -7191,7 +7191,15 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
 
-        assert!(!destination.exists());
+        let cleanup_outcome = db.project_composition_cleanup_state(&cleanup).await.unwrap();
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert!(
+            !destination.exists(),
+            "expected deleted managed destination; destination_exists={}, cleanup_state={cleanup_outcome:?}, job_status={}, last_error={:?}",
+            destination.exists(),
+            job.status,
+            job.last_error
+        );
         assert_eq!(
             crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
             shared_identity

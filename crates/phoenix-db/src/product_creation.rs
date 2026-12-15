@@ -5980,6 +5980,8 @@ mod product_creation_tests {
             now,
         )
         .await;
+        let source = temp.path().join("source-repository");
+        std::fs::create_dir(&source).unwrap();
         let original_checkout = temp.path().join("original-checkout");
         std::fs::create_dir(&original_checkout).unwrap();
         let workspace = temp.path().join("workspace");
@@ -5996,7 +5998,7 @@ mod product_creation_tests {
             "UPDATE product_creation_project_roots SET resolved_path = ?2 WHERE request_id = ?1 AND ordinal = 0",
         )
         .bind(request)
-        .bind(&original_checkout)
+        .bind(source.to_string_lossy().as_ref())
         .execute(db.pool())
         .await
         .unwrap();
@@ -6010,7 +6012,7 @@ mod product_creation_tests {
                 request_id: request,
                 claim: &claim,
                 ordinal: 0,
-                repository: &original_checkout,
+                repository: source.to_string_lossy().as_ref(),
                 destination: &original_checkout,
                 oid: &oid,
                 expected_token: None,
@@ -6022,7 +6024,7 @@ mod product_creation_tests {
         proposal.composed_workspace_path = Some(workspace_string.clone());
         proposal.roots[0].exposure_path =
             Some(workspace.join("git").to_string_lossy().into_owned());
-        proposal.roots[0].managed_checkout_path = Some(checkout.clone());
+        proposal.roots[0].managed_checkout_path = Some(original_checkout.clone());
         proposal.roots[1].exposure_path =
             Some(workspace.join("shared").to_string_lossy().into_owned());
         let plan = db
