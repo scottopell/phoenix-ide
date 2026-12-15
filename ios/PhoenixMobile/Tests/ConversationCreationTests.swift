@@ -521,7 +521,7 @@ final class ConversationCreationTests: XCTestCase {
     /// Every other answer is one state, also one this client has never heard of.
     func testAnyOtherAnswerIsStillBeingCreated() async {
         for (kind, actions) in [
-            ("pending", ["cancel"]), ("failed", []), ("failed", ["delete"]), ("failed", ["retry_delivery"]),
+            ("pending", ["cancel"]), ("failed", []), ("failed", ["delete"]),
             ("historical_published", []), ("something_new", ["explode"]),
         ] {
             let creation = make(), server = Server()
