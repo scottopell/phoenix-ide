@@ -19,6 +19,8 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "list_user_questions"), .questionTool)
         XCTAssertEqual(ToolRenderer(toolName: "withdraw_user_question"), .questionTool)
         XCTAssertEqual(ToolRenderer(toolName: "answer_conversation_question"), .answerConversationQuestion)
+        XCTAssertEqual(ToolRenderer(toolName: "browser_navigate"), .browser)
+        XCTAssertEqual(ToolRenderer(toolName: "browser_snapshot"), .browser)
         XCTAssertEqual(ToolRenderer(toolName: "search"), .search)
         XCTAssertEqual(ToolRenderer(toolName: "keyword_search"), .keywordSearch)
         XCTAssertEqual(ToolRenderer(toolName: "tool_search"), .toolSearch)

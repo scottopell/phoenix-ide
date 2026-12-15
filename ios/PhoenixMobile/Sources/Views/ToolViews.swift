@@ -29,6 +29,7 @@ enum ToolRenderer: Equatable, CaseIterable {
     case postUserQuestion
     case answerConversationQuestion
     case questionTool
+    case browser
     case search
     case keywordSearch
     case toolSearch
@@ -54,18 +55,18 @@ enum ToolRenderer: Equatable, CaseIterable {
         "apply_goal": .plain,
         "ask_user_question": .askUserQuestion,
         "bash": .bash,
-        "browser_clear_console_logs": .plain,
-        "browser_click": .plain,
-        "browser_eval": .plain,
-        "browser_key_press": .plain,
-        "browser_navigate": .plain,
+        "browser_clear_console_logs": .browser,
+        "browser_click": .browser,
+        "browser_eval": .browser,
+        "browser_key_press": .browser,
+        "browser_navigate": .browser,
         "browser_profile": .plain,
-        "browser_recent_console_logs": .plain,
-        "browser_resize": .plain,
-        "browser_snapshot": .plain,
+        "browser_recent_console_logs": .browser,
+        "browser_resize": .browser,
+        "browser_snapshot": .browser,
         "browser_take_screenshot": .images,
-        "browser_type": .plain,
-        "browser_wait_for_selector": .plain,
+        "browser_type": .browser,
+        "browser_wait_for_selector": .browser,
         "close_conversation": .coordinator,
         "continue_conversation": .coordinator,
         "continue_subagent": .continueSubagent,
@@ -171,6 +172,7 @@ enum ToolCallCard {
     case tmuxRun
     case question(posted: Bool)
     case answerQuestion
+    case browser
     case search(SearchTool)
     case coordinator
     case proposeTask
@@ -193,6 +195,7 @@ enum ToolCallCard {
         case .answerConversationQuestion: self = .answerQuestion
         case .images, .presentSvg, .readFile, .terminalCommands, .questionTool, .plain, .generic: self = .generic
         case .coordinator: self = .coordinator
+        case .browser: self = .browser
         case .search, .keywordSearch, .toolSearch:
             self = ToolRenderer(toolName: name).searchTool.map(ToolCallCard.search) ?? .generic
         case .proposeTask: self = .proposeTask
@@ -219,6 +222,7 @@ private struct NativeToolCall: View {
         case .tmuxRun: TmuxRunUseCard(block: block)
         case .question(let posted): QuestionUseCard(block: block, messageID: messageID, posted: posted)
         case .answerQuestion: AnswerQuestionUseCard(block: block)
+        case .browser: BrowserUseCard(block: block)
         case .search(let tool): SearchUseCard(tool: tool, block: block)
         case .coordinator: CoordinatorUseCard(block: block)
         case .proposeTask: ProposeTaskUseCard(block: block)
@@ -276,6 +280,7 @@ enum ToolResultCard {
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
     case questionTool(QuestionToolResult)
+    case browser(String)
     case search(SearchResult)
     case coordinator(String)
     case planning(PlanningResult)
@@ -372,6 +377,9 @@ enum ToolResultCard {
             } else {
                 self = .generic
             }
+        case .browser:
+            // A failed action is shown as it is.
+            self = !isError && !text.isEmpty ? .browser(text) : .generic
         case .coordinator:
             // A refusal is shown as it is; an empty result has nothing to collapse.
             self = !isError && !text.isEmpty ? .coordinator(text) : .generic
@@ -398,6 +406,7 @@ private struct NativeToolResult: View {
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
         case .questionTool(let result): QuestionToolResultCard(result: result)
+        case .browser(let text): BrowserResultCard(text: text)
         case .search(let result): SearchResultCard(result: result)
         case .coordinator(let text): CoordinatorResultCard(text: text)
         case .planning(let result): PlanningResultCard(result: result)

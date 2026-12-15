@@ -1113,6 +1113,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
         case patch
         case readFile = "read-file"
         case questions
+        case browser
         case search
         case coordinator
         case planning

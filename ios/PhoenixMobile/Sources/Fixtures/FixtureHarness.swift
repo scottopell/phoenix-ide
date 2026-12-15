@@ -95,6 +95,7 @@ struct FixtureScenario: Identifiable {
         case patch
         case readFile = "read-file"
         case questions
+        case browser
         case search
         case coordinator
         case planning
@@ -149,6 +150,7 @@ struct FixtureScenario: Identifiable {
         .patchScenario,
         .readFileScenario,
         .questionsScenario,
+        .browserScenario,
         .searchScenario,
         .coordinatorScenario,
         .planningScenario,
