@@ -88,12 +88,19 @@ def latest_supported(tags: list[str]) -> ReleaseVersion | None:
     versions = []
     for tag in tags:
         try:
-            versions.append(parse_tag(tag))
+            versions.append(parse_tag(tag.strip()))
         except ValueError:
             continue
     if not versions:
         return None
     return max(versions, key=version_key)
+
+
+def validate_new_version(version: ReleaseVersion, tags: list[str]) -> None:
+    """Require a version newer than the latest supported release tag."""
+    latest = latest_supported(tags)
+    if latest is not None and version_key(version) <= version_key(latest):
+        raise ValueError(f"new version must be newer than released version {latest}")
 
 
 def push_version(before: str, after: str) -> str:
@@ -149,15 +156,15 @@ def _main() -> int:
         if args.after is not None:
             parser.error("unexpected extra argument")
         if args.command in ("next-from-tags", "validate-new-from-tags"):
-            latest = latest_supported([line.strip() for line in sys.stdin if line.strip()])
+            tags = list(sys.stdin)
             if args.command == "next-from-tags":
+                latest = latest_supported(tags)
                 print(str(latest.next_default()) if latest is not None else "0.1.0")
                 return 0
             if args.version is None:
                 parser.error("version is required")
             version = ReleaseVersion.parse(args.version)
-            if latest is not None and version_key(version) <= version_key(latest):
-                raise ValueError(f"new version must be newer than released version {latest}")
+            validate_new_version(version, tags)
             print(str(version))
             return 0
         if args.version is None:

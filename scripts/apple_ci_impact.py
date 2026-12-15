@@ -8,25 +8,24 @@ last tested main commit). This is not an ancestry or release-admission check.
 from __future__ import annotations
 
 import argparse
-import hashlib
 import json
-import os
-import re
 import subprocess
-import tomllib
 from collections import defaultdict
 from collections.abc import Iterator, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
 
+if __package__:
+    from .release_bump_diff import LOCKFILE, MANIFEST, exact_changes, version_pair
+else:
+    from release_bump_diff import LOCKFILE, MANIFEST, exact_changes, version_pair
+
 ROOT = Path(__file__).resolve().parents[1]
 SUITES = ("macos-app", "native-launchd", "bash-launch", "helper", "ios")
 ALL_SUITES = frozenset(SUITES)
 RUST_SERVER = ("native-launchd", "bash-launch")
 CARGO = (*RUST_SERVER, "ios")
-MANIFEST = "crates/phoenix-ide/Cargo.toml"
-LOCKFILE = "Cargo.lock"
 _SERVER_BUILD = "native server build inputs"
 _PACKAGE_VERSION = "desktop package version"
 
@@ -60,7 +59,8 @@ _RULES = (
         "scripts/ios_release.py", "ui/src/fixtures/assistantFinalization/acl-reply.md",
     )),
     ("Apple CI selection or reporting", SUITES, (
-        "scripts/apple_ci_impact.py", "scripts/apple_ci_main.py", "tests/devpy/test_apple_ci_impact.py",
+        "scripts/apple_ci_impact.py", "scripts/apple_ci_main.py", "scripts/release_bump_diff.py",
+        "tests/devpy/test_apple_ci_impact.py",
         ".github/workflows/apple-main.yml", ".github/workflows/apple-main-suite.yml", ".github/workflows/apple-pr.yml",
         ".github/workflows/main-failure-issue.yml", ".gitattributes",
     )),
@@ -164,112 +164,11 @@ def _path_reasons(path: str) -> Iterator[tuple[str, tuple[str, ...]]]:
         yield "unclassified repository path", SUITES
 
 
-_OBJECT_ID = re.compile(r"(?:[0-9a-f]{40}|[0-9a-f]{64})")
-_EMPTY_TREES = {
-    hashlib.new(algorithm, b"tree 0\0", usedforsecurity=False).hexdigest().encode("ascii")
-    for algorithm in ("sha1", "sha256")
-}
-
-
-def _git(cwd: Path | str, *args: str) -> bytes:
-    return subprocess.run(
-        ["git", "--no-replace-objects", *args], cwd=cwd, check=True, capture_output=True,
-        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"}, timeout=30,
-    ).stdout
-
-
-@dataclass(frozen=True)
-class _Change:
-    path: str
-    before_mode: bytes
-    after_mode: bytes
-    before_oid: bytes
-    after_oid: bytes
-
-
-def _changes(cwd: Path | str, base: str, head: str) -> list[_Change]:
-    # No rename detection: old and new names are seen independently as D/A,
-    # even for a low-similarity move or a diff with many rename candidates.
-    raw = _git(
-        cwd, "diff-tree", "-r", "-t", "-z", "--raw", "--no-commit-id", "--no-abbrev",
-        "--no-relative", "--no-renames", "--no-ext-diff", "--no-textconv",
-        "--ignore-submodules=none", base, head, "--",
-    )
-    *records, terminator = raw.split(b"\0")
-    if terminator or len(records) % 2:
-        raise ValueError("incomplete Git diff output")
-    changes = []
-    for header, name in zip(records[::2], records[1::2], strict=True):
-        before, after, old, new, status = header.removeprefix(b":").split(b" ")
-        if not header.startswith(b":") or not name or status not in (b"A", b"D", b"M", b"T"):
-            raise ValueError("unrecognized Git diff record")
-        # Git also emits ancestor trees with -t. Their leaves carry the changes;
-        # only an explicit empty tree can change without a corresponding leaf.
-        if {before, after} <= {b"040000", b"000000"} and not (
-            old in _EMPTY_TREES or new in _EMPTY_TREES
-        ):
-            continue
-        changes.append(_Change(os.fsdecode(name), before, after, old, new))
-    return changes
-
-
-_VERSION = rb'((?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-rc\.[1-9][0-9]*)?)'
-_MANIFEST_VERSION = re.compile(rb'(?m)^version = "' + _VERSION + rb'"\r?$')
-_LOCK_VERSION = re.compile(rb'(?m)^\[\[package\]\]\r?\nname = "phoenix_ide"\r?\nversion = "' + _VERSION + rb'"\r?$')
-
-
-def _server_version(data: bytes, *, lockfile: bool) -> bytes | None:
-    try:
-        document = tomllib.loads(data.decode("utf-8"))
-    except (ValueError, RecursionError):
-        return None
-    packages = document.get("package")
-    if not lockfile:
-        packages = [packages]
-    if not isinstance(packages, list):
-        return None
-    own = [entry for entry in packages if isinstance(entry, dict) and entry.get("name") == "phoenix_ide"]
-    if len(own) != 1 or "source" in own[0]:
-        return None
-    version = own[0].get("version")
-    return version.encode("ascii") if isinstance(version, str) and version.isascii() else None
-
-
-def _only_server_version(cwd: Path | str, changes: list[_Change]) -> bool:
-    if len(changes) != 2 or {change.path for change in changes} != {MANIFEST, LOCKFILE}:
-        return False
-    versions = set()
-    for change in changes:
-        if change.before_mode != change.after_mode or change.before_mode not in (b"100644", b"100755"):
-            return False
-        before = _git(cwd, "cat-file", "blob", change.before_oid.decode("ascii"))
-        after = _git(cwd, "cat-file", "blob", change.after_oid.decode("ascii"))
-        lockfile = change.path == LOCKFILE
-        pattern = _LOCK_VERSION if lockfile else _MANIFEST_VERSION
-        old = _server_version(before, lockfile=lockfile)
-        new = _server_version(after, lockfile=lockfile)
-        if old is None or new is None or old == new:
-            return False
-        matches = [match for match in pattern.finditer(before) if match[1] == old]
-        if len(matches) != 1 or not re.fullmatch(_VERSION, new):
-            return False
-        start, end = matches[0].span(1)
-        if after != before[:start] + new + before[end:]:
-            return False
-        versions.add((old, new))
-    return len(versions) == 1
-
-
 def compare(base: str, head: str, *, cwd: Path | str = ROOT) -> Impact:
     """Compare available full commit hashes; unprovable diffs select everything."""
     try:
-        for commit in (base, head):
-            if not _OBJECT_ID.fullmatch(commit) or _git(
-                cwd, "rev-parse", "--verify", "--end-of-options", f"{commit}^{{commit}}",
-            ).strip() != commit.encode("ascii"):
-                raise ValueError("expected an exact commit object ID")
-        changes = _changes(cwd, base, head)
-        if _only_server_version(cwd, changes):
+        changes = exact_changes(cwd, base, head)
+        if version_pair(cwd, changes) is not None:
             # The desktop packaging smoke test consumes the version itself.
             return _impact({"macos-app": (_PACKAGE_VERSION,)}, version_only=True)
     except (OSError, subprocess.SubprocessError, ValueError):
