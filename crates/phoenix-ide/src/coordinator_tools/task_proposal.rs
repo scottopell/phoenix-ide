@@ -82,25 +82,26 @@ impl DecideInput {
         let envelope: DecideEnvelope = serde_json::from_value(input).map_err(|_| {
             format!("Pass product_conversation_id, transcript_id, and guard from inspect_task_proposal, and no extra fields. {DECISION_SHAPES}")
         })?;
-        let choice = match envelope.decision {
-            decision @ Value::String(_) => legacy_choice(decision, envelope.feedback)?,
-            decision @ Value::Object(_) if envelope.feedback.is_none() => {
-                match serde_json::from_value::<ModelDecision>(decision)
-                    .map_err(|_| DECISION_SHAPES.to_string())?
-                {
-                    ModelDecision::Approve {} => DelegatedChoice::Approve,
-                    ModelDecision::Reject {} => DelegatedChoice::Reject,
-                    ModelDecision::RequestChanges { feedback } => {
-                        DelegatedChoice::RequestChanges { feedback }
-                    }
-                }
-            }
-            _ if envelope.feedback.is_some() => {
+        let choice = if envelope.decision.is_string() {
+            legacy_choice(envelope.decision, envelope.feedback)?
+        } else {
+            if envelope.feedback.is_some() {
                 return Err(format!(
                     "Remove the top-level feedback field. {DECISION_SHAPES}"
                 ));
             }
-            _ => return Err(DECISION_SHAPES.to_string()),
+            if !envelope.decision.is_object() {
+                return Err(DECISION_SHAPES.to_string());
+            }
+            match serde_json::from_value::<ModelDecision>(envelope.decision)
+                .map_err(|_| DECISION_SHAPES.to_string())?
+            {
+                ModelDecision::Approve {} => DelegatedChoice::Approve,
+                ModelDecision::Reject {} => DelegatedChoice::Reject,
+                ModelDecision::RequestChanges { feedback } => {
+                    DelegatedChoice::RequestChanges { feedback }
+                }
+            }
         };
         if !feedback_is_valid(&choice) {
             return Err(format!(
