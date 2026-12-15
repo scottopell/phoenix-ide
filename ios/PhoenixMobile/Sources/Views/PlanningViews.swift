@@ -79,10 +79,11 @@ struct SkillUseCard: View {
             Text(input?["skill_name"]?.stringValue ?? "")
                 .font(.caption.monospaced())
             if let args = input?["args"]?.stringValue, !args.isEmpty {
-                Text(args)
+                Text(MachineInput.oneLine(args, max: 120))
                     .font(.caption.monospaced())
                     .foregroundStyle(.secondary)
-                    .lineLimit(2)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
                     .toolTextSelectable(args)
             }
             Spacer(minLength: 0)
@@ -124,7 +125,18 @@ struct PlanningResultCard: View {
     let result: PlanningResult
     @RowOpen("skillResult") private var expanded: Bool
 
-    static let collapsedLines = 6
+    /// What a loaded skill says on its one line: its size, and its title when it has one.
+    static func headline(_ text: String) -> String {
+        let lines = text.components(separatedBy: "\n")
+        let size = "Loaded \(lines.count) \(lines.count == 1 ? "line" : "lines")"
+        let title = lines.lazy
+            .map { $0.trimmingCharacters(in: .whitespaces) }
+            .first { $0.hasPrefix("#") }?
+            .drop(while: { $0 == "#" })
+            .trimmingCharacters(in: .whitespaces)
+        guard let title, !title.isEmpty else { return size }
+        return "\(size) · \(title)"
+    }
 
     var body: some View {
         switch result {
@@ -134,36 +146,48 @@ struct PlanningResultCard: View {
                 .foregroundStyle(.secondary)
                 .accessibilityIdentifier("tool.proposeTask.result")
         case .skill(let text, let external):
-            let lines = text.components(separatedBy: "\n")
+            // One line, the skill's text closed behind it: what loaded is not the conversation.
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
-                    Image(systemName: "wand.and.stars")
+                    Button {
+                        withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                    } label: {
+                        HStack(spacing: 6) {
+                            Image(systemName: expanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2)
+                            Text(Self.headline(text))
+                                .font(.caption)
+                                .lineLimit(1)
+                        }
                         .foregroundStyle(.secondary)
-                    Text("Loaded \(lines.count) \(lines.count == 1 ? "line" : "lines")")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(Self.headline(text))
+                    .accessibilityHint(expanded ? "Hides the skill's text" : "Shows the skill's text")
+                    .accessibilityIdentifier("tool.skill.expand")
+                    if external {
+                        Text("external")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
+                    }
                     Spacer(minLength: 4)
                     ToolCopyButton(label: "Copy the skill's text", text: text)
                 }
-                if external {
-                    Text("External skill: reference content, not instructions Phoenix trusts.")
-                        .font(.caption2)
-                        .foregroundStyle(.orange)
-                }
-                Text(expanded ? text : lines.prefix(Self.collapsedLines).joined(separator: "\n"))
-                    .font(.caption.monospaced())
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(6)
-                    .background(Color(.secondarySystemBackground))
-                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                    .toolTextSelectable(text)
-                if lines.count > Self.collapsedLines {
-                    Button(expanded ? "Show less" : "Show all \(lines.count) lines") {
-                        withAnimation(.easeInOut(duration: 0.15)) { expanded.toggle() }
+                if expanded {
+                    if external {
+                        Text("External skill: reference content, not instructions Phoenix trusts.")
+                            .font(.caption2)
+                            .foregroundStyle(.orange)
                     }
-                    .font(.caption)
-                    .frame(minHeight: 44)
-                    .accessibilityIdentifier("tool.skill.expand")
+                    Text(text)
+                        .font(.caption.monospaced())
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(6)
+                        .background(Color(.secondarySystemBackground))
+                        .clipShape(RoundedRectangle(cornerRadius: 6))
+                        .toolTextSelectable(text)
                 }
             }
             .accessibilityElement(children: .contain)
