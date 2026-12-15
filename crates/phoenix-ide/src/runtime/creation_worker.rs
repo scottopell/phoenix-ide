@@ -3573,10 +3573,7 @@ mod product_creation_delivery_replay_tests {
             .collect::<Vec<_>>();
         assert_eq!(entries, [std::ffi::OsString::from(".phoenix-owner")]);
         for root in &plan.roots {
-            let path = root
-                .exposure_path
-                .as_deref()
-                .expect("composed root has a planned exposure path");
+            let path = root.exposure_path.as_str();
             let expected = workspace.join(format!("root-{}", root.ordinal));
             assert_eq!(Path::new(path), expected);
             assert!(matches!(
@@ -5465,6 +5462,11 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap();
+        let cancelled_lock = super::super::project_workspace_composition::acquire_workspace_lock(
+            cancelled_parent,
+            &cancelled_path,
+        )
+        .unwrap();
         let cancelled_stage = super::super::project_workspace_composition::prepare_stage(
             &cancelled_authority,
             cancelled_parent,
@@ -5479,20 +5481,72 @@ mod product_creation_delivery_replay_tests {
             )
             .await
             .unwrap();
+        let cancelled_stage_path = cancelled_parent.join(format!(
+            ".{}.stage-{}",
+            cancelled_path.file_name().unwrap().to_str().unwrap(),
+            cancelled_authority.ownership_token
+        ));
+        let original_stage_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&cancelled_stage_path)
+                .unwrap();
+        assert_eq!(original_stage_identity, cancelled_stage);
         assert!(db
             .cancel_product_creation(cancelled_request, phoenix_time::utc_now())
             .await
             .unwrap());
-        assert!(db
-            .authorize_project_composition_install(
-                cancelled_request,
-                &cancelled_claim.claim,
-                &cancelled_authority,
-                &cancelled_stage,
-            )
+
+        let (callback_tx, callback_rx) = tokio::sync::oneshot::channel();
+        let mut callback_tx = Some(callback_tx);
+        let db_for_cancelled_install = db.clone();
+        let request_for_cancelled_install = cancelled_request.to_owned();
+        let claim_for_cancelled_install = cancelled_claim.claim.clone();
+        let authority_for_cancelled_install = cancelled_authority.clone();
+        let stage_for_cancelled_install = cancelled_stage.clone();
+        let authority_for_cancelled_install_call = cancelled_authority.clone();
+        let parent_for_cancelled_install = cancelled_parent.to_path_buf();
+        let cancelled_install = tokio::task::spawn_blocking(move || {
+            let result = super::super::project_workspace_composition::install(
+                &authority_for_cancelled_install_call,
+                &parent_for_cancelled_install,
+                &stage_for_cancelled_install,
+                || {
+                    let _ = callback_tx
+                        .take()
+                        .expect("authorization runs once")
+                        .send(());
+                    tokio::runtime::Handle::current()
+                        .block_on(
+                            db_for_cancelled_install.authorize_project_composition_install(
+                                &request_for_cancelled_install,
+                                &claim_for_cancelled_install,
+                                &authority_for_cancelled_install,
+                                &stage_for_cancelled_install,
+                            ),
+                        )
+                        .map_err(|error| error.to_string())
+                },
+            );
+            drop(cancelled_lock);
+            result
+        });
+        callback_rx
             .await
-            .is_err());
-        assert!(!cancelled_path.exists());
+            .expect("cancelled install must reach the real DB authorization callback");
+        let cancelled_install_error = cancelled_install
+            .await
+            .expect("cancelled install worker must complete")
+            .expect_err("revoked install authorization must prevent rename");
+        assert!(!cancelled_install_error.is_empty());
+        assert!(
+            !cancelled_path.exists(),
+            "revoked install must not rename the stage"
+        );
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&cancelled_stage_path)
+                .unwrap(),
+            original_stage_identity,
+            "revoked install preserves the original staged directory identity"
+        );
 
         let request = "worker-project-request";
         let plan = db
