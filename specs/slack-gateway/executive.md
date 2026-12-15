@@ -84,6 +84,23 @@ result accompanied by Slack's prose page-limit notice. Phoenix attempts to
 verify the result and restarts from the current window, keeping the scan
 incomplete and reporting any verification failure alongside the provider limit.
 
+Thread reads are parsed in layers, each failing closed: an optional server
+preamble (`Channel:` with an optional `Participants:` line, whose channel ID must
+equal the searched channel), the parent entry head (`From:`, `Time:`, exact
+`Message TS:`), then either the no-replies footer (either spelling, trailing
+whitespace allowed) or a replies divider (`(N total)` or `(K of N reply|replies)`).
+Blockquoted bodies admit no unquoted line, so quoted text cannot forge headers,
+dividers or footers. A reply is accepted only as the single entry of a
+parent-scoped read with the exact timestamp and the exact-read author and body.
+The connector's `Thread: N replies (latest: ...)` summary is peeled, in either
+order with `Reactions:`, only when the root read reports the same reply count;
+otherwise it stays owner text. Fixtures cover the legacy and current shapes
+through submission, prefix, reaction (parent and reply) and Saved workflows,
+owner text that imitates connector lines, preamble and reply forgeries, and a
+persisted submission cursor that recovers on the next pass once the envelope
+parses. Envelope failures report a fixed-vocabulary stage and layout summary in
+the stored error and the log, with no message text, names or identifiers.
+
 ## Production boundary
 
 Saved capture is an opt-in addition under [ADR-250](../adrs/250_saved-messages-create-private-any-age-captures.md).
