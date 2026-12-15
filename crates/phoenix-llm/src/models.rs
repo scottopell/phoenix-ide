@@ -446,7 +446,8 @@ impl ModelSpec {
             || (matches!(
                 self.builtin_model(),
                 Some(
-                    BuiltinModelId::Gpt62Astra
+                    BuiltinModelId::Gpt63Astra
+                        | BuiltinModelId::Gpt62Astra
                         | BuiltinModelId::Gpt62Sol
                         | BuiltinModelId::Gpt61Terra
                         | BuiltinModelId::Gpt6Luna
@@ -813,12 +814,26 @@ pub fn builtin_model_spec(model: BuiltinModelId) -> ModelSpec {
         // override is applied at registration time in `registry.rs` when the
         // bridge path is selected, so this spec's value reaches the runtime
         // only for direct/provider-compatible routes.
+        BuiltinModelId::Gpt63Astra => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: model.as_str().into(),
+            backend: ModelBackend::OpenAIResponses,
+            family: "OpenAI".into(),
+            description: "GPT-6.3 Astra (flagship reasoning)".into(),
+            context_window: 1_050_000,
+            max_output_tokens: 128_000,
+            recommended: true,
+            supports_tool_search: false,
+            source: ModelSource::BuiltIn,
+            effort_capabilities: EffortCapabilities::supported_unknown(EFFORT_LEVELS_GPT_6_ASTRA),
+            service_tier_capabilities: ServiceTierCapabilities::Supported,
+        },
         BuiltinModelId::Gpt62Astra => ModelSpec {
             id: model.as_str().into(),
             default_request_name: model.as_str().into(),
             backend: ModelBackend::OpenAIResponses,
             family: "OpenAI".into(),
-            description: "GPT-6.2 Astra (most capable)".into(),
+            description: "GPT-6.2 Astra (advanced reasoning)".into(),
             context_window: 1_050_000,
             max_output_tokens: 128_000,
             recommended: true,
@@ -1001,6 +1016,7 @@ mod tests {
                 "gpt-6.1-terra",
                 "gpt-6.2-astra",
                 "gpt-6.2-sol",
+                "gpt-6.3-astra",
                 "gpt-6-luna",
             ])
         );
@@ -1010,6 +1026,12 @@ mod tests {
     fn flagship_additions_have_verified_capabilities() {
         let models = all_models();
         for (id, context, effort, fast) in [
+            (
+                "gpt-6.3-astra",
+                1_050_000,
+                EffortCapabilities::supported_unknown(EFFORT_LEVELS_GPT_6_ASTRA),
+                ServiceTierCapabilities::Supported,
+            ),
             (
                 "gpt-6.2-astra",
                 1_050_000,

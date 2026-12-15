@@ -775,6 +775,10 @@ pub trait StateStore: Send + Sync {
 /// Client for making LLM requests
 #[async_trait]
 pub trait LlmClient: Send + Sync {
+    fn max_input_tokens(&self) -> Option<usize> {
+        None
+    }
+
     fn tool_discovery_mode(
         &self,
     ) -> Result<phoenix_core::domain::tool_discovery::ToolDiscoveryMode, LlmError> {
@@ -1757,6 +1761,10 @@ impl<T: StateStore + ?Sized> StateStore for Arc<T> {
 
 #[async_trait]
 impl<T: LlmClient + ?Sized> LlmClient for Arc<T> {
+    fn max_input_tokens(&self) -> Option<usize> {
+        (**self).max_input_tokens()
+    }
+
     fn tool_discovery_mode(
         &self,
     ) -> Result<phoenix_core::domain::tool_discovery::ToolDiscoveryMode, LlmError> {
@@ -3456,6 +3464,12 @@ impl RegistryLlmClient {
 
 #[async_trait]
 impl LlmClient for RegistryLlmClient {
+    fn max_input_tokens(&self) -> Option<usize> {
+        self.service()
+            .ok()
+            .and_then(|service| service.max_input_tokens())
+    }
+
     fn tool_discovery_mode(
         &self,
     ) -> Result<phoenix_core::domain::tool_discovery::ToolDiscoveryMode, LlmError> {
@@ -3506,6 +3520,10 @@ struct FrozenServiceClient {
 
 #[async_trait]
 impl LlmClient for FrozenServiceClient {
+    fn max_input_tokens(&self) -> Option<usize> {
+        self.service.max_input_tokens()
+    }
+
     fn tool_discovery_mode(
         &self,
     ) -> Result<phoenix_core::domain::tool_discovery::ToolDiscoveryMode, LlmError> {
