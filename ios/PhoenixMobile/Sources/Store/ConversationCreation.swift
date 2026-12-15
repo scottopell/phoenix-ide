@@ -52,6 +52,7 @@ protocol CreationAPI: Sendable {
     func productCreation(requestId: String) async throws -> CreationStatus
     func cancelProductCreation(requestId: String) async throws
     func deleteProductCreation(requestId: String) async throws
+    func retryProductCreationDelivery(requestId: String) async throws
 }
 
 /// Brings one creation to its end (REQ-IOS-009): the same request is sent until the
@@ -140,6 +141,28 @@ final class ConversationCreation {
 
     var canDiscard: Bool {
         status.map { $0.allows("cancel") || $0.allows("delete") } ?? false
+    }
+
+    /// The chat was created and its first message was not delivered, and the server can
+    /// deliver it again.
+    var canRetryDelivery: Bool {
+        state.isFailed && status?.allows("retry_delivery") == true
+    }
+
+    /// Asks the server to deliver the first message again, then follows the chat as before.
+    func retryDelivery(_ api: CreationAPI) async {
+        guard !isDiscarding, !isBusy, let record, isForThisServer, canRetryDelivery else { return }
+        isBusy = true
+        defer { isBusy = false }
+        do {
+            try await api.retryProductCreationDelivery(requestId: record.request.request_id)
+            guard isCurrent(record) else { return }
+            pause = 1
+            state = .waiting(nil)
+        } catch {
+            guard isCurrent(record) else { return }
+            state = .failed(Self.words(error))
+        }
     }
 
     /// False when it could not be saved, and so was not sent.
@@ -263,6 +286,8 @@ final class ConversationCreation {
         case "failed" where answer.allows("start_over"), "cancelled":
             state = .failed(answer.error ?? (answer.kind == "cancelled"
                 ? "The chat was discarded." : "The chat could not be created."))
+        case "failed" where answer.allows("retry_delivery"):
+            state = .failed(answer.error ?? "The chat was created, and its first message was not delivered.")
         default:
             state = .waiting(answer.error)
         }

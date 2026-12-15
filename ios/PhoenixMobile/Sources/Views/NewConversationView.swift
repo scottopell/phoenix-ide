@@ -518,7 +518,11 @@ private struct CreationSection: View {
                     .foregroundStyle(.red)
                     .font(.callout)
                     .accessibilityIdentifier("newConversation.failed")
-                if creation.record != nil {
+                if creation.canRetryDelivery, let api {
+                    // The chat exists: another request would make a second one.
+                    Button("Retry") { Task { await creation.retryDelivery(api) } }
+                        .accessibilityIdentifier("newConversation.retryDelivery")
+                } else if creation.record != nil {
                     Button("Edit and try again") { creation.editAgain().map(onEdit) }
                     discard
                 }

@@ -91,6 +91,14 @@ final class ConversationCreationTests: XCTestCase {
             jobs[requestId] = nil
         }
 
+        private(set) var redelivered: [String] = []
+        var redeliveryFails = false
+
+        func retryProductCreationDelivery(requestId: String) async throws {
+            redelivered.append(requestId)
+            if redeliveryFails { throw APIError.http(status: 409, body: #"{"error":"not retryable now"}"#) }
+        }
+
         func forget() { jobs = [:] }
     }
 
@@ -390,6 +398,54 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertTrue(creation.state.isFailed)
     }
 
+    /// A chat whose first message was not delivered is retried, not made again: its
+    /// request stays the same, and it is followed until it is published.
+    func testAFailedDeliveryIsRetriedOnTheSameChat() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        server.kind = "failed"
+        server.error = "The first message could not be delivered."
+        server.actions = ["retry_delivery"]
+        await creation.step(server)
+        XCTAssertEqual(creation.state, .failed("The first message could not be delivered."))
+        XCTAssertTrue(creation.canRetryDelivery)
+        XCTAssertFalse(creation.canDiscard)
+
+        await creation.retryDelivery(server)
+
+        XCTAssertEqual(server.redelivered, ["r-1"])
+        XCTAssertEqual(creation.state, .waiting(nil))
+        XCTAssertEqual(stored?.request, request, "the same request, not another chat")
+        server.kind = "published"
+        server.row = "row-1"
+        server.actions = []
+        await creation.step(server)
+        XCTAssertEqual(creation.state, .published(transcriptRowId: "row-1"))
+        XCTAssertEqual(server.posts.count, 1)
+    }
+
+    func testARefusedRetryIsShownAndOnlyAnOfferedOneIsSent() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        // Being created: there is no delivery to retry.
+        server.actions = ["cancel", "delete"]
+        await creation.step(server)
+        XCTAssertFalse(creation.canRetryDelivery)
+        await creation.retryDelivery(server)
+        XCTAssertEqual(server.redelivered, [])
+
+        server.kind = "failed"
+        server.actions = ["retry_delivery"]
+        await creation.step(server)
+        server.redeliveryFails = true
+        await creation.retryDelivery(server)
+        XCTAssertEqual(server.redelivered, ["r-1"])
+        XCTAssertTrue(creation.state.isFailed)
+        if case .failed(let reason) = creation.state { XCTAssertTrue(reason.contains("not retryable now"), reason) }
+    }
+
     /// Discard is not held up by a status request under way, and that request's answer,
     /// older than the discard, is dropped.
     func testDiscardDoesNotWaitForAStatusRequestUnderWay() async throws {
@@ -571,9 +627,11 @@ final class ConversationCreationTests: XCTestCase {
         }
         try await api.cancelProductCreation(requestId: "r-1")
         try await api.deleteProductCreation(requestId: "r-1")
+        try await api.retryProductCreationDelivery(requestId: "r-1")
         XCTAssertEqual(Set(Recorder.requests.map { "\($0.method) \($0.path)" }), [
             "POST /api/product-conversations/new", "GET /api/product-conversations/creation/r-1",
             "POST /api/product-conversations/creation/r-1/cancel",
+            "POST /api/product-conversations/creation/r-1/retry-delivery",
             "DELETE /api/product-conversations/creation/r-1",
         ])
     }
