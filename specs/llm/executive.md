@@ -1,5 +1,47 @@
 # LLM Provider - Executive Summary
 
+## GPT-6.3 Astra
+
+Phoenix offers `gpt-6.3-astra` through the direct OpenAI Responses API and the
+Codex bridge. The model supports Fast, reasoning effort from low through max,
+and a 128,000-token output ceiling. The context window is 1,050,000 tokens on
+the direct route and 272,000 on Codex. An unset effort uses the provider's
+default. The model's request-level pricing threshold means historical cost is
+unknown from turn totals. [OpenAI model reference](https://developers.openai.com/api/docs/models/gpt-6.3-astra) · [Codex model catalog](https://learn.chatgpt.com/docs/models)
+
+A live Codex probe completed native tool discovery, a tool round trip, and
+the first request of a follow-up turn over both HTTP/SSE and WebSocket.
+
+On their official Responses routes, GPT-6.2 and GPT-6.3 Astra have a separate
+922,000-token input ceiling. Request planning applies it even when the access
+plan reserves less than 128,000 output tokens. [GPT-6.2 Astra limits](https://developers.openai.com/api/docs/models/gpt-6.2-astra) · [GPT-6.3 Astra limits](https://developers.openai.com/api/docs/models/gpt-6.3-astra)
+
+Built-in Astra parents qualify for parallel Work by lineage under
+[ADR-378](../adrs/378_qualify-astra-lineage-for-parallel-work.md).
+`tool_definition_uses_one_qualification_for_description_and_schema` verifies the
+effective `spawn_agents` description and schema.
+`qualified_parent_model_admits_multiple_luna_work_children` verifies batch
+admission for both Astra models. Unqualified parents retain sequential Work
+admission.
+
+### Astra parallel Work probe (2026-12-14)
+
+A disposable Phoenix server used native Codex auth with `gpt-6.3-astra` as
+the Direct parent and both children. Parent transcript
+`4bb0978f-0dea-46ca-99b9-9c0d357a6d04` made one `spawn_agents` call with
+two Work tasks. Batch `69091f20-4130-4701-853d-25fa7621aafb` recorded
+`parallel_work_qualified = 1` and dispatched the children 12 microseconds
+apart.
+
+| Child transcript | Assigned file | Observed command window (UTC) |
+| --- | --- | --- |
+| `8f0cfc29-5225-4f4e-8d80-8584518da879` | `alpha.txt` | 14:20:45–14:21:10 |
+| `31a0c8eb-e259-4f03-a1af-16b9f99953f1` | `beta.txt` | 14:20:45–14:21:10 |
+
+The files recorded a 25-second overlap at one-second precision and carried
+their distinct child markers. Both write-capable children ended through
+`submit_result`, and the parent accepted both terminal results.
+
 ## Model catalog verification (2026-11-20)
 
 Built-ins include GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, Claude Fable 5.2,
@@ -20,7 +62,7 @@ additions; they do not establish account entitlement or live provider acceptance
 
 ## Built-in catalog prune and GPT-6.2 Sol parallel Work qualification (2026-12-07)
 
-The built-in catalog is down to 13 frontier models plus `mock`:
+The prune left 13 frontier models plus `mock`:
 
 - Anthropic: Claude Fable 5.2, Opus 5.5, Sonnet 5.5 and Haiku 5.5
 - Google: Gemini 4 Neon, Hydrogen, Carbon and Argon, and Gemini 3.8 Flash
@@ -40,8 +82,8 @@ Work qualification and legacy replacement targets. Invariant tests cover:
 - replacement targets
 - helper preference membership
 
-Parallel Work qualification is now exactly `gpt-6.2-sol`. None of the
-previously qualified IDs survive the prune. The live probe below passed.
+At the time of the prune, GPT-6.2 Sol was the only qualified parent. The live
+probe below passed. ADR-378 subsequently qualified the built-in Astra lineage.
 
 **Probe setup:** the branch's `phoenix_ide` debug binary ran as a disposable
 server with a temporary data directory, a temporary user config and a loopback
@@ -73,13 +115,15 @@ batch admission agree:
 - `gpt-6.2-astra`, `gpt-6-luna`, the Anthropic and Google built-ins, and every
   retired ID keep the single-Work-writer limit.
 
-Behavior change: conversations pinned to `gpt-6-astra` or `gpt-5.6-terra`
-used to get parallel Work. They now resolve to `gpt-6.2-astra` or
-`gpt-6.1-terra` and run with a single Work writer.
+The prune initially made conversations pinned to `gpt-6-astra` and
+`gpt-5.6-terra` sequential by mapping them to `gpt-6.2-astra` and
+`gpt-6.1-terra`, respectively. ADR-378 restores parallel Work for pins
+that resolve to the built-in Astra lineage.
 
 ## Added-model parallel Work review (2026-11-23)
 
-Superseded for `gpt-6.2-sol` by the 2026-12-07 qualification above.
+Superseded for `gpt-6.2-sol` by the 2026-12-07 qualification above and for
+`gpt-6.2-astra` by ADR-378.
 
 All added model IDs deliberately retain the unqualified single-Work-writer
 parent policy. No new parallel Work qualification is granted by model-family
@@ -319,7 +363,7 @@ The LLM provider abstracts communication with multiple LLM APIs behind a common 
 
 The ChatGPT/Codex-auth backend supports automatic prompt caching with a stable `prompt_cache_key` but rejects GPT-5.6/GPT-6 Astra direct-platform `prompt_cache_options` and explicit breakpoints. GPT-6 Astra and GPT-6.1 Sol are available through direct OpenAI API authentication with their platform limits and low-through-max effort ranges; the Codex route uses Responses Lite, WebSockets, the Codex context cap, and advisory account-scoped catalog discovery. GPT-6.1 Sol uses the published API-native medium effort default; the upstream Codex client's low preset is not treated as a provider-native default. Historical GPT-6.1 Sol pricing remains unknown because request-size thresholds cannot be reconstructed from turn totals. A pinned upstream codex-rs and sanitized live-wire investigation is recorded in [`codex-prompt-caching-investigation.md`](../../docs/research/codex-prompt-caching-investigation.md). Confirmed parity work is tracked separately for Responses Lite request shaping, WebSocket continuation, account-specific model discovery, and stable system-prompt snapshots.
 
-Implements `LlmService` trait with `complete()` method returning `LlmResponse`. Backend implementations translate the common request format to Anthropic Messages, OpenAI Responses, or OpenAI Chat Completions JSON and normalize responses back. Chat Completions streaming requests include usage, preserve tool-call IDs, classify inline errors, reject unterminated streams, and omit private reasoning from normalized visible output. Base URL overrides are exact endpoints; Phoenix does not construct gateway paths. `ModelRegistry` merges built-in specs with additive configured specs, registers only models with an available auth route, and keeps Codex bridge routing scoped to built-in OpenAI Responses models. Its Anthropic built-ins include Claude Sonnet 5.5 with 1M context, 128K output, native high effort, and official-route adaptive thinking with private signed-block replay and prefix-mismatch dropping. Sonnet 5.5 does not advertise Fast. Sonnet 5.5 is priced at $2/$10 input/output; retired Sonnet 5 and 4.6 keep their historical rates for old turns. Its OpenAI Responses built-ins are GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, and GPT-6 Luna. Pins to the 16 retired IDs resolve through the explicit `RetiredModelId::replacement` mappings only when the mapped route is available, while exact operator-configured routes take precedence. Model catalog family and version ordering do not implicitly qualify newly discovered orchestration models. `LlmError` includes exhaustive `LlmErrorKind` enum (no `Unknown` variant, no catch-all) with separate `auto_retry_policy()` and `user_resume_policy()` methods. `LlmServiceImpl` captures one ten-minute suspend-inclusive provider-attempt deadline across credential resolution and all transport recovery/fallback; `LoggingService` records content-free request correlation, model/provider/transport, duration, retry attempt, classified failures, and token/cache counts on bounded request spans. REQ-LLM-008 now normatively defines provider-centric TTFT from the transport dispatch boundary to the first generation-bearing provider event and requires provider/model/transport aggregates without storing reconstructable provider payloads. The OpenTelemetry layer exports only designated Phoenix spans and no tracing events; local logs retain an independent `EnvFilter`. Streaming diagnostics retain counts and types rather than provider payload, frame, prompt, tool-schema, argument, header, or parser-buffer content. Usage tracking includes input/output tokens and cache statistics for context window computation.
+Implements `LlmService` trait with `complete()` method returning `LlmResponse`. Backend implementations translate the common request format to Anthropic Messages, OpenAI Responses, or OpenAI Chat Completions JSON and normalize responses back. Chat Completions streaming requests include usage, preserve tool-call IDs, classify inline errors, reject unterminated streams, and omit private reasoning from normalized visible output. Base URL overrides are exact endpoints; Phoenix does not construct gateway paths. `ModelRegistry` merges built-in specs with additive configured specs, registers only models with an available auth route, and keeps Codex bridge routing scoped to built-in OpenAI Responses models. Its Anthropic built-ins include Claude Sonnet 5.5 with 1M context, 128K output, native high effort, and official-route adaptive thinking with private signed-block replay and prefix-mismatch dropping. Sonnet 5.5 does not advertise Fast. Sonnet 5.5 is priced at $2/$10 input/output; retired Sonnet 5 and 4.6 keep their historical rates for old turns. Its OpenAI Responses built-ins are GPT-6.3 Astra, GPT-6.2 Astra, GPT-6.2 Sol, GPT-6.1 Terra, and GPT-6 Luna. Pins to the 16 retired IDs resolve through the explicit `RetiredModelId::replacement` mappings only when the mapped route is available, while exact operator-configured routes take precedence. Built-in Astra models qualify for parallel Work by lineage, and GPT-6.2 Sol qualifies individually. `LlmError` includes exhaustive `LlmErrorKind` enum (no `Unknown` variant, no catch-all) with separate `auto_retry_policy()` and `user_resume_policy()` methods. `LlmServiceImpl` captures one ten-minute suspend-inclusive provider-attempt deadline across credential resolution and all transport recovery/fallback; `LoggingService` records content-free request correlation, model/provider/transport, duration, retry attempt, classified failures, and token/cache counts on bounded request spans. REQ-LLM-008 now normatively defines provider-centric TTFT from the transport dispatch boundary to the first generation-bearing provider event and requires provider/model/transport aggregates without storing reconstructable provider payloads. The OpenTelemetry layer exports only designated Phoenix spans and no tracing events; local logs retain an independent `EnvFilter`. Streaming diagnostics retain counts and types rather than provider payload, frame, prompt, tool-schema, argument, header, or parser-buffer content. Usage tracking includes input/output tokens and cache statistics for context window computation.
 
 ## Status Summary
 
@@ -331,7 +375,7 @@ Coordinator Bash and watch listing publish disjoint closed operation variants un
 |-------------|--------|-------|
 | **REQ-LLM-001:** Provider Abstraction | ✅ Complete | LlmService trait with async complete() |
 | **REQ-LLM-002:** Backend-Compatible Endpoint Support | ✅ Complete | Exact base URL overrides, no hidden suffix append |
-| **REQ-LLM-003:** Model Registry | ✅ Complete | Product default prefers registered GPT-6.2 Sol unless an available explicit DEFAULT_MODEL overrides it. Available-only 13-model frontier catalog (plus `mock`) built from `BuiltinModelId`, including direct Claude Sonnet 5.5 and the GPT-6.2 Astra/Sol, GPT-6.1 Terra, and GPT-6 Luna OpenAI built-ins, discovery bounded by configured specs, exact custom-route precedence, and fail-closed legacy pin mappings Routes are enumerated per access plan (`ModelRegistry` keyed by `RouteId`); `/api/models` lists each model's `access_plans` in routing order with `default_access_plan`, plus top-level plan credential and listing statuses. |
+| **REQ-LLM-003:** Model Registry | ✅ Complete | Product default prefers registered GPT-6.2 Sol unless an available explicit DEFAULT_MODEL overrides it. Available-only 14-model frontier catalog (plus `mock`) built from `BuiltinModelId`, including direct Claude Sonnet 5.5 and the GPT-6.3 Astra, GPT-6.2 Astra/Sol, GPT-6.1 Terra, and GPT-6 Luna OpenAI built-ins, discovery bounded by configured specs, exact custom-route precedence, and fail-closed legacy pin mappings Routes are enumerated per access plan (`ModelRegistry` keyed by `RouteId`); `/api/models` lists each model's `access_plans` in routing order with `default_access_plan`, plus top-level plan credential and listing statuses. |
 | **REQ-LLM-003c:** External models in user configuration | ✅ Complete | Startup reads XDG TOML directly; shared model validation, atomic TOML rejection, explicit source-conflict diagnostics, edit/reload and worker coexistence tests in `model_config::tests`, plus process-level startup/restart/conflict coverage in `tests/user_model_config.rs`. Migration and macOS restart workflow documented in `docs/agents-config.md`; ADR-269 records source ownership. |
 | **REQ-LLM-003d:** Provider and gateway settings in user configuration | ✅ Complete | `[llm]` is read only in legacy mode and synthesizes plans `codex`, `anthropic`, `openai_responses`, `openai_chat_completions`, `mock` (`phoenix_llm::access` legacy synthesis), guarded by the golden route table `registry/legacy_golden_tests.rs`. Declared mode refuses `[llm]` and every legacy routing env var: `each_legacy_env_var_conflicts_with_access_and_names_its_replacement`; `--validate-user-config` checks connections against declared plans: `connections_accept_declared_plans_and_mock` |
 | **REQ-LLM-003a:** Model Discovery | ✅ Complete | Legacy plans derive `models_url` from base-URL overrides; matching (including a stripped leading `models/` segment) and per-protocol unhelpful-listing fallback live in `registry/listing.rs`: `listing_strips_a_leading_models_segment_from_listed_ids`, `unhelpful_listing_fallback_is_per_backend_plan`, `legacy_base_url_listing_filters_through_the_same_mechanism` |

@@ -53,6 +53,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [378](378_qualify-astra-lineage-for-parallel-work.md) | Qualify the GPT Astra lineage for parallel Work | Accepted; partially supersedes ADR-060 and ADR-365 | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
 | [373](373_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md) | Coordinators review task proposals through guarded inspect and decide actions | Accepted; supersedes 287 | REQ-TAT-001–007, REQ-BW-001–005, REQ-FED-031 |
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
@@ -559,7 +560,7 @@ A model's catalog entry, the access plans that reach it, and the routing order b
 
 The instance-owned Coordinator home supplies one bounded live workflow playbook, independent of saved Authority and historical files: [363](363_coordinator-home-playbook-is-live-workflow-guidance.md), implementing REQ-GR-017.
 
-Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and exact GPT-6.2 Sol is the only parallel Work parent after a live overlapping-Work probe: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md), implementing REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
+Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and GPT-6.2 Sol qualifies individually for parallel Work: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md). Built-in Astra parents qualify by lineage under [378](378_qualify-astra-lineage-for-parallel-work.md). Both address REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
 
 Federated watches forward question and task-approval wait entry only on subscriptions created with the `terminal_and_waits_v2` event profile, while terminal-fact v1 endpoints and shapes stay unchanged for mixed-version peers: [366](366_federated-watch-wait-events-use-a-negotiated-event-profile.md), implementing REQ-FED-009, REQ-FED-029, and REQ-FED-030.
 

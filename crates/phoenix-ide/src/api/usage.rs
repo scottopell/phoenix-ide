@@ -139,6 +139,7 @@ const fn builtin_pricing(model: BuiltinModelId) -> Option<ModelPricing> {
         | BuiltinModelId::GoogleGemini4Carbon
         | BuiltinModelId::GoogleGemini4Argon
         | BuiltinModelId::GoogleGemini38Flash
+        | BuiltinModelId::Gpt63Astra
         | BuiltinModelId::Gpt62Astra
         | BuiltinModelId::Gpt62Sol
         | BuiltinModelId::Gpt61Terra
@@ -1292,9 +1293,11 @@ mod tests {
 
     #[test]
     fn gpt_6_astra_pricing_is_unknown_without_route_tier_and_long_context_data() {
-        let cost = calculate_turn_cost("gpt-6-astra", 1_000_000, 1_000_000, 100_000, 100_000);
-        assert!(!cost.pricing_known);
-        assert_eq!(cost.total_usd, None);
+        for model in ["gpt-6-astra", BuiltinModelId::Gpt63Astra.as_str()] {
+            let cost = calculate_turn_cost(model, 1_000_000, 1_000_000, 100_000, 100_000);
+            assert!(!cost.pricing_known, "{model}");
+            assert_eq!(cost.total_usd, None, "{model}");
+        }
     }
 
     #[test]

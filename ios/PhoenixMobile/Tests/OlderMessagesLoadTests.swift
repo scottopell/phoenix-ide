@@ -74,6 +74,24 @@ final class OlderMessagesLoadTests: XCTestCase {
         }
     }
 
+    /// A citation counts a window only when its load starts; a second look while it is
+    /// on its way starts nothing.
+    func testALoadStartsOnceAndIsUnderWayAtOnce() async throws {
+        let session = try makeSession()
+        try initTail(session, 50...99)
+        OlderProtocol.body = slice(0...49, older: false)
+        XCTAssertTrue(session.startLoadingOlder())
+        XCTAssertEqual(session.olderMessages.status, .loading)
+        XCTAssertFalse(session.startLoadingOlder(), "already under way")
+        await waitForRequest(1)
+        OlderProtocol.gate.signal()
+        for _ in 0..<200 where session.olderMessages.status == .loading {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(session.messages.map(\.sequence_id).min(), 0)
+        XCTAssertEqual(OlderProtocol.requested.count, 1, "one request")
+    }
+
     func testALoadWhoseWindowWasReplacedIsDropped() async throws {
         let session = try makeSession()
         try initTail(session, 50...99)

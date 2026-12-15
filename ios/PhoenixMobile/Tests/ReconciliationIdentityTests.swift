@@ -545,7 +545,7 @@ private final class StubServer: @unchecked Sendable {
         }
     }
 
-    private static let snapshot = #"{"product_conversation_id":"pc-1","close":null,"canonical_route":"/product-conversations/pc-1","requested_transcript_row_id":"latest-1","canonical_root":{"transcript_row_id":"root-1","slug":"root-1","title":"Root"},"ordinary_lifecycle":"open","latest_transcript_row_id":"latest-1","writable_transcript_row_id":"latest-1","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"Root","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"segments":[{"segment_ordinal":0,"transcript_row_id":"latest-1","slug":"root-1","title":"Root","messages":[],"handoff":null}],"before":null,"has_older":false}"#
+    private static let snapshot = #"{"product_conversation_id":"pc-1","close":null,"canonical_route":"/product-conversations/pc-1","requested_transcript_row_id":"latest-1","canonical_root":{"transcript_row_id":"root-1","slug":"root-1","title":"Root"},"ordinary_lifecycle":"open","latest_transcript_row_id":"latest-1","writable_transcript_row_id":"latest-1","updated_at":"2025-01-02T03:04:05Z","presentation":{"kind":"state","display_name":"Root","presentation_mode":"idle"},"work_identity":null,"source":null,"chain_qa_compatibility":null,"latest_opening":{"status":"none"},"segments":[{"segment_ordinal":0,"transcript_row_id":"latest-1","slug":"root-1","title":"Root","messages":[],"handoff":null}],"before":null,"has_older":false}"#
 
     private func listBody() -> String {
         let rows = products.map { product in

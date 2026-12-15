@@ -16,13 +16,19 @@ final class TranscriptJumpTests: XCTestCase {
             #"{"message_id":"m-target","sequence_id":50,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))
     }
 
-    private static func filler(_ index: Int) -> Message {
-        try! JSONDecoder().decode(Message.self, from: Data(
-            #"{"message_id":"f\#(index)","sequence_id":\#(index < 50 ? index : index + 1),"message_type":"agent","content":[{"type":"text","text":"Filler \#(index), long enough to take more than one line of the screen when drawn."}]}"#.utf8))
+    private static func filler(_ index: Int, tall: Bool = false) -> Message {
+        let text = tall
+            ? String(repeating: "Filler \(index), a row many screens tall, as a long reply is. ", count: 120)
+            : "Filler \(index), long enough to take more than one line of the screen when drawn."
+        return try! JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"f\#(index)","sequence_id":\#(index < 50 ? index : index + 1),"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))
     }
 
+    /// Rows many screens tall, whose heights are only estimated until they are drawn.
+    private var tall = false
+
     private var messages: [Message] {
-        (20..<50).map(Self.filler) + [Self.target] + (50..<80).map(Self.filler)
+        (20..<50).map { Self.filler($0, tall: tall) } + [Self.target] + (50..<80).map { Self.filler($0, tall: tall) }
     }
 
     private func texts() -> [MarkdownText] {
@@ -71,6 +77,25 @@ final class TranscriptJumpTests: XCTestCase {
         let view = try XCTUnwrap(paragraph(), "the row is drawn")
         let off = offCentre(view.rect(of: range), in: view, scroll)
         XCTAssertLessThan(abs(off), 2, "the passage is \(off) pt from the middle")
+    }
+
+    /// A citation names a message, not a passage: its row is brought on screen though the
+    /// rows around it take their heights only as they are drawn.
+    func testAJumpPastTallRowsBringsTheMessageOnScreen() throws {
+        tall = true
+        let (controller, window) = try transcript()
+        defer { window.isHidden = true }
+        let scroll = try XCTUnwrap(controller.collectionView)
+        // A block it does not have: the row is placed by the scroll alone.
+        update(controller, jump: MarkdownJump(
+            messageID: "m-target", blockIndex: 99, range: NSRange(location: 0, length: 0)))
+        RunLoop.main.run(until: Date().addingTimeInterval(1))
+        let view = try XCTUnwrap(
+            all(scroll).compactMap { $0 as? MarkdownTextView }.first { $0.text.contains("Before the table") },
+            "the row is drawn")
+        XCTAssertTrue(
+            scroll.bounds.intersects(view.convert(view.bounds, to: scroll)),
+            "the cited row is on screen")
     }
 
     func testAJumpIntoATableCellOfARowNotOnScreenCentresThePassage() throws {
