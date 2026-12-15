@@ -52,8 +52,8 @@ _RULES = (
         "scripts/ios_release.py", "ui/src/fixtures/assistantFinalization/acl-reply.md",
     )),
     ("Apple CI selection or reporting", SUITES, (
-        "scripts/apple_ci_impact.py", "tests/devpy/test_apple_ci_impact.py",
-        ".github/workflows/apple-main.yml", ".github/workflows/apple-pr.yml",
+        "scripts/apple_ci_impact.py", "scripts/apple_ci_main.py", "tests/devpy/test_apple_ci_impact.py",
+        ".github/workflows/apple-main.yml", ".github/workflows/apple-main-suite.yml", ".github/workflows/apple-pr.yml",
         ".github/workflows/main-failure-issue.yml", ".gitattributes",
     )),
     ("macOS app workflow", ("macos-app", "native-launchd"), (".github/workflows/macos-app.yml",)),

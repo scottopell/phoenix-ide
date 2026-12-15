@@ -40,6 +40,7 @@ PROJECT = ROOT / "ios/PhoenixMobile"
 REPOSITORY = "scottopell/phoenix-ide"
 WORKFLOW = ".github/workflows/apple-main.yml"
 IOS_WORKFLOW = ".github/workflows/ios.yml"
+MAIN_SUITE_WORKFLOW = ".github/workflows/apple-main-suite.yml"
 IOS_JOB = re.compile(r"(unit|fixture) tests \(simulator\) — ([0-9a-f]{40})")
 BUNDLE_ID = "com.scottopell.phoenix-ide"
 MINIMUM_SDK = 26
@@ -188,16 +189,20 @@ def ios_inputs_changed(base, head):
 
 
 def qualifying_run(runs, list_jobs, same_inputs):
-    """Find a same-source pair of green iOS jobs; Apple Main's overall result is independent."""
-    for candidate in sorted(runs, key=lambda item: item["run_number"], reverse=True):
-        if (candidate.get("path"), candidate.get("event"), candidate.get("head_branch")) != (
-            WORKFLOW, "push", "main",
-        ):
-            continue
+    """Use the latest actual iOS execution, not the delivery order of push events."""
+    eligible = [run for run in runs if (run.get("path"), run.get("event"), run.get("head_branch")) == (
+        WORKFLOW, "push", "main",
+    )]
+    latest = None
+    # An active workflow's updated_at can predate its currently running jobs.
+    # Completed workflows cannot contain a job completed after updated_at.
+    for candidate in sorted(eligible, key=lambda run: (run["status"] != "completed", run["updated_at"]), reverse=True):
+        if candidate["status"] == "completed" and latest and candidate["updated_at"] < latest[0][0]:
+            break
 
         relevant = {}
         for job in list_jobs(candidate["id"]):
-            # Reusable workflow jobs are named "<calling job> / <called job>".
+            # Reusable workflow jobs are named "<calling jobs> / <called job>".
             _, separator, name = job["name"].rpartition(" / ")
             if not separator or not (match := IOS_JOB.fullmatch(name)):
                 continue
@@ -206,33 +211,43 @@ def qualifying_run(runs, list_jobs, same_inputs):
             attempt = job["run_attempt"]
             if type(attempt) is not int or attempt <= 0 or attempt in attempts:
                 raise ReleaseError(f"iOS CI run {candidate['id']} has invalid {suite} attempts at {source}")
-            attempts[attempt] = (job["status"], job["conclusion"])
+            attempts[attempt] = job
 
-        passed = []
-        incomplete = []
         for source, jobs in relevant.items():
             if not same_inputs(source, candidate["head_sha"]):
                 continue
             desc = f"iOS CI run {candidate['id']} at {source}"
-            successful = set()
+            effective = {}
             for suite, attempts in jobs.items():
-                for _, (status, conclusion) in sorted(attempts.items(), reverse=True):
-                    if status != "completed":
+                for _, job in sorted(attempts.items(), reverse=True):
+                    if job["status"] != "completed":
                         raise ReleaseError(f"{desc}: {suite} has not finished")
-                    if conclusion in {"cancelled", "skipped"}:
-                        continue  # No result: leave the last actual execution in force.
-                    if conclusion != "success":
-                        raise ReleaseError(f"{desc}: {suite} did not pass ({conclusion})")
-                    successful.add(suite)
-                    break
-            if successful == {"unit", "fixture"}:
-                passed.append(source)
-            elif successful == jobs.keys() and candidate["conclusion"] != "cancelled":
-                incomplete.append(desc)
-        if incomplete:
-            raise ReleaseError(f"{incomplete[0]} has no result for both iOS jobs")
-        if passed:
-            return candidate, passed[0]
+                    if job["conclusion"] not in {"cancelled", "skipped"}:
+                        effective[suite] = job
+                        break
+            if not effective:
+                continue
+            failed = next(((suite, job["conclusion"]) for suite, job in effective.items()
+                           if job["conclusion"] != "success"), None)
+            if failed:
+                error = f"{desc}: {failed[0]} did not pass ({failed[1]})"
+            elif effective.keys() == {"unit", "fixture"}:
+                error = None
+            elif effective.keys() == jobs.keys() and candidate["conclusion"] != "cancelled":
+                error = f"{desc} has no result for both iOS jobs"
+            else:
+                continue  # Incomplete cancellation is not a new test verdict.
+            times = [job["completed_at"] for job in effective.values()]
+            if any(not isinstance(time, str) or not time for time in times):
+                raise ReleaseError(f"{desc} has an unknown completion time")
+            order = (max(times), candidate["run_number"])
+            if latest is None or order > latest[0]:
+                latest = order, error, candidate, source
+    if latest:
+        _, error, run, source = latest
+        if error:
+            raise ReleaseError(error)
+        return run, source
     raise ReleaseError("no iOS CI run on main covers these sources; both Apple Main iOS jobs must pass")
 
 
@@ -261,7 +276,7 @@ def gate(sha):
         return (
             re.fullmatch(r"[0-9a-f]{40}", trigger) is not None
             and git("merge-base", "--is-ancestor", source, sha).returncode == 0
-            and git("diff", "--quiet", trigger, source, "--", WORKFLOW, IOS_WORKFLOW).returncode == 0
+            and git("diff", "--quiet", trigger, source, "--", WORKFLOW, MAIN_SUITE_WORKFLOW, IOS_WORKFLOW).returncode == 0
             and not ios_inputs_changed(source, sha)
         )
 

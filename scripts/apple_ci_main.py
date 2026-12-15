@@ -38,7 +38,6 @@ def still_current(suite, source, trigger):
         git("merge-base", "--is-ancestor", trigger, source)
     except subprocess.CalledProcessError:
         return False
-    recipe = compare(trigger, source)
     current = compare(source, live)
     # Only the workflow definitions come from the trigger; application inputs
     # may change freely before acquiring the serialized slot.
@@ -46,7 +45,7 @@ def still_current(suite, source, trigger):
         "macos-app": "macos-app.yml", "native-launchd": "macos-app.yml", "bash-launch": "bash-launch.yml",
         "helper": "release-helper.yml", "ios": "ios.yml",
     }[suite]]
-    return recipe.complete and current.complete and suite not in current.suites and not git(
+    return current.complete and suite not in current.suites and not git(
         "diff", "--name-only", trigger, source, "--", *(f".github/workflows/{p}" for p in recipe_paths),
     )
 
@@ -92,7 +91,7 @@ def report(suite, source, result):
     title = TITLES[suite]
     issues = api_rows(f"repos/{repo}/issues?state=open&per_page=100")
     number = next((row["number"] for row in issues if row["title"] == title and "pull_request" not in row), None)
-    identity = f"Tested source `{source}`" if source else f"Push `{trigger}`; source not resolved"
+    identity = f"Selected source `{source}`" if source else f"Push `{trigger}`; source not resolved"
     if result == "success":
         if number is not None and still_current(suite, source, trigger):
             gh("issue", "close", str(number), "--repo", repo, "--comment", f"Green again. {identity}: {run_url}")

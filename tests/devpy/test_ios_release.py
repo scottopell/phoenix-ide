@@ -32,13 +32,14 @@ def ci_run(number, **changes):
     return {
         "id": number, "run_number": number, "path": release.WORKFLOW, "event": "push",
         "head_branch": "main", "head_sha": SHA, "status": "completed", "conclusion": "success",
+        "updated_at": f"2026-12-15T00:00:{number:02d}Z",
     } | changes
 
 
 def ci_job(suite, source=SHA, **changes):
     return {
         "name": f"iOS / {suite} tests (simulator) — {source}", "run_attempt": 1,
-        "status": "completed", "conclusion": "success",
+        "status": "completed", "conclusion": "success", "completed_at": "2026-12-15T00:00:01Z",
     } | changes
 
 
@@ -80,6 +81,12 @@ class GateTests(unittest.TestCase):
         self.assertEqual((run["id"], source), (3, SHA))
         with self.assertRaisesRegex(release.ReleaseError, "run 2 .*fixture did not pass"):
             self.qualify(ci_run(1), ci_run(2), jobs={2: failed})
+
+    def test_older_event_validating_later_takes_precedence_over_a_newer_green_run(self):
+        later = "2026-12-15T00:00:09Z"
+        failed_later = [ci_job("unit", conclusion="failure", completed_at=later), ci_job("fixture")]
+        with self.assertRaisesRegex(release.ReleaseError, "run 1 .*unit did not pass"):
+            self.qualify(ci_run(1, updated_at=later), ci_run(2), jobs={1: failed_later})
 
     def test_newest_observed_failure_is_not_hidden_by_a_cancellation(self):
         failed = [ci_job("unit", conclusion="failure"), ci_job("fixture", conclusion="cancelled")]

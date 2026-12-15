@@ -1,0 +1,26 @@
+# Apple checks in GitHub Actions
+
+PRs run the ordinary Linux checks. No GitHub Mac runner starts unless a maintainer adds an Apple label:
+
+| Label | GitHub Mac jobs |
+| --- | --- |
+| `ci:macos` | Swift desktop app and packaging, native launchd restart, Bash launch, and release-helper qualification |
+| `ci:ios` | iOS unit/device build and simulator fixture suites |
+
+Adding a label requests only that label's jobs for the current PR head, including on a draft. Pushes and reopens request all labels still present; removal stops future requests, not jobs already running. Fork PRs use read-only `pull_request` jobs without secrets and remain subject to GitHub's fork-run approval. The Linux advice job updates one comment with missing labels when it finds potentially affected Apple code. It never labels a PR or runs its code with a write token.
+
+## Main
+
+`Apple Main` classifies each push's full `before` → `after` comparison on Ubuntu. An unknown or incomplete comparison selects conservatively. Every selected suite has its own concurrency group. GitHub leaves the running suite alone and can replace its one pending entry. Once a suite gets the slot it resolves `main` again, so the surviving work tests the latest tree, including changes from replaced entries. The resolved SHA is in each job's name. Unrelated pushes don't enter the suite's queue; for example, editing only Swift desktop code doesn't queue native launchd.
+
+Each suite records failures in its own issue with the source, run and failed step or GitHub's incomplete outcome. Queue replacement before the suite gets a slot is not a failed test. A successful run closes an issue only when it still covers main. For a GitHub runner shortage or cancellation, look at the Actions job and rerun the affected `Apple Main` run; a rerun resolves current main again. Ordinary Linux `CI` remains per commit.
+
+For deliberate diagnostics, use Actions → **Bash launch settlement** (select the ref) or **macOS app** (the owned-Chrome diagnostic; enter its exact source SHA). An explicit **CI** dispatch still qualifies the release helper on Linux and macOS. These runs don't require PR labels.
+
+## Release boundaries
+
+An ordinary version push keeps both release-helper platforms in the exact-source `CI` workflow, including a version-only bump. That work never uses the Apple Main queue. Release checks exact successful CI and, for sources that carry helper qualification, both matching receipts. It verifies the full Linux and Apple asset set before making a private draft public. If an exact-tag retry's helper receipts expired, rerun the original source's push CI rather than substituting a newer main run or a manual dispatch.
+
+[TestFlight](../ios/README.md#testflight) is separate. Both real iOS jobs in an Apple Main push run must have passed for the same iOS inputs. A successful workflow that skipped iOS does not qualify; during rollout TestFlight needs the first genuine Apple Main iOS result.
+
+See [the historical replay](apple-ci-replay.md) for observed job counts and what the new rules would have selected.
