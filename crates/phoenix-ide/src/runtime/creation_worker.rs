@@ -8158,7 +8158,6 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_install,
                     )
-                    .map_err(Clone::clone)
                 },
             );
             drop(lock);
@@ -8583,7 +8582,6 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_cancelled_install,
                     )
-                    .map_err(Clone::clone)
                 },
             );
             drop(cancelled_lock);
@@ -8711,7 +8709,6 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_install,
                     )
-                    .map_err(Clone::clone)
                 },
             );
             drop(lock);
@@ -8880,7 +8877,6 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_install,
                     )
-                    .map_err(Clone::clone)
                 },
             );
             drop(takeover_lock);
@@ -8949,7 +8945,6 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_successor,
                     )
-                    .map_err(Clone::clone)
                 },
             );
             drop(lock);
@@ -9206,7 +9201,7 @@ mod product_creation_delivery_replay_tests {
                 |_| Err(
                     "a complete one-root receipt prefix must not admit another link".to_owned()
                 ),
-                |(), ()| Err(
+                |(), _| Err(
                     "a complete one-root receipt prefix must not record another receipt".to_owned()
                 ),
             )
