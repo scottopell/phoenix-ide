@@ -1,6 +1,6 @@
 use std::ffi::CString;
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
@@ -574,7 +574,7 @@ fn verify_owned_directory_fd(
         libc::openat(
             directory.as_raw_fd(),
             marker_name.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK,
         )
     };
     let marker_present = if marker_fd < 0 {
@@ -592,7 +592,7 @@ fn verify_owned_directory_fd(
         }
     } else {
         // SAFETY: openat returned a newly-owned file descriptor.
-        let mut marker_file = unsafe { File::from_raw_fd(marker_fd) };
+        let marker_file = unsafe { File::from_raw_fd(marker_fd) };
         let metadata = marker_file
             .metadata()
             .map_err(CompositionCleanupError::from)?;
@@ -606,15 +606,13 @@ fn verify_owned_directory_fd(
                 "composition owner marker permissions are not private",
             ));
         }
-        let mut actual = String::new();
-        std::io::Read::read_to_string(&mut marker_file, &mut actual).map_err(|error| {
-            if error.kind() == std::io::ErrorKind::InvalidData {
-                CompositionCleanupError::conflict("composition owner marker is not valid UTF-8")
-            } else {
-                error.into()
-            }
-        })?;
-        if actual != marker(authority) {
+        let expected = marker(authority);
+        let mut actual = Vec::with_capacity(expected.len());
+        marker_file
+            .take(expected.len() as u64 + 1)
+            .read_to_end(&mut actual)
+            .map_err(CompositionCleanupError::from)?;
+        if actual != expected.as_bytes() {
             return Err(CompositionCleanupError::conflict(
                 "composition owner marker does not match persisted authority",
             ));
@@ -1113,6 +1111,43 @@ mod tests {
                 Err(CompositionCleanupError::Conflict(_))
             ));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_fifo_owner_marker_without_blocking() {
+        use std::os::unix::ffi::OsStrExt;
+
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        let marker_path = stage.join(".phoenix-owner");
+        fs::remove_file(&marker_path).unwrap();
+        let marker_path_c = CString::new(marker_path.as_os_str().as_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(marker_path_c.as_ptr(), 0o600) }, 0);
+
+        assert!(matches!(
+            validate_owned_for_cleanup(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_oversized_owner_marker_without_unbounded_read() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        let mut oversized = marker(&authority).into_bytes();
+        oversized.resize(64 * 1024, b'x');
+        fs::write(stage.join(".phoenix-owner"), oversized).unwrap();
+
+        assert!(matches!(
+            validate_owned_for_cleanup(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
     }
 
     #[cfg(unix)]
