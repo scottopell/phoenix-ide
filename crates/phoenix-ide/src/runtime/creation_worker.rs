@@ -6024,7 +6024,7 @@ mod product_creation_delivery_replay_tests {
                 async move { process_product_creation_until_closed(&manager, claimed).await },
             )
         };
-        tokio::time::timeout(Duration::from_secs(10), entered)
+        phoenix_time::timer::timeout(Duration::from_secs(10), entered)
             .await
             .expect("claimed worker reaches post-worktree hook before timeout")
             .expect("post-worktree hook reports worker arrival");
@@ -6069,7 +6069,7 @@ mod product_creation_delivery_replay_tests {
         resume_old_worker
             .send(())
             .expect("interrupted worker remains paused until takeover");
-        let old_result = tokio::time::timeout(Duration::from_secs(10), old_worker)
+        let old_result = phoenix_time::timer::timeout(Duration::from_secs(10), old_worker)
             .await
             .expect("resumed old worker completes before timeout")
             .expect("old worker task joins");
