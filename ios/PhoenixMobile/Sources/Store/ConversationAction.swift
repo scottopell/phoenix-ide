@@ -57,6 +57,7 @@ enum ClientOperation {
     case archive
     case close
     case readState
+    case rename
     case conversationAction(ConversationAction)
 
     enum DeliveryPolicy: Equatable {
@@ -68,7 +69,7 @@ enum ClientOperation {
         switch self {
         case .chat:
             return .outboxed
-        case .archive, .close, .readState, .conversationAction:
+        case .archive, .close, .readState, .rename, .conversationAction:
             return .onlineOnly
         }
     }

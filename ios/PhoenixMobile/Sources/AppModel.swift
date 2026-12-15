@@ -1365,6 +1365,38 @@ final class AppModel {
         }
     }
 
+    /// How a rename names the conversation.
+    enum Rename: Equatable {
+        case title(String)
+        /// The server generates a name from the opening message.
+        case generated
+    }
+
+    /// The server's answer is not put into the list: the list stream sends the renamed row,
+    /// and this answer may be older than a list the stream has already sent.
+    @discardableResult
+    func renameProductConversation(_ conversation: Conversation, _ rename: Rename) async -> Bool {
+        guard ClientOperation.rename.policy == .onlineOnly,
+              let api, connectivity.isOnline
+        else {
+            lastActionError = "Renaming needs a connection."
+            return false
+        }
+        let reference = conversation.aggregateIdentity
+        do {
+            switch rename {
+            case .title(let title):
+                _ = try await api.renameProductConversation(reference: reference, title: title)
+            case .generated:
+                _ = try await api.regenerateProductConversationName(reference: reference)
+            }
+            return true
+        } catch {
+            lastActionError = (error as? APIError)?.errorDescription ?? error.localizedDescription
+            return false
+        }
+    }
+
     @discardableResult
     func closeProductConversation(_ conversation: Conversation) async -> Bool {
         _ = confirmationRehydrationGenerations.begin(
@@ -1712,13 +1744,17 @@ final class AppModel {
     }
 
     #if DEBUG
-    func installAPIForTesting(baseURL: URL = URL(string: "http://127.0.0.1:1")!) {
+    func installAPIForTesting(
+        baseURL: URL = URL(string: "http://127.0.0.1:1")!,
+        configuration: URLSessionConfiguration = .default
+    ) {
         apiGeneration &+= 1
         aggregateEventTask?.cancel()
         aggregateEventTask = nil
         aggregateEventTaskId = nil
         cancelAggregateReconciliation()
-        api = PhoenixAPI(baseURL: baseURL, password: nil, allowSelfSigned: false)
+        api = PhoenixAPI(
+            baseURL: baseURL, password: nil, allowSelfSigned: false, configuration: configuration)
     }
 
     var apiGenerationForTesting: Int { apiGeneration }

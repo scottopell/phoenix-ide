@@ -15,6 +15,8 @@ struct ConversationListView: View {
     @State private var openingCoordinator = false
     @State private var scope = ListScope.active
     @State private var query = ""
+    @State private var renaming: Conversation?
+    @State private var renameText = ""
 
     /// Which conversations the list shows: those open, or those closed (archived).
     enum ListScope: String, CaseIterable, Identifiable {
@@ -188,6 +190,29 @@ struct ConversationListView: View {
                 Text(closeConfirmationMessage)
             }
             .alert(
+                "Rename Conversation",
+                isPresented: Binding(
+                    get: { renaming != nil },
+                    set: { if !$0 { renaming = nil } })
+            ) {
+                TextField("Name", text: $renameText)
+                    .accessibilityIdentifier("conversationList.rename.name")
+                Button("Save") {
+                    guard let conversation = renaming else { return }
+                    let title = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                    Task { await model.renameProductConversation(conversation, .title(title)) }
+                }
+                .disabled(Self.renameTitle(renameText) == nil || !model.connectivity.isOnline)
+                Button("Generate Name") {
+                    guard let conversation = renaming else { return }
+                    Task { await model.renameProductConversation(conversation, .generated) }
+                }
+                .disabled(!model.connectivity.isOnline)
+                Button("Cancel", role: .cancel) {}
+            } message: {
+                Text("Generate Name names it from its opening message.")
+            }
+            .alert(
                 "Action failed",
                 isPresented: Binding(
                     get: { model.lastActionError != nil },
@@ -341,6 +366,19 @@ struct ConversationListView: View {
         conversation.canBeUnread ? conversation.product_conversation_id : nil
     }
 
+    /// An open conversation of the list can be renamed; the Coordinator and history cannot.
+    static func offersRename(for conversation: Conversation, isCoordinator: Bool) -> Bool {
+        !isCoordinator && conversation.archived != true
+            && conversation.product_conversation_id != nil && conversation.product_close_action != nil
+    }
+
+    /// The name a rename sends, or nil for one the server refuses: 1 to 200 characters
+    /// after trimming.
+    static func renameTitle(_ text: String) -> String? {
+        let title = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (1...200).contains(title.unicodeScalars.count) ? title : nil
+    }
+
     /// A row's only trailing swipe is Close, for an open conversation.
     static func offersClose(for conversation: Conversation, isCoordinator: Bool) -> Bool {
         !isCoordinator && conversation.archived != true
@@ -418,6 +456,17 @@ struct ConversationListView: View {
                             cachedPr: model.listStore.cachedPr(forAggregateId: conversation.aggregateIdentity))
                     }
                     .accessibilityIdentifier("conversationList.row.\(conversation.aggregateIdentity)")
+                    .contextMenu {
+                        if Self.offersRename(for: conversation, isCoordinator: isCoordinator) {
+                            Button {
+                                renameText = conversation.title ?? ""
+                                renaming = conversation
+                            } label: {
+                                Label("Rename", systemImage: "pencil")
+                            }
+                            .disabled(!model.connectivity.isOnline)
+                        }
+                    }
                     .swipeActions(edge: .leading, allowsFullSwipe: true) {
                         if let productConversationId = Self.readSwipeTarget(for: conversation) {
                             let unread = model.listStore.readState(forAggregateId: productConversationId) != .read

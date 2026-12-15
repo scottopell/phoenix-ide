@@ -298,6 +298,16 @@ struct PhoenixAPI: Sendable {
         return try await send(req, as: type)
     }
 
+    private func patch<T: Decodable>(
+        _ path: String, body: [String: Any], as type: T.Type
+    ) async throws -> T {
+        var req = try request(path: path)
+        req.httpMethod = "PATCH"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try JSONSerialization.data(withJSONObject: body)
+        return try await send(req, as: type)
+    }
+
     // MARK: - Endpoints
 
     func authStatus() async throws -> AuthStatusResponse {
@@ -503,6 +513,24 @@ struct PhoenixAPI: Sendable {
             "api/product-conversations/\(productConversationId)/unread",
             body: [:],
             as: ProductConversationReadState.self)
+    }
+
+    func renameProductConversation(reference: String, title: String) async throws
+        -> ProductConversationListRow
+    {
+        try await patch(
+            "api/product-conversations/\(reference)/title",
+            body: ["title": title],
+            as: ProductConversationListRow.self)
+    }
+
+    func regenerateProductConversationName(reference: String) async throws
+        -> ProductConversationListRow
+    {
+        try await post(
+            "api/product-conversations/\(reference)/regenerate-name",
+            body: [:],
+            as: ProductConversationListRow.self)
     }
 
     func closeProductConversation(reference: String) async throws {
