@@ -14,3 +14,7 @@ Reported from TestFlight: after tapping Send, the sent text stays in the message
 ## Blocked on
 
 A repro on a device. Still untried: dictation, a hardware keyboard, and real-device timing. A device step was added to the device checklist. If it reproduces, the likely fix is to commit the field's pending text before clearing it, or to clear through the text view rather than only through the binding.
+
+## Fixed by analysis
+
+Sending while a turn runs (a steering message) left the words in the field until a chain of main-actor hops reached `recordSubmission`: the tap's Task, `sendDraft`, then the row's handoff gate. Each hop waited behind the stream's SSE and layout work. Send now moves the words into the submission inside the tap handler (`takeDraftForSend`), before any wait. Only the write and the queueing are awaited (`sendTaken`). The field is also made anew on each send, keeping focus. See `DraftSubmissionTests.testSendEmptiesTheDraftBeforeAnyWait`.

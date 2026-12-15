@@ -533,15 +533,23 @@ final class ConversationSession {
     /// either in the draft or in the queue, never in both or neither. False when
     /// the send was refused; the contents are then back in the draft.
     func sendDraft() async -> Bool {
-        guard !isHardDeleted, ClientOperation.chat.policy == .outboxed, acceptsChatMessage else { return false }
+        guard let localId = takeDraftForSend() else { return false }
+        return await sendTaken(localId: localId)
+    }
+
+    /// The first half of a send, run when Send is tapped: checks the send can go and
+    /// moves the draft into a submission at once, so the composer is empty before any
+    /// wait. Nil when nothing was taken.
+    func takeDraftForSend() -> String? {
+        guard !isHardDeleted, ClientOperation.chat.policy == .outboxed, acceptsChatMessage else { return nil }
         let draft = self.draft
-        guard draft.submission == nil else { return false }
+        guard draft.submission == nil else { return nil }
         guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.images.isEmpty
             || !draft.annotations.isEmpty
-        else { return false }
+        else { return nil }
         guard outbox.isReadable else {
             lastErrorToast = "Queued messages here can't be read, so this can't be sent. Your draft is kept."
-            return false
+            return nil
         }
         // Returned images may have joined ones staged since: all are kept, and the
         // send waits until enough are removed.
@@ -549,14 +557,23 @@ final class ConversationSession {
               ImageProcessing.encodedSize(of: draft.images) <= ImageProcessing.maxTotalEncodedBytes
         else {
             lastErrorToast = "Too many images to send at once. Remove some and try again."
-            return false
+            return nil
         }
         let localId = UUID().uuidString.lowercased()
+        guard draft.takeSubmission(localId: localId) else { return nil }
+        return localId
+    }
+
+    /// The rest of a send `takeDraftForSend` started: the submission is written, then
+    /// queued. A failed write, or a row that no longer takes messages, returns the
+    /// words to the draft.
+    func sendTaken(localId: String) async -> Bool {
+        let draft = self.draft
         // One handoff at a time per row: no delivery trigger moves this submission
         // while its send is recording it.
         let sent = await draft.handoff.run { [self] () -> Bool in
-            guard draft.submission == nil else { return false }
-            guard await draft.recordSubmission(localId: localId) == .recorded else {
+            guard draft.submission?.local_id == localId else { return false }
+            guard await draft.recordTakenSubmission(localId: localId) == .recorded else {
                 lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
                 return false
             }

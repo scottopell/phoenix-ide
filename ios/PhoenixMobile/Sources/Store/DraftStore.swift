@@ -515,10 +515,12 @@ final class ComposerDraft {
     }
 
     /// Moves the draft's text, images and annotations into a submission under
-    /// `localId`, with one save of the whole draft. A stood-in draft records in
-    /// memory at once. A failed save returns the contents to the draft.
-    func recordSubmission(localId: String) async -> RecordResult {
-        guard stored.submission == nil else { return .failed }
+    /// `localId`, at once and without a save: the composer is empty as soon as this
+    /// returns. `recordTakenSubmission` then writes it. False when a submission is
+    /// already held.
+    @discardableResult
+    func takeSubmission(localId: String) -> Bool {
+        guard stored.submission == nil else { return false }
         pendingSave?.cancel()
         pendingSave = nil
         var next = stored
@@ -530,10 +532,24 @@ final class ComposerDraft {
         next.annotations = []
         stored = next
         submissionStage = .recording
+        return true
+    }
+
+    /// Writes the submission `takeSubmission` took under `localId`, with one save of
+    /// the whole draft. A stood-in draft records in memory at once. A failed save
+    /// returns the contents to the draft.
+    func recordTakenSubmission(localId: String) async -> RecordResult {
+        guard stored.submission?.local_id == localId, submissionStage == .recording else { return .failed }
         if durability == .standIn { return .recorded }
         if await write() { return .recorded }
         returnSubmission()
         return .failed
+    }
+
+    /// `takeSubmission`, then `recordTakenSubmission`.
+    func recordSubmission(localId: String) async -> RecordResult {
+        guard takeSubmission(localId: localId) else { return .failed }
+        return await recordTakenSubmission(localId: localId)
     }
 
     /// Puts a submission's contents back in front of what the draft holds now.
