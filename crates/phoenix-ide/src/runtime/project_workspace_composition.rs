@@ -430,6 +430,7 @@ impl LinkCreationPermit for crate::db::ProjectCompositionLinkPermit {}
 #[cfg(test)]
 impl LinkCreationPermit for () {}
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn create_project_composition_links<P: LinkCreationPermit>(
     authority: &ProjectCompositionAuthority,
     lock: &WorkspaceEffectLock,
@@ -475,6 +476,7 @@ pub(super) fn create_project_composition_links_without_lock<P: LinkCreationPermi
     )
 }
 
+#[allow(clippy::too_many_lines)]
 fn create_project_composition_links_inner<P: LinkCreationPermit>(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
@@ -720,6 +722,7 @@ pub(super) fn acquire_workspace_effect_lock(
     })
 }
 
+#[cfg(test)]
 pub(super) fn acquire_workspace_effect_lock_with_contention_hook(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
@@ -1620,7 +1623,7 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            create_project_composition_links_without_lock(
+            create_project_composition_links_without_lock::<()>(
                 &authority,
                 &parent,
                 &stage_identity,
