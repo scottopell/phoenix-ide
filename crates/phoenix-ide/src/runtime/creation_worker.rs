@@ -92,15 +92,708 @@ async fn checkpoint_product_creation_stage(
 }
 
 #[allow(clippy::too_many_lines)]
-async fn process_claimed_product_creation(
+#[derive(Debug, PartialEq, Eq)]
+enum ReadyProjectRoot {
+    Managed {
+        ordinal: i64,
+        path: PathBuf,
+        oid: String,
+        token: String,
+    },
+    Shared {
+        path: String,
+        identity: crate::db::project_root_capture::DirectoryIdentity,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct CompleteProjectReadiness {
+    roots: Vec<ReadyProjectRoot>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+#[allow(
+    dead_code,
+    reason = "Project retirement observation is not wired into Close"
+)]
+enum ManagedRetirementObservation {
+    Present,
+    Absent,
+}
+
+#[allow(
+    dead_code,
+    reason = "Project retirement observation is not wired into Close"
+)]
+fn observe_managed_retirement_target(
+    target: &crate::db::ProjectManagedRetirementTarget,
+) -> Result<ManagedRetirementObservation, String> {
+    let path = Path::new(&target.destination);
+    match crate::db::project_root_capture::DirectoryIdentity::observe(path) {
+        Ok(identity) if identity == target.identity => Ok(ManagedRetirementObservation::Present),
+        Ok(_) => Err("managed retirement target physical identity changed".into()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match std::fs::symlink_metadata(path) {
+                Err(missing) if missing.kind() == std::io::ErrorKind::NotFound => {
+                    Ok(ManagedRetirementObservation::Absent)
+                }
+                Ok(_) => Err("managed retirement target is an unproven occupant".into()),
+                Err(other) => Err(format!(
+                    "managed retirement target cannot be inspected: {other}"
+                )),
+            }
+        }
+        Err(e) => Err(format!("managed retirement target cannot be observed: {e}")),
+    }
+}
+
+fn observe_project_root_identity(
+    root: &crate::db::ProjectRootIntent,
+) -> Result<crate::db::project_root_capture::DirectoryIdentity, String> {
+    let (path, expected) = match root {
+        crate::db::ProjectRootIntent::ManagedGit {
+            resolved, identity, ..
+        }
+        | crate::db::ProjectRootIntent::SharedGit {
+            resolved, identity, ..
+        }
+        | crate::db::ProjectRootIntent::SharedDirectory {
+            resolved, identity, ..
+        } => (resolved, identity),
+    };
+    let actual = crate::db::project_root_capture::DirectoryIdentity::observe(Path::new(path))
+        .map_err(|e| format!("Project root cannot be observed at {path}: {e}"))?;
+    if &actual != expected {
+        return Err(format!("Project root identity changed at {path}"));
+    }
+    Ok(actual)
+}
+
+async fn resolve_project_root_pin(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    repository: &str,
+    identity: &crate::db::project_root_capture::DirectoryIdentity,
+    ordinal: usize,
+) -> Result<(String, String), String> {
+    let job = &claimed.job;
+    let ordinal_i64 = i64::try_from(ordinal).map_err(|error| error.to_string())?;
+    if let Some(pin) = manager
+        .db()
+        .claimed_project_root_pin(&job.request_id, &claimed.claim, ordinal_i64)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Ok(pin);
+    }
+    let repo = repository.to_owned();
+    let identity = identity.clone();
+    let pin = tokio::task::spawn_blocking(move || {
+        let path = Path::new(&repo);
+        let _lock = RepositoryMutationLock::acquire(path).map_err(|error| error.0)?;
+        if crate::db::project_root_capture::DirectoryIdentity::observe(path)
+            .map_err(|error| error.to_string())?
+            != identity
+        {
+            return Err(
+                "Project managed source identity changed before pin resolution".to_string(),
+            );
+        }
+        let pin = strict_product_creation_pin_locked(path)?;
+        if crate::db::project_root_capture::DirectoryIdentity::observe(path)
+            .map_err(|error| error.to_string())?
+            != identity
+        {
+            return Err(
+                "Project managed source identity changed during pin resolution".to_string(),
+            );
+        }
+        Ok(pin)
+    })
+    .await
+    .map_err(|error| error.to_string())??;
+    if !manager
+        .db()
+        .observe_project_creation_root_pin(
+            &job.request_id,
+            u32::try_from(ordinal).map_err(|error| error.to_string())?,
+            &claimed.claim,
+            &pin.0,
+            &pin.1,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("Project pin or claim changed".into());
+    }
+    Ok(pin)
+}
+
+async fn resolve_project_root_pins(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    workspace: &crate::db::AcceptedProjectWorkspace,
+) -> Result<Vec<Option<(String, String)>>, String> {
+    let mut pins = Vec::with_capacity(workspace.roots.len());
+    for (ordinal, root) in workspace.roots.iter().enumerate() {
+        match root {
+            crate::db::ProjectRootIntent::ManagedGit {
+                resolved: repository,
+                identity,
+                ..
+            } => pins.push(Some(
+                resolve_project_root_pin(manager, claimed, repository, identity, ordinal).await?,
+            )),
+            crate::db::ProjectRootIntent::SharedGit { .. }
+            | crate::db::ProjectRootIntent::SharedDirectory { .. } => pins.push(None),
+        }
+    }
+    Ok(pins)
+}
+
+fn create_project_managed_worktree_if_missing(
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    root: &crate::db::ProjectRootIntent,
+    repository: &str,
+    destination: &Path,
+    destination_str: &str,
+    oid: &str,
+    token: &str,
+) -> Result<(), String> {
+    if !destination.try_exists().map_err(|e| e.to_string())? {
+        for captured in &workspace.roots {
+            observe_project_root_identity(captured)?;
+        }
+        ensure_phoenix_staging_ignored(Path::new(repository))?;
+        std::fs::create_dir_all(
+            destination
+                .parent()
+                .ok_or("Project destination lacks parent")?,
+        )
+        .map_err(|e| e.to_string())?;
+        observe_project_root_identity(root)?;
+        run_git_with_timeout(
+            Path::new(repository),
+            &["worktree", "add", "--detach", destination_str, oid],
+            Duration::from_secs(30),
+        )?;
+        write_project_creation_owner_witness(destination, token)?;
+    }
+    Ok(())
+}
+
+async fn observe_ready_managed_project_root(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    ordinal: usize,
+    root: &crate::db::ProjectRootIntent,
+    repository: &str,
+    pin: &(String, String),
+) -> Result<ReadyProjectRoot, String> {
+    let ordinal = i64::try_from(ordinal).map_err(|error| error.to_string())?;
+    observe_project_root_identity(root)?;
+    let destination = deterministic_worktree_path(
+        repository,
+        &format!("{}-root-{ordinal}", claimed.job.product_conversation_id),
+    );
+    let destination_str = destination
+        .to_str()
+        .ok_or("Project destination is not UTF-8")?;
+    let lock = tokio::task::spawn_blocking({
+        let repository = repository.to_owned();
+        move || RepositoryMutationLock::acquire(Path::new(&repository)).map_err(|e| e.0)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    observe_project_root_identity(root)?;
+    let reservation = manager
+        .db()
+        .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+            request_id: &claimed.job.request_id,
+            claim: &claimed.claim,
+            ordinal,
+            repository,
+            destination: destination_str,
+            oid: &pin.0,
+            expected_token: None,
+        })
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Project reservation identity or claim mismatch")?;
+    let token = reservation
+        .reservation
+        .ownership_token
+        .as_deref()
+        .ok_or("Project reservation token missing")?;
+    create_project_managed_worktree_if_missing(
+        workspace,
+        root,
+        repository,
+        &destination,
+        destination_str,
+        &pin.0,
+        token,
+    )?;
+    let observation = observe_registered_project_worktree(
+        &lock,
+        &ProjectWorktreeObservationInput {
+            reservation: &reservation.reservation,
+            request_id: &claimed.job.request_id,
+            ordinal,
+            generation: claimed.claim.generation,
+        },
+        Path::new(repository),
+        &destination,
+        &pin.0,
+    )?;
+    if !manager
+        .db()
+        .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+            request_id: &observation.request_id,
+            claim: &claimed.claim,
+            ordinal: observation.ordinal,
+            repository: observation
+                .repository
+                .to_str()
+                .ok_or("repository is not UTF-8")?,
+            destination: observation
+                .destination
+                .to_str()
+                .ok_or("destination is not UTF-8")?,
+            oid: &observation.oid,
+            token: &observation.token,
+            identity: &observation.identity,
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        return Err("Project observation or claim changed before recording".into());
+    }
+    Ok(ReadyProjectRoot::Managed {
+        ordinal,
+        path: observation.destination,
+        oid: observation.oid,
+        token: observation.token,
+    })
+}
+
+async fn observe_ready_project_root(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    ordinal: usize,
+    root: &crate::db::ProjectRootIntent,
+    pin: Option<&(String, String)>,
+) -> Result<ReadyProjectRoot, String> {
+    match root {
+        crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
+            let pin = pin.ok_or("Project managed root pin missing")?;
+            observe_ready_managed_project_root(
+                manager, claimed, workspace, ordinal, root, resolved, pin,
+            )
+            .await
+        }
+        crate::db::ProjectRootIntent::SharedGit {
+            resolved, identity, ..
+        }
+        | crate::db::ProjectRootIntent::SharedDirectory {
+            resolved, identity, ..
+        } => {
+            let observed = observe_project_root_identity(root)?;
+            if &observed != identity {
+                return Err("Project shared root identity changed".into());
+            }
+            Ok(ReadyProjectRoot::Shared {
+                path: resolved.clone(),
+                identity: observed,
+            })
+        }
+    }
+}
+
+async fn verify_complete_project_readiness(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    mut roots: Vec<ReadyProjectRoot>,
+) -> Result<CompleteProjectReadiness, String> {
+    for (root, ready) in workspace.roots.iter().zip(roots.iter_mut()) {
+        match ready {
+            ReadyProjectRoot::Shared { identity, .. } => {
+                *identity = observe_project_root_identity(root)?;
+            }
+            ReadyProjectRoot::Managed { .. } => {
+                observe_project_root_identity(root)?;
+            }
+        }
+    }
+    let current = manager
+        .db()
+        .claimed_project_workspace(&claimed.job.request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Project claim expired before readiness")?;
+    if current != *workspace || roots.len() != current.roots.len() {
+        return Err("Project capture changed before readiness".into());
+    }
+    Ok(CompleteProjectReadiness { roots })
+}
+
+async fn observe_complete_project_readiness(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    accepted_workspace: crate::db::AcceptedProjectWorkspace,
+) -> Result<CompleteProjectReadiness, String> {
+    let current = manager
+        .db()
+        .claimed_project_workspace(&claimed.job.request_id, &claimed.claim)
+        .await
+        .map_err(|e| e.to_string())?
+        .ok_or("Project claim expired before preflight")?;
+    if current != accepted_workspace {
+        return Err("Project capture changed before preflight".into());
+    }
+    for root in &accepted_workspace.roots {
+        observe_project_root_identity(root)?;
+    }
+    let pins = resolve_project_root_pins(manager, claimed, &accepted_workspace).await?;
+    for root in &accepted_workspace.roots {
+        observe_project_root_identity(root)?;
+    }
+    let mut roots = Vec::with_capacity(accepted_workspace.roots.len());
+    for (ordinal, (root, pin)) in accepted_workspace.roots.iter().zip(&pins).enumerate() {
+        roots.push(
+            observe_ready_project_root(
+                manager,
+                claimed,
+                &accepted_workspace,
+                ordinal,
+                root,
+                pin.as_ref(),
+            )
+            .await?,
+        );
+    }
+    verify_complete_project_readiness(manager, claimed, &accepted_workspace, roots).await
+}
+
+struct ProductCreationTarget {
+    cwd: String,
+    conv_mode: ConvMode,
+    authority_kind: phoenix_core::work_scope::AuthorityKind,
+    environment: phoenix_core::work_scope::EnvironmentContext,
+    logical_base: Option<String>,
+    staging_repo: Option<String>,
+    staging_oid: Option<String>,
+}
+
+async fn resolve_managed_product_creation_pin(
+    manager: &RuntimeManager,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    repository: &str,
+    current_stage: &mut crate::db::ProductCreationProvisioningStage,
+) -> Result<(String, String), String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
+    checkpoint_product_creation_stage(manager, claimed, current_stage, Stage::ResolveStartingPin)
+        .await?;
+    let job = &claimed.job;
+    if let (Some(oid), Some(base)) = (
+        job.pin_exact_checkout_oid.clone(),
+        job.pin_logical_base.clone(),
+    ) {
+        return Ok((oid, base));
+    }
+    let repository = repository.to_owned();
+    let resolved =
+        tokio::task::spawn_blocking(move || strict_product_creation_pin(Path::new(&repository)))
+            .await
+            .map_err(|error| format!("starting-pin join failed: {error}"))??;
+    match manager
+        .db()
+        .pin_product_creation_once(
+            &job.request_id,
+            &claimed.claim,
+            &resolved.0,
+            &resolved.1,
+            "fresh",
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        crate::db::ProductCreationPinOutcome::Pinned(_)
+        | crate::db::ProductCreationPinOutcome::Same(_) => Ok(resolved),
+        crate::db::ProductCreationPinOutcome::Conflict(existing) => Ok((
+            existing
+                .pin_exact_checkout_oid
+                .ok_or_else(|| "conflicting pin lacked OID".to_string())?,
+            existing
+                .pin_logical_base
+                .ok_or_else(|| "conflicting pin lacked logical base".to_string())?,
+        )),
+    }
+}
+
+async fn reserve_managed_product_creation_worktree(
+    manager: &RuntimeManager,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    repository: &str,
+    oid: &str,
+) -> Result<(PathBuf, crate::db::ProductCreationResourceReservation), String> {
+    let job = &claimed.job;
+    let planned_path =
+        deterministic_worktree_path(repository, job.product_conversation_id.as_str());
+    let reservation_id = format!("{}:worktree", job.request_id);
+    let reserved = manager
+        .db()
+        .reserve_product_creation_resource(
+            &reservation_id,
+            &job.request_id,
+            &claimed.claim,
+            repository,
+            planned_path.to_string_lossy().as_ref(),
+            phoenix_time::utc_now(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    if !reserved {
+        return Err("product creation claim was lost before reserving worktree".to_string());
+    }
+    let reservation = manager
+        .db()
+        .get_product_creation_resource_reservations(&job.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .find(|reservation| reservation.id == reservation_id)
+        .ok_or_else(|| "product creation worktree reservation disappeared".to_string())?;
+    if !manager
+        .db()
+        .record_product_creation_staging(
+            &job.request_id,
+            &claimed.claim,
+            planned_path.to_string_lossy().as_ref(),
+            repository,
+            oid,
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("product creation staging claim was lost".to_string());
+    }
+    Ok((planned_path, reservation))
+}
+
+async fn materialize_managed_product_creation_worktree(
+    manager: &RuntimeManager,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    repository: &str,
+    oid: &str,
+    current_stage: &mut crate::db::ProductCreationProvisioningStage,
+) -> Result<String, String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
+    checkpoint_product_creation_stage(manager, claimed, current_stage, Stage::MaterializeWorktree)
+        .await?;
+    let job = &claimed.job;
+    let (planned_path, reservation) =
+        reserve_managed_product_creation_worktree(manager, claimed, repository, oid).await?;
+    let materialization_lock = tokio::task::spawn_blocking({
+        let repository = repository.to_owned();
+        move || RepositoryMutationLock::acquire(Path::new(&repository)).map_err(|error| error.0)
+    })
+    .await
+    .map_err(|error| format!("repository lock acquisition join failed: {error}"))??;
+    let persisted_token = reservation.ownership_token.clone();
+    let ownership_token = persisted_token
+        .clone()
+        .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    if !manager
+        .db()
+        .record_product_creation_resource_ownership(
+            &job.request_id,
+            &claimed.claim,
+            &planned_path.to_string_lossy(),
+            &ownership_token,
+            phoenix_time::utc_now(),
+        )
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("product creation claim was lost before materializing worktree".to_string());
+    }
+    let persisted_token = Some(ownership_token.clone());
+    let (worktree, ownership_token) = tokio::task::spawn_blocking({
+        let repository = repository.to_owned();
+        let oid = oid.to_owned();
+        let key = job.product_conversation_id.to_string();
+        move || {
+            let _lock = materialization_lock;
+            ensure_phoenix_staging_ignored(Path::new(&repository))?;
+            let path = deterministic_worktree_path(&repository, &key);
+            let already_present = path.try_exists().map_err(|error| {
+                format!("could not inspect staging path {}: {error}", path.display())
+            })?;
+            let token = if already_present {
+                verify_existing_product_creation_staging(&path, &oid, persisted_token.as_deref())?
+            } else {
+                std::fs::create_dir_all(
+                    path.parent()
+                        .ok_or_else(|| "worktree path lacked parent".to_string())?,
+                )
+                .map_err(|error| error.to_string())?;
+                run_git_with_timeout(
+                    Path::new(&repository),
+                    &[
+                        "worktree",
+                        "add",
+                        "--detach",
+                        path.to_string_lossy().as_ref(),
+                        &oid,
+                    ],
+                    Duration::from_secs(30),
+                )?;
+                write_product_creation_owner_marker(&path, &ownership_token)?;
+                ownership_token
+            };
+            Ok::<(String, String), String>((path.to_string_lossy().to_string(), token))
+        }
+    })
+    .await
+    .map_err(|error| format!("worktree materialization join failed: {error}"))??;
+    NonEmptyString::new(worktree.clone())
+        .map_err(|_| "materialized worktree path was empty".to_string())?;
+    if reservation.status == "reserved"
+        && !manager
+            .db()
+            .mark_product_creation_resource_present(
+                &job.request_id,
+                &claimed.claim,
+                &planned_path.to_string_lossy(),
+                &ownership_token,
+                phoenix_time::utc_now(),
+            )
+            .await
+            .map_err(|error| error.to_string())?
+    {
+        return Err("product creation claim was lost after materializing worktree".to_string());
+    }
+    Ok(worktree)
+}
+
+async fn resolve_product_creation_target(
+    manager: &RuntimeManager,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    cwd: String,
+    repo_root: Option<String>,
+    shared_checkout: bool,
+    current_stage: &mut crate::db::ProductCreationProvisioningStage,
+) -> Result<ProductCreationTarget, String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
+    if let Some(repository) = repo_root.filter(|_| !shared_checkout) {
+        let repository = repository.trim().to_string();
+        let (oid, logical_base) =
+            resolve_managed_product_creation_pin(manager, claimed, &repository, current_stage)
+                .await?;
+        let worktree = materialize_managed_product_creation_worktree(
+            manager,
+            claimed,
+            &repository,
+            &oid,
+            current_stage,
+        )
+        .await?;
+        let path = NonEmptyString::new(worktree.clone())
+            .map_err(|_| "materialized worktree path was empty".to_string())?;
+        let base = NonEmptyString::new(logical_base.clone())
+            .map_err(|_| "logical base was empty".to_string())?;
+        return Ok(ProductCreationTarget {
+            cwd: worktree.clone(),
+            conv_mode: ConvMode::DetachedProductCreation {
+                worktree_path: path,
+                base_branch: base,
+            },
+            authority_kind: phoenix_core::work_scope::AuthorityKind::RestrictedExplore,
+            environment: phoenix_core::work_scope::EnvironmentContext::AllocatedWorktree {
+                cwd: worktree.clone(),
+                worktree_path: worktree,
+                branch_name: None,
+                base_branch: Some(logical_base.clone()),
+            },
+            logical_base: Some(logical_base),
+            staging_repo: Some(repository),
+            staging_oid: Some(oid),
+        });
+    }
+    checkpoint_product_creation_stage(manager, claimed, current_stage, Stage::ResolveStartingPin)
+        .await?;
+    checkpoint_product_creation_stage(manager, claimed, current_stage, Stage::MaterializeWorktree)
+        .await?;
+    let authority_kind = phoenix_core::work_scope::AuthorityKind::Direct;
+    let environment = phoenix_core::work_scope::EnvironmentContext::UnownedCwd { cwd: cwd.clone() };
+    Ok(ProductCreationTarget {
+        cwd,
+        conv_mode: ConvMode::Direct,
+        authority_kind,
+        environment,
+        logical_base: None,
+        staging_repo: None,
+        staging_oid: None,
+    })
+}
+
+async fn publish_product_creation(
+    manager: &RuntimeManager,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    current_stage: &mut crate::db::ProductCreationProvisioningStage,
+    input: crate::db::ProductCreationPublishInput,
+) -> Result<(), String> {
+    checkpoint_product_creation_stage(
+        manager,
+        claimed,
+        current_stage,
+        crate::db::ProductCreationProvisioningStage::CommitMetadata,
+    )
+    .await?;
+    if !manager
+        .db()
+        .publish_product_creation_atomically(&input)
+        .await
+        .map_err(|error| error.to_string())?
+    {
+        return Err("product creation publication claim was lost".to_string());
+    }
+    Ok(())
+}
+
+async fn deliver_published_product_creation(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
-    use crate::db::ProductCreationProvisioningStage as Stage;
+    let delivery = manager
+        .db()
+        .get_product_creation_job(&claimed.job.request_id)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or_else(|| "published product creation job disappeared".to_string())?;
+    let delivery_claim = crate::db::ClaimedProductCreationJob {
+        claim: claimed.claim.clone(),
+        job: delivery,
+    };
+    Box::pin(deliver_product_creation_objective_inner(
+        manager,
+        &delivery_claim,
+    ))
+    .await
+}
 
+async fn resolve_product_creation_context(
+    manager: &RuntimeManager,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    current_stage: &mut crate::db::ProductCreationProvisioningStage,
+) -> Result<(String, Option<String>, bool), String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
     let job = &claimed.job;
-    let mut current_stage = job.provisioning_stage;
-    checkpoint_product_creation_stage(manager, claimed, &mut current_stage, Stage::ValidateIntent)
+    checkpoint_product_creation_stage(manager, claimed, current_stage, Stage::ValidateIntent)
         .await?;
     let shared_checkout =
         job.intent.workspace == crate::db::ProductCreationWorkspace::UseThisCheckout;
@@ -108,29 +801,20 @@ async fn process_claimed_product_creation(
         let cwd = job.intent.cwd.clone();
         let home = manager.runtime_home().to_path_buf();
         move || {
-            if shared_checkout {
-                if !Path::new(&cwd).is_dir() {
-                    return Err(format!(
-                        "Use this checkout needs an existing directory, but {cwd} is not one"
-                    ));
-                }
-                crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
-            } else {
-                crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
+            if shared_checkout && !Path::new(&cwd).is_dir() {
+                return Err(format!(
+                    "Use this checkout needs an existing directory, but {cwd} is not one"
+                ));
             }
-            .map(crate::conversation_cwd::ValidConversationCwd::into_raw)
-            .map_err(|error| error.to_string())
+            crate::conversation_cwd::ensure_product_creation_cwd(&cwd, &home)
+                .map(crate::conversation_cwd::ValidConversationCwd::into_raw)
+                .map_err(|error| error.to_string())
         }
     })
     .await
     .map_err(|error| format!("directory creation join failed: {error}"))??;
-    checkpoint_product_creation_stage(
-        manager,
-        claimed,
-        &mut current_stage,
-        Stage::ResolveRepository,
-    )
-    .await?;
+    checkpoint_product_creation_stage(manager, claimed, current_stage, Stage::ResolveRepository)
+        .await?;
     let direct_gateway = matches!(
         job.intent.origin,
         crate::db::ProductCreationOrigin::SlackGateway { .. }
@@ -145,268 +829,28 @@ async fn process_claimed_product_creation(
         .await
         .map_err(|error| format!("repository discovery join failed: {error}"))??
     };
-
     if shared_checkout && repo_root.is_none() {
         return Err(format!(
             "Use this checkout requires a Git checkout, but {cwd} is not inside one"
         ));
     }
+    Ok((cwd, repo_root, shared_checkout))
+}
 
-    let (
-        effective_cwd,
-        conv_mode,
-        authority_kind,
-        environment,
-        logical_base,
-        staging_repo,
-        staging_oid,
-    ) = if let Some(repo_root) = repo_root.filter(|_| !shared_checkout) {
-        let repo_root = repo_root.trim().to_string();
-        checkpoint_product_creation_stage(
-            manager,
-            claimed,
-            &mut current_stage,
-            Stage::ResolveStartingPin,
-        )
-        .await?;
-        let (oid, logical_base) = if let (Some(oid), Some(base)) = (
-            job.pin_exact_checkout_oid.clone(),
-            job.pin_logical_base.clone(),
-        ) {
-            (oid, base)
-        } else {
-            let resolved = tokio::task::spawn_blocking({
-                let repo_root = repo_root.clone();
-                move || strict_product_creation_pin(Path::new(&repo_root))
-            })
-            .await
-            .map_err(|error| format!("starting-pin join failed: {error}"))??;
-            match manager
-                .db()
-                .pin_product_creation_once(
-                    &job.request_id,
-                    &claimed.claim,
-                    &resolved.0,
-                    &resolved.1,
-                    "fresh",
-                )
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                crate::db::ProductCreationPinOutcome::Pinned(_)
-                | crate::db::ProductCreationPinOutcome::Same(_) => resolved,
-                crate::db::ProductCreationPinOutcome::Conflict(existing) => (
-                    existing
-                        .pin_exact_checkout_oid
-                        .ok_or_else(|| "conflicting pin lacked OID".to_string())?,
-                    existing
-                        .pin_logical_base
-                        .ok_or_else(|| "conflicting pin lacked logical base".to_string())?,
-                ),
-            }
-        };
-        checkpoint_product_creation_stage(
-            manager,
-            claimed,
-            &mut current_stage,
-            Stage::MaterializeWorktree,
-        )
-        .await?;
-        let planned_path =
-            deterministic_worktree_path(&repo_root, job.product_conversation_id.as_str());
-        let reservation_id = format!("{}:worktree", job.request_id);
-        let reserved = manager
-            .db()
-            .reserve_product_creation_resource(
-                &reservation_id,
-                &job.request_id,
-                &claimed.claim,
-                &repo_root,
-                planned_path.to_string_lossy().as_ref(),
-                phoenix_time::utc_now(),
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-        if !reserved {
-            return Err("product creation claim was lost before reserving worktree".to_string());
-        }
-        let reservation = manager
-            .db()
-            .get_product_creation_resource_reservations(&job.request_id)
-            .await
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .find(|reservation| reservation.id == reservation_id)
-            .ok_or_else(|| "product creation worktree reservation disappeared".to_string())?;
-        if !manager
-            .db()
-            .record_product_creation_staging(
-                &job.request_id,
-                &claimed.claim,
-                planned_path.to_string_lossy().as_ref(),
-                &repo_root,
-                &oid,
-            )
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            return Err("product creation staging claim was lost".to_string());
-        }
-        let materialization_lock = tokio::task::spawn_blocking({
-            let repo_root = repo_root.clone();
-            move || RepositoryMutationLock::acquire(Path::new(&repo_root)).map_err(|error| error.0)
-        })
-        .await
-        .map_err(|error| format!("repository lock acquisition join failed: {error}"))??;
-        let persisted_ownership_token = reservation.ownership_token.clone();
-        let ownership_token = persisted_ownership_token
-            .clone()
-            .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-        if !manager
-            .db()
-            .record_product_creation_resource_ownership(
-                &job.request_id,
-                &claimed.claim,
-                &planned_path.to_string_lossy(),
-                &ownership_token,
-                phoenix_time::utc_now(),
-            )
-            .await
-            .map_err(|error| error.to_string())?
-        {
-            return Err(
-                "product creation claim was lost before materializing worktree".to_string(),
-            );
-        }
-        let persisted_ownership_token = Some(ownership_token.clone());
-        let (worktree, ownership_token) = tokio::task::spawn_blocking({
-            let repo_root = repo_root.clone();
-            let oid = oid.clone();
-            let key = job.product_conversation_id.to_string();
-            move || {
-                let _lock = materialization_lock;
-                ensure_phoenix_staging_ignored(Path::new(&repo_root))?;
-                let path = deterministic_worktree_path(&repo_root, &key);
-                let already_present = path.try_exists().map_err(|error| {
-                    format!("could not inspect staging path {}: {error}", path.display())
-                })?;
-                let ownership_token = if already_present {
-                    verify_existing_product_creation_staging(
-                        &path,
-                        &oid,
-                        persisted_ownership_token.as_deref(),
-                    )?
-                } else {
-                    std::fs::create_dir_all(
-                        path.parent()
-                            .ok_or_else(|| "worktree path lacked parent".to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    run_git_with_timeout(
-                        Path::new(&repo_root),
-                        &[
-                            "worktree",
-                            "add",
-                            "--detach",
-                            path.to_string_lossy().as_ref(),
-                            &oid,
-                        ],
-                        Duration::from_secs(30),
-                    )?;
-                    write_product_creation_owner_marker(&path, &ownership_token)?;
-                    ownership_token
-                };
-                Ok::<(String, String), String>((
-                    path.to_string_lossy().to_string(),
-                    ownership_token,
-                ))
-            }
-        })
-        .await
-        .map_err(|error| format!("worktree materialization join failed: {error}"))??;
-        let non_empty = NonEmptyString::new(worktree.clone())
-            .map_err(|_| "materialized worktree path was empty".to_string())?;
-        if reservation.status == "reserved" {
-            let present = manager
-                .db()
-                .mark_product_creation_resource_present(
-                    &job.request_id,
-                    &claimed.claim,
-                    &planned_path.to_string_lossy(),
-                    &ownership_token,
-                    phoenix_time::utc_now(),
-                )
-                .await
-                .map_err(|error| error.to_string())?;
-            if !present {
-                return Err(
-                    "product creation claim was lost after materializing worktree".to_string(),
-                );
-            }
-        }
-        (
-            worktree.clone(),
-            ConvMode::DetachedProductCreation {
-                worktree_path: non_empty,
-                base_branch: NonEmptyString::new(logical_base.clone())
-                    .map_err(|_| "logical base was empty".to_string())?,
-            },
-            phoenix_core::work_scope::AuthorityKind::RestrictedExplore,
-            phoenix_core::work_scope::EnvironmentContext::AllocatedWorktree {
-                cwd: worktree.clone(),
-                worktree_path: worktree,
-                branch_name: None,
-                base_branch: Some(logical_base.clone()),
-            },
-            Some(logical_base),
-            Some(repo_root),
-            Some(oid),
-        )
-    } else {
-        checkpoint_product_creation_stage(
-            manager,
-            claimed,
-            &mut current_stage,
-            Stage::ResolveStartingPin,
-        )
-        .await?;
-        checkpoint_product_creation_stage(
-            manager,
-            claimed,
-            &mut current_stage,
-            Stage::MaterializeWorktree,
-        )
-        .await?;
-        (
-            cwd.clone(),
-            ConvMode::Direct,
-            phoenix_core::work_scope::AuthorityKind::Direct,
-            phoenix_core::work_scope::EnvironmentContext::UnownedCwd { cwd },
-            None,
-            None,
-            None,
-        )
-    };
-
-    checkpoint_product_creation_stage(
-        manager,
-        claimed,
-        &mut current_stage,
-        Stage::FinalizeAttachments,
-    )
-    .await?;
-
-    let product_id = job.product_conversation_id.clone();
-    let conversation_id = uuid::Uuid::new_v4().to_string();
-    let scope_id = phoenix_core::work_scope::WorkScopeId::new();
-    let now = phoenix_time::utc_now();
-    let conversation = crate::db::Conversation {
-        id: conversation_id.clone(),
-        product_conversation_id: product_id.clone(),
+fn build_product_creation_conversation(
+    job: &crate::db::ProductCreationJobRecord,
+    target: &ProductCreationTarget,
+    conversation_id: String,
+    scope_id: phoenix_core::work_scope::WorkScopeId,
+    now: chrono::DateTime<chrono::Utc>,
+) -> crate::db::Conversation {
+    crate::db::Conversation {
+        id: conversation_id,
+        product_conversation_id: job.product_conversation_id.clone(),
         slug: Some(generate_slug()),
         title: (!job.intent.objective.trim().is_empty())
             .then(|| title_from_text(&job.intent.objective)),
-        cwd: effective_cwd,
+        cwd: target.cwd.clone(),
         parent_conversation_id: None,
         user_initiated: true,
         state: ConvState::Idle,
@@ -418,56 +862,91 @@ async fn process_claimed_product_creation(
         effort: job.intent.effort,
         service_tier: phoenix_core::domain::llm_types::ServiceTier::Standard,
         project_id: None,
-        conv_mode,
+        conv_mode: target.conv_mode.clone(),
         runtime_role: phoenix_core::work_scope::RuntimeRole::User,
         attached_work_scope_id: Some(scope_id),
-        desired_base_branch: logical_base,
+        desired_base_branch: target.logical_base.clone(),
         message_count: 0,
         transcript_generation: 1,
         seed_parent_id: None,
         seed_label: None,
         continued_in_conv_id: None,
-
         llm_language: job.intent.llm_language,
         spawned_from_conversation_id: None,
-    };
-    let git_publication =
-        staging_repo
-            .zip(staging_oid)
-            .map(|(repository_root, exact_checkout_oid)| {
-                crate::db::ProductCreationGitPublicationFacts {
-                    exact_checkout_oid,
-                    repository_root,
-                }
-            });
-    checkpoint_product_creation_stage(manager, claimed, &mut current_stage, Stage::CommitMetadata)
-        .await?;
-    let published = manager
+    }
+}
+
+async fn process_claimed_product_creation(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<(), String> {
+    use crate::db::ProductCreationProvisioningStage as Stage;
+    let job = &claimed.job;
+    if manager
         .db()
-        .publish_product_creation_atomically(&crate::db::ProductCreationPublishInput {
+        .is_project_creation(&job.request_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let accepted_workspace = manager
+            .db()
+            .claimed_project_workspace(&job.request_id, &claimed.claim)
+            .await
+            .map_err(|e| e.to_string())?
+            .ok_or("Project claim expired before realization")?;
+        let _readiness =
+            observe_complete_project_readiness(manager, claimed, accepted_workspace).await?;
+        return Err("Project workspace realization is not ready; publication is blocked".into());
+    }
+    let mut current_stage = job.provisioning_stage;
+    let (cwd, repo_root, shared_checkout) =
+        resolve_product_creation_context(manager, claimed, &mut current_stage).await?;
+    let target = resolve_product_creation_target(
+        manager,
+        claimed,
+        cwd,
+        repo_root,
+        shared_checkout,
+        &mut current_stage,
+    )
+    .await?;
+    checkpoint_product_creation_stage(
+        manager,
+        claimed,
+        &mut current_stage,
+        Stage::FinalizeAttachments,
+    )
+    .await?;
+    let conversation_id = uuid::Uuid::new_v4().to_string();
+    let scope_id = phoenix_core::work_scope::WorkScopeId::new();
+    let now = phoenix_time::utc_now();
+    let git_publication = target
+        .staging_repo
+        .clone()
+        .zip(target.staging_oid.clone())
+        .map(|(repository_root, exact_checkout_oid)| {
+            crate::db::ProductCreationGitPublicationFacts {
+                exact_checkout_oid,
+                repository_root,
+            }
+        });
+    let conversation =
+        build_product_creation_conversation(job, &target, conversation_id, scope_id, now);
+    publish_product_creation(
+        manager,
+        claimed,
+        &mut current_stage,
+        crate::db::ProductCreationPublishInput {
             request_id: job.request_id.clone(),
             claim: claimed.claim.clone(),
             conversation,
-            authority_kind,
-            environment,
+            authority_kind: target.authority_kind,
+            environment: target.environment,
             git_publication,
-        })
-        .await
-        .map_err(|error| error.to_string())?;
-    if !published {
-        return Err("product creation publication claim was lost".to_string());
-    }
-    let delivery = manager
-        .db()
-        .get_product_creation_job(&job.request_id)
-        .await
-        .map_err(|error| error.to_string())?
-        .ok_or_else(|| "published product creation job disappeared".to_string())?;
-    let claimed = crate::db::ClaimedProductCreationJob {
-        claim: claimed.claim.clone(),
-        job: delivery,
-    };
-    Box::pin(deliver_product_creation_objective_inner(manager, &claimed)).await
+        },
+    )
+    .await?;
+    deliver_published_product_creation(manager, claimed).await
 }
 
 async fn expand_product_creation_objective(
@@ -919,6 +1398,23 @@ async fn reconcile_product_creation_cleanup(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
 ) -> Result<(), String> {
+    if manager
+        .db()
+        .is_project_creation(&cleanup.job.request_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        manager
+            .db()
+            .mark_claimed_product_creation_cleanup_ambiguous(
+                cleanup,
+                "Project resources require aggregate-aware recovery; legacy cleanup is disabled",
+                product_creation_now(manager),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        return Ok(());
+    }
     for reservation in &cleanup.reservations {
         if reservation.status == "released" {
             continue;
@@ -1208,6 +1704,89 @@ fn validate_detached_worktree(worktree_path: &Path, expected_oid: &str) -> Resul
     Ok(())
 }
 
+#[allow(
+    dead_code,
+    reason = "Project worktree evidence is retained for the unwired retirement seam"
+)]
+struct ObservedProjectWorktree {
+    reservation_id: String,
+    request_id: String,
+    ordinal: i64,
+    generation: i64,
+    repository: PathBuf,
+    destination: PathBuf,
+    oid: String,
+    token: String,
+    identity: crate::db::project_root_capture::DirectoryIdentity,
+}
+
+#[derive(Clone, Copy)]
+struct ProjectWorktreeObservationInput<'a> {
+    reservation: &'a crate::db::ProductCreationResourceReservation,
+    request_id: &'a str,
+    ordinal: i64,
+    generation: i64,
+}
+
+/// The repository mutation lock is held while the registration and marker are observed.
+fn observe_registered_project_worktree(
+    _lock: &RepositoryMutationLock,
+    input: &ProjectWorktreeObservationInput<'_>,
+    repository: &Path,
+    destination: &Path,
+    expected_oid: &str,
+) -> Result<ObservedProjectWorktree, String> {
+    let ProjectWorktreeObservationInput {
+        reservation,
+        request_id,
+        ordinal,
+        generation,
+    } = *input;
+    let repository = std::fs::canonicalize(repository).map_err(|e| e.to_string())?;
+    let actual = std::fs::canonicalize(destination).map_err(|e| e.to_string())?;
+    if actual != destination
+        || reservation.request_id != request_id
+        || reservation.generation != generation
+        || Path::new(&reservation.repository_identity) != repository
+        || Path::new(&reservation.resource_identity) != destination
+    {
+        return Err("project worktree reservation identity mismatch".into());
+    }
+    let root_common = std::fs::canonicalize(git_common_dir_for_repository_root(&repository)?)
+        .map_err(|e| e.to_string())?;
+    let worktree_common = std::fs::canonicalize(git_common_dir_for_repository_root(destination)?)
+        .map_err(|e| e.to_string())?;
+    if root_common != worktree_common {
+        return Err("project worktree belongs to another repository".into());
+    }
+    let listing = crate::git_ops::run_git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let registered = listing
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .any(|path| path == actual);
+    if !registered {
+        return Err("project worktree is not registered to the captured repository".into());
+    }
+    let token = verify_existing_product_creation_staging(
+        destination,
+        expected_oid,
+        reservation.ownership_token.as_deref(),
+    )?;
+    Ok(ObservedProjectWorktree {
+        reservation_id: reservation.id.clone(),
+        request_id: request_id.into(),
+        ordinal,
+        generation,
+        repository,
+        destination: actual,
+        oid: expected_oid.into(),
+        token,
+        identity: crate::db::project_root_capture::DirectoryIdentity::observe(destination)
+            .map_err(|e| e.to_string())?,
+    })
+}
+
 fn verify_existing_product_creation_staging(
     path: &Path,
     expected_oid: &str,
@@ -1228,6 +1807,26 @@ fn product_creation_owner_marker_path(worktree_path: &Path) -> Result<PathBuf, S
         &["rev-parse", "--path-format=absolute", "--git-dir"],
     )?;
     Ok(PathBuf::from(git_dir.trim()).join(PRODUCT_CREATION_OWNER_MARKER))
+}
+
+fn write_project_creation_owner_witness(path: &Path, token: &str) -> Result<(), String> {
+    use std::io::Write;
+    if token.trim().is_empty() {
+        return Err("Project ownership token was empty".into());
+    }
+    let marker = product_creation_owner_marker_path(path)?;
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&marker)
+        .map_err(|e| format!("could not create Project ownership witness: {e}"))?;
+    file.write_all(token.as_bytes())
+        .and_then(|()| file.sync_all())
+        .map_err(|e| format!("could not persist Project ownership witness: {e}"))?;
+    std::fs::File::open(marker.parent().ok_or("Project witness has no parent")?)
+        .and_then(|dir| dir.sync_all())
+        .map_err(|e| format!("could not persist Project witness directory: {e}"))?;
+    Ok(())
 }
 
 fn write_product_creation_owner_marker(
@@ -1287,6 +1886,10 @@ fn ensure_phoenix_staging_ignored(repo_root: &Path) -> Result<(), String> {
 
 fn strict_product_creation_pin(repo_root: &Path) -> Result<(String, String), String> {
     let _lock = RepositoryMutationLock::acquire(repo_root).map_err(|e| e.0)?;
+    strict_product_creation_pin_locked(repo_root)
+}
+
+fn strict_product_creation_pin_locked(repo_root: &Path) -> Result<(String, String), String> {
     let remotes = crate::git_ops::run_git(repo_root, &["remote"])
         .map_err(|error| format!("could not inspect configured remotes: {error}"))?;
     if remotes.lines().any(|remote| remote.trim() == "origin") {
@@ -1387,6 +1990,42 @@ where
     .await
 }
 
+async fn handle_claimed_creation_failure(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    error: &str,
+) -> Result<(), String> {
+    if manager
+        .db()
+        .is_project_creation(&claimed.job.request_id)
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        let recorded = manager
+            .db()
+            .mark_product_creation_cleanup_ambiguous(
+                &claimed.job.request_id,
+                &claimed.claim,
+                &format!("Project realization blocked; resources retained for inspection: {error}"),
+                product_creation_now(manager),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
+        if !recorded {
+            tracing::warn!(request_id = %claimed.job.request_id, "Project claim lost before blocker could be recorded");
+        }
+        return Ok(());
+    }
+    cleanup_and_retry_unpublished_product_creation(
+        manager,
+        &claimed.job.request_id,
+        &claimed.claim,
+        &claimed.job,
+        error,
+    )
+    .await
+}
+
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<(), String> {
     let worker_id = CreationWorkerId(format!("creation-worker-{}", uuid::Uuid::new_v4()));
@@ -1431,14 +2070,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
         ))
         .await
         {
-            cleanup_and_retry_unpublished_product_creation(
-                manager,
-                &claimed.job.request_id,
-                &claimed.claim,
-                &claimed.job,
-                &error,
-            )
-            .await?;
+            handle_claimed_creation_failure(manager, &claimed, &error).await?;
         }
     }
     loop {
@@ -3046,6 +3678,829 @@ mod product_creation_delivery_replay_tests {
                 .unwrap(),
             cancelled
         );
+    }
+
+    #[test]
+    fn project_observation_rejects_unregistered_matching_checkout() {
+        let (_temp, repo) = initialized_product_repository();
+        let repo = std::fs::canonicalize(repo).unwrap();
+        let oid = crate::git_ops::run_git(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_owned();
+        let destination = deterministic_worktree_path(repo.to_str().unwrap(), "observation-test");
+        std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+        let reservation = crate::db::ProductCreationResourceReservation {
+            id: "reservation".into(),
+            request_id: "request".into(),
+            generation: 1,
+            repository_identity: repo.to_str().unwrap().into(),
+            resource_identity: destination.to_str().unwrap().into(),
+            status: "reserved".into(),
+            ownership_token: Some("owner".into()),
+        };
+        crate::git_ops::run_git_for_test(
+            &repo,
+            &[
+                "clone",
+                "--quiet",
+                repo.to_str().unwrap(),
+                destination.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+        crate::git_ops::run_git_for_test(&destination, &["checkout", "--detach", "--quiet", &oid])
+            .unwrap();
+        write_product_creation_owner_marker(&destination, "owner").unwrap();
+        let lock = RepositoryMutationLock::acquire(&repo).unwrap();
+        assert!(observe_registered_project_worktree(
+            &lock,
+            &ProjectWorktreeObservationInput {
+                reservation: &reservation,
+                request_id: "request",
+                ordinal: 0,
+                generation: 1,
+            },
+            &repo,
+            &destination,
+            &oid
+        )
+        .is_err());
+        std::fs::remove_dir_all(&destination).unwrap();
+        crate::git_ops::run_git_for_test(
+            &repo,
+            &[
+                "worktree",
+                "add",
+                "--detach",
+                destination.to_str().unwrap(),
+                &oid,
+            ],
+        )
+        .unwrap();
+        write_product_creation_owner_marker(&destination, "owner").unwrap();
+        assert!(observe_registered_project_worktree(
+            &lock,
+            &ProjectWorktreeObservationInput {
+                reservation: &reservation,
+                request_id: "request",
+                ordinal: 0,
+                generation: 1,
+            },
+            &repo,
+            &destination,
+            &oid
+        )
+        .is_ok());
+    }
+
+    struct InternalProjectAcceptanceState {
+        _repository_dir: tempfile::TempDir,
+        temp: tempfile::TempDir,
+        db: Database,
+        manager: Arc<RuntimeManager>,
+        first: PathBuf,
+        second: PathBuf,
+        intent: ProductCreationIntent,
+        claimed: crate::db::ClaimedProductCreationJob,
+    }
+
+    impl InternalProjectAcceptanceState {
+        async fn setup() -> Self {
+            let db = Database::open_in_memory().await.unwrap();
+            let manager = test_runtime_manager(db.clone());
+            let (repository_dir, first) = initialized_product_repository();
+            let temp = tempfile::tempdir().unwrap();
+            let second = temp.path().join("shared");
+            std::fs::create_dir(&second).unwrap();
+            std::fs::write(second.join("keep"), b"shared original").unwrap();
+            let roots = vec![
+                crate::db::ProjectBlueprintRoot {
+                    kind: crate::db::ProjectRootKind::GitCheckout,
+                    location: first.to_str().unwrap().to_owned(),
+                },
+                crate::db::ProjectBlueprintRoot {
+                    kind: crate::db::ProjectRootKind::Directory,
+                    location: second.to_str().unwrap().to_owned(),
+                },
+            ];
+            db.put_project_blueprint("worker-project", "Project", &roots)
+                .await
+                .unwrap();
+            let intent = ProductCreationIntent {
+                access_plan: None,
+                origin: phoenix_db::ProductCreationOrigin::UserApi,
+                cwd: first.to_str().unwrap().to_owned(),
+                objective: "inspect".to_owned(),
+                model: None,
+                effort: None,
+                llm_language: LlmLanguage::Caveman,
+                images: Vec::new(),
+                workspace: crate::db::ProductCreationWorkspace::default(),
+            };
+            crate::conversation_actions::accept_project_creation(
+                &db,
+                "worker-project-request",
+                "worker-project",
+                &intent,
+            )
+            .await
+            .unwrap();
+            let claimed = db
+                .claim_product_creation(
+                    "worker-project-request",
+                    "worker",
+                    "token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            Self {
+                _repository_dir: repository_dir,
+                temp,
+                db,
+                manager,
+                first,
+                second,
+                intent,
+                claimed,
+            }
+        }
+
+        async fn verify_publication_and_preflight_fences(&self) {
+            let Self { db, intent, .. } = self;
+            crate::conversation_actions::accept_project_creation(
+                db,
+                "publication-fence",
+                "worker-project",
+                intent,
+            )
+            .await
+            .unwrap();
+            let publication_claim = db
+                .claim_product_creation(
+                    "publication-fence",
+                    "worker",
+                    "publication-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            advance_product_metadata_for_test(db, &publication_claim).await;
+            let conversation = stale_delivery_conversation(
+                "blocked-project-conversation",
+                &publication_claim.job.product_conversation_id,
+                &intent.cwd,
+            );
+            assert!(!db
+                .publish_product_creation_atomically(&ProductCreationPublishInput {
+                    request_id: "publication-fence".into(),
+                    claim: publication_claim.claim,
+                    conversation,
+                    authority_kind: AuthorityKind::Direct,
+                    environment: EnvironmentContext::UnownedCwd {
+                        cwd: intent.cwd.clone()
+                    },
+                    git_publication: None,
+                })
+                .await
+                .unwrap());
+            let blocked = db
+                .get_product_creation_job("publication-fence")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                blocked.published_product_id.is_none()
+                    && blocked.published_conversation_id.is_none()
+            );
+            self.verify_preflight_fences().await;
+        }
+
+        async fn verify_preflight_fences(&self) {
+            let Self {
+                temp,
+                db,
+                manager,
+                first,
+                second,
+                intent,
+                ..
+            } = self;
+            // A later missing or replaced shared root must prevent the first managed effect.
+            for (request, replace) in [("preflight-missing", false), ("preflight-replaced", true)] {
+                crate::conversation_actions::accept_project_creation(
+                    db,
+                    request,
+                    "worker-project",
+                    intent,
+                )
+                .await
+                .unwrap();
+                let preflight_claim = db
+                    .claim_product_creation(
+                        request,
+                        "preflight",
+                        "preflight-claim",
+                        phoenix_time::utc_now(),
+                        chrono::Duration::minutes(5),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let expected_path = deterministic_worktree_path(
+                    std::fs::canonicalize(first).unwrap().to_str().unwrap(),
+                    &format!("{}-root-0", preflight_claim.job.product_conversation_id),
+                );
+                let original = temp.path().join(format!("{request}-original"));
+                std::fs::rename(second, &original).unwrap();
+                if replace {
+                    std::fs::create_dir(second).unwrap();
+                }
+                let accepted = db
+                    .claimed_project_workspace(request, &preflight_claim.claim)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(
+                    observe_complete_project_readiness(manager, &preflight_claim, accepted)
+                        .await
+                        .is_err()
+                );
+                assert!(process_claimed_product_creation(manager, &preflight_claim)
+                    .await
+                    .is_err());
+                assert!(!expected_path.exists());
+                assert!(db
+                    .get_product_creation_resource_reservations(request)
+                    .await
+                    .unwrap()
+                    .is_empty());
+                assert!(db
+                    .claimed_project_root_pin(request, &preflight_claim.claim, 0)
+                    .await
+                    .unwrap()
+                    .is_none());
+                let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+                assert!(
+                    job.published_product_id.is_none() && job.published_conversation_id.is_none()
+                );
+                if replace {
+                    std::fs::remove_dir(second).unwrap();
+                }
+                std::fs::rename(&original, second).unwrap();
+            }
+        }
+
+        async fn verify_claim_takeover_fences(&self) {
+            for witnessed in [false, true] {
+                let (request, destination, successor_time, successor) =
+                    self.prepare_claim_takeover_case(witnessed).await;
+                self.verify_claim_takeover_outcome(
+                    witnessed,
+                    request,
+                    &destination,
+                    successor_time,
+                    &successor,
+                )
+                .await;
+            }
+        }
+
+        async fn prepare_claim_takeover_case(
+            &self,
+            witnessed: bool,
+        ) -> (
+            &'static str,
+            std::path::PathBuf,
+            chrono::DateTime<chrono::Utc>,
+            crate::db::ClaimedProductCreationJob,
+        ) {
+            let Self {
+                db, first, intent, ..
+            } = self;
+            let request = if witnessed {
+                "crash-after-witness"
+            } else {
+                "crash-before-witness"
+            };
+            crate::conversation_actions::accept_project_creation(
+                db,
+                request,
+                "worker-project",
+                intent,
+            )
+            .await
+            .unwrap();
+            let now = phoenix_time::utc_now();
+            db.test_set_product_creation_now(now);
+            let old = db
+                .claim_product_creation(
+                    request,
+                    "old-worker",
+                    "old-claim",
+                    now,
+                    chrono::Duration::seconds(10),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let repo = std::fs::canonicalize(first).unwrap();
+            let repository = repo.to_str().unwrap();
+            let (oid, base) = strict_product_creation_pin(&repo).unwrap();
+            assert!(db
+                .observe_project_creation_root_pin(request, 0, &old.claim, &oid, &base)
+                .await
+                .unwrap());
+            let destination = deterministic_worktree_path(
+                repository,
+                &format!("{}-root-0", old.job.product_conversation_id),
+            );
+            let destination_str = destination.to_str().unwrap();
+            let reservation = db
+                .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+                    request_id: request,
+                    claim: &old.claim,
+                    ordinal: 0,
+                    repository,
+                    destination: destination_str,
+                    oid: &oid,
+                    expected_token: Some("stable-witness"),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            std::fs::create_dir_all(destination.parent().unwrap()).unwrap();
+            crate::git_ops::run_git_for_test(
+                &repo,
+                &["worktree", "add", "--detach", destination_str, &oid],
+            )
+            .unwrap();
+            assert!(db
+                .project_managed_retirement_target(request, 0)
+                .await
+                .unwrap()
+                .is_none());
+            if witnessed {
+                write_project_creation_owner_witness(
+                    &destination,
+                    reservation.reservation.ownership_token.as_deref().unwrap(),
+                )
+                .unwrap();
+            }
+            let (successor_time, successor) =
+                self.claim_takeover_successor(request, now, &old).await;
+            (request, destination, successor_time, successor)
+        }
+
+        async fn claim_takeover_successor(
+            &self,
+            request: &str,
+            now: chrono::DateTime<chrono::Utc>,
+            old: &crate::db::ClaimedProductCreationJob,
+        ) -> (
+            chrono::DateTime<chrono::Utc>,
+            crate::db::ClaimedProductCreationJob,
+        ) {
+            let Self { db, manager, .. } = self;
+            let successor_time = now + chrono::Duration::seconds(11);
+            db.test_set_product_creation_now(successor_time);
+            let successor = db
+                .claim_product_creation(
+                    request,
+                    "successor",
+                    "new-claim",
+                    successor_time,
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(successor.claim.generation > old.claim.generation);
+            handle_claimed_creation_failure(manager, old, "old worker stopped")
+                .await
+                .unwrap();
+            assert_eq!(
+                db.get_product_creation_job(request)
+                    .await
+                    .unwrap()
+                    .unwrap()
+                    .status,
+                "claimed"
+            );
+            (successor_time, successor)
+        }
+
+        async fn verify_claim_takeover_outcome(
+            &self,
+            witnessed: bool,
+            request: &str,
+            destination: &std::path::Path,
+            successor_time: chrono::DateTime<chrono::Utc>,
+            successor: &crate::db::ClaimedProductCreationJob,
+        ) {
+            let Self { db, manager, .. } = self;
+            let error = process_product_creation_until_closed(manager, successor.clone())
+                .await
+                .unwrap_err();
+            if witnessed {
+                assert!(error.contains("publication is blocked"), "{error}");
+                let observed = db
+                    .claimed_project_managed_reservation(request, &successor.claim, 0)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(observed.reservation.status, "present");
+                assert_eq!(
+                    observed.reservation.ownership_token.as_deref(),
+                    Some("stable-witness")
+                );
+            } else {
+                assert!(error.contains("did not match durable ownership"), "{error}");
+            }
+            handle_claimed_creation_failure(manager, successor, &error)
+                .await
+                .unwrap();
+            let blocked = db.get_product_creation_job(request).await.unwrap().unwrap();
+            assert_eq!(blocked.status, "cleanup_ambiguous");
+            assert!(blocked.last_error.unwrap().contains(&error));
+            assert!(destination.exists());
+            assert!(db
+                .claim_product_creation(
+                    request,
+                    "third",
+                    "third-claim",
+                    successor_time,
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .is_none());
+            assert!(db
+                .request_product_creation_deletion(request, successor_time)
+                .await
+                .unwrap());
+            let cleanup = db
+                .claim_next_product_creation_cleanup(
+                    "cleanup",
+                    "cleanup-token",
+                    successor_time,
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(cleanup.job.request_id, request);
+            reconcile_product_creation_cleanup(manager, &cleanup)
+                .await
+                .unwrap();
+            let blocked = db.get_product_creation_job(request).await.unwrap().unwrap();
+            assert_eq!(blocked.status, "cleanup_ambiguous");
+            assert!(blocked
+                .last_error
+                .unwrap()
+                .contains("legacy cleanup is disabled"));
+            assert!(destination.exists());
+            assert_eq!(
+                db.get_product_creation_resource_reservations(request)
+                    .await
+                    .unwrap()
+                    .len(),
+                1
+            );
+        }
+
+        async fn verify_unrelated_occupant_is_not_adopted(&self) {
+            let Self {
+                db,
+                manager,
+                first,
+                intent,
+                ..
+            } = self;
+            db.test_set_product_creation_now(phoenix_time::utc_now());
+            // An unrelated occupant at another accepted request's deterministic path is never adopted.
+            crate::conversation_actions::accept_project_creation(
+                db,
+                "occupant-request",
+                "worker-project",
+                intent,
+            )
+            .await
+            .unwrap();
+            let occupied = db
+                .claim_product_creation(
+                    "occupant-request",
+                    "worker",
+                    "other-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            let canonical_repo = std::fs::canonicalize(first).unwrap();
+            let occupied_path = deterministic_worktree_path(
+                canonical_repo.to_str().unwrap(),
+                &format!("{}-root-0", occupied.job.product_conversation_id),
+            );
+            std::fs::create_dir_all(&occupied_path).unwrap();
+            std::fs::write(occupied_path.join("foreign"), b"keep").unwrap();
+            assert!(process_claimed_product_creation(manager, &occupied)
+                .await
+                .is_err());
+            assert_eq!(
+                std::fs::read(occupied_path.join("foreign")).unwrap(),
+                b"keep"
+            );
+        }
+
+        async fn verify_worker_readiness_without_publication(&self) {
+            let Self {
+                temp,
+                db,
+                manager,
+                second,
+                claimed,
+                ..
+            } = self;
+            let result = process_claimed_product_creation(manager, claimed).await;
+            assert!(result.unwrap_err().contains("publication is blocked"));
+            let accepted = db
+                .claimed_project_workspace("worker-project-request", &claimed.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            let ready = observe_complete_project_readiness(manager, claimed, accepted.clone())
+                .await
+                .unwrap();
+            assert_eq!(ready.roots.len(), 2);
+            assert!(matches!(
+                &ready.roots[0],
+                ReadyProjectRoot::Managed { ordinal: 0, .. }
+            ));
+            assert!(matches!(&ready.roots[1], ReadyProjectRoot::Shared { .. }));
+            let mut stale = claimed.clone();
+            stale.claim.token = "stale-readiness".into();
+            assert!(
+                observe_complete_project_readiness(manager, &stale, accepted.clone())
+                    .await
+                    .is_err()
+            );
+            let displaced = temp.path().join("original-shared");
+            std::fs::rename(second, &displaced).unwrap();
+            assert!(
+                observe_complete_project_readiness(manager, claimed, accepted.clone())
+                    .await
+                    .is_err()
+            );
+            std::fs::create_dir(second).unwrap();
+            assert!(
+                observe_complete_project_readiness(manager, claimed, accepted.clone())
+                    .await
+                    .unwrap_err()
+                    .contains("identity changed")
+            );
+            std::fs::remove_dir(second).unwrap();
+            std::fs::rename(&displaced, second).unwrap();
+            assert_eq!(
+                observe_complete_project_readiness(manager, claimed, accepted)
+                    .await
+                    .unwrap(),
+                ready
+            );
+        }
+
+        async fn verify_managed_root_ownership_and_replay(&self) {
+            self.verify_managed_root_retirement_observations().await;
+            self.verify_managed_root_reservation_fences().await;
+            self.verify_managed_root_stale_claim_and_replay().await;
+        }
+
+        async fn verify_managed_root_retirement_observations(&self) {
+            let Self {
+                temp, db, claimed, ..
+            } = self;
+            let reservation = db
+                .claimed_project_managed_reservation("worker-project-request", &claimed.claim, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reservation.reservation.status, "present");
+            let destination = reservation.reservation.resource_identity.as_str();
+            let target = db
+                .project_managed_retirement_target("worker-project-request", 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                observe_managed_retirement_target(&target).unwrap(),
+                ManagedRetirementObservation::Present
+            );
+            let mut wrong = target.identity.clone();
+            wrong.file.push('x');
+            assert!(!db
+                .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+                    request_id: "worker-project-request",
+                    claim: &claimed.claim,
+                    ordinal: 0,
+                    repository: reservation.checkout.as_str(),
+                    destination,
+                    oid: reservation.exact_checkout_oid.as_str(),
+                    token: reservation.reservation.ownership_token.as_deref().unwrap(),
+                    identity: &wrong,
+                })
+                .await
+                .unwrap());
+            assert_eq!(
+                db.project_managed_retirement_target("worker-project-request", 0)
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                target
+            );
+            let destination_path = Path::new(destination);
+            let displaced_worktree = temp.path().join("retirement-original");
+            std::fs::rename(destination_path, &displaced_worktree).unwrap();
+            assert_eq!(
+                observe_managed_retirement_target(&target).unwrap(),
+                ManagedRetirementObservation::Absent
+            );
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(temp.path().join("missing-target"), destination_path)
+                    .unwrap();
+                assert!(observe_managed_retirement_target(&target).is_err());
+                std::fs::remove_file(destination_path).unwrap();
+            }
+            std::fs::create_dir(destination_path).unwrap();
+            assert!(observe_managed_retirement_target(&target).is_err());
+            std::fs::remove_dir(destination_path).unwrap();
+            std::fs::rename(&displaced_worktree, destination_path).unwrap();
+            assert_eq!(
+                observe_managed_retirement_target(&target).unwrap(),
+                ManagedRetirementObservation::Present
+            );
+        }
+
+        async fn verify_managed_root_reservation_fences(&self) {
+            let Self { db, claimed, .. } = self;
+            let reservation = db
+                .claimed_project_managed_reservation("worker-project-request", &claimed.claim, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            let repo = reservation.checkout.as_str();
+            let destination = reservation.reservation.resource_identity.as_str();
+            let oid = reservation.exact_checkout_oid.as_str();
+            let token = reservation.reservation.ownership_token.as_deref().unwrap();
+            assert!(!db
+                .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+                    request_id: "worker-project-request",
+                    claim: &claimed.claim,
+                    ordinal: 0,
+                    repository: repo,
+                    destination,
+                    oid,
+                    token: "wrong-token",
+                    identity: &crate::db::project_root_capture::DirectoryIdentity::observe(
+                        Path::new(destination)
+                    )
+                    .unwrap(),
+                })
+                .await
+                .unwrap());
+            for (repository, destination, expected_token) in [
+                (repo, "/wrong/destination", Some("new-token")),
+                ("/wrong/repository", destination, Some("new-token")),
+                (repo, destination, Some("different-candidate")),
+            ] {
+                assert!(db
+                    .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+                        request_id: "worker-project-request",
+                        claim: &claimed.claim,
+                        ordinal: 0,
+                        repository,
+                        destination,
+                        oid,
+                        expected_token,
+                    })
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            let reused = db
+                .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+                    request_id: "worker-project-request",
+                    claim: &claimed.claim,
+                    ordinal: 0,
+                    repository: repo,
+                    destination,
+                    oid,
+                    expected_token: Some(token),
+                })
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reused.reservation.ownership_token.as_deref(), Some(token));
+        }
+
+        async fn verify_managed_root_stale_claim_and_replay(&self) {
+            let Self {
+                db,
+                first,
+                second,
+                intent,
+                claimed,
+                ..
+            } = self;
+            let reservation = db
+                .claimed_project_managed_reservation("worker-project-request", &claimed.claim, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            let repo = reservation.checkout.as_str();
+            let destination = reservation.reservation.resource_identity.as_str();
+            let oid = reservation.exact_checkout_oid.as_str();
+            let token = reservation.reservation.ownership_token.as_deref().unwrap();
+            let mut invalid_claim = claimed.claim.clone();
+            invalid_claim.token = "stale".into();
+            assert!(db
+                .reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+                    request_id: "worker-project-request",
+                    claim: &invalid_claim,
+                    ordinal: 0,
+                    repository: repo,
+                    destination,
+                    oid,
+                    expected_token: Some(token),
+                })
+                .await
+                .unwrap()
+                .is_none());
+            assert!(!db
+                .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+                    request_id: "worker-project-request",
+                    claim: &invalid_claim,
+                    ordinal: 0,
+                    repository: repo,
+                    destination,
+                    oid,
+                    token,
+                    identity: &crate::db::project_root_capture::DirectoryIdentity::observe(
+                        Path::new(destination)
+                    )
+                    .unwrap(),
+                })
+                .await
+                .unwrap());
+            let job = db
+                .get_product_creation_job("worker-project-request")
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(job.published_conversation_id.is_none());
+            assert!(first.is_dir() && second.is_dir());
+            assert_eq!(
+                std::fs::read(second.join("keep")).unwrap(),
+                b"shared original"
+            );
+            let mut stale = claimed.claim.clone();
+            stale.token = "not-the-owner".into();
+            assert!(db
+                .claimed_project_workspace("worker-project-request", &stale)
+                .await
+                .is_err());
+            db.archive_project_blueprint("worker-project")
+                .await
+                .unwrap();
+            let replay = crate::conversation_actions::accept_project_creation(
+                db,
+                "worker-project-request",
+                "worker-project",
+                intent,
+            )
+            .await
+            .unwrap();
+            assert!(matches!(
+                replay,
+                crate::db::ProductCreationAcceptOutcome::Replayed(_)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn internal_project_acceptance_reaches_claimed_worker_without_publication() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        state.verify_publication_and_preflight_fences().await;
+        state.verify_claim_takeover_fences().await;
+        state.verify_unrelated_occupant_is_not_adopted().await;
+        state.verify_worker_readiness_without_publication().await;
+        state.verify_managed_root_ownership_and_replay().await;
     }
 
     #[tokio::test]
@@ -5252,12 +6707,7 @@ mod repository_lock_tests {
     #[test]
     fn blocked_repository_mutation_lock_times_out_and_releases_waiter() {
         let repo = tempfile::tempdir().unwrap();
-        let status = phoenix_core::git::command()
-            .args(["init", "--quiet"])
-            .current_dir(repo.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::git_ops::run_git_for_test(repo.path(), &["init", "--quiet"]).unwrap();
         let first = RepositoryMutationLock::acquire(repo.path()).unwrap();
         let started = phoenix_time::Instant::now();
         let result = RepositoryMutationLock::acquire_with_timeout(
@@ -5276,12 +6726,7 @@ mod repository_lock_tests {
     #[test]
     fn repository_mutation_lock_serializes_live_holders() {
         let repo = tempfile::tempdir().unwrap();
-        let status = phoenix_core::git::command()
-            .args(["init", "--quiet"])
-            .current_dir(repo.path())
-            .status()
-            .unwrap();
-        assert!(status.success());
+        crate::git_ops::run_git_for_test(repo.path(), &["init", "--quiet"]).unwrap();
         let repo_path = repo.path().to_string_lossy().to_string();
         let first = RepositoryMutationLock::acquire(std::path::Path::new(&repo_path)).unwrap();
         let (second, _) = RepositoryMutationLock::open_file(

@@ -18,10 +18,180 @@ const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
 const PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS: i64 = 4;
 
+#[allow(
+    dead_code,
+    reason = "Project binding consumes this pair only in tests until publication is enabled"
+)]
+struct FreshCreationPair<'a, 'db> {
+    tx: &'a mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    scope: WorkScopeId,
+    product: ProductConversationId,
+}
+
+async fn insert_fresh_creation_pair<'a, 'db>(
+    tx: &'a mut sqlx::Transaction<'db, sqlx::Sqlite>,
+    conversation: &Conversation,
+    authority: AuthorityKind,
+    environment: EnvironmentContext,
+    now: &str,
+) -> DbResult<FreshCreationPair<'a, 'db>> {
+    let scope = conversation
+        .attached_work_scope_id
+        .as_ref()
+        .ok_or_else(|| DbError::Serialization("published conversation missing work scope".into()))?
+        .clone();
+    Database::insert_work_scope_tx(tx, &scope, authority, environment, now).await?;
+    insert_conversation_tx(tx, conversation).await?;
+    Ok(FreshCreationPair {
+        tx,
+        scope,
+        product: conversation.product_conversation_id.clone(),
+    })
+}
+
+#[cfg(test)]
+async fn bind_fresh_project_scope(
+    pair: FreshCreationPair<'_, '_>,
+    request: &str,
+    claim: &ProductCreationClaim,
+    now: i64,
+) -> DbResult<bool> {
+    let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j
+        JOIN product_creation_projects p ON p.request_id = j.request_id
+        JOIN product_conversation_work_scopes owner ON owner.product_conversation_id = j.product_conversation_id
+        JOIN work_scopes scope ON scope.id = owner.work_scope_id
+        WHERE j.request_id = ?1 AND j.product_conversation_id = ?2 AND scope.id = ?3
+        AND j.status = 'claimed' AND j.claim_generation = ?4 AND j.claim_worker_id = ?5 AND j.claim_token = ?6
+        AND j.claim_lease_until_unix_micros > ?7 AND j.provisioning_stage = 'commit_metadata'
+        AND p.git_policy = 'managed_worktree' AND scope.lifecycle = 'active'
+        AND EXISTS(SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = j.request_id AND r.kind = 'git_checkout')
+        AND NOT EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs r WHERE r.work_scope_id = scope.id)
+        AND NOT EXISTS(SELECT 1 FROM product_conversation_work_scope_missing_owners m WHERE m.work_scope_id = scope.id)
+        AND NOT EXISTS(SELECT 1 FROM coordinator_work_scope c WHERE c.work_scope_id = scope.id))")
+        .bind(request).bind(pair.product.as_str()).bind(pair.scope.as_str()).bind(claim.generation)
+        .bind(&claim.worker_id).bind(&claim.token).bind(now).fetch_one(&mut **pair.tx).await?;
+    if !valid {
+        return Ok(false);
+    }
+    sqlx::query("INSERT INTO project_managed_scope_bindings (work_scope_id, product_conversation_id, request_id) VALUES (?1, ?2, ?3)")
+        .bind(pair.scope.as_str()).bind(pair.product.as_str()).bind(request).execute(&mut **pair.tx).await?;
+    sqlx::query("INSERT INTO project_managed_scope_roots (work_scope_id, request_id, ordinal) SELECT ?1, request_id, ordinal FROM product_creation_project_roots WHERE request_id = ?2 AND kind = 'git_checkout'")
+        .bind(pair.scope.as_str()).bind(request).execute(&mut **pair.tx).await?;
+    Ok(true)
+}
+
 enum ProductCreationCommit {
     Normal,
     #[cfg(test)]
     LoseAcknowledgement,
+}
+
+struct ExistingProductCreationContext<'a> {
+    request_id: &'a str,
+    local_instance_id: InstanceId,
+    current_gc_transcript_id: Option<&'a str>,
+    authority: Option<&'a FederationConversationAuthority>,
+    project_capture: Option<&'a ProjectCreationCapture>,
+}
+
+struct NewProductCreationContext<'a> {
+    request_id: &'a str,
+    current_gc_transcript_id: Option<&'a str>,
+    authority: Option<&'a FederationConversationAuthority>,
+    project_capture: Option<&'a ProjectCreationCapture>,
+    commit: ProductCreationCommit,
+    local_instance_id: InstanceId,
+    accepted_product_conversation_id: ProductConversationId,
+    now: i64,
+}
+
+async fn validate_project_creation_capture(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    capture: &ProjectCreationCapture,
+) -> DbResult<Option<&'static str>> {
+    if capture.roots.is_empty() {
+        return Ok(Some("new Project creation requires validated roots"));
+    }
+    let active = super::named_project_blueprints::capture_active_project_blueprint_tx(
+        tx,
+        &capture.project_id,
+    )
+    .await?;
+    let Some(active) = active else {
+        return Ok(Some("Project is missing or archived"));
+    };
+    let roots_match = active.roots.len() == capture.roots.len()
+        && active
+            .roots
+            .iter()
+            .zip(&capture.roots)
+            .all(|(blueprint_root, captured)| {
+                blueprint_root.kind == captured.kind
+                    && blueprint_root.location == captured.configured_location
+            });
+    Ok((!roots_match).then_some("Project root capture does not match its active blueprint"))
+}
+
+async fn handle_existing_product_creation<F>(
+    mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+    context: ExistingProductCreationContext<'_>,
+    existing: ProductCreationJobRecord,
+    resolve: F,
+) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+where
+    F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+{
+    use crate::workflow::LocalAuthorityResult;
+
+    macro_rules! rollback_try {
+        ($result:expr) => {
+            match $result {
+                Ok(value) => value,
+                Err(error) => {
+                    return match tx.rollback().await {
+                        Ok(()) => LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
+                        Err(_) => LocalAuthorityResult::DurableFactUnclassified,
+                    }
+                }
+            }
+        };
+    }
+
+    let stored_project: Option<String> = rollback_try!(
+        sqlx::query_scalar(
+            "SELECT project_id FROM product_creation_projects WHERE request_id = ?1"
+        )
+        .bind(context.request_id)
+        .fetch_optional(&mut *tx)
+        .await
+    );
+    if stored_project.is_some() != context.project_capture.is_some()
+        || context
+            .project_capture
+            .is_some_and(|capture| stored_project.as_deref() != Some(capture.project_id.as_str()))
+    {
+        if tx.rollback().await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        return LocalAuthorityResult::DurableFactEstablished(Ok(
+            ProductCreationAcceptOutcome::Conflict,
+        ));
+    }
+    rollback_try!(require_creation_retry_owner(
+        &existing.intent.origin,
+        context.local_instance_id,
+        context.current_gc_transcript_id,
+        context.authority,
+    ));
+    let candidate = rollback_try!(resolve(ProductCreationResolution::Existing(&existing)));
+    if tx.rollback().await.is_err() {
+        return LocalAuthorityResult::DurableFactUnclassified;
+    }
+    LocalAuthorityResult::DurableFactEstablished(Ok(if existing.intent.matches_retry(&candidate) {
+        ProductCreationAcceptOutcome::Replayed(existing)
+    } else {
+        ProductCreationAcceptOutcome::Conflict
+    }))
 }
 
 impl ProductCreationCommit {
@@ -470,6 +640,128 @@ fn provisioning_stage_from_row(
         value => Err(sqlx::Error::Decode(
             format!("invalid product creation stage: {value}").into(),
         )),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCreationRootCapture {
+    kind: crate::ProjectRootKind,
+    configured_location: String,
+    resolved_path: String,
+    identity: crate::project_root_capture::DirectoryIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCreationCapture {
+    project_id: String,
+    roots: Vec<ProjectCreationRootCapture>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectManagedRetirementTarget {
+    pub repository: String,
+    pub destination: String,
+    pub oid: String,
+    pub token: String,
+    pub identity: crate::project_root_capture::DirectoryIdentity,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectRootIntent {
+    ManagedGit {
+        configured: String,
+        resolved: String,
+        identity: crate::project_root_capture::DirectoryIdentity,
+    },
+    SharedGit {
+        configured: String,
+        resolved: String,
+        identity: crate::project_root_capture::DirectoryIdentity,
+    },
+    SharedDirectory {
+        configured: String,
+        resolved: String,
+        identity: crate::project_root_capture::DirectoryIdentity,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AcceptedProjectWorkspace {
+    pub project_id: String,
+    pub roots: Vec<ProjectRootIntent>,
+}
+
+/// Snapshot of a managed root and its reservation, read under the live job claim.
+#[derive(Debug, Clone)]
+pub struct ClaimedProjectManagedReservation {
+    pub ordinal: i64,
+    pub checkout: String,
+    pub exact_checkout_oid: String,
+    pub reservation: ProductCreationResourceReservation,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ReserveProjectManagedRoot<'a> {
+    pub request_id: &'a str,
+    pub claim: &'a ProductCreationClaim,
+    pub ordinal: i64,
+    pub repository: &'a str,
+    pub destination: &'a str,
+    pub oid: &'a str,
+    pub expected_token: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct MarkProjectManagedRootPresent<'a> {
+    pub request_id: &'a str,
+    pub claim: &'a ProductCreationClaim,
+    pub ordinal: i64,
+    pub repository: &'a str,
+    pub destination: &'a str,
+    pub oid: &'a str,
+    pub token: &'a str,
+    pub identity: &'a crate::project_root_capture::DirectoryIdentity,
+}
+
+impl ProjectCreationCapture {
+    /// An identity-only request permits replay without observing the filesystem again.
+    #[must_use]
+    pub fn replay(project_id: String) -> Self {
+        Self {
+            project_id,
+            roots: Vec::new(),
+        }
+    }
+
+    /// Construct a new acceptance candidate only from the complete validated root set.
+    pub fn from_validated_roots(
+        project_id: String,
+        capture: &crate::project_root_capture::RootCapture,
+    ) -> DbResult<Self> {
+        use crate::project_root_capture::RootClassification;
+        let roots = capture
+            .roots()
+            .iter()
+            .map(|root| {
+                let text = |path: &std::path::Path| {
+                    path.to_str().map(str::to_owned).ok_or_else(|| {
+                        DbError::ProductCreationIntentInvalid(
+                            "Project root path is not valid UTF-8".into(),
+                        )
+                    })
+                };
+                Ok(ProjectCreationRootCapture {
+                    kind: match root.classification() {
+                        RootClassification::GitCheckout(_) => crate::ProjectRootKind::GitCheckout,
+                        RootClassification::NonGitDirectory => crate::ProjectRootKind::Directory,
+                    },
+                    configured_location: text(root.configured_path())?,
+                    resolved_path: text(root.resolved_path())?,
+                    identity: root.identity().clone(),
+                })
+            })
+            .collect::<DbResult<Vec<_>>>()?;
+        Ok(Self { project_id, roots })
     }
 }
 
@@ -1111,6 +1403,400 @@ impl Database {
         Ok(projects)
     }
 
+    /// Read the accepted immutable Project intent only for the current live claimant.
+    pub async fn claimed_project_workspace(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+    ) -> DbResult<Option<AcceptedProjectWorkspace>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let current = sqlx::query_scalar::<_, i64>(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_jobs WHERE request_id = ?1 AND status = 'claimed' AND claim_worker_id = ?2 AND claim_token = ?3 AND claim_generation = ?4 AND claim_lease_until_unix_micros > ?5)",
+        )
+        .bind(request_id).bind(&claim.worker_id).bind(&claim.token).bind(claim.generation).bind(self.product_creation_fence_now())
+        .fetch_one(&mut *tx).await? != 0;
+        if !current {
+            tx.rollback().await?;
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Project creation claim is no longer live".into(),
+            ));
+        }
+        let project = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT project_id, git_policy FROM product_creation_projects WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some((project_id, policy)) = project else {
+            tx.commit().await?;
+            return Ok(None);
+        };
+        let rows = sqlx::query_as::<_, (i64, String, String, String, String, String, String)>(
+            "SELECT ordinal, kind, configured_location, resolved_path, identity_device, identity_file, identity_birth FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal",
+        ).bind(request_id).fetch_all(&mut *tx).await?;
+        let mut roots = Vec::with_capacity(rows.len());
+        let mut has_git = false;
+        for (ordinal, kind, configured, resolved, device, file, birth) in rows {
+            let identity = crate::project_root_capture::DirectoryIdentity {
+                device,
+                file,
+                birth,
+            };
+            if usize::try_from(ordinal).ok() != Some(roots.len()) {
+                return Err(DbError::ProductCreationIntentInvalid(
+                    "Project root ordinals are not contiguous".into(),
+                ));
+            }
+            roots.push(match (kind.as_str(), policy.as_deref()) {
+                ("directory", _) => ProjectRootIntent::SharedDirectory {
+                    configured,
+                    resolved,
+                    identity,
+                },
+                ("git_checkout", Some("managed_worktree")) => {
+                    has_git = true;
+                    ProjectRootIntent::ManagedGit {
+                        configured,
+                        resolved,
+                        identity,
+                    }
+                }
+                ("git_checkout", Some("use_this_checkout")) => {
+                    has_git = true;
+                    ProjectRootIntent::SharedGit {
+                        configured,
+                        resolved,
+                        identity,
+                    }
+                }
+                _ => {
+                    return Err(DbError::ProductCreationIntentInvalid(
+                        "invalid Project root kind or policy".into(),
+                    ));
+                }
+            });
+        }
+        if roots.is_empty() || has_git != policy.is_some() {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "invalid Project workspace policy".into(),
+            ));
+        }
+        tx.commit().await?;
+        Ok(Some(AcceptedProjectWorkspace { project_id, roots }))
+    }
+
+    pub async fn is_project_creation(&self, request_id: &str) -> DbResult<bool> {
+        sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(DbError::from)
+    }
+
+    /// Reserve exactly the captured managed root, preserving identity across claims.
+    pub async fn reserve_project_managed_root(
+        &self,
+        input: ReserveProjectManagedRoot<'_>,
+    ) -> DbResult<Option<ClaimedProjectManagedReservation>> {
+        let ReserveProjectManagedRoot {
+            request_id,
+            claim,
+            ordinal,
+            repository,
+            destination,
+            oid,
+            expected_token,
+        } = input;
+        if expected_token.is_some_and(|t| t.trim().is_empty()) || destination.trim().is_empty() {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "empty Project reservation identity".into(),
+            ));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let id = format!("{request_id}:project-root:{ordinal}");
+        let valid: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_project_roots root
+             JOIN product_creation_projects project ON project.request_id = root.request_id
+             JOIN product_creation_jobs job ON job.request_id = root.request_id
+             WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.kind = 'git_checkout'
+               AND root.resolved_path = ?3 AND root.exact_checkout_oid = ?4
+               AND project.git_policy = 'managed_worktree' AND job.status = 'claimed'
+               AND job.claim_generation = ?5 AND job.claim_worker_id = ?6 AND job.claim_token = ?7
+               AND job.claim_lease_until_unix_micros > ?8
+               AND job.published_product_id IS NULL AND job.published_conversation_id IS NULL)",
+        )
+        .bind(request_id)
+        .bind(ordinal)
+        .bind(repository)
+        .bind(oid)
+        .bind(claim.generation)
+        .bind(&claim.worker_id)
+        .bind(&claim.token)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !valid {
+            tx.rollback().await?;
+            return Ok(None);
+        }
+        let existing = sqlx::query(
+            "SELECT id, request_id, generation, repository_identity, resource_identity, status, ownership_token
+             FROM product_creation_resource_reservations WHERE id = ?1 OR (request_id = ?2 AND resource_identity = ?3)",
+        ).bind(&id).bind(request_id).bind(destination).fetch_all(&mut *tx).await?;
+        if existing.is_empty() {
+            let token = expected_token
+                .map(str::to_owned)
+                .unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+            sqlx::query("INSERT INTO product_creation_resource_reservations
+                (id, request_id, generation, repository_identity, resource_identity, status, ownership_token, created_at_unix_micros, updated_at_unix_micros)
+                VALUES (?1, ?2, ?3, ?4, ?5, 'reserved', ?6, ?7, ?7)")
+                .bind(&id).bind(request_id).bind(claim.generation).bind(repository).bind(destination)
+                .bind(&token).bind(now).execute(&mut *tx).await?;
+        } else {
+            if existing.len() != 1 {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            let old = parse_product_creation_resource_reservation_row(&existing[0])?;
+            if old.id != id
+                || old.request_id != request_id
+                || old.repository_identity != repository
+                || old.resource_identity != destination
+                || old.ownership_token.as_deref().is_none_or(str::is_empty)
+                || expected_token.is_some_and(|token| old.ownership_token.as_deref() != Some(token))
+                || !matches!(old.status.as_str(), "reserved" | "present")
+            {
+                tx.rollback().await?;
+                return Ok(None);
+            }
+            sqlx::query("UPDATE product_creation_resource_reservations SET generation = ?1,
+                status = CASE WHEN generation = ?1 THEN status ELSE 'reserved' END, updated_at_unix_micros = ?2 WHERE id = ?3")
+                .bind(claim.generation).bind(now).bind(&id).execute(&mut *tx).await?;
+        }
+        let row = sqlx::query("SELECT id, request_id, generation, repository_identity, resource_identity, status, ownership_token
+            FROM product_creation_resource_reservations WHERE id = ?1").bind(&id).fetch_one(&mut *tx).await?;
+        let reservation = parse_product_creation_resource_reservation_row(&row)?;
+        tx.commit().await?;
+        Ok(Some(ClaimedProjectManagedReservation {
+            ordinal,
+            checkout: repository.into(),
+            exact_checkout_oid: oid.into(),
+            reservation,
+        }))
+    }
+
+    /// Read the complete retirement inventory from one durable product/scope binding.
+    #[allow(
+        dead_code,
+        reason = "Project retirement inventory is not wired into Close"
+    )]
+    pub(crate) async fn bound_project_managed_retirement_targets(
+        &self,
+        product: &ProductConversationId,
+        scope: &WorkScopeId,
+    ) -> DbResult<Option<Vec<(i64, ProjectManagedRetirementTarget)>>> {
+        let mut tx = self.pool.begin().await?;
+        let request: Option<String> = sqlx::query_scalar("SELECT b.request_id FROM project_managed_scope_bindings b
+            JOIN product_conversations p ON p.id = b.product_conversation_id
+            JOIN product_conversation_work_scopes owner ON owner.work_scope_id = b.work_scope_id AND owner.product_conversation_id = b.product_conversation_id
+            JOIN work_scopes scope ON scope.id = b.work_scope_id
+            JOIN product_creation_jobs job ON job.request_id = b.request_id AND job.product_conversation_id = b.product_conversation_id
+            JOIN product_creation_projects project ON project.request_id = b.request_id
+            WHERE b.product_conversation_id = ?1 AND b.work_scope_id = ?2 AND scope.lifecycle = 'active'
+              AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open' AND project.git_policy = 'managed_worktree'")
+            .bind(product.as_str()).bind(scope.as_str()).fetch_optional(&mut *tx).await?;
+        let Some(request) = request else {
+            return Ok(None);
+        };
+        let accepted: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM product_creation_project_roots WHERE request_id = ?1 AND kind = 'git_checkout' ORDER BY ordinal")
+            .bind(&request).fetch_all(&mut *tx).await?;
+        let bound: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id = ?1 AND request_id = ?2 ORDER BY ordinal")
+            .bind(scope.as_str()).bind(&request).fetch_all(&mut *tx).await?;
+        if accepted.is_empty() || accepted != bound {
+            return Ok(None);
+        }
+        let mut targets = Vec::with_capacity(accepted.len());
+        for ordinal in accepted {
+            let row = sqlx::query("SELECT r.repository_identity, r.resource_identity, r.ownership_token, root.exact_checkout_oid,
+                i.identity_device, i.identity_file, i.identity_birth
+                FROM product_creation_project_roots root
+                JOIN product_creation_resource_reservations r ON r.id = root.request_id || ':project-root:' || root.ordinal
+                  AND r.request_id = root.request_id AND r.repository_identity = root.resolved_path
+                JOIN product_creation_project_realized_roots i ON i.reservation_id = r.id
+                WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.kind = 'git_checkout'
+                  AND root.exact_checkout_oid IS NOT NULL AND length(root.exact_checkout_oid) > 0
+                  AND r.status = 'present' AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0
+                  AND length(r.resource_identity) > 0")
+                .bind(&request).bind(ordinal).fetch_optional(&mut *tx).await?;
+            let Some(row) = row else {
+                return Ok(None);
+            };
+            targets.push((
+                ordinal,
+                ProjectManagedRetirementTarget {
+                    repository: row.try_get("repository_identity")?,
+                    destination: row.try_get("resource_identity")?,
+                    oid: row.try_get("exact_checkout_oid")?,
+                    token: row.try_get("ownership_token")?,
+                    identity: crate::project_root_capture::DirectoryIdentity {
+                        device: row.try_get("identity_device")?,
+                        file: row.try_get("identity_file")?,
+                        birth: row.try_get("identity_birth")?,
+                    },
+                },
+            ));
+        }
+        tx.commit().await?;
+        Ok(Some(targets))
+    }
+
+    pub async fn project_managed_retirement_target(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+    ) -> DbResult<Option<ProjectManagedRetirementTarget>> {
+        let row = sqlx::query("SELECT r.repository_identity, r.resource_identity, r.ownership_token,
+            root.exact_checkout_oid, i.identity_device, i.identity_file, i.identity_birth
+            FROM product_creation_project_roots root
+            JOIN product_creation_projects project ON project.request_id = root.request_id
+            JOIN product_creation_resource_reservations r ON r.id = root.request_id || ':project-root:' || root.ordinal
+                AND r.request_id = root.request_id AND r.repository_identity = root.resolved_path
+            JOIN product_creation_project_realized_roots i ON i.reservation_id = r.id
+            WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.kind = 'git_checkout'
+                AND project.git_policy = 'managed_worktree' AND root.exact_checkout_oid IS NOT NULL
+                AND r.status = 'present' AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0")
+            .bind(request_id).bind(ordinal).fetch_optional(&self.pool).await?;
+        row.map(|r| {
+            Ok(ProjectManagedRetirementTarget {
+                repository: r.try_get("repository_identity")?,
+                destination: r.try_get("resource_identity")?,
+                oid: r.try_get("exact_checkout_oid")?,
+                token: r.try_get("ownership_token")?,
+                identity: crate::project_root_capture::DirectoryIdentity {
+                    device: r.try_get("identity_device")?,
+                    file: r.try_get("identity_file")?,
+                    birth: r.try_get("identity_birth")?,
+                },
+            })
+        })
+        .transpose()
+    }
+
+    /// Record a freshly observed resource only when its entire captured tuple still matches.
+    pub async fn mark_project_managed_root_present(
+        &self,
+        input: MarkProjectManagedRootPresent<'_>,
+    ) -> DbResult<bool> {
+        let MarkProjectManagedRootPresent {
+            request_id,
+            claim,
+            ordinal,
+            repository,
+            destination,
+            oid,
+            token,
+            identity,
+        } = input;
+        let now = self.product_creation_fence_now();
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let result = sqlx::query("UPDATE product_creation_resource_reservations SET status = 'present', updated_at_unix_micros = ?1
+            WHERE id = ?2 AND request_id = ?3 AND generation = ?4 AND repository_identity = ?5
+              AND resource_identity = ?6 AND ownership_token = ?7 AND status IN ('reserved', 'present')
+              AND EXISTS (SELECT 1 FROM product_creation_project_roots root
+                JOIN product_creation_projects project ON project.request_id = root.request_id
+                JOIN product_creation_jobs job ON job.request_id = root.request_id
+                WHERE root.request_id = ?3 AND root.ordinal = ?8 AND root.kind = 'git_checkout'
+                AND root.resolved_path = ?5 AND root.exact_checkout_oid = ?9 AND project.git_policy = 'managed_worktree'
+                AND job.status = 'claimed' AND job.claim_generation = ?4 AND job.claim_worker_id = ?10
+                AND job.claim_token = ?11 AND job.claim_lease_until_unix_micros > ?1
+                AND job.published_product_id IS NULL AND job.published_conversation_id IS NULL)
+              AND NOT EXISTS (SELECT 1 FROM product_creation_project_realized_roots i WHERE i.reservation_id = product_creation_resource_reservations.id
+                  AND (i.identity_device <> ?12 OR i.identity_file <> ?13 OR i.identity_birth <> ?14))")
+            .bind(now).bind(format!("{request_id}:project-root:{ordinal}")).bind(request_id).bind(claim.generation)
+            .bind(repository).bind(destination).bind(token).bind(ordinal).bind(oid)
+            .bind(&claim.worker_id).bind(&claim.token).bind(&identity.device).bind(&identity.file).bind(&identity.birth)
+            .execute(&mut *tx).await?;
+        if result.rows_affected() != 1 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("INSERT INTO product_creation_project_realized_roots (reservation_id, identity_device, identity_file, identity_birth)
+            VALUES (?1, ?2, ?3, ?4) ON CONFLICT(reservation_id) DO NOTHING")
+            .bind(format!("{request_id}:project-root:{ordinal}")).bind(&identity.device).bind(&identity.file).bind(&identity.birth)
+            .execute(&mut *tx).await?;
+        tx.commit().await?;
+        Ok(true)
+    }
+
+    pub async fn claimed_project_root_pin(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        ordinal: i64,
+    ) -> DbResult<Option<(String, String)>> {
+        sqlx::query_as("SELECT root.exact_checkout_oid, root.logical_base FROM product_creation_project_roots root
+            JOIN product_creation_jobs job ON job.request_id = root.request_id
+            WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.exact_checkout_oid IS NOT NULL
+            AND job.status = 'claimed' AND job.claim_generation = ?3 AND job.claim_worker_id = ?4
+            AND job.claim_token = ?5 AND job.claim_lease_until_unix_micros > ?6")
+            .bind(request_id).bind(ordinal).bind(claim.generation).bind(&claim.worker_id).bind(&claim.token)
+            .bind(self.product_creation_fence_now()).fetch_optional(&self.pool).await.map_err(DbError::from)
+    }
+
+    /// Read a root-keyed reservation from the accepted capture under the current claim.
+    pub async fn claimed_project_managed_reservation(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        ordinal: i64,
+    ) -> DbResult<Option<ClaimedProjectManagedReservation>> {
+        let reservation_id = format!("{request_id}:project-root:{ordinal}");
+        let row = sqlx::query(
+            "SELECT root.ordinal, root.resolved_path, root.exact_checkout_oid,
+                    reservation.id, reservation.request_id, reservation.generation,
+                    reservation.repository_identity, reservation.resource_identity,
+                    reservation.status, reservation.ownership_token
+             FROM product_creation_project_roots root
+             JOIN product_creation_projects project ON project.request_id = root.request_id
+             JOIN product_creation_jobs job ON job.request_id = root.request_id
+             JOIN product_creation_resource_reservations reservation ON reservation.request_id = root.request_id
+             WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.kind = 'git_checkout'
+               AND root.exact_checkout_oid IS NOT NULL AND project.git_policy = 'managed_worktree'
+               AND reservation.id = ?3 AND reservation.generation = ?4
+               AND reservation.repository_identity = root.resolved_path
+               AND reservation.ownership_token IS NOT NULL
+               AND reservation.status IN ('reserved', 'present')
+               AND job.status = 'claimed' AND job.claim_generation = ?4
+               AND job.claim_worker_id = ?5 AND job.claim_token = ?6
+               AND job.claim_lease_until_unix_micros > ?7
+               AND job.published_product_id IS NULL AND job.published_conversation_id IS NULL",
+        )
+        .bind(request_id).bind(ordinal).bind(reservation_id).bind(claim.generation)
+        .bind(&claim.worker_id).bind(&claim.token).bind(self.product_creation_fence_now())
+        .fetch_optional(&self.pool).await?;
+        row.map(|row| {
+            Ok(ClaimedProjectManagedReservation {
+                ordinal: row.try_get("ordinal")?,
+                checkout: row.try_get("resolved_path")?,
+                exact_checkout_oid: row.try_get("exact_checkout_oid")?,
+                reservation: parse_product_creation_resource_reservation_row(&row)?,
+            })
+        })
+        .transpose()
+    }
+
+    pub async fn is_project_product_creation(&self, request_id: &str) -> DbResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM product_creation_projects WHERE request_id = ?1)",
+        )
+        .bind(request_id)
+        .fetch_one(&self.pool)
+        .await?)
+    }
+
     pub async fn get_product_creation_job_as_federation(
         &self,
         authority: &FederationConversationAuthority,
@@ -1352,6 +2038,7 @@ impl Database {
             current_gc_transcript_id,
             None,
             resolve,
+            None,
             ProductCreationCommit::Normal,
         )
         .await
@@ -1371,6 +2058,7 @@ impl Database {
             None,
             Some(authority),
             resolve,
+            None,
             ProductCreationCommit::Normal,
         )
         .await
@@ -1479,12 +2167,298 @@ impl Database {
     }
 
     #[allow(clippy::too_many_lines)]
+    pub async fn accept_project_product_creation<F>(
+        &self,
+        request_id: &str,
+        capture: &ProjectCreationCapture,
+        resolve: F,
+    ) -> DbResult<ProductCreationAcceptOutcome>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        match self
+            .accept_product_creation_authorized(
+                request_id,
+                None,
+                None,
+                resolve,
+                Some(capture),
+                ProductCreationCommit::Normal,
+            )
+            .await
+        {
+            crate::workflow::LocalAuthorityResult::DurableFactEstablished(result) => result,
+            crate::workflow::LocalAuthorityResult::DurableFactUnclassified => Err(
+                DbError::Serialization("product creation commit outcome is unclassified".into()),
+            ),
+        }
+    }
+
+    async fn handle_product_creation_insert_race(
+        &self,
+        mut race_tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        local_instance_id: InstanceId,
+        current_gc_transcript_id: Option<&str>,
+        authority: Option<&FederationConversationAuthority>,
+        intent: &ProductCreationIntent,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>> {
+        use crate::workflow::LocalAuthorityResult;
+        macro_rules! rollback_try {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return match race_tx.rollback().await {
+                            Ok(()) => {
+                                LocalAuthorityResult::DurableFactEstablished(Err(error.into()))
+                            }
+                            Err(_) => LocalAuthorityResult::DurableFactUnclassified,
+                        }
+                    }
+                }
+            };
+        }
+
+        if let Some(transcript_id) = current_gc_transcript_id {
+            rollback_try!(
+                super::product_conversation_rename::require_current_gc_tx(
+                    &mut race_tx,
+                    transcript_id,
+                )
+                .await
+            );
+        }
+        if let Some(authority) = authority {
+            rollback_try!(authority.require_tx(&mut race_tx).await);
+        }
+        let existing =
+            rollback_try!(Self::get_product_creation_job_on(&mut race_tx, request_id).await);
+        let existing = rollback_try!(existing.ok_or_else(|| {
+            DbError::Serialization("raced product creation disappeared".to_string())
+        }));
+        rollback_try!(require_creation_retry_owner(
+            &existing.intent.origin,
+            local_instance_id,
+            current_gc_transcript_id,
+            authority,
+        ));
+        if race_tx.rollback().await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        LocalAuthorityResult::DurableFactEstablished(Ok(if existing.intent.matches_retry(intent) {
+            ProductCreationAcceptOutcome::Replayed(existing)
+        } else {
+            ProductCreationAcceptOutcome::Conflict
+        }))
+    }
+
+    async fn insert_product_creation_project_capture_on(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        capture: &ProjectCreationCapture,
+        intent: &ProductCreationIntent,
+    ) -> DbResult<()> {
+        let git_policy = capture
+            .roots
+            .iter()
+            .any(|root| root.kind == crate::ProjectRootKind::GitCheckout)
+            .then_some(intent.workspace.as_str());
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES (?1, ?2, ?3)")
+            .bind(request_id).bind(&capture.project_id).bind(git_policy).execute(&mut **tx).await?;
+        for (ordinal, root) in capture.roots.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal)
+                .map_err(|_| DbError::Serialization("too many Project roots".into()))?;
+            sqlx::query("INSERT INTO product_creation_project_roots (request_id, ordinal, kind, configured_location, resolved_path, identity_device, identity_file, identity_birth) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)")
+                .bind(request_id).bind(ordinal).bind(root.kind.as_str()).bind(&root.configured_location).bind(&root.resolved_path)
+                .bind(&root.identity.device).bind(&root.identity.file).bind(&root.identity.birth).execute(&mut **tx).await?;
+        }
+        Ok(())
+    }
+
+    async fn handle_new_product_creation_insert_race(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        local_instance_id: InstanceId,
+        current_gc_transcript_id: Option<&str>,
+        authority: Option<&FederationConversationAuthority>,
+        intent: &ProductCreationIntent,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>> {
+        use crate::workflow::LocalAuthorityResult;
+
+        if tx.rollback().await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        let race_tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
+            Ok(tx) => tx,
+            Err(error) => {
+                return LocalAuthorityResult::DurableFactEstablished(Err(error.into()));
+            }
+        };
+        self.handle_product_creation_insert_race(
+            race_tx,
+            request_id,
+            local_instance_id,
+            current_gc_transcript_id,
+            authority,
+            intent,
+        )
+        .await
+    }
+
+    async fn finish_new_product_creation_acceptance(
+        &self,
+        tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        commit: ProductCreationCommit,
+        request_id: &str,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>> {
+        use crate::workflow::LocalAuthorityResult;
+
+        if commit.execute(tx).await.is_err() {
+            return LocalAuthorityResult::DurableFactUnclassified;
+        }
+        let record = match self.load_product_creation_job(request_id).await {
+            Ok(Some(record)) => record,
+            Ok(None) => {
+                return LocalAuthorityResult::DurableFactEstablished(Err(DbError::Serialization(
+                    "accepted product creation job missing".to_string(),
+                )));
+            }
+            Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error)),
+        };
+        LocalAuthorityResult::DurableFactEstablished(Ok(ProductCreationAcceptOutcome::Accepted(
+            record,
+        )))
+    }
+
+    async fn insert_new_product_creation_records(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        accepted_product_conversation_id: &ProductConversationId,
+        intent: &ProductCreationIntent,
+        now: i64,
+        project_capture: Option<&ProjectCreationCapture>,
+    ) -> DbResult<u64> {
+        let inserted = Self::insert_product_creation_job_on(
+            tx,
+            request_id,
+            accepted_product_conversation_id,
+            intent,
+            now,
+        )
+        .await?;
+        if let Some(capture) = project_capture {
+            Self::insert_product_creation_project_capture_on(tx, request_id, capture, intent)
+                .await?;
+        }
+        Ok(inserted)
+    }
+
+    async fn accept_new_product_creation_authorized<F>(
+        &self,
+        mut tx: sqlx::Transaction<'_, sqlx::Sqlite>,
+        context: NewProductCreationContext<'_>,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        use crate::workflow::LocalAuthorityResult;
+
+        let NewProductCreationContext {
+            request_id,
+            current_gc_transcript_id,
+            authority,
+            project_capture,
+            commit,
+            local_instance_id,
+            accepted_product_conversation_id,
+            now,
+        } = context;
+        macro_rules! rollback_try {
+            ($result:expr) => {
+                match $result {
+                    Ok(value) => value,
+                    Err(error) => {
+                        return match tx.rollback().await {
+                            Ok(()) => {
+                                LocalAuthorityResult::DurableFactEstablished(Err(error.into()))
+                            }
+                            Err(_) => LocalAuthorityResult::DurableFactUnclassified,
+                        }
+                    }
+                }
+            };
+        }
+
+        let language: Option<String> = rollback_try!(
+            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
+                .fetch_optional(&mut *tx)
+                .await
+        );
+        let intent = rollback_try!(resolve(ProductCreationResolution::New {
+            default_llm_language: language
+                .as_deref()
+                .map(LlmLanguage::parse_or_default)
+                .unwrap_or_default(),
+        }));
+        if let Some(capture) = project_capture {
+            let invalid = rollback_try!(validate_project_creation_capture(&mut tx, capture).await);
+            if let Some(reason) = invalid {
+                if tx.rollback().await.is_err() {
+                    return LocalAuthorityResult::DurableFactUnclassified;
+                }
+                return LocalAuthorityResult::DurableFactEstablished(Err(
+                    DbError::ProductCreationIntentInvalid(reason.into()),
+                ));
+            }
+        }
+        rollback_try!(
+            require_creation_origin_tx(
+                &mut tx,
+                local_instance_id,
+                current_gc_transcript_id,
+                authority,
+                &intent.origin,
+            )
+            .await
+        );
+        rollback_try!(normalize_product_creation_intent(&intent));
+        let inserted = rollback_try!(
+            Self::insert_new_product_creation_records(
+                &mut tx,
+                request_id,
+                &accepted_product_conversation_id,
+                &intent,
+                now,
+                project_capture,
+            )
+            .await
+        );
+        if inserted == 0 {
+            return self
+                .handle_new_product_creation_insert_race(
+                    tx,
+                    request_id,
+                    local_instance_id,
+                    current_gc_transcript_id,
+                    authority,
+                    &intent,
+                )
+                .await;
+        }
+        self.finish_new_product_creation_acceptance(tx, commit, request_id)
+            .await
+    }
+
     async fn accept_product_creation_authorized<F>(
         &self,
         request_id: &str,
         current_gc_transcript_id: Option<&str>,
         authority: Option<&FederationConversationAuthority>,
         resolve: F,
+        project_capture: Option<&ProjectCreationCapture>,
         commit: ProductCreationCommit,
     ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
     where
@@ -1536,127 +2510,35 @@ impl Database {
             Self::get_product_creation_job_on(&mut tx, request_id).await
         );
         if let Some(existing) = existing {
-            rollback_try!(
+            return handle_existing_product_creation(
                 tx,
-                require_creation_retry_owner(
-                    &existing.intent.origin,
+                ExistingProductCreationContext {
+                    request_id,
                     local_instance_id,
                     current_gc_transcript_id,
                     authority,
-                )
-            );
-            let candidate =
-                rollback_try!(tx, resolve(ProductCreationResolution::Existing(&existing)));
-            if tx.rollback().await.is_err() {
-                return LocalAuthorityResult::DurableFactUnclassified;
-            }
-            return LocalAuthorityResult::DurableFactEstablished(Ok(
-                if existing.intent.matches_retry(&candidate) {
-                    ProductCreationAcceptOutcome::Replayed(existing)
-                } else {
-                    ProductCreationAcceptOutcome::Conflict
+                    project_capture,
                 },
-            ));
+                existing,
+                resolve,
+            )
+            .await;
         }
-        let language: Option<String> = rollback_try!(
+        self.accept_new_product_creation_authorized(
             tx,
-            sqlx::query_scalar("SELECT value FROM app_settings WHERE key = 'default_llm_language'")
-                .fetch_optional(&mut *tx)
-                .await
-        );
-        let intent = rollback_try!(
-            tx,
-            resolve(ProductCreationResolution::New {
-                default_llm_language: language
-                    .as_deref()
-                    .map(LlmLanguage::parse_or_default)
-                    .unwrap_or_default(),
-            })
-        );
-        rollback_try!(
-            tx,
-            require_creation_origin_tx(
-                &mut tx,
-                local_instance_id,
+            NewProductCreationContext {
+                request_id,
                 current_gc_transcript_id,
                 authority,
-                &intent.origin,
-            )
-            .await
-        );
-        rollback_try!(tx, normalize_product_creation_intent(&intent));
-        let inserted = rollback_try!(
-            tx,
-            Self::insert_product_creation_job_on(
-                &mut tx,
-                request_id,
-                &accepted_product_conversation_id,
-                &intent,
+                project_capture,
+                commit,
+                local_instance_id,
+                accepted_product_conversation_id,
                 now,
-            )
-            .await
-        );
-        if inserted == 0 {
-            if tx.rollback().await.is_err() {
-                return LocalAuthorityResult::DurableFactUnclassified;
-            }
-            let mut race_tx = established_try!(self.pool.begin_with("BEGIN IMMEDIATE").await);
-            if let Some(transcript_id) = current_gc_transcript_id {
-                rollback_try!(
-                    race_tx,
-                    super::product_conversation_rename::require_current_gc_tx(
-                        &mut race_tx,
-                        transcript_id,
-                    )
-                    .await
-                );
-            }
-            if let Some(authority) = authority {
-                rollback_try!(race_tx, authority.require_tx(&mut race_tx).await);
-            }
-            let existing = rollback_try!(
-                race_tx,
-                Self::get_product_creation_job_on(&mut race_tx, request_id).await
-            )
-            .ok_or_else(|| {
-                DbError::Serialization("raced product creation disappeared".to_string())
-            });
-            let existing = rollback_try!(race_tx, existing);
-            rollback_try!(
-                race_tx,
-                require_creation_retry_owner(
-                    &existing.intent.origin,
-                    local_instance_id,
-                    current_gc_transcript_id,
-                    authority,
-                )
-            );
-            if race_tx.rollback().await.is_err() {
-                return LocalAuthorityResult::DurableFactUnclassified;
-            }
-            return LocalAuthorityResult::DurableFactEstablished(Ok(
-                if existing.intent.matches_retry(&intent) {
-                    ProductCreationAcceptOutcome::Replayed(existing)
-                } else {
-                    ProductCreationAcceptOutcome::Conflict
-                },
-            ));
-        }
-        if commit.execute(tx).await.is_err() {
-            return LocalAuthorityResult::DurableFactUnclassified;
-        }
-        let record = match self.load_product_creation_job(request_id).await {
-            Ok(Some(record)) => record,
-            Ok(None) => {
-                return LocalAuthorityResult::DurableFactEstablished(Err(DbError::Serialization(
-                    "accepted product creation job missing".to_string(),
-                )));
-            }
-            Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error)),
-        };
-        LocalAuthorityResult::DurableFactEstablished(Ok(ProductCreationAcceptOutcome::Accepted(
-            record,
-        )))
+            },
+            resolve,
+        )
+        .await
     }
 
     pub async fn claim_product_creation(
@@ -1806,6 +2688,24 @@ impl Database {
         logical_base: &str,
         freshness: &str,
     ) -> DbResult<ProductCreationPinOutcome> {
+        let valid_oid = matches!(exact_checkout_oid.len(), 40 | 64)
+            && exact_checkout_oid
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            && exact_checkout_oid
+                .bytes()
+                .all(|byte| !byte.is_ascii_uppercase());
+        if !valid_oid || logical_base.trim().is_empty() {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Checkout pin requires a full lowercase Git object ID and non-empty logical base"
+                    .into(),
+            ));
+        }
+        if freshness != "fresh" {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Product creation checkout pin freshness must be fresh".into(),
+            ));
+        }
         let existing = self
             .load_product_creation_job(request_id)
             .await?
@@ -1860,6 +2760,53 @@ impl Database {
         } else {
             Ok(ProductCreationPinOutcome::Conflict(current))
         }
+    }
+
+    pub async fn observe_project_creation_root_pin(
+        &self,
+        request_id: &str,
+        ordinal: u32,
+        claim: &ProductCreationClaim,
+        exact_checkout_oid: &str,
+        logical_base: &str,
+    ) -> DbResult<bool> {
+        let valid_oid = matches!(exact_checkout_oid.len(), 40 | 64)
+            && exact_checkout_oid
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            && exact_checkout_oid
+                .bytes()
+                .all(|byte| !byte.is_ascii_uppercase());
+        if !valid_oid || logical_base.trim().is_empty() {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Checkout pin requires a full lowercase Git object ID and non-empty logical base"
+                    .into(),
+            ));
+        }
+        let now = self.product_creation_fence_now();
+        let updated = sqlx::query(
+            "UPDATE product_creation_project_roots
+             SET exact_checkout_oid = COALESCE(exact_checkout_oid, ?4),
+                 logical_base = COALESCE(logical_base, ?5), freshness = COALESCE(freshness, 'fresh')
+             WHERE request_id = ?1 AND ordinal = ?2 AND kind = 'git_checkout'
+               AND (exact_checkout_oid IS NULL OR exact_checkout_oid = ?4)
+               AND (logical_base IS NULL OR logical_base = ?5)
+               AND EXISTS (SELECT 1 FROM product_creation_jobs j
+                 WHERE j.request_id = ?1 AND j.status = 'claimed'
+                   AND j.claim_generation = ?3 AND j.claim_worker_id = ?6 AND j.claim_token = ?7
+                   AND j.claim_lease_until_unix_micros > ?8)",
+        )
+        .bind(request_id)
+        .bind(i64::from(ordinal))
+        .bind(claim.generation)
+        .bind(exact_checkout_oid)
+        .bind(logical_base)
+        .bind(&claim.worker_id)
+        .bind(&claim.token)
+        .bind(now)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() == 1)
     }
 
     pub async fn advance_product_creation_provisioning_stage(
@@ -2158,7 +3105,9 @@ impl Database {
                AND claim_worker_id = ?3 AND claim_token = ?4
                AND claim_lease_until_unix_micros > ?5
                AND provisioning_stage = 'commit_metadata'
-               AND stage_updated_at_unix_micros <= ?5",
+               AND stage_updated_at_unix_micros <= ?5
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects project
+                               WHERE project.request_id = product_creation_jobs.request_id)",
         )
         .bind(&input.request_id)
         .bind(input.claim.generation)
@@ -2211,22 +3160,15 @@ impl Database {
                 "published conversation identity already exists".to_string(),
             ));
         }
-        let scope_id = input
-            .conversation
-            .attached_work_scope_id
-            .as_ref()
-            .ok_or_else(|| {
-                DbError::Serialization("published conversation missing work scope".to_string())
-            })?;
-        Self::insert_work_scope_tx(
+        let pair = insert_fresh_creation_pair(
             &mut tx,
-            scope_id,
+            &input.conversation,
             input.authority_kind,
             input.environment.clone(),
             &unix_micros_to_datetime(now)?.to_rfc3339(),
         )
         .await?;
-        insert_conversation_tx(&mut tx, &input.conversation).await?;
+        drop(pair);
         crate::list_write::query(
             "UPDATE conversations SET access_plan = (
                  SELECT access_plan FROM product_creation_jobs WHERE request_id = ?1
@@ -3456,6 +4398,7 @@ mod product_creation_tests {
                 None,
                 Some(&authority),
                 |_| Ok(candidate),
+                None,
                 ProductCreationCommit::LoseAcknowledgement,
             )
             .await;
@@ -4656,6 +5599,563 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert!(job.staging_path.is_none() && job.staging_repo_root.is_none());
+    }
+
+    #[tokio::test]
+    async fn validated_project_capture_replays_without_reobserving_deleted_roots() {
+        let temp = tempfile::tempdir().unwrap();
+        let first = temp.path().join("first");
+        let second = temp.path().join("second");
+        std::fs::create_dir(&first).unwrap();
+        std::fs::create_dir(&second).unwrap();
+        let paths = vec![first.clone(), second.clone()];
+        let validated = crate::project_root_capture::RootCapture::new(&paths).unwrap();
+        let capture =
+            ProjectCreationCapture::from_validated_roots("validated".into(), &validated).unwrap();
+        let roots = paths
+            .iter()
+            .map(|path| crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::Directory,
+                location: path.to_str().unwrap().into(),
+            })
+            .collect::<Vec<_>>();
+        let db = Database::open_in_memory().await.unwrap();
+        db.put_project_blueprint("validated", "Project", &roots)
+            .await
+            .unwrap();
+        let request = "validated-project-replay";
+        let first_result = db
+            .accept_project_product_creation(request, &capture, |_| Ok(intent("/tmp", "inspect")))
+            .await
+            .unwrap();
+        assert!(matches!(
+            first_result,
+            ProductCreationAcceptOutcome::Accepted(_)
+        ));
+        db.archive_project_blueprint("validated").await.unwrap();
+        std::fs::remove_dir(first).unwrap();
+        std::fs::remove_dir(second).unwrap();
+        let replay = ProjectCreationCapture::replay("validated".into());
+        let result = db
+            .accept_project_product_creation(request, &replay, |_| Ok(intent("/tmp", "inspect")))
+            .await
+            .unwrap();
+        assert!(matches!(result, ProductCreationAcceptOutcome::Replayed(_)));
+        let new_request = db
+            .accept_project_product_creation("never-accepted", &replay, |_| {
+                Ok(intent("/tmp", "inspect"))
+            })
+            .await;
+        assert!(matches!(
+            new_request,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+    }
+
+    fn project_capture(
+        project_id: &str,
+        roots: &[crate::ProjectBlueprintRoot],
+    ) -> ProjectCreationCapture {
+        ProjectCreationCapture {
+            project_id: project_id.to_string(),
+            roots: roots
+                .iter()
+                .map(|root| ProjectCreationRootCapture {
+                    kind: root.kind,
+                    configured_location: root.location.clone(),
+                    resolved_path: format!("/resolved{}", root.location),
+                    identity: crate::project_root_capture::DirectoryIdentity {
+                        device: "1".into(),
+                        file: "2".into(),
+                        birth: "3".into(),
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    #[tokio::test]
+    async fn claimed_project_workspace_retains_order_policy_and_rejects_stale_claim() {
+        let db = Database::open_in_memory().await.unwrap();
+        let roots = vec![
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::GitCheckout,
+                location: "/repo".into(),
+            },
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::Directory,
+                location: "/shared".into(),
+            },
+        ];
+        db.put_project_blueprint("claim-project", "Project", &roots)
+            .await
+            .unwrap();
+        db.accept_project_product_creation(
+            "claim-project-request",
+            &project_capture("claim-project", &roots),
+            |_| Ok(intent("/repo", "inspect")),
+        )
+        .await
+        .unwrap();
+        let now = phoenix_time::utc_now();
+        let claimed = db
+            .claim_product_creation(
+                "claim-project-request",
+                "worker",
+                "token",
+                now,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.archive_project_blueprint("claim-project").await.unwrap();
+        let workspace = db
+            .claimed_project_workspace("claim-project-request", &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            &workspace.roots[..],
+            [
+                ProjectRootIntent::ManagedGit { .. },
+                ProjectRootIntent::SharedDirectory { .. }
+            ]
+        ));
+        let mut stale = claimed.claim.clone();
+        stale.token = "other".into();
+        assert!(db
+            .claimed_project_workspace("claim-project-request", &stale)
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn project_creation_capture_is_active_ordered_and_replayed_after_archive_or_edit() {
+        let db = Database::open_in_memory().await.unwrap();
+        let roots = vec![
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::GitCheckout,
+                location: "/repo".into(),
+            },
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::Directory,
+                location: "/shared".into(),
+            },
+        ];
+        db.put_project_blueprint("project-capture", "Project", &roots)
+            .await
+            .unwrap();
+
+        let request = "project-create-replay";
+        let capture = project_capture("project-capture", &roots);
+        let first = db
+            .accept_project_product_creation(request, &capture, |_| Ok(intent("/repo", "inspect")))
+            .await
+            .unwrap();
+        assert!(matches!(first, ProductCreationAcceptOutcome::Accepted(_)));
+
+        db.archive_project_blueprint("project-capture")
+            .await
+            .unwrap();
+        let edited_roots = [crate::ProjectBlueprintRoot {
+            kind: crate::ProjectRootKind::Directory,
+            location: "/replacement".into(),
+        }];
+        db.put_project_blueprint("project-capture", "Edited", &edited_roots)
+            .await
+            .unwrap();
+        db.archive_project_blueprint("project-capture")
+            .await
+            .unwrap();
+
+        let replay = db
+            .accept_project_product_creation(
+                request,
+                &project_capture("project-capture", &edited_roots),
+                |_| Ok(intent("/repo", "inspect")),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(replay, ProductCreationAcceptOutcome::Replayed(_)));
+        let count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM product_creation_project_roots WHERE request_id = ?1",
+        )
+        .bind(request)
+        .fetch_one(&db.pool)
+        .await
+        .unwrap();
+        assert_eq!(count, 2, "replay preserves the original ordered capture");
+    }
+
+    async fn assert_wrong_project_scope_is_rejected(
+        db: &Database,
+        product: &ProductConversationId,
+    ) {
+        let wrong_scope = WorkScopeId::new();
+        let mut other_tx = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        Database::insert_work_scope_tx(
+            &mut other_tx,
+            &wrong_scope,
+            AuthorityKind::Direct,
+            EnvironmentContext::UnownedCwd {
+                cwd: "/other".into(),
+            },
+            &phoenix_time::utc_now().to_rfc3339(),
+        )
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO product_conversation_work_scopes (product_conversation_id, work_scope_id) VALUES (?1, ?2)")
+            .bind(product.as_str()).bind(wrong_scope.as_str()).execute(&mut *other_tx).await.unwrap();
+        other_tx.commit().await.unwrap();
+        assert!(db
+            .bound_project_managed_retirement_targets(product, &wrong_scope)
+            .await
+            .unwrap()
+            .is_none());
+    }
+
+    async fn assert_project_managed_scope_binding_roots(
+        db: &Database,
+        product: &ProductConversationId,
+        scope: &WorkScopeId,
+        conversation: &Conversation,
+    ) {
+        assert_wrong_project_scope_is_rejected(db, product).await;
+        for ordinal in [0_i64, 2] {
+            let repository = if ordinal == 0 {
+                "/resolved/repo"
+            } else {
+                "/resolved/repo-two"
+            };
+            sqlx::query("UPDATE product_creation_project_roots SET exact_checkout_oid = ?1, logical_base = 'main', freshness = 'fresh' WHERE request_id = 'binding-request' AND ordinal = ?2")
+                .bind("a".repeat(40)).bind(ordinal).execute(db.pool()).await.unwrap();
+            let id = format!("binding-request:project-root:{ordinal}");
+            sqlx::query("INSERT INTO product_creation_resource_reservations(id, request_id, generation, repository_identity, resource_identity, status, ownership_token, created_at_unix_micros, updated_at_unix_micros) VALUES (?1, 'binding-request', 1, ?2, ?3, 'present', 'witness', 1, 1)")
+                .bind(&id).bind(repository).bind(format!("/managed/{ordinal}")).execute(db.pool()).await.unwrap();
+            sqlx::query("INSERT INTO product_creation_project_realized_roots(reservation_id, identity_device, identity_file, identity_birth) VALUES (?1, '1', '2', '3')")
+                .bind(&id).execute(db.pool()).await.unwrap();
+        }
+        let targets = db
+            .bound_project_managed_retirement_targets(product, scope)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            targets
+                .iter()
+                .map(|(ordinal, _)| *ordinal)
+                .collect::<Vec<_>>(),
+            vec![0, 2]
+        );
+        sqlx::query("DELETE FROM product_creation_project_realized_roots WHERE reservation_id = 'binding-request:project-root:2'").execute(db.pool()).await.unwrap();
+        assert!(db
+            .bound_project_managed_retirement_targets(product, scope)
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query("INSERT INTO product_creation_project_realized_roots VALUES ('binding-request:project-root:2', '1', '2', '3')").execute(db.pool()).await.unwrap();
+        sqlx::query("DROP TRIGGER project_managed_roots_immutable_delete")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query(
+            "DELETE FROM project_managed_scope_roots WHERE work_scope_id = ?1 AND ordinal = 2",
+        )
+        .bind(scope.as_str())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(db
+            .bound_project_managed_retirement_targets(product, scope)
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query("INSERT INTO project_managed_scope_roots VALUES (?1, 'binding-request', 2)")
+            .bind(scope.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("DROP TRIGGER project_managed_roots_insert_guard")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO project_managed_scope_roots VALUES (?1, 'binding-request', 1)")
+            .bind(scope.as_str())
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .bound_project_managed_retirement_targets(product, scope)
+            .await
+            .unwrap()
+            .is_none());
+        sqlx::query(
+            "DELETE FROM project_managed_scope_roots WHERE work_scope_id = ?1 AND ordinal = 1",
+        )
+        .bind(scope.as_str())
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("UPDATE conversations SET work_scope_id = ?1 WHERE id = ?2")
+            .bind(scope.as_str())
+            .bind(&conversation.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+    }
+
+    async fn bind_project_managed_scope_for_reopen(
+        path: &str,
+    ) -> (Database, ProductConversationId, WorkScopeId, Conversation) {
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        let roots = vec![
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::GitCheckout,
+                location: "/repo".into(),
+            },
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::Directory,
+                location: "/shared".into(),
+            },
+            crate::ProjectBlueprintRoot {
+                kind: crate::ProjectRootKind::GitCheckout,
+                location: "/repo-two".into(),
+            },
+        ];
+        db.put_project_blueprint("binding-project", "Project", &roots)
+            .await
+            .unwrap();
+        db.accept_project_product_creation(
+            "binding-request",
+            &project_capture("binding-project", &roots),
+            |_| {
+                let mut i = intent("/repo", "inspect");
+                i.workspace = ProductCreationWorkspace::ManagedWorktree;
+                Ok(i)
+            },
+        )
+        .await
+        .unwrap();
+        let claimed = db
+            .claim_product_creation(
+                "binding-request",
+                "binding-worker",
+                "binding-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        advance_to_metadata(&db, "binding-request", &claimed.claim).await;
+        let product = claimed.job.product_conversation_id.clone();
+        let scope = WorkScopeId::new();
+        let conversation =
+            published_conversation("binding-owner", product.clone(), scope.clone(), "/tmp");
+        let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+        let pair = insert_fresh_creation_pair(
+            &mut tx,
+            &conversation,
+            AuthorityKind::Direct,
+            EnvironmentContext::UnownedCwd { cwd: "/tmp".into() },
+            &phoenix_time::utc_now().to_rfc3339(),
+        )
+        .await
+        .unwrap();
+        assert!(bind_fresh_project_scope(
+            pair,
+            "binding-request",
+            &claimed.claim,
+            db.product_creation_fence_now()
+        )
+        .await
+        .unwrap());
+        tx.commit().await.unwrap();
+        let ordinals: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id = ?1 ORDER BY ordinal")
+            .bind(scope.as_str()).fetch_all(db.pool()).await.unwrap();
+        assert_eq!(ordinals, vec![0, 2]);
+        assert!(db
+            .bound_project_managed_retirement_targets(&product, &scope)
+            .await
+            .unwrap()
+            .is_none());
+        assert_project_managed_scope_binding_roots(&db, &product, &scope, &conversation).await;
+        (db, product, scope, conversation)
+    }
+
+    async fn assert_project_managed_scope_release_is_refused(
+        db: &Database,
+        product: &ProductConversationId,
+        scope: &WorkScopeId,
+        conversation: &Conversation,
+    ) {
+        let error =
+            sqlx::query("DELETE FROM product_conversation_work_scopes WHERE work_scope_id = ?1")
+                .bind(scope.as_str())
+                .execute(db.pool())
+                .await
+                .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Project managed scope owner is durable"));
+        let error = sqlx::query("INSERT INTO product_conversation_work_scope_repairs(work_scope_id, first_product_conversation_id, second_product_conversation_id, state) VALUES (?1, 'first', 'second', 'needs_repair')")
+            .bind(scope.as_str()).execute(db.pool()).await.unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Project managed scope cannot enter repair"));
+        sqlx::query("UPDATE work_scopes SET lifecycle = 'retired', retired_at = '2026-01-01T00:00:00Z' WHERE id = ?1")
+            .bind(scope.as_str()).execute(db.pool()).await.unwrap();
+        assert!(db
+            .bound_project_managed_retirement_targets(product, scope)
+            .await
+            .unwrap()
+            .is_none());
+        let error = sqlx::query("UPDATE conversations SET work_scope_id = ?1 WHERE id = ?2")
+            .bind(scope.as_str())
+            .bind(&conversation.id)
+            .execute(db.pool())
+            .await
+            .unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("Project managed scope rejects foreign or retired attachment"));
+        assert!(sqlx::query(
+            "UPDATE work_scopes SET lifecycle = 'active', retired_at = NULL WHERE id = ?1"
+        )
+        .bind(scope.as_str())
+        .execute(db.pool())
+        .await
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn project_managed_scope_binding_survives_reopen_and_refuses_release() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("binding.db");
+        let (db, product, scope, conversation) =
+            bind_project_managed_scope_for_reopen(path.to_str().unwrap()).await;
+        db.pool().close().await;
+        drop(db);
+
+        let db = Database::open(path.to_str().unwrap()).await.unwrap();
+        let owner: String = sqlx::query_scalar("SELECT product_conversation_id FROM project_managed_scope_bindings WHERE work_scope_id = ?1")
+            .bind(scope.as_str()).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(owner, product.as_str());
+        assert_project_managed_scope_release_is_refused(&db, &product, &scope, &conversation).await;
+    }
+
+    #[tokio::test]
+    async fn project_root_pin_sql_rejects_nullable_freshness() {
+        let db = Database::open_in_memory().await.unwrap();
+        let roots = vec![crate::ProjectBlueprintRoot {
+            kind: crate::ProjectRootKind::GitCheckout,
+            location: "/repo".into(),
+        }];
+        db.put_project_blueprint("project-pin-check", "Project", &roots)
+            .await
+            .unwrap();
+        db.accept_project_product_creation(
+            "project-pin-check-request",
+            &project_capture("project-pin-check", &roots),
+            |_| Ok(intent("/repo", "inspect")),
+        )
+        .await
+        .unwrap();
+        let error = sqlx::query(
+            "UPDATE product_creation_project_roots
+             SET exact_checkout_oid = ?2, logical_base = ?3, freshness = NULL
+             WHERE request_id = ?1",
+        )
+        .bind("project-pin-check-request")
+        .bind("a".repeat(40))
+        .bind("main")
+        .execute(&db.pool)
+        .await
+        .unwrap_err();
+        assert!(error.to_string().contains("CHECK constraint failed"));
+    }
+
+    #[tokio::test]
+    async fn ordinary_acceptance_cannot_replay_project_request_id() {
+        let db = Database::open_in_memory().await.unwrap();
+        let roots = vec![crate::ProjectBlueprintRoot {
+            kind: crate::ProjectRootKind::GitCheckout,
+            location: "/repo".into(),
+        }];
+        db.put_project_blueprint("project-collision", "Project", &roots)
+            .await
+            .unwrap();
+        let capture = project_capture("project-collision", &roots);
+        db.accept_project_product_creation("project-to-ordinary", &capture, |_| {
+            Ok(intent("/repo", "inspect"))
+        })
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.accept_product_creation("project-to-ordinary", &intent("/repo", "inspect"))
+                .await
+                .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+        db.accept_product_creation("ordinary-to-project", &intent("/repo", "inspect"))
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.accept_project_product_creation("ordinary-to-project", &capture, |_| Ok(intent(
+                "/repo", "inspect"
+            )))
+            .await
+            .unwrap(),
+            ProductCreationAcceptOutcome::Conflict
+        ));
+    }
+
+    #[tokio::test]
+    async fn archived_or_mismatched_project_capture_is_not_accepted() {
+        let db = Database::open_in_memory().await.unwrap();
+        let roots = vec![crate::ProjectBlueprintRoot {
+            kind: crate::ProjectRootKind::GitCheckout,
+            location: "/repo".into(),
+        }];
+        db.put_project_blueprint("project-inactive", "Project", &roots)
+            .await
+            .unwrap();
+        let mismatched = [crate::ProjectBlueprintRoot {
+            kind: crate::ProjectRootKind::Directory,
+            location: "/repo".into(),
+        }];
+        let mismatch = db
+            .accept_project_product_creation(
+                "project-mismatch",
+                &project_capture("project-inactive", &mismatched),
+                |_| Ok(intent("/repo", "inspect")),
+            )
+            .await;
+        assert!(matches!(
+            mismatch,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+
+        db.archive_project_blueprint("project-inactive")
+            .await
+            .unwrap();
+        let archived = db
+            .accept_project_product_creation(
+                "project-archived",
+                &project_capture("project-inactive", &roots),
+                |_| Ok(intent("/repo", "inspect")),
+            )
+            .await;
+        assert!(matches!(
+            archived,
+            Err(DbError::ProductCreationIntentInvalid(_))
+        ));
+        assert!(db
+            .get_product_creation_job("project-archived")
+            .await
+            .unwrap()
+            .is_none());
     }
 
     fn intent(request_cwd: &str, objective: &str) -> ProductCreationIntent {
@@ -9434,6 +10934,41 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    async fn product_creation_pins_reject_invalid_permanent_values() {
+        let db = Database::open_in_memory().await.unwrap();
+        assert!(db
+            .pin_product_creation_once(
+                "missing",
+                &ProductCreationClaim {
+                    worker_id: "worker".into(),
+                    token: "token".into(),
+                    generation: 0,
+                    lease_until: phoenix_time::utc_now(),
+                },
+                "short",
+                "main",
+                "fresh"
+            )
+            .await
+            .is_err());
+        assert!(db
+            .pin_product_creation_once(
+                "missing",
+                &ProductCreationClaim {
+                    worker_id: "worker".into(),
+                    token: "token".into(),
+                    generation: 0,
+                    lease_until: phoenix_time::utc_now(),
+                },
+                &"a".repeat(40),
+                "main",
+                "stale"
+            )
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
     async fn product_creation_pin_once() {
         let db = Database::open_in_memory().await.unwrap();
         db.accept_product_creation("req-2", &intent("/repo/a", "pin"))
@@ -9450,21 +10985,39 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         assert!(matches!(
-            db.pin_product_creation_once("req-2", &claim.claim, "oid", "main", "fresh")
-                .await
-                .unwrap(),
+            db.pin_product_creation_once(
+                "req-2",
+                &claim.claim,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "main",
+                "fresh"
+            )
+            .await
+            .unwrap(),
             ProductCreationPinOutcome::Pinned(_)
         ));
         assert!(matches!(
-            db.pin_product_creation_once("req-2", &claim.claim, "oid", "main", "fresh")
-                .await
-                .unwrap(),
+            db.pin_product_creation_once(
+                "req-2",
+                &claim.claim,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "main",
+                "fresh"
+            )
+            .await
+            .unwrap(),
             ProductCreationPinOutcome::Same(_)
         ));
         assert!(matches!(
-            db.pin_product_creation_once("req-2", &claim.claim, "other", "main", "fresh")
-                .await
-                .unwrap(),
+            db.pin_product_creation_once(
+                "req-2",
+                &claim.claim,
+                "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                "main",
+                "fresh"
+            )
+            .await
+            .unwrap(),
             ProductCreationPinOutcome::Conflict(_)
         ));
     }
@@ -9494,9 +11047,15 @@ mod product_creation_tests {
             ..claim.claim.clone()
         };
         assert!(matches!(
-            db.pin_product_creation_once("req-pin-live", &expired, "oid", "main", "fresh")
-                .await
-                .unwrap(),
+            db.pin_product_creation_once(
+                "req-pin-live",
+                &expired,
+                "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "main",
+                "fresh"
+            )
+            .await
+            .unwrap(),
             ProductCreationPinOutcome::Conflict(_)
         ));
     }
