@@ -67,4 +67,27 @@ final class FollowContinuationTests: XCTestCase {
         XCTAssertEqual(ComposerInputRow.sendTint(canSend: true, isOnline: true), .accentColor)
         XCTAssertEqual(ComposerInputRow.sendTint(canSend: true, isOnline: false), .orange)
     }
+
+    /// Offline, cached A continued in cached B, which continued in uncached C, and the
+    /// product's cached fallback is A: following stops at B and never returns to A.
+    func testOfflineFollowingStopsAtTheLastCachedSuccessor() {
+        let successors = ["A": "B", "B": "C"]
+        let cached: Set<String> = ["A", "B"]
+        let fallback = { (_: String) in "A" }
+        var route = "A", visited = ["A"]
+        while let next = StateDetailView.followTarget(
+            successor: successors[route], isOnline: false, resolve: fallback, isCached: cached.contains),
+            next != route {
+            XCTAssertFalse(visited.contains(next), "followed back to \(next) after \(visited)")
+            guard !visited.contains(next) else { break }
+            visited.append(next)
+            route = next
+        }
+        XCTAssertEqual(visited, ["A", "B"])
+        XCTAssertNil(StateDetailView.followTarget(successor: "C", isOnline: false, resolve: fallback, isCached: cached.contains))
+        XCTAssertEqual(
+            StateDetailView.followTarget(successor: "C", isOnline: true, resolve: { _ in "latest" }, isCached: cached.contains),
+            "latest", "online, where the list resolves it")
+        XCTAssertNil(StateDetailView.followTarget(successor: nil, isOnline: true, resolve: { $0 }, isCached: { _ in true }))
+    }
 }
