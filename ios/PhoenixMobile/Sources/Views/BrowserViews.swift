@@ -32,6 +32,21 @@ enum BrowserAction {
             let modifiers = input?["modifiers"]?.arrayValue?.compactMap(\.stringValue) ?? []
             return "key: \((modifiers + [text("key")]).joined(separator: "+"))"
         case "browser_snapshot": return "snapshot"
+        case "browser_profile":
+            let action = text("action")
+            switch action {
+            case "run_scenario":
+                let steps = input?["steps"]?.arrayValue?.count ?? 0
+                let runs = input?["runs"]?.numberValue.map(BrowserAction.number) ?? "1"
+                let warmup = input?["warmup"]?.numberValue.map(BrowserAction.number) ?? "1"
+                let throttle = input?["throttle_rate"]?.numberValue.map { ", throttle \(BrowserAction.number($0))x" } ?? ""
+                let gc = input?["gc_per_run"]?.boolValue == false ? ", gc:off" : ""
+                return "profile: scenario (\(steps) steps × \(runs) runs, \(warmup) warmup\(throttle)\(gc))"
+            case "throttle": return "profile: throttle \(text("rate"))x"
+            case "trace_start": return "profile: trace_start" + (input?["categories"]?.stringValue.map { " [\($0)]" } ?? "")
+            case "heap_snapshot": return input?["baseline"] != nil ? "profile: heap_snapshot (diff)" : "profile: heap_snapshot"
+            default: return action.isEmpty ? "profile" : "profile: \(action)"
+            }
         default: return tool
         }
     }
@@ -89,6 +104,12 @@ struct BrowserResultCard: View {
     /// What is drawn of a result at most, as the generic card's bound.
     static let shownCharacters = 8_000
 
+    /// What an expanded result leaves out, when it leaves anything out.
+    static func truncationNotice(_ text: String) -> String? {
+        guard text.count > shownCharacters else { return nil }
+        return "Showing the first \(shownCharacters.formatted()) of \(text.count.formatted()) characters. Copy takes the whole result."
+    }
+
     static func isLong(_ shown: String) -> Bool { shown.contains("\n") || shown.count > 120 }
 
     /// The result's line: a short one as written, a longer one's first line in brief.
@@ -120,6 +141,12 @@ struct BrowserResultCard: View {
                     .padding(6)
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 6))
+                if let notice = Self.truncationNotice(shown) {
+                    Text(notice)
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("tool.browser.truncated")
+                }
             }
             if long {
                 Button(expanded ? "Show less" : "Show all") {
