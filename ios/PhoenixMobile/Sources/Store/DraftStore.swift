@@ -442,6 +442,10 @@ final class ComposerDraft {
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
 
+    /// Whether the unfinished note follows the reader's selection: a selection opened
+    /// it, and neither Add note nor a tap on its field has kept it since. Not stored.
+    @ObservationIgnored private(set) var noteFollowsSelection = false
+
     /// Starts a note on a passage. Refused while the dock holds note text, which is
     /// added or discarded first.
     @discardableResult
@@ -452,8 +456,35 @@ final class ComposerDraft {
         {
             return false
         }
-        change { $0.unfinished_note = DraftUnfinishedNote(anchor: anchor, note: "") }
+        noteFollowsSelection = false
+        if stored.unfinished_note?.anchor != anchor {
+            change { $0.unfinished_note = DraftUnfinishedNote(anchor: anchor, note: "") }
+        }
         return true
+    }
+
+    /// A selection opens a note on its passage, and moves a blank one with the handles.
+    /// A note that holds text stays as it is.
+    @discardableResult
+    func followSelection(at anchor: DraftTextAnchor) -> Bool {
+        guard startNote(at: anchor) else { return false }
+        noteFollowsSelection = true
+        return true
+    }
+
+    /// The note stays when its selection goes away: the reader chose to write it.
+    func keepNote() {
+        noteFollowsSelection = false
+    }
+
+    /// The selection in a block went away: a blank note that still follows a selection
+    /// there closes.
+    func selectionCleared(messageID: String, blockIndex: Int) {
+        guard noteFollowsSelection, let unfinished = stored.unfinished_note,
+              unfinished.anchor.message_id == messageID, unfinished.anchor.block_index == blockIndex,
+              unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        discardUnfinishedNote()
     }
 
     func editUnfinishedNote(_ note: String) {
@@ -462,6 +493,7 @@ final class ComposerDraft {
     }
 
     func discardUnfinishedNote() {
+        noteFollowsSelection = false
         change { $0.unfinished_note = nil }
     }
 

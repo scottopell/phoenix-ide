@@ -1047,6 +1047,15 @@ WHEN accessibility navigation focuses an eligible text block
 THE SYSTEM SHALL offer Add note for the whole block as an accessibility action,
 without requiring a selection gesture
 
+WHEN the user selects such text without accessibility navigation running
+AND the dock holds no note text
+THE SYSTEM SHALL show the dock for that selection as for Add note, without a menu
+choice
+AND move the dock's passage with the selection handles in place, without opening a
+second dock or taking focus from the selection
+AND SHALL close the dock when the selection clears while its note is blank, unless
+the user chose Add note or activated the note field
+
 WHEN the user chooses Add note
 THE SYSTEM SHALL show a dock directly above the composer with a short source
 preview, a note field, Add to message and dismiss

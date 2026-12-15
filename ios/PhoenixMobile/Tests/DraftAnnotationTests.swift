@@ -30,6 +30,67 @@ final class DraftAnnotationTests: XCTestCase {
         return draft.addUnfinishedNote()
     }
 
+    private func passage(_ quotation: String, from start: Int, block: Int = 0) -> DraftTextAnchor {
+        DraftTextAnchor(message_id: "m-1", sequence_id: 4, block_index: block, utf16_start: start,
+                        utf16_end: start + quotation.utf16.count, quotation: quotation)
+    }
+
+    /// REQ-IOS-025: a selection opens the dock on its passage, and dragging the handles
+    /// moves that one note rather than opening another.
+    func testASelectionOpensTheDockAndTheHandlesMoveIt() {
+        let draft = ComposerDraft(rowId: "row")
+        XCTAssertTrue(draft.followSelection(at: passage("Hello", from: 0)))
+        XCTAssertEqual(draft.unfinishedNote?.anchor.quotation, "Hello")
+        XCTAssertTrue(draft.noteFollowsSelection)
+        XCTAssertTrue(draft.followSelection(at: passage("Hello world", from: 0)))
+        XCTAssertEqual(draft.unfinishedNote?.anchor.quotation, "Hello world")
+        XCTAssertEqual(draft.unfinishedNote?.note, "")
+        XCTAssertTrue(draft.annotations.isEmpty)
+    }
+
+    /// A blank note that follows a selection closes when the selection goes away.
+    func testClearingTheSelectionClosesABlankNote() {
+        let draft = ComposerDraft(rowId: "row")
+        draft.followSelection(at: passage("Hello", from: 0))
+        draft.selectionCleared(messageID: "m-1", blockIndex: 0)
+        XCTAssertNil(draft.unfinishedNote)
+    }
+
+    /// Once the reader writes, the note and its text stay when the selection goes away,
+    /// and another selection does not replace it.
+    func testANoteWithTextStaysWhenTheSelectionGoes() {
+        let draft = ComposerDraft(rowId: "row")
+        draft.followSelection(at: passage("Hello", from: 0))
+        draft.editUnfinishedNote("why this?")
+        draft.selectionCleared(messageID: "m-1", blockIndex: 0)
+        XCTAssertEqual(draft.unfinishedNote?.note, "why this?")
+        XCTAssertFalse(draft.followSelection(at: passage("world", from: 6)))
+        XCTAssertEqual(draft.unfinishedNote?.anchor.quotation, "Hello")
+    }
+
+    /// A tap on the note field keeps a blank note, as Add note does.
+    func testABlankNoteKeptByItsFieldOrByAddNoteStays() {
+        let draft = ComposerDraft(rowId: "row")
+        draft.followSelection(at: passage("Hello", from: 0))
+        draft.keepNote()
+        draft.selectionCleared(messageID: "m-1", blockIndex: 0)
+        XCTAssertNotNil(draft.unfinishedNote, "kept by a tap on its field")
+        draft.discardUnfinishedNote()
+        draft.startNote(at: passage("Hello", from: 0))
+        draft.selectionCleared(messageID: "m-1", blockIndex: 0)
+        XCTAssertNotNil(draft.unfinishedNote, "kept by Add note")
+    }
+
+    /// A selection that goes away in another block leaves the note alone: selecting in a
+    /// new block clears the old one's.
+    func testClearingAnotherBlocksSelectionLeavesTheNote() {
+        let draft = ComposerDraft(rowId: "row")
+        draft.followSelection(at: passage("Second", from: 0, block: 1))
+        draft.selectionCleared(messageID: "m-1", blockIndex: 0)
+        draft.selectionCleared(messageID: "m-2", blockIndex: 1)
+        XCTAssertEqual(draft.unfinishedNote?.anchor.quotation, "Second")
+    }
+
     func testNumbersFollowCreationAndAreNotReused() {
         let draft = ComposerDraft(rowId: "row")
         XCTAssertEqual(note(draft, "a", "one"), 1)

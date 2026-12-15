@@ -250,6 +250,12 @@ rule UserStartsNote {
         note: ""
     )
     ensures: DraftSaveRequested(draft: draft)
+
+    @guidance
+        -- A selection in an eligible block starts the note the same way, and moving
+        -- its handles starts it again on the new passage while the note is blank
+        -- (REQ-IOS-025). Clearing that selection while the note is blank is
+        -- UserDiscardsNote.
 }
 
 rule UserEditsUnfinishedNote {

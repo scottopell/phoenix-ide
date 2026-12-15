@@ -42,7 +42,7 @@ final class MarkdownTableCanvasTests: XCTestCase {
         let view = AgentMessageView(messageID: "m-1", content: content)
             .environment(\.markdownAnnotationMarks, marks)
             .environment(\.markdownEmphasized, emphasized)
-            .environment(\.markdownAddNote, addNote)
+            .environment(\.markdownNotes, addNote.map { add in { if case .add(let selection) = $0 { add(selection) } } })
             .environment(\.openURL, OpenURLAction { url in
                 opened?(url)
                 return .handled

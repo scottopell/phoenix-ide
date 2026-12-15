@@ -5,6 +5,7 @@ import SwiftUI
 struct NoteDock: View {
     @Bindable var draft: ComposerDraft
     let unfinished: DraftUnfinishedNote
+    @FocusState private var noteFocused: Bool
 
     private var isBlank: Bool {
         unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
@@ -49,6 +50,8 @@ struct NoteDock: View {
                     .background(Color(.secondarySystemBackground))
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                     .accessibilityIdentifier("noteDock.note")
+                    .focused($noteFocused)
+                    .onChange(of: noteFocused) { if noteFocused { draft.keepNote() } }
                 Button {
                     if let number = draft.addUnfinishedNote() {
                         AccessibilityNotification.Announcement("Note \(number) added to your message").post()

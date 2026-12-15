@@ -23,13 +23,13 @@ struct MarkdownTableCanvas: UIViewRepresentable {
     @Environment(\.markdownEmphasized) private var emphasized
     @Environment(\.markdownJump) private var jump
     @Environment(\.markdownJumpTargets) private var jumpTargets
-    @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownNotes) private var notes
 
     func makeUIView(context: Context) -> MarkdownTableCanvasView { MarkdownTableCanvasView() }
 
     func updateUIView(_ view: MarkdownTableCanvasView, context: Context) {
         view.messageID = messageID
-        view.addNote = addNote
+        view.notes = notes
         let openURL = openURL
         view.open = { openURL($0) }
         view.update(rows: rows, cells: cells, line: 1 / max(displayScale, 1))
@@ -295,7 +295,7 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
     }
 
     var messageID = ""
-    var addNote: ((MarkdownSelection) -> Void)?
+    var notes: ((MarkdownNoteRequest) -> Void)?
     var open: (URL) -> Void = { _ in }
 
     private(set) var cells: [MarkdownTableCellText] = []
@@ -455,10 +455,10 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
     // MARK: - Notes and links
 
     func noteActions(for cell: MarkdownTableCellText) -> [UIAccessibilityCustomAction] {
-        guard let addNote, let selection = MarkdownSelection.whole(cell.whole ?? cell.text, messageID: messageID)
+        guard let notes, let selection = MarkdownSelection.whole(cell.whole ?? cell.text, messageID: messageID)
         else { return [] }
         return [UIAccessibilityCustomAction(name: "Add note") { _ in
-            addNote(selection)
+            notes(.add(selection))
             return true
         }]
     }
@@ -591,12 +591,12 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         let cell = cells[cellIndex(of: range.location)]
         let local = NSRange(location: range.location - cell.start, length: range.length)
         let text = (cell.string as NSString).substring(with: local)
-        guard let addNote, let blockIndex = cell.text.blockIndex,
+        guard let notes, let blockIndex = cell.text.blockIndex,
               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         else { return UIMenu(children: suggestedActions) }
         let selection = MarkdownSelection(messageID: messageID, blockIndex: blockIndex, range: local, text: text)
         let item = UIAction(title: "Add note", image: UIImage(systemName: "text.bubble")) { [weak self] _ in
-            addNote(selection)
+            notes(.add(selection))
             // The passage is now drawn as noted; the selection would hide that.
             self?.selectedTextRange = nil
         }
