@@ -4819,6 +4819,56 @@ mod product_creation_delivery_replay_tests {
             }
         }
 
+        async fn create_legacy_composition_plan(
+            &self,
+        ) -> (
+            crate::db::AcceptedProjectWorkspace,
+            crate::db::ProjectWorkspacePlan,
+            PathBuf,
+        ) {
+            let workspace = self
+                .db
+                .claimed_project_workspace(&self.claimed.job.request_id, &self.claimed.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            let legacy_parent = self.manager.runtime_home().join("owned-project-workspaces");
+            std::fs::create_dir(&legacy_parent).unwrap();
+            let plan = self
+                .db
+                .load_or_create_project_workspace_plan(
+                    &self.claimed.job.request_id,
+                    &self.claimed.claim,
+                    |capture, reserved| {
+                        let mut paths = propose_project_workspace_paths_under(
+                            capture,
+                            self.claimed.job.product_conversation_id.as_str(),
+                            reserved,
+                            Some(self.manager.runtime_home()),
+                        )
+                        .map_err(crate::db::DbError::ProductCreationIntentInvalid)?;
+                        let destination = legacy_parent.join(format!(
+                            "{}-workspace",
+                            self.claimed.job.product_conversation_id
+                        ));
+                        paths.composed_workspace_path =
+                            Some(destination.to_string_lossy().into_owned());
+                        for root in &mut paths.roots {
+                            root.exposure_path = Some(
+                                destination
+                                    .join(format!("root-{}", root.ordinal))
+                                    .to_string_lossy()
+                                    .into_owned(),
+                            );
+                        }
+                        Ok(paths)
+                    },
+                )
+                .await
+                .unwrap();
+            (workspace, plan, legacy_parent)
+        }
+
         async fn verify_publication_and_preflight_fences(&self) {
             let Self { db, intent, .. } = self;
             crate::conversation_actions::accept_project_creation(
@@ -7440,6 +7490,155 @@ mod product_creation_delivery_replay_tests {
             before,
             "the exact staged directory remains available to the successor"
         );
+    }
+
+    #[tokio::test]
+    async fn legacy_composition_authority_replays_without_v2_parent() {
+        let state = InternalProjectAcceptanceState::setup_without_parent().await;
+        let (workspace, plan, legacy_parent) = state.create_legacy_composition_plan().await;
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        let parent_identity =
+            super::super::project_workspace_composition::parent_identity(&legacy_parent).unwrap();
+        let authority = state
+            .db
+            .establish_project_composition_authority(
+                &state.claimed.job.request_id,
+                &state.claimed.job.product_conversation_id,
+                &state.claimed.claim,
+                &plan,
+                "legacy-authority-replay-token",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+
+        let readiness =
+            observe_complete_project_readiness(&state.manager, &state.claimed, workspace.clone())
+                .await
+                .expect("worker readiness uses persisted legacy authority without a v2 binding");
+        realize_owned_project_composition(&state.manager, &state.claimed, &workspace, &readiness)
+            .await
+            .expect("real worker replay uses the persisted legacy authority");
+
+        let replayed = state
+            .db
+            .claimed_project_composition_authority(
+                &state.claimed.job.request_id,
+                &state.claimed.claim,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed, authority);
+        assert!(destination.is_dir());
+        assert_private_composed_workspace(&state.db, &state.claimed, &plan).await;
+
+        let installed_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+
+        let takeover_at = state.claimed.claim.lease_until + chrono::Duration::seconds(1);
+        state.db.test_set_product_creation_now(takeover_at);
+        let successor = state
+            .db
+            .claim_product_creation(
+                &state.claimed.job.request_id,
+                "legacy-authority-successor",
+                "legacy-authority-successor-token",
+                takeover_at,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let successor_workspace = state
+            .db
+            .claimed_project_workspace(&successor.job.request_id, &successor.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor_readiness = observe_complete_project_readiness(
+            &state.manager,
+            &successor,
+            successor_workspace.clone(),
+        )
+        .await
+        .expect("successor replays the durable legacy authority without a v2 parent");
+        realize_owned_project_composition(
+            &state.manager,
+            &successor,
+            &successor_workspace,
+            &successor_readiness,
+        )
+        .await
+        .expect("successor worker reconciles the installed legacy composition");
+        let successor_authority = state
+            .db
+            .claimed_project_composition_authority(&successor.job.request_id, &successor.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(successor_authority, authority);
+        assert_private_composed_workspace(&state.db, &successor, &plan).await;
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            installed_identity,
+            "successor realization leaves the exact installed directory in place"
+        );
+        assert!(!state
+            .manager
+            .runtime_home()
+            .join("owned-project-workspaces-v2")
+            .exists());
+    }
+
+    #[tokio::test]
+    async fn authorityless_legacy_plan_is_refused_even_when_v2_parent_is_available() {
+        let state = InternalProjectAcceptanceState::setup_all_shared().await;
+        let (_workspace, plan, legacy_parent) = state.create_legacy_composition_plan().await;
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        let entries_before = std::fs::read_dir(&legacy_parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+
+        let error = observe_complete_project_readiness(
+            &state.manager,
+            &state.claimed,
+            state
+                .db
+                .claimed_project_workspace(&state.claimed.job.request_id, &state.claimed.claim)
+                .await
+                .unwrap()
+                .unwrap(),
+        )
+        .await
+        .expect_err("authority-less legacy plan must not be rebound to v2");
+        assert!(
+            error.contains("has no persisted authority; refusing v2 binding"),
+            "{error}"
+        );
+        assert!(legacy_parent.is_dir());
+        assert!(
+            !destination.exists(),
+            "refusal must not bootstrap legacy staging"
+        );
+        let entries_after = std::fs::read_dir(&legacy_parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            entries_after, entries_before,
+            "refusal must not create a stage or lock"
+        );
+        assert!(state
+            .db
+            .claimed_project_composition_authority(
+                &state.claimed.job.request_id,
+                &state.claimed.claim,
+            )
+            .await
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]
