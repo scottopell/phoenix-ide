@@ -5,6 +5,7 @@ use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 
 use fs2::FileExt;
+use sha2::Digest as _;
 
 use crate::db::project_root_capture::DirectoryIdentity;
 use crate::db::ProjectCompositionAuthority;
@@ -19,9 +20,16 @@ pub(super) fn parent_identity(parent: &Path) -> Result<DirectoryIdentity, String
 
 pub(super) fn acquire_workspace_lock(parent: &Path, destination: &Path) -> Result<File, String> {
     let mut hash = sha2::Sha256::new();
-    use sha2::Digest as _;
     hash.update(destination.as_os_str().as_encoded_bytes());
-    let lock_name = format!(".workspace-{:x}.lock", hash.finalize());
+    let lock_hash = hash
+        .finalize()
+        .iter()
+        .fold(String::with_capacity(64), |mut output, byte| {
+            use std::fmt::Write as _;
+            let _ = write!(output, "{byte:02x}");
+            output
+        });
+    let lock_name = format!(".workspace-{lock_hash}.lock");
     let lock_path = parent.join(lock_name);
     let mut options = OpenOptions::new();
     options.create(true).read(true).write(true);
@@ -243,7 +251,9 @@ mod tests {
         fs::create_dir(&parent).unwrap();
         let authority = ProjectCompositionAuthority {
             request_id: "request".into(),
-            product_conversation_id: "product".into(),
+            product_conversation_id:
+                phoenix_core::domain::product_conversation::ProductConversationId::parse("product")
+                    .unwrap(),
             workspace_path: parent
                 .join("product-workspace")
                 .to_string_lossy()

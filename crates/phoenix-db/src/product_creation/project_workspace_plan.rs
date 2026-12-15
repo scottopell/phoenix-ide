@@ -1,4 +1,5 @@
 use super::*;
+use sha2::Digest as _;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -44,7 +45,7 @@ pub struct ProposedProjectRootPaths {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectCompositionAuthority {
     pub request_id: String,
-    pub product_conversation_id: String,
+    pub product_conversation_id: ProductConversationId,
     pub workspace_path: String,
     pub plan_fingerprint: String,
     pub ownership_token: String,
@@ -52,12 +53,11 @@ pub struct ProjectCompositionAuthority {
 }
 
 impl Database {
-    /// Establish a plan-bound filesystem capability before materializing composition.
-    /// Persist an exact plan-bound filesystem capability before the composition is materialized.
+    /// Persist an exact plan-bound filesystem capability before materializing composition.
     pub async fn establish_project_composition_authority(
         &self,
         request_id: &str,
-        product_conversation_id: &str,
+        product_conversation_id: &ProductConversationId,
         claim: &ProductCreationClaim,
         supplied_plan: &ProjectWorkspacePlan,
         ownership_token: &str,
@@ -84,20 +84,22 @@ impl Database {
         .bind(request_id)
         .fetch_one(&mut *tx)
         .await?;
-        if product != product_conversation_id {
+        if product != product_conversation_id.as_str() {
             return Err(invalid("Project composition product identity changed"));
         }
         let encoded = serde_json::to_vec(&plan).map_err(|error| serialization(&error))?;
-        use sha2::Digest as _;
         let fingerprint = sha2::Sha256::digest(encoded).iter().fold(
             String::with_capacity(64),
             |mut output, byte| {
                 use std::fmt::Write as _;
-                write!(output, "{byte:02x}").expect("writing to String cannot fail");
+                let _ = write!(output, "{byte:02x}");
                 output
             },
         );
-        let workspace_path = plan.owned_workspace_path.as_deref().unwrap();
+        let workspace_path = plan
+            .owned_workspace_path
+            .as_deref()
+            .ok_or_else(|| invalid("Project composition plan has no owned workspace path"))?;
         sqlx::query(
             "INSERT OR IGNORE INTO project_workspace_composition_authorities
              (request_id, product_conversation_id, workspace_path, plan_fingerprint,
@@ -105,7 +107,7 @@ impl Database {
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )
         .bind(request_id)
-        .bind(product_conversation_id)
+        .bind(product_conversation_id.as_str())
         .bind(workspace_path)
         .bind(&fingerprint)
         .bind(ownership_token)
@@ -126,7 +128,10 @@ impl Database {
         .await?;
         let authority = ProjectCompositionAuthority {
             request_id: request_id.to_owned(),
-            product_conversation_id: row.try_get("product_conversation_id")?,
+            product_conversation_id: ProductConversationId::parse(
+                row.try_get::<String, _>("product_conversation_id")?,
+            )
+            .map_err(|error| invalid(error.to_string()))?,
             workspace_path: row.try_get("workspace_path")?,
             plan_fingerprint: row.try_get("plan_fingerprint")?,
             ownership_token: row.try_get("ownership_token")?,
@@ -168,7 +173,7 @@ impl Database {
                AND a.parent_file = ?7 AND a.parent_birth = ?8",
         )
         .bind(request_id)
-        .bind(&authority.product_conversation_id)
+        .bind(authority.product_conversation_id.as_str())
         .bind(&authority.workspace_path)
         .bind(&authority.plan_fingerprint)
         .bind(&authority.ownership_token)
@@ -209,7 +214,7 @@ impl Database {
                AND parent_device = ?6 AND parent_file = ?7 AND parent_birth = ?8)",
         )
         .bind(request_id)
-        .bind(&authority.product_conversation_id)
+        .bind(authority.product_conversation_id.as_str())
         .bind(&authority.workspace_path)
         .bind(&authority.plan_fingerprint)
         .bind(&authority.ownership_token)
@@ -274,12 +279,11 @@ impl Database {
             .await?
             .ok_or_else(|| invalid("request has no persisted Project plan"))?;
         let encoded = serde_json::to_vec(&plan).map_err(|error| serialization(&error))?;
-        use sha2::Digest as _;
         let fingerprint = sha2::Sha256::digest(encoded).iter().fold(
             String::with_capacity(64),
             |mut output, byte| {
                 use std::fmt::Write as _;
-                write!(output, "{byte:02x}").expect("writing to String cannot fail");
+                let _ = write!(output, "{byte:02x}");
                 output
             },
         );
@@ -290,7 +294,7 @@ impl Database {
         .fetch_one(&mut *tx)
         .await?;
         if authority.request_id != request_id
-            || product_id != authority.product_conversation_id
+            || product_id != authority.product_conversation_id.as_str()
             || plan.owned_workspace_path.as_deref() != Some(authority.workspace_path.as_str())
             || fingerprint != authority.plan_fingerprint
         {
@@ -312,7 +316,7 @@ impl Database {
         .bind(&stage_identity.device)
         .bind(&stage_identity.file)
         .bind(&stage_identity.birth)
-        .bind(&authority.product_conversation_id)
+        .bind(authority.product_conversation_id.as_str())
         .bind(&authority.workspace_path)
         .bind(&authority.plan_fingerprint)
         .bind(&authority.ownership_token)
@@ -334,7 +338,7 @@ impl Database {
         .bind(&stage_identity.device)
         .bind(&stage_identity.file)
         .bind(&stage_identity.birth)
-        .bind(&authority.product_conversation_id)
+        .bind(authority.product_conversation_id.as_str())
         .bind(&authority.workspace_path)
         .bind(&authority.plan_fingerprint)
         .bind(&authority.ownership_token)
