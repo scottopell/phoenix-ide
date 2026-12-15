@@ -38,4 +38,9 @@ final class PlanningResultTests: XCTestCase {
             }
         }
     }
+
+    func testALoadedSkillIsOneLineWithItsTitle() {
+        XCTAssertEqual(PlanningResultCard.headline("# Release\n\n1. Step one"), "Loaded 3 lines · Release")
+        XCTAssertEqual(PlanningResultCard.headline("Base directory for this skill: /x"), "Loaded 1 line")
+    }
 }

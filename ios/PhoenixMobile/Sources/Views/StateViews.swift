@@ -261,12 +261,38 @@ struct StateCardHeightKey: PreferenceKey {
 /// Rendered between the transcript and the composer. Quiet when idle.
 struct StateDetailView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.conversationRoute) private var route
     let session: ConversationSession
     /// Height left for the screen between its bars and the keyboard.
     var availableHeight: CGFloat = .infinity
 
     nonisolated static func fallbackErrorMessage(type: String, state: JSONValue?) -> String {
         StateDetailBody.fallbackErrorMessage(type: type, state: state)
+    }
+
+    /// Where the continuation of this conversation opens, once it has one.
+    private var followTarget: ConversationRoute? {
+        Self.followTarget(
+            successor: session.successorConversationId,
+            isOnline: model.connectivity.isOnline,
+            resolve: { successor in
+                model.resolvedNavigationConversationId(
+                    aggregateId: model.listStore.aggregateId(forTranscriptRowId: successor),
+                    latestTranscriptRowId: successor)
+            },
+            isCached: { ConversationSession.hasCachedSnapshot(conversationId: $0) })
+            .map { ConversationRoute($0) }
+    }
+
+    /// Online, the successor opens where the list resolves it. Offline, only the successor
+    /// itself is followed, and only when this device has read it; otherwise this transcript
+    /// stays, never a cached fallback of the product, which can lead back here.
+    static func followTarget(
+        successor: String?, isOnline: Bool, resolve: (String) -> String, isCached: (String) -> Bool
+    ) -> String? {
+        guard let successor else { return nil }
+        if isOnline { return resolve(successor) }
+        return isCached(successor) ? successor : nil
     }
 
     var body: some View {
@@ -293,6 +319,14 @@ struct StateDetailView: View {
             onAction: session.actions(session.current))
         .onChange(of: session.continuedInto) {
             if let next = session.takeContinuation() { model.pendingOpenConversationId = next }
+        }
+        // A conversation that continued is followed to its continuation, as the web follows
+        // the product conversation.
+        // Watched by where it leads, not only by the successor's id: offline it leads
+        // nowhere until the successor is cached.
+        .onChange(of: followTarget, initial: true) {
+            guard let followTarget, let route, followTarget != route else { return }
+            model.continuationToFollow = ContinuationFollow(from: route, to: followTarget)
         }
     }
 }

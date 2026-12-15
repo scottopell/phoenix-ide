@@ -18,6 +18,8 @@ rule:
     - pattern: $BASE.join("builtin-skills")
 ignores:
   - "**/phoenix-core/src/runtime_env.rs"
+  # Fixed installed LaunchAgent layout; see rust-no-direct-home-reads.yml.
+  - "**/phoenix-launchd/src/target.rs"
   - "**/tests/**"
   - "**/*tests.rs"
   - "**/*proptests.rs"

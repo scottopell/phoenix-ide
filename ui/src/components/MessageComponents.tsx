@@ -49,6 +49,8 @@ import { CopyButton } from './CopyButton';
 import { PatchFileSummary, containsUnifiedDiff } from './PatchFileSummary';
 import { BrowserProfileResponseView, STRUCTURED_PROFILE_ACTIONS } from './BrowserProfileResponseView';
 import { deriveToolStripItems, type ToolStripItem } from './agentTurnToolStrip';
+import { TrackingReadGroup, TrackingToolView } from './TrackingToolView';
+import { groupTrackingLookups, summarizeTrackingBlock, trackingTitleHintsFor } from './trackingToolSummary';
 import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, SUB_AGENT_TURN_BUDGET_EXHAUSTED, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
 import { bashInputCopyText, bashOperation, cleanToolThoughts as cleanThoughts, formatToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
@@ -790,6 +792,33 @@ function CompactToolStripImpl({
   onExpand: (target: CompactToolTarget) => void;
   copiedOwnerIds?: ReadonlySet<string>;
 }) {
+  const isFirstCardForOwner = (item: ToolStripItem, i: number) => !copiedOwnerIds.has(item.ownerMessage.message_id)
+    && (i === 0 || items[i - 1]?.ownerMessage.message_id !== item.ownerMessage.message_id);
+  const ownerCopy = (item: ToolStripItem) => (
+    <span key={`owner-copy-${item.ownerMessage.message_id}`} className="compact-tool-owner-copy message-mobile-copy-row">
+      <MessageCopyButton
+        message={item.ownerMessage}
+        title="Copy Phoenix message"
+        text={getToolOnlyMessageCopy(item.ownerMessage)}
+      />
+    </span>
+  );
+  const renderEntries = (renderCard: (item: ToolStripItem, i: number) => React.ReactNode) => (
+    groupTrackingLookups(items, (item) => `${item.ownerMessage.message_id}-${item.toolId}`).map((entry) => (
+      entry.kind === 'item'
+        ? renderCard(entry.item, entry.index)
+        : (
+          <TrackingReadGroup
+            key={entry.key}
+            group={entry}
+            titles={entry.entries.map(({ item }) => item.tracking?.label ?? item.inputSummary)}
+            renderCard={renderCard}
+            anchorOf={(item) => ({ messageId: item.ownerMessage.message_id, toolId: item.toolId, sequenceId: item.ownerMessage.sequence_id })}
+            collapsedExtras={entry.entries.filter(({ item, index }) => isFirstCardForOwner(item, index)).map(({ item }) => ownerCopy(item))}
+          />
+        )
+    ))
+  );
   const hasRunningTimer = items.some((item) => !item.hasResult && item.startedAtMs !== null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -800,13 +829,14 @@ function CompactToolStripImpl({
 
   return (
     <div className="compact-tool-strip" role="list" aria-label="Tool calls">
-      {items.map((item, i) => {
+      {renderEntries((item, i) => {
         const classNames = [
           'compact-tool-card',
           item.isSubAgent ? 'subagents' : '',
           item.isError ? 'error' : '',
           !item.hasResult ? 'pending' : '',
           item.name === 'bash' ? 'wide' : '',
+          item.tracking ? `tracking ${item.tracking.tone}` : '',
           item.svgArtifact ? 'svg-artifact-tool' : '',
         ].filter(Boolean).join(' ');
         const summary = item.resultSummary ?? item.inputSummary;
@@ -824,8 +854,6 @@ function CompactToolStripImpl({
         const ariaSummary = item.outputTail ?? summary;
         const isCompactBash = item.name === 'bash';
         const canExpand = item.toolId.trim().length > 0;
-        const isFirstCardForOwner = !copiedOwnerIds.has(item.ownerMessage.message_id)
-          && (i === 0 || items[i - 1]?.ownerMessage.message_id !== item.ownerMessage.message_id);
         return (
           <div
             key={`${item.ownerMessage.message_id}-${item.toolId || `${item.name}-${i}`}`}
@@ -862,15 +890,7 @@ function CompactToolStripImpl({
               )}
             </button>
             {item.svgArtifact && <SvgArtifactCard artifact={item.svgArtifact} />}
-            {isFirstCardForOwner && (
-              <span className="compact-tool-owner-copy message-mobile-copy-row">
-                <MessageCopyButton
-                  message={item.ownerMessage}
-                  title="Copy Phoenix message"
-                  text={getToolOnlyMessageCopy(item.ownerMessage)}
-                />
-              </span>
-            )}
+            {isFirstCardForOwner(item, i) && ownerCopy(item)}
           </div>
         );
       })}
@@ -925,6 +945,7 @@ interface AgentMessageProps {
   visibleToolUseId?: string;
   suppressMessageCopy?: boolean;
   isLatestAgentMessage?: boolean;
+  trackingTitleHints?: ReadonlyMap<string, string> | undefined;
   unitKey?: string;
   revealRequest?: AgentTextRevealRequest | null;
   activeHighlight?: ConversationHighlight | null;
@@ -989,9 +1010,13 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
   const groupRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToolRef = useRef<CompactToolTarget | null>(null);
   const pendingFocusToolRef = useRef<CompactToolTarget | null>(null);
+  const trackingTitleHints = useMemo(
+    () => trackingTitleHintsFor(members.map((member) => ({ message: member.agent, results: projectToolRound(member.agent, member.toolResultsByUseId, toolActivity) }))),
+    [members, toolActivity],
+  );
   const items = useMemo(
-    () => members.flatMap((member) => deriveToolStripItems(member.agent, projectToolRound(member.agent, member.toolResultsByUseId, toolActivity), progressForToolRound(member.agent, liveBashProgress, toolActivity), toolActivity)),
-    [liveBashProgress, members, toolActivity],
+    () => members.flatMap((member) => deriveToolStripItems(member.agent, projectToolRound(member.agent, member.toolResultsByUseId, toolActivity), progressForToolRound(member.agent, liveBashProgress, toolActivity), toolActivity, trackingTitleHints)),
+    [liveBashProgress, members, toolActivity, trackingTitleHints],
   );
 
   const expand = useCallback((target: CompactToolTarget) => {
@@ -1117,6 +1142,7 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
                   workScopeKey={workScopeKey}
                   toolActivity={toolActivity}
                   forceExpandedTools
+                  trackingTitleHints={trackingTitleHints}
                   visibleToolUseId={expandedToolTarget.toolId}
                   suppressMessageCopy
                   isFirstInTurn={false}
@@ -1160,6 +1186,7 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
       workScopeKey={workScopeKey}
       toolActivity={toolActivity}
       forceExpandedTools
+      trackingTitleHints={trackingTitleHints}
       isFirstInTurn={member.isFirstInTurn}
       forceExpandedText={isLatestAgentMessage && index === members.length - 1}
       isLatestAgentMessage={isLatestAgentMessage && index === members.length - 1}
@@ -1176,7 +1203,7 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
 
 export const AgentMessage = memo(AgentMessageImpl);
 
-function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFile, filePathRootDir, workScopeKey, toolActivity, liveBashProgress: rawLiveBashProgress = {}, isFirstInTurn = true, forceExpandedText = false, forceExpandedTools = false, visibleToolUseId, suppressMessageCopy = false, unitKey, revealRequest = null, activeHighlight = null, onRevealHandled }: AgentMessageProps) {
+function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFile, filePathRootDir, workScopeKey, toolActivity, liveBashProgress: rawLiveBashProgress = {}, isFirstInTurn = true, forceExpandedText = false, forceExpandedTools = false, visibleToolUseId, suppressMessageCopy = false, trackingTitleHints: groupTrackingTitleHints, unitKey, revealRequest = null, activeHighlight = null, onRevealHandled }: AgentMessageProps) {
   const blocks = useMemo(
     () => (Array.isArray(message.content) ? (message.content as ContentBlock[]) : []),
     [message.content],
@@ -1199,9 +1226,13 @@ function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFi
   // mounts. Cleared after the scroll so re-expansion is idempotent.
   const pendingScrollToolIdRef = useRef<string | null>(null);
 
+  const trackingTitleHints = useMemo(
+    () => groupTrackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResults }]),
+    [groupTrackingTitleHints, message, toolResults],
+  );
   const toolStripItems = useMemo(
-    () => deriveToolStripItems(message, toolResults, liveBashProgress, toolActivity),
-    [message, toolResults, liveBashProgress, toolActivity],
+    () => deriveToolStripItems(message, toolResults, liveBashProgress, toolActivity, trackingTitleHints),
+    [message, toolResults, liveBashProgress, toolActivity, trackingTitleHints],
   );
   const knownResultIds = useMemo(
     () => (import.meta.env.DEV ? Array.from(toolResults.keys()) : undefined),
@@ -1474,6 +1505,7 @@ function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFi
                     toolStartedAtMs={toolStartedAtMs}
                     showMissingResult={showMissingResult}
                     liveBashProgress={liveBashProgress[block.id || '']?.progress}
+                    trackingTitleHints={trackingTitleHints}
                     revealRequest={revealRequest}
                     activeHighlight={activeHighlight}
                     onRevealHandled={onRevealHandled}
@@ -1549,6 +1581,7 @@ interface ToolUseBlockProps {
   toolStartedAtMs?: number | undefined;
   showMissingResult?: boolean | undefined;
   liveBashProgress?: import('../generated/sse').BashToolProgress | undefined;
+  trackingTitleHints?: ReadonlyMap<string, string> | undefined;
 }
 
 type ToolCardState =
@@ -2696,7 +2729,7 @@ export function KeywordSearchView({
 
 export const ToolUseBlock = memo(ToolUseBlockImpl);
 
-function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStartedAtMs, showMissingResult, liveBashProgress, revealRequest = null, activeHighlight = null, onRevealHandled }: ToolUseBlockProps) {
+function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStartedAtMs, showMissingResult, liveBashProgress, trackingTitleHints, revealRequest = null, activeHighlight = null, onRevealHandled }: ToolUseBlockProps) {
   const name = block.name || 'tool';
   const input = useMemo(() => block.input || {}, [block.input]);
   const toolId = block.id || '';
@@ -2951,6 +2984,21 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
         toolId={toolId}
         activeHighlight={toolActiveHighlight}
         inputActiveHighlight={inputActiveHighlight}
+      />
+    );
+  }
+
+  if (name === 'tracking') {
+    return (
+      <TrackingToolView
+        summary={summarizeTrackingBlock(block, result, trackingTitleHints)}
+        toolId={toolId}
+        statusNode={renderToolCardState(toolCardState, inflightElapsedSeconds)}
+        copyNode={<CopyButton text={JSON.stringify(input, null, 2)} />}
+        rawInput={JSON.stringify(input, null, 2)}
+        rawOutput={rawResultText}
+        inputHighlight={inputActiveHighlight}
+        resultHighlight={activeHighlight?.owner === 'tool-result' && activeHighlight.toolUseId === toolId ? activeHighlight : null}
       />
     );
   }

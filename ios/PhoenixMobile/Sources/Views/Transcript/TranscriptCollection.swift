@@ -40,6 +40,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     private var earlier = EarlierContexts.none
     /// The earlier contexts' own tool calls, which draw their results.
     private var earlierToolIndex: [String: ToolUseRef] = [:]
+    private var earlierQuestionSettlements = QuestionSettlements.none
     private var older = OlderMessages.none
     private var loadOlder: () -> Void = {}
     /// The first live message's sequence, to tell older messages from new ones.
@@ -184,7 +185,10 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         let earlierChanged = earlier != self.earlier
         self.earlier = earlier
         if earlierChanged { earlierToolIndex = earlier.toolIndex }
-        context.take(environment, toolIndex: toolIndex)
+        if earlierChanged { earlierQuestionSettlements = earlier.questionSettlements }
+        context.take(
+            environment, toolIndex: toolIndex,
+            questionSettlements: environment.questionSettlements.merging(earlierQuestionSettlements))
         // While a reply streams, a message that arrived after it started is drawn below
         // it, so that nothing is inserted above a reader inside it (REQ-IOS-028).
         let split = ConversationTranscriptView.rows(list, streaming: !streamingText.isEmpty, startedAfter: streamStartSequence)
@@ -203,6 +207,12 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             requestBefore: streaming.requestId, requestAfter: streamingRequestId)
         streaming.text = streamingText
         streaming.requestId = streamingRequestId
+        // The reply that ended: the first message no unit held before.
+        let replyRow: TranscriptRow? = change.replyBoundary && streamingText.isEmpty
+            ? list.first { message in !units.values.contains { $0.contains(message.message_id) } }
+                .flatMap { message in next.values.first { $0.contains(message.message_id) } }
+                .map { .unit($0.id) }
+            : nil
         for id in units.keys where next[id] == nil { heights[.unit(id)] = nil }
         if streamingText.isEmpty { heights[.streaming] = nil }
         units = next
@@ -236,10 +246,15 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
         for row in changed { heights[row] = nil }
 
         let shown = dataSource.snapshot().itemIdentifiers
-        // Rows put above the reader keep what they read where it is.
-        let anchor = (earlierChanged || prepended > 0) && !placement.keepsEnd ? readingAnchor(in: shown) : nil
+        // Rows put above the reader keep what they read where it is; so does a reply that
+        // ended, its row taking the place the streaming one had.
+        let anchor = placement.keepsEnd ? nil
+            : earlierChanged || prepended > 0 ? readingAnchor(in: shown)
+            : replyRow.flatMap { replyEndAnchor(in: shown, reply: $0) }
         layout.rows = rows
         matchWidth()
+        // Drawn at its height, not an estimate, so what follows it does not move.
+        if anchor != nil, let replyRow { presize(replyRow) }
         // Nothing the rows draw from changed (the connection's state, say): no snapshot.
         guard rows != shown || !changed.isEmpty || queueChanged else {
             settle()
@@ -302,6 +317,31 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
             staying.contains(row) && row != .loadEarlier && row != .loadOlder && layout.frame(of: row).maxY > top
         }) else { return nil }
         return (row, layout.frame(of: row).minY - top)
+    }
+
+    /// Where the row that now holds an ended reply goes: a row shown before keeps its top,
+    /// a new one takes the streaming row's.
+    private func replyEndAnchor(in shown: [TranscriptRow], reply: TranscriptRow) -> (row: TranscriptRow, below: CGFloat)? {
+        let view = collectionView!
+        let top = view.contentOffset.y + view.adjustedContentInset.top
+        let visible = CGRect(x: 0, y: top, width: view.bounds.width, height: view.bounds.height - view.adjustedContentInset.top)
+        // A reader away from the reply keeps the row they are reading: rows below them may
+        // change order as the reply ends (a message drawn below it goes above).
+        guard shown.contains(.streaming), layout.frame(of: .streaming).intersects(visible) else {
+            return readingAnchor(in: shown)
+        }
+        let from: TranscriptRow = shown.contains(reply) ? reply : .streaming
+        return (reply, layout.frame(of: from).minY - top)
+    }
+
+    /// Sizes a row before it is placed.
+    private func presize(_ row: TranscriptRow) {
+        let width = collectionView.bounds.width - TranscriptLayout.insets.left - TranscriptLayout.insets.right
+        guard width > 0, heights[row] == nil, let view = rowView(row) else { return }
+        sizer.rootView = view
+        heights[row] = sizer.sizeThatFits(in: CGSize(width: width, height: .greatestFiniteMagnitude)).height
+        sizer.rootView = AnyView(EmptyView())
+        layout.invalidateLayout()
     }
 
     /// Puts the anchor row back where it was in the view.
@@ -642,6 +682,7 @@ struct TranscriptRowEnvironment {
     let annotationMarks: [MarkdownAnnotationMark]
     let emphasized: Set<Int>
     let sourceServerURL: String
+    let questionSettlements: QuestionSettlements
     let openURL: OpenURLAction
     let model: AppModel?
 
@@ -650,6 +691,7 @@ struct TranscriptRowEnvironment {
         annotationMarks = values.markdownAnnotationMarks
         emphasized = values.markdownEmphasized
         sourceServerURL = values.sourceServerURL
+        questionSettlements = values.questionSettlements
         openURL = values.openURL
         self.model = model
     }
@@ -659,6 +701,7 @@ struct TranscriptRowEnvironment {
 @MainActor @Observable
 final class TranscriptRowContext {
     private(set) var toolIndex: [String: ToolUseRef] = [:]
+    private(set) var questionSettlements = QuestionSettlements.none
     private(set) var annotationMarks: [MarkdownAnnotationMark] = []
     private(set) var emphasized: Set<Int> = []
     private(set) var sourceServerURL = ""
@@ -673,8 +716,12 @@ final class TranscriptRowContext {
     /// cell's hosting root would otherwise have the system's.
     @ObservationIgnored private var openURL: OpenURLAction?
 
-    func take(_ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef]) {
+    func take(
+        _ values: TranscriptRowEnvironment, toolIndex: [String: ToolUseRef],
+        questionSettlements: QuestionSettlements = .none
+    ) {
         if self.toolIndex != toolIndex { self.toolIndex = toolIndex }
+        if self.questionSettlements != questionSettlements { self.questionSettlements = questionSettlements }
         if annotationMarks != values.annotationMarks { annotationMarks = values.annotationMarks }
         if emphasized != values.emphasized { emphasized = values.emphasized }
         if sourceServerURL != values.sourceServerURL { sourceServerURL = values.sourceServerURL }
@@ -709,6 +756,7 @@ private struct ContextualRow<Content: View>: View {
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)
             .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(\.questionSettlements, context.questionSettlements)
             .environment(\.openURL, context.openURLAction)
             .environment(context.model)
             .environment(context.rowState)
@@ -724,6 +772,7 @@ private struct ReadOnlyRow<Content: View>: View {
     var body: some View {
         content(context)
             .environment(\.sourceServerURL, context.sourceServerURL)
+            .environment(\.questionSettlements, context.questionSettlements)
             .environment(\.openURL, context.openURLAction)
             .environment(context.model)
             .environment(context.rowState)

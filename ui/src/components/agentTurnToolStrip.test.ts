@@ -2,6 +2,9 @@ import { bashLaunchOutcomes, bashLaunchReleaseUnknown } from '../testFixtures/ba
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../api';
 import { deriveToolStripItems } from './agentTurnToolStrip';
+import {
+  agentWith, coverage as coveragePayload, ITEM_ID, readDetail, receipt, resultMessage, REVISION_CONFLICT, trackingInput,
+} from '../testFixtures/trackingTool';
 import { isSignificantText, SIGNIFICANCE_THRESHOLD } from '../hooks/useDensity';
 import { coordinatorManagementCalls, type CoordinatorFixtureCall } from '../fixtures/toolResults/coordinatorManagement';
 
@@ -279,5 +282,58 @@ describe('Coordinator conversation-management compact summaries', () => {
       expect(`${item.resultSummary ?? item.inputSummary}`, call.id).not.toMatch(/^[{["]/);
       expect(`${item.resultSummary ?? item.inputSummary}`, call.id).not.toContain('3f2a9c1b-5d4e');
     }
+  });
+});
+
+describe('deriveToolStripItems — tracking', () => {
+  const useBlock = (id: string, request: Record<string, unknown>) => ({ type: 'tool_use', id, name: 'tracking', input: trackingInput(request) });
+
+  it('summarizes in plain language with result-derived titles and no bare uuid', () => {
+    const msg = agentWith('m-track', [
+      useBlock('t-read', { op: 'read', id: ITEM_ID, after_evidence_ordinal: 0 }),
+      useBlock('t-retire', { op: 'retire', id: ITEM_ID, expected_revision: 4, disposition: 'resolved', reason: 'done' }),
+      useBlock('t-cov', { op: 'coverage' }),
+    ]);
+    const results = new Map([
+      ['t-read', resultMessage('t-read', readDetail())],
+      ['t-retire', resultMessage('t-retire', receipt())],
+      ['t-cov', resultMessage('t-cov', coveragePayload())],
+    ]);
+    const items = deriveToolStripItems(msg, results);
+    expect(items.map((i) => i.name)).toEqual(['tracking', 'tracking', 'tracking']);
+    expect(items.map((i) => i.inputSummary)).toEqual([
+      'Read tracking item · Ship the tracking card · rev 4',
+      // title borrowed from the sibling read in the same message
+      'Retired tracking item · Ship the tracking card · resolved · applied',
+      'Checked tracking coverage · no blockers · all covered',
+    ]);
+    for (const item of items) expect(item.inputSummary).not.toContain(ITEM_ID);
+    expect(items.every((i) => !i.isError && i.hasResult)).toBe(true);
+    expect(items.map((i) => i.tracking?.groupable)).toEqual([true, false, true]);
+  });
+
+  it('uses caller-supplied title hints (group scope) and the short-id fallback', () => {
+    const msg = agentWith('m-retire', [useBlock('t1', { op: 'reopen', id: ITEM_ID, expected_revision: 4, evidence: [] })]);
+    const results = new Map([['t1', resultMessage('t1', receipt())]]);
+    expect(deriveToolStripItems(msg, results)[0]?.inputSummary).toBe('Reopened tracking item · item 3f9a1c2e · applied');
+    const hinted = deriveToolStripItems(msg, results, {}, undefined, new Map([[ITEM_ID, 'Earlier read title']]));
+    expect(hinted[0]?.inputSummary).toBe('Reopened tracking item · Earlier read title · applied');
+  });
+
+  it('keeps conflicts as errors with a human summary', () => {
+    const msg = agentWith('m-conflict', [useBlock('t1', { op: 'update', id: ITEM_ID, expected_revision: 3, kind: 'bookmark', title: 'Title', note: '', resumption: '', reviewed_evidence_ordinal: 0, references: [] })]);
+    const [item] = deriveToolStripItems(msg, new Map([['t1', resultMessage('t1', REVISION_CONFLICT, { isError: true })]]));
+    expect(item?.isError).toBe(true);
+    expect(item?.inputSummary).toBe('Update failed · Title · Revision conflict — reread needed');
+    expect(item?.tracking?.groupable).toBe(false);
+  });
+
+  it('does not touch other tools and survives a missing result', () => {
+    const msg = agentWith('m-mixed', [{ type: 'tool_use', id: 'k', name: 'read_file', input: { path: 'a.md' } }, useBlock('t1', { op: 'read', id: ITEM_ID })]);
+    const [other, tracking] = deriveToolStripItems(msg, new Map());
+    expect(other?.tracking).toBeUndefined();
+    expect(other?.inputSummary).toBe('a.md');
+    expect(tracking?.hasResult).toBe(false);
+    expect(tracking?.inputSummary).toBe('Reading tracking item · item 3f9a1c2e');
   });
 });

@@ -12,8 +12,12 @@ on:
       - "macos/Phoenix/**"
       - "crates/phoenix-ide/build.rs"
       - "dev.py"
+      - "crates/phoenix-launchd/**"
+      - "crates/phoenix-ide/src/main.rs"
+      - "crates/phoenix-core/src/runtime_env.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/launchd_deploy_helper.py"
-      - "scripts/launchd_restart_helper.py"
       - "tests/devpy/test_launchd_deploy.py"
       - "tests/devpy/test_simple_launchd_helper.py"
       - "tests/devpy/test_launchd_deploy_harness.py"
@@ -41,8 +45,12 @@ on:
       - "crates/phoenix-ide/src/api/installation_ownership.rs"
       - "crates/phoenix-ide/src/lib.rs"
       - "dev.py"
+      - "crates/phoenix-launchd/**"
+      - "crates/phoenix-ide/src/main.rs"
+      - "crates/phoenix-core/src/runtime_env.rs"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - "scripts/launchd_deploy_helper.py"
-      - "scripts/launchd_restart_helper.py"
       - "tests/devpy/test_launchd_deploy.py"
       - "tests/devpy/test_simple_launchd_helper.py"
       - "tests/devpy/test_launchd_deploy_harness.py"
@@ -158,8 +166,48 @@ jobs:
           test "$status" -ne 0
           grep -F "Release builds require PHOENIX_SIDECAR_PATH" "$RUNNER_TEMP/release-without-sidecar.log"
 
+  native-launchd-restart:
+    name: native launchd restart (macOS)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_DEV_DEBUG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2
+        with:
+          shared-key: native-launchd-macos
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      - name: Set up uv
+        uses: astral-sh/setup-uv@e58605a9b6da7c637471fab8847a5e5a6b8df081 # v5
+      - name: Lint the restart crate on macOS
+        run: cargo clippy -p phoenix-launchd --all-targets --locked -- -D warnings
+      - name: Build the shipped executable on macOS
+        run: cargo build -p phoenix_ide --locked
+      - name: Report the launchd session
+        run: |
+          id
+          launchctl print "gui/$(id -u)" | head -n 12 || true
+      - name: Test the restart crate, including a disposable real-launchd restart
+        env:
+          PHOENIX_IDE_BIN: ${{ github.workspace }}/target/debug/phoenix_ide
+        run: cargo test -p phoenix-launchd --locked -- --nocapture
+      - name: Disposable helper restart after its initiator is killed
+        env:
+          PHOENIX_IDE_BIN: ${{ github.workspace }}/target/debug/phoenix_ide
+        run: >-
+          uv run --no-project --managed-python --python 3.13
+          python tests/integration/launchd_deploy_harness.py --restart-only
+
   report-main:
-    needs: build-and-test
+    needs: [build-and-test, native-launchd-restart]
     if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     permissions:
       contents: read
@@ -167,7 +215,7 @@ jobs:
     uses: ./.github/workflows/main-failure-issue.yml
     with:
       title: macOS app failing on main
-      result: ${{ needs.build-and-test.result }}
+      result: ${{ (needs.build-and-test.result == 'success' && needs.native-launchd-restart.result == 'success') && 'success' || 'failure' }}
 
   owned-chrome-teardown:
     if: >-

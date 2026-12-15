@@ -20,7 +20,7 @@ While any deploy or restart marker exists, the system shall reject another opera
 
 ### REQ-LDD-004 — Immutable, secret-safe handoff
 
-The helper shall consume immutable host-resident inputs for an ordinary `local_head` or `published_release` candidate. The manifest shall bind source, complete candidate identity, binary/plist hashes, target paths, helper job identity and credential-free endpoint without copying plist environment values into status or the manifest. The installer shall verify deploy-helper protocol 4 before disruption; the helper shall reject older deploy manifests without conversion or replay. Installed-runtime restart retains its separate protocol 2.
+The helper shall consume immutable host-resident inputs for an ordinary `local_head` or `published_release` candidate. The manifest shall bind source, complete candidate identity, binary/plist hashes, target paths, helper job identity and credential-free endpoint without copying plist environment values into status or the manifest. The installer shall verify deploy-helper protocol 4 before disruption; the helper shall reject older deploy manifests without conversion or replay. Installed-runtime restart uses its own native handoff protocol, versioned independently of the deploy helper (REQ-LDD-036).
 
 ### REQ-LDD-005 — Atomic artifact replacement
 
@@ -60,11 +60,11 @@ A launchd integration harness shall use disposable labels, paths, database and p
 
 ### REQ-LDD-014 — Installed-state-preserving restart
 
-When the operator requests a production restart, the system shall restart the loaded socket-activated LaunchAgent with a new PID while preserving the installed binary, plist, environment, listener, and deployed source identity byte-for-byte; it shall not build, run repository checks, read `.phoenix-ide.env`, replace installation artifacts, or unload the target job.
+When the operator requests a production restart, the system shall restart the loaded socket-activated LaunchAgent with a new PID while preserving the installed binary, plist, environment, listener, and deployed source identity byte-for-byte; it shall not build, run repository checks, read `.phoenix-ide.env`, replace installation artifacts, or unload the target job. The restart shall run from the installed Phoenix executable, with no dependency on a repository checkout, Python or `uv`.
 
 ### REQ-LDD-015 — Independent restart ownership and fencing
 
-Before signaling Phoenix, the system shall validate that the running process reports adoption of the launchd-owned socket and transfer restart ownership to a distinct one-shot LaunchAgent whose immutable, secret-free handoff records the expected runtime identity, previous PID, installed artifact hashes, endpoint, and target job identity. Restart and deployment shall share one mutually exclusive host-operation fence.
+Before signaling Phoenix, the system shall validate that the running process reports adoption of the launchd-owned socket and transfer restart ownership to a distinct one-shot LaunchAgent that runs the installed Phoenix executable in helper mode and whose immutable, secret-free handoff records the expected runtime identity, previous PID, installed artifact hashes, endpoint, and target job identity. Restart and deployment shall share one mutually exclusive host-operation fence.
 
 ### REQ-LDD-016 — Exact, truthful restart result
 
@@ -147,3 +147,7 @@ For an authenticated managed predecessor, before service disruption the deploy h
 ### REQ-LDD-035 — Graceful stop window
 
 The installed launchd service shall let Phoenix exit for 45 seconds after launchd asks it to stop, before launchd kills it. Deploy and restart helpers shall wait at least 60 seconds for the service to stop and for its replacement to start, so a stop that uses the whole window is not reported as a failure. A deployment stops the predecessor under the stop window of the configuration that predecessor was loaded with.
+
+### REQ-LDD-036 — Machine-readable restart and inspection commands
+
+The installed Phoenix executable shall provide restart initiation, durable restart-status reading and read-only LaunchAgent inspection as commands that each print exactly one JSON document, carry a schema version, and report failure with a stable error code rather than prose. Restart initiation shall report the transaction, its status location and helper identity, or a structured rejection or precondition failure. Status reading shall report the durable status of a named transaction or of the latest restart, whether it is terminal, the active deploy and restart claim owners, and a marker without a readable matching status as unresolved, without consulting launchd. Inspection shall report the verified label, loaded and socket-activated state, credential-free local origin, installed binary and plist paths, the running runtime identity, and the `config.toml` location resolved from the LaunchAgent's own environment through the same resolver the server uses; it shall never emit an environment value, and it shall change nothing. These commands operate only on the signed-in user's production LaunchAgent; no argument selects another label or path.

@@ -823,11 +823,7 @@ if sys.argv[1:] == ["--build-identity"]:
         self.assertFalse(Path(self.manifest.active_path).exists())
         self.assertIn("unchanged predecessor restored and exact identity verified", self.status()["failure"])
 
-    def test_recovered_canonical_plist_passes_actual_dev_restart_preflight(self):
-        dev_spec = importlib.util.spec_from_file_location("devpy_recovery_preflight_test", ROOT / "dev.py")
-        dev = importlib.util.module_from_spec(dev_spec)
-        sys.modules[dev_spec.name] = dev
-        dev_spec.loader.exec_module(dev)
+    def test_recovered_canonical_plist_satisfies_the_native_restart_preconditions(self):
         plist = Path(self.manifest.candidate_plist)
         data = plistlib.loads(plist.read_bytes())
         installed_binary = self.root / "phoenix-ide"
@@ -856,18 +852,11 @@ if sys.argv[1:] == ["--build-identity"]:
              mock.patch.object(self.launch, "start", side_effect=start):
             self.assertEqual(self.activate(), "failed")
         loaded_path = self.launch.starts[-1]
-        inspection = dev.LoadedLaunchdJob("running", self.launch.pid, True, loaded_path,
-                                          self.manifest.target_binary, ("18111",))
-        identity = dev.RuntimeIdentity("0.9", "b" * 40)
-        with mock.patch.object(dev, "LAUNCHD_INSTALL_DIR", self.root), \
-             mock.patch.object(dev, "LAUNCHD_LABEL", self.manifest.label), \
-             mock.patch.object(dev, "LAUNCHD_PLIST_PATH", Path(self.manifest.target_plist)), \
-             mock.patch.object(dev, "PROD_SHA_PATH", Path(self.manifest.deployed_sha_path)), \
-             mock.patch.object(dev, "_inspect_launchd_job", return_value=inspection), \
-             mock.patch.object(dev, "_current_prod_identity", return_value=identity), \
-             mock.patch.object(dev, "_binary_identity", return_value=identity):
-            installed = dev._installed_launchd_runtime_for_restart()
-        self.assertEqual(installed.pid, self.launch.pid)
+        installed = plistlib.loads(Path(self.manifest.target_plist).read_bytes())
+        self.assertEqual(installed["ProgramArguments"], [self.manifest.target_binary])
+        self.assertIs(installed["KeepAlive"], True)
+        self.assertEqual(installed["Sockets"]["Listeners"]["SockType"], "stream")
+        self.assertEqual(installed["Sockets"]["Listeners"]["SockServiceName"], "18111")
         self.assertTrue(Path(loaded_path).samefile(self.manifest.target_plist))
         self.assertFalse((self.root / "previous.plist").exists())
 
