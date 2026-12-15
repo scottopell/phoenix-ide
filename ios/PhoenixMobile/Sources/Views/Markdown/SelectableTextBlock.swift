@@ -255,6 +255,15 @@ struct MarkdownJump: Equatable {
 }
 
 extension MarkdownJump {
+    /// What it reveals of a block `length` characters long. A citation names a message,
+    /// not a passage: its empty range is the block's first character, which has a line
+    /// to centre where an empty range has none.
+    func passage(in length: Int) -> NSRange {
+        let whole = NSRange(location: 0, length: length)
+        guard range.length == 0, length > 0 else { return NSIntersectionRange(range, whole) }
+        return NSRange(location: min(range.location, length - 1), length: 1)
+    }
+
     /// Jumps already brought into view, kept apart from the text views, which are made
     /// again when a disclosure closes and opens: a jump is acted on once.
     @MainActor private static var handledTokens: Set<UUID> = []
@@ -333,7 +342,7 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget {
             // Past what the transcript draws of the block: its Show all sheet has it.
             if claim() { MarkdownShowAllRequest.shared.jump = jump }
         } else {
-            revealing = (jump, NSIntersectionRange(jump.range, NSRange(location: 0, length: length)), claim)
+            revealing = (jump, jump.passage(in: length), claim)
             setNeedsLayout()
         }
         return true

@@ -10,10 +10,14 @@ import XCTest
 final class TranscriptJumpTests: XCTestCase {
     private static let text = "Before the table.\n\n| Key | Value |\n| --- | --- |\n| one | the target cell |\n\nAfter the table there is a needle in this paragraph."
 
-    private static var target: Message {
+    private static var target: Message { target(turn: false) }
+
+    /// With a tool call, the message is drawn as an agent turn: its prose, then its chips.
+    private static func target(turn: Bool) -> Message {
         let text = Self.text.replacingOccurrences(of: "\n", with: "\\n")
+        let call = turn ? #",{"type":"tool_use","id":"c-1","name":"bash","input":{"command":"ls"}}"# : ""
         return try! JSONDecoder().decode(Message.self, from: Data(
-            #"{"message_id":"m-target","sequence_id":50,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))
+            #"{"message_id":"m-target","sequence_id":50,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}\#(call)]}"#.utf8))
     }
 
     private static func filler(_ index: Int, tall: Bool = false) -> Message {
@@ -26,9 +30,12 @@ final class TranscriptJumpTests: XCTestCase {
 
     /// Rows many screens tall, whose heights are only estimated until they are drawn.
     private var tall = false
+    /// The cited message is an agent turn.
+    private var turn = false
 
     private var messages: [Message] {
-        (20..<50).map { Self.filler($0, tall: tall) } + [Self.target] + (50..<80).map { Self.filler($0, tall: tall) }
+        (20..<50).map { Self.filler($0, tall: tall) } + [Self.target(turn: turn)]
+            + (50..<80).map { Self.filler($0, tall: tall) }
     }
 
     private func texts() -> [MarkdownText] {
@@ -96,6 +103,45 @@ final class TranscriptJumpTests: XCTestCase {
         XCTAssertTrue(
             scroll.bounds.intersects(view.convert(view.bounds, to: scroll)),
             "the cited row is on screen")
+    }
+
+    /// A citation names a message, with an empty range in its first block: the block's
+    /// first line is centred, also when the message is drawn as an agent turn.
+    func testACitationOfAMessageCentresItsFirstLine() throws {
+        for isTurn in [false, true] {
+            turn = isTurn
+            let (controller, window) = try transcript()
+            defer { window.isHidden = true }
+            let scroll = try XCTUnwrap(controller.collectionView)
+            func first() -> MarkdownTextView? {
+                all(scroll).compactMap { $0 as? MarkdownTextView }.first { $0.text.contains("Before the table") }
+            }
+            if let shown = first() {
+                XCTAssertFalse(
+                    scroll.bounds.intersects(shown.convert(shown.bounds, to: scroll)), "the row is not on screen")
+            }
+            let text = try XCTUnwrap(texts().first)
+            XCTAssertEqual(text.blockIndex, 0)
+            update(controller, jump: MarkdownJump(
+                messageID: "m-target", blockIndex: 0, range: NSRange(location: 0, length: 0)))
+            RunLoop.main.run(until: Date().addingTimeInterval(1))
+            let view = try XCTUnwrap(first(), "the row is drawn")
+            let line = view.rect(of: NSRange(location: 0, length: 1))
+            let off = offCentre(line, in: view, scroll)
+            XCTAssertLessThan(abs(off), 2, "turn \(isTurn): the first line is \(off) pt from the middle")
+            XCTAssertNil(controller.jumpTargetsForTesting.pendingForTesting, "turn \(isTurn): the jump was taken")
+        }
+    }
+
+    func testAnEmptyRangeRevealsTheBlocksFirstCharacter() {
+        func passage(_ range: NSRange, _ length: Int) -> NSRange {
+            MarkdownJump(messageID: "m", blockIndex: 0, range: range).passage(in: length)
+        }
+        XCTAssertEqual(passage(NSRange(location: 0, length: 0), 20), NSRange(location: 0, length: 1))
+        XCTAssertEqual(passage(NSRange(location: 25, length: 0), 20), NSRange(location: 19, length: 1))
+        XCTAssertEqual(passage(NSRange(location: 3, length: 4), 20), NSRange(location: 3, length: 4))
+        XCTAssertEqual(passage(NSRange(location: 18, length: 4), 20), NSRange(location: 18, length: 2))
+        XCTAssertEqual(passage(NSRange(location: 0, length: 0), 0), NSRange(location: 0, length: 0))
     }
 
     func testAJumpIntoATableCellOfARowNotOnScreenCentresThePassage() throws {

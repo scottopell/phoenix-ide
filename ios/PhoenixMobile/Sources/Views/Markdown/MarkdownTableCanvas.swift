@@ -425,7 +425,7 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
             // Past what the transcript draws of the cell: its Show all sheet has it.
             if claim() { MarkdownShowAllRequest.shared.jump = jump }
         } else {
-            revealing = (jump, NSIntersectionRange(jump.range, NSRange(location: 0, length: cell.length)), claim)
+            revealing = (jump, jump.passage(in: cell.length), claim)
             setNeedsLayout()
         }
         return true
