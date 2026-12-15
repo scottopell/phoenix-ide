@@ -7056,6 +7056,7 @@ mod product_creation_tests {
             .unwrap();
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn bind_project_managed_scope_for_reopen(
         path: &str,
     ) -> (Database, ProductConversationId, WorkScopeId, Conversation) {

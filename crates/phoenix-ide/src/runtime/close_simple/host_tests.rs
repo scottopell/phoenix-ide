@@ -108,6 +108,7 @@ pub(crate) struct PublishedMixedProjectCloseFixture {
 /// only its registered managed checkout is removed. Shared content and durable
 /// Project composition/retirement inventory remain intact.
 #[allow(dead_code)]
+#[allow(clippy::too_many_lines)]
 pub(crate) async fn close_published_mixed_project(
     fixture: PublishedMixedProjectCloseFixture,
 ) -> CloseResult {

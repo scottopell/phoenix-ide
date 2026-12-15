@@ -63,6 +63,7 @@ impl RuntimeManager {
     /// Run one complete Close for `product`. `caller_transcript_id` is the
     /// transcript whose running tool call requested Close; its own turn is not
     /// treated as work that blocks Close.
+    #[allow(clippy::too_many_lines)]
     pub(crate) async fn close_product_conversation(
         self: &Arc<Self>,
         caller_transcript_id: &str,

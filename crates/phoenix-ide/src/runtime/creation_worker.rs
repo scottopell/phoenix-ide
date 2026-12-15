@@ -5290,12 +5290,13 @@ mod product_creation_delivery_replay_tests {
             Self::setup_with_database(false, true, false, db, Some(database_dir)).await
         }
 
+        #[allow(clippy::too_many_lines)]
         async fn setup_with_database(
             all_shared: bool,
             initialize_parent: bool,
             single_root: bool,
             db: Database,
-            _database_dir: Option<tempfile::TempDir>,
+            database_dir: Option<tempfile::TempDir>,
         ) -> Self {
             let runtime_home = tempfile::tempdir().unwrap();
             let runtime_env = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
@@ -5381,7 +5382,7 @@ mod product_creation_delivery_replay_tests {
             Self {
                 _repository_dir: repository_dir,
                 _runtime_home: runtime_home,
-                _database_dir,
+                _database_dir: database_dir,
                 temp,
                 db,
                 manager,
@@ -9728,6 +9729,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn mixed_project_publication_reobserves_locked_witnesses_and_delivers() {
         let state = InternalProjectAcceptanceState::setup_for_mixed_publication().await;
         let InternalProjectAcceptanceState {
@@ -9979,7 +9981,7 @@ mod product_creation_delivery_replay_tests {
             delivered_job
                 .published_product_id
                 .as_ref()
-                .map(|id| id.as_str()),
+                .map(phoenix_core::domain::close::ProductConversationId::as_str),
             Some(published_product.as_str())
         );
         assert!(
