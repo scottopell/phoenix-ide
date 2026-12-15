@@ -1948,6 +1948,7 @@ async fn reconcile_product_creation_cleanup(
         manager,
         cleanup,
         Arc::new(|| {}),
+        Arc::new(|| {}),
         Arc::new(
             || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
                 Box::pin(async {})
@@ -1965,6 +1966,7 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
     on_lock_contention: Arc<dyn Fn() + Send + Sync>,
+    after_no_stage_lock: Arc<dyn Fn() + Send + Sync>,
     after_cleanup_completed: Arc<
         dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
     >,
@@ -2005,6 +2007,7 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
                     }
                     let db = manager.db().clone();
                     let cleanup_owned = cleanup.clone();
+                    let after_no_stage_lock = after_no_stage_lock.clone();
                     let admission = manager.acquire_local_authority_pass().map_err(|()| {
                     "Project composition cleanup rejected after fatal local authority closure".to_string()
                 })?;
@@ -2012,6 +2015,7 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
                     let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup_with_contention_hook(
                         &authority, &parent, &destination, move || on_lock_contention(),
                     )?;
+                    after_no_stage_lock();
                     let runtime = tokio::runtime::Handle::current();
                     let fresh = match runtime.block_on(db.project_composition_cleanup_state(&cleanup_owned))
                         .map_err(|error| error.to_string())? {
@@ -6391,6 +6395,7 @@ mod product_creation_delivery_replay_tests {
                 &manager_for_cleanup,
                 &cleanup_for_worker,
                 on_lock_contention,
+                Arc::new(|| {}),
                 after_cleanup_completed,
             )
             .await
@@ -6607,7 +6612,7 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,
-        reason = "one interleaving test proves committed authority wins cleanup serialization"
+        reason = "one interleaving test proves authority and stale-claim fencing"
     )]
     async fn authority_commit_before_cleanup_wins_no_stage_lock_and_fences_stale_worker() {
         let state = InternalProjectAcceptanceState::setup_all_shared().await;
@@ -6694,6 +6699,56 @@ mod product_creation_delivery_replay_tests {
             crate::db::ProjectCompositionCleanupLookup::Authority(state)
                 if state.authority == authority && state.stage_identity.is_none()
         ));
+        let (a_locked_tx, a_locked_rx) = tokio::sync::oneshot::channel();
+        let a_locked_tx = Arc::new(std::sync::Mutex::new(Some(a_locked_tx)));
+        let (resume_a_tx, resume_a_rx) = std::sync::mpsc::channel();
+        let resume_a_rx = Arc::new(std::sync::Mutex::new(resume_a_rx));
+        let after_a_lock: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = a_locked_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            resume_a_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("test releases expired cleanup claimant A");
+        });
+        let manager_for_a = manager.clone();
+        let cleanup_for_a = cleanup.clone();
+        let claimant_a = tokio::spawn(async move {
+            reconcile_product_creation_cleanup_with_contention_hook(
+                &manager_for_a,
+                &cleanup_for_a,
+                Arc::new(|| {}),
+                after_a_lock,
+                Arc::new(|| Box::pin(async {})),
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), a_locked_rx)
+            .await
+            .expect("claimant A acquires the real no-stage cleanup lock")
+            .expect("claimant A lock hook signals once");
+
+        let takeover_at = cleanup.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(takeover_at);
+        let cleanup_b = db
+            .claim_next_product_creation_cleanup(
+                "authority-composition-cleanup-successor",
+                "authority-composition-cleanup-successor-token",
+                takeover_at,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .expect("expired claimant A is replaced by claimant B");
+        let (contended_tx, contended_rx) = tokio::sync::oneshot::channel();
+        let contended_tx = Arc::new(std::sync::Mutex::new(Some(contended_tx)));
+        let on_lock_contention: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = contended_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+        });
         let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
         let completed_tx = Arc::new(std::sync::Mutex::new(Some(completed_tx)));
         let (resume_cleanup_tx, resume_cleanup_rx) = tokio::sync::oneshot::channel();
@@ -6714,22 +6769,37 @@ mod product_creation_delivery_replay_tests {
             })
         });
         let manager_for_cleanup = manager.clone();
-        let cleanup_for_worker = cleanup.clone();
+        let cleanup_for_worker = cleanup_b.clone();
         let cleanup_worker = tokio::spawn(async move {
             reconcile_product_creation_cleanup_with_contention_hook(
                 &manager_for_cleanup,
                 &cleanup_for_worker,
+                on_lock_contention,
                 Arc::new(|| {}),
                 after_cleanup_completed,
             )
             .await
         });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), contended_rx)
+            .await
+            .expect("claimant B reaches actual no-stage lock acquisition")
+            .expect("claimant B observes WouldBlock while claimant A holds the lock");
+
+        resume_a_tx.send(()).unwrap();
+        assert!(
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(10), claimant_a)
+                .await
+                .expect("expired claimant A exits after releasing the lock")
+                .unwrap()
+                .is_err(),
+            "claimant A must be fenced by claimant B's refreshed cleanup claim"
+        );
         phoenix_time::timer::timeout(std::time::Duration::from_secs(10), completed_rx)
             .await
-            .expect("no-stage cleanup reaches its completion hook")
-            .expect("cleanup completion hook signals once");
+            .expect("claimant B completes no-stage cleanup after acquiring the lock")
+            .expect("claimant B completion hook signals once");
         let cleanup_marker = match db
-            .project_composition_cleanup_state(&cleanup)
+            .project_composition_cleanup_state(&cleanup_b)
             .await
             .unwrap()
         {
@@ -6744,7 +6814,7 @@ mod product_creation_delivery_replay_tests {
             .await
             .expect("cleanup finalization completes")
             .unwrap()
-            .expect("authority-backed no-stage cleanup completes under its workspace lock");
+            .expect("claimant B finalizes authority-backed no-stage cleanup");
         assert_eq!(
             db.get_product_creation_job(&claimed.job.request_id)
                 .await
