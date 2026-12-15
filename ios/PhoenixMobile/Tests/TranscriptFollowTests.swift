@@ -15,6 +15,8 @@ final class TranscriptFollowTests: XCTestCase {
         /// Messages that arrived after the reply started, without ending it.
         var duringReply: [Message] = []
         var startedAfter: Int64?
+        /// The reply's own message, once it ended.
+        var finished: [Message] = []
         init(_ text: String) { self.text = text }
     }
 
@@ -29,7 +31,8 @@ final class TranscriptFollowTests: XCTestCase {
         let session: ConversationSession?
         var body: some View {
             ConversationTranscriptView(
-                messages: messages + (0..<model.arrived).map { TranscriptFollowTests.message(30 + $0) } + model.duringReply,
+                messages: messages + (0..<model.arrived).map { TranscriptFollowTests.message(30 + $0) } + model.finished
+                    + model.duringReply,
                 toolIndex: [:], streamingText: model.text,
                 streamingRequestId: "follow", outboxSession: session,
                 streamStartSequence: model.startedAfter)
@@ -255,6 +258,26 @@ final class TranscriptFollowTests: XCTestCase {
         let place = view.contentOffset.y
         grow(model, 4)
         XCTAssertEqual(view.contentOffset.y, place, accuracy: 2)
+    }
+
+    /// A reply that ends leaves a reader inside it where they were: its own message takes
+    /// the streaming row's place.
+    func testAReplyThatEndsLeavesAReaderInsideItInPlace() throws {
+        let model = Model("Start.")
+        let view = try transcript(model)
+        grow(model, 30)
+        read { view.contentOffset.y -= 150 }
+        settle()
+        let before = try XCTUnwrap(replyText(view)).convert(try XCTUnwrap(replyText(view)).bounds, to: view).minY
+            - view.contentOffset.y
+        let text = model.text
+        model.finished = [try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"reply","sequence_id":100,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))]
+        model.text = ""
+        settle(0.8)
+        let reply = try XCTUnwrap(replyText(view), "the reply's message is drawn")
+        let after = reply.convert(reply.bounds, to: view).minY - view.contentOffset.y
+        XCTAssertEqual(after, before, accuracy: 2, "the reply's text did not move")
     }
 
     func testAReaderWhoReturnsToTheBottomIsFollowedAgain() throws {
