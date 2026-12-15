@@ -712,20 +712,38 @@ async fn realize_owned_project_composition_inner(
     if parent != expected_parent {
         return Err("Project composition plan is outside the Phoenix runtime home".into());
     }
+    let persisted_authority = manager
+        .db()
+        .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
+        .await
+        .map_err(|error| error.to_string())?;
+
+    if let Some(authority) = &persisted_authority {
+        if authority.workspace_path != destination
+            || authority.product_conversation_id != claimed.job.product_conversation_id
+        {
+            return Err("persisted Project composition authority does not match the plan".into());
+        }
+    }
     let parent_admission = manager.acquire_local_authority_pass().map_err(|()| {
         "Project composition parent setup rejected after fatal local authority closure".to_string()
     })?;
+    let persisted_authority_for_setup = persisted_authority.clone();
     let (parent, parent_identity) = run_admitted_blocking(parent_admission, move || {
         let home_meta = std::fs::symlink_metadata(&runtime_home).map_err(|e| e.to_string())?;
         if !home_meta.file_type().is_dir() {
             return Err("Phoenix runtime home is not a real directory".to_string());
         }
-        match std::fs::create_dir(&parent) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error.to_string()),
-        }
-        let identity = super::project_workspace_composition::parent_identity(&parent)?;
+        let identity = if let Some(authority) = &persisted_authority_for_setup {
+            authority.parent_identity.clone()
+        } else {
+            match std::fs::create_dir(&parent) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            super::project_workspace_composition::parent_identity(&parent)?
+        };
         Ok::<_, String>((parent, identity))
     })
     .await
@@ -733,6 +751,7 @@ async fn realize_owned_project_composition_inner(
 
     let lock_parent = parent.clone();
     let lock_destination = PathBuf::from(destination);
+    let expected_parent_identity = parent_identity.clone();
     #[cfg(test)]
     let on_lock_contention = hooks
         .as_ref()
@@ -744,34 +763,41 @@ async fn realize_owned_project_composition_inner(
     let lock = run_admitted_blocking(lock_admission, move || {
         #[cfg(test)]
         if let Some(on_lock_contention) = on_lock_contention {
-            return super::project_workspace_composition::acquire_workspace_lock_with_contention_hook(
+            return super::project_workspace_composition::acquire_workspace_lock_with_contention_hook_for_identity(
+                &expected_parent_identity,
                 &lock_parent,
                 &lock_destination,
                 move || on_lock_contention(),
             );
         }
-        super::project_workspace_composition::acquire_workspace_lock(
+        super::project_workspace_composition::acquire_workspace_lock_for_identity(
+            &expected_parent_identity,
             &lock_parent,
             &lock_destination,
         )
+        .map_err(|error| error.to_string())
     })
     .await
     .map_err(|error| format!("composition lock join failed: {error}"))??;
-    let token = uuid::Uuid::new_v4().to_string();
-    let authority = manager
-        .db()
-        .establish_project_composition_authority(
-            &claimed.job.request_id,
-            &claimed.job.product_conversation_id,
-            &claimed.claim,
-            &plan,
-            &token,
-            &parent_identity,
-        )
-        .await
-        .map_err(|error| error.to_string())?;
 
-    // Revalidate the live claim and immutable plan after waiting for another generation's lock.
+    let authority = if let Some(authority) = persisted_authority {
+        authority
+    } else {
+        let token = uuid::Uuid::new_v4().to_string();
+        manager
+            .db()
+            .establish_project_composition_authority(
+                &claimed.job.request_id,
+                &claimed.job.product_conversation_id,
+                &claimed.claim,
+                &plan,
+                &token,
+                &parent_identity,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+    };
+
     let current = manager
         .db()
         .claimed_project_workspace(&claimed.job.request_id, &claimed.claim)
@@ -781,18 +807,15 @@ async fn realize_owned_project_composition_inner(
     if current != *workspace {
         return Err("Project capture changed while waiting for composition lock".into());
     }
-    let authority = manager
+    let durable_authority = manager
         .db()
-        .establish_project_composition_authority(
-            &claimed.job.request_id,
-            &claimed.job.product_conversation_id,
-            &claimed.claim,
-            &plan,
-            &authority.ownership_token,
-            &parent_identity,
-        )
+        .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
         .await
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| error.to_string())?
+        .ok_or("Project composition authority disappeared while waiting for lock")?;
+    if durable_authority != authority {
+        return Err("Project composition authority changed while waiting for lock".into());
+    }
 
     let live_before_stage = manager
         .db()
@@ -1827,6 +1850,10 @@ async fn cleanup_unpublished_product_staging_path(
     .await
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "One cleanup transaction coordinates ownership checks and durable release"
+)]
 async fn reconcile_product_creation_cleanup(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
@@ -1849,7 +1876,8 @@ async fn reconcile_product_creation_cleanup(
         };
         if let Some(composition) = composition {
             let Some(stage_identity) = composition.stage_identity.clone() else {
-                let destination = PathBuf::from(&composition.authority.workspace_path);
+                let authority = composition.authority.clone();
+                let destination = PathBuf::from(&authority.workspace_path);
                 let parent = destination
                     .parent()
                     .ok_or("composition destination has no parent")?
@@ -1866,6 +1894,7 @@ async fn reconcile_product_creation_cleanup(
                 })?;
                 let lock = run_admitted_blocking(lock_admission, move || {
                     super::project_workspace_composition::acquire_workspace_lock_for_cleanup(
+                        &authority,
                         &parent,
                         &lock_destination,
                     )
@@ -1934,6 +1963,7 @@ async fn reconcile_product_creation_cleanup(
                 let removed =
                     run_admitted_blocking(cleanup_admission, move || {
                         let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup(
+                            &authority,
                             &parent,
                             &destination,
                         )?;
@@ -4464,6 +4494,7 @@ mod product_creation_delivery_replay_tests {
 
     struct InternalProjectAcceptanceState {
         _repository_dir: tempfile::TempDir,
+        _runtime_home: tempfile::TempDir,
         temp: tempfile::TempDir,
         db: Database,
         manager: Arc<RuntimeManager>,
@@ -4476,7 +4507,22 @@ mod product_creation_delivery_replay_tests {
     impl InternalProjectAcceptanceState {
         async fn setup() -> Self {
             let db = Database::open_in_memory().await.unwrap();
-            let manager = test_runtime_manager(db.clone());
+            let runtime_home = tempfile::tempdir().unwrap();
+            let runtime_env = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
+                runtime_home.path(),
+            );
+            let retriever = Arc::new(db.fts_retriever());
+            let manager = Arc::new(RuntimeManager::new_with_message_retriever_and_runtime_env(
+                db.clone(),
+                Arc::new(ModelRegistry::new_empty()),
+                retriever,
+                PlatformCapability::None {
+                    details: "test".to_string(),
+                },
+                Arc::new(McpClientManager::new()),
+                None,
+                &runtime_env,
+            ));
             let (repository_dir, first) = initialized_product_repository();
             let temp = tempfile::tempdir().unwrap();
             let second = temp.path().join("shared");
@@ -4527,6 +4573,7 @@ mod product_creation_delivery_replay_tests {
                 .unwrap();
             Self {
                 _repository_dir: repository_dir,
+                _runtime_home: runtime_home,
                 temp,
                 db,
                 manager,
@@ -4871,7 +4918,7 @@ mod product_creation_delivery_replay_tests {
             assert!(blocked
                 .last_error
                 .unwrap()
-                .contains("legacy cleanup is disabled"));
+                .contains("aggregate-aware recovery"));
             assert!(destination.exists());
             assert_eq!(
                 db.get_product_creation_resource_reservations(request)
@@ -5684,6 +5731,108 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    async fn replay_rejects_replaced_composition_parent_without_mutating_it() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace("worker-project-request", &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                "worker-project-request",
+                &claimed.claim,
+                |_, _| panic!("the persisted workspace plan must replay"),
+            )
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+        let parent = destination.parent().unwrap().to_path_buf();
+
+        realize_owned_project_composition(manager, claimed, &workspace, &readiness)
+            .await
+            .unwrap();
+        let authority = db
+            .claimed_project_composition_authority("worker-project-request", &claimed.claim)
+            .await
+            .unwrap()
+            .expect("composition authority is durable after first realization");
+        let original_parent = parent.with_file_name("owned-project-workspaces-original");
+        std::fs::rename(&parent, &original_parent).unwrap();
+        std::fs::create_dir(&parent).unwrap();
+
+        let error = realize_owned_project_composition(manager, claimed, &workspace, &readiness)
+            .await
+            .expect_err("replay must reject a replacement parent");
+        assert!(error.contains("physical identity changed"), "{error}");
+        assert_eq!(std::fs::read_dir(&parent).unwrap().count(), 0);
+        assert_eq!(
+            db.claimed_project_composition_authority("worker-project-request", &claimed.claim)
+                .await
+                .unwrap(),
+            Some(authority),
+            "failed replay must not replace persisted authority"
+        );
+        assert!(
+            original_parent
+                .join(destination.file_name().unwrap())
+                .is_dir(),
+            "the moved original remains untouched"
+        );
+    }
+
+    #[tokio::test]
+    async fn replay_rejects_missing_composition_parent_without_recreating_it() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace("worker-project-request", &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                "worker-project-request",
+                &claimed.claim,
+                |_, _| panic!("the persisted workspace plan must replay"),
+            )
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+        let parent = destination.parent().unwrap().to_path_buf();
+
+        realize_owned_project_composition(manager, claimed, &workspace, &readiness)
+            .await
+            .unwrap();
+        std::fs::remove_dir_all(&parent).unwrap();
+        let error = realize_owned_project_composition(manager, claimed, &workspace, &readiness)
+            .await
+            .expect_err("replay must reject a missing persisted parent");
+        assert!(!error.is_empty());
+        assert!(
+            !parent.exists(),
+            "replay must not recreate an authorized parent"
+        );
+    }
+
+    #[tokio::test]
     #[allow(
         clippy::too_many_lines,
         reason = "one takeover journey proves stale-worker fencing"
@@ -6036,14 +6185,14 @@ mod product_creation_delivery_replay_tests {
             .expect("predecessor reaches post-authorization hook")
             .expect("predecessor has passed real DB authorization while holding the lock");
 
-        let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
-        db.test_set_product_creation_now(successor_time);
+        let takeover_at = claimed.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(takeover_at);
         let successor = db
             .claim_product_creation(
                 "worker-project-request",
                 "successor",
                 "successor-token",
-                successor_time,
+                takeover_at,
                 chrono::Duration::minutes(5),
             )
             .await
@@ -6174,12 +6323,13 @@ mod product_creation_delivery_replay_tests {
             .claim_project_composition_stage(request, &old.claim, &authority, &stage_identity)
             .await
             .unwrap();
-        let stage = parent.join(format!(
+        let staged_path = parent.join(format!(
             ".{}.stage-{}",
             destination.file_name().unwrap().to_str().unwrap(),
             authority.ownership_token
         ));
-        let before = crate::db::project_root_capture::DirectoryIdentity::observe(&stage).unwrap();
+        let before =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&staged_path).unwrap();
         assert_eq!(before, stage_identity);
 
         let takeover_time = old.claim.lease_until + chrono::Duration::seconds(1);
@@ -6241,7 +6391,7 @@ mod product_creation_delivery_replay_tests {
             "takeover before authorization must not rename"
         );
         assert_eq!(
-            crate::db::project_root_capture::DirectoryIdentity::observe(&stage).unwrap(),
+            crate::db::project_root_capture::DirectoryIdentity::observe(&staged_path).unwrap(),
             before,
             "the exact staged directory remains available to the successor"
         );

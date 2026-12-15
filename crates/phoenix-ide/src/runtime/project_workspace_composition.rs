@@ -163,6 +163,7 @@ pub(super) fn workspace_lock_is_held(parent: &Path, destination: &Path) -> Resul
     }
 }
 
+#[cfg(test)]
 fn open_workspace_lock_file(
     parent: &Path,
     destination: &Path,
@@ -184,26 +185,41 @@ fn open_workspace_lock_file(
     Ok(file)
 }
 
+#[cfg(test)]
 pub(super) fn acquire_workspace_lock(parent: &Path, destination: &Path) -> Result<File, String> {
-    acquire_workspace_lock_for_cleanup(parent, destination).map_err(|error| error.to_string())
+    let file = open_workspace_lock_file(parent, destination).map_err(|error| error.to_string())?;
+    FileExt::lock_exclusive(&file).map_err(|error| error.to_string())?;
+    Ok(file)
 }
 
 pub(super) fn acquire_workspace_lock_for_cleanup(
+    authority: &ProjectCompositionAuthority,
     parent: &Path,
     destination: &Path,
 ) -> Result<File, CompositionCleanupError> {
-    let file = open_workspace_lock_file(parent, destination)?;
+    acquire_workspace_lock_for_identity(&authority.parent_identity, parent, destination)
+}
+
+pub(super) fn acquire_workspace_lock_for_identity(
+    expected_parent_identity: &DirectoryIdentity,
+    parent: &Path,
+    destination: &Path,
+) -> Result<File, CompositionCleanupError> {
+    let file =
+        open_workspace_lock_file_for_identity(expected_parent_identity, parent, destination)?;
     FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
 
 #[cfg(test)]
-pub(super) fn acquire_workspace_lock_with_contention_hook(
+pub(super) fn acquire_workspace_lock_with_contention_hook_for_identity(
+    expected_parent_identity: &DirectoryIdentity,
     parent: &Path,
     destination: &Path,
     on_contention: impl FnOnce(),
 ) -> Result<File, String> {
-    let file = open_workspace_lock_file(parent, destination).map_err(|error| error.to_string())?;
+    let file = open_workspace_lock_file_for_identity(expected_parent_identity, parent, destination)
+        .map_err(|error| error.to_string())?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -213,6 +229,55 @@ pub(super) fn acquire_workspace_lock_with_contention_hook(
         }
         Err(error) => Err(error.to_string()),
     }
+}
+
+fn open_workspace_lock_file_for_identity(
+    expected_parent_identity: &DirectoryIdentity,
+    parent: &Path,
+    destination: &Path,
+) -> Result<File, CompositionCleanupError> {
+    let parent_file = open_parent_directory(parent)?;
+    if identity_of_directory(&parent_file)? != *expected_parent_identity {
+        return Err(CompositionCleanupError::conflict(
+            "owned composition parent physical identity changed",
+        ));
+    }
+    let lock_path = workspace_lock_path(parent, destination);
+    let lock_name = CString::new(
+        lock_path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid workspace lock name")?,
+    )
+    .map_err(|error| error.to_string())?;
+    #[cfg(unix)]
+    let file = {
+        use std::os::fd::FromRawFd;
+        // SAFETY: lock_name is one path component; parent_file is the verified directory.
+        let fd = unsafe {
+            libc::openat(
+                parent_file.as_raw_fd(),
+                lock_name.as_ptr(),
+                libc::O_CREAT | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                0o600,
+            )
+        };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error().into());
+        }
+        // SAFETY: openat returned a newly-owned file descriptor.
+        unsafe { File::from_raw_fd(fd) }
+    };
+    #[cfg(not(unix))]
+    let file: File = return Err(CompositionCleanupError::conflict(
+        "directory-relative composition cleanup is unavailable",
+    ));
+    if !file.metadata()?.is_file() {
+        return Err(CompositionCleanupError::conflict(
+            "workspace lock is not a regular file",
+        ));
+    }
+    Ok(file)
 }
 
 fn stage_path(
@@ -248,6 +313,24 @@ fn marker(authority: &ProjectCompositionAuthority) -> String {
     )
 }
 
+#[cfg(unix)]
+fn open_new_child_file(parent: &File, name: &CString) -> std::io::Result<File> {
+    use std::os::fd::FromRawFd;
+    let fd = unsafe {
+        libc::openat(
+            parent.as_raw_fd(),
+            name.as_ptr(),
+            libc::O_CREAT | libc::O_EXCL | libc::O_WRONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            0o600,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(unsafe { File::from_raw_fd(fd) })
+}
+
+#[cfg(test)]
 fn create_private_directory(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
@@ -266,85 +349,57 @@ pub(super) fn prepare_stage(
     parent: &Path,
 ) -> Result<DirectoryIdentity, String> {
     let (stage, leaf) = stage_path(authority, parent).map_err(|error| error.to_string())?;
-    let destination = parent.join(leaf);
-    match fs::symlink_metadata(&destination) {
-        Ok(_) => {
-            return Err("composition destination exists without a persisted stage identity".into());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
+    let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
+    if identity_of_directory(&parent_file).map_err(|error| error.to_string())?
+        != authority.parent_identity
+    {
+        return Err("owned composition parent physical identity changed".into());
     }
-    match create_private_directory(&stage) {
-        Ok(()) => {
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
+    let stage_name = CString::new(
+        stage
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or("invalid stage name")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let destination_name = CString::new(leaf).map_err(|error| error.to_string())?;
+    if open_optional_child(&parent_file, &destination_name)
+        .map_err(|error| error.to_string())?
+        .is_some()
+    {
+        return Err("composition destination exists without a persisted stage identity".into());
+    }
+    #[cfg(unix)]
+    {
+        let rc = unsafe { libc::mkdirat(parent_file.as_raw_fd(), stage_name.as_ptr(), 0o700) };
+        if rc != 0 {
+            let error = std::io::Error::last_os_error();
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                return Err("composition stage exists without a persisted stage identity".into());
             }
-            let mut owner = options
-                .open(stage.join(".phoenix-owner"))
-                .map_err(|e| e.to_string())?;
-            owner
-                .write_all(marker(authority).as_bytes())
-                .map_err(|e| e.to_string())?;
-            owner.sync_all().map_err(|e| e.to_string())?;
-            File::open(&stage)
-                .and_then(|f| f.sync_all())
-                .map_err(|e| e.to_string())?;
+            return Err(error.to_string());
         }
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            return Err("composition stage exists without a persisted stage identity".into());
-        }
-        Err(error) => return Err(error.to_string()),
+        let stage_file =
+            open_child_directory(&parent_file, &stage_name).map_err(|error| error.to_string())?;
+        let marker_name = CString::new(".phoenix-owner").unwrap();
+        let bytes = marker(authority);
+        let mut owner =
+            open_new_child_file(&stage_file, &marker_name).map_err(|error| error.to_string())?;
+        owner
+            .write_all(bytes.as_bytes())
+            .map_err(|error| error.to_string())?;
+        owner.sync_all().map_err(|error| error.to_string())?;
+        stage_file.sync_all().map_err(|error| error.to_string())?;
+        parent_file.sync_all().map_err(|error| error.to_string())?;
+        verify_owned_directory_fd(&stage_file, authority, false)
+            .map_err(|error| error.to_string())?;
+        identity_of_directory(&stage_file).map_err(|error| error.to_string())
     }
-    verify_owned_empty_directory(&stage, authority)?;
-    DirectoryIdentity::observe(&stage).map_err(|e| e.to_string())
-}
-
-fn verify_owned_empty_directory(
-    path: &Path,
-    authority: &ProjectCompositionAuthority,
-) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(path).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_dir() {
-        return Err("composition stage is not a real directory".into());
-    }
-    #[cfg(unix)]
+    #[cfg(not(unix))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("composition stage permissions are not private".into());
-        }
+        let _ = (parent_file, stage_name);
+        Err("directory-relative composition is unavailable".into())
     }
-    let marker_path = path.join(".phoenix-owner");
-    let marker_metadata = fs::symlink_metadata(&marker_path).map_err(|e| e.to_string())?;
-    if !marker_metadata.file_type().is_file() {
-        return Err("composition owner marker is not a regular file".into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        if marker_metadata.permissions().mode() & 0o077 != 0 {
-            return Err("composition owner marker permissions are not private".into());
-        }
-    }
-    let actual = fs::read_to_string(marker_path).map_err(|e| e.to_string())?;
-    if actual != marker(authority) {
-        return Err("composition owner marker does not match persisted authority".into());
-    }
-    let entries = fs::read_dir(path)
-        .map_err(|e| e.to_string())?
-        .collect::<std::io::Result<Vec<_>>>()
-        .map_err(|e| e.to_string())?;
-    if entries
-        .iter()
-        .any(|entry| entry.file_name() != ".phoenix-owner")
-    {
-        return Err("composition stage contains an unowned entry".into());
-    }
-    Ok(())
 }
 
 pub(super) fn install(
@@ -354,62 +409,62 @@ pub(super) fn install(
     authorize: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
     let (stage, leaf) = stage_path(authority, parent).map_err(|error| error.to_string())?;
-    let destination = parent.join(&leaf);
-    match fs::symlink_metadata(&destination) {
-        Ok(metadata) => {
-            if !metadata.file_type().is_dir()
-                || DirectoryIdentity::observe(&destination).map_err(|e| e.to_string())?
-                    != *persisted_stage_identity
-            {
-                return Err(
-                    "composition destination identity does not match the persisted stage claim"
-                        .into(),
-                );
-            }
-            verify_owned_empty_directory(&destination, authority)?;
-            // An installed destination and a stage cannot both be valid replay evidence.
-            match fs::symlink_metadata(&stage) {
-                Ok(_) => return Err("composition destination and stage both exist".into()),
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.to_string()),
-            }
-            authorize()?;
-            return Ok(());
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error.to_string()),
-    }
-    let metadata = fs::symlink_metadata(&stage).map_err(|e| e.to_string())?;
-    if !metadata.file_type().is_dir()
-        || DirectoryIdentity::observe(&stage).map_err(|e| e.to_string())?
-            != *persisted_stage_identity
-    {
-        return Err("composition stage identity does not match the persisted stage claim".into());
-    }
-    verify_owned_empty_directory(&stage, authority)?;
-
-    authorize()?;
     let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
     if identity_of_directory(&parent_file)? != authority.parent_identity {
         return Err("owned composition parent physical identity changed".into());
     }
-    let source = CString::new(
+    let source_name = CString::new(
         stage
             .file_name()
             .and_then(|s| s.to_str())
             .ok_or("invalid stage name")?,
     )
-    .map_err(|e| e.to_string())?;
-    let destination_name = CString::new(leaf.as_str()).map_err(|e| e.to_string())?;
-    let source_file = open_child_directory(&parent_file, &source)?;
-    if identity_of_directory(&source_file)? != *persisted_stage_identity {
-        return Err("composition stage identity changed before exclusive rename".into());
+    .map_err(|error| error.to_string())?;
+    let destination_name = CString::new(leaf.as_str()).map_err(|error| error.to_string())?;
+    if let Some(destination_file) =
+        open_optional_child(&parent_file, &destination_name).map_err(|error| error.to_string())?
+    {
+        if identity_of_directory(&destination_file)? != *persisted_stage_identity {
+            return Err(
+                "composition destination identity does not match the persisted stage claim".into(),
+            );
+        }
+        verify_owned_directory_fd(&destination_file, authority, false)
+            .map_err(|error| error.to_string())?;
+        if open_optional_child(&parent_file, &source_name)
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("composition destination and stage both exist".into());
+        }
+        authorize()?;
+        if parent_identity(parent).map_err(|error| error.to_string())? != authority.parent_identity
+        {
+            return Err("owned composition parent pathname was replaced before install".into());
+        }
+        return Ok(());
     }
-    // SAFETY: both descriptors are the verified parent directory; names contain no NUL.
+    let source_file = open_child_directory(&parent_file, &source_name)?;
+    if identity_of_directory(&source_file)? != *persisted_stage_identity {
+        return Err("composition stage identity changed before install".into());
+    }
+    verify_owned_directory_fd(&source_file, authority, false).map_err(|error| error.to_string())?;
+
+    authorize()?;
+    if parent_identity(parent).map_err(|error| error.to_string())? != authority.parent_identity {
+        return Err("owned composition parent pathname was replaced before install".into());
+    }
+    let source_after_authorization = open_child_directory(&parent_file, &source_name)?;
+    if identity_of_directory(&source_after_authorization)? != *persisted_stage_identity {
+        return Err("composition stage identity changed during install authorization".into());
+    }
+    verify_owned_directory_fd(&source_after_authorization, authority, false)
+        .map_err(|error| error.to_string())?;
+    // SAFETY: both descriptors are the retained verified parent directory; names contain no NUL.
     let result = unsafe {
         super::exclusive_rename::renameat_exclusive(
             parent_file.as_raw_fd(),
-            source.as_ptr(),
+            source_name.as_ptr(),
             parent_file.as_raw_fd(),
             destination_name.as_ptr(),
         )
@@ -418,11 +473,12 @@ pub(super) fn install(
         return Err(std::io::Error::last_os_error().to_string());
     }
     parent_file.sync_all().map_err(|e| e.to_string())?;
-    let moved = parent.join(leaf);
-    if DirectoryIdentity::observe(&moved).map_err(|e| e.to_string())? != *persisted_stage_identity {
+    let moved = open_child_directory(&parent_file, &destination_name)?;
+    if identity_of_directory(&moved)? != *persisted_stage_identity {
         return Err("composition destination identity changed after rename".into());
     }
-    verify_owned_empty_directory(&moved, authority)
+    verify_owned_directory_fd(&moved, authority, false).map_err(|error| error.to_string())?;
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -478,6 +534,10 @@ impl Drop for DirectoryStream {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(
+    clippy::too_many_lines,
+    reason = "Descriptor-relative validation keeps marker and directory ownership checks atomic"
+)]
 fn verify_owned_directory_fd(
     directory: &File,
     authority: &ProjectCompositionAuthority,
@@ -887,31 +947,67 @@ mod tests {
     fn workspace_lock_replaced_parent_and_symlink_are_conflicts() {
         use std::os::unix::fs::symlink;
 
-        let (temp, _) = setup();
+        let (temp, authority) = setup();
         let parent = temp.path().join("managed");
         fs::remove_dir(&parent).unwrap();
         fs::write(&parent, "replacement").unwrap();
         assert!(matches!(
-            acquire_workspace_lock_for_cleanup(&parent, Path::new("/workspace")),
+            acquire_workspace_lock_for_cleanup(&authority, &parent, Path::new("/workspace")),
             Err(CompositionCleanupError::Conflict(_))
         ));
 
         fs::remove_file(&parent).unwrap();
         fs::create_dir(&parent).unwrap();
+        let authority = ProjectCompositionAuthority {
+            parent_identity: parent_identity(&parent).unwrap(),
+            ..authority
+        };
         let destination = parent.join("workspace");
         let lock_path = workspace_lock_path(&parent, &destination);
         symlink(temp.path().join("external-lock"), &lock_path).unwrap();
         assert!(matches!(
-            acquire_workspace_lock_for_cleanup(&parent, &destination),
+            acquire_workspace_lock_for_cleanup(&authority, &parent, &destination),
             Err(CompositionCleanupError::Conflict(_))
         ));
 
         fs::remove_file(&lock_path).unwrap();
         fs::create_dir(&lock_path).unwrap();
         assert!(matches!(
-            acquire_workspace_lock_for_cleanup(&parent, &destination),
+            acquire_workspace_lock_for_cleanup(&authority, &parent, &destination),
             Err(CompositionCleanupError::Conflict(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_lock_does_not_touch_replacement_directory_or_symlink_target() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let destination = PathBuf::from(&authority.workspace_path);
+        let lock_path = workspace_lock_path(&parent, &destination);
+        let original = temp.path().join("original-managed");
+        fs::rename(&parent, &original).unwrap();
+        fs::create_dir(&parent).unwrap();
+        assert!(matches!(
+            acquire_workspace_lock_for_cleanup(&authority, &parent, &destination),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        assert!(!lock_path.exists());
+
+        fs::remove_dir(&parent).unwrap();
+        let target = temp.path().join("external-target");
+        fs::create_dir(&target).unwrap();
+        let external_lock = target.join(lock_path.file_name().unwrap());
+        fs::write(&external_lock, b"preserve me").unwrap();
+        symlink(&target, &parent).unwrap();
+        assert!(matches!(
+            acquire_workspace_lock_for_cleanup(&authority, &parent, &destination),
+            Err(CompositionCleanupError::Conflict(_) | CompositionCleanupError::Retryable(_))
+        ));
+        assert_eq!(fs::read(&external_lock).unwrap(), b"preserve me");
+        assert_eq!(fs::read_dir(&target).unwrap().count(), 1);
     }
 
     #[test]
@@ -1079,6 +1175,29 @@ mod tests {
             .join(".product-workspace.stage-owner-token")
             .is_dir());
         assert_eq!(fs::read_dir(&parent).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn stage_replaced_during_authorization_is_not_installed() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let stage_identity = prepare_stage(&authority, &parent).unwrap();
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        let displaced_stage = parent.join("displaced-stage");
+        let result = install(&authority, &parent, &stage_identity, || {
+            fs::rename(&stage, &displaced_stage).map_err(|error| error.to_string())?;
+            fs::create_dir(&stage).map_err(|error| error.to_string())?;
+            fs::write(stage.join("valuable"), "preserve occupant")
+                .map_err(|error| error.to_string())?;
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(
+            fs::read_to_string(stage.join("valuable")).unwrap(),
+            "preserve occupant"
+        );
+        assert!(displaced_stage.join(".phoenix-owner").is_file());
+        assert!(!Path::new(&authority.workspace_path).exists());
     }
 
     #[test]

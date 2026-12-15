@@ -224,6 +224,47 @@ impl Database {
         Ok(result.rows_affected() == 1)
     }
 
+    pub async fn claimed_project_composition_authority(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+    ) -> DbResult<Option<ProjectCompositionAuthority>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let row = sqlx::query(
+            "SELECT product_conversation_id, workspace_path, plan_fingerprint, ownership_token,
+                    parent_device, parent_file, parent_birth
+             FROM project_workspace_composition_authorities WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let authority = if let Some(row) = row {
+            Some(ProjectCompositionAuthority {
+                request_id: request_id.to_owned(),
+                product_conversation_id: ProductConversationId::parse(
+                    row.try_get::<String, _>("product_conversation_id")?,
+                )
+                .map_err(|error| invalid(&error.to_string()))?,
+                workspace_path: row.try_get("workspace_path")?,
+                plan_fingerprint: row.try_get("plan_fingerprint")?,
+                ownership_token: row.try_get("ownership_token")?,
+                parent_identity: crate::project_root_capture::DirectoryIdentity {
+                    device: row.try_get("parent_device")?,
+                    file: row.try_get("parent_file")?,
+                    birth: row.try_get("parent_birth")?,
+                },
+            })
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(authority)
+    }
+
     /// Persist an exact plan-bound filesystem capability before materializing composition.
     pub async fn establish_project_composition_authority(
         &self,
