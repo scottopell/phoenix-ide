@@ -1,4 +1,5 @@
 use super::*;
+use sha2::Digest as _;
 use std::collections::HashSet;
 use std::path::{Component, Path, PathBuf};
 
@@ -41,7 +42,322 @@ pub struct ProposedProjectRootPaths {
     pub managed_checkout_path: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCompositionAuthority {
+    pub request_id: String,
+    pub product_conversation_id: ProductConversationId,
+    pub workspace_path: String,
+    pub plan_fingerprint: String,
+    pub ownership_token: String,
+    pub parent_identity: crate::project_root_capture::DirectoryIdentity,
+}
+
 impl Database {
+    /// Persist an exact plan-bound filesystem capability before materializing composition.
+    pub async fn establish_project_composition_authority(
+        &self,
+        request_id: &str,
+        product_conversation_id: &ProductConversationId,
+        claim: &ProductCreationClaim,
+        supplied_plan: &ProjectWorkspacePlan,
+        ownership_token: &str,
+        parent_identity: &crate::project_root_capture::DirectoryIdentity,
+    ) -> DbResult<ProjectCompositionAuthority> {
+        if ownership_token.trim().is_empty() || supplied_plan.roots.len() < 2 {
+            return Err(invalid("invalid Project composition authority input"));
+        }
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let capture = Self::accepted_project_workspace_on(&mut tx, request_id)
+            .await?
+            .ok_or_else(|| invalid("request has no accepted Project workspace"))?;
+        let plan = Self::project_workspace_plan_on(&mut tx, request_id, &capture)
+            .await?
+            .ok_or_else(|| invalid("request has no persisted Project plan"))?;
+        if plan != *supplied_plan || plan.owned_workspace_path.is_none() {
+            return Err(invalid("Project composition plan changed before staging"));
+        }
+        let product: String = sqlx::query_scalar(
+            "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if product != product_conversation_id.as_str() {
+            return Err(invalid("Project composition product identity changed"));
+        }
+        let encoded = serde_json::to_vec(&plan).map_err(|error| serialization(&error))?;
+        let fingerprint = sha2::Sha256::digest(encoded).iter().fold(
+            String::with_capacity(64),
+            |mut output, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(output, "{byte:02x}");
+                output
+            },
+        );
+        let workspace_path = plan
+            .owned_workspace_path
+            .as_deref()
+            .ok_or_else(|| invalid("Project composition plan has no owned workspace path"))?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO project_workspace_composition_authorities
+             (request_id, product_conversation_id, workspace_path, plan_fingerprint,
+              ownership_token, parent_device, parent_file, parent_birth)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )
+        .bind(request_id)
+        .bind(product_conversation_id.as_str())
+        .bind(workspace_path)
+        .bind(&fingerprint)
+        .bind(ownership_token)
+        .bind(&parent_identity.device)
+        .bind(&parent_identity.file)
+        .bind(&parent_identity.birth)
+        .execute(&mut *tx)
+        .await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let row = sqlx::query(
+            "SELECT product_conversation_id, workspace_path, plan_fingerprint, ownership_token,
+                    parent_device, parent_file, parent_birth
+             FROM project_workspace_composition_authorities WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let authority = ProjectCompositionAuthority {
+            request_id: request_id.to_owned(),
+            product_conversation_id: ProductConversationId::parse(
+                row.try_get::<String, _>("product_conversation_id")?,
+            )
+            .map_err(|error| invalid(&error.to_string()))?,
+            workspace_path: row.try_get("workspace_path")?,
+            plan_fingerprint: row.try_get("plan_fingerprint")?,
+            ownership_token: row.try_get("ownership_token")?,
+            parent_identity: crate::project_root_capture::DirectoryIdentity {
+                device: row.try_get("parent_device")?,
+                file: row.try_get("parent_file")?,
+                birth: row.try_get("parent_birth")?,
+            },
+        };
+        if &authority.product_conversation_id != product_conversation_id
+            || authority.workspace_path != workspace_path
+            || authority.plan_fingerprint != fingerprint
+            || authority.parent_identity != *parent_identity
+        {
+            return Err(invalid(
+                "persisted Project composition authority does not match",
+            ));
+        }
+        tx.commit().await?;
+        Ok(authority)
+    }
+
+    pub async fn project_composition_stage_identity(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        authority: &ProjectCompositionAuthority,
+    ) -> DbResult<Option<crate::project_root_capture::DirectoryIdentity>> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let row = sqlx::query(
+            "SELECT s.stage_device, s.stage_file, s.stage_birth
+             FROM project_workspace_composition_stage_claims s
+             JOIN project_workspace_composition_authorities a USING (request_id)
+             WHERE s.request_id = ?1 AND a.product_conversation_id = ?2
+               AND a.workspace_path = ?3 AND a.plan_fingerprint = ?4
+               AND a.ownership_token = ?5 AND a.parent_device = ?6
+               AND a.parent_file = ?7 AND a.parent_birth = ?8",
+        )
+        .bind(request_id)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .fetch_optional(&mut *tx)
+        .await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let identity = if let Some(row) = row {
+            Some(crate::project_root_capture::DirectoryIdentity {
+                device: row.try_get("stage_device")?,
+                file: row.try_get("stage_file")?,
+                birth: row.try_get("stage_birth")?,
+            })
+        } else {
+            None
+        };
+        tx.commit().await?;
+        Ok(identity)
+    }
+
+    pub async fn claim_project_composition_stage(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        authority: &ProjectCompositionAuthority,
+        stage_identity: &crate::project_root_capture::DirectoryIdentity,
+    ) -> DbResult<crate::project_root_capture::DirectoryIdentity> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let authority_matches: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM project_workspace_composition_authorities
+             WHERE request_id = ?1 AND product_conversation_id = ?2 AND workspace_path = ?3
+               AND plan_fingerprint = ?4 AND ownership_token = ?5
+               AND parent_device = ?6 AND parent_file = ?7 AND parent_birth = ?8)",
+        )
+        .bind(request_id)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !authority_matches {
+            return Err(invalid(
+                "Project composition authority changed before stage claim",
+            ));
+        }
+        sqlx::query(
+            "INSERT OR IGNORE INTO project_workspace_composition_stage_claims
+             (request_id, stage_device, stage_file, stage_birth) VALUES (?1, ?2, ?3, ?4)",
+        )
+        .bind(request_id)
+        .bind(&stage_identity.device)
+        .bind(&stage_identity.file)
+        .bind(&stage_identity.birth)
+        .execute(&mut *tx)
+        .await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let row = sqlx::query(
+            "SELECT stage_device, stage_file, stage_birth
+             FROM project_workspace_composition_stage_claims WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let persisted = crate::project_root_capture::DirectoryIdentity {
+            device: row.try_get("stage_device")?,
+            file: row.try_get("stage_file")?,
+            birth: row.try_get("stage_birth")?,
+        };
+        if persisted != *stage_identity {
+            return Err(invalid(
+                "persisted Project composition stage identity does not match",
+            ));
+        }
+        tx.commit().await?;
+        Ok(persisted)
+    }
+
+    /// Authorize installation at the live-claim linearization point for the exact staged path.
+    pub async fn authorize_project_composition_install(
+        &self,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        authority: &ProjectCompositionAuthority,
+        stage_identity: &crate::project_root_capture::DirectoryIdentity,
+    ) -> DbResult<()> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        let capture = Self::accepted_project_workspace_on(&mut tx, request_id)
+            .await?
+            .ok_or_else(|| invalid("request has no accepted Project workspace"))?;
+        let plan = Self::project_workspace_plan_on(&mut tx, request_id, &capture)
+            .await?
+            .ok_or_else(|| invalid("request has no persisted Project plan"))?;
+        let encoded = serde_json::to_vec(&plan).map_err(|error| serialization(&error))?;
+        let fingerprint = sha2::Sha256::digest(encoded).iter().fold(
+            String::with_capacity(64),
+            |mut output, byte| {
+                use std::fmt::Write as _;
+                let _ = write!(output, "{byte:02x}");
+                output
+            },
+        );
+        let product_id: String = sqlx::query_scalar(
+            "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
+        )
+        .bind(request_id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if authority.request_id != request_id
+            || product_id != authority.product_conversation_id.as_str()
+            || plan.owned_workspace_path.as_deref() != Some(authority.workspace_path.as_str())
+            || fingerprint != authority.plan_fingerprint
+        {
+            return Err(invalid(
+                "Project composition plan changed before install authorization",
+            ));
+        }
+        let changed = sqlx::query(
+            "UPDATE project_workspace_composition_stage_claims
+             SET install_authorized = 1
+             WHERE request_id = ?1 AND stage_device = ?2 AND stage_file = ?3 AND stage_birth = ?4
+               AND EXISTS (SELECT 1 FROM project_workspace_composition_authorities a
+                 WHERE a.request_id = ?1 AND a.product_conversation_id = ?5
+                   AND a.workspace_path = ?6 AND a.plan_fingerprint = ?7
+                   AND a.ownership_token = ?8 AND a.parent_device = ?9
+                   AND a.parent_file = ?10 AND a.parent_birth = ?11)",
+        )
+        .bind(request_id)
+        .bind(&stage_identity.device)
+        .bind(&stage_identity.file)
+        .bind(&stage_identity.birth)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .execute(&mut *tx)
+        .await?;
+        let authorized: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM project_workspace_composition_stage_claims s
+             JOIN project_workspace_composition_authorities a USING (request_id)
+             WHERE s.request_id = ?1 AND s.stage_device = ?2 AND s.stage_file = ?3
+               AND s.stage_birth = ?4 AND s.install_authorized = 1
+               AND a.product_conversation_id = ?5 AND a.workspace_path = ?6
+               AND a.plan_fingerprint = ?7 AND a.ownership_token = ?8
+               AND a.parent_device = ?9 AND a.parent_file = ?10 AND a.parent_birth = ?11)",
+        )
+        .bind(request_id)
+        .bind(&stage_identity.device)
+        .bind(&stage_identity.file)
+        .bind(&stage_identity.birth)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .fetch_one(&mut *tx)
+        .await?;
+        if !authorized || changed.rows_affected() > 1 {
+            return Err(invalid(
+                "Project composition install authorization did not match",
+            ));
+        }
+        self.require_project_creation_claim_on(&mut tx, request_id, claim)
+            .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
     /// Load or establish the complete path plan in one live-claim-fenced transaction.
     /// `propose` is synchronous and must only calculate paths (no I/O or effects). It is never
     /// called on replay. Its second argument is the existing reservation destination by ordinal.
