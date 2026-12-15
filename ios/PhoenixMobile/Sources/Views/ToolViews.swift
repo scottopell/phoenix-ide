@@ -25,6 +25,10 @@ enum ToolRenderer: Equatable, CaseIterable {
     case patch
     case presentSvg
     case readFile
+    case askUserQuestion
+    case postUserQuestion
+    case answerConversationQuestion
+    case questionTool
     case browser
     case browserProfile
     case search
@@ -48,9 +52,9 @@ enum ToolRenderer: Equatable, CaseIterable {
     /// Each tool the server installs, one line per tool, sorted by name. A tool not
     /// listed (an MCP tool, or one newer than this app) is drawn as `.generic`.
     static let table: KeyValuePairs<String, ToolRenderer> = [
-        "answer_conversation_question": .plain,
+        "answer_conversation_question": .answerConversationQuestion,
         "apply_goal": .plain,
-        "ask_user_question": .plain,
+        "ask_user_question": .askUserQuestion,
         "bash": .bash,
         "browser_clear_console_logs": .browser,
         "browser_click": .browser,
@@ -72,10 +76,10 @@ enum ToolRenderer: Equatable, CaseIterable {
         "external_skill": .skill,
         "inspect_task_proposal": .plain,
         "keyword_search": .keywordSearch,
-        "list_user_questions": .plain,
+        "list_user_questions": .questionTool,
         "list_watched_conversations": .coordinator,
         "patch": .patch,
-        "post_user_question": .plain,
+        "post_user_question": .postUserQuestion,
         "prepare_goal": .coordinator,
         "present_svg": .presentSvg,
         "previous_transcripts": .coordinator,
@@ -111,7 +115,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "tracking": .coordinator,
         "unwatch_conversation": .coordinator,
         "watch_conversation": .coordinator,
-        "withdraw_user_question": .plain,
+        "withdraw_user_question": .questionTool,
         "work_scope_load": .coordinator,
     ]
 
@@ -134,6 +138,8 @@ enum ToolRenderer: Equatable, CaseIterable {
 /// Dispatch for one tool_use block inside an agent message.
 struct ToolUseBlockView: View {
     let block: JSONValue
+    /// The message the call is in; nil where it is drawn apart from its transcript.
+    var messageID: String?
 
     static func drawing(_ block: JSONValue) -> ToolDrawing<ToolCallCard> {
         switch ToolCallCard(block) {
@@ -149,7 +155,7 @@ struct ToolUseBlockView: View {
             GenericToolUseCard(block: block, unknown: ToolIdentity.unknown(block["name"]?.stringValue))
                 .rowScope("use:\(block["id"]?.stringValue ?? "")")
         case .own(let card, let raw):
-            ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block) }
+            ToolRawMenu(raw: raw) { NativeToolCall(card: card, block: block, messageID: messageID) }
                 .rowScope("use:\(block["id"]?.stringValue ?? "")")
         }
     }
@@ -165,6 +171,8 @@ enum ToolCallCard {
     case submit(toolName: String)
     case tmux
     case tmuxRun
+    case question(posted: Bool)
+    case answerQuestion
     case browser
     case search(SearchTool)
     case coordinator
@@ -183,11 +191,14 @@ enum ToolCallCard {
         case .submit: self = .submit(toolName: name ?? "")
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
+        case .askUserQuestion: self = .question(posted: false)
+        case .postUserQuestion: self = .question(posted: true)
+        case .answerConversationQuestion: self = .answerQuestion
+        case .images, .presentSvg, .readFile, .terminalCommands, .questionTool, .plain, .generic: self = .generic
+        case .coordinator: self = .coordinator
         case .browser, .browserProfile: self = .browser
         case .search, .keywordSearch, .toolSearch:
             self = ToolRenderer(toolName: name).searchTool.map(ToolCallCard.search) ?? .generic
-        case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
-        case .coordinator: self = .coordinator
         case .proposeTask: self = .proposeTask
         case .skill: self = .skill
         }
@@ -198,6 +209,7 @@ enum ToolCallCard {
 private struct NativeToolCall: View {
     let card: ToolCallCard
     let block: JSONValue
+    let messageID: String?
 
     var body: some View {
         switch card {
@@ -209,6 +221,8 @@ private struct NativeToolCall: View {
         case .submit(let toolName): SubmitUseCard(toolName: toolName, block: block)
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
+        case .question(let posted): QuestionUseCard(block: block, messageID: messageID, posted: posted)
+        case .answerQuestion: AnswerQuestionUseCard(block: block)
         case .browser: BrowserUseCard(block: block)
         case .search(let tool): SearchUseCard(tool: tool, block: block)
         case .coordinator: CoordinatorUseCard(block: block)
@@ -266,6 +280,7 @@ enum ToolResultCard {
     case tmuxRun(TmuxRunResult)
     case terminalError(TerminalError)
     case terminalCommands([TerminalCommandRecord])
+    case questionTool(QuestionToolResult)
     case browser(String)
     case profile(ProfileSummary)
     case search(SearchResult)
@@ -335,6 +350,13 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
+        case .postUserQuestion, .answerConversationQuestion, .questionTool:
+            // A refusal, and output not shaped as the tool's, is shown as it is.
+            if !isError, let name = toolUse?.name, let result = QuestionToolResult(toolName: name, text: text) {
+                self = .questionTool(result)
+            } else {
+                self = .generic
+            }
         case .search, .keywordSearch, .toolSearch:
             // A failed search, and output not shaped as the tool's, is shown as it is.
             if !isError, let tool = renderer.searchTool, let result = SearchResult(tool, text: text) {
@@ -371,7 +393,7 @@ enum ToolResultCard {
         case .coordinator:
             // A refusal is shown as it is; an empty result has nothing to collapse.
             self = !isError && !text.isEmpty ? .coordinator(text) : .generic
-        case .plain, .generic:
+        case .askUserQuestion, .plain, .generic:
             self = .generic
         }
     }
@@ -393,6 +415,7 @@ private struct NativeToolResult: View {
         case .tmuxRun(let result): TmuxRunResultCard(result: result)
         case .terminalError(let error): TerminalErrorCard(error: error)
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
+        case .questionTool(let result): QuestionToolResultCard(result: result)
         case .browser(let text): BrowserResultCard(text: text)
         case .profile(let summary): ProfileResultCard(summary: summary)
         case .search(let result): SearchResultCard(result: result)

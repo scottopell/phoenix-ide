@@ -749,6 +749,10 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
 
     // nil is a cached pre-provenance message, never evidence of a user API send.
     var origin: InputOrigin? = nil
+    /// The blocking question this message answered or dismissed (REQ-AUQ-014).
+    // owned: messages cached before the app read it have none; their asks show as waiting
+    // until the transcript is fetched again.
+    var question_resolution: QuestionResolution? = nil
 
     var id: String { message_id }
     var inputOrigin: InputOrigin { origin ?? .unknownHistorical }
@@ -756,6 +760,44 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
     var createdAtDate: Date? {
         created_at.flatMap { ServerTimestamp.parse($0) }
     }
+}
+
+struct QuestionResolution: Codable, Equatable, Sendable {
+    enum Outcome: Codable, Equatable, Sendable {
+        case answered
+        case dismissed
+        /// An outcome this app does not know: the ask is then not taken as settled, and
+        /// the value is kept as the server sent it, so a cached message writes it back.
+        case unknown(String)
+
+        init(rawValue: String) {
+            switch rawValue {
+            case "answered": self = .answered
+            case "dismissed": self = .dismissed
+            default: self = .unknown(rawValue)
+            }
+        }
+
+        var rawValue: String {
+            switch self {
+            case .answered: "answered"
+            case .dismissed: "dismissed"
+            case .unknown(let raw): raw
+            }
+        }
+
+        init(from decoder: Decoder) throws {
+            self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
+    }
+
+    var ask_message_id: String
+    var outcome: Outcome
 }
 
 struct ImagePayload: Codable, Equatable, Sendable {
