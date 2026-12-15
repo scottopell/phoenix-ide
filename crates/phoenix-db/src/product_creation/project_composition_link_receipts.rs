@@ -34,10 +34,12 @@ pub struct ProjectCompositionLinkReceiptBatch {
 }
 
 impl ProjectCompositionLinkReceiptBatch {
+    #[must_use]
     pub fn receipts(&self) -> &[ProjectCompositionLinkReceipt] {
         &self.receipts
     }
 
+    #[must_use]
     pub fn is_complete(&self) -> bool {
         self.complete
     }
@@ -52,6 +54,7 @@ impl ProjectCompositionLinkReceiptBatch {
 
 impl Database {
     /// Atomically consume one exact pre-I/O permit and persist its observed link receipt.
+    #[allow(clippy::too_many_lines, reason = "Receipt recording validates and commits one atomic persistence protocol")]
     pub async fn record_project_composition_link_receipt(
         &self,
         request_id: &str,
@@ -207,6 +210,8 @@ impl Database {
 
     /// Admit creation of the next link only while the exact stage remains pre-install.
     /// Unlike receipt reads, this rejects authorized or cleanup-marked stages.
+    #[allow(clippy::too_many_arguments, reason = "The atomic admission check binds every distinct authority and path input")]
+    #[allow(clippy::too_many_lines, reason = "Admission keeps the pre-I/O transaction and its validation together")]
     pub async fn admit_project_composition_link_creation(
         &self,
         request_id: &str,
@@ -391,6 +396,7 @@ impl Database {
 
     /// Read the persisted receipt prefix for the exact plan and stage.
     /// An incomplete prefix is useful for replaying only the entries not yet receipted.
+    #[allow(clippy::too_many_lines, reason = "Receipt reads verify plan, stage, and receipt prefix in one transaction")]
     pub async fn project_composition_link_receipts(
         &self,
         request_id: &str,
@@ -729,6 +735,7 @@ mod tests {
         }
     }
 
+    #[allow(clippy::too_many_lines, reason = "The shared fixture establishes a complete accepted composition state")]
     async fn composition_fixture(
         db: &Database,
         request: &str,
@@ -1010,7 +1017,7 @@ mod tests {
                     &authority,
                     &stage,
                     &prefix,
-                    receipt.ordinal as usize,
+                    usize::try_from(receipt.ordinal).expect("test receipt ordinal is nonnegative"),
                     &receipt.entry_path,
                     &receipt.target_path,
                 )

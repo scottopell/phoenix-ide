@@ -10403,6 +10403,7 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines, reason = "This regression test exercises admission, cancellation, and cleanup fencing end to end")]
     async fn project_composition_cleanup_refuses_stage_with_unreceipted_admission() {
         use crate::project_root_capture::DirectoryIdentity;
         use crate::ProjectRootKind::{Directory, GitCheckout};
@@ -10519,11 +10520,11 @@ mod product_creation_tests {
             .unwrap());
         assert!(matches!(
             db.project_composition_cleanup_state(&cleanup).await.unwrap(),
-            crate::ProjectCompositionCleanupLookup::Authority(state)
-                if state.authority == authority
-                    && state.stage_identity.as_ref() == Some(&stage)
-                    && !state.cleanup_intent
-                    && !state.cleanup_completed
+            crate::ProjectCompositionCleanupLookup::Authority(cleanup_state)
+                if cleanup_state.authority == authority
+                    && cleanup_state.stage_identity.as_ref() == Some(&stage)
+                    && !cleanup_state.cleanup_intent
+                    && !cleanup_state.cleanup_completed
         ));
         let persisted: (String, String, String, i64, i64) = sqlx::query_as(
             "SELECT stage_device, stage_file, stage_birth, cleanup_intent, cleanup_completed

@@ -1021,10 +1021,8 @@ fn validate_plan<'a>(
         if let (Some(path), Some(checkout)) = (&root.managed_checkout_path, checkout) {
             validate_owned_path(checkout, capture)?;
             if checkouts.iter().any(|prior| overlaps(prior, checkout))
-                || (composed && checkout == exposure)
-                || (composed
-                    && workspace.is_some_and(|workspace| overlaps(workspace, checkout))
-                    && checkout != exposure)
+                || composed && checkout == exposure
+                || composed && workspace.is_some_and(|workspace| overlaps(workspace, checkout))
             {
                 return Err(invalid("overlapping Project checkout destinations"));
             }
