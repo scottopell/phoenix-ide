@@ -11,7 +11,7 @@ const LISTENING: &str = "server listening";
 const BOOTSTRAP_WARNING: &str = "Project composition parent bootstrap unavailable";
 
 struct IsolatedHome {
-    _temp: tempfile::TempDir,
+    temp: tempfile::TempDir,
     home: PathBuf,
     data: PathBuf,
     state: PathBuf,
@@ -41,7 +41,7 @@ impl IsolatedHome {
             logs: root.join("phoenix.log"),
             // Let the OS assign the port; the listening log reports the bound port.
             port: 0,
-            _temp: temp,
+            temp: temp,
             home,
             data,
             state,
@@ -222,14 +222,14 @@ async fn production_startup_continues_when_unreserved_composition_parent_exists(
         "production database was not isolated at {}",
         home.db.display()
     );
-    assert_below(&home.db, home._temp.path());
-    assert_below(&home.data, home._temp.path());
-    assert_below(&home.logs, home._temp.path());
-    assert_below(&home.phoenix_tmp, home._temp.path());
-    assert_below(&home.system_tmp, home._temp.path());
+    assert_below(&home.db, home.temp.path());
+    assert_below(&home.data, home.temp.path());
+    assert_below(&home.logs, home.temp.path());
+    assert_below(&home.phoenix_tmp, home.temp.path());
+    assert_below(&home.system_tmp, home.temp.path());
     assert!(home.logs.is_file(), "production log was not isolated");
     let marker = home.data.join("run-marker.json");
-    assert_below(&marker, home._temp.path());
+    assert_below(&marker, home.temp.path());
     assert!(
         marker.is_file(),
         "startup run marker was not isolated under data_dir"
