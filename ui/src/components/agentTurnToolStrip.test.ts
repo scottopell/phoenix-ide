@@ -2,6 +2,7 @@ import { bashLaunchOutcomes, bashLaunchReleaseUnknown } from '../testFixtures/ba
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../api';
 import { deriveToolStripItems } from './agentTurnToolStrip';
+import { groupTrackingLookups } from './trackingToolSummary';
 import {
   agentWith, coverage as coveragePayload, ITEM_ID, readDetail, receipt, resultMessage, REVISION_CONFLICT, trackingInput,
 } from '../testFixtures/trackingTool';
@@ -287,6 +288,26 @@ describe('Coordinator conversation-management compact summaries', () => {
 
 describe('deriveToolStripItems — tracking', () => {
   const useBlock = (id: string, request: Record<string, unknown>) => ({ type: 'tool_use', id, name: 'tracking', input: trackingInput(request) });
+
+  it('keeps a queued remote send separate between tracking lookups in the same turn', () => {
+    const send = coordinatorManagementCalls.sendRemoteQueued;
+    const msg = agentMessage([
+      useBlock('read', { op: 'read', id: ITEM_ID }),
+      useBlock('coverage', { op: 'coverage' }),
+      { type: 'tool_use', id: send.id, name: send.name, input: send.input },
+      useBlock('again', { op: 'read', id: ITEM_ID }),
+    ]);
+    const items = deriveToolStripItems(msg, new Map([
+      ['read', resultMessage('read', readDetail())],
+      ['coverage', resultMessage('coverage', coveragePayload())],
+      [send.id, toolResult(send.id, { content: send.result })],
+      ['again', resultMessage('again', readDetail())],
+    ]));
+    const entries = groupTrackingLookups(items, (item) => item.toolId);
+    expect(entries.map((entry) => entry.kind)).toEqual(['group', 'item', 'item']);
+    expect(items[2]?.resultSummary).toMatch(/^Queued → conversation 7c1d0e52 · on staging-box/);
+    expect(items[3]?.inputSummary).toContain('Ship the tracking card');
+  });
 
   it('summarizes in plain language with result-derived titles and no bare uuid', () => {
     const msg = agentWith('m-track', [
