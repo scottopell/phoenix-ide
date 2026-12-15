@@ -328,7 +328,142 @@ async fn seed_project_jobs(home: &IsolatedHome) {
         .await
         .unwrap();
     }
+}
+
+async fn seed_legacy_shared_project(home: &IsolatedHome) {
+    use phoenix_db::{
+        Database, ProductCreationIntent, ProductCreationOrigin, ProductCreationWorkspace,
+        ProjectBlueprintRoot, ProjectCreationCapture, ProjectRootKind,
+    };
+
+    let db = Database::open_migrated_for_test(home.db.to_str().unwrap())
+        .await
+        .unwrap();
+    let roots = ["legacy-left", "legacy-right"].map(|name| {
+        let path = home.temp.path().join(name);
+        std::fs::create_dir(&path).unwrap();
+        ProjectBlueprintRoot {
+            kind: ProjectRootKind::Directory,
+            location: path.to_string_lossy().into_owned(),
+        }
+    });
+    db.put_project_blueprint("startup-legacy", "Legacy shared fixture", &roots)
+        .await
+        .unwrap();
+    let capture = phoenix_db::project_root_capture::RootCapture::new(
+        &roots
+            .iter()
+            .map(|root| std::path::PathBuf::from(&root.location))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let accepted =
+        ProjectCreationCapture::from_validated_roots("startup-legacy".into(), &capture).unwrap();
+    db.accept_project_product_creation("startup-legacy-request", &accepted, |_| {
+        Ok(ProductCreationIntent {
+            access_plan: None,
+            origin: ProductCreationOrigin::UserApi,
+            cwd: home.temp.path().to_string_lossy().into_owned(),
+            objective: "Inspect the accepted shared project roots".into(),
+            model: Some("gpt-5".into()),
+            effort: None,
+            workspace: ProductCreationWorkspace::default(),
+            llm_language: phoenix_core::llm_language::LlmLanguage::PhoenixNative,
+            images: vec![],
+        })
+    })
+    .await
+    .unwrap();
     db.pool().close().await;
+}
+
+async fn seed_legacy_composition_authority(home: &IsolatedHome) {
+    use phoenix_db::Database;
+
+    let db = Database::open_migrated_for_test(home.db.to_str().unwrap())
+        .await
+        .unwrap();
+    let seeded = db
+        .claim_product_creation(
+            "startup-legacy-request",
+            "legacy-plan-seeder",
+            "legacy-plan-seeder-token",
+            phoenix_time::utc_now(),
+            chrono::Duration::seconds(60),
+        )
+        .await
+        .unwrap()
+        .expect("accepted shared-root request can be claimed for validated fixture setup");
+    let workspace = db
+        .claimed_project_workspace(&seeded.job.request_id, &seeded.claim)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(workspace.roots.len(), 2);
+    assert!(workspace
+        .roots
+        .iter()
+        .all(|root| matches!(root, phoenix_db::ProjectRootIntent::SharedDirectory { .. })));
+    let legacy_parent = home.home.join("owned-project-workspaces");
+    std::fs::create_dir(&legacy_parent).unwrap();
+    let composed_path =
+        legacy_parent.join(format!("{}-workspace", seeded.job.product_conversation_id));
+    let plan = db
+        .load_or_create_project_workspace_plan(
+            &seeded.job.request_id,
+            &seeded.claim,
+            |capture, reserved| {
+                assert_eq!(capture, &workspace);
+                assert!(reserved.iter().all(Option::is_none));
+                assert!(capture.roots.iter().all(|root| matches!(
+                    root,
+                    phoenix_db::ProjectRootIntent::SharedDirectory { .. }
+                )));
+                Ok(phoenix_db::ProposedProjectWorkspacePaths {
+                    composed_workspace_path: Some(composed_path.to_string_lossy().into_owned()),
+                    roots: capture
+                        .roots
+                        .iter()
+                        .enumerate()
+                        .map(|(ordinal, _root)| {
+                            Ok(phoenix_db::ProposedProjectRootPaths {
+                                ordinal: ordinal as i64,
+                                exposure_path: Some(
+                                    composed_path
+                                        .join(format!("root-{ordinal}"))
+                                        .to_string_lossy()
+                                        .into_owned(),
+                                ),
+                                managed_checkout_path: None,
+                            })
+                        })
+                        .collect::<Result<Vec<_>, phoenix_db::DbError>>()?,
+                })
+            },
+        )
+        .await
+        .unwrap();
+    let parent_identity =
+        phoenix_db::project_root_capture::DirectoryIdentity::observe(&legacy_parent).unwrap();
+    db.establish_project_composition_authority(
+        &seeded.job.request_id,
+        &seeded.job.product_conversation_id,
+        &seeded.claim,
+        &plan,
+        "startup-legacy-composition-authority",
+        &parent_identity,
+    )
+    .await
+    .unwrap();
+    db.pool().close().await;
+    timeout(Duration::from_secs(75), async {
+        while phoenix_time::utc_now() <= seeded.claim.lease_until {
+            // test-timing-allow: observe the persisted claim expiry before startup takeover
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("seeder claim lease did not expire within its bounded wait");
 }
 
 async fn wait_for_job(
@@ -470,6 +605,101 @@ async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
     assert!(
         !Path::new(&planned_checkout).exists(),
         "managed checkout was materialized: {planned_checkout}"
+    );
+    pool.close().await;
+    let _ = server.stop();
+}
+
+#[tokio::test]
+async fn production_startup_replays_persisted_legacy_composition_authority() {
+    let home = IsolatedHome::new();
+    let refused_parent = home.home.join("owned-project-workspaces-v2");
+    std::fs::create_dir(&refused_parent).unwrap();
+    std::fs::write(refused_parent.join("unowned.txt"), "preserve").unwrap();
+    seed_project_jobs(&home).await;
+    seed_legacy_shared_project(&home).await;
+    seed_legacy_composition_authority(&home).await;
+
+    let mut server = home.production_server();
+    server.wait_for(BOOTSTRAP_WARNING);
+    server.wait_for(LISTENING);
+    let (_, single_error) = wait_for_job(
+        &home,
+        &mut server,
+        "startup-single-request",
+        "publication is blocked",
+    )
+    .await;
+    assert!(
+        single_error.contains("publication is blocked"),
+        "{single_error}"
+    );
+    let (mixed_status, mixed_error) = wait_for_job(
+        &home,
+        &mut server,
+        "startup-legacy-request",
+        "publication is blocked",
+    )
+    .await;
+    assert_eq!(mixed_status, "cleanup_ambiguous");
+    assert!(
+        mixed_error.contains("publication is blocked"),
+        "{mixed_error}"
+    );
+
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", home.db.display()))
+        .await
+        .unwrap();
+    let legacy_workspace: String = sqlx::query_scalar(
+        "SELECT workspace_path FROM project_workspace_composition_authorities WHERE request_id = 'startup-legacy-request'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        Path::new(&legacy_workspace).parent(),
+        Some(home.home.join("owned-project-workspaces").as_path()),
+        "startup must route the accepted project through its persisted legacy parent"
+    );
+    assert!(
+        Path::new(&legacy_workspace).is_dir(),
+        "startup worker must install/replay the legacy composed workspace"
+    );
+    for ordinal in 0..2 {
+        let root_link = Path::new(&legacy_workspace).join(format!("root-{ordinal}"));
+        assert!(
+            matches!(
+                std::fs::symlink_metadata(&root_link),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound
+            ),
+            "the publication slice must not create composed root links: {}",
+            root_link.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read(refused_parent.join("unowned.txt")).unwrap(),
+        b"preserve",
+        "refused v2 bootstrap must leave its unowned sentinel untouched"
+    );
+    let legacy_reservations: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_resource_reservations WHERE request_id = 'startup-legacy-request'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        legacy_reservations, 0,
+        "shared legacy roots must be ready without managed-resource reservations"
+    );
+    let published: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_jobs WHERE request_id IN ('startup-single-request', 'startup-legacy-request') AND (published_product_id IS NOT NULL OR published_conversation_id IS NOT NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        published, 0,
+        "startup exercise must not publish either project"
     );
     pool.close().await;
     let _ = server.stop();
