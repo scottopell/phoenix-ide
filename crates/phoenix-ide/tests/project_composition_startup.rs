@@ -417,12 +417,12 @@ async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
         &home,
         &mut server,
         "startup-mixed-request",
-        "has not been initialized at startup",
+        "composition parent reservation is incomplete; refusing adoption",
     )
     .await;
     assert_eq!(mixed_status, "cleanup_ambiguous");
     assert!(
-        mixed_error.contains("has not been initialized at startup"),
+        mixed_error.contains("composition parent reservation is incomplete; refusing adoption"),
         "{mixed_error}"
     );
     assert!(refused_parent.join("unowned.txt").is_file());
