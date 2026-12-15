@@ -73,10 +73,7 @@ pub(crate) async fn initialize(db: &Database, runtime_home: &Path) -> Result<Rea
         )
         .await
         .map_err(|error| error.to_string())?;
-        db.project_composition_parent_binding()
-            .await
-            .map_err(|error| error.to_string())?
-            .ok_or("composition parent binding disappeared after finalization")?
+        return fail_closed(db, &parent).await;
     };
     verify_ready_binding(&parent, binding)
 }
