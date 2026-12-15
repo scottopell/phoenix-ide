@@ -27,6 +27,8 @@ RUST_SERVER = ("native-launchd", "bash-launch")
 CARGO = (*RUST_SERVER, "ios")
 MANIFEST = "crates/phoenix-ide/Cargo.toml"
 LOCKFILE = "Cargo.lock"
+_SERVER_BUILD = "native server build inputs"
+_PACKAGE_VERSION = "desktop package version"
 
 
 @dataclass(frozen=True)
@@ -35,6 +37,12 @@ class Impact:
     complete: bool
     version_only: bool
     reasons: Mapping[str, tuple[str, ...]]
+
+    @property
+    def premerge_suites(self) -> frozenset[str]:
+        """Point out specific risks without recommending a full suite for a generic rebuild."""
+        return frozenset(suite for suite, areas in self.reasons.items()
+                         if set(areas) - {_SERVER_BUILD, _PACKAGE_VERSION})
 
 
 def _impact(reasons: Mapping[str, tuple[str, ...]], *, complete=True, version_only=False) -> Impact:
@@ -57,7 +65,12 @@ _RULES = (
         ".github/workflows/main-failure-issue.yml", ".gitattributes",
     )),
     ("macOS app workflow", ("macos-app", "native-launchd"), (".github/workflows/macos-app.yml",)),
-    ("Bash launch workflow", ("bash-launch",), (".github/workflows/bash-launch.yml",)),
+    ("Bash launch or process identity", ("bash-launch",), (
+        ".github/workflows/bash-launch.yml", "crates/phoenix-core/src/process_identity.rs",
+        "crates/phoenix-core/src/platform.rs", "crates/phoenix-tools/src/bash.rs",
+        "crates/phoenix-tools/src/bash/", "crates/phoenix-ide/src/runtime/close_retirement.rs",
+        "crates/phoenix-ide/src/runtime/close_retirement/",
+    )),
     ("iOS workflows", ("ios",), (".github/workflows/ios.yml", ".github/workflows/ios-testflight.yml")),
     ("helper qualification workflow", ("helper",), (
         ".github/workflows/ci.yml", ".github/workflows/release-helper.yml",
@@ -146,7 +159,7 @@ def _path_reasons(path: str) -> Iterator[tuple[str, tuple[str, ...]]]:
             yield "workspace member manifest", CARGO
         elif crate in _SERVER_CRATES:
             known = True
-            yield "native server build inputs", RUST_SERVER
+            yield _SERVER_BUILD, RUST_SERVER
     if not known and not _matches(path, _IRRELEVANT):
         yield "unclassified repository path", SUITES
 
@@ -258,7 +271,7 @@ def compare(base: str, head: str, *, cwd: Path | str = ROOT) -> Impact:
         changes = _changes(cwd, base, head)
         if _only_server_version(cwd, changes):
             # The desktop packaging smoke test consumes the version itself.
-            return _impact({"macos-app": ("desktop package version",)}, version_only=True)
+            return _impact({"macos-app": (_PACKAGE_VERSION,)}, version_only=True)
     except (OSError, subprocess.SubprocessError, ValueError):
         return _impact({suite: ("commit comparison unavailable",) for suite in SUITES}, complete=False)
 

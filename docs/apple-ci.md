@@ -7,7 +7,7 @@ PRs run the ordinary Linux checks. No GitHub Mac runner starts unless a maintain
 | `ci:macos` | Swift desktop app and packaging, native launchd restart, Bash launch, and release-helper qualification |
 | `ci:ios` | iOS unit/device build and simulator fixture suites |
 
-Adding a label requests only that label's jobs for the current PR head, including on a draft. Pushes and reopens request all labels still present; removal stops future requests, not jobs already running. Fork PRs use read-only `pull_request` jobs without secrets and remain subject to GitHub's fork-run approval. The Linux advice job updates one comment with missing labels when it finds potentially affected Apple code. It never labels a PR or runs its code with a write token.
+Adding a label requests only that label's jobs for the current PR head, including on a draft. Pushes and reopens request all labels still present; removal stops future requests, not jobs already running. Fork PRs use read-only `pull_request` jobs without secrets and remain subject to GitHub's fork-run approval. The Linux advice job explains what main will test. It suggests a label only as an option for specific Apple risks, not for routine shared-Rust rebuilds or version-only packaging. Labels run full suites and are never required; add one only if you need the results before merge. The advice job never labels a PR or runs its code with a write token.
 
 ## Main
 

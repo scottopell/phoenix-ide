@@ -159,29 +159,35 @@ def advice_body(snapshot, *, classify, cwd, remote, number):
         impact = classify(base, snapshot.head, cwd=cwd)
         suites = frozenset(impact.suites)
         complete = impact.complete is True and suites <= SUITES
+        premerge = impact.premerge_suites if complete else SUITES
     except (AdviceError, OSError, subprocess.SubprocessError, ValueError):
-        suites, complete = frozenset(), False
+        suites, premerge, complete = frozenset(), SUITES, False
 
-    recommendations = []
+    main_coverage, options = [], []
     for label, descriptions in RECOMMENDATIONS.items():
         if label not in missing_labels:
             continue
-        relevant = [name for suite, name in descriptions.items() if suite in suites or not complete]
-        if relevant:
-            scope = "affected" if complete else "covers"
-            recommendations.append(f"- `{label}` — {scope}: {', '.join(relevant)}")
-    if not recommendations:
+        affected = [name for suite, name in descriptions.items() if suite in suites]
+        if complete and affected:
+            main_coverage.extend(affected)
+        if premerge.intersection(descriptions):
+            full_suite = ", ".join(descriptions.values())
+            options.append(f"- `{label}` runs the full suite: {full_suite}.")
+    if not main_coverage and not options:
         return None
-    heading = (
-        "Suggested Apple CI labels for this change:"
-        if complete else
-        "Apple CI impact could not be determined completely. Consider the missing labels:"
-    )
-    return "\n".join([
-        MARKER, heading, "", *recommendations, "",
-        "This advice does not start CI. "
-        f"It applies to head `{snapshot.head}` against `main` at `{snapshot.base}`.",
-    ])
+    body = [MARKER]
+    if complete:
+        body.append(f"**Routine Apple coverage on main:** {', '.join(main_coverage)}.")
+        if not options:
+            body.append("This is build or version coverage, not a reason to request the full pre-merge suite.")
+    else:
+        body.append("Apple CI impact could not be determined completely.")
+    if options:
+        body.extend(["", "**Optional before merge:** Add a label only if you need Apple results on this PR. "
+                     "Neither label is required; main runs the affected checks after merge.", *options])
+    body.extend(["", f"This advice applies to head `{snapshot.head}` against `main` at `{snapshot.base}`. "
+                 "It does not start CI."])
+    return "\n".join(body)
 
 
 def apply_comment(github, owned, body):

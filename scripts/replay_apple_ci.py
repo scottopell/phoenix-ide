@@ -71,7 +71,7 @@ def main() -> None:
     if len(sample) != SAMPLE_SIZE:
         raise ValueError("Checkout does not contain the full pinned sample")
     totals: Counter[str] = Counter()
-    print("PR squash old-PR old-push impact opt-in-jobs")
+    print("PR squash old-PR old-push impact broad-opt-in targeted-opt-in")
     for head in [*sample, *CONTROLS]:
         subject = git("show", "-s", "--format=%s", head).strip()
         pr = re.search(r"\(#(\d+)\)$", subject)
@@ -87,13 +87,18 @@ def main() -> None:
         mac = bool(result.suites & MAC_SUITES)
         ios = "ios" in result.suites
         opt_in = 4 * mac + 2 * ios
+        targeted_mac = bool(result.premerge_suites & MAC_SUITES)
+        targeted_ios = "ios" in result.premerge_suites
+        targeted = 4 * targeted_mac + 2 * targeted_ios
         suites = ",".join(sorted(result.suites)) or "-"
         control = " (control)" if head in CONTROLS else ""
-        print(f"#{pr[1]} {head[:9]} {jobs(old_pr)} {jobs(old_push)} {suites} {opt_in}{control}")
+        print(f"#{pr[1]} {head[:9]} {jobs(old_pr)} {jobs(old_push)} {suites} {opt_in} {targeted}{control}")
         if not control:
             totals.update(
                 old_pr=jobs(old_pr), old_push=jobs(old_push), impact=jobs(result.suites),
                 opt_in=opt_in, mac_labels=mac, ios_labels=ios, labeled_prs=mac or ios,
+                targeted=targeted, targeted_mac=targeted_mac, targeted_ios=targeted_ios,
+                targeted_prs=targeted_mac or targeted_ios,
             )
     print(f"{len(sample)} PRs/pushes; zero-default PR jobs=0; {dict(totals)}")
 

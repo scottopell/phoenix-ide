@@ -23,8 +23,9 @@ OPEN = advice.Snapshot(BASE, HEAD, True, frozenset())
 MAC, IOS = "ci:macos", "ci:ios"
 
 
-def impact(*suites, complete=True):
-    return SimpleNamespace(suites=suites, complete=complete)
+def impact(*suites, complete=True, premerge=None):
+    return SimpleNamespace(suites=suites, complete=complete,
+                           premerge_suites=frozenset(suites if premerge is None else premerge))
 
 
 def pr(*labels, base_ref="main", head=HEAD):
@@ -152,10 +153,20 @@ class AdviceReconcileTests(unittest.TestCase):
         self.reconcile()
         self.compare.assert_called_once_with(MERGE_BASE, HEAD, cwd=self.cwd)
         body = self.github.create.call_args.args[0]
-        self.assertIn(f"`{MAC}` — affected: native launchd, Mac helper qualification", body)
+        self.assertIn("Routine Apple coverage on main:** native launchd, Mac helper qualification.", body)
+        self.assertIn(f"`{MAC}` runs the full suite: macOS app, native launchd, Bash launch, Mac helper qualification.", body)
+        self.assertIn("Neither label is required", body)
         self.assertIn(f"head `{HEAD}` against `main` at `{BASE}`", body)
         self.assertNotIn(IOS, body)
-        self.assertNotIn("macOS app", body)
+
+    def test_shared_rust_reports_routine_main_coverage_without_suggesting_full_mac(self):
+        self.compare.return_value = impact("native-launchd", "bash-launch", premerge=())
+        self.reconcile()
+        (body,) = self.github.create.call_args.args
+        self.assertIn("Routine Apple coverage on main:** native launchd, Bash launch.", body)
+        self.assertIn("not a reason to request the full pre-merge suite", body)
+        self.assertNotIn(MAC, body)
+        self.assertNotIn(IOS, body)
 
     def test_adding_label_updates_then_removes_and_unlabeling_advises_again(self):
         self.github.snapshot.return_value = replace(OPEN, labels=frozenset({MAC}))

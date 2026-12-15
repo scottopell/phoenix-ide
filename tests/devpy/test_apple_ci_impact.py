@@ -62,6 +62,17 @@ class AppleImpactGitTests(unittest.TestCase):
         self.git("commit", "-qm", "Fixture", "--allow-empty")
         return self.git("rev-parse", "HEAD")
 
+    def test_shared_rust_and_direct_bash_differ_in_premerge_advice_not_main_coverage(self):
+        self.write("crates/phoenix-ide/src/slack_gateway/slack/envelope.rs", b"Slack parser")
+        shared = self.commit()
+        result = impact.compare(self.base, shared, cwd=self.repo)
+        self.assertEqual(result.suites, RUST)
+        self.assertEqual(result.premerge_suites, set())
+        self.write("crates/phoenix-tools/src/bash.rs", b"Bash launch")
+        result = impact.compare(shared, self.commit(), cwd=self.repo)
+        self.assertEqual(result.suites, RUST)
+        self.assertEqual(result.premerge_suites, {"bash-launch"})
+
     def test_suite_scopes_and_transitive_inputs(self):
         cases = {
             "macos/Phoenix/Phoenix/ServerManager.swift": {"macos-app"},
