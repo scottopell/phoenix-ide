@@ -1544,7 +1544,7 @@ mod tests {
             &[("root-0".into(), "../sources/one".into())],
             &[],
             |_| Ok(()),
-            |_, _| Ok(()),
+            |(), ()| Ok(()),
         );
 
         assert!(result
@@ -1576,7 +1576,7 @@ mod tests {
                     Ok(())
                 }
             },
-            |_, receipt| {
+            |(), receipt| {
                 durable.push(receipt.clone());
                 Ok(())
             },
@@ -1591,7 +1591,7 @@ mod tests {
             &entries,
             &persisted_prefix,
             |_| Ok(()),
-            |_, receipt| {
+            |(), receipt| {
                 durable.push(receipt.clone());
                 Ok(())
             },
@@ -1636,7 +1636,7 @@ mod tests {
                 authorizations.push(ordinal);
                 Ok(())
             },
-            |_, receipt| {
+            |(), receipt| {
                 recorded.push(receipt.clone());
                 Ok(())
             },
@@ -1686,7 +1686,7 @@ mod tests {
             &entries,
             &[],
             |_| Ok(()),
-            |_, _| Ok(()),
+            |(), ()| Ok(()),
         )
         .unwrap();
         install_with_receipts(
@@ -1707,7 +1707,7 @@ mod tests {
                 &entries,
                 &receipts,
                 |_| panic!("installed replay must not authorize new links"),
-                |_, _| panic!("installed replay must not record new receipts"),
+                |(), ()| panic!("installed replay must not record new receipts"),
             )
             .unwrap(),
             receipts
@@ -1726,7 +1726,7 @@ mod tests {
             &[("root-0".into(), "../sources/changed".into())],
             &receipts,
             |_| Ok(()),
-            |_, _| Ok(()),
+            |(), ()| Ok(()),
         )
         .is_err());
     }

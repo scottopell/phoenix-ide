@@ -530,6 +530,10 @@ async fn wait_for_job(
     .unwrap_or_else(|_| panic!("overall timeout waiting for durable job outcome: {request_id}"))
 }
 
+#[allow(
+    clippy::too_many_lines,
+    reason = "exercise the complete persisted startup journey"
+)]
 #[tokio::test]
 async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
     let home = IsolatedHome::new();

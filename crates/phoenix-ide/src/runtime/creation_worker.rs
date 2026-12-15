@@ -4313,6 +4313,7 @@ mod product_creation_delivery_replay_tests {
     use phoenix_core::work_scope::{AuthorityKind, EnvironmentContext, RuntimeRole};
     use phoenix_llm::ModelRegistry;
 
+    #[allow(clippy::too_many_lines)]
     async fn assert_private_composed_workspace(
         db: &Database,
         claimed: &crate::db::ClaimedProductCreationJob,
@@ -4423,7 +4424,10 @@ mod product_creation_delivery_replay_tests {
                             resolved
                         }
                     });
-            assert_eq!(receipt.ordinal, ordinal as i64);
+            assert_eq!(
+                receipt.ordinal,
+                i64::try_from(ordinal).expect("root count fits in an i64 receipt ordinal")
+            );
             assert_eq!(receipt.entry_path, format!("root-{ordinal}"));
             assert_eq!(receipt.target_path, target);
             assert_eq!(std::fs::read_link(path).unwrap(), Path::new(target));
@@ -4516,8 +4520,8 @@ mod product_creation_delivery_replay_tests {
         db.project_composition_link_receipts(
             &claimed.job.request_id,
             &claimed.claim,
-            &authority,
-            &stage_identity,
+            authority,
+            stage_identity,
         )
         .await
         .unwrap()
@@ -7456,7 +7460,7 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
         let stage_path =
-            destination.with_file_name(format!(".{destination_leaf}.stage-{}", ownership_token));
+            destination.with_file_name(format!(".{destination_leaf}.stage-{ownership_token}"));
         assert!(
             !stage_path.exists(),
             "install moved the owned stage to the destination"
@@ -8154,7 +8158,7 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_install,
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(Clone::clone)
                 },
             );
             drop(lock);
@@ -8579,7 +8583,7 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_cancelled_install,
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(Clone::clone)
                 },
             );
             drop(cancelled_lock);
@@ -8707,7 +8711,7 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_install,
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(Clone::clone)
                 },
             );
             drop(lock);
@@ -8876,7 +8880,7 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_install,
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(Clone::clone)
                 },
             );
             drop(takeover_lock);
@@ -8945,7 +8949,7 @@ mod product_creation_delivery_replay_tests {
                         &validation_stage,
                         &receipts_for_successor,
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(Clone::clone)
                 },
             );
             drop(lock);
@@ -8986,6 +8990,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn admitted_private_link_records_exact_receipt_after_claim_revocation() {
         use tokio::sync::oneshot;
 
@@ -9085,7 +9090,7 @@ mod product_creation_delivery_replay_tests {
                             .take()
                             .expect("admission callback runs once")
                             .send(())
-                            .map_err(|_| {
+                            .map_err(|()| {
                                 "test stopped before observing link admission".to_owned()
                             })?;
                         release_after_cas_rx
@@ -9102,7 +9107,7 @@ mod product_creation_delivery_replay_tests {
                             .take()
                             .expect("receipt callback runs once")
                             .send(())
-                            .map_err(|_| {
+                            .map_err(|()| {
                                 "test stopped before observing receipt recording".to_owned()
                             })?;
                         release_before_receipt_rx
@@ -9201,7 +9206,7 @@ mod product_creation_delivery_replay_tests {
                 |_| Err(
                     "a complete one-root receipt prefix must not admit another link".to_owned()
                 ),
-                |_, _| Err(
+                |(), ()| Err(
                     "a complete one-root receipt prefix must not record another receipt".to_owned()
                 ),
             )
@@ -9220,6 +9225,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn cancellation_before_link_admission_cas_prevents_private_link_effect() {
         let state = InternalProjectAcceptanceState::setup().await;
         let db = &state.db;
@@ -9355,6 +9361,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn successor_cannot_reissue_admitted_link_permit_without_receipt() {
         // Exercise the genuine crash window: admission succeeds and symlink creation succeeds,
         // but receipt persistence does not. The durable admission cannot be replayed by takeover.
@@ -9498,9 +9505,8 @@ mod product_creation_delivery_replay_tests {
                 &entries[0].1,
             )
             .await;
-        let refusal = match denied {
-            Err(refusal) => refusal,
-            Ok(_) => panic!("successor must not reissue the admitted link authorization"),
+        let Err(refusal) = denied else {
+            panic!("successor must not reissue the admitted link authorization");
         };
         assert_eq!(
             refusal.to_string(),
