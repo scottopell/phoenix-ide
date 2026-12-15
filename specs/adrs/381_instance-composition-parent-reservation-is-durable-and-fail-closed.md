@@ -2,7 +2,13 @@
 
 - **Status:** Accepted
 - **Date:** 2026-06-19
-- **Scope:** Phoenix-owned parent directory used for Project composition
+- **Affects:** REQ-CCR-001, REQ-CCR-016
+
+## Options considered
+
+- **Adopt an existing parent directory when no reservation exists.** Rejected because the existing path has no persisted ownership witness and may belong to another actor.
+- **Create the parent first, then persist its identity.** Rejected because concurrent initializers or a crash could leave an unreserved directory that a later process might incorrectly adopt.
+- **Reserve the exact path in the database before creating it, then persist its physical identity.** Chosen because a single database-backed winner owns creation, and incomplete initialization fails closed.
 
 ## Context
 

@@ -45,41 +45,38 @@ pub(crate) async fn initialize(db: &Database, runtime_home: &Path) -> Result<Rea
         .to_str()
         .ok_or("composition parent path is not UTF-8")?;
 
-    let binding = match db
+    let Some(binding) = db
         .project_composition_parent_binding()
         .await
         .map_err(|error| error.to_string())?
-    {
-        Some(binding) => binding,
-        None => {
-            if !db
-                .reserve_project_composition_parent(parent_text)
-                .await
-                .map_err(|error| error.to_string())?
-            {
-                return fail_closed(db, &parent).await;
-            }
-            // Reservation commits before mkdir. An existing entry is never adopted as owned.
-            fs::create_dir(&parent).map_err(|error| {
-                format!(
-                    "could not create reserved composition parent at {} (existing paths are not adopted): {error}",
-                    parent.display()
-                )
-            })?;
-            let identity = super::project_workspace_composition::parent_identity(&parent)?;
-            db.bind_project_composition_parent(
-                parent_text,
-                &identity.device,
-                &identity.file,
-                &identity.birth,
-            )
+    else {
+        if !db
+            .reserve_project_composition_parent(parent_text)
             .await
-            .map_err(|error| error.to_string())?;
-            db.project_composition_parent_binding()
-                .await
-                .map_err(|error| error.to_string())?
-                .ok_or("composition parent binding disappeared after finalization")?
+            .map_err(|error| error.to_string())?
+        {
+            return fail_closed(db, &parent).await;
         }
+        // Reservation commits before mkdir. An existing entry is never adopted as owned.
+        fs::create_dir(&parent).map_err(|error| {
+            format!(
+                "could not create reserved composition parent at {} (existing paths are not adopted): {error}",
+                parent.display()
+            )
+        })?;
+        let identity = super::project_workspace_composition::parent_identity(&parent)?;
+        db.bind_project_composition_parent(
+            parent_text,
+            &identity.device,
+            &identity.file,
+            &identity.birth,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        db.project_composition_parent_binding()
+            .await
+            .map_err(|error| error.to_string())?
+            .ok_or("composition parent binding disappeared after finalization")?
     };
     verify_ready_binding(&parent, binding)
 }

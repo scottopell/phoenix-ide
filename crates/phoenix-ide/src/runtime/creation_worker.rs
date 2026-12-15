@@ -638,7 +638,7 @@ async fn observe_complete_project_readiness(
             );
         }
         super::project_composition_parent::verified_ready_binding(
-            &manager.db(),
+            manager.db(),
             manager.runtime_home(),
         )
         .await?;
@@ -794,7 +794,7 @@ async fn realize_owned_project_composition_inner(
         } else {
             let ready = tokio::runtime::Handle::current().block_on(
                 super::project_composition_parent::verified_ready_binding(
-                    &manager_for_setup.db(),
+                    manager_for_setup.db(),
                     &runtime_home,
                 ),
             )?;
@@ -6758,12 +6758,12 @@ mod product_creation_delivery_replay_tests {
             .map(|entry| entry.unwrap().file_name())
             .collect::<Vec<_>>();
         entries_after_cleanup.sort();
-        let stage = parent.join(format!(
+        let stage_path = parent.join(format!(
             ".{}.stage-{}",
             destination.file_name().unwrap().to_str().unwrap(),
             authority.ownership_token
         ));
-        assert!(!stage.exists());
+        assert!(!stage_path.exists());
         assert!(!destination.exists());
 
         resume_tx.send(()).unwrap();
@@ -6780,7 +6780,10 @@ mod product_creation_delivery_replay_tests {
             .collect::<Vec<_>>();
         entries_after_worker.sort();
         assert_eq!(entries_after_worker, entries_after_cleanup);
-        assert!(!stage.exists(), "stale worker must not create its stage");
+        assert!(
+            !stage_path.exists(),
+            "stale worker must not create its stage"
+        );
         assert!(
             !destination.exists(),
             "stale worker must not install a workspace"
