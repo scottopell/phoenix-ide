@@ -27,6 +27,9 @@ enum ToolRenderer: Equatable, CaseIterable {
     case readFile
     case browser
     case browserProfile
+    case search
+    case keywordSearch
+    case toolSearch
     case coordinator
     case proposeTask
     case skill
@@ -68,7 +71,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "decide_task_proposal": .plain,
         "external_skill": .skill,
         "inspect_task_proposal": .plain,
-        "keyword_search": .plain,
+        "keyword_search": .keywordSearch,
         "list_user_questions": .plain,
         "list_watched_conversations": .coordinator,
         "patch": .patch,
@@ -88,7 +91,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "reminders": .coordinator,
         "rename_conversation": .coordinator,
         "resolve_reference": .coordinator,
-        "search": .plain,
+        "search": .search,
         "search_conversations": .coordinator,
         "send_conversation_message": .coordinator,
         "set_authority": .plain,
@@ -104,7 +107,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "think": .think,
         "tmux": .tmux,
         "tmux_run": .tmuxRun,
-        "tool_search": .plain,
+        "tool_search": .toolSearch,
         "tracking": .coordinator,
         "unwatch_conversation": .coordinator,
         "watch_conversation": .coordinator,
@@ -116,6 +119,15 @@ enum ToolRenderer: Equatable, CaseIterable {
 
     init(toolName: String?) {
         self = toolName.flatMap { Self.byName[$0] } ?? .generic
+    }
+
+    var searchTool: SearchTool? {
+        switch self {
+        case .search: .search
+        case .keywordSearch: .keywordSearch
+        case .toolSearch: .toolSearch
+        default: nil
+        }
     }
 }
 
@@ -154,6 +166,7 @@ enum ToolCallCard {
     case tmux
     case tmuxRun
     case browser
+    case search(SearchTool)
     case coordinator
     case proposeTask
     case skill
@@ -171,6 +184,8 @@ enum ToolCallCard {
         case .tmux: self = .tmux
         case .tmuxRun: self = .tmuxRun
         case .browser, .browserProfile: self = .browser
+        case .search, .keywordSearch, .toolSearch:
+            self = ToolRenderer(toolName: name).searchTool.map(ToolCallCard.search) ?? .generic
         case .images, .presentSvg, .readFile, .terminalCommands, .plain, .generic: self = .generic
         case .coordinator: self = .coordinator
         case .proposeTask: self = .proposeTask
@@ -195,6 +210,7 @@ private struct NativeToolCall: View {
         case .tmux: TmuxUseCard(block: block)
         case .tmuxRun: TmuxRunUseCard(block: block)
         case .browser: BrowserUseCard(block: block)
+        case .search(let tool): SearchUseCard(tool: tool, block: block)
         case .coordinator: CoordinatorUseCard(block: block)
         case .proposeTask: ProposeTaskUseCard(block: block)
         case .skill: SkillUseCard(block: block)
@@ -252,6 +268,7 @@ enum ToolResultCard {
     case terminalCommands([TerminalCommandRecord])
     case browser(String)
     case profile(ProfileSummary)
+    case search(SearchResult)
     case coordinator(String)
     case planning(PlanningResult)
     case svgArtifact(SvgArtifact, messageID: String)
@@ -318,6 +335,13 @@ enum ToolResultCard {
             case .commands(let records): self = .terminalCommands(records)
             case .asIs: self = .generic
             }
+        case .search, .keywordSearch, .toolSearch:
+            // A failed search, and output not shaped as the tool's, is shown as it is.
+            if !isError, let tool = renderer.searchTool, let result = SearchResult(tool, text: text) {
+                self = .search(result)
+            } else {
+                self = .generic
+            }
         case .proposeTask, .skill:
             // A refusal, and output not shaped as the tool's, is shown as it is.
             if !isError, let name = toolUse?.name, let result = PlanningResult(toolName: name, text: text) {
@@ -371,6 +395,7 @@ private struct NativeToolResult: View {
         case .terminalCommands(let records): TerminalCommandsCard(records: records)
         case .browser(let text): BrowserResultCard(text: text)
         case .profile(let summary): ProfileResultCard(summary: summary)
+        case .search(let result): SearchResultCard(result: result)
         case .coordinator(let text): CoordinatorResultCard(text: text)
         case .planning(let result): PlanningResultCard(result: result)
         case .svgArtifact(let artifact, let messageID): SvgArtifactCard(artifact: artifact, messageID: messageID)
