@@ -172,7 +172,7 @@ fn link_identity_at(
         if metadata.stx_mask & libc::STATX_BTIME == 0 {
             return Err("composition link birth identity is unavailable".into());
         }
-        if metadata.stx_mode & libc::S_IFMT != libc::S_IFLNK {
+        if u32::from(metadata.stx_mode) & libc::S_IFMT != libc::S_IFLNK {
             return Err("composition entry is not a symbolic link".into());
         }
         Ok(ProjectCompositionLinkObjectIdentity {
@@ -201,7 +201,7 @@ fn link_identity_at(
         }
         // SAFETY: fstatat succeeded and initialized the structure.
         let metadata = unsafe { metadata.assume_init() };
-        if metadata.st_mode & libc::S_IFMT != libc::S_IFLNK {
+        if u32::from(metadata.st_mode) & libc::S_IFMT != libc::S_IFLNK {
             return Err("composition entry is not a symbolic link".into());
         }
         Ok(ProjectCompositionLinkObjectIdentity {

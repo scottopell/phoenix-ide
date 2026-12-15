@@ -10403,7 +10403,10 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines, reason = "This regression test exercises admission, cancellation, and cleanup fencing end to end")]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "This regression test exercises admission, cancellation, and cleanup fencing end to end"
+    )]
     async fn project_composition_cleanup_refuses_stage_with_unreceipted_admission() {
         use crate::project_root_capture::DirectoryIdentity;
         use crate::ProjectRootKind::{Directory, GitCheckout};
