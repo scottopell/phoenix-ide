@@ -132,9 +132,6 @@ entity CleanupIntent {
 -- NoAuthorityCancellationReturnsBeforeLockOrFilesystem(request_id) -> Boolean
 --   If composition authority is absent, cancellation does not acquire the lock or
 --   inspect, create, or delete composition paths.
--- CleanupIntentCommittedBeforeFilesystemInspection(intent) -> Boolean
---   Exact durable cleanup intent is committed before acquiring the lock to inspect
---   or mutate a composition path.
 -- PriorIntentAuthorizesMissingMarker(intent, observation) -> Boolean
 --   Only the exact durable intent committed before the missing-marker observation
 --   permits that marker absence to be treated as interrupted owned cleanup.

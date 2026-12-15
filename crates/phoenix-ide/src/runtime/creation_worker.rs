@@ -639,6 +639,7 @@ struct CompositionWorkerTestHooks {
     on_lock_contention: Option<Arc<dyn Fn() + Send + Sync>>,
     before_authorization: Option<Arc<dyn Fn() + Send + Sync>>,
     after_authorization: Option<Arc<dyn Fn() + Send + Sync>>,
+    after_install: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 async fn realize_owned_project_composition(
@@ -768,7 +769,8 @@ async fn realize_owned_project_composition_inner(
                 &lock_parent,
                 &lock_destination,
                 move || on_lock_contention(),
-            );
+            )
+            .map_err(|error| error.to_string());
         }
         super::project_workspace_composition::acquire_workspace_lock_for_identity(
             &expected_parent_identity,
@@ -869,6 +871,8 @@ async fn realize_owned_project_composition_inner(
     let after_authorization = hooks
         .as_ref()
         .and_then(|hooks| hooks.after_authorization.clone());
+    #[cfg(test)]
+    let after_install = hooks.as_ref().and_then(|hooks| hooks.after_install.clone());
     let install_admission = manager.acquire_local_authority_pass().map_err(|()| {
         "Project composition installation rejected after fatal local authority closure".to_string()
     })?;
@@ -904,6 +908,10 @@ async fn realize_owned_project_composition_inner(
                 Ok(())
             },
         );
+        #[cfg(test)]
+        if let (Ok(()), Some(after_install)) = (&result, &after_install) {
+            after_install();
+        }
         drop(lock);
         result
     })
@@ -1850,13 +1858,28 @@ async fn cleanup_unpublished_product_staging_path(
     .await
 }
 
+async fn reconcile_product_creation_cleanup(
+    manager: &Arc<RuntimeManager>,
+    cleanup: &crate::db::ProductCreationCleanupJob,
+) -> Result<(), String> {
+    reconcile_product_creation_cleanup_with_contention_hook(
+        manager,
+        cleanup,
+        Arc::new(|| {}),
+        Arc::new(|| {}),
+    )
+    .await
+}
+
 #[allow(
     clippy::too_many_lines,
     reason = "One cleanup transaction coordinates ownership checks and durable release"
 )]
-async fn reconcile_product_creation_cleanup(
+async fn reconcile_product_creation_cleanup_with_contention_hook(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
+    on_lock_contention: Arc<dyn Fn() + Send + Sync>,
+    after_cleanup_completed: Arc<dyn Fn() + Send + Sync>,
 ) -> Result<(), String> {
     if manager
         .db()
@@ -1892,11 +1915,13 @@ async fn reconcile_product_creation_cleanup(
                 let lock_admission = manager.acquire_local_authority_pass().map_err(|()| {
                     "Project composition cleanup lock rejected after fatal local authority closure".to_string()
                 })?;
+                let on_lock_contention = on_lock_contention.clone();
                 let lock = run_admitted_blocking(lock_admission, move || {
-                    super::project_workspace_composition::acquire_workspace_lock_for_cleanup(
+                    super::project_workspace_composition::acquire_workspace_lock_for_cleanup_with_contention_hook(
                         &authority,
                         &parent,
                         &lock_destination,
+                        move || on_lock_contention(),
                     )
                 })
                 .await
@@ -1960,12 +1985,15 @@ async fn reconcile_product_creation_cleanup(
                     "Project composition cleanup rejected after fatal local authority closure"
                         .to_string()
                 })?;
+                let on_lock_contention = on_lock_contention.clone();
+                let after_cleanup_completed = after_cleanup_completed.clone();
                 let removed =
                     run_admitted_blocking(cleanup_admission, move || {
-                        let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup(
+                        let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup_with_contention_hook(
                             &authority,
                             &parent,
                             &destination,
+                            move || on_lock_contention(),
                         )?;
                         let runtime = tokio::runtime::Handle::current();
                         let fresh = match runtime
@@ -2035,6 +2063,7 @@ async fn reconcile_product_creation_cleanup(
                         {
                             return Err("Project cleanup claim expired after filesystem removal".into());
                         }
+                        after_cleanup_completed();
                         drop(lock);
                         Ok::<_, super::project_workspace_composition::CompositionCleanupError>(())
                     })
@@ -6118,6 +6147,209 @@ mod product_creation_delivery_replay_tests {
         );
         assert!(job.published_product_id.is_none());
         assert!(job.published_conversation_id.is_none());
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one lifecycle test proves authorized install and cleanup serialize"
+    )]
+    async fn real_cleanup_waits_for_authorized_install_then_removes_owned_workspace() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let request = "worker-project-request";
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |_, _| {
+                panic!("the persisted workspace plan must replay")
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+
+        let (installed_tx, installed_rx) = tokio::sync::oneshot::channel();
+        let installed_tx = Arc::new(std::sync::Mutex::new(Some(installed_tx)));
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Arc::new(std::sync::Mutex::new(resume_rx));
+        let after_install: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = installed_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            let _ = resume_rx.lock().unwrap().recv();
+        });
+        let manager_for_install = manager.clone();
+        let install_claim = claimed.clone();
+        let install_workspace = workspace.clone();
+        let install_worker = tokio::spawn(async move {
+            realize_owned_project_composition_with_test_hooks(
+                &manager_for_install,
+                &install_claim,
+                &install_workspace,
+                &readiness,
+                CompositionWorkerTestHooks {
+                    after_install: Some(after_install),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), installed_rx)
+            .await
+            .expect("install reaches its post-rename hook")
+            .expect("install completes while holding the real workspace lock");
+        assert!(
+            destination.is_dir(),
+            "the installed destination exists before cleanup"
+        );
+
+        let deletion_time = phoenix_time::utc_now();
+        assert!(db
+            .request_product_creation_deletion(request, deletion_time)
+            .await
+            .unwrap());
+        db.test_set_product_creation_now(deletion_time);
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "composition-cleanup-contender",
+                "composition-cleanup-contender-token",
+                deletion_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let persisted_stage_identity = match db
+            .project_composition_cleanup_state(&cleanup)
+            .await
+            .unwrap()
+        {
+            crate::db::ProjectCompositionCleanupLookup::Authority(state) => {
+                assert!(!state.cleanup_intent);
+                let identity = state
+                    .stage_identity
+                    .clone()
+                    .expect("persisted stage identity");
+                assert_eq!(
+                    phoenix_db::project_root_capture::DirectoryIdentity::observe(&destination)
+                        .unwrap(),
+                    identity,
+                    "the destination contains the exact persisted stage identity before cleanup"
+                );
+                identity
+            }
+            other => panic!("cleanup authority must be durable: {other:?}"),
+        };
+
+        let (contended_tx, contended_rx) = tokio::sync::oneshot::channel();
+        let contended_tx = Arc::new(std::sync::Mutex::new(Some(contended_tx)));
+        let on_lock_contention: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = contended_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+        });
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        let completed_tx = Arc::new(std::sync::Mutex::new(Some(completed_tx)));
+        let (resume_cleanup_tx, resume_cleanup_rx) = std::sync::mpsc::channel();
+        let resume_cleanup_rx = Arc::new(std::sync::Mutex::new(resume_cleanup_rx));
+        let after_cleanup_completed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = completed_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            let _ = resume_cleanup_rx.lock().unwrap().recv();
+        });
+        let manager_for_cleanup = manager.clone();
+        let cleanup_for_worker = cleanup.clone();
+        let cleanup_worker = tokio::spawn(async move {
+            reconcile_product_creation_cleanup_with_contention_hook(
+                &manager_for_cleanup,
+                &cleanup_for_worker,
+                on_lock_contention,
+                after_cleanup_completed,
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), contended_rx)
+            .await
+            .expect("real cleanup reaches the shared workspace lock acquisition")
+            .expect("cleanup observes WouldBlock from the install-held production lock");
+
+        resume_tx.send(()).unwrap();
+        let install_result =
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(10), install_worker).await;
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), completed_rx)
+            .await
+            .expect("cleanup records durable completion before returning")
+            .expect("cleanup completion hook runs under the real workspace lock");
+        assert!(
+            !destination.exists(),
+            "cleanup removes the installed owned workspace"
+        );
+        let destination_leaf = destination.file_name().unwrap().to_str().unwrap();
+        let completed_state = match db
+            .project_composition_cleanup_state(&cleanup)
+            .await
+            .unwrap()
+        {
+            crate::db::ProjectCompositionCleanupLookup::Authority(state) => *state,
+            other => panic!("cleanup authority remains durable before finalization: {other:?}"),
+        };
+        let stage_path = destination.with_file_name(format!(
+            ".{destination_leaf}.stage-{}",
+            completed_state.authority.ownership_token
+        ));
+        assert!(
+            !stage_path.exists(),
+            "the staging path is also absent after install and cleanup"
+        );
+        assert_eq!(
+            completed_state.stage_identity.as_ref(),
+            Some(&persisted_stage_identity)
+        );
+        assert!(
+            completed_state.cleanup_intent,
+            "cleanup intent is durably recorded"
+        );
+        assert!(
+            completed_state.cleanup_completed,
+            "cleanup completion is durably recorded"
+        );
+        resume_cleanup_tx.send(()).unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), cleanup_worker)
+            .await
+            .expect("real cleanup returns after durable completion")
+            .unwrap()
+            .unwrap();
+        let install_error = install_result
+            .expect("authorized install completes before cleanup proceeds")
+            .unwrap()
+            .expect_err("deletion revokes the install claim after the rename");
+        assert_eq!(
+            install_error,
+            "Invalid product creation intent: Project creation claim is no longer live"
+        );
+        let final_job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert_eq!(final_job.status, "cleanup_ambiguous");
+        assert_eq!(
+            final_job.last_error.as_deref(),
+            Some("Project resources other than the exact composition stage require aggregate-aware recovery")
+        );
+        assert!(state.first.is_dir());
+        assert_eq!(
+            std::fs::read(state.second.join("keep")).unwrap(),
+            b"shared original"
+        );
     }
 
     #[tokio::test]

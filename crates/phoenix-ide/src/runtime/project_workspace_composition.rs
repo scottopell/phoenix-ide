@@ -192,6 +192,7 @@ pub(super) fn acquire_workspace_lock(parent: &Path, destination: &Path) -> Resul
     Ok(file)
 }
 
+#[cfg(test)]
 pub(super) fn acquire_workspace_lock_for_cleanup(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
@@ -200,34 +201,49 @@ pub(super) fn acquire_workspace_lock_for_cleanup(
     acquire_workspace_lock_for_identity(&authority.parent_identity, parent, destination)
 }
 
+pub(super) fn acquire_workspace_lock_for_cleanup_with_contention_hook(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+    destination: &Path,
+    on_contention: impl FnOnce(),
+) -> Result<File, CompositionCleanupError> {
+    acquire_workspace_lock_with_contention_hook_for_identity(
+        &authority.parent_identity,
+        parent,
+        destination,
+        on_contention,
+    )
+}
+
 pub(super) fn acquire_workspace_lock_for_identity(
     expected_parent_identity: &DirectoryIdentity,
     parent: &Path,
     destination: &Path,
 ) -> Result<File, CompositionCleanupError> {
-    let file =
-        open_workspace_lock_file_for_identity(expected_parent_identity, parent, destination)?;
-    FileExt::lock_exclusive(&file)?;
-    Ok(file)
+    acquire_workspace_lock_with_contention_hook_for_identity(
+        expected_parent_identity,
+        parent,
+        destination,
+        || {},
+    )
 }
 
-#[cfg(test)]
 pub(super) fn acquire_workspace_lock_with_contention_hook_for_identity(
     expected_parent_identity: &DirectoryIdentity,
     parent: &Path,
     destination: &Path,
     on_contention: impl FnOnce(),
-) -> Result<File, String> {
-    let file = open_workspace_lock_file_for_identity(expected_parent_identity, parent, destination)
-        .map_err(|error| error.to_string())?;
+) -> Result<File, CompositionCleanupError> {
+    let file =
+        open_workspace_lock_file_for_identity(expected_parent_identity, parent, destination)?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
             on_contention();
-            FileExt::lock_exclusive(&file).map_err(|error| error.to_string())?;
+            FileExt::lock_exclusive(&file)?;
             Ok(file)
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(error.into()),
     }
 }
 
