@@ -146,6 +146,50 @@ fn validate_link_component(entry: &str) -> Result<CString, String> {
     CString::new(entry).map_err(|_| "composition link entry contains NUL".into())
 }
 
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxStatxTimestamp {
+    seconds: i64,
+    nanoseconds: u32,
+    _reserved: i32,
+}
+
+#[cfg(target_os = "linux")]
+#[repr(C)]
+struct LinuxStatx {
+    mask: u32,
+    _block_size: u32,
+    _attributes: u64,
+    _link_count: u32,
+    _uid: u32,
+    _gid: u32,
+    mode: u16,
+    _reserved0: u16,
+    inode: u64,
+    _size: u64,
+    _blocks: u64,
+    _attributes_mask: u64,
+    _access_time: LinuxStatxTimestamp,
+    birth_time: LinuxStatxTimestamp,
+    _change_time: LinuxStatxTimestamp,
+    _modification_time: LinuxStatxTimestamp,
+    _rdev_major: u32,
+    _rdev_minor: u32,
+    dev_major: u32,
+    dev_minor: u32,
+    mount_id: u64,
+    _dio_memory_alignment: u32,
+    _dio_offset_alignment: u32,
+    _reserved1: [u64; 12],
+}
+
+#[cfg(target_os = "linux")]
+const LINUX_STATX_INO: u32 = 0x0000_0100;
+#[cfg(target_os = "linux")]
+const LINUX_STATX_BTIME: u32 = 0x0000_0800;
+#[cfg(target_os = "linux")]
+const LINUX_STATX_TYPE: u32 = 0x0000_0001;
+
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn link_identity_at(
     parent: &File,
@@ -153,34 +197,41 @@ fn link_identity_at(
 ) -> Result<ProjectCompositionLinkObjectIdentity, String> {
     #[cfg(target_os = "linux")]
     {
-        let mut metadata = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        let mut metadata = std::mem::MaybeUninit::<LinuxStatx>::zeroed();
         // SAFETY: metadata is writable, name is NUL terminated, and the descriptor is retained.
+        // The local Linux UAPI layout avoids libc bindings that are absent on musl.
         let result = unsafe {
-            libc::statx(
+            libc::syscall(
+                libc::SYS_statx,
                 parent.as_raw_fd(),
                 name.as_ptr(),
                 libc::AT_SYMLINK_NOFOLLOW,
-                libc::STATX_INO | libc::STATX_BTIME,
+                LINUX_STATX_TYPE | LINUX_STATX_INO | LINUX_STATX_BTIME,
                 metadata.as_mut_ptr(),
             )
         };
-        if result != 0 {
+        if result < 0 {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        // SAFETY: statx succeeded and initialized the structure.
+        // SAFETY: statx succeeded and initialized the requested fields.
         let metadata = unsafe { metadata.assume_init() };
-        if metadata.stx_mask & libc::STATX_BTIME == 0 {
+        if metadata.mask & LINUX_STATX_BTIME == 0 {
             return Err("composition link birth identity is unavailable".into());
         }
-        if u32::from(metadata.stx_mode) & libc::S_IFMT != libc::S_IFLNK {
+        if metadata.mask & (LINUX_STATX_TYPE | LINUX_STATX_INO)
+            != (LINUX_STATX_TYPE | LINUX_STATX_INO)
+        {
+            return Err("composition link physical identity is unavailable".into());
+        }
+        if u32::from(metadata.mode) & libc::S_IFMT != libc::S_IFLNK {
             return Err("composition entry is not a symbolic link".into());
         }
         Ok(ProjectCompositionLinkObjectIdentity {
-            device: format!("{}:{}", metadata.stx_dev_major, metadata.stx_dev_minor),
-            file: metadata.stx_ino.to_string(),
+            device: format!("{}:{}", metadata.dev_major, metadata.dev_minor),
+            file: metadata.inode.to_string(),
             birth: format!(
                 "{}:{:09}",
-                metadata.stx_btime.tv_sec, metadata.stx_btime.tv_nsec
+                metadata.birth_time.seconds, metadata.birth_time.nanoseconds
             ),
         })
     }
@@ -1447,6 +1498,32 @@ mod tests {
             parent_identity: parent_identity(&parent).unwrap(),
         };
         (temp, authority)
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_link_identity_uses_no_follow_inode_and_requires_birth_time() {
+        use std::os::unix::fs::symlink;
+
+        assert_eq!(std::mem::size_of::<LinuxStatx>(), 256);
+
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let link = temp.path().join("link");
+        fs::write(&target, b"target").unwrap();
+        symlink(&target, &link).unwrap();
+
+        let parent = open_parent_directory(temp.path()).unwrap();
+        let name = CString::new("link").unwrap();
+        let observed = link_identity_at(&parent, &name).unwrap();
+        let link_metadata = fs::symlink_metadata(&link).unwrap();
+        let target_metadata = fs::metadata(&target).unwrap();
+
+        use std::os::unix::fs::MetadataExt;
+        assert_eq!(observed.file, link_metadata.ino().to_string());
+        assert_ne!(observed.file, target_metadata.ino().to_string());
+        assert!(!observed.birth.is_empty());
+        assert_eq!(observed, link_identity_at(&parent, &name).unwrap());
     }
 
     #[cfg(unix)]
