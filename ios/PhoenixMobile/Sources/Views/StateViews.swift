@@ -271,11 +271,16 @@ struct StateDetailView: View {
     }
 
     /// Where the continuation of this conversation opens, once it has one.
+    /// Offline, only a continuation this device has read is followed: this transcript stays
+    /// readable until the connection returns.
     private var followTarget: ConversationRoute? {
         guard let successor = session.successorConversationId else { return nil }
-        return ConversationRoute(model.resolvedNavigationConversationId(
+        let target = model.resolvedNavigationConversationId(
             aggregateId: model.listStore.aggregateId(forTranscriptRowId: successor),
-            latestTranscriptRowId: successor))
+            latestTranscriptRowId: successor)
+        guard model.connectivity.isOnline || ConversationSession.hasCachedSnapshot(conversationId: target)
+        else { return nil }
+        return ConversationRoute(target)
     }
 
     var body: some View {
