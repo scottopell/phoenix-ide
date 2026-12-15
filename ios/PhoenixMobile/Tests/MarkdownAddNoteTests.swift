@@ -123,9 +123,13 @@ final class MarkdownAddNoteTests: XCTestCase {
         guard case .follow(let selection) = requests.last else { return XCTFail("\(requests)") }
         XCTAssertEqual(selection.text, "world")
         XCTAssertEqual(selection.range, NSRange(location: 6, length: 5))
+        // A tap elsewhere clears the selection by taking first responder away.
+        view.resigned()
+        XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: 0))
+        let count = requests.count
         view.selectedRange = NSRange(location: 3, length: 0)
         view.delegate?.textViewDidChangeSelection?(view)
-        XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: 0))
+        XCTAssertEqual(requests.count, count, "an empty selection the reader did not make is not reported")
     }
 
     func testNothingIsOfferedWhereNotesAreNot() throws {

@@ -328,6 +328,20 @@ final class MarkdownTextView: UITextView, MarkdownJumpTarget {
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
 
+    /// Told when the view gives up being first responder: a tap elsewhere clears a
+    /// selection that way, without a selection change.
+    var resigned: () -> Void = {}
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        guard resigned else { return false }
+        // Otherwise the same passage comes back on the next press without a selection
+        // change, and the dock would not follow it.
+        selectedTextRange = nil
+        self.resigned()
+        return true
+    }
+
     /// The block it draws: its message, its index, and whether it draws only the start.
     var block: (messageID: String, index: Int, isStart: Bool)?
     /// A passage to bring into view at the next layout in a window.
@@ -591,6 +605,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         coordinator.open = { openURL($0) }
         coordinator.messageID = messageID
         coordinator.notes = notes
+        view.resigned = { [weak coordinator] in coordinator?.selectionWentAway() }
         if let notes, let selection = MarkdownSelection.whole(whole ?? text, messageID: messageID) {
             view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { _ in
                 notes(.add(selection))
@@ -772,14 +787,20 @@ struct SelectableTextBlock: UIViewRepresentable {
         /// that goes away is reported, for a blank note to close. Not with VoiceOver, where
         /// Add note stays the way in.
         func textViewDidChangeSelection(_ textView: UITextView) {
-            guard let notes, !UIAccessibility.isVoiceOverRunning, let index = content?.text.blockIndex else { return }
+            guard let notes, !UIAccessibility.isVoiceOverRunning else { return }
             let range = textView.selectedRange
             if range.length == 0 {
-                notes(.cleared(messageID: messageID, blockIndex: index))
+                // Assigning the text also moves an empty selection; only the reader's counts.
+                if textView.isFirstResponder { selectionWentAway() }
             } else if let selection = selection(range, in: textView.text),
                       !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 notes(.follow(selection))
             }
+        }
+
+        func selectionWentAway() {
+            guard let notes, !UIAccessibility.isVoiceOverRunning, let index = content?.text.blockIndex else { return }
+            notes(.cleared(messageID: messageID, blockIndex: index))
         }
 
         private var measured: (content: Content, width: CGFloat, height: CGFloat)?
