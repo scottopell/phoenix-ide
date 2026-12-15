@@ -107,6 +107,39 @@ struct LinkedMessage: Equatable {
 
     static let earlierThanLoaded = "The cited message is earlier than what's loaded here."
 
+    /// How far back a citation is looked for before the reader is told it is earlier.
+    static let maxPages = 5
+    static let maxMessages = 1_000
+
+    enum Step: Equatable {
+        case jump
+        /// Load the window before the first loaded message, and look again.
+        case loadOlder
+        /// A window is on its way.
+        case wait
+        /// Older than what is loaded, and not looked for further.
+        case earlierThanLoaded
+    }
+
+    /// What to do for a cited message, given what this citation has loaded so far.
+    static func step(
+        _ place: Place, older: OlderMessages, pagesLoaded: Int, messagesLoaded: Int
+    ) -> Step {
+        switch place {
+        case .loaded: return .jump
+        case .notYet:
+            // Before the snapshot it is not known to be missing. A search that has begun and
+            // lost the live transcript (offline) ends once no window is on its way.
+            return pagesLoaded > 0 && older.status != .loading ? .earlierThanLoaded : .wait
+        case .earlierThanLoaded:
+            if older.status == .loading { return .wait }
+            guard older.available, older.status == .ready,
+                  pagesLoaded < maxPages, messagesLoaded < maxMessages
+            else { return .earlierThanLoaded }
+            return .loadOlder
+        }
+    }
+
     static func place(_ messageID: String, in messages: [Message], live: Bool) -> Place {
         if messages.contains(where: { $0.message_id == messageID }) { return .loaded }
         return live ? .earlierThanLoaded : .notYet

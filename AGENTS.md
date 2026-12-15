@@ -259,18 +259,17 @@ Builds a static `--release` binary with the UI embedded (debug symbols kept unle
 ### Model addition review
 
 For every PR that adds, replaces, or renames a built-in model, record whether
-its exact resolved model ID can orchestrate parallel Work sub-agents as a
-parent. Review the model's entry in
+it can orchestrate parallel Work sub-agents as a parent. Review the policy in
 [`subagent_qualification.rs`](crates/phoenix-core/src/subagent_qualification.rs)
 and check that the effective `spawn_agents` tool description, input schema,
-and runtime admission agree. Qualification attaches to the parent model's ID.
+and runtime admission agree. Astra parents inherit qualification through their
+built-in lineage. GPT-6.2 Sol qualifies individually.
 
-Before approving parallel Work support, require a disposable probe with that
-model as the parent. One `spawn_agents` call must admit two `mode: "work"`
-children whose runs overlap and whose writes land in separate files. If the
-model stays single-writer, record that as an explicit review decision and
-verify the advertised and enforced single-writer limit. Link the evidence in
-the PR.
+Before qualifying a lineage or an individual model, run a disposable probe
+with a representative parent. One `spawn_agents` call must admit two
+`mode: "work"` children whose runs overlap and whose writes land in separate
+files. If a model uses sequential Work admission, verify the advertised and
+enforced single-writer limit. Link the evidence in the PR.
 
 ### Adding a New Tool
 

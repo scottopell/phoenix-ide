@@ -107,7 +107,8 @@ final class AppModelProductConversationTests: XCTestCase {
             chain_qa_compatibility: nil,
             segments: segments,
             before: before,
-            has_older: hasOlder)
+            has_older: hasOlder,
+            latest_opening: .none)
     }
 
     func testAttentionMergeIncludesCoordinatorWithoutContaminatingOrdinaryList() {

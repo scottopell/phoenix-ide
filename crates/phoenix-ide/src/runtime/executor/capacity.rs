@@ -24,6 +24,16 @@ impl RequestCapacity {
     }
 }
 
+pub(super) fn planning_context_window(
+    client: &dyn LlmClient,
+    context_window: usize,
+    output_tokens: usize,
+) -> usize {
+    client.max_input_tokens().map_or(context_window, |limit| {
+        context_window.min(limit.saturating_add(output_tokens))
+    })
+}
+
 pub(super) const SUCCESSOR_WORKING_ROOM_TOKENS: usize = 8192;
 
 #[derive(Debug, Clone, Copy)]
