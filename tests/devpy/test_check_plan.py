@@ -1058,56 +1058,65 @@ class CheckPlanTests(unittest.TestCase):
             ),
         )
 
-    def test_pull_requests_qualify_the_release_helper_only_when_an_input_changes(self):
-        workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+    def test_release_helper_ci_event_matrix_and_read_only_boundary(self):
+        workflows = ROOT / ".github" / "workflows"
+        workflow = (workflows / "ci.yml").read_text()
         job = workflow.split("  qualify-release-helper:\n", 1)[1].split("  check-worker-budget:\n", 1)[0]
         self.assertIn("    needs: plan_check\n", job)
-        self.assertIn(
-            "    if: ${{ !cancelled() && (github.event_name != 'pull_request' "
-            "|| needs.plan_check.outputs.release_helper == 'true') }}\n", job,
-        )
-        self.assertIn("      release_helper: ${{ steps.release_helper.outputs.changed }}\n", workflow)
-        step = workflow.split("- name: Compute release helper qualification\n", 1)[1]
-        script = textwrap.dedent(step.split("        run: |\n", 1)[1].split("\n\n", 1)[0])
+        self.assertIn("    uses: ./.github/workflows/release-helper.yml\n", job)
+        self.assertIn("    permissions:\n      contents: read\n", job)
+        self.assertNotIn("secrets:", job)
+        self.assertIn("source: ${{ github.event.pull_request.head.sha || github.sha }}", job)
+        self.assertIn("      release_helper: ${{ steps.release_helper.outputs.helper }}\n", workflow)
+        self.assertIn("      release_push: ${{ steps.release_push.outputs.changed }}\n", workflow)
+        self.assertIn("EVENT_BASE: ${{ github.event.pull_request.base.sha }}", workflow)
+        self.assertIn("EVENT_MERGE: ${{ github.sha }}", workflow)
+        self.assertIn('python3 scripts/apple_ci_impact.py "$EVENT_BASE" "$EVENT_MERGE" --github-output', workflow)
+        self.assertIn('python3 scripts/release_version.py push-version "$BEFORE" "$GITHUB_SHA"', workflow)
+        self.assertNotIn("labeled", workflow.split("\nconcurrency:", 1)[0])
 
-        inputs = [".github/workflows/ci.yml", "dev.py", "scripts/launchd_deploy_helper.py",
-                  "tests/devpy/test_simple_launchd_helper.py", "tests/integration/qualify_release_helper.py"]
-        harness = (ROOT / "tests/integration/qualify_release_helper.py").read_text()
-        for path in inputs[1:4]:
-            self.assertIn(f'"{path}"', harness)
-        with tempfile.TemporaryDirectory() as directory:
-            repo = Path(directory)
-            def git(*args):
-                subprocess.run(["git", "-C", directory, "-c", "user.name=t", "-c", "user.email=t@example.com",
-                                "-c", "commit.gpgsign=false", *args], check=True, capture_output=True)
+        for event, helper, version, cancelled, expected in (
+            ("pull_request", "true", "", False, ["ubuntu-latest"]),
+            ("pull_request", "false", "", False, []),
+            ("push", "", "true", False, ["ubuntu-latest", "macos-15"]),
+            ("push", "true", "false", False, []),
+            ("workflow_dispatch", "", "", False, ["ubuntu-latest", "macos-15"]),
+            ("push", "", "true", True, []),
+        ):
+            with self.subTest(event=event, helper=helper, version=version, cancelled=cancelled):
+                def evaluate(expression):
+                    expression = expression.replace("github.event_name", repr(event)).replace(
+                        "needs.plan_check.outputs.release_helper", repr(helper)).replace(
+                        "needs.plan_check.outputs.release_push", repr(version)).replace(
+                        "!cancelled()", repr(not cancelled))
+                    return eval(expression.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}})
 
-            def changed(base="main"):
-                output = repo / ".git" / "step-output"
-                output.write_text("")
-                subprocess.run(["bash", "-e", "-c", script], cwd=repo, check=True, capture_output=True,
-                               env=dict(os.environ, BASE_REF=base, GITHUB_OUTPUT=str(output)))
-                return output.read_text()
+                guard = " ".join(job.split("${{", 1)[1].split("}}", 1)[0].split())
+                platforms = job.split("platforms: ${{", 1)[1].split("}}", 1)[0].strip()
+                actual = json.loads(evaluate(platforms)) if evaluate(guard) else []
+                self.assertEqual(expected, actual)
 
-            git("init", "-q")
-            git("commit", "-q", "--allow-empty", "-m", "base")
-            git("update-ref", "refs/remotes/origin/main", "HEAD")
-            for path in [*inputs, "README.md", "tests/devpy/test_launchd_deploy.py"]:
-                with self.subTest(path=path):
-                    git("checkout", "-q", "--detach", "origin/main")
-                    (repo / path).parent.mkdir(parents=True, exist_ok=True)
-                    (repo / path).write_text("changed")
-                    git("add", "-A")
-                    git("commit", "-qm", "change")
-                    self.assertEqual(f"changed={str(path in inputs).lower()}\n", changed())
-            self.assertEqual("changed=true\n", changed(base="missing"))
+        helper = (workflows / "release-helper.yml").read_text()
+        self.assertIn("\n  workflow_call:\n", helper)
+        self.assertIn("\npermissions:\n  contents: read\n", helper)
+        for forbidden in ("secrets:", "environment:", "write", "pull_request_target", "concurrency:"):
+            self.assertNotIn(forbidden, helper)
+        self.assertIn("os: ${{ fromJSON(inputs.platforms) }}", helper)
+        self.assertIn("ref: ${{ inputs.source }}", helper)
+        self.assertIn("persist-credentials: false", helper)
+        self.assertIn('SOURCE_COMMIT: ${{ inputs.source }}', helper)
+        self.assertIn('--commit "$SOURCE_COMMIT"', helper)
+        self.assertIn("release-helper-qualification-${{ matrix.os }}-${{ github.run_attempt }}", helper)
+        self.assertIn("if-no-files-found: error", helper)
 
     def test_main_reports_a_release_helper_failure_without_delaying_the_ci_issue(self):
         workflow = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
         report = workflow.split("  report-release-helper:\n", 1)[1].split("\n\n", 1)[0]
-        self.assertIn("    needs: qualify-release-helper\n", report)
+        self.assertIn("    needs: [plan_check, qualify-release-helper]\n", report)
         self.assertIn("github.event_name == 'push' && github.ref == 'refs/heads/main'", report)
+        self.assertIn("needs.plan_check.outputs.release_push == 'true'", report)
         self.assertIn("result: ${{ needs.qualify-release-helper.result }}", report)
-        self.assertIn("      title: Release helper qualification failing on main\n", report)
+        self.assertIn("      title: Exact-source release helper qualification failing on main\n", report)
         for job in ("notify-main-failure", "close-main-failure"):
             needs = workflow.split(f"  {job}:\n", 1)[1].split("needs: ", 1)[1].splitlines()[0]
             self.assertNotIn("qualify-release-helper", needs)

@@ -1,0 +1,45 @@
+name: Apple Main
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select suites from this immutable push
+        id: select
+        env:
+          BEFORE: ${{ github.event.before }}
+        run: python3 scripts/apple_ci_main.py select "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+
+  validate:
+    name: ${{ matrix.suite }}
+    needs: plan
+    if: needs.plan.outputs.suites != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
+    concurrency:
+      group: apple-main-${{ matrix.suite }}
+      cancel-in-progress: false
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    uses: ./.github/workflows/apple-main-suite.yml
+    with:
+      suite: ${{ matrix.suite }}

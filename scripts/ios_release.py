@@ -38,7 +38,9 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PROJECT = ROOT / "ios/PhoenixMobile"
 REPOSITORY = "scottopell/phoenix-ide"
-WORKFLOW = ".github/workflows/ios.yml"
+WORKFLOW = ".github/workflows/apple-main.yml"
+IOS_WORKFLOW = ".github/workflows/ios.yml"
+IOS_JOB = re.compile(r"(unit|fixture) tests \(simulator\) — ([0-9a-f]{40})")
 BUNDLE_ID = "com.scottopell.phoenix-ide"
 MINIMUM_SDK = 26
 KEY_VARIABLES = ("APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_ISSUER_ID", "APP_STORE_CONNECT_API_KEY")
@@ -171,46 +173,67 @@ def xcodebuild_failure(action, lines):
 # --- gate -------------------------------------------------------------------------------------
 
 
-def ci_paths(workflow_text):
-    """The push path filter of ios.yml: what iOS CI is run for, so what its result covers."""
-    paths = []
-    in_push = in_paths = False
-    for line in workflow_text.splitlines():
-        if not line.strip() or line.lstrip().startswith("#"):
-            continue
-        indent = len(line) - len(line.lstrip())
-        if indent <= 2:
-            in_push, in_paths = line == "  push:", False
-        elif in_push and indent == 4:
-            in_paths = line == "    paths:"
-            if not in_paths and line != "    branches:":
-                raise ReleaseError(f"{WORKFLOW} has a push filter the gate does not understand: {line.strip()}")
-        elif in_paths:
-            # Only spellings that GitHub's filter and git's glob pathspec read alike.
-            item = re.fullmatch(r'      - "([A-Za-z0-9_./*-]+)"', line)
-            if not item:
-                raise ReleaseError(f"{WORKFLOW} has a path the gate does not understand: {line.strip()}")
-            paths.append(item[1])
-    if not paths:
-        raise ReleaseError(f"{WORKFLOW} has no push path filter to qualify against")
-    return paths
+def ios_inputs_changed(base, head):
+    try:
+        if __package__:
+            from .apple_ci_impact import compare
+        else:
+            from apple_ci_impact import compare
+    except ModuleNotFoundError as error:
+        if error.name == "tomllib":
+            raise ReleaseError("iOS CI comparison requires Python 3.11 or later") from error
+        raise
+    impact = compare(base, head, cwd=ROOT)
+    return not impact.complete or "ios" in impact.suites
 
 
-def qualifying_run(runs, same_inputs):
-    """The newest finished main run whose inputs are the build commit's. A cancelled one says nothing."""
+def qualifying_run(runs, list_jobs, same_inputs):
+    """Find a same-source pair of green iOS jobs; Apple Main's overall result is independent."""
     for candidate in sorted(runs, key=lambda item: item["run_number"], reverse=True):
         if (candidate.get("path"), candidate.get("event"), candidate.get("head_branch")) != (
             WORKFLOW, "push", "main",
-        ) or not same_inputs(candidate["head_sha"]):
+        ):
             continue
-        if candidate["status"] != "completed":
-            raise ReleaseError(f"iOS CI run {candidate['id']} of these sources has not finished")
-        if candidate["conclusion"] == "cancelled":
-            continue
-        if candidate["conclusion"] != "success":
-            raise ReleaseError(f"iOS CI run {candidate['id']} of these sources did not pass")
-        return candidate
-    raise ReleaseError("no iOS CI run on main covers these sources")
+
+        relevant = {}
+        for job in list_jobs(candidate["id"]):
+            # Reusable workflow jobs are named "<calling job> / <called job>".
+            _, separator, name = job["name"].rpartition(" / ")
+            if not separator or not (match := IOS_JOB.fullmatch(name)):
+                continue
+            suite, source = match.groups()
+            attempts = relevant.setdefault(source, {}).setdefault(suite, {})
+            attempt = job["run_attempt"]
+            if type(attempt) is not int or attempt <= 0 or attempt in attempts:
+                raise ReleaseError(f"iOS CI run {candidate['id']} has invalid {suite} attempts at {source}")
+            attempts[attempt] = (job["status"], job["conclusion"])
+
+        passed = []
+        incomplete = []
+        for source, jobs in relevant.items():
+            if not same_inputs(source, candidate["head_sha"]):
+                continue
+            desc = f"iOS CI run {candidate['id']} at {source}"
+            successful = set()
+            for suite, attempts in jobs.items():
+                for _, (status, conclusion) in sorted(attempts.items(), reverse=True):
+                    if status != "completed":
+                        raise ReleaseError(f"{desc}: {suite} has not finished")
+                    if conclusion in {"cancelled", "skipped"}:
+                        continue  # No result: leave the last actual execution in force.
+                    if conclusion != "success":
+                        raise ReleaseError(f"{desc}: {suite} did not pass ({conclusion})")
+                    successful.add(suite)
+                    break
+            if successful == {"unit", "fixture"}:
+                passed.append(source)
+            elif successful == jobs.keys() and candidate["conclusion"] != "cancelled":
+                incomplete.append(desc)
+        if incomplete:
+            raise ReleaseError(f"{incomplete[0]} has no result for both iOS jobs")
+        if passed:
+            return candidate, passed[0]
+    raise ReleaseError("no iOS CI run on main covers these sources; both Apple Main iOS jobs must pass")
 
 
 def require_head(sha):
@@ -230,26 +253,35 @@ def gate(sha):
     require_head(sha)
 
     def git(*arguments):
-        return subprocess.run(["git", *arguments], cwd=ROOT, capture_output=True, text=True)
+        return subprocess.run(["git", "--no-replace-objects", *arguments], cwd=ROOT, capture_output=True, text=True)
 
-    def ancestor(commit, of):
-        return git("merge-base", "--is-ancestor", commit, of).returncode == 0
+    def same_inputs(source, trigger):
+        # Actions loads both workflow definitions from the triggering commit even
+        # if the jobs check out a different source commit.
+        return (
+            re.fullmatch(r"[0-9a-f]{40}", trigger) is not None
+            and git("merge-base", "--is-ancestor", source, sha).returncode == 0
+            and git("diff", "--quiet", trigger, source, "--", WORKFLOW, IOS_WORKFLOW).returncode == 0
+            and not ios_inputs_changed(source, sha)
+        )
 
-    workflow = git("show", f"{sha}:{WORKFLOW}")
-    if workflow.returncode:
-        raise ReleaseError(f"{WORKFLOW} is missing at {sha}")
-    pathspecs = [f":(glob){path}" for path in ci_paths(workflow.stdout)]
+    def api_list(endpoint, field):
+        listing = run(
+            ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp", f"repos/{REPOSITORY}/actions/{endpoint}"],
+            capture_output=True, text=True, timeout=60,
+        )
+        return [item for page in json.loads(listing.stdout) for item in page[field]]
 
-    def same_inputs(commit):
-        return ancestor(commit, sha) and git("diff", "--quiet", commit, sha, "--", *pathspecs).returncode == 0
+    def list_jobs(run_id):
+        if type(run_id) is not int or run_id <= 0:
+            raise ReleaseError("GitHub returned an invalid Apple Main run ID")
+        # Rerunning only failed jobs need not run both iOS jobs again.
+        return api_list(f"runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
 
     query = urllib.parse.urlencode({"event": "push", "branch": "main", "per_page": 100})
-    listing = run(
-        ["gh", "api", f"repos/{REPOSITORY}/actions/workflows/ios.yml/runs?{query}"],
-        capture_output=True, text=True, timeout=60,
-    )
-    found = qualifying_run(json.loads(listing.stdout)["workflow_runs"], same_inputs)
-    print(f"iOS CI run {found['id']} at {found['head_sha']} covers {sha}")
+    listing = api_list(f"workflows/{Path(WORKFLOW).name}/runs?{query}", "workflow_runs")
+    found, source = qualifying_run(listing, list_jobs, same_inputs)
+    print(f"iOS CI run {found['id']} at {source} covers {sha}")
 
 
 # --- archive ----------------------------------------------------------------------------------
@@ -657,9 +689,13 @@ def notes(since):
     """What to test: the subjects of the commits since then that touch what iOS CI covers."""
     if not re.fullmatch(r"[0-9a-f]{7,40}", since):
         raise ReleaseError("SINCE must be a commit SHA")
-    pathspecs = [f":(glob){path}" for path in ci_paths((ROOT / WORKFLOW).read_text())]
-    subjects = git_output("log", "--no-merges", "--format=%s", f"{since}..HEAD", "--", *pathspecs)
-    return subjects.strip() or "No app changes."
+    commits = git_output("log", "--no-merges", "--format=%H%x00%P%x00%s", f"{since}..HEAD")
+    subjects = []
+    for line in commits.rstrip("\n").split("\n") if commits else ():
+        commit, parent, subject = line.split("\0", 2)
+        if not parent or ios_inputs_changed(parent, commit):
+            subjects.append(subject)
+    return "\n".join(subjects) or "No app changes."
 
 
 def simulator_runtime(listing, sdk):

@@ -1,53 +1,27 @@
 name: iOS
 
-# The iOS client is Swift and cannot be covered by ./dev.py check (Linux
-# lanes), so it gets its own macOS job: generate the Xcode project from
-# project.yml, build, and run the unit-test target on a simulator. Path-
-# filtered — Rust/UI-only changes never pay for a macOS runner.
-
 permissions:
   contents: read
 
 on:
-  pull_request:
-    paths:
-      - "scripts/ios_release.py"
-      - ".github/workflows/ios-testflight.yml"
-      - "ios/**"
-      - ".github/workflows/ios.yml"
-      - "crates/phoenix-markdown/**"
-      - "crates/phoenix-markdown-ffi/**"
-      - "ui/src/fixtures/assistantFinalization/acl-reply.md"
-      - "scripts/build-ios-markdown.sh"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-  push:
-    branches:
-      - main
-    paths:
-      - "scripts/ios_release.py"
-      - ".github/workflows/ios-testflight.yml"
-      - "ios/**"
-      - ".github/workflows/ios.yml"
-      - "crates/phoenix-markdown/**"
-      - "crates/phoenix-markdown-ffi/**"
-      - "ui/src/fixtures/assistantFinalization/acl-reply.md"
-      - "scripts/build-ios-markdown.sh"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "rust-toolchain.toml"
-
-concurrency:
-  group: ios-${{ github.ref }}
-  cancel-in-progress: true
+  workflow_call:
+    inputs:
+      source:
+        description: Full SHA to check out and test
+        type: string
+        required: true
+      base:
+        description: Full PR base SHA, or empty to run every fixture capture
+        type: string
+        default: ''
 
 jobs:
   test:
     # Two jobs side by side, each building what it tests: the unit tests with the device
     # build and the Release archive check, and the fixture UI tests. One job ran both in
     # turn and, with every test, no longer fit a slow runner's 75 minutes.
-    name: ${{ matrix.suite }} tests (simulator)
+    # TestFlight reads the tested commit from these job names, not the caller's SHA.
+    name: ${{ matrix.suite }} tests (simulator) — ${{ inputs.source }}
     strategy:
       fail-fast: false
       matrix:
@@ -66,9 +40,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          # A pull request's merge commit and its parents: the fixture step reads what
-          # the pull request changed.
-          fetch-depth: 2
+          ref: ${{ inputs.source }}
+          fetch-depth: ${{ matrix.suite == 'fixture' && inputs.base != '' && '0' || '1' }}
+          persist-credentials: false
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -140,16 +114,35 @@ jobs:
       - name: Test no-server fixture scheme
         if: matrix.suite == 'fixture'
         env:
-          ON_PULL_REQUEST: ${{ github.event_name == 'pull_request' }}
+          BASE: ${{ (github.event_name == 'pull_request' || github.event_name == 'pull_request_target') && inputs.base || '' }}
+          SOURCE: ${{ inputs.source }}
         run: |
-          set -o pipefail
-          # Which capture tests to skip: scripts/ios_capture_skips.sh decides, under its own
-          # strict mode, and fails for a watched path that does not exist (tests/devpy).
+          set -eo pipefail
+          # The exact PR head is checked out, not GitHub's synthetic merge. Run all
+          # captures unless there is one merge base and every changed path can be read.
+          capture_changes() {
+            local merge_base path
+            [[ "$BASE" =~ ^[0-9a-f]{40}$ && "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || return 1
+            [[ "$(git rev-parse --is-shallow-repository)" == false ]] || return 1
+            merge_base=$(git merge-base --all "$BASE" "$SOURCE") || return 1
+            [[ "$merge_base" =~ ^[0-9a-f]{40}$ ]] || return 1
+            git diff --no-renames --name-only -z "$merge_base" "$SOURCE" -- > "$RUNNER_TEMP/changed-paths.nul" || return 1
+            while IFS= read -r -d '' path; do
+              # The skip script reads a line per path. An ambiguous name or change
+              # to capture selection itself should never skip a test.
+              case "$path" in
+                *$'\n'*|scripts/ios_capture_skips.sh|.github/workflows/apple-pr.yml) return 1 ;;
+              esac
+              printf '%s\n' "$path" || return 1
+            done < "$RUNNER_TEMP/changed-paths.nul"
+          }
           changed=()
-          if [[ "$ON_PULL_REQUEST" == "true" ]]; then
-            # HEAD is the merge of the pull request into its base; HEAD^1 is the base.
-            git diff --name-only HEAD^1 HEAD > "$RUNNER_TEMP/changed-paths.txt"
-            changed=("$RUNNER_TEMP/changed-paths.txt")
+          if [[ -n "$BASE" ]]; then
+            if capture_changes > "$RUNNER_TEMP/changed-paths.txt"; then
+              changed=("$RUNNER_TEMP/changed-paths.txt")
+            else
+              echo 'Running every capture: no safe PR diff for selecting captures'
+            fi
           fi
           skips=$(bash "$GITHUB_WORKSPACE/scripts/ios_capture_skips.sh" "$GITHUB_WORKSPACE" "${changed[@]}")
           skip=()

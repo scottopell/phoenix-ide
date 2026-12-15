@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import subprocess
 import sys
 from dataclasses import dataclass
 
@@ -95,6 +96,31 @@ def latest_supported(tags: list[str]) -> ReleaseVersion | None:
     return max(versions, key=version_key)
 
 
+def push_version(before: str, after: str) -> str:
+    """Return the validated new package version, or empty for a non-version push."""
+    import tomllib
+
+    def read_version(commit: str) -> str:
+        if not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise ValueError("push comparison requires full lowercase commit SHAs")
+        try:
+            manifest = subprocess.run(
+                ["git", "show", f"{commit}:crates/phoenix-ide/Cargo.toml"],
+                check=True, capture_output=True, text=True,
+            ).stdout
+            version = tomllib.loads(manifest)["package"]["version"]
+        except (subprocess.SubprocessError, OSError, KeyError, TypeError, ValueError) as error:
+            raise ValueError(f"cannot read Phoenix package version at {commit}") from error
+        if not isinstance(version, str):
+            raise ValueError(f"Phoenix package version at {commit} is not a string")
+        return version
+
+    current = read_version(after)
+    if before != "0" * 40 and current == read_version(before):
+        return ""
+    return str(ReleaseVersion.parse(current))
+
+
 def _main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument(
@@ -103,6 +129,7 @@ def _main() -> int:
             "validate",
             "validate-tag",
             "validate-new-from-tags",
+            "push-version",
             "next",
             "next-from-tags",
             "channel",
@@ -111,8 +138,16 @@ def _main() -> int:
         ),
     )
     parser.add_argument("version", nargs="?")
+    parser.add_argument("after", nargs="?")
     args = parser.parse_args()
     try:
+        if args.command == "push-version":
+            if args.version is None or args.after is None:
+                parser.error("push-version requires before and after commit SHAs")
+            print(push_version(args.version, args.after))
+            return 0
+        if args.after is not None:
+            parser.error("unexpected extra argument")
         if args.command in ("next-from-tags", "validate-new-from-tags"):
             latest = latest_supported([line.strip() for line in sys.stdin if line.strip()])
             if args.command == "next-from-tags":

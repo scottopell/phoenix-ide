@@ -2,6 +2,7 @@
 
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -95,6 +96,39 @@ class ReleaseVersionTest(unittest.TestCase):
             text=True,
         )
         self.assertNotEqual(after_final.returncode, 0)
+
+    def test_push_version_compares_exact_git_objects_not_the_checkout(self) -> None:
+        helper = Path(__file__).with_name("release_version.py").resolve()
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                                                "-c", "commit.gpgsign=false", *args], cwd=tmp, text=True).strip()
+
+            def commit(version, description):
+                manifest.write_text(f'[package]\nname = "phoenix_ide"\nversion = "{version}"\ndescription = "{description}"\n')
+                git("add", str(manifest))
+                git("commit", "-qm", description)
+                return git("rev-parse", "HEAD")
+
+            def compare(before, after):
+                return subprocess.run([sys.executable, str(helper), "push-version", before, after],
+                                      cwd=tmp, text=True, capture_output=True)
+
+            git("init", "-q")
+            manifest = Path(tmp) / "crates/phoenix-ide/Cargo.toml"
+            manifest.parent.mkdir(parents=True)
+            before = commit("0.13.4-rc.1", "before")
+            bumped = commit("0.13.4-rc.2", "version-only bump")
+            after = commit("0.13.4-rc.2", "manifest metadata only")
+            invalid = commit("0.13.4-rc.0", "invalid version")
+            self.assertEqual(compare(before, after).stdout, "0.13.4-rc.2\n")
+            self.assertEqual(compare(bumped, after).stdout, "\n")
+            self.assertEqual(compare("0" * 40, after).stdout, "0.13.4-rc.2\n")
+            for base, head in (("HEAD", after), ("f" * 40, after), (before, invalid)):
+                with self.subTest(base=base, head=head):
+                    result = compare(base, head)
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertEqual(result.stdout, "")
 
     def test_preserves_historical_stable_apple_mapping(self) -> None:
         version = ReleaseVersion.parse("0.12.98")

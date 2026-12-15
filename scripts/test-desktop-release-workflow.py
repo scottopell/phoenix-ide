@@ -209,7 +209,7 @@ still_valid = subprocess.run(
 if still_valid.stdout != '0.13.3\n':
     raise SystemExit('a still-valid canceled release must remain explicitly retryable')
 
-version_check = workflow.index('VERSION=$(python3 scripts/release_version.py validate "$VERSION")')
+version_check = workflow.index('VERSION=$(python3 scripts/release_version.py push-version "$BEFORE" "$GITHUB_SHA")')
 tag_creation = workflow.index('git tag -a "$TAG"', version_check)
 if not version_check < tag_creation:
     raise SystemExit('bounded stable/RC version validation must precede tag creation')
@@ -844,6 +844,21 @@ for intel_mac, capability, expected_count in [('false', 'false', 7), ('false', '
     targets = ['aarch64-apple-darwin'] + (['x86_64-apple-darwin'] if intel_mac == 'true' else [])
     assert {name for name in payloads if name.endswith('-dSYM.zip')} == {f'phoenix_ide-{t}-dSYM.zip' for t in targets}
     assert not any(name.startswith('phoenix-browser-') and name.endswith('-debug') for name in payloads)
+    publish_shell = '\n'.join(line[10:] for line in publish_job.split('        run: |\n', 1)[1].splitlines())
+    for field, value in [('browser_cli', capability), ('intel_mac', intel_mac), ('tag', 'v0.13.0-rc.3'),
+                         ('commit', 'a' * 40), ('channel', 'rc')]:
+        publish_shell = publish_shell.replace('${{ needs.gate.outputs.' + field + ' }}', value)
+    with tempfile.TemporaryDirectory() as temporary:
+        directory = Path(temporary)
+        for payload in payloads:
+            (directory / payload).write_text('fixture')
+        for missing in payloads:
+            (directory / missing).unlink()
+            result = subprocess.run(['bash', '-euo', 'pipefail', '-c', publish_shell], cwd=directory,
+                                    capture_output=True, text=True)
+            assert result.returncode != 0 and f'missing required release asset: {missing}' in result.stdout
+            assert not (directory / 'SHA256SUMS').exists(), 'incomplete payload reached release assembly'
+            (directory / missing).write_text('fixture')
 
 # The source selects the macOS architectures: sources that package Intel keep their
 # published set on retry, and the current source builds Apple Silicon only.

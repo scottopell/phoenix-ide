@@ -220,7 +220,11 @@ Artifact production alone grants no deployment or compatibility authority. The e
 
 AT initial workflow admission for an ordinary version-push release or exact-tag retry, BEFORE downstream tag or publication jobs can run, THE SYSTEM SHALL identify the latest GitHub Actions run of `ci.yml` triggered by `push` on `main` whose head commit is the exact release source commit, SHALL wait up to 3600 seconds for that run to complete, AND SHALL proceed only when it completes successfully.
 
-The gate SHALL fail closed on an Actions API error, timeout, or any conclusion other than success. It SHALL NOT substitute a pull-request run, a parent or other commit's run, or another workflow. This requirement applies to historical exact-tag retries as well as new ordinary version pushes; a historical source without a qualifying exact-source run SHALL be refused.
+An automatic release SHALL require a change in the Phoenix server package version between the main push event's exact `before` and source commits. Release and CI SHALL use the same version comparison; a manifest edit that leaves the package version unchanged is not a release.
+
+For sources that include release-helper CI, the successful run SHALL also contain successful `ubuntu-latest` and `macos-15` release-helper jobs and a matching receipt from each successful upload in the selected attempt. The receipts SHALL identify the exact source, platform, tested helper, materializer, harness and test suite. A successful helper job retained in the selected attempt may supply its own receipt; a skipped or failed job cannot borrow an older receipt. A source on main before release-helper CI existed SHALL still require successful exact push CI, without requiring jobs that did not yet exist.
+
+The gate SHALL fail closed on an Actions API error, timeout, any conclusion other than success, or missing, expired or mismatched required receipts. It SHALL NOT substitute a pull-request run, a parent or other commit's run, or another workflow, including coalesced Apple CI. This requirement applies to historical exact-tag retries as well as new ordinary version pushes; a historical source without qualifying exact-source evidence SHALL be refused.
 
 A successful gate is an admission snapshot for that Release run. A partial rerun that retains the successful gate MAY reuse that admission; rerunning the gate SHALL requalify the exact source. The gate is not continuous monitoring of CI during builds or publication.
 

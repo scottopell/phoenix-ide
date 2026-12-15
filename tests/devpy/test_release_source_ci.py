@@ -1,3 +1,6 @@
+import base64
+import hashlib
+import io
 import importlib.util
 import json
 import os
@@ -7,6 +10,7 @@ import sys
 import tempfile
 from pathlib import Path
 import unittest
+import zipfile
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -21,6 +25,39 @@ def run(run_id=1, number=1, **changes):
              "path": ci.WORKFLOW, "head_sha": SHA, "event": "push",
              "head_branch": "main", "status": "completed", "conclusion": "success"}
     return value | changes
+
+
+def helper_evidence(legacy=False):
+    jobs, artifacts, receipts = [], [], {}
+    for index, (os, prefix) in enumerate(ci.PLATFORMS.items(), start=1):
+        name = f"release helper qualification ({os})"
+        jobs.append({
+            "name": name if legacy else f"qualify-release-helper / {name}",
+            "status": "completed", "conclusion": "success", "run_id": 1, "run_attempt": 2, "head_sha": SHA,
+            "steps": [
+                {"name": step, "status": "completed", "conclusion": "success",
+                 "started_at": "2026-01-01T00:00:10Z", "completed_at": "2026-01-01T00:00:20Z"}
+                for step in ("Materialize and qualify candidate release helper", "Upload qualification receipt")
+            ],
+        })
+        artifacts.append({
+            "id": index, "name": f"release-helper-qualification-{os}" + ("" if legacy else f"-{index}"),
+            "size_in_bytes": 50, "expired": False, "created_at": "2026-01-01T00:00:15Z",
+            "workflow_run": {"id": 1, "head_sha": SHA, "head_branch": "main"},
+        })
+        receipts[index] = {
+            "commit": SHA, "result": "passed", "platform": prefix + "fixture", "tests": 4,
+            "helper_path": ci.SOURCE_DIGESTS["helper_sha256"],
+            **{field: hashlib.sha256(b"fixture").hexdigest() for field in ci.SOURCE_DIGESTS},
+        }
+    return jobs, artifacts, receipts
+
+
+def archive(receipt):
+    contents = io.BytesIO()
+    with zipfile.ZipFile(contents, "w") as zipped:
+        zipped.writestr(ci.RECEIPT_FILE, json.dumps(receipt))
+    return contents.getvalue()
 
 
 class Clock:
@@ -55,7 +92,7 @@ class ReleaseSourceCiTests(unittest.TestCase):
                 raise response
             return response
 
-        with mock.patch.object(ci, "DEADLINE_SECONDS", deadline):
+        with mock.patch.object(ci, "DEADLINE_SECONDS", deadline), mock.patch.object(ci, "_historical_pre_helper", return_value=True):
             result = ci.qualify(SHA, api=api, monotonic=clock.monotonic, sleep=clock.sleep)
         return result, calls, clock
 
@@ -125,6 +162,65 @@ class ReleaseSourceCiTests(unittest.TestCase):
             with self.subTest(changed=changed), self.assertRaises(ValueError):
                 self.qualify_with([{"workflow_runs": [listing]}], detail=changed)
 
+    def test_exact_attempt_requires_both_helper_jobs_and_their_own_receipts(self):
+        listing = run(run_attempt=2)
+        for layout, mutation, error in (
+            ("legacy", None, None),
+            ("reusable", None, None),
+            ("reusable", lambda j, a, r: j.pop(), "exact CI helper job for macos-15"),
+            ("reusable", lambda j, a, r: j[0].update(conclusion="skipped"), "did not succeed"),
+            ("legacy", lambda j, a, r: j[0].update(run_attempt=1), "did not succeed"),
+            ("legacy", lambda j, a, r: j[1]["steps"][1].update(conclusion="skipped"), "did not succeed"),
+            ("reusable", lambda j, a, r: a.pop(), "matching release helper receipt for macos-15"),
+            ("reusable", lambda j, a, r: a[0].update(created_at="2025-12-31T00:00:00Z"), "matching release helper receipt"),
+            ("reusable", lambda j, a, r: a[0].update(expired=True), "matching release helper receipt"),
+            ("legacy", lambda j, a, r: a[1]["workflow_run"].update(id=3), "matching release helper receipt"),
+            ("reusable", lambda j, a, r: a.append(a[0].copy()), "found 2"),
+            ("legacy", lambda j, a, r: r[2].update(commit="b" * 40), "does not match"),
+            ("legacy", lambda j, a, r: r[1].update(helper_sha256="b" * 64), "does not match"),
+            ("reusable", lambda j, a, r: r[1].update(result="failure"), "does not match"),
+            ("reusable", lambda j, a, r: r[1].update(platform="macOS-fixture"), "does not match"),
+        ):
+            jobs, artifacts, receipts = helper_evidence(legacy=layout == "legacy")
+            if mutation is not None:
+                mutation(jobs, artifacts, receipts)
+            requests = []
+
+            def api(endpoint, timeout):
+                requests.append(endpoint)
+                if "/attempts/" in endpoint:
+                    self.assertIn("/runs/1/attempts/2/jobs?", endpoint)
+                    return {"jobs": jobs, "total_count": len(jobs)}
+                if "/runs/1/artifacts?" in endpoint:
+                    return {"artifacts": artifacts, "total_count": len(artifacts)}
+                if endpoint.endswith("/runs/1"):
+                    return listing
+                return {"workflow_runs": [listing]}
+
+            def download(endpoint, timeout):
+                index = int(endpoint.split("/")[-2])
+                return archive(receipts[index])
+
+            with self.subTest(layout=layout, error=error), mock.patch.object(ci, "_git") as git:
+                git.side_effect = lambda *args, **kw: mock.Mock(returncode=1, stdout=b"fixture")
+                if error is not None:
+                    with self.assertRaisesRegex(ValueError, error):
+                        ci.qualify(SHA, api=api, download=download)
+                else:
+                    self.assertEqual((1, 2), ci.qualify(SHA, api=api, download=download))
+                    self.assertTrue(requests[-1].endswith("/runs/1"))
+
+    def test_only_ancestors_of_pre_helper_main_are_exempt(self):
+        with mock.patch.object(ci, "_git") as git:
+            for code in (0, 1, 128):
+                git.return_value = mock.Mock(returncode=code)
+                if code == 128:
+                    with self.assertRaisesRegex(ValueError, "main history"):
+                        ci._historical_pre_helper(SHA)
+                else:
+                    self.assertEqual(code == 0, ci._historical_pre_helper(SHA))
+                git.assert_called_with("merge-base", "--is-ancestor", SHA, ci.FIRST_HELPER_CI + "^", check=False)
+
     def test_cli_prints_only_qualification_values(self):
         output = []
         with mock.patch.object(ci, "qualify", return_value=(42, 2)), mock.patch("builtins.print", side_effect=output.append):
@@ -140,7 +236,7 @@ class ReleaseSourceCiTests(unittest.TestCase):
                 ci.main(args)
 
     def test_api_uses_authenticated_gh_and_json(self):
-        completed = mock.Mock(stdout=json.dumps({"ok": True}))
+        completed = mock.Mock(stdout=b'{"ok": true}')
         with mock.patch.object(ci.subprocess, "run", return_value=completed) as launch:
             self.assertEqual(ci._api("repos/example", 9), {"ok": True})
         args, kwargs = launch.call_args
@@ -159,7 +255,7 @@ class WorkflowBoundaryTests(unittest.TestCase):
         for release in ("true", "false"):
             for event in ("push", "workflow_dispatch"):
                 for operation in ("", "retry-release", "release-frozen-rc7", "release-frozen-rc8",
-                                  "prepare-main", "prepare-frozen-rc8",
+                                  "prepare-main", "prepare-frozen-rc8", "prepare-frozen-rc9",
                                   "prepare-incident-237100-arm64", "prepare-incident-237100-linux-x86_64"):
                     expression = condition.replace("steps.ver.outputs.release", repr(release)).replace(
                         "github.event_name", repr(event)).replace("inputs.operation", repr(operation))
@@ -169,25 +265,40 @@ class WorkflowBoundaryTests(unittest.TestCase):
 
     def test_actual_command_qualifies_exact_source_and_fails_without_outputs(self):
         command = re.search(r"^        run: (.+)$", self.step, re.M).group(1)
-        for success in (True, False):
-            with self.subTest(success=success), tempfile.TemporaryDirectory() as directory:
+        for result_kind in ("success", "CI failure", "missing receipt"):
+            success = result_kind == "success"
+            with self.subTest(result=result_kind), tempfile.TemporaryDirectory() as directory:
                 tmp = Path(directory)
                 gh = tmp / "gh"
                 gh.write_text("#!" + sys.executable + "\n" +
-                              "import json, os, sys\n" +
+                              "import base64, json, os, sys\n" +
                               "assert os.environ['GH_TOKEN'] == 'fixture-token'\n" +
                               "assert sys.argv[1] == 'api'\n" +
                               "value = json.loads(os.environ['RUN_JSON'])\n" +
-                              "print(json.dumps(value if '/actions/runs/' in sys.argv[2] else {'workflow_runs': [value]}))\n")
+                              "path = sys.argv[2]\n" +
+                              "if '/attempts/2/jobs?' in path: print(os.environ['JOBS_JSON'])\n" +
+                              "elif '/runs/1/artifacts?' in path: print(os.environ['ARTIFACTS_JSON'])\n" +
+                              "elif path.endswith('/zip'): sys.stdout.buffer.write(base64.b64decode(os.environ['ZIP_' + path.split('/')[-2]]))\n" +
+                              "elif path.endswith('/runs/1'): print(json.dumps(value))\n" +
+                              "else: print(json.dumps({'workflow_runs': [value]}))\n")
                 gh.chmod(0o755)
+                git = tmp / "git"
+                git.write_text("#!/bin/bash\ncase $1 in merge-base) exit 1 ;; show) printf fixture ;; *) exit 2 ;; esac\n")
+                git.chmod(0o755)
+                jobs, artifacts, receipts = helper_evidence()
+                if result_kind == "missing receipt":
+                    artifacts.pop()
                 output = tmp / "output"
-                value = run(conclusion="success" if success else "failure")
+                value = run(run_attempt=2, conclusion="failure" if result_kind == "CI failure" else "success")
                 result = subprocess.run(["bash", "-e", "-c", command], cwd=ROOT, text=True,
                     capture_output=True, env=dict(os.environ, PATH=str(tmp)+os.pathsep+os.environ["PATH"],
-                    GH_TOKEN="fixture-token", SOURCE_COMMIT=SHA, GITHUB_OUTPUT=str(output), RUN_JSON=json.dumps(value)),
+                    GH_TOKEN="fixture-token", SOURCE_COMMIT=SHA, GITHUB_OUTPUT=str(output), RUN_JSON=json.dumps(value),
+                    JOBS_JSON=json.dumps({"jobs": jobs, "total_count": len(jobs)}),
+                    ARTIFACTS_JSON=json.dumps({"artifacts": artifacts, "total_count": len(artifacts)}),
+                    **{f"ZIP_{i}": base64.b64encode(archive(receipt)).decode() for i, receipt in receipts.items()}),
                     timeout=10)
                 self.assertEqual(result.returncode == 0, success, result.stderr)
-                self.assertEqual(output.read_text(), "qualification_ci_run=1\nqualification_ci_attempt=1\n" if success else "")
+                self.assertEqual(output.read_text(), "qualification_ci_run=1\nqualification_ci_attempt=2\n" if success else "")
 
     def test_gate_owns_qualification_before_any_mutation_job(self):
         self.assertIn("actions: read", self.gate)

@@ -1,0 +1,84 @@
+name: Apple PR
+
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, reopened, synchronize, labeled]
+
+permissions:
+  contents: read
+
+jobs:
+  select:
+    name: Verify Apple opt-in for this head
+    if: >-
+      (contains(github.event.pull_request.labels.*.name, 'ci:macos') && (github.event.action != 'labeled' || github.event.label.name == 'ci:macos')) ||
+      (contains(github.event.pull_request.labels.*.name, 'ci:ios') && (github.event.action != 'labeled' || github.event.label.name == 'ci:ios'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      macos: ${{ steps.select.outputs.macos }}
+      ios: ${{ steps.select.outputs.ios }}
+    steps:
+      - name: Check current head and labels without checking out PR code
+        id: select
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR: ${{ github.event.pull_request.number }}
+          HEAD: ${{ github.event.pull_request.head.sha }}
+          ACTION: ${{ github.event.action }}
+          LABEL: ${{ github.event.label.name }}
+          WANT_MACOS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:macos') }}
+          WANT_IOS: ${{ contains(github.event.pull_request.labels.*.name, 'ci:ios') }}
+        run: |
+          set -euo pipefail
+          gh api "repos/$REPO/pulls/$PR" | jq -r \
+            --arg head "$HEAD" --arg action "$ACTION" --arg label "$LABEL" \
+            --arg macos "$WANT_MACOS" --arg ios "$WANT_IOS" '
+              . as $pr |
+              def selected($name; $wanted): $wanted == "true" and
+                $pr.state == "open" and $pr.base.ref == "main" and $pr.head.sha == $head and
+                ($action != "labeled" or $label == $name) and
+                any($pr.labels[]; .name == $name);
+              "macos=\(selected("ci:macos"; $macos))",
+              "ios=\(selected("ci:ios"; $ios))"
+            ' >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: ${{ matrix.suite }}
+    needs: select
+    if: needs.select.outputs.macos == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [macos-app, native-launchd]
+    uses: ./.github/workflows/macos-app.yml
+    with:
+      suite: ${{ matrix.suite }}
+      source: ${{ github.event.pull_request.head.sha }}
+
+  bash-launch:
+    needs: select
+    if: needs.select.outputs.macos == 'true'
+    uses: ./.github/workflows/bash-launch.yml
+    with:
+      source: ${{ github.event.pull_request.head.sha }}
+
+  helper:
+    needs: select
+    if: needs.select.outputs.macos == 'true'
+    uses: ./.github/workflows/release-helper.yml
+    with:
+      source: ${{ github.event.pull_request.head.sha }}
+      platforms: '["macos-15"]'
+
+  ios:
+    needs: select
+    if: needs.select.outputs.ios == 'true'
+    uses: ./.github/workflows/ios.yml
+    with:
+      source: ${{ github.event.pull_request.head.sha }}
+      base: ${{ github.event.pull_request.base.sha }}
