@@ -590,7 +590,7 @@ Fresh multi-root Projects install a Phoenix-runtime-owned composition directory 
 The successor decision retains claim-CAS install authority and defines exact private installation and cancellation cleanup under one destination lock; the composition created by this lifecycle remains unexposed before publication (without restricting other shared roots), ordinary Close has no composition cleanup role, and same-UID hostile processes are outside the isolation boundary: [380](380_private-project-composition-install-and-cleanup.md), superseding ADR-379 and affecting REQ-CCR-001, REQ-CCR-003, and REQ-CCR-016.
 
 
-A singleton durable reservation binds the instance-owned Project composition parent before directory creation; interrupted or mismatched bindings fail closed, and identity checks are replacement detection rather than same-UID security: [381](381_instance_composition_parent_reservation_is_durable_and_fail_closed.md), affecting REQ-CCR-001.
+A singleton durable reservation binds the instance-owned Project composition parent before directory creation; interrupted or mismatched bindings fail closed, and identity checks are replacement detection rather than same-UID security: [381](381_instance-composition-parent-reservation-is-durable-and-fail-closed.md), affecting REQ-CCR-001.
 
 
 Composition-parent bootstrap failure does not block unrelated startup or legacy/single-root creation; new compositions require a verified ready parent, while existing authority remains bound to its persisted parent identity. Cancellation with no recorded stage has a separate locked absence-proof completion and performs no deletion: [382](382_composition-bootstrap-recovery-and-no-stage-cleanup.md), implementing REQ-CCR-016 and refining ADR-380/381.

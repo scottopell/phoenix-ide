@@ -13,6 +13,9 @@ pub struct ProjectCompositionParentBinding {
 impl Database {
     /// Reserves the one composition parent before any caller performs filesystem work.
     /// Returns false when this database already has a reservation or binding.
+    ///
+    /// # Errors
+    /// Returns an error if `path` is empty or the reservation cannot be persisted.
     pub async fn reserve_project_composition_parent(&self, path: &str) -> DbResult<bool> {
         if path.trim().is_empty() {
             return Err(DbError::Serialization(
@@ -40,6 +43,9 @@ impl Database {
     }
 
     /// Returns the persisted reservation or ready binding without performing filesystem I/O.
+    ///
+    /// # Errors
+    /// Returns an error if the binding cannot be read or contains an invalid state.
     pub async fn project_composition_parent_binding(
         &self,
     ) -> DbResult<Option<ProjectCompositionParentBinding>> {
@@ -74,6 +80,9 @@ impl Database {
     }
 
     /// Finalizes only the previously reserved exact path, with observed physical identity.
+    ///
+    /// # Errors
+    /// Returns an error if the reservation does not match or the binding cannot be persisted.
     pub async fn bind_project_composition_parent(
         &self,
         path: &str,

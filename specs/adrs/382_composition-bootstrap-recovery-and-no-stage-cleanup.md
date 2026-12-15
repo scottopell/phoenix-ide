@@ -34,7 +34,7 @@ For authority with a recorded stage identity, ADR-380's existing intent-before-r
 ## References
 
 - [ADR-380](380_private-project-composition-install-and-cleanup.md)
-- [ADR-381](381_instance_composition_parent_reservation_is_durable_and_fail_closed.md)
+- [ADR-381](381_instance-composition-parent-reservation-is-durable-and-fail-closed.md)
 - `project_composition_parent::initialize`
 - `project_composition_parent::verified_ready_binding`
 - `creation_worker::realize_owned_project_composition_inner`
