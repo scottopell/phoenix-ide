@@ -203,6 +203,11 @@ struct ConversationListView: View {
             .onChange(of: model.pendingOpenConversationId) {
                 consumePendingNavigation()
             }
+            .onChange(of: model.continuationToFollow) {
+                guard let follow = model.continuationToFollow else { return }
+                model.continuationToFollow = nil
+                navPath = Self.path(navPath, replacing: follow.from, with: follow.to)
+            }
         }
         .environment(\.openURL, OpenURLAction { url in
             guard let link = ConversationLink(url: url) else { return .systemAction }
@@ -256,6 +261,17 @@ struct ConversationListView: View {
     ) -> ConversationRoute {
         guard !showsHistory(route) else { return route }
         return path.last { $0.id == route.id && !showsHistory($0) } ?? route
+    }
+
+    /// A conversation that continued is shown by its continuation, in the same place in the
+    /// path. A route to one exact transcript stays on it.
+    static func path(
+        _ path: [ConversationRoute], replacing from: ConversationRoute, with to: ConversationRoute
+    ) -> [ConversationRoute] {
+        guard !from.exactTranscript, from != to, let index = path.lastIndex(of: from) else { return path }
+        var next = path
+        next[index] = to
+        return next
     }
 
     /// A link's conversation already in the path is gone back to; any other is pushed.

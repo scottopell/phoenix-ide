@@ -946,6 +946,12 @@ final class ConversationSession {
         return id
     }
 
+    /// The transcript this one continued in, once it has.
+    var successorConversationId: String? {
+        if case .handedOff(let successor?) = typedState { return successor }
+        return conversation?.continued_in_conv_id
+    }
+
     /// The generated continuation summary in this transcript, which a Continue names.
     var continuationSummaryMessageID: String? {
         messages.last { $0.message_type == "continuation" }?.message_id
