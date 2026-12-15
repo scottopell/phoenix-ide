@@ -1127,8 +1127,26 @@ mod tests {
         let marker_path_c = CString::new(marker_path.as_os_str().as_bytes()).unwrap();
         assert_eq!(unsafe { libc::mkfifo(marker_path_c.as_ptr(), 0o600) }, 0);
 
+        let (tx, rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let result = validate_owned_for_cleanup(&authority, &parent, &identity, true);
+            tx.send(result).unwrap();
+        });
+        let result = rx.recv_timeout(std::time::Duration::from_secs(20));
+        if result.is_err() {
+            use std::os::unix::fs::OpenOptionsExt;
+            let _unblock = OpenOptions::new()
+                .read(true)
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&marker_path)
+                .unwrap();
+            worker.join().unwrap();
+            panic!("FIFO marker validation blocked");
+        }
+        worker.join().unwrap();
         assert!(matches!(
-            validate_owned_for_cleanup(&authority, &parent, &identity, true),
+            result.unwrap(),
             Err(CompositionCleanupError::Conflict(_))
         ));
     }
