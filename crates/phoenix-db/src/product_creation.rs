@@ -6949,6 +6949,7 @@ mod product_creation_tests {
         );
     }
 
+    #[allow(clippy::too_many_lines)]
     async fn assert_project_managed_scope_binding_roots(
         db: &Database,
         product: &ProductConversationId,
