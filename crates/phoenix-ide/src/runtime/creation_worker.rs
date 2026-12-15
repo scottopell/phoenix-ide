@@ -9498,12 +9498,14 @@ mod product_creation_delivery_replay_tests {
                 &entries[0].1,
             )
             .await;
-        let refusal =
-            denied.expect_err("successor must not reissue the admitted link authorization");
+        let refusal = match denied {
+            Err(refusal) => refusal,
+            Ok(_) => panic!("successor must not reissue the admitted link authorization"),
+        };
         assert_eq!(
             refusal.to_string(),
-            "Project creation claim is no longer live",
-            "successor must receive the exact stale-claim refusal"
+            "Project composition link authorization already exists; admission cannot be retried",
+            "successor must receive the existing-authorization refusal"
         );
         let successor_receipts = db
             .project_composition_link_receipts(
