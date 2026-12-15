@@ -261,6 +261,7 @@ struct StateCardHeightKey: PreferenceKey {
 /// Rendered between the transcript and the composer. Quiet when idle.
 struct StateDetailView: View {
     @Environment(AppModel.self) private var model
+    @Environment(\.conversationRoute) private var route
     let session: ConversationSession
     /// Height left for the screen between its bars and the keyboard.
     var availableHeight: CGFloat = .infinity
@@ -293,6 +294,15 @@ struct StateDetailView: View {
             onAction: session.actions(session.current))
         .onChange(of: session.continuedInto) {
             if let next = session.takeContinuation() { model.pendingOpenConversationId = next }
+        }
+        // A conversation that continued is followed to its continuation, as the web follows
+        // the product conversation.
+        .onChange(of: session.successorConversationId, initial: true) {
+            guard let successor = session.successorConversationId, let route else { return }
+            let to = ConversationRoute(model.resolvedNavigationConversationId(
+                aggregateId: model.listStore.aggregateId(forTranscriptRowId: successor),
+                latestTranscriptRowId: successor))
+            model.continuationToFollow = ContinuationFollow(from: route, to: to)
         }
     }
 }

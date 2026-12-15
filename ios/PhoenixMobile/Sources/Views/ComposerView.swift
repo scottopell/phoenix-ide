@@ -130,6 +130,30 @@ struct ComposerView: View {
                     .padding(.top, 4)
             }
 
+            if let closed = ComposerClosedReason(
+                state: session.typedState, acceptsActions: session.acceptsConversationActions,
+                successor: session.successorConversationId) {
+                HStack(spacing: 6) {
+                    Text(closed.text)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    if let successor = closed.successor {
+                        NavigationLink(value: ConversationRoute(model.resolvedNavigationConversationId(
+                            aggregateId: model.listStore.aggregateId(forTranscriptRowId: successor),
+                            latestTranscriptRowId: successor))) {
+                            Text(ComposerClosedReason.openContinuation)
+                        }
+                        .font(.caption.bold())
+                        .accessibilityIdentifier("conversation.openContinuation")
+                    }
+                    Spacer(minLength: 0)
+                }
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("conversation.composerClosed")
+            }
+
             ComposerInputRow(
                 draft: $draft.text,
                 isOnline: model.connectivity.isOnline,
@@ -228,6 +252,49 @@ struct ComposerView: View {
         Task {
             defer { isSubmitting = false }
             if await session.sendDraft() { attachmentError = nil }
+        }
+    }
+}
+
+/// Why the composer cannot send in a conversation that takes no more messages, said
+/// beside it; nil while it can, or while it waits for something that will pass (a turn,
+/// a question, an approval), which the state area shows.
+struct ComposerClosedReason: Equatable {
+    let text: String
+    /// The continuation the conversation continued in, to open from here.
+    let successor: String?
+
+    static let openContinuation = "Open it"
+
+    init?(state: ConversationState, acceptsActions: Bool, successor: String?) {
+        if let successor, Self.closed(state) != nil || !acceptsActions {
+            self.init(text: "This conversation continued.", successor: successor)
+            return
+        }
+        guard acceptsActions else {
+            self.init(text: "This conversation takes no more messages.", successor: nil)
+            return
+        }
+        guard let text = Self.closed(state) else { return nil }
+        self.init(text: text, successor: nil)
+    }
+
+    private init(text: String, successor: String?) {
+        self.text = text
+        self.successor = successor
+    }
+
+    /// What a state that takes no more messages says.
+    private static func closed(_ state: ConversationState) -> String? {
+        switch state {
+        case .contextExhausted: "The context is full: continue it to keep working."
+        case .handedOff: "This conversation continued."
+        case .terminal: "This conversation is closed."
+        case .completed, .failed: "This sub-agent has finished."
+        case .creationFailed, .creationCancelled: "This conversation was not created."
+        case .recoverableContinuationFailure: "The continuation summary failed: retry it to keep working."
+        case .error(_, let kind) where !kind.isUserResumable: "This error can't be resumed: see the error above."
+        default: nil
         }
     }
 }

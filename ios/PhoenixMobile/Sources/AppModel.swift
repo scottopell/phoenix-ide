@@ -938,6 +938,9 @@ final class AppModel {
     var pendingOpenConversationId: String?
     /// The message a followed link opens its transcript at; the transcript's view takes it.
     var linkedMessage: LinkedMessage?
+    /// An open conversation was continued in another transcript: the list view puts the
+    /// continuation in place of the route that showed it, and clears this.
+    var continuationToFollow: ContinuationFollow?
     /// How often a notification tap opened each conversation: a view that stays
     /// on screen through one learns of it here.
     private(set) var notificationOpens: [String: Int] = [:]
@@ -2311,4 +2314,10 @@ final class NotificationRouter: NSObject, UNUserNotificationCenterDelegate {
     ) {
         completionHandler([])
     }
+}
+
+/// A route whose conversation continued, and the route of its continuation.
+struct ContinuationFollow: Equatable {
+    let from: ConversationRoute
+    let to: ConversationRoute
 }
