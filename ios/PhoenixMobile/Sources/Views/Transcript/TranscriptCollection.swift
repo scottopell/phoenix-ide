@@ -678,7 +678,7 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
 /// The values of the transcript's environment its rows read; the rest each cell's hosting
 /// controller takes from its traits (ADR-370).
 struct TranscriptRowEnvironment {
-    let addNote: ((MarkdownSelection) -> Void)?
+    let notes: ((MarkdownNoteRequest) -> Void)?
     let annotationMarks: [MarkdownAnnotationMark]
     let emphasized: Set<Int>
     let sourceServerURL: String
@@ -687,7 +687,7 @@ struct TranscriptRowEnvironment {
     let model: AppModel?
 
     init(values: EnvironmentValues, model: AppModel?) {
-        addNote = values.markdownAddNote
+        notes = values.markdownNotes
         annotationMarks = values.markdownAnnotationMarks
         emphasized = values.markdownEmphasized
         sourceServerURL = values.sourceServerURL
@@ -711,7 +711,7 @@ final class TranscriptRowContext {
     @ObservationIgnored let rowState = TranscriptRowState()
     /// The text blocks the rows draw, which the transcript's jumps are handed to.
     @ObservationIgnored let jumpTargets = MarkdownJumpTargets()
-    @ObservationIgnored private var addNote: ((MarkdownSelection) -> Void)?
+    @ObservationIgnored private var notes: ((MarkdownNoteRequest) -> Void)?
     /// The transcript's link action, which opens links into Phoenix in the app: each
     /// cell's hosting root would otherwise have the system's.
     @ObservationIgnored private var openURL: OpenURLAction?
@@ -725,9 +725,9 @@ final class TranscriptRowContext {
         if annotationMarks != values.annotationMarks { annotationMarks = values.annotationMarks }
         if emphasized != values.emphasized { emphasized = values.emphasized }
         if sourceServerURL != values.sourceServerURL { sourceServerURL = values.sourceServerURL }
-        if acceptsNotes != (values.addNote != nil) { acceptsNotes = values.addNote != nil }
+        if acceptsNotes != (values.notes != nil) { acceptsNotes = values.notes != nil }
         if model !== values.model { model = values.model }
-        addNote = values.addNote
+        notes = values.notes
         openURL = values.openURL
     }
 
@@ -739,8 +739,8 @@ final class TranscriptRowContext {
     }
 
     /// The latest note action, through one that does not change while notes are accepted.
-    var addNoteAction: ((MarkdownSelection) -> Void)? {
-        acceptsNotes ? { [weak self] in self?.addNote?($0) } : nil
+    var notesAction: ((MarkdownNoteRequest) -> Void)? {
+        acceptsNotes ? { [weak self] in self?.notes?($0) } : nil
     }
 }
 
@@ -751,7 +751,7 @@ private struct ContextualRow<Content: View>: View {
 
     var body: some View {
         content(context)
-            .environment(\.markdownAddNote, context.addNoteAction)
+            .environment(\.markdownNotes, context.notesAction)
             .environment(\.markdownAnnotationMarks, context.annotationMarks)
             .environment(\.markdownEmphasized, context.emphasized)
             .environment(\.markdownJumpTargets, context.jumpTargets)

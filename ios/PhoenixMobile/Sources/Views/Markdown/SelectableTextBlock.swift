@@ -98,8 +98,18 @@ extension MarkdownSelection {
     }
 }
 
-private struct MarkdownAddNoteKey: EnvironmentKey {
-    static let defaultValue: ((MarkdownSelection) -> Void)? = nil
+/// What a transcript passage asks of the note dock (REQ-IOS-025).
+enum MarkdownNoteRequest: Equatable {
+    /// Add note, from the edit menu or an accessibility action: a note on the passage.
+    case add(MarkdownSelection)
+    /// The reader selected the passage: the dock follows it while its note is blank.
+    case follow(MarkdownSelection)
+    /// The selection in this block went away.
+    case cleared(messageID: String, blockIndex: UInt32)
+}
+
+private struct MarkdownNotesKey: EnvironmentKey {
+    static let defaultValue: ((MarkdownNoteRequest) -> Void)? = nil
 }
 
 /// An annotated passage of a block (REQ-IOS-025): its UTF-16 range in the block's
@@ -281,11 +291,12 @@ private struct MarkdownMessageIDKey: EnvironmentKey {
 }
 
 extension EnvironmentValues {
-    /// Starts a note on a passage: offered as Add note in a selection's edit menu, and
-    /// for the whole block as an accessibility action. Nil where notes are not offered.
-    var markdownAddNote: ((MarkdownSelection) -> Void)? {
-        get { self[MarkdownAddNoteKey.self] }
-        set { self[MarkdownAddNoteKey.self] = newValue }
+    /// Notes on passages: Add note in a selection's edit menu and, for the whole block,
+    /// as an accessibility action; and the selection itself, which the dock follows.
+    /// Nil where notes are not offered.
+    var markdownNotes: ((MarkdownNoteRequest) -> Void)? {
+        get { self[MarkdownNotesKey.self] }
+        set { self[MarkdownNotesKey.self] = newValue }
     }
 
     /// The passage to bring into view.
@@ -316,6 +327,20 @@ extension EnvironmentValues {
 final class MarkdownTextView: UITextView, MarkdownJumpTarget {
     var opensLink: (URL) -> Void = { _ in }
     func follow(_ url: URL) { opensLink(url) }
+
+    /// Told when the view gives up being first responder: a tap elsewhere clears a
+    /// selection that way, without a selection change.
+    var resigned: () -> Void = {}
+
+    override func resignFirstResponder() -> Bool {
+        let resigned = super.resignFirstResponder()
+        guard resigned else { return false }
+        // Otherwise the same passage comes back on the next press without a selection
+        // change, and the dock would not follow it.
+        selectedTextRange = nil
+        self.resigned()
+        return true
+    }
 
     /// The block it draws: its message, its index, and whether it draws only the start.
     var block: (messageID: String, index: Int, isStart: Bool)?
@@ -549,7 +574,7 @@ struct SelectableTextBlock: UIViewRepresentable {
     @Environment(\.markdownEmphasized) private var emphasized
     @Environment(\.markdownJump) private var jump
     @Environment(\.markdownJumpTargets) private var jumpTargets
-    @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownNotes) private var notes
 
     private var metrics: MarkdownMetrics { MarkdownMetrics(size, legibility: legibility) }
 
@@ -579,10 +604,11 @@ struct SelectableTextBlock: UIViewRepresentable {
         coordinator.updated()
         coordinator.open = { openURL($0) }
         coordinator.messageID = messageID
-        coordinator.addNote = addNote
-        if let addNote, let selection = MarkdownSelection.whole(whole ?? text, messageID: messageID) {
+        coordinator.notes = notes
+        view.resigned = { [weak coordinator] in coordinator?.selectionWentAway() }
+        if let notes, let selection = MarkdownSelection.whole(whole ?? text, messageID: messageID) {
             view.blockActions = [UIAccessibilityCustomAction(name: "Add note") { _ in
-                addNote(selection)
+                notes(.add(selection))
                 return true
             }]
         } else if !view.blockActions.isEmpty {
@@ -716,7 +742,7 @@ struct SelectableTextBlock: UIViewRepresentable {
         fileprivate(set) var assignments = 0
         var messageID = ""
         var open: (URL) -> Void = { _ in }
-        var addNote: ((MarkdownSelection) -> Void)?
+        var notes: ((MarkdownNoteRequest) -> Void)?
 
         func textView(
             _ textView: UITextView, primaryActionFor textItem: UITextItem, defaultAction: UIAction
@@ -746,15 +772,35 @@ struct SelectableTextBlock: UIViewRepresentable {
             _ textView: UITextView, editMenuForTextIn range: NSRange,
             suggestedActions: [UIMenuElement]
         ) -> UIMenu? {
-            guard let addNote, let selection = selection(range, in: textView.text),
+            guard let notes, let selection = selection(range, in: textView.text),
                   !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
             else { return nil }
             let item = UIAction(title: "Add note", image: UIImage(systemName: "text.bubble")) { [weak textView] _ in
-                addNote(selection)
+                notes(.add(selection))
                 // The passage is now drawn as noted; the selection would hide that.
                 textView?.selectedTextRange = nil
             }
             return UIMenu(children: [item] + suggestedActions)
+        }
+
+        /// A selection opens the note dock on it, and the dock follows the handles; one
+        /// that goes away is reported, for a blank note to close. Not with VoiceOver, where
+        /// Add note stays the way in.
+        func textViewDidChangeSelection(_ textView: UITextView) {
+            guard let notes, !UIAccessibility.isVoiceOverRunning else { return }
+            let range = textView.selectedRange
+            if range.length == 0 {
+                // Assigning the text also moves an empty selection; only the reader's counts.
+                if textView.isFirstResponder { selectionWentAway() }
+            } else if let selection = selection(range, in: textView.text),
+                      !selection.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                notes(.follow(selection))
+            }
+        }
+
+        func selectionWentAway() {
+            guard let notes, !UIAccessibility.isVoiceOverRunning, let index = content?.text.blockIndex else { return }
+            notes(.cleared(messageID: messageID, blockIndex: index))
         }
 
         private var measured: (content: Content, width: CGFloat, height: CGFloat)?

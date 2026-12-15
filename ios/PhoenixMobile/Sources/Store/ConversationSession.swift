@@ -471,19 +471,31 @@ final class ConversationSession {
     /// accepted, or the dock holds note text.
     @discardableResult
     func startNote(on selection: MarkdownSelection) -> Bool {
-        guard acceptsChatMessage,
-              let message = messages.first(where: { $0.message_id == selection.messageID }),
-              message.message_type == "agent"
-        else { return false }
-        let anchor = DraftTextAnchor(
-            message_id: message.message_id, sequence_id: message.sequence_id,
-            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
-            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
+        guard let anchor = noteAnchor(selection) else { return false }
         guard draft.startNote(at: anchor) else {
             lastErrorToast = "Add the open note to your message, or discard it, before starting another."
             return false
         }
         return true
+    }
+
+    /// The dock follows a selection in a finalized agent message while its note is blank
+    /// (REQ-IOS-025). Says nothing when it does not.
+    @discardableResult
+    func followSelection(_ selection: MarkdownSelection) -> Bool {
+        guard let anchor = noteAnchor(selection) else { return false }
+        return draft.followSelection(at: anchor)
+    }
+
+    private func noteAnchor(_ selection: MarkdownSelection) -> DraftTextAnchor? {
+        guard acceptsChatMessage,
+              let message = messages.first(where: { $0.message_id == selection.messageID }),
+              message.message_type == "agent"
+        else { return nil }
+        return DraftTextAnchor(
+            message_id: message.message_id, sequence_id: message.sequence_id,
+            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
+            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
     }
 
     /// Opens the disclosures around an annotation's passage, so that a jump to it

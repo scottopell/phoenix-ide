@@ -163,7 +163,7 @@ struct MarkdownShowAllButton: View {
     /// The jump the sheet's text brings into view: one of its own, as the transcript's
     /// was acted on when it was passed here.
     @RowLocal private var jump: MarkdownJump? = nil
-    @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownNotes) private var notes
     @Environment(\.markdownMessageID) private var messageID
     @Environment(\.openURL) private var openURL
 
@@ -187,10 +187,12 @@ struct MarkdownShowAllButton: View {
                             return .handled
                         })
                         // A note is written in the dock, below this sheet.
-                        .environment(\.markdownAddNote, addNote.map { add in
-                            { selection in
+                        // A selection here does not open the dock: the sheet covers it.
+                        .environment(\.markdownNotes, notes.map { notes in
+                            { request in
+                                guard case .add = request else { return }
                                 isShown = false
-                                add(selection)
+                                notes(request)
                             }
                         })
                         .padding(.horizontal, 12)

@@ -36,13 +36,14 @@ final class MarkdownTableCanvasTests: XCTestCase {
 
     private func drawn(
         _ source: String, marks: [MarkdownAnnotationMark] = [], emphasized: Set<Int> = [],
-        addNote: ((MarkdownSelection) -> Void)? = nil, opened: ((URL) -> Void)? = nil
+        addNote: ((MarkdownSelection) -> Void)? = nil, notes: ((MarkdownNoteRequest) -> Void)? = nil,
+        opened: ((URL) -> Void)? = nil
     ) throws -> UIView {
         let content = JSONValue.array([.object(["type": .string("text"), "text": .string(source)])])
         let view = AgentMessageView(messageID: "m-1", content: content)
             .environment(\.markdownAnnotationMarks, marks)
             .environment(\.markdownEmphasized, emphasized)
-            .environment(\.markdownAddNote, addNote)
+            .environment(\.markdownNotes, notes ?? addNote.map { add in { if case .add(let selection) = $0 { add(selection) } } })
             .environment(\.openURL, OpenURLAction { url in
                 opened?(url)
                 return .handled
@@ -139,6 +140,28 @@ final class MarkdownTableCanvasTests: XCTestCase {
             CGRect(x: 71.64, y: 328.29, width: 14.00, height: 16.00),
             CGRect(x: 216.09, y: 328.29, width: 14.00, height: 16.00),
         ], "badges")
+    }
+
+    /// REQ-IOS-025: the dock follows a selection in a cell and hears when it goes away.
+    func testASelectionInACellIsReportedAndItsClearing() throws {
+        let source = "| Host | State |\n| --- | --- |\n| Host 1 in the west region | ready after the migration |"
+        var requests: [MarkdownNoteRequest] = []
+        let root = try drawn(source, notes: { requests.append($0) })
+        let canvas = try XCTUnwrap(canvases(root).first)
+        let cell = try XCTUnwrap(canvas.cells.first { $0.string == "Host 1 in the west region" })
+        let start = cell.start + ("Host 1 in the " as NSString).length
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 4))
+        guard case .follow(let selection) = requests.last else { return XCTFail("\(requests)") }
+        XCTAssertEqual(selection.text, "west")
+        XCTAssertEqual(selection.range, NSRange(location: ("Host 1 in the " as NSString).length, length: 4))
+        canvas.selectedTextRange = MarkdownTableTextRange(NSRange(location: start, length: 11))
+        guard case .follow(let moved) = requests.last else { return XCTFail("\(requests)") }
+        XCTAssertEqual(moved.text, "west region", "a handle drag moves it")
+        canvas.selectedTextRange = nil
+        XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: selection.blockIndex))
+        let count = requests.count
+        canvas.selectedTextRange = nil
+        XCTAssertEqual(requests.count, count, "nothing more when there was no selection")
     }
 
     /// A selection stays in the cell it began in; Copy copies it, and Add note is on it.

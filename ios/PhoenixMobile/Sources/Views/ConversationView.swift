@@ -251,9 +251,16 @@ struct ConversationView: View {
                     loadEarlier: loadEarlierContext,
                     older: session.olderMessages,
                     loadOlder: { [session] in Task { await session.loadOlder() } })
-                    .environment(\.markdownAddNote, session.acceptsChatMessage ? { [session] in
-                        if !session.startNote(on: $0) {
-                            AccessibilityNotification.Announcement("Add or discard the open note first").post()
+                    .environment(\.markdownNotes, session.acceptsChatMessage ? { [session] request in
+                        switch request {
+                        case .add(let selection):
+                            if !session.startNote(on: selection) {
+                                AccessibilityNotification.Announcement("Add or discard the open note first").post()
+                            }
+                        case .follow(let selection):
+                            session.followSelection(selection)
+                        case .cleared(let messageID, let blockIndex):
+                            session.draft.selectionCleared(messageID: messageID, blockIndex: Int(blockIndex))
                         }
                     } : nil)
                     .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)
