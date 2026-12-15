@@ -3,7 +3,7 @@
 
 use std::{collections::BTreeMap, sync::Arc};
 
-use axum::{routing::post, Json, Router};
+use axum::{response::IntoResponse, routing::post, Json, Router};
 use phoenix_core::domain::{
     tool_availability::ToolAvailability,
     tool_discovery::{tool_search_definition, ToolDiscoveryMode},
@@ -117,7 +117,17 @@ impl CredentialSource for FakeCredential {
     }
 }
 
-async fn capture(spec: ModelSpec, request: &LlmRequest, reply: Value) -> (Value, LlmResponse) {
+#[derive(Clone)]
+enum FixtureReply {
+    Json(Value),
+    ResponsesStream(Value),
+}
+
+async fn capture(
+    spec: ModelSpec,
+    request: &LlmRequest,
+    reply: FixtureReply,
+) -> (Value, LlmResponse) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let origin = format!("http://{}", listener.local_addr().unwrap());
     let (path, discovery) = match spec.backend {
@@ -133,6 +143,7 @@ async fn capture(spec: ModelSpec, request: &LlmRequest, reply: Value) -> (Value,
         ModelBackend::OpenAIChatCompletions => ("/v1/chat/completions", ToolDiscoveryMode::Local),
         ModelBackend::Mock => unreachable!(),
     };
+    let stream = matches!(reply, FixtureReply::ResponsesStream(_));
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let app = Router::new().route(
         path,
@@ -141,7 +152,17 @@ async fn capture(spec: ModelSpec, request: &LlmRequest, reply: Value) -> (Value,
             let reply = reply.clone();
             async move {
                 tx.send(body).unwrap();
-                Json(reply)
+                match reply {
+                    FixtureReply::Json(reply) => Json(reply).into_response(),
+                    FixtureReply::ResponsesStream(reply) => {
+                        let terminal = json!({"type":"response.completed", "response":reply});
+                        (
+                            [("content-type", "text/event-stream")],
+                            format!("event: response.completed\ndata: {terminal}\n\n"),
+                        )
+                            .into_response()
+                    }
+                }
             }
         }),
     );
@@ -156,10 +177,14 @@ async fn capture(spec: ModelSpec, request: &LlmRequest, reply: Value) -> (Value,
         BTreeMap::new(),
     );
     assert_eq!(service.tool_discovery_mode(), discovery);
-    let response = phoenix_time::timer::timeout(
-        phoenix_time::Duration::from_secs(10),
-        service.complete(request),
-    )
+    let (chunks, _received) = tokio::sync::mpsc::channel(16);
+    let response = phoenix_time::timer::timeout(phoenix_time::Duration::from_secs(15), async {
+        if stream {
+            service.complete_streaming(request, &chunks).await
+        } else {
+            service.complete(request).await
+        }
+    })
     .await;
     server.abort();
     (
@@ -290,7 +315,12 @@ async fn decide_task_proposal_registered_wire_contract() {
     ] {
         let is_chat = spec.backend == ModelBackend::OpenAIChatCompletions;
         let reply = reply(&spec, std::slice::from_ref(&approve));
-        let (wire, parsed) = capture(spec, &request(&definitions, mode), reply).await;
+        let (wire, parsed) = capture(
+            spec,
+            &request(&definitions, mode),
+            FixtureReply::Json(reply),
+        )
+        .await;
         assert_wire(&wire["tools"], &definitions, schema_key, is_chat);
         assert_eq!(parsed.tool_uses(), vec![("call-0", DECIDE, &approve)]);
         if mode == Anthropic {
@@ -394,7 +424,7 @@ async fn decide_task_proposal_rc42_flat_schema_wire_comparison() {
     let (wire, _) = capture(
         spec,
         &request(&definitions, ToolDiscoveryMode::Eager),
-        reply,
+        FixtureReply::Json(reply),
     )
     .await;
     let declaration = declaration(&wire["tools"], DECIDE, false);
@@ -407,19 +437,15 @@ async fn decide_task_proposal_rc42_flat_schema_wire_comparison() {
     assert_eq!(schema["properties"]["feedback"]["type"], "string");
 }
 
-#[tokio::test]
-async fn decide_task_proposal_provider_arguments_reach_registered_decoder() {
-    const PRIVATE: &str = "private-feedback-fixture";
-    let (coordinator, registry) = registry().await;
-    let definitions = definitions(&registry);
-    let tool = registry.find_tool(DECIDE).unwrap();
+const PRIVATE: &str = "private-feedback-fixture";
+
+fn argument_cases(at_limit: &str) -> Vec<(&'static str, Value, bool)> {
     let mut legacy_null = input(json!("reject"));
     legacy_null["feedback"] = Value::Null;
     let mut legacy_changes = input(json!("request_changes"));
     legacy_changes["feedback"] = json!("  keep surrounding spaces \n");
     let mut legacy_bad_approval = input(json!("approve"));
     legacy_bad_approval["feedback"] = json!(PRIVATE);
-    let at_limit = "é".repeat(16_384);
     let mut mixed = input(json!({"action":"approve"}));
     mixed["feedback"] = Value::Null;
     let mut unknown_root = input(json!({"action":"approve"}));
@@ -428,7 +454,7 @@ async fn decide_task_proposal_provider_arguments_reach_registered_decoder() {
     explicit_local["instance"] = json!("local");
     let mut missing_decision = input(Value::Null);
     missing_decision.as_object_mut().unwrap().remove("decision");
-    let cases = [
+    vec![
         ("approve", input(json!({"action":"approve"})), true),
         ("reject on explicit local", explicit_local, true),
         (
@@ -471,16 +497,27 @@ async fn decide_task_proposal_provider_arguments_reach_registered_decoder() {
         ),
         ("unknown root field", unknown_root, false),
         ("mixed legacy and nested", mixed, false),
-    ];
+    ]
+}
+
+#[tokio::test]
+async fn decide_task_proposal_provider_arguments_reach_registered_decoder() {
+    let (coordinator, registry) = registry().await;
+    let definitions = definitions(&registry);
+    let tool = registry.find_tool(DECIDE).unwrap();
+    let at_limit = "é".repeat(16_384);
+    let cases = argument_cases(&at_limit);
     let inputs: Vec<_> = cases.iter().map(|(_, input, _)| input.clone()).collect();
     let spec = model(RESPONSES_MODEL);
     let reply = reply(&spec, &inputs);
-    let (_, parsed) = capture(
+    let (wire, parsed) = capture(
         spec,
         &request(&definitions, ToolDiscoveryMode::Eager),
-        reply,
+        FixtureReply::ResponsesStream(reply),
     )
     .await;
+    assert_eq!(wire["stream"], true);
+    assert_wire(&wire["tools"], &definitions, "parameters", false);
     let calls = parsed.tool_uses();
     assert_eq!(calls.len(), cases.len());
     for ((label, expected, valid), (_, name, input)) in cases.iter().zip(calls) {
