@@ -26,7 +26,7 @@ struct QuestionSettlements: Equatable {
                 switch resolution.outcome {
                 case .answered: byAskMessage[resolution.ask_message_id] = .answered(Self.text(message.content))
                 case .dismissed: byAskMessage[resolution.ask_message_id] = .dismissed
-                case nil: break
+                case .unknown: break
                 }
             }
             if message.message_type == "agent", let blocks = message.content.arrayValue {

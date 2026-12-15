@@ -763,26 +763,41 @@ struct Message: Codable, Identifiable, Equatable, Sendable {
 }
 
 struct QuestionResolution: Codable, Equatable, Sendable {
-    enum Outcome: String, Codable, Equatable, Sendable {
+    enum Outcome: Codable, Equatable, Sendable {
         case answered
         case dismissed
+        /// An outcome this app does not know: the ask is then not taken as settled, and
+        /// the value is kept as the server sent it, so a cached message writes it back.
+        case unknown(String)
+
+        init(rawValue: String) {
+            switch rawValue {
+            case "answered": self = .answered
+            case "dismissed": self = .dismissed
+            default: self = .unknown(rawValue)
+            }
+        }
+
+        var rawValue: String {
+            switch self {
+            case .answered: "answered"
+            case .dismissed: "dismissed"
+            case .unknown(let raw): raw
+            }
+        }
+
+        init(from decoder: Decoder) throws {
+            self.init(rawValue: try decoder.singleValueContainer().decode(String.self))
+        }
+
+        func encode(to encoder: Encoder) throws {
+            var container = encoder.singleValueContainer()
+            try container.encode(rawValue)
+        }
     }
 
     var ask_message_id: String
-    /// Nil for an outcome this app does not know: the ask is then not taken as settled,
-    /// and the message itself still decodes.
-    var outcome: Outcome?
-
-    init(ask_message_id: String, outcome: Outcome?) {
-        self.ask_message_id = ask_message_id
-        self.outcome = outcome
-    }
-
-    init(from decoder: Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        ask_message_id = try container.decode(String.self, forKey: .ask_message_id)
-        outcome = Outcome(rawValue: try container.decode(String.self, forKey: .outcome))
-    }
+    var outcome: Outcome
 }
 
 struct ImagePayload: Codable, Equatable, Sendable {

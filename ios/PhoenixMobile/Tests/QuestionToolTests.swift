@@ -35,8 +35,14 @@ final class QuestionToolTests: XCTestCase {
             {"message_id":"m","sequence_id":1,"message_type":"user","content":{"text":"x"},
              "question_resolution":{"ask_message_id":"m-ask","outcome":"superseded"}}
             """#.utf8))
-        XCTAssertEqual(message.question_resolution, QuestionResolution(ask_message_id: "m-ask", outcome: nil))
+        XCTAssertEqual(
+            message.question_resolution, QuestionResolution(ask_message_id: "m-ask", outcome: .unknown("superseded")))
         XCTAssertEqual(QuestionStatus(settlements: QuestionSettlements([message]), askMessageID: "m-ask"), .waiting)
+        // A cached transcript writes the message back, and reads it again as it was.
+        let reread = try JSONDecoder().decode(Message.self, from: JSONEncoder().encode(message))
+        XCTAssertEqual(reread, message)
+        let written = try JSONSerialization.jsonObject(with: JSONEncoder().encode(message)) as? [String: Any]
+        XCTAssertEqual((written?["question_resolution"] as? [String: Any])?["outcome"] as? String, "superseded")
     }
 
     func testAnAnswerThatDoesNotReadMarksNoOption() throws {
