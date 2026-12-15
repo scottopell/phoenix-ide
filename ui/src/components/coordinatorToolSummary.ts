@@ -221,6 +221,19 @@ function decisionKind(value: unknown): DecisionKind | null {
   return value === 'approve' || value === 'reject' || value === 'request_changes' ? value : null;
 }
 
+type DecisionInput =
+  | { action: 'approve' | 'reject'; feedback: null }
+  | { action: 'request_changes'; feedback: string | null };
+
+function readDecisionInput(input: Json): DecisionInput | null {
+  const raw = input['decision'];
+  const nested = isRecord(raw) ? raw : null;
+  const action = decisionKind(nested ? nested['action'] : raw);
+  if (action === null) return null;
+  if (action !== 'request_changes') return { action, feedback: null };
+  return { action, feedback: str(nested ? nested['feedback'] : input['feedback']) };
+}
+
 const DECIDE_OUTCOMES: Record<string, { label: string; tone: Tone }> = {
   applied: { label: 'Applied', tone: 'ok' },
   replayed: { label: 'Replayed', tone: 'ok' },
@@ -280,8 +293,9 @@ function parseDecide(input: Json, result: unknown): DecideView | null {
   const meta = outcome ? DECIDE_OUTCOMES[outcome] : undefined;
   if (!outcome || !meta) return null;
   const recorded = outcome === 'applied' || outcome === 'replayed';
-  const decision = (recorded ? decisionKind(result['decision']) : null) ?? decisionKind(input['decision']);
-  const feedback = decision === 'request_changes' ? str(input['feedback']) : null;
+  const requested = readDecisionInput(input);
+  const decision = (recorded ? decisionKind(result['decision']) : null) ?? requested?.action ?? null;
+  const feedback = decision === 'request_changes' ? requested?.feedback ?? null : null;
   return {
     kind: 'decide',
     peer: peerLabel(input['instance']),
@@ -929,9 +943,9 @@ export function summarizeCoordinatorToolInput(
     case 'inspect_task_proposal':
       return joinParts(['Inspect plan', conversationText, onPeer(peer)]);
     case 'decide_task_proposal': {
-      const decision = decisionKind(input['decision']);
-      const feedback = decision === 'request_changes' ? str(input['feedback']) : null;
-      return joinParts([decision ? DECISION_VERB[decision] : 'Decide', preview && feedback && `"${clip(feedback, 50)}"`, conversationText, onPeer(peer)]);
+      const requested = readDecisionInput(input);
+      const feedback = requested?.feedback;
+      return joinParts([requested ? DECISION_VERB[requested.action] : 'Decide', preview && feedback && `"${clip(feedback, 50)}"`, conversationText, onPeer(peer)]);
     }
     case 'send_conversation_message': {
       const target = str(input['target']);
@@ -997,7 +1011,7 @@ export function formatCoordinatorToolInputDisplay(
       body = str(input['message']);
       break;
     case 'decide_task_proposal':
-      body = input['decision'] === 'request_changes' ? str(input['feedback']) : null;
+      body = readDecisionInput(input)?.feedback ?? null;
       break;
     case 'create_conversation':
       body = str(requestOf(input)['objective']);

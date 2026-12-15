@@ -29,11 +29,19 @@ describe('Coordinator conversation-management inputs', () => {
       .toEqual({ display: 'Create · /repo · Use this checkout\nFirst line\nSecond line', isMultiline: true });
   });
 
-  it('keeps the full message and feedback visible and copies the raw JSON', () => {
+  it('keeps the full message visible', () => {
     const message = 'x'.repeat(500);
     expect(formatToolInput('send_conversation_message', { target: '@conv:abc', message, message_id: 'm' }).display).toBe(`→ @conv:abc\n${message}`);
-    expect(formatToolInput('decide_task_proposal', { decision: 'request_changes', feedback: 'Please narrow scope', product_conversation_id: 'p1' }).display)
-      .toBe('Request changes · conversation p1\nPlease narrow scope');
+  });
+
+  it('keeps full feedback visible for both proposal decision input forms', () => {
+    const feedback = 'Please narrow scope.\n' + 'Move the migration to a follow-up task. '.repeat(12).trimEnd();
+    const legacy = { decision: 'request_changes', feedback };
+    const nested = { decision: { action: 'request_changes', feedback } };
+    for (const input of [legacy, nested]) {
+      expect(formatToolInput('decide_task_proposal', { ...input, product_conversation_id: 'p1' }))
+        .toEqual({ display: `Request changes · conversation p1\n${feedback}`, isMultiline: true });
+    }
   });
 
   it('leaves unrelated tools on the generic JSON display', () => {

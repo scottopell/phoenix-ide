@@ -52,6 +52,8 @@ mod mock;
 mod model_config;
 mod models;
 mod openai;
+#[cfg(feature = "test-support")]
+pub use openai::render_responses_request_for_test;
 mod process_group;
 #[cfg(test)]
 mod proptests;

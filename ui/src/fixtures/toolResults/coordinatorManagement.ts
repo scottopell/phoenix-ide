@@ -130,7 +130,10 @@ export const coordinatorManagementCalls = {
   decideRequestChangesRemote: {
     id: 'cm-decide-changes',
     name: 'decide_task_proposal',
-    input: { instance: 'staging-box', ...decideInput, decision: 'request_changes', feedback: 'Please split the migration into its own task and keep the redirect fix small.' },
+    input: {
+      instance: 'staging-box', ...decideInput,
+      decision: { action: 'request_changes', feedback: 'Please split the migration into its own task and keep the redirect fix small.' },
+    },
     result: JSON.stringify({ outcome: 'applied', decision: 'request_changes', occurrence: GUARD.occurrence }),
   },
   decideReplayed: {
@@ -142,7 +145,7 @@ export const coordinatorManagementCalls = {
   decideStale: {
     id: 'cm-decide-stale',
     name: 'decide_task_proposal',
-    input: { ...decideInput, decision: 'approve' },
+    input: { ...decideInput, decision: { action: 'approve' } },
     result: JSON.stringify({ outcome: 'stale', reason: 'proposal_changed', current: GUARD }),
   },
   decideStaleTranscript: {

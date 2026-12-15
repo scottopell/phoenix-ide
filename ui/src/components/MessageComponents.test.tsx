@@ -156,6 +156,8 @@ describe('Global coordinator tool results', () => {
     expect(inspect.container.querySelector('.tool-block-input')?.textContent).not.toMatch(/^\{/);
     inspect.unmount();
     const decide = renderToolCall(coordinatorManagementCalls.decideRequestChangesRemote);
+    expect(decide.container.querySelector('.tool-block-input')).toHaveTextContent('Request changes · conversation 7c1d0e52 · on staging-box');
+    expect(decide.container.querySelector('.tool-block-input')).toHaveTextContent('Please split the migration into its own task and keep the redirect fix small.');
     expect(decide.container).toHaveTextContent('Recorded as a decision by a Coordinator, not by the user.');
   });
 
