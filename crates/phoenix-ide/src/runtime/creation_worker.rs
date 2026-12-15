@@ -280,9 +280,84 @@ fn create_project_managed_worktree_if_missing(
             &["worktree", "add", "--detach", destination_str, oid],
             Duration::from_secs(30),
         )?;
+        #[cfg(test)]
+        inject_project_root_creation_interruption(destination)?;
         write_project_creation_owner_witness(destination, token)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+static PROJECT_ROOT_CREATION_INTERRUPTION_HOOKS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, tokio::sync::oneshot::Sender<()>)>>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static PROJECT_ROOT_CREATION_INTERRUPTION_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+struct ProjectRootCreationInterruptionGuard {
+    destination: PathBuf,
+    hook_id: u64,
+}
+
+#[cfg(test)]
+impl Drop for ProjectRootCreationInterruptionGuard {
+    fn drop(&mut self) {
+        let mut installed = PROJECT_ROOT_CREATION_INTERRUPTION_HOOKS
+            .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+            .lock()
+            .expect("project-root interruption hook mutex poisoned");
+        if installed
+            .get(&self.destination)
+            .is_some_and(|(id, _)| *id == self.hook_id)
+        {
+            installed.remove(&self.destination);
+        }
+    }
+}
+
+#[cfg(test)]
+fn inject_project_root_creation_interruption(destination: &Path) -> Result<(), String> {
+    let sender = PROJECT_ROOT_CREATION_INTERRUPTION_HOOKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .map_err(|error| error.to_string())?
+        .remove(destination);
+    if let Some((_, sender)) = sender {
+        let _ = sender.send(());
+        return Err("injected interruption after git worktree add, before owner witness".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn install_project_root_creation_interruption(
+    destination: &Path,
+) -> (
+    ProjectRootCreationInterruptionGuard,
+    tokio::sync::oneshot::Receiver<()>,
+) {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let hook_id =
+        PROJECT_ROOT_CREATION_INTERRUPTION_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let mut installed = PROJECT_ROOT_CREATION_INTERRUPTION_HOOKS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .expect("project-root interruption hook mutex poisoned");
+    assert!(
+        !installed.contains_key(destination),
+        "project-root interruption hook already installed"
+    );
+    installed.insert(destination.to_path_buf(), (hook_id, sender));
+    (
+        ProjectRootCreationInterruptionGuard {
+            destination: destination.to_path_buf(),
+            hook_id,
+        },
+        receiver,
+    )
 }
 
 #[cfg(test)]
@@ -4713,18 +4788,26 @@ mod product_creation_delivery_replay_tests {
 
     impl InternalProjectAcceptanceState {
         async fn setup() -> Self {
-            Self::setup_with_options(false, true).await
+            Self::setup_with_options(false, true, false).await
         }
 
         async fn setup_all_shared() -> Self {
-            Self::setup_with_options(true, true).await
+            Self::setup_with_options(true, true, false).await
         }
 
         async fn setup_without_parent() -> Self {
-            Self::setup_with_options(false, false).await
+            Self::setup_with_options(false, false, false).await
         }
 
-        async fn setup_with_options(all_shared: bool, initialize_parent: bool) -> Self {
+        async fn setup_single_root_without_parent() -> Self {
+            Self::setup_with_options(true, false, true).await
+        }
+
+        async fn setup_with_options(
+            all_shared: bool,
+            initialize_parent: bool,
+            single_root: bool,
+        ) -> Self {
             let db = Database::open_in_memory().await.unwrap();
             let runtime_home = tempfile::tempdir().unwrap();
             let runtime_env = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
@@ -4759,20 +4842,20 @@ mod product_creation_delivery_replay_tests {
             let second = temp.path().join("shared");
             std::fs::create_dir(&second).unwrap();
             std::fs::write(second.join("keep"), b"shared original").unwrap();
-            let roots = vec![
-                crate::db::ProjectBlueprintRoot {
-                    kind: if all_shared {
-                        crate::db::ProjectRootKind::Directory
-                    } else {
-                        crate::db::ProjectRootKind::GitCheckout
-                    },
-                    location: first.to_str().unwrap().to_owned(),
+            let mut roots = vec![crate::db::ProjectBlueprintRoot {
+                kind: if all_shared {
+                    crate::db::ProjectRootKind::Directory
+                } else {
+                    crate::db::ProjectRootKind::GitCheckout
                 },
-                crate::db::ProjectBlueprintRoot {
+                location: first.to_str().unwrap().to_owned(),
+            }];
+            if !single_root {
+                roots.push(crate::db::ProjectBlueprintRoot {
                     kind: crate::db::ProjectRootKind::Directory,
                     location: second.to_str().unwrap().to_owned(),
-                },
-            ];
+                });
+            }
             db.put_project_blueprint("worker-project", "Project", &roots)
                 .await
                 .unwrap();
@@ -6225,6 +6308,196 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    async fn claimed_worker_interruption_before_owner_witness_is_not_adopted_or_removed() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            first,
+            second,
+            claimed,
+            ..
+        } = &state;
+        let request = "worker-project-request";
+        let accepted = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.roots[0].managed_checkout_path.as_deref().unwrap());
+        let repository = first.to_str().unwrap();
+        let shared_identity = match &accepted.roots[1] {
+            crate::db::ProjectRootIntent::SharedDirectory { identity, .. } => identity.clone(),
+            other => panic!("expected shared directory, got {other:?}"),
+        };
+        let (_interruption_guard, interrupted) =
+            install_project_root_creation_interruption(&destination);
+        let result = phoenix_time::timer::timeout(
+            Duration::from_secs(30),
+            process_product_creation_until_closed(manager, claimed.clone()),
+        )
+        .await
+        .expect("interrupted worker must finish");
+        assert!(result
+            .unwrap_err()
+            .contains("injected interruption after git worktree add, before owner witness"));
+        phoenix_time::timer::timeout(Duration::from_secs(10), interrupted)
+            .await
+            .expect("actual claimed worker reached the post-git-add injection point")
+            .expect("injection point reported worker arrival");
+
+        let checkout_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+        assert!(!product_creation_owner_marker_path(&destination)
+            .unwrap()
+            .exists());
+        assert!(crate::git_ops::run_git(
+            Path::new(repository),
+            &["worktree", "list", "--porcelain", "-z"],
+        )
+        .unwrap()
+        .contains(destination.to_str().unwrap()));
+        {
+            let _released_lock = RepositoryMutationLock::acquire(Path::new(repository)).unwrap();
+        }
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity,
+            "interruption must not alter the shared root"
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+
+        let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(successor_time);
+        let successor = db
+            .claim_product_creation(
+                request,
+                "successor-worker",
+                "successor-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(successor.claim.generation > claimed.claim.generation);
+        let successor_error = process_product_creation_until_closed(manager, successor.clone())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            successor_error,
+            "existing staging occupant did not match durable ownership"
+        );
+        let reservations = db
+            .get_product_creation_resource_reservations(request)
+            .await
+            .unwrap();
+        assert!(
+            reservations
+                .iter()
+                .all(|reservation| reservation.status != "present"),
+            "an unwitnessed checkout must not become a present owned reservation: {reservations:?}"
+        );
+
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            checkout_identity,
+            "successor must not remove or replace the unwitnessed checkout"
+        );
+        assert!(!product_creation_owner_marker_path(&destination)
+            .unwrap()
+            .exists());
+        assert!(crate::git_ops::run_git(
+            Path::new(repository),
+            &["worktree", "list", "--porcelain", "-z"],
+        )
+        .unwrap()
+        .contains(destination.to_str().unwrap()));
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+        handle_claimed_creation_failure(manager, &successor, &successor_error)
+            .await
+            .unwrap();
+        let failed = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert_eq!(failed.status, "cleanup_ambiguous");
+        assert!(failed
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains(&successor_error));
+        assert!(db
+            .request_product_creation_deletion(request, successor_time)
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "unwitnessed-cleanup",
+                "unwitnessed-cleanup-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        reconcile_product_creation_cleanup(manager, &cleanup)
+            .await
+            .unwrap();
+        let cleanup_ambiguous = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert_eq!(cleanup_ambiguous.status, "cleanup_ambiguous");
+        assert!(cleanup_ambiguous
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("aggregate-aware recovery"));
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            checkout_identity,
+            "ambiguous cleanup must preserve the unowned checkout"
+        );
+        assert!(
+            crate::git_ops::run_git(
+                Path::new(repository),
+                &["worktree", "list", "--porcelain", "-z"],
+            )
+            .unwrap()
+            .contains(destination.to_str().unwrap()),
+            "ambiguous cleanup must preserve the unowned worktree registration"
+        );
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert!(job.published_product_id.is_none());
+        assert!(job.published_conversation_id.is_none());
+    }
+
+    #[tokio::test]
     async fn replay_rejects_replaced_composition_parent_without_mutating_it() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
@@ -7639,6 +7912,37 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn single_root_creation_service_remains_available_without_composition_parent() {
+        let state = InternalProjectAcceptanceState::setup_single_root_without_parent().await;
+        let workspace = state
+            .db
+            .claimed_project_workspace(&state.claimed.job.request_id, &state.claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(workspace.roots.len(), 1);
+        assert!(!state
+            .manager
+            .runtime_home()
+            .join("owned-project-workspaces-v2")
+            .exists());
+
+        let readiness =
+            observe_complete_project_readiness(&state.manager, &state.claimed, workspace.clone())
+                .await
+                .expect("single-root readiness does not require the composition parent");
+        realize_owned_project_composition(&state.manager, &state.claimed, &workspace, &readiness)
+            .await
+            .expect("single-root realization does not require the composition parent");
+
+        assert!(!state
+            .manager
+            .runtime_home()
+            .join("owned-project-workspaces-v2")
+            .exists());
     }
 
     #[tokio::test]
