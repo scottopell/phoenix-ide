@@ -1,5 +1,6 @@
 import type { BashToolInput } from '../generated/sse';
 import { safePrefix } from '../utils/textBounds';
+import { formatCoordinatorToolInputDisplay, isCoordinatorManagementTool } from './coordinatorToolSummary';
 import { summarizeTrackingCall } from './trackingToolSummary';
 
 export function cleanToolThoughts(raw: string): string {
@@ -190,6 +191,10 @@ export function formatToolInput(name: string, input: Record<string, unknown>, di
       return { display, isMultiline: false };
     }
     default: {
+      if (isCoordinatorManagementTool(name)) {
+        const formatted = formatCoordinatorToolInputDisplay(name, input);
+        if (formatted) return formatted;
+      }
       const display = name.startsWith('browser_') ? formatBrowserInput(name, input) : JSON.stringify(input, null, 2);
       return { display, isMultiline: display.includes('\n') };
     }
