@@ -93,10 +93,13 @@ final class ConversationCreationTests: XCTestCase {
 
         private(set) var redelivered: [String] = []
         var redeliveryFails = false
+        /// The retry is taken, and its answer does not arrive.
+        var redeliveryIsLost = false
 
         func retryProductCreationDelivery(requestId: String) async throws {
             redelivered.append(requestId)
             if redeliveryFails { throw APIError.http(status: 409, body: #"{"error":"not retryable now"}"#) }
+            if redeliveryIsLost { throw lost }
         }
 
         func forget() { jobs = [:] }
@@ -442,8 +445,29 @@ final class ConversationCreationTests: XCTestCase {
         server.redeliveryFails = true
         await creation.retryDelivery(server)
         XCTAssertEqual(server.redelivered, ["r-1"])
-        XCTAssertTrue(creation.state.isFailed)
-        if case .failed(let reason) = creation.state { XCTAssertTrue(reason.contains("not retryable now"), reason) }
+        XCTAssertEqual(creation.state, .waiting("not retryable now"), "the request is asked about again")
+        // Still retryable on the server: the failure and its Retry are shown again.
+        await creation.step(server)
+        XCTAssertTrue(creation.canRetryDelivery)
+        XCTAssertTrue(creation.canStopShowing)
+    }
+
+    /// A retry whose answer was lost may have been taken: the request is asked about, and
+    /// the chat it published is opened.
+    func testARetryWhoseAnswerIsLostIsFollowed() async {
+        let creation = make(), server = Server()
+        XCTAssertTrue(creation.start(request))
+        await creation.step(server)
+        server.kind = "failed"
+        server.actions = ["retry_delivery"]
+        await creation.step(server)
+        server.redeliveryIsLost = true
+        await creation.retryDelivery(server)
+        XCTAssertTrue(creation.state.isWaiting)
+        (server.kind, server.row, server.actions) = ("published", "row-1", [])
+        await creation.step(server)
+        XCTAssertEqual(creation.state, .published(transcriptRowId: "row-1"))
+        XCTAssertEqual(server.posts.count, 1)
     }
 
     /// Discard is not held up by a status request under way, and that request's answer,

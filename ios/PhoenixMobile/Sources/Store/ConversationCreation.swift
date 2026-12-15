@@ -150,19 +150,22 @@ final class ConversationCreation {
     }
 
     /// Asks the server to deliver the first message again, then follows the chat as before.
+    /// Whatever the answer, the request is then asked about: a retry whose answer was lost
+    /// may have been taken, and a refused one says what the server has instead.
     func retryDelivery(_ api: CreationAPI) async {
         guard !isDiscarding, !isBusy, let record, isForThisServer, canRetryDelivery else { return }
         isBusy = true
         defer { isBusy = false }
+        let note: String?
         do {
             try await api.retryProductCreationDelivery(requestId: record.request.request_id)
-            guard isCurrent(record) else { return }
-            pause = 1
-            state = .waiting(nil)
+            note = nil
         } catch {
-            guard isCurrent(record) else { return }
-            state = .failed(Self.words(error))
+            note = Self.words(error)
         }
+        guard isCurrent(record) else { return }
+        pause = 1
+        state = .waiting(note)
     }
 
     /// False when it could not be saved, and so was not sent.
