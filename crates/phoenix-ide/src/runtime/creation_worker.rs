@@ -560,6 +560,59 @@ async fn observe_ready_managed_project_root(
     })
 }
 
+#[cfg(test)]
+async fn observe_ready_managed_project_root_with_lock(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    ordinal: usize,
+    repository: &str,
+    planned_checkout_path: &str,
+    expected_oid: &str,
+    lock: &RepositoryMutationLock,
+) -> Result<ReadyProjectRoot, String> {
+    let ordinal_i64 = i64::try_from(ordinal).map_err(|error| error.to_string())?;
+    let reservation = manager
+        .db()
+        .claimed_project_managed_reservation(&claimed.job.request_id, &claimed.claim, ordinal_i64)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("Project managed-root reservation disappeared before publication")?;
+    if reservation.reservation.repository_identity != repository
+        || reservation.reservation.resource_identity != planned_checkout_path
+        || reservation.checkout != planned_checkout_path
+        || reservation.exact_checkout_oid != expected_oid
+    {
+        return Err("Project managed-root reservation changed before publication".into());
+    }
+    let token = reservation
+        .reservation
+        .ownership_token
+        .as_deref()
+        .ok_or("Project managed-root reservation token missing before publication")?;
+    let observation = observe_registered_project_worktree(
+        lock,
+        &ProjectWorktreeObservationInput {
+            reservation: &reservation.reservation,
+            request_id: &claimed.job.request_id,
+            ordinal: ordinal_i64,
+            generation: claimed.claim.generation,
+        },
+        Path::new(repository),
+        Path::new(planned_checkout_path),
+        expected_oid,
+    )?;
+    if observation.token != token {
+        return Err("Project managed-root ownership token changed before publication".into());
+    }
+    Ok(ReadyProjectRoot::Managed {
+        ordinal: ordinal_i64,
+        path: observation.destination,
+        oid: observation.oid,
+        token: observation.token,
+        identity: observation.identity,
+    })
+}
+
 async fn observe_ready_project_root(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
@@ -2875,7 +2928,7 @@ struct ProjectWorktreeObservationInput<'a> {
 
 /// The repository mutation lock is held while the registration and marker are observed.
 fn observe_registered_project_worktree(
-    _lock: &RepositoryMutationLock,
+    lock: &RepositoryMutationLock,
     input: &ProjectWorktreeObservationInput<'_>,
     repository: &Path,
     destination: &Path,
@@ -2897,26 +2950,13 @@ fn observe_registered_project_worktree(
     {
         return Err("project worktree reservation identity mismatch".into());
     }
-    let root_common = std::fs::canonicalize(git_common_dir_for_repository_root(&repository)?)
-        .map_err(|e| e.to_string())?;
-    let worktree_common = std::fs::canonicalize(git_common_dir_for_repository_root(destination)?)
-        .map_err(|e| e.to_string())?;
-    if root_common != worktree_common {
-        return Err("project worktree belongs to another repository".into());
-    }
-    let listing = crate::git_ops::run_git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
-    let registered = listing
-        .split('\0')
-        .filter_map(|field| field.strip_prefix("worktree "))
-        .filter_map(|path| std::fs::canonicalize(path).ok())
-        .any(|path| path == actual);
-    if !registered {
-        return Err("project worktree is not registered to the captured repository".into());
-    }
-    let token = verify_existing_product_creation_staging(
+    let (token, identity) = verify_project_managed_checkout_witness(
+        lock,
+        &repository,
         destination,
         expected_oid,
         reservation.ownership_token.as_deref(),
+        None,
     )?;
     Ok(ObservedProjectWorktree {
         reservation_id: reservation.id.clone(),
@@ -2927,9 +2967,72 @@ fn observe_registered_project_worktree(
         destination: actual,
         oid: expected_oid.into(),
         token,
-        identity: crate::db::project_root_capture::DirectoryIdentity::observe(destination)
-            .map_err(|e| e.to_string())?,
+        identity,
     })
+}
+
+/// Validates the creation-side ownership and physical checkout witness used for a managed Project root.
+/// The caller holds the repository mutation lock throughout this observation and retirement.
+pub(crate) fn validate_project_managed_retirement_target(
+    lock: &RepositoryMutationLock,
+    target: &crate::db::ProjectManagedRetirementTarget,
+) -> Result<(), String> {
+    verify_project_managed_checkout_witness(
+        lock,
+        Path::new(&target.repository),
+        Path::new(&target.destination),
+        &target.oid,
+        Some(&target.token),
+        Some(&target.identity),
+    )
+    .map(|_| ())
+}
+
+fn verify_project_managed_checkout_witness(
+    lock: &RepositoryMutationLock,
+    repository: &Path,
+    destination: &Path,
+    expected_oid: &str,
+    ownership_token: Option<&str>,
+    expected_identity: Option<&crate::db::project_root_capture::DirectoryIdentity>,
+) -> Result<(String, crate::db::project_root_capture::DirectoryIdentity), String> {
+    let repository = std::fs::canonicalize(repository).map_err(|e| e.to_string())?;
+    let actual = std::fs::canonicalize(destination).map_err(|e| e.to_string())?;
+    if actual != destination {
+        return Err("project worktree destination identity mismatch".into());
+    }
+    let root_common = std::fs::canonicalize(git_common_dir_for_repository_root(&repository)?)
+        .map_err(|e| e.to_string())?;
+    let worktree_common = std::fs::canonicalize(git_common_dir_for_repository_root(destination)?)
+        .map_err(|e| e.to_string())?;
+    if root_common != worktree_common {
+        return Err("project worktree belongs to another repository".into());
+    }
+    let lock_common = lock
+        .lock_path
+        .parent()
+        .ok_or_else(|| "repository mutation lock has no parent directory".to_string())?;
+    let lock_common = std::fs::canonicalize(lock_common).map_err(|e| e.to_string())?;
+    if root_common != lock_common {
+        return Err("repository mutation lock does not match captured repository".into());
+    }
+    let listing = crate::git_ops::run_git(&repository, &["worktree", "list", "--porcelain", "-z"])?;
+    let registered = listing
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .filter_map(|path| std::fs::canonicalize(path).ok())
+        .any(|path| path == actual);
+    if !registered {
+        return Err("project worktree is not registered to the captured repository".into());
+    }
+    let token =
+        verify_existing_product_creation_staging(destination, expected_oid, ownership_token)?;
+    let identity = crate::db::project_root_capture::DirectoryIdentity::observe(destination)
+        .map_err(|e| e.to_string())?;
+    if expected_identity.is_some_and(|expected| &identity != expected) {
+        return Err("managed retirement target physical identity changed".into());
+    }
+    Ok((token, identity))
 }
 
 fn verify_existing_product_creation_staging(
@@ -4020,6 +4123,7 @@ async fn provision_conversation(
 
 pub(crate) struct RepositoryMutationLock {
     file: std::fs::File,
+    lock_path: PathBuf,
 }
 
 impl RepositoryMutationLock {
@@ -4047,7 +4151,10 @@ impl RepositoryMutationLock {
             }
             match file.try_lock_exclusive() {
                 Ok(()) => {
-                    let guard = Self { file };
+                    let guard = Self {
+                        file,
+                        lock_path: lock_path.to_path_buf(),
+                    };
                     if phoenix_time::Instant::now() >= deadline {
                         return Err(Self::timed_out());
                     }
@@ -5113,11 +5220,26 @@ mod product_creation_delivery_replay_tests {
             &oid
         )
         .is_ok());
+        let target = crate::db::ProjectManagedRetirementTarget {
+            repository: repo.to_string_lossy().into_owned(),
+            destination: destination.to_string_lossy().into_owned(),
+            oid: oid.clone(),
+            token: "owner".into(),
+            identity: crate::db::project_root_capture::DirectoryIdentity::observe(&destination)
+                .unwrap(),
+        };
+        assert!(validate_project_managed_retirement_target(&lock, &target).is_ok());
+        let wrong_owner = crate::db::ProjectManagedRetirementTarget {
+            token: "not-owner".into(),
+            ..target
+        };
+        assert!(validate_project_managed_retirement_target(&lock, &wrong_owner).is_err());
     }
 
     struct InternalProjectAcceptanceState {
         _repository_dir: tempfile::TempDir,
         _runtime_home: tempfile::TempDir,
+        _database_dir: Option<tempfile::TempDir>,
         temp: tempfile::TempDir,
         db: Database,
         manager: Arc<RuntimeManager>,
@@ -5149,7 +5271,32 @@ mod product_creation_delivery_replay_tests {
             initialize_parent: bool,
             single_root: bool,
         ) -> Self {
-            let db = Database::open_in_memory().await.unwrap();
+            Self::setup_with_database(
+                all_shared,
+                initialize_parent,
+                single_root,
+                Database::open_in_memory().await.unwrap(),
+                None,
+            )
+            .await
+        }
+
+        async fn setup_for_mixed_publication() -> Self {
+            let database_dir = tempfile::tempdir().unwrap();
+            let database_path = database_dir.path().join("mixed-publication.sqlite");
+            let db = Database::open_migrated_for_test(database_path.to_str().unwrap())
+                .await
+                .expect("test-support entrance opens a migrated file-backed database");
+            Self::setup_with_database(false, true, false, db, Some(database_dir)).await
+        }
+
+        async fn setup_with_database(
+            all_shared: bool,
+            initialize_parent: bool,
+            single_root: bool,
+            db: Database,
+            _database_dir: Option<tempfile::TempDir>,
+        ) -> Self {
             let runtime_home = tempfile::tempdir().unwrap();
             let runtime_env = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
                 runtime_home.path(),
@@ -5204,7 +5351,8 @@ mod product_creation_delivery_replay_tests {
                 access_plan: None,
                 origin: phoenix_db::ProductCreationOrigin::UserApi,
                 cwd: first.to_str().unwrap().to_owned(),
-                objective: "inspect".to_owned(),
+                objective: "Please inspect the composed workspace and report its contents."
+                    .to_owned(),
                 model: None,
                 effort: None,
                 llm_language: LlmLanguage::Caveman,
@@ -5233,6 +5381,7 @@ mod product_creation_delivery_replay_tests {
             Self {
                 _repository_dir: repository_dir,
                 _runtime_home: runtime_home,
+                _database_dir,
                 temp,
                 db,
                 manager,
@@ -9576,6 +9725,280 @@ mod product_creation_delivery_replay_tests {
         state.verify_unrelated_occupant_is_not_adopted().await;
         state.verify_worker_readiness_without_publication().await;
         state.verify_managed_root_ownership_and_replay().await;
+    }
+
+    #[tokio::test]
+    async fn mixed_project_publication_reobserves_locked_witnesses_and_delivers() {
+        let state = InternalProjectAcceptanceState::setup_for_mixed_publication().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let blocked = process_claimed_product_creation(manager, claimed)
+            .await
+            .unwrap_err();
+        assert!(blocked.contains("publication is blocked"), "{blocked}");
+
+        let request_id = &claimed.job.request_id;
+        let accepted = db
+            .claimed_project_workspace(request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .expect("accepted mixed Project workspace remains claim-bound");
+        assert!(
+            matches!(
+                accepted.roots.as_slice(),
+                [
+                    crate::db::ProjectRootIntent::ManagedGit { .. },
+                    crate::db::ProjectRootIntent::SharedDirectory { .. }
+                ]
+            ),
+            "accepted root order remains managed Git then shared directory"
+        );
+        let plan = db
+            .load_or_create_project_workspace_plan(request_id, &claimed.claim, |_, _| {
+                panic!("publication test reuses its persisted mixed-root plan")
+            })
+            .await
+            .unwrap();
+        let authority = db
+            .claimed_project_composition_authority(request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .expect("installed composition has durable authority");
+        let stage_identity = db
+            .project_composition_stage_identity(request_id, &claimed.claim, &authority)
+            .await
+            .unwrap()
+            .expect("installed composition has a persisted stage identity");
+        let parent = Path::new(&authority.workspace_path)
+            .parent()
+            .expect("owned composition workspace has a parent")
+            .to_path_buf();
+        let managed_root = accepted
+            .roots
+            .iter()
+            .enumerate()
+            .find_map(|(ordinal, root)| match root {
+                crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
+                    Some((ordinal, resolved.clone()))
+                }
+                _ => None,
+            })
+            .expect("mixed fixture includes a managed Project root");
+        let repo_lock = RepositoryMutationLock::acquire(Path::new(&managed_root.1))
+            .map_err(|error| error.0)
+            .unwrap();
+        let workspace_lock =
+            super::super::project_workspace_composition::acquire_workspace_effect_lock(
+                &authority, &parent,
+            )
+            .unwrap();
+        let pins = resolve_project_root_pins(manager, claimed, &accepted)
+            .await
+            .unwrap();
+        let plan_root = &plan.roots[managed_root.0];
+        let managed_path = plan_root
+            .managed_checkout_path
+            .as_deref()
+            .expect("managed root has a durable checkout path");
+        let (expected_oid, _) = pins[managed_root.0]
+            .as_ref()
+            .expect("managed root has a resolved pin");
+        let managed_ready = observe_ready_managed_project_root_with_lock(
+            manager,
+            claimed,
+            managed_root.0,
+            &managed_root.1,
+            managed_path,
+            expected_oid,
+            &repo_lock,
+        )
+        .await
+        .unwrap();
+        let mut readiness_roots = Vec::with_capacity(accepted.roots.len());
+        for (ordinal, root) in accepted.roots.iter().enumerate() {
+            if ordinal == managed_root.0 {
+                readiness_roots.push(managed_ready.clone());
+            } else {
+                let ready = observe_ready_project_root(
+                    manager,
+                    claimed,
+                    &accepted,
+                    ordinal,
+                    root,
+                    pins[ordinal].as_ref(),
+                    plan.roots[ordinal].managed_checkout_path.as_deref(),
+                )
+                .await
+                .unwrap();
+                readiness_roots.push(ready);
+            }
+        }
+        let readiness =
+            verify_complete_project_readiness(manager, claimed, &accepted, readiness_roots)
+                .await
+                .unwrap();
+        let entries = project_composition_link_entries(&plan, &readiness).unwrap();
+        let receipts = db
+            .project_composition_link_receipts(
+                request_id,
+                &claimed.claim,
+                &authority,
+                &stage_identity,
+            )
+            .await
+            .unwrap()
+            .receipts()
+            .to_vec();
+        assert_eq!(receipts.len(), entries.len());
+        let expected_receipt_paths = entries
+            .iter()
+            .map(|(entry, target)| (entry.clone(), target.clone()))
+            .collect::<Vec<_>>();
+        let receipt_paths = receipts
+            .iter()
+            .map(|receipt| (receipt.entry_path.clone(), receipt.target_path.clone()))
+            .collect::<Vec<_>>();
+        assert_eq!(receipt_paths, expected_receipt_paths);
+        super::super::project_workspace_composition::validate_project_composition_link_inventory(
+            &authority,
+            &parent,
+            &stage_identity,
+            &receipts,
+        )
+        .unwrap();
+        for ((planned, ready), (_, target)) in plan.roots.iter().zip(&readiness.roots).zip(&entries)
+        {
+            let target_path =
+                planned
+                    .managed_checkout_path
+                    .as_deref()
+                    .unwrap_or_else(|| match &planned.intent {
+                        crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                        | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                        | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => {
+                            resolved
+                        }
+                    });
+            assert_eq!(target, target_path);
+            verify_project_composition_target_witness(planned, ready, target_path).unwrap();
+        }
+        advance_product_metadata_for_test(db, claimed).await;
+        let conversation_id = uuid::Uuid::new_v4().to_string();
+        let now = phoenix_time::utc_now();
+        let published_cwd = plan
+            .owned_workspace_path
+            .as_ref()
+            .expect("mixed composition plan owns its workspace")
+            .clone();
+        assert!(Path::new(&published_cwd).is_dir());
+        let target = ProductCreationTarget {
+            cwd: published_cwd.clone(),
+            conv_mode: ConvMode::Direct,
+            authority_kind: AuthorityKind::Direct,
+            environment: EnvironmentContext::ProjectComposition {
+                cwd: published_cwd.clone(),
+            },
+            logical_base: None,
+            staging_repo: None,
+            staging_oid: None,
+        };
+        let mut conversation = build_product_creation_conversation(
+            &claimed.job,
+            &target,
+            conversation_id,
+            WorkScopeId::new(),
+            now,
+        );
+        conversation.project_id = Some(plan.project_id.clone());
+        let expected_project_id = plan.project_id.clone();
+        let snapshot = crate::db::ProjectCreationPublicationSnapshot {
+            accepted,
+            plan,
+            composition_authority: Some(authority.clone()),
+            composition_stage_identity: Some(stage_identity),
+            link_receipts: receipts,
+        };
+        let input = ProductCreationPublishInput {
+            request_id: request_id.clone(),
+            claim: claimed.claim.clone(),
+            conversation,
+            authority_kind: AuthorityKind::Direct,
+            environment: target.environment,
+            git_publication: None,
+        };
+        assert!(db
+            .publish_project_creation_atomically(&input, &snapshot)
+            .await
+            .unwrap());
+        drop(workspace_lock);
+        drop(repo_lock);
+        let delivery_job = db
+            .get_product_creation_job(request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(delivery_job.published_product_id.is_some());
+        let published_conversation_id = delivery_job
+            .published_conversation_id
+            .as_deref()
+            .expect("atomic Project publication records its product conversation");
+        let persisted_conversation = db
+            .get_conversation(published_conversation_id)
+            .await
+            .unwrap();
+        assert_eq!(persisted_conversation.cwd, published_cwd);
+        assert_eq!(
+            persisted_conversation.project_id.as_deref(),
+            Some(expected_project_id.as_str())
+        );
+        assert!(Path::new(&persisted_conversation.cwd).is_dir());
+        let delivery_claim = crate::db::ClaimedProductCreationJob {
+            claim: claimed.claim.clone(),
+            job: delivery_job,
+        };
+        deliver_published_product_creation(manager, &delivery_claim)
+            .await
+            .unwrap();
+        let published_product = delivery_claim
+            .job
+            .published_product_id
+            .clone()
+            .expect("publication has a product identity");
+        assert_eq!(delivery_claim.job.status, "delivery_pending");
+        let delivered_job = db
+            .get_product_creation_job(request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(delivered_job.status, "published");
+        assert_eq!(
+            delivered_job.published_product_id.as_deref(),
+            Some(published_product.as_str())
+        );
+        assert!(
+            delivered_job.staging_repo_root.is_none(),
+            "a composition spanning multiple Project roots has no singular repository"
+        );
+
+        let global_read = crate::api::global_read::GlobalReadService::new(
+            db.clone(),
+            Arc::new(db.fts_retriever()),
+        );
+        let read = global_read
+            .read_conversation(&format!("@conv:{published_product}"), 0)
+            .await
+            .expect("published Project composition is openable through global conversation reads");
+        assert!(
+            read.contains("Please inspect the composed workspace and report its contents."),
+            "global read includes the published user message, not merely its title: {read}"
+        );
+        let shutdown_manager = manager.clone();
+        drop(state);
+        stop_test_creation_worker(shutdown_manager).await;
     }
 
     #[tokio::test]

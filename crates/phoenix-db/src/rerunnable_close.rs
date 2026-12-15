@@ -14,6 +14,7 @@ use phoenix_core::work_scope::{
 use sqlx::{Row, Sqlite, Transaction};
 
 use crate::product_admission::read_topology_tx;
+use crate::product_creation::{ProjectManagedRetirementLookup, ProjectManagedRetirementTarget};
 use crate::{Database, DbError, DbResult};
 
 /// One active `WorkScope` attached to a participant of the aggregate.
@@ -22,6 +23,9 @@ pub struct RerunnableCloseScope {
     pub scope: WorkScopeId,
     /// Present only for an allocated Git worktree environment.
     pub worktree_path: Option<PathBuf>,
+    /// Project-managed root inventory, keyed by its managed-root ordinal.
+    /// Empty when this scope has no managed retirement inventory.
+    pub managed_roots: Vec<(i64, ProjectManagedRetirementTarget)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -67,6 +71,7 @@ async fn in_history_tx(
 }
 
 async fn validate_scope_retirement_tx(
+    database: &Database,
     tx: &mut Transaction<'_, Sqlite>,
     product: &ProductConversationId,
     expected: &RerunnableCloseTarget,
@@ -91,11 +96,73 @@ async fn validate_scope_retirement_tx(
         ));
     }
     for id in &actual {
+        let scope = WorkScopeId::parse(id.clone())
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+        let expected_roots = expected
+            .scopes
+            .iter()
+            .find(|candidate| candidate.scope == scope)
+            .map(|candidate| &candidate.managed_roots)
+            .ok_or_else(|| {
+                DbError::CloseFoundationConflict(format!(
+                    "scope {id} is absent from the inspected Close inventory"
+                ))
+            })?;
+        let current_roots = match database
+            .bound_project_managed_retirement_targets(tx, product, &scope)
+            .await?
+        {
+            ProjectManagedRetirementLookup::Absent => Vec::new(),
+            ProjectManagedRetirementLookup::Complete(roots) => roots,
+            ProjectManagedRetirementLookup::Inconsistent => {
+                return Err(DbError::CloseFoundationConflict(format!(
+                    "scope {id} has inconsistent Project-managed retirement inventory"
+                )));
+            }
+        };
+        if &current_roots != expected_roots {
+            return Err(DbError::CloseFoundationConflict(format!(
+                "scope {id} Project-managed retirement inventory changed before Close"
+            )));
+        }
         let invalid: bool = sqlx::query_scalar("SELECT NOT EXISTS(SELECT 1 FROM product_conversation_work_scopes WHERE work_scope_id = ?1 AND product_conversation_id = ?2) OR EXISTS(SELECT 1 FROM conversations WHERE work_scope_id = ?1 AND product_conversation_id <> ?2 AND archived = 0) OR EXISTS(SELECT 1 FROM coordinator_work_scope WHERE work_scope_id = ?1) OR EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs WHERE work_scope_id = ?1)")
             .bind(id).bind(product.as_str()).fetch_one(&mut **tx).await?;
         if invalid {
             return Err(DbError::CloseFoundationConflict(format!(
                 "scope {id} has foreign or missing ownership"
+            )));
+        }
+    }
+    Ok(())
+}
+
+async fn validate_close_scope_bindings_tx(
+    database: &Database,
+    tx: &mut Transaction<'_, Sqlite>,
+    product: &ProductConversationId,
+) -> DbResult<()> {
+    let mapping_only_scope: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_conversation_work_scopes mapping JOIN work_scopes scope ON scope.id = mapping.work_scope_id AND scope.lifecycle = 'active' WHERE mapping.product_conversation_id = ?1 AND NOT EXISTS(SELECT 1 FROM conversations participant WHERE participant.product_conversation_id = mapping.product_conversation_id AND participant.work_scope_id = mapping.work_scope_id))")
+        .bind(product.as_str()).fetch_one(&mut **tx).await?;
+    if mapping_only_scope {
+        return Err(DbError::CloseFoundationConflict(
+            "Close scope mapping has no attached runtime participant".into(),
+        ));
+    }
+
+    let active_scopes: Vec<String> = sqlx::query_scalar("SELECT scope.id FROM work_scopes scope WHERE scope.lifecycle = 'active' AND (EXISTS(SELECT 1 FROM conversations participant WHERE participant.product_conversation_id = ?1 AND participant.work_scope_id = scope.id) OR EXISTS(SELECT 1 FROM product_conversation_work_scopes mapping WHERE mapping.product_conversation_id = ?1 AND mapping.work_scope_id = scope.id)) ORDER BY scope.id")
+        .bind(product.as_str()).fetch_all(&mut **tx).await?;
+    for scope_id in active_scopes {
+        let scope = WorkScopeId::parse(scope_id)
+            .map_err(|error| DbError::Serialization(error.to_string()))?;
+        if !matches!(
+            database
+                .bound_project_managed_retirement_targets(tx, product, &scope)
+                .await?,
+            ProjectManagedRetirementLookup::Absent
+        ) {
+            return Err(DbError::CloseFoundationConflict(format!(
+                "scope {} has Project-managed retirement inventory that Close cannot retire",
+                scope.as_str()
             )));
         }
     }
@@ -119,6 +186,13 @@ impl Database {
         let topology = read_topology_tx(&mut tx, product)
             .await?
             .ok_or_else(|| DbError::CloseFoundationNotFound(product.to_string()))?;
+        let mapping_only_scope: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_conversation_work_scopes mapping JOIN work_scopes scope ON scope.id = mapping.work_scope_id AND scope.lifecycle = 'active' WHERE mapping.product_conversation_id = ?1 AND NOT EXISTS(SELECT 1 FROM conversations participant WHERE participant.product_conversation_id = mapping.product_conversation_id AND participant.work_scope_id = mapping.work_scope_id))")
+            .bind(product.as_str()).fetch_one(&mut *tx).await?;
+        if mapping_only_scope {
+            return Err(DbError::CloseFoundationConflict(
+                "Close scope mapping has no attached runtime participant".into(),
+            ));
+        }
         let participant_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM conversations WHERE product_conversation_id = ?1 ORDER BY created_at, id",
         )
@@ -136,10 +210,15 @@ impl Database {
         .fetch_all(&mut *tx)
         .await?;
         let rows = sqlx::query(
-            "SELECT DISTINCT scope.id, scope.environment_kind, scope.worktree_path
-             FROM conversations conversation
-             JOIN work_scopes scope ON scope.id = conversation.work_scope_id
-             WHERE conversation.product_conversation_id = ?1 AND scope.lifecycle = 'active'
+            "SELECT scope.id, scope.environment_kind, scope.worktree_path
+             FROM work_scopes scope
+             WHERE scope.lifecycle = 'active'
+               AND (EXISTS(SELECT 1 FROM conversations conversation
+                           WHERE conversation.product_conversation_id = ?1
+                             AND conversation.work_scope_id = scope.id)
+                    OR EXISTS(SELECT 1 FROM product_conversation_work_scopes mapping
+                              WHERE mapping.product_conversation_id = ?1
+                                AND mapping.work_scope_id = scope.id))
              ORDER BY scope.id",
         )
         .bind(product.as_str())
@@ -149,6 +228,19 @@ impl Database {
         for row in rows {
             let scope = WorkScopeId::parse(row.try_get::<String, _>("id")?)
                 .map_err(|error| DbError::Serialization(error.to_string()))?;
+            let managed_roots = match self
+                .bound_project_managed_retirement_targets(&mut tx, product, &scope)
+                .await?
+            {
+                ProjectManagedRetirementLookup::Absent => Vec::new(),
+                ProjectManagedRetirementLookup::Complete(roots) => roots,
+                ProjectManagedRetirementLookup::Inconsistent => {
+                    return Err(DbError::CloseFoundationConflict(format!(
+                        "scope {} has inconsistent Project-managed retirement inventory",
+                        scope.as_str()
+                    )));
+                }
+            };
             let worktree_path = (row.try_get::<String, _>("environment_kind")?
                 == "allocated_worktree")
                 .then(|| row.try_get::<Option<String>, _>("worktree_path"))
@@ -158,6 +250,7 @@ impl Database {
             scopes.push(RerunnableCloseScope {
                 scope,
                 worktree_path,
+                managed_roots,
             });
         }
         tx.commit().await?;
@@ -207,7 +300,8 @@ impl Database {
                 "participant creation is active".into(),
             ));
         }
-        validate_scope_retirement_tx(&mut tx, product, expected, &proofs).await?;
+        validate_close_scope_bindings_tx(self, &mut tx, product).await?;
+        validate_scope_retirement_tx(self, &mut tx, product, expected, &proofs).await?;
         let children = sqlx::query("SELECT id, state FROM conversations WHERE product_conversation_id = ?1 AND runtime_role = 'sub_agent' AND archived = 0")
             .bind(product.as_str()).fetch_all(&mut *tx).await?;
         for child in children {
@@ -306,6 +400,7 @@ impl Database {
                 "latest transcript {latest_transcript_id} is not a participant of {product}"
             )));
         }
+        validate_close_scope_bindings_tx(self, &mut tx, product).await?;
         let now = phoenix_time::utc_now();
         let sequence: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(sequence_id), 0) + 1 FROM messages WHERE conversation_id = ?1",

@@ -285,6 +285,9 @@ pub enum EnvironmentContext {
     CoordinatorHome {
         cwd: String,
     },
+    ProjectComposition {
+        cwd: String,
+    },
     UnownedCwd {
         cwd: String,
     },

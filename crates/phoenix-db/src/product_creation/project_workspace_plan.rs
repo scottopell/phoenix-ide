@@ -745,6 +745,21 @@ impl Database {
         Ok(plan)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
+    pub(super) async fn validate_project_workspace_plan_for_publication_on(
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+        request_id: &str,
+        claim: &ProductCreationClaim,
+        capture: &AcceptedProjectWorkspace,
+    ) -> DbResult<ProjectWorkspacePlan> {
+        let reserved = reserved_destinations(tx, request_id, claim, capture).await?;
+        let plan = Self::project_workspace_plan_on(tx, request_id, capture)
+            .await?
+            .ok_or_else(|| invalid("Project path plan is missing"))?;
+        validate_plan(&plan, request_id, capture, &reserved)?;
+        Ok(plan)
+    }
+
     pub(super) async fn project_workspace_plan_on(
         tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         request_id: &str,

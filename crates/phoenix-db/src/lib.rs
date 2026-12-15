@@ -2451,6 +2451,9 @@ impl Database {
             EnvironmentContext::CoordinatorHome { cwd } => {
                 ("coordinator_home", Some(cwd), None, None, None)
             }
+            EnvironmentContext::ProjectComposition { cwd } => {
+                ("project_composition", Some(cwd), None, None, None)
+            }
             EnvironmentContext::UnownedCwd { cwd } => ("unowned_cwd", Some(cwd), None, None, None),
             EnvironmentContext::None => ("none", None, None, None, None),
         }
@@ -9240,6 +9243,11 @@ impl Database {
             "coordinator_home" => EnvironmentContext::CoordinatorHome {
                 cwd: cwd.ok_or_else(|| {
                     DbError::CoordinatorWorkScope("Coordinator home is missing cwd".to_string())
+                })?,
+            },
+            "project_composition" => EnvironmentContext::ProjectComposition {
+                cwd: cwd.ok_or_else(|| {
+                    DbError::Serialization("composed project WorkScope is missing cwd".to_string())
                 })?,
             },
             "unowned_cwd" => EnvironmentContext::UnownedCwd {

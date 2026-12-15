@@ -29,10 +29,13 @@ const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
 const PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS: i64 = 4;
 
-#[allow(
-    dead_code,
-    reason = "Project binding consumes this pair only in tests until publication is enabled"
-)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProjectManagedRetirementLookup {
+    Absent,
+    Complete(Vec<(i64, ProjectManagedRetirementTarget)>),
+    Inconsistent,
+}
+
 struct FreshCreationPair<'a, 'db> {
     tx: &'a mut sqlx::Transaction<'db, sqlx::Sqlite>,
     scope: WorkScopeId,
@@ -60,13 +63,36 @@ async fn insert_fresh_creation_pair<'a, 'db>(
     })
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 async fn bind_fresh_project_scope(
-    pair: FreshCreationPair<'_, '_>,
+    pair: &mut FreshCreationPair<'_, '_>,
     request: &str,
     claim: &ProductCreationClaim,
     now: i64,
+    snapshot: &ProjectCreationPublicationSnapshot,
 ) -> DbResult<bool> {
+    let accepted = Database::accepted_project_workspace_on(pair.tx, request)
+        .await?
+        .ok_or_else(|| {
+            DbError::ProductCreationIntentInvalid(
+                "Project workspace disappeared before publication".into(),
+            )
+        })?;
+    let durable_plan = Database::validate_project_workspace_plan_for_publication_on(
+        pair.tx, request, claim, &accepted,
+    )
+    .await?;
+    if accepted != snapshot.accepted
+        || durable_plan != snapshot.plan
+        || snapshot.plan.request_id != request
+        || !snapshot
+            .accepted
+            .roots
+            .iter()
+            .any(|root| matches!(root, ProjectRootIntent::ManagedGit { .. }))
+    {
+        return Ok(false);
+    }
     let valid: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs j
         JOIN product_creation_projects p ON p.request_id = j.request_id
         JOIN product_conversation_work_scopes owner ON owner.product_conversation_id = j.product_conversation_id
@@ -75,7 +101,8 @@ async fn bind_fresh_project_scope(
         AND j.status = 'claimed' AND j.claim_generation = ?4 AND j.claim_worker_id = ?5 AND j.claim_token = ?6
         AND j.claim_lease_until_unix_micros > ?7 AND j.provisioning_stage = 'commit_metadata'
         AND p.git_policy = 'managed_worktree' AND scope.lifecycle = 'active'
-        AND EXISTS(SELECT 1 FROM product_creation_project_roots r WHERE r.request_id = j.request_id AND r.kind = 'git_checkout')
+        AND (SELECT COUNT(*) FROM project_managed_scope_roots r WHERE r.work_scope_id = scope.id) = 0
+        AND (SELECT COUNT(*) FROM product_creation_project_roots r WHERE r.request_id = j.request_id AND r.kind = 'git_checkout') > 0
         AND NOT EXISTS(SELECT 1 FROM product_conversation_work_scope_repairs r WHERE r.work_scope_id = scope.id)
         AND NOT EXISTS(SELECT 1 FROM product_conversation_work_scope_missing_owners m WHERE m.work_scope_id = scope.id)
         AND NOT EXISTS(SELECT 1 FROM coordinator_work_scope c WHERE c.work_scope_id = scope.id))")
@@ -88,7 +115,176 @@ async fn bind_fresh_project_scope(
         .bind(pair.scope.as_str()).bind(pair.product.as_str()).bind(request).execute(&mut **pair.tx).await?;
     sqlx::query("INSERT INTO project_managed_scope_roots (work_scope_id, request_id, ordinal) SELECT ?1, request_id, ordinal FROM product_creation_project_roots WHERE request_id = ?2 AND kind = 'git_checkout'")
         .bind(pair.scope.as_str()).bind(request).execute(&mut **pair.tx).await?;
+    let bound_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM project_managed_scope_roots
+         WHERE work_scope_id = ?1 AND request_id = ?2",
+    )
+    .bind(pair.scope.as_str())
+    .bind(request)
+    .fetch_one(&mut **pair.tx)
+    .await?;
+    let expected_ordinals = snapshot
+        .accepted
+        .roots
+        .iter()
+        .enumerate()
+        .filter_map(|(ordinal, root)| {
+            matches!(root, ProjectRootIntent::ManagedGit { .. }).then_some(ordinal as i64)
+        })
+        .collect::<Vec<_>>();
+    let expected_count = i64::try_from(expected_ordinals.len())
+        .map_err(|_| DbError::Serialization("too many managed Project roots".into()))?;
+    let bound_ordinals: Vec<i64> = sqlx::query_scalar(
+        "SELECT ordinal FROM project_managed_scope_roots
+         WHERE work_scope_id = ?1 AND request_id = ?2 ORDER BY ordinal",
+    )
+    .bind(pair.scope.as_str())
+    .bind(request)
+    .fetch_all(&mut **pair.tx)
+    .await?;
+    let binding_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM project_managed_scope_bindings
+         WHERE work_scope_id = ?1 AND request_id = ?2 AND product_conversation_id = ?3",
+    )
+    .bind(pair.scope.as_str())
+    .bind(request)
+    .bind(pair.product.as_str())
+    .fetch_one(&mut **pair.tx)
+    .await?;
+    if bound_count != expected_count || bound_ordinals != expected_ordinals || binding_count != 1 {
+        return Ok(false);
+    }
     Ok(true)
+}
+
+/// Durable acceptance and composition metadata supplied by a physical-verifying caller.
+/// This database snapshot is not evidence that any path, checkout, or link exists on disk; the
+/// runtime caller must verify those facts under its filesystem guards before publication.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCreationPublicationSnapshot {
+    pub accepted: AcceptedProjectWorkspace,
+    pub plan: ProjectWorkspacePlan,
+    pub composition_authority: Option<ProjectCompositionAuthority>,
+    pub composition_stage_identity: Option<crate::project_root_capture::DirectoryIdentity>,
+    pub link_receipts: Vec<ProjectCompositionLinkReceipt>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn validate_project_publication_composition_snapshot(
+    tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    request_id: &str,
+    product_conversation_id: &ProductConversationId,
+    snapshot: &ProjectCreationPublicationSnapshot,
+) -> DbResult<()> {
+    let Some(authority) = snapshot.composition_authority.as_ref() else {
+        if snapshot.composition_stage_identity.is_some() || !snapshot.link_receipts.is_empty() {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Project composition metadata is incomplete".into(),
+            ));
+        }
+        if snapshot.plan.roots.len() > 1 {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Composed Project publication requires persisted link authority".into(),
+            ));
+        }
+        return Ok(());
+    };
+    if snapshot.plan.roots.len() < 2 {
+        return Err(DbError::ProductCreationIntentInvalid(
+            "Single-root Project publication must not carry composed-workspace authority".into(),
+        ));
+    }
+    let Some(stage_identity) = snapshot.composition_stage_identity.as_ref() else {
+        return Err(DbError::ProductCreationIntentInvalid(
+            "Project composition stage identity is missing".into(),
+        ));
+    };
+    if authority.request_id != request_id
+        || authority.product_conversation_id != *product_conversation_id
+        || Some(authority.workspace_path.as_str()) != snapshot.plan.owned_workspace_path.as_deref()
+    {
+        return Err(DbError::ProductCreationIntentInvalid(
+            "Project composition authority does not match publication snapshot".into(),
+        ));
+    }
+    let encoded = serde_json::to_vec(&snapshot.plan)
+        .map_err(|error| DbError::Serialization(error.to_string()))?;
+    let fingerprint = {
+        use sha2::Digest as _;
+        let digest = sha2::Sha256::digest(encoded);
+        digest
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    };
+    if authority.plan_fingerprint != fingerprint {
+        return Err(DbError::ProductCreationIntentInvalid(
+            "Project composition plan fingerprint does not match publication snapshot".into(),
+        ));
+    }
+    let authority_matches: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM project_workspace_composition_authorities a
+         JOIN project_workspace_composition_stage_claims s USING (request_id)
+         WHERE a.request_id = ?1 AND a.product_conversation_id = ?2
+           AND a.workspace_path = ?3 AND a.plan_fingerprint = ?4 AND a.ownership_token = ?5
+           AND a.parent_device = ?6 AND a.parent_file = ?7 AND a.parent_birth = ?8
+           AND s.stage_device = ?9 AND s.stage_file = ?10 AND s.stage_birth = ?11
+           AND s.cleanup_intent = 0 AND s.cleanup_completed = 0 AND s.install_authorized = 1)",
+    )
+    .bind(request_id)
+    .bind(product_conversation_id.as_str())
+    .bind(&authority.workspace_path)
+    .bind(&authority.plan_fingerprint)
+    .bind(&authority.ownership_token)
+    .bind(&authority.parent_identity.device)
+    .bind(&authority.parent_identity.file)
+    .bind(&authority.parent_identity.birth)
+    .bind(&stage_identity.device)
+    .bind(&stage_identity.file)
+    .bind(&stage_identity.birth)
+    .fetch_one(&mut **tx)
+    .await?;
+    if !authority_matches {
+        return Err(DbError::ProductCreationIntentInvalid(
+            "Project composition authority changed before publication".into(),
+        ));
+    }
+    project_composition_link_receipts::require_complete_receipts_on(
+        tx,
+        &snapshot.plan,
+        &fingerprint,
+        stage_identity,
+        request_id,
+    )
+    .await?;
+    let stored = sqlx::query(
+        "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth
+         FROM project_workspace_composition_link_receipts WHERE request_id = ?1 ORDER BY ordinal",
+    )
+    .bind(request_id)
+    .fetch_all(&mut **tx)
+    .await?;
+    let stored_receipts = stored
+        .into_iter()
+        .map(|row| {
+            Ok(ProjectCompositionLinkReceipt {
+                ordinal: row.try_get("ordinal")?,
+                entry_path: row.try_get("entry_path")?,
+                target_path: row.try_get("target_path")?,
+                link_identity: ProjectCompositionLinkObjectIdentity {
+                    device: row.try_get("link_device")?,
+                    file: row.try_get("link_file")?,
+                    birth: row.try_get("link_birth")?,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, sqlx::Error>>()?;
+    if stored_receipts != snapshot.link_receipts {
+        return Err(DbError::ProductCreationIntentInvalid(
+            "Project composition link receipts changed before publication".into(),
+        ));
+    }
+    Ok(())
 }
 
 enum ProductCreationCommit {
@@ -1656,34 +1852,37 @@ impl Database {
     }
 
     /// Read the complete retirement inventory from one durable product/scope binding.
-    #[allow(
-        dead_code,
-        reason = "Project retirement inventory is not wired into Close"
-    )]
     pub(crate) async fn bound_project_managed_retirement_targets(
         &self,
+        tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
         product: &ProductConversationId,
         scope: &WorkScopeId,
-    ) -> DbResult<Option<Vec<(i64, ProjectManagedRetirementTarget)>>> {
-        let mut tx = self.pool.begin().await?;
-        let request: Option<String> = sqlx::query_scalar("SELECT b.request_id FROM project_managed_scope_bindings b
-            JOIN product_conversations p ON p.id = b.product_conversation_id
-            JOIN product_conversation_work_scopes owner ON owner.work_scope_id = b.work_scope_id AND owner.product_conversation_id = b.product_conversation_id
-            JOIN work_scopes scope ON scope.id = b.work_scope_id
-            JOIN product_creation_jobs job ON job.request_id = b.request_id AND job.product_conversation_id = b.product_conversation_id
-            JOIN product_creation_projects project ON project.request_id = b.request_id
-            WHERE b.product_conversation_id = ?1 AND b.work_scope_id = ?2 AND scope.lifecycle = 'active'
-              AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open' AND project.git_policy = 'managed_worktree'")
-            .bind(product.as_str()).bind(scope.as_str()).fetch_optional(&mut *tx).await?;
-        let Some(request) = request else {
-            return Ok(None);
+    ) -> DbResult<ProjectManagedRetirementLookup> {
+        let binding: Option<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT b.product_conversation_id, b.request_id, p.kind, p.ordinary_lifecycle, s.lifecycle FROM project_managed_scope_bindings b LEFT JOIN product_conversations p ON p.id = b.product_conversation_id LEFT JOIN work_scopes s ON s.id = b.work_scope_id WHERE b.work_scope_id = ?1")
+            .bind(scope.as_str()).fetch_optional(&mut **tx).await?;
+        let Some((bound_product, request, kind, lifecycle, scope_lifecycle)) = binding else {
+            return Ok(ProjectManagedRetirementLookup::Absent);
         };
+        if bound_product != product.as_str() {
+            return Ok(ProjectManagedRetirementLookup::Inconsistent);
+        }
+        let owner_scope: Option<String> = sqlx::query_scalar("SELECT work_scope_id FROM product_conversation_work_scopes WHERE work_scope_id = ?1 AND product_conversation_id = ?2")
+            .bind(scope.as_str()).bind(product.as_str()).fetch_optional(&mut **tx).await?;
+        let valid_binding = kind.as_deref() == Some("ordinary")
+            && lifecycle.as_deref() == Some("open")
+            && owner_scope.as_deref() == Some(scope.as_str())
+            && scope_lifecycle.as_deref() == Some("active");
+        let project_managed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_creation_jobs job JOIN product_creation_projects project ON project.request_id = job.request_id WHERE job.request_id = ?1 AND job.product_conversation_id = ?2 AND project.git_policy = 'managed_worktree')")
+            .bind(&request).bind(product.as_str()).fetch_one(&mut **tx).await?;
+        if !valid_binding || !project_managed {
+            return Ok(ProjectManagedRetirementLookup::Inconsistent);
+        }
         let accepted: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM product_creation_project_roots WHERE request_id = ?1 AND kind = 'git_checkout' ORDER BY ordinal")
-            .bind(&request).fetch_all(&mut *tx).await?;
+            .bind(&request).fetch_all(&mut **tx).await?;
         let bound: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id = ?1 AND request_id = ?2 ORDER BY ordinal")
-            .bind(scope.as_str()).bind(&request).fetch_all(&mut *tx).await?;
+            .bind(scope.as_str()).bind(&request).fetch_all(&mut **tx).await?;
         if accepted.is_empty() || accepted != bound {
-            return Ok(None);
+            return Ok(ProjectManagedRetirementLookup::Inconsistent);
         }
         let mut targets = Vec::with_capacity(accepted.len());
         for ordinal in accepted {
@@ -1697,9 +1896,9 @@ impl Database {
                   AND root.exact_checkout_oid IS NOT NULL AND length(root.exact_checkout_oid) > 0
                   AND r.status = 'present' AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0
                   AND length(r.resource_identity) > 0")
-                .bind(&request).bind(ordinal).fetch_optional(&mut *tx).await?;
+                .bind(&request).bind(ordinal).fetch_optional(&mut **tx).await?;
             let Some(row) = row else {
-                return Ok(None);
+                return Ok(ProjectManagedRetirementLookup::Inconsistent);
             };
             targets.push((
                 ordinal,
@@ -1716,8 +1915,7 @@ impl Database {
                 },
             ));
         }
-        tx.commit().await?;
-        Ok(Some(targets))
+        Ok(ProjectManagedRetirementLookup::Complete(targets))
     }
 
     pub async fn project_managed_retirement_target(
@@ -3164,6 +3362,27 @@ impl Database {
         &self,
         input: &ProductCreationPublishInput,
     ) -> DbResult<bool> {
+        self.publish_product_creation_atomically_with_project_snapshot(input, None)
+            .await
+    }
+
+    /// Project-only publication path; filesystem observations and locks must already be held by
+    /// the caller. The exact durable roots and plan are compared again in the publication writer.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn publish_project_creation_atomically(
+        &self,
+        input: &ProductCreationPublishInput,
+        snapshot: &ProjectCreationPublicationSnapshot,
+    ) -> DbResult<bool> {
+        self.publish_product_creation_atomically_with_project_snapshot(input, Some(snapshot))
+            .await
+    }
+
+    async fn publish_product_creation_atomically_with_project_snapshot(
+        &self,
+        input: &ProductCreationPublishInput,
+        project_snapshot: Option<&ProjectCreationPublicationSnapshot>,
+    ) -> DbResult<bool> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         let now = unix_micros_now();
         let claimed: Option<(String, String)> = sqlx::query_as(
@@ -3173,14 +3392,17 @@ impl Database {
                AND claim_lease_until_unix_micros > ?5
                AND provisioning_stage = 'commit_metadata'
                AND stage_updated_at_unix_micros <= ?5
-               AND NOT EXISTS (SELECT 1 FROM product_creation_projects project
-                               WHERE project.request_id = product_creation_jobs.request_id)",
+               AND ((?6 = 0 AND NOT EXISTS (SELECT 1 FROM product_creation_projects project
+                               WHERE project.request_id = product_creation_jobs.request_id))
+                 OR (?6 = 1 AND EXISTS (SELECT 1 FROM product_creation_projects project
+                               WHERE project.request_id = product_creation_jobs.request_id)))",
         )
         .bind(&input.request_id)
         .bind(input.claim.generation)
         .bind(&input.claim.worker_id)
         .bind(&input.claim.token)
         .bind(now)
+        .bind(project_snapshot.is_some())
         .fetch_optional(&mut *tx)
         .await?;
         let Some((_, stored_product_conversation_id)) = claimed else {
@@ -3194,6 +3416,59 @@ impl Database {
                     .to_string(),
             ));
         }
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(snapshot) = project_snapshot {
+            let accepted = Self::accepted_project_workspace_on(&mut tx, &input.request_id)
+                .await?
+                .ok_or_else(|| {
+                    DbError::ProductCreationIntentInvalid(
+                        "Project workspace disappeared before publication".into(),
+                    )
+                })?;
+            let durable_plan = Self::validate_project_workspace_plan_for_publication_on(
+                &mut tx,
+                &input.request_id,
+                &input.claim,
+                &accepted,
+            )
+            .await?;
+            if accepted != snapshot.accepted
+                || durable_plan != snapshot.plan
+                || snapshot.plan.request_id != input.request_id
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            let expected_cwd = snapshot.plan.owned_workspace_path.as_deref().or_else(|| {
+                snapshot
+                    .plan
+                    .roots
+                    .first()
+                    .map(|root| root.exposure_path.as_str())
+            });
+            if input.conversation.project_id.as_deref() != Some(snapshot.plan.project_id.as_str())
+                || expected_cwd != Some(input.conversation.cwd.as_str())
+                || !matches!(
+                    &input.environment,
+                    EnvironmentContext::ProjectComposition { cwd }
+                        if Some(cwd.as_str()) == expected_cwd
+                            && cwd == &input.conversation.cwd
+                )
+                || input.git_publication.is_some()
+                || snapshot.composition_authority.is_none()
+                || snapshot.plan.roots.len() < 2
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            validate_project_publication_composition_snapshot(
+                &mut tx,
+                &input.request_id,
+                &input.conversation.product_conversation_id,
+                snapshot,
+            )
+            .await?;
+        }
         if matches!(
             input.environment,
             EnvironmentContext::CoordinatorHome { .. }
@@ -3202,11 +3477,23 @@ impl Database {
                 "Coordinator home is not an ordinary creation environment".to_string(),
             ));
         }
+        if project_snapshot.is_none()
+            && matches!(
+                input.environment,
+                EnvironmentContext::ProjectComposition { .. }
+            )
+        {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "Project composition publication requires its verified workspace snapshot".into(),
+            ));
+        }
         let git_facts_match_environment = !matches!(
             (&input.environment, &input.git_publication),
             (EnvironmentContext::AllocatedWorktree { .. }, None)
                 | (
-                    EnvironmentContext::None | EnvironmentContext::UnownedCwd { .. },
+                    EnvironmentContext::None
+                        | EnvironmentContext::UnownedCwd { .. }
+                        | EnvironmentContext::ProjectComposition { .. },
                     Some(_)
                 )
         );
@@ -3227,7 +3514,11 @@ impl Database {
                 "published conversation identity already exists".to_string(),
             ));
         }
-        let pair = insert_fresh_creation_pair(
+        #[allow(
+            unused_mut,
+            reason = "Project binding borrows the pair mutably in tests"
+        )]
+        let mut pair = insert_fresh_creation_pair(
             &mut tx,
             &input.conversation,
             input.authority_kind,
@@ -3235,6 +3526,28 @@ impl Database {
             &unix_micros_to_datetime(now)?.to_rfc3339(),
         )
         .await?;
+        let published_product = pair.product.clone();
+        #[cfg(any(test, feature = "test-support"))]
+        if let Some(snapshot) = project_snapshot {
+            let has_managed_root = snapshot
+                .accepted
+                .roots
+                .iter()
+                .any(|root| matches!(root, ProjectRootIntent::ManagedGit { .. }));
+            if has_managed_root
+                && !bind_fresh_project_scope(
+                    &mut pair,
+                    &input.request_id,
+                    &input.claim,
+                    now,
+                    snapshot,
+                )
+                .await?
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         drop(pair);
         crate::list_write::query(
             "UPDATE conversations SET access_plan = (
@@ -3265,7 +3578,8 @@ impl Database {
             EnvironmentContext::AllocatedWorktree { worktree_path, .. } => {
                 Some(worktree_path.as_str())
             }
-            EnvironmentContext::UnownedCwd { cwd } => Some(cwd.as_str()),
+            EnvironmentContext::UnownedCwd { cwd }
+            | EnvironmentContext::ProjectComposition { cwd } => Some(cwd.as_str()),
             EnvironmentContext::CoordinatorHome { .. } => {
                 return Err(DbError::CoordinatorWorkScope(
                     "Coordinator home cannot be published as ordinary work".to_string(),
@@ -3285,7 +3599,7 @@ impl Database {
                 .as_ref()
                 .map(|facts| facts.exact_checkout_oid.as_str()),
         )
-        .bind(input.conversation.product_conversation_id.as_str())
+        .bind(published_product.as_str())
         .bind(&input.conversation.id)
         .bind(commit_now + 2_000_000)
         .bind(commit_now)
@@ -4353,6 +4667,17 @@ impl Database {
 #[cfg(test)]
 mod product_creation_tests {
     use super::*;
+
+    async fn retirement_lookup(
+        db: &Database,
+        product: &ProductConversationId,
+        scope: &WorkScopeId,
+    ) -> ProjectManagedRetirementLookup {
+        let mut tx = db.pool.begin().await.unwrap();
+        db.bound_project_managed_retirement_targets(&mut tx, product, scope)
+            .await
+            .unwrap()
+    }
     use phoenix_core::domain::db_schema::{Message, MessageContent, UserContent};
     use phoenix_core::domain::sm_state::ConvState;
     use phoenix_core::llm_language::LlmLanguage;
@@ -6593,11 +6918,10 @@ mod product_creation_tests {
         sqlx::query("INSERT INTO product_conversation_work_scopes (product_conversation_id, work_scope_id) VALUES (?1, ?2)")
             .bind(product.as_str()).bind(wrong_scope.as_str()).execute(&mut *other_tx).await.unwrap();
         other_tx.commit().await.unwrap();
-        assert!(db
-            .bound_project_managed_retirement_targets(product, &wrong_scope)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            retirement_lookup(db, product, &wrong_scope).await
+                == ProjectManagedRetirementLookup::Absent
+        );
     }
 
     async fn assert_project_managed_scope_binding_roots(
@@ -6607,6 +6931,26 @@ mod product_creation_tests {
         conversation: &Conversation,
     ) {
         assert_wrong_project_scope_is_rejected(db, product).await;
+        assert_eq!(
+            retirement_lookup(db, product, scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
+        let wrong_product = db
+            .create_conversation(
+                "wrong-binding-product",
+                "wrong-binding-product",
+                "/tmp",
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap()
+            .product_conversation_id;
+        assert_eq!(
+            retirement_lookup(db, &wrong_product, scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
         for ordinal in [0_i64, 2] {
             let repository = if ordinal == 0 {
                 "/resolved/repo"
@@ -6621,11 +6965,11 @@ mod product_creation_tests {
             sqlx::query("INSERT INTO product_creation_project_realized_roots(reservation_id, identity_device, identity_file, identity_birth) VALUES (?1, '1', '2', '3')")
                 .bind(&id).execute(db.pool()).await.unwrap();
         }
-        let targets = db
-            .bound_project_managed_retirement_targets(product, scope)
-            .await
-            .unwrap()
-            .unwrap();
+        let ProjectManagedRetirementLookup::Complete(targets) =
+            retirement_lookup(db, product, scope).await
+        else {
+            panic!("expected complete retirement inventory");
+        };
         assert_eq!(
             targets
                 .iter()
@@ -6634,11 +6978,10 @@ mod product_creation_tests {
             vec![0, 2]
         );
         sqlx::query("DELETE FROM product_creation_project_realized_roots WHERE reservation_id = 'binding-request:project-root:2'").execute(db.pool()).await.unwrap();
-        assert!(db
-            .bound_project_managed_retirement_targets(product, scope)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            retirement_lookup(db, product, scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
         sqlx::query("INSERT INTO product_creation_project_realized_roots VALUES ('binding-request:project-root:2', '1', '2', '3')").execute(db.pool()).await.unwrap();
         sqlx::query("DROP TRIGGER project_managed_roots_immutable_delete")
             .execute(db.pool())
@@ -6651,11 +6994,10 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert!(db
-            .bound_project_managed_retirement_targets(product, scope)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            retirement_lookup(db, product, scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
         sqlx::query("INSERT INTO project_managed_scope_roots VALUES (?1, 'binding-request', 2)")
             .bind(scope.as_str())
             .execute(db.pool())
@@ -6670,11 +7012,10 @@ mod product_creation_tests {
             .execute(db.pool())
             .await
             .unwrap();
-        assert!(db
-            .bound_project_managed_retirement_targets(product, scope)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            retirement_lookup(db, product, scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
         sqlx::query(
             "DELETE FROM project_managed_scope_roots WHERE work_scope_id = ?1 AND ordinal = 1",
         )
@@ -6734,12 +7075,85 @@ mod product_creation_tests {
             .unwrap()
             .unwrap();
         advance_to_metadata(&db, "binding-request", &claimed.claim).await;
+        let oid = "b".repeat(40);
+        let mut managed_checkouts = Vec::new();
+        for (ordinal, repository, destination) in [
+            (0, "/repo", "/managed/binding-checkout-0"),
+            (2, "/repo-two", "/managed/binding-checkout-2"),
+        ] {
+            assert!(db
+                .observe_project_creation_root_pin(
+                    "binding-request",
+                    ordinal,
+                    &claimed.claim,
+                    &oid,
+                    "main",
+                )
+                .await
+                .unwrap());
+            assert!(db
+                .reserve_project_managed_root(ReserveProjectManagedRoot {
+                    request_id: "binding-request",
+                    claim: &claimed.claim,
+                    ordinal,
+                    repository,
+                    destination,
+                    oid: &oid,
+                    expected_token: Some("binding-reservation"),
+                })
+                .await
+                .unwrap()
+                .is_some());
+            managed_checkouts.push(destination);
+        }
+        let plan = db
+            .load_or_create_project_workspace_plan("binding-request", &claimed.claim, |_, _| {
+                Ok(ProposedProjectWorkspacePaths {
+                    composed_workspace_path: Some("/managed/binding-workspace".into()),
+                    roots: vec![
+                        ProposedProjectRootPaths {
+                            ordinal: 0,
+                            exposure_path: Some("/managed/binding-workspace/root-0".into()),
+                            managed_checkout_path: Some(managed_checkouts[0].into()),
+                        },
+                        ProposedProjectRootPaths {
+                            ordinal: 1,
+                            exposure_path: Some("/managed/binding-workspace/root-1".into()),
+                            managed_checkout_path: None,
+                        },
+                        ProposedProjectRootPaths {
+                            ordinal: 2,
+                            exposure_path: Some("/managed/binding-workspace/root-2".into()),
+                            managed_checkout_path: Some(managed_checkouts[1].into()),
+                        },
+                    ],
+                })
+            })
+            .await
+            .unwrap();
         let product = claimed.job.product_conversation_id.clone();
         let scope = WorkScopeId::new();
         let conversation =
             published_conversation("binding-owner", product.clone(), scope.clone(), "/tmp");
         let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
-        let pair = insert_fresh_creation_pair(
+        let accepted = Database::accepted_project_workspace_on(&mut tx, "binding-request")
+            .await
+            .unwrap()
+            .unwrap();
+        let durable_plan =
+            Database::project_workspace_plan_on(&mut tx, "binding-request", &accepted)
+                .await
+                .unwrap()
+                .unwrap();
+        assert_eq!(durable_plan, plan);
+        let snapshot = ProjectCreationPublicationSnapshot {
+            accepted,
+            plan,
+            composition_authority: None,
+            composition_stage_identity: None,
+            link_receipts: Vec::new(),
+        };
+        let mut pair = insert_fresh_creation_pair(
             &mut tx,
             &conversation,
             AuthorityKind::Direct,
@@ -6749,10 +7163,11 @@ mod product_creation_tests {
         .await
         .unwrap();
         assert!(bind_fresh_project_scope(
-            pair,
+            &mut pair,
             "binding-request",
             &claimed.claim,
-            db.product_creation_fence_now()
+            db.product_creation_fence_now(),
+            &snapshot,
         )
         .await
         .unwrap());
@@ -6760,11 +7175,10 @@ mod product_creation_tests {
         let ordinals: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id = ?1 ORDER BY ordinal")
             .bind(scope.as_str()).fetch_all(db.pool()).await.unwrap();
         assert_eq!(ordinals, vec![0, 2]);
-        assert!(db
-            .bound_project_managed_retirement_targets(&product, &scope)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            retirement_lookup(&db, &product, &scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
         assert_project_managed_scope_binding_roots(&db, &product, &scope, &conversation).await;
         (db, product, scope, conversation)
     }
@@ -6791,11 +7205,10 @@ mod product_creation_tests {
             .contains("Project managed scope cannot enter repair"));
         sqlx::query("UPDATE work_scopes SET lifecycle = 'retired', retired_at = '2026-01-01T00:00:00Z' WHERE id = ?1")
             .bind(scope.as_str()).execute(db.pool()).await.unwrap();
-        assert!(db
-            .bound_project_managed_retirement_targets(product, scope)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            retirement_lookup(db, product, scope).await,
+            ProjectManagedRetirementLookup::Inconsistent
+        );
         let error = sqlx::query("UPDATE conversations SET work_scope_id = ?1 WHERE id = ?2")
             .bind(scope.as_str())
             .bind(&conversation.id)

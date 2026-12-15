@@ -128,6 +128,7 @@ pub enum ResolvedEnvironmentKind {
     CoordinatorHome,
     AllocatedWorktree,
     UnownedCwd,
+    ProjectComposition,
     None,
 }
 
@@ -2171,6 +2172,7 @@ fn resolved_work_scope_from_columns(
         Some("coordinator_home") => Some(ResolvedEnvironmentKind::CoordinatorHome),
         Some("allocated_worktree") => Some(ResolvedEnvironmentKind::AllocatedWorktree),
         Some("unowned_cwd") => Some(ResolvedEnvironmentKind::UnownedCwd),
+        Some("project_composition") => Some(ResolvedEnvironmentKind::ProjectComposition),
         Some("none") => Some(ResolvedEnvironmentKind::None),
         _ => None,
     };
@@ -5394,6 +5396,35 @@ mod tests {
                 effective_path: Some("/tmp/root".to_string()),
                 path_semantics: ServerPathSemantics::ServerFilesystem,
             }
+        );
+    }
+
+    #[test]
+    fn project_composition_work_scope_environment_projects_as_available() {
+        let scope_id = phoenix_core::work_scope::WorkScopeId::parse("composed-scope").unwrap();
+        let scope = super::resolved_work_scope_from_columns(
+            scope_id.clone(),
+            Some("composed-scope".to_string()),
+            Some("active"),
+            Some("project_composition"),
+            Some("/server/project".to_string()),
+            None,
+        );
+        assert_eq!(
+            scope,
+            ResolvedWorkScope::Available {
+                work_scope_id: scope_id,
+                lifecycle: phoenix_core::work_scope::WorkScopeLifecycle::Active,
+                environment_kind: ResolvedEnvironmentKind::ProjectComposition,
+                cwd: Some("/server/project".to_string()),
+                worktree_path: None,
+                effective_path: Some("/server/project".to_string()),
+                path_semantics: ServerPathSemantics::ServerFilesystem,
+            }
+        );
+        assert_eq!(
+            serde_json::to_value(scope).unwrap()["environment_kind"],
+            "project_composition"
         );
     }
 

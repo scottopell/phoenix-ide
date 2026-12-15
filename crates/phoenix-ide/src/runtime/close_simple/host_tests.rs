@@ -21,6 +21,7 @@ fn run(dir: &Path, args: &[&str]) {
     );
 }
 
+#[allow(dead_code)]
 struct Harness {
     _tmp: tempfile::TempDir,
     manager: Arc<RuntimeManager>,
@@ -90,6 +91,195 @@ async fn harness_at(id: &str, symlinked: bool) -> Harness {
         repo,
         worktree,
     }
+}
+
+/// Inputs from the real Project creation/publication path. This test entry accepts
+/// the published identity rather than manufacturing product/job rows.
+#[allow(dead_code)]
+pub(crate) struct PublishedMixedProjectCloseFixture {
+    pub manager: Arc<RuntimeManager>,
+    pub request_id: String,
+    pub product: ProductConversationId,
+    pub managed_checkout: PathBuf,
+    pub shared_content: Vec<(PathBuf, Vec<u8>)>,
+}
+
+/// Close a Project produced by the real creation/publication flow and assert that
+/// only its registered managed checkout is removed. Shared content and durable
+/// Project composition/retirement inventory remain intact.
+#[allow(dead_code)]
+pub(crate) async fn close_published_mixed_project(
+    fixture: PublishedMixedProjectCloseFixture,
+) -> CloseResult {
+    let db = fixture.manager.db();
+    let publication_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_jobs job
+         JOIN product_creation_projects project USING (request_id)
+         WHERE job.request_id = ?1 AND job.status = 'published'
+           AND job.published_product_id = ?2
+           AND job.published_conversation_id IS NOT NULL",
+    )
+    .bind(&fixture.request_id)
+    .bind(fixture.product.as_str())
+    .fetch_one(db.pool())
+    .await
+    .expect("read actual Project publication receipt");
+    assert_eq!(
+        publication_count, 1,
+        "fixture must come from real publication"
+    );
+
+    let managed_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM project_workspace_plan_roots
+         WHERE request_id = ?1 AND managed_checkout_path = ?2",
+    )
+    .bind(&fixture.request_id)
+    .bind(fixture.managed_checkout.to_string_lossy().as_ref())
+    .fetch_one(db.pool())
+    .await
+    .expect("read Project managed-checkout plan");
+    assert_eq!(
+        managed_count, 1,
+        "Close target must be the exact planned checkout"
+    );
+    let managed_ordinal: i64 = sqlx::query_scalar(
+        "SELECT ordinal FROM project_workspace_plan_roots
+         WHERE request_id = ?1 AND managed_checkout_path = ?2",
+    )
+    .bind(&fixture.request_id)
+    .bind(fixture.managed_checkout.to_string_lossy().as_ref())
+    .fetch_one(db.pool())
+    .await
+    .expect("read exact managed-root ordinal");
+    let managed_retirement = db
+        .project_managed_retirement_target(&fixture.request_id, managed_ordinal)
+        .await
+        .expect("read typed managed-retirement witness")
+        .expect("published managed root has a durable retirement witness");
+    let close_snapshot = db
+        .rerunnable_close_target(&fixture.product)
+        .await
+        .expect("read exact rerunnable Close snapshot");
+    let crate::db::RerunnableCloseLookup::Open(close_snapshot) = close_snapshot else {
+        panic!("published Project must be open before Close");
+    };
+    assert!(
+        close_snapshot.scopes.iter().any(|scope| {
+            scope.managed_roots.iter().any(|(ordinal, witness)| {
+                *ordinal == managed_ordinal && witness == &managed_retirement
+            })
+        }),
+        "Close snapshot must bind the exact ordinal and retirement witness to its scope"
+    );
+    let target = worktree_target("published-project", &fixture.managed_checkout)
+        .expect("planned managed checkout must be a registered linked worktree");
+    assert!(
+        target.admin_dir.is_some(),
+        "managed checkout must be Git-registered"
+    );
+
+    let links_before: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth
+         FROM project_workspace_composition_link_receipts
+         WHERE request_id = ?1 ORDER BY ordinal",
+    )
+    .bind(&fixture.request_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("read Project composition link receipts");
+    assert!(
+        links_before.len() >= 2,
+        "fixture must contain mixed-root composition links"
+    );
+
+    let retirement_inventory_before: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT roots.work_scope_id, roots.ordinal, roots.request_id
+         FROM project_managed_scope_roots roots
+         JOIN project_managed_scope_bindings binding USING (work_scope_id, request_id)
+         WHERE binding.product_conversation_id = ?1
+         ORDER BY roots.work_scope_id, roots.ordinal",
+    )
+    .bind(fixture.product.as_str())
+    .fetch_all(db.pool())
+    .await
+    .expect("read current Project retirement inventory");
+    assert!(
+        !retirement_inventory_before.is_empty(),
+        "fixture needs managed retirement inventory"
+    );
+    assert!(
+        !fixture.shared_content.is_empty(),
+        "fixture must identify shared content or unrelated occupants to preserve"
+    );
+    let managed_checkout = fixture
+        .managed_checkout
+        .canonicalize()
+        .expect("managed checkout exists before Close");
+    for (path, expected) in &fixture.shared_content {
+        let preserved_path = path
+            .canonicalize()
+            .expect("shared content or unrelated occupant exists before Close");
+        assert!(
+            !preserved_path.starts_with(&managed_checkout),
+            "preservation sentinel must not be inside the managed checkout"
+        );
+        assert_eq!(
+            std::fs::read(path).expect("read shared fixture content"),
+            *expected
+        );
+    }
+    let result = fixture
+        .manager
+        .close_product_conversation("host-project-close-test", &fixture.product)
+        .await
+        .expect("close actual published Project");
+    assert_eq!(
+        result,
+        CloseResult::Closed {
+            deleted_worktrees: 1
+        }
+    );
+    assert!(
+        !fixture.managed_checkout.exists(),
+        "managed checkout must be removed"
+    );
+    assert!(
+        target
+            .admin_dir
+            .as_ref()
+            .is_some_and(|admin| !admin.exists()),
+        "only the exact checkout's Git registration is retired"
+    );
+    for (path, expected) in &fixture.shared_content {
+        assert_eq!(
+            std::fs::read(path).expect("shared content must survive Close"),
+            *expected
+        );
+    }
+
+    let links_after: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth
+         FROM project_workspace_composition_link_receipts
+         WHERE request_id = ?1 ORDER BY ordinal",
+    )
+    .bind(&fixture.request_id)
+    .fetch_all(db.pool())
+    .await
+    .expect("composition receipts survive Close");
+    assert_eq!(links_after, links_before);
+    let retirement_inventory_after: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT roots.work_scope_id, roots.ordinal, roots.request_id
+         FROM project_managed_scope_roots roots
+         JOIN project_managed_scope_bindings binding USING (work_scope_id, request_id)
+         WHERE binding.product_conversation_id = ?1
+         ORDER BY roots.work_scope_id, roots.ordinal",
+    )
+    .bind(fixture.product.as_str())
+    .fetch_all(db.pool())
+    .await
+    .expect("Project retirement inventory survives Close");
+    assert_eq!(retirement_inventory_after, retirement_inventory_before);
+    result
 }
 
 #[tokio::test]

@@ -8,8 +8,7 @@ use std::sync::{Arc, Mutex};
 use phoenix_core::domain::close::ProductConversationId;
 use phoenix_core::domain::work_scope_inventory::{BrowserSessionLiveness, TmuxServerStatus};
 use phoenix_core::work_scope::{
-    EffectiveResourceAccess, ResourceScopeKey, WorkScopeRetirementOutcome,
-    WorkScopeRetirementPrecondition,
+    EffectiveResourceAccess, ResourceScopeKey, WorkScopeRetirementPrecondition,
 };
 use phoenix_db::{RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseTarget};
 use phoenix_tools::bash::registry::BashTeardownGeneration;
@@ -100,13 +99,34 @@ impl RuntimeManager {
         }));
         let scopes = self.scope_executions(&target, &participants).await?;
         let mut worktrees = Vec::new();
+        let mut managed_targets = Vec::new();
         for scope in &target.scopes {
-            let Some(original) = &scope.worktree_path else {
-                continue;
-            };
-            match worktree_target(scope.scope.as_str(), original) {
-                Ok(worktree) => worktrees.push(worktree),
-                Err(blocker) => blockers.push(blocker),
+            if scope.managed_roots.is_empty() {
+                if let Some(original) = &scope.worktree_path {
+                    match worktree_target(scope.scope.as_str(), original) {
+                        Ok(worktree) => worktrees.push(worktree),
+                        Err(blocker) => blockers.push(blocker),
+                    }
+                }
+            }
+            for (ordinal, witness) in &scope.managed_roots {
+                let original = PathBuf::from(&witness.destination);
+                match worktree_target(scope.scope.as_str(), &original) {
+                    Ok(worktree) => {
+                        if let Some(existing) =
+                            worktrees.iter().find(|item| item.original == original)
+                        {
+                            if existing.scope != worktree.scope {
+                                blockers.push(managed_target_blocker(scope.scope.as_str(), &original,
+                                    format!("managed root ordinal {ordinal} conflicts with another scope")));
+                            }
+                        } else {
+                            worktrees.push(worktree);
+                        }
+                        managed_targets.push((scope.scope.clone(), *ordinal, witness.clone()));
+                    }
+                    Err(blocker) => blockers.push(blocker),
+                }
             }
         }
         let processes = Arc::new(HostProcesses {
@@ -127,9 +147,44 @@ impl RuntimeManager {
                 running_owned_processes: processes.running_async().await,
             });
         }
+        // Validate each managed checkout against its durable ownership witness
+        // while holding the repository mutation lock. The lock and pathname-based
+        // Git checks do not pin identity through the later filesystem move/delete,
+        // so retain the fail-closed boundary until retirement is descriptor-bound.
+        if !managed_targets.is_empty() {
+            let targets = managed_targets.clone();
+            let validation =
+                tokio::task::spawn_blocking(move || validate_managed_targets(&targets))
+                    .await
+                    .map_err(|error| CloseError::Storage(error.to_string()))?;
+            let blockers = match validation {
+                Ok(()) => managed_targets
+                    .iter()
+                    .map(|(scope, ordinal, witness)| {
+                        managed_target_blocker(
+                            scope.as_str(),
+                            Path::new(&witness.destination),
+                            format!(
+                                "managed root ordinal {ordinal} cannot be retired safely: physical identity is not protected at the move/delete boundary"
+                            ),
+                        )
+                    })
+                    .collect(),
+                Err(blocker) => vec![blocker],
+            };
+            return Ok(CloseResult::Blocked {
+                blockers,
+                running_owned_processes: processes.running_async().await,
+            });
+        }
         let core_processes = Arc::clone(&processes);
         let outcome = match tokio::task::spawn_blocking(move || {
-            super::close_worktrees(&worktrees, core_processes.as_ref(), &HostWriterProbe)
+            close_with_managed_targets(
+                &worktrees,
+                &managed_targets,
+                core_processes.as_ref(),
+                &HostWriterProbe,
+            )
         })
         .await
         {
@@ -151,8 +206,13 @@ impl RuntimeManager {
                 })
             }
             CloseOutcome::Closed { deleted_worktrees } => {
-                self.finish_close(product, &target, deleted_worktrees)
-                    .await?;
+                if let Err(error) = self
+                    .finish_close(product, &target, deleted_worktrees, &processes)
+                    .await
+                {
+                    processes.reopen_after_blocked().await;
+                    return Err(error);
+                }
                 drop(acceptance);
                 Ok(CloseResult::Closed { deleted_worktrees })
             }
@@ -242,12 +302,47 @@ impl RuntimeManager {
         product: &ProductConversationId,
         target: &RerunnableCloseTarget,
         deleted_worktrees: usize,
+        processes: &HostProcesses,
     ) -> Result<(), CloseError> {
+        let mut proofs = Vec::with_capacity(target.scopes.len());
+        for scope in &target.scopes {
+            let resource_scope = ResourceScopeKey::Work(scope.scope.clone());
+            let inventory = phoenix_tools::work_scope_inventory::assemble_inventory(
+                &resource_scope,
+                None,
+                true,
+                self.bash_handles(),
+                self.tmux_registry(),
+                self.browser_sessions(),
+            )
+            .await;
+            let terminal_live = self.terminals.get(&resource_scope).is_some();
+            let bash_live = inventory.bash.iter().any(|handle| handle.state.is_live());
+            let tmux_live = inventory
+                .tmux
+                .is_some_and(|tmux| tmux.status != TmuxServerStatus::Gone);
+            let browser_live = inventory
+                .browser
+                .is_some_and(|browser| browser.state != BrowserSessionLiveness::TornDown);
+            if bash_live || tmux_live || terminal_live || browser_live {
+                processes.reopen_after_blocked().await;
+                return Err(CloseError::Storage(format!(
+                    "runtime resource remains live in WorkScope {} after Close stop",
+                    scope.scope
+                )));
+            }
+            proofs.push(
+                WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(
+                    scope.scope.clone(),
+                ),
+            );
+        }
         let finish = self
             .db()
-            .finish_rerunnable_close(
+            .finish_rerunnable_close_with_retirement(
                 product,
-                &target.latest_transcript_id,
+                target,
+                proofs,
                 &closed_message(deleted_worktrees),
             )
             .await
@@ -258,24 +353,6 @@ impl RuntimeManager {
         else {
             return Ok(());
         };
-        for scope in &target.scopes {
-            let proof =
-                WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(
-                    scope.scope.clone(),
-                );
-            match self.db().retire_work_scope(proof, "closed").await {
-                Ok(
-                    WorkScopeRetirementOutcome::Retired
-                    | WorkScopeRetirementOutcome::AlreadyRetired,
-                ) => {}
-                Ok(WorkScopeRetirementOutcome::Blocked(blocker)) => {
-                    tracing::warn!(scope = %scope.scope, ?blocker, "closed conversation's WorkScope was not retired");
-                }
-                Err(error) => {
-                    tracing::warn!(scope = %scope.scope, %error, "closed conversation's WorkScope retirement failed");
-                }
-            }
-        }
         let mut broadcasters = Vec::new();
         for id in archived_conversation_ids {
             if let Some(broadcaster) = self.existing_conversation_broadcaster(&id).await {
@@ -284,6 +361,109 @@ impl RuntimeManager {
         }
         publish_archived(broadcasters);
         Ok(())
+    }
+}
+
+fn managed_target_blocker(scope: &str, path: &Path, detail: String) -> Blocker {
+    Blocker {
+        scope: scope.to_string(),
+        kind: BlockerKind::InspectionIncomplete,
+        item: path.display().to_string(),
+        detail: Some(detail),
+    }
+}
+
+/// Acquires every distinct repository lock and verifies each durable Project witness.
+/// The locks are held throughout validation, but are not retirement authority.
+fn validate_managed_targets(
+    managed: &[(
+        phoenix_core::work_scope::WorkScopeId,
+        i64,
+        phoenix_db::ProjectManagedRetirementTarget,
+    )],
+) -> Result<(), Blocker> {
+    use crate::runtime::creation_worker::{
+        validate_project_managed_retirement_target, RepositoryMutationLock,
+    };
+
+    let mut repositories = Vec::with_capacity(managed.len());
+    for (scope, ordinal, witness) in managed {
+        match std::fs::canonicalize(&witness.repository) {
+            Ok(repository) => repositories.push(repository),
+            Err(error) => {
+                return Err(managed_target_blocker(
+                    scope.as_str(),
+                    Path::new(&witness.repository),
+                    format!(
+                        "managed root ordinal {ordinal} repository cannot be resolved: {error}"
+                    ),
+                ));
+            }
+        }
+    }
+    repositories.sort();
+    repositories.dedup();
+    let mut locks = Vec::with_capacity(repositories.len());
+    for repository in &repositories {
+        match RepositoryMutationLock::acquire(repository) {
+            Ok(lock) => locks.push(lock),
+            Err((error, _)) => {
+                return Err(managed_target_blocker("", Path::new(repository), error));
+            }
+        }
+    }
+    for (scope, ordinal, witness) in managed {
+        let canonical_repository = match std::fs::canonicalize(&witness.repository) {
+            Ok(repository) => repository,
+            Err(error) => {
+                return Err(managed_target_blocker(
+                    scope.as_str(),
+                    Path::new(&witness.repository),
+                    format!(
+                        "managed root ordinal {ordinal} repository cannot be resolved: {error}"
+                    ),
+                ));
+            }
+        };
+        let Some(index) = repositories
+            .iter()
+            .position(|repository| repository == &canonical_repository)
+        else {
+            return Err(managed_target_blocker(
+                scope.as_str(),
+                Path::new(&witness.repository),
+                format!(
+                    "managed root ordinal {ordinal} repository changed while Close acquired locks"
+                ),
+            ));
+        };
+        if let Err(error) = validate_project_managed_retirement_target(&locks[index], witness) {
+            return Err(managed_target_blocker(
+                scope.as_str(),
+                Path::new(&witness.destination),
+                format!("managed root ordinal {ordinal} ownership check failed: {error}"),
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn close_with_managed_targets(
+    targets: &[WorktreeTarget],
+    managed: &[(
+        phoenix_core::work_scope::WorkScopeId,
+        i64,
+        phoenix_db::ProjectManagedRetirementTarget,
+    )],
+    processes: &dyn OwnedProcesses,
+    probe: &dyn WriterProbe,
+) -> CloseOutcome {
+    match validate_managed_targets(managed) {
+        Ok(()) => super::close_worktrees(targets, processes, probe),
+        Err(blocker) => CloseOutcome::Blocked {
+            blockers: vec![blocker],
+            running_owned_processes: processes.running(),
+        },
     }
 }
 

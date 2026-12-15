@@ -31,6 +31,8 @@ mod question_resolutions;
 mod retire_commission_review;
 mod settle_historical_continuation;
 
+mod project_composition_environment;
+
 mod drop_close_attempts;
 
 #[cfg(test)]
@@ -1124,6 +1126,11 @@ const MIGRATIONS: &[Migration] = &[
         version: 214,
         name: "project_composition_link_receipts",
         sql: include_str!("migrations/project_composition_link_receipts.sql"),
+    },
+    Migration {
+        version: 215,
+        name: "project_composition_work_scope_environment",
+        sql: include_str!("migrations/project_composition_work_scope_environment.sql"),
     },
 ];
 
@@ -13078,6 +13085,11 @@ async fn apply_pending_migration(
         return Ok(());
     }
 
+    if migration.version == 215 {
+        project_composition_environment::run(pool, migration).await?;
+        return Ok(());
+    }
+
     if migration.version == 181 {
         native_close_retry_dispatch::run(pool, migration).await?;
         return Ok(());
@@ -17416,6 +17428,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (215, "project_composition_work_scope_environment"),
         (214, "project_composition_link_receipts"),
         (213, "project_composition_no_stage_cleanup"),
         (212, "project_composition_parent_binding"),

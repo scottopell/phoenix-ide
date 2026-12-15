@@ -7,6 +7,35 @@ async fn open_conversation(db: &Database, id: &str) -> ProductConversationId {
         .product_conversation_id
 }
 
+async fn add_mapping_only_active_scope(
+    db: &Database,
+    product: &ProductConversationId,
+    scope_id: &str,
+) {
+    let scope = phoenix_core::work_scope::WorkScopeId::parse(scope_id).unwrap();
+    let mut tx = db.pool.begin_with("BEGIN IMMEDIATE").await.unwrap();
+    Database::insert_work_scope_tx(
+        &mut tx,
+        &scope,
+        phoenix_core::work_scope::AuthorityKind::RestrictedExplore,
+        phoenix_core::work_scope::EnvironmentContext::UnownedCwd {
+            cwd: "/tmp/mapping-only".into(),
+        },
+        &phoenix_time::utc_now().to_rfc3339(),
+    )
+    .await
+    .unwrap();
+    sqlx::query(
+        "INSERT INTO product_conversation_work_scopes (product_conversation_id, work_scope_id) VALUES (?1, ?2)",
+    )
+    .bind(product.as_str())
+    .bind(scope.as_str())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+}
+
 #[tokio::test]
 async fn open_aggregate_reports_latest_transcript_and_participants() {
     let db = Database::open_in_memory().await.unwrap();
@@ -21,6 +50,139 @@ async fn open_aggregate_reports_latest_transcript_and_participants() {
         .scopes
         .iter()
         .all(|scope| scope.worktree_path.is_none()));
+}
+
+#[tokio::test]
+async fn mapping_only_scope_fails_before_retirement_proof_or_effects() {
+    let db = Database::open_in_memory().await.unwrap();
+    let product = open_conversation(&db, "close-mapping-only").await;
+    let attached_scope_id: String = sqlx::query_scalar(
+        "SELECT work_scope_id FROM conversations WHERE id = 'close-mapping-only'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    add_mapping_only_active_scope(&db, &product, "close-mapping-only-scope").await;
+
+    let error = db.rerunnable_close_target(&product).await.unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("scope mapping has no attached runtime participant"));
+    let state: (i64, String) = sqlx::query_as(
+        "SELECT archived, lifecycle FROM conversations, work_scopes WHERE conversations.id = 'close-mapping-only' AND work_scopes.id = 'close-mapping-only-scope'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(state, (0, "active".into()));
+    let still_attached: String = sqlx::query_scalar(
+        "SELECT work_scope_id FROM conversations WHERE id = 'close-mapping-only'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(still_attached, attached_scope_id);
+    let outcome_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE conversation_id = 'close-mapping-only' AND message_id LIKE 'close-outcome:%'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(outcome_count, 0);
+}
+
+#[tokio::test]
+async fn direct_retirement_finish_rejects_mapping_only_scope_before_effects() {
+    let db = Database::open_in_memory().await.unwrap();
+    let product = open_conversation(&db, "close-retire-mapping-only").await;
+    let RerunnableCloseLookup::Open(target) = db.rerunnable_close_target(&product).await.unwrap()
+    else {
+        panic!("expected an Open aggregate");
+    };
+    add_mapping_only_active_scope(&db, &product, "close-retire-mapping-only-scope").await;
+
+    let error = db
+        .finish_rerunnable_close_with_retirement(
+            &product,
+            &target,
+            retirement_proofs(&target),
+            "Closed.",
+        )
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("scope mapping has no attached runtime participant"));
+    let (archived, outcomes, lifecycle): (i64, i64, String) = sqlx::query_as(
+        "SELECT (SELECT COUNT(*) FROM conversations WHERE product_conversation_id = ?1 AND archived = 1), (SELECT COUNT(*) FROM messages WHERE conversation_id = ?2 AND message_id LIKE 'close-outcome:%'), (SELECT lifecycle FROM work_scopes WHERE id = ?3)",
+    )
+    .bind(product.as_str())
+    .bind(&target.latest_transcript_id)
+    .bind("close-retire-mapping-only-scope")
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!((archived, outcomes, lifecycle.as_str()), (0, 0, "active"));
+}
+
+#[tokio::test]
+async fn retired_mapping_only_scope_does_not_block_close() {
+    let db = Database::open_in_memory().await.unwrap();
+    let product = open_conversation(&db, "close-retired-mapping").await;
+    let attached_scope_id: String = sqlx::query_scalar(
+        "SELECT work_scope_id FROM conversations WHERE id = 'close-retired-mapping'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    add_mapping_only_active_scope(&db, &product, "close-retired-mapping-scope").await;
+    sqlx::query(
+        "UPDATE work_scopes SET lifecycle = 'retired', retired_at = '2026-01-01T00:00:00Z' WHERE id = 'close-retired-mapping-scope'",
+    )
+    .execute(db.pool())
+    .await
+    .unwrap();
+
+    let RerunnableCloseLookup::Open(target) = db.rerunnable_close_target(&product).await.unwrap()
+    else {
+        panic!("expected an Open aggregate");
+    };
+    assert_eq!(target.scopes.len(), 1);
+    assert_eq!(target.scopes[0].scope.as_str(), attached_scope_id);
+    assert!(matches!(
+        db.finish_rerunnable_close(&product, "close-retired-mapping", "Closed.")
+            .await
+            .unwrap(),
+        RerunnableCloseFinish::Closed { .. }
+    ));
+}
+
+#[tokio::test]
+async fn direct_finish_rejects_active_mapping_only_scope_before_history() {
+    let db = Database::open_in_memory().await.unwrap();
+    let product = open_conversation(&db, "close-direct-mapping-only").await;
+    add_mapping_only_active_scope(&db, &product, "close-direct-mapping-only-scope").await;
+
+    let error = db
+        .finish_rerunnable_close(&product, "close-direct-mapping-only", "Closed.")
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("scope mapping has no attached runtime participant"));
+    assert!(db
+        .rerunnable_close_target(&product)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("scope mapping has no attached runtime participant"));
+    let outcomes: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM messages WHERE conversation_id = 'close-direct-mapping-only' AND message_id LIKE 'close-outcome:%'",
+    )
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(outcomes, 0);
 }
 
 #[tokio::test]
@@ -120,6 +282,7 @@ async fn foreign_product_cannot_attach_another_aggregates_work_scope() {
             scopes: vec![RerunnableCloseScope {
                 scope: WorkScopeId::parse(owned_scope).unwrap(),
                 worktree_path: None,
+                managed_roots: vec![],
             }],
         })
     );
@@ -248,6 +411,45 @@ fn retirement_proofs(
             )
         })
         .collect()
+}
+
+#[tokio::test]
+async fn retirement_finalizer_rejects_managed_inventory_not_in_snapshot() {
+    let db = Database::open_in_memory().await.unwrap();
+    let (product, mut target) = continuation_close_fixture(&db, "close-managed-snapshot").await;
+    target.scopes[0].managed_roots.push((
+        0,
+        ProjectManagedRetirementTarget {
+            repository: "/repo".into(),
+            destination: "/root".into(),
+            oid: "0123456789abcdef".into(),
+            token: "token".into(),
+            identity: crate::project_root_capture::DirectoryIdentity {
+                device: "device".into(),
+                file: "file".into(),
+                birth: "birth".into(),
+            },
+        },
+    ));
+
+    let error = db
+        .finish_rerunnable_close_with_retirement(
+            &product,
+            &target,
+            retirement_proofs(&target),
+            "Closed.",
+        )
+        .await
+        .unwrap_err();
+    assert!(error
+        .to_string()
+        .contains("Project-managed retirement inventory changed"));
+    assert!(
+        !db.get_conversation(&target.latest_transcript_id)
+            .await
+            .unwrap()
+            .archived
+    );
 }
 
 #[tokio::test]
