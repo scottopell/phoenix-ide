@@ -585,3 +585,6 @@ Global Coordinator extensions come only from operator-owned system and user root
 
 
 Fresh multi-root Projects install a Phoenix-runtime-owned composition directory from a private stage only after an exact stage-checkpoint claim CAS; this is crash-safe ownership bookkeeping, not a security boundary or isolation from trusted host writers: [379](379_project-composition-install-authority-is-claim-cas.md), affecting REQ-CCR-001, REQ-CCR-003 and REQ-CCR-013.
+
+
+The successor decision retains claim-CAS install authority and defines exact private installation and cancellation cleanup under one destination lock; the composition created by this lifecycle remains unexposed before publication (without restricting other shared roots), ordinary Close has no composition cleanup role, and same-UID hostile processes are outside the isolation boundary: [380](380_private-project-composition-install-and-cleanup.md), superseding ADR-379 and affecting REQ-CCR-001, REQ-CCR-003, and REQ-CCR-016.

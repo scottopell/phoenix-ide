@@ -630,15 +630,53 @@ async fn observe_complete_project_readiness(
     verify_complete_project_readiness(manager, claimed, &accepted_workspace, roots).await
 }
 
-#[allow(
-    clippy::too_many_lines,
-    reason = "keeps claim authorization and filesystem lock lifecycle together"
-)]
+#[cfg(test)]
+#[derive(Clone, Default)]
+struct CompositionWorkerTestHooks {
+    on_lock_contention: Option<Arc<dyn Fn() + Send + Sync>>,
+    before_authorization: Option<Arc<dyn Fn() + Send + Sync>>,
+    after_authorization: Option<Arc<dyn Fn() + Send + Sync>>,
+}
+
 async fn realize_owned_project_composition(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
     workspace: &crate::db::AcceptedProjectWorkspace,
     readiness: &CompleteProjectReadiness,
+) -> Result<(), String> {
+    realize_owned_project_composition_inner(
+        manager,
+        claimed,
+        workspace,
+        readiness,
+        #[cfg(test)]
+        None,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn realize_owned_project_composition_with_test_hooks(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    readiness: &CompleteProjectReadiness,
+    hooks: CompositionWorkerTestHooks,
+) -> Result<(), String> {
+    realize_owned_project_composition_inner(manager, claimed, workspace, readiness, Some(hooks))
+        .await
+}
+
+#[allow(
+    clippy::too_many_lines,
+    reason = "keeps claim authorization and filesystem lock lifecycle together"
+)]
+async fn realize_owned_project_composition_inner(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    workspace: &crate::db::AcceptedProjectWorkspace,
+    readiness: &CompleteProjectReadiness,
+    #[cfg(test)] hooks: Option<CompositionWorkerTestHooks>,
 ) -> Result<(), String> {
     let plan = manager
         .db()
@@ -689,7 +727,19 @@ async fn realize_owned_project_composition(
 
     let lock_parent = parent.clone();
     let lock_destination = PathBuf::from(destination);
+    #[cfg(test)]
+    let on_lock_contention = hooks
+        .as_ref()
+        .and_then(|hooks| hooks.on_lock_contention.clone());
     let lock = tokio::task::spawn_blocking(move || {
+        #[cfg(test)]
+        if let Some(on_lock_contention) = on_lock_contention {
+            return super::project_workspace_composition::acquire_workspace_lock_with_contention_hook(
+                &lock_parent,
+                &lock_destination,
+                move || on_lock_contention(),
+            );
+        }
         super::project_workspace_composition::acquire_workspace_lock(
             &lock_parent,
             &lock_destination,
@@ -778,12 +828,23 @@ async fn realize_owned_project_composition(
     let manager_for_recheck = manager.clone();
     let request_id = claimed.job.request_id.clone();
     let claim = claimed.claim.clone();
+    #[cfg(test)]
+    let after_authorization = hooks
+        .as_ref()
+        .and_then(|hooks| hooks.after_authorization.clone());
     let install_result = tokio::task::spawn_blocking(move || {
         let result = super::project_workspace_composition::install(
             &authority,
             &parent_for_install,
             &persisted_stage_identity,
             || {
+                #[cfg(test)]
+                if let Some(before_authorization) = hooks
+                    .as_ref()
+                    .and_then(|hooks| hooks.before_authorization.as_ref())
+                {
+                    before_authorization();
+                }
                 tokio::runtime::Handle::current()
                     .block_on(
                         manager_for_recheck
@@ -795,7 +856,12 @@ async fn realize_owned_project_composition(
                                 &persisted_stage_identity,
                             ),
                     )
-                    .map_err(|error| error.to_string())
+                    .map_err(|error| error.to_string())?;
+                #[cfg(test)]
+                if let Some(after_authorization) = &after_authorization {
+                    after_authorization();
+                }
+                Ok(())
             },
         );
         drop(lock);
@@ -1745,16 +1811,189 @@ async fn reconcile_product_creation_cleanup(
         .await
         .map_err(|e| e.to_string())?
     {
-        manager
+        let composition = match manager
             .db()
-            .mark_claimed_product_creation_cleanup_ambiguous(
-                cleanup,
-                "Project resources require aggregate-aware recovery; legacy cleanup is disabled",
-                product_creation_now(manager),
-            )
+            .project_composition_cleanup_state(cleanup)
             .await
-            .map_err(|e| e.to_string())?;
-        return Ok(());
+            .map_err(|error| error.to_string())?
+        {
+            crate::db::ProjectCompositionCleanupLookup::ClaimExpired => return Ok(()),
+            crate::db::ProjectCompositionCleanupLookup::NoAuthority => None,
+            crate::db::ProjectCompositionCleanupLookup::Authority(state) => Some(state),
+        };
+        if let Some(composition) = composition {
+            let Some(stage_identity) = composition.stage_identity.clone() else {
+                let destination = PathBuf::from(&composition.authority.workspace_path);
+                let parent = destination
+                    .parent()
+                    .ok_or("composition destination has no parent")?
+                    .to_path_buf();
+                let expected_parent = manager.runtime_home().join("owned-project-workspaces");
+                if parent != expected_parent {
+                    return Err(
+                        "Project composition cleanup path is outside its managed parent".into(),
+                    );
+                }
+                let lock_destination = destination.clone();
+                tokio::task::spawn_blocking(move || {
+                    super::project_workspace_composition::acquire_workspace_lock(
+                        &parent,
+                        &lock_destination,
+                    )
+                })
+                .await
+                .map_err(|error| {
+                    format!("Project composition cleanup lock join failed: {error}")
+                })??;
+                manager
+                    .db()
+                    .mark_claimed_product_creation_cleanup_ambiguous(
+                        cleanup,
+                        "Project composition stage has no durable inode claim",
+                        product_creation_now(manager),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                return Ok(());
+            };
+            if !composition.cleanup_completed {
+                let authority = composition.authority.clone();
+                let identity = stage_identity.clone();
+                let destination = PathBuf::from(&authority.workspace_path);
+                let parent = destination
+                    .parent()
+                    .ok_or("composition destination has no parent")?
+                    .to_path_buf();
+                let expected_parent = manager.runtime_home().join("owned-project-workspaces");
+                if parent != expected_parent {
+                    return Err(
+                        "Project composition cleanup path is outside its managed parent".into(),
+                    );
+                }
+                let db = manager.db().clone();
+                let cleanup_owned = cleanup.clone();
+                let removed =
+                    tokio::task::spawn_blocking(move || {
+                        let lock = super::project_workspace_composition::acquire_workspace_lock(
+                            &parent,
+                            &destination,
+                        )?;
+                        let runtime = tokio::runtime::Handle::current();
+                        let fresh = match runtime
+                            .block_on(db.project_composition_cleanup_state(&cleanup_owned))
+                            .map_err(|error| error.to_string())?
+                        {
+                            crate::db::ProjectCompositionCleanupLookup::Authority(state) => state,
+                            crate::db::ProjectCompositionCleanupLookup::ClaimExpired => {
+                                return Err("Project cleanup claim expired before deletion intent"
+                                    .to_string());
+                            }
+                            crate::db::ProjectCompositionCleanupLookup::NoAuthority => {
+                                return Err(
+                                "Project composition authority disappeared before deletion intent"
+                                    .to_string(),
+                            );
+                            }
+                        };
+                        if fresh.authority != authority
+                            || fresh.stage_identity.as_ref() != Some(&identity)
+                        {
+                            return Err(
+                        "Project composition cleanup authority changed while acquiring its lock"
+                            .to_string(),
+                    );
+                        }
+                        let prior_cleanup_intent = fresh.cleanup_intent;
+                        super::project_workspace_composition::validate_owned_for_cleanup(
+                            &authority,
+                            &parent,
+                            &identity,
+                            prior_cleanup_intent,
+                        )?;
+                        if !runtime
+                            .block_on(db.authorize_project_composition_cleanup(
+                                &cleanup_owned,
+                                &authority,
+                                &identity,
+                            ))
+                            .map_err(|error| error.to_string())?
+                        {
+                            return Err(
+                                "Project cleanup claim expired before deletion intent".to_string()
+                            );
+                        }
+                        // The prior intent is refreshed only after the filesystem lock, so a
+                        // concurrent claimant cannot make this worker infer ownership from stale state.
+                        let current = match runtime
+                            .block_on(db.project_composition_cleanup_state(&cleanup_owned))
+                            .map_err(|error| error.to_string())?
+                        {
+                            crate::db::ProjectCompositionCleanupLookup::Authority(state) => state,
+                            crate::db::ProjectCompositionCleanupLookup::ClaimExpired => {
+                                return Err("Project cleanup claim expired after deletion intent"
+                                    .to_string());
+                            }
+                            crate::db::ProjectCompositionCleanupLookup::NoAuthority => {
+                                return Err(
+                                "Project composition authority disappeared after deletion intent"
+                                    .to_string(),
+                            );
+                            }
+                        };
+                        if current.authority != authority
+                            || current.stage_identity.as_ref() != Some(&identity)
+                        {
+                            return Err(
+                            "Project composition cleanup authority changed after deletion intent"
+                                .to_string(),
+                        );
+                        }
+                        super::project_workspace_composition::remove_owned(
+                            &authority,
+                            &parent,
+                            &identity,
+                            current.cleanup_intent,
+                        )?;
+                        if !runtime
+                            .block_on(
+                                db.complete_project_composition_cleanup(&cleanup_owned, &identity),
+                            )
+                            .map_err(|error| error.to_string())?
+                        {
+                            return Err("Project cleanup claim expired after filesystem removal"
+                                .to_string());
+                        }
+                        drop(lock);
+                        Ok::<_, String>(())
+                    })
+                    .await
+                    .map_err(|error| format!("Project composition cleanup join failed: {error}"))?;
+                if let Err(error) = removed {
+                    manager
+                        .db()
+                        .mark_claimed_product_creation_cleanup_ambiguous(
+                            cleanup,
+                            &format!("Project composition cleanup conflict or ambiguity: {error}"),
+                            product_creation_now(manager),
+                        )
+                        .await
+                        .map_err(|db_error| db_error.to_string())?;
+                    return Ok(());
+                }
+            }
+        }
+        if cleanup
+            .reservations
+            .iter()
+            .any(|reservation| reservation.status != "released")
+        {
+            manager.db().mark_claimed_product_creation_cleanup_ambiguous(
+                cleanup,
+                "Project resources other than the exact composition stage require aggregate-aware recovery",
+                product_creation_now(manager),
+            ).await.map_err(|e| e.to_string())?;
+            return Ok(());
+        }
     }
     for reservation in &cleanup.reservations {
         if reservation.status == "released" {
@@ -5398,6 +5637,392 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     #[allow(
         clippy::too_many_lines,
+        reason = "one takeover journey proves stale-worker fencing"
+    )]
+    async fn realization_takeover_before_authorization_does_not_rename() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace("worker-project-request", &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                "worker-project-request",
+                &claimed.claim,
+                |_, _| panic!("the persisted workspace plan must replay"),
+            )
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+        let (reached_tx, reached_rx) = tokio::sync::oneshot::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = std::sync::Mutex::new(resume_rx);
+        let reached_tx = std::sync::Mutex::new(Some(reached_tx));
+        let before_authorization: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = reached_tx
+                .lock()
+                .expect("signal mutex is not poisoned")
+                .take()
+            {
+                let _ = sender.send(());
+            }
+            resume_rx
+                .lock()
+                .expect("resume receiver mutex is not poisoned")
+                .recv()
+                .expect("test releases realization before authorization");
+        });
+        let manager_for_old = manager.clone();
+        let old_claimed = claimed.clone();
+        let old_workspace = workspace.clone();
+        let old_worker = tokio::spawn(async move {
+            let readiness = readiness;
+            realize_owned_project_composition_with_test_hooks(
+                &manager_for_old,
+                &old_claimed,
+                &old_workspace,
+                &readiness,
+                CompositionWorkerTestHooks {
+                    before_authorization: Some(before_authorization),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        reached_rx
+            .await
+            .expect("realization reaches the pre-authorization install point");
+
+        let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(successor_time);
+        let successor = db
+            .claim_product_creation(
+                "worker-project-request",
+                "successor",
+                "successor-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(successor.claim.generation > claimed.claim.generation);
+        resume_tx.send(()).unwrap();
+        assert!(old_worker.await.unwrap().is_err());
+        assert!(
+            !destination.exists(),
+            "stale worker must not rename the stage"
+        );
+
+        let successor_workspace = db
+            .claimed_project_workspace("worker-project-request", &successor.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor_readiness =
+            observe_complete_project_readiness(manager, &successor, successor_workspace.clone())
+                .await
+                .unwrap();
+        realize_owned_project_composition(
+            manager,
+            &successor,
+            &successor_workspace,
+            &successor_readiness,
+        )
+        .await
+        .unwrap();
+        assert!(destination.is_dir());
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one lifecycle test proves serialized recovery"
+    )]
+    async fn live_successor_realization_waits_for_locked_install_and_reconciles_same_directory() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace("worker-project-request", &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                "worker-project-request",
+                &claimed.claim,
+                |_, _| panic!("the persisted workspace plan must replay"),
+            )
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+        let (authorized_tx, authorized_rx) = tokio::sync::oneshot::channel();
+        let authorized_tx = Arc::new(std::sync::Mutex::new(Some(authorized_tx)));
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Arc::new(std::sync::Mutex::new(resume_rx));
+        let after_authorization: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(authorized_tx) = authorized_tx.lock().unwrap().take() {
+                let _ = authorized_tx.send(());
+            }
+            resume_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("test releases post-authorization realization");
+        });
+        let manager_for_old = manager.clone();
+        let old_claimed = claimed.clone();
+        let old_workspace = workspace.clone();
+        let old_worker = tokio::spawn(async move {
+            realize_owned_project_composition_with_test_hooks(
+                &manager_for_old,
+                &old_claimed,
+                &old_workspace,
+                &readiness,
+                CompositionWorkerTestHooks {
+                    after_authorization: Some(after_authorization),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), authorized_rx)
+            .await
+            .expect("predecessor reaches post-authorization hook")
+            .expect("predecessor has passed real DB authorization while holding the lock");
+
+        let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(successor_time);
+        let successor = db
+            .claim_product_creation(
+                "worker-project-request",
+                "successor",
+                "successor-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let successor_workspace = db
+            .claimed_project_workspace("worker-project-request", &successor.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let successor_readiness =
+            observe_complete_project_readiness(manager, &successor, successor_workspace.clone())
+                .await
+                .unwrap();
+        let (lock_contention_tx, lock_contention_rx) = tokio::sync::oneshot::channel();
+        let lock_contention_tx = Arc::new(std::sync::Mutex::new(Some(lock_contention_tx)));
+        let lock_contention: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = lock_contention_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+        });
+        let manager_for_successor = manager.clone();
+        let successor_worker = tokio::spawn(async move {
+            realize_owned_project_composition_with_test_hooks(
+                &manager_for_successor,
+                &successor,
+                &successor_workspace,
+                &successor_readiness,
+                CompositionWorkerTestHooks {
+                    on_lock_contention: Some(lock_contention),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), lock_contention_rx)
+            .await
+            .expect("successor reaches production lock acquisition")
+            .expect("production lock acquisition reports WouldBlock while predecessor holds it");
+
+        resume_tx.send(()).unwrap();
+        assert!(
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(10), old_worker)
+                .await
+                .expect("predecessor realization completes")
+                .unwrap()
+                .is_err()
+        );
+        let installed_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), successor_worker)
+            .await
+            .expect("successor acquires lock and realizes workspace")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            installed_identity,
+            "actual successor realization reconciles the exact installed directory"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one takeover journey proves composition remains private"
+    )]
+    async fn composition_takeover_before_authorization_preserves_stage_without_rename() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState { db, manager, .. } = &state;
+        let request = "takeover-before-install-cas";
+        crate::conversation_actions::accept_project_creation(
+            db,
+            request,
+            "worker-project",
+            &state.intent,
+        )
+        .await
+        .unwrap();
+        let old = db
+            .claim_product_creation(
+                request,
+                "old-worker",
+                "old-token",
+                phoenix_time::utc_now(),
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &old.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    old.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        let parent = destination.parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(&parent).unwrap();
+        let parent_identity =
+            super::super::project_workspace_composition::parent_identity(&parent).unwrap();
+        let authority = db
+            .establish_project_composition_authority(
+                request,
+                &old.job.product_conversation_id,
+                &old.claim,
+                &plan,
+                "old-owner",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+        let lock = super::super::project_workspace_composition::acquire_workspace_lock(
+            &parent,
+            &destination,
+        )
+        .unwrap();
+        let stage_identity =
+            super::super::project_workspace_composition::prepare_stage(&authority, &parent)
+                .unwrap();
+        let stage_identity = db
+            .claim_project_composition_stage(request, &old.claim, &authority, &stage_identity)
+            .await
+            .unwrap();
+        let stage = parent.join(format!(
+            ".{}.stage-{}",
+            destination.file_name().unwrap().to_str().unwrap(),
+            authority.ownership_token
+        ));
+        let before = crate::db::project_root_capture::DirectoryIdentity::observe(&stage).unwrap();
+        assert_eq!(before, stage_identity);
+
+        let takeover_time = old.claim.lease_until + chrono::Duration::seconds(1);
+        db.test_set_product_creation_now(takeover_time);
+        let successor = db
+            .claim_product_creation(
+                request,
+                "successor",
+                "successor-token",
+                takeover_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(successor.claim.generation > old.claim.generation);
+
+        let (authorization_tx, authorization_rx) = tokio::sync::oneshot::channel();
+        let mut authorization_tx = Some(authorization_tx);
+        let db_for_install = db.clone();
+        let authority_for_install = authority.clone();
+        let request_for_install = request.to_owned();
+        let claim_for_install = old.claim.clone();
+        let stage_for_install = stage_identity.clone();
+        let install_authority = authority.clone();
+        let install_parent = parent.clone();
+        let install = tokio::task::spawn_blocking(move || {
+            let result = super::super::project_workspace_composition::install(
+                &install_authority,
+                &install_parent,
+                &stage_for_install,
+                || {
+                    let _ = authorization_tx
+                        .take()
+                        .expect("install reaches authorization once")
+                        .send(());
+                    tokio::runtime::Handle::current()
+                        .block_on(db_for_install.authorize_project_composition_install(
+                            &request_for_install,
+                            &claim_for_install,
+                            &authority_for_install,
+                            &stage_for_install,
+                        ))
+                        .map_err(|error| error.to_string())
+                },
+            );
+            drop(lock);
+            result
+        });
+        authorization_rx
+            .await
+            .expect("stale installer reaches the real authorization callback");
+        assert!(
+            install.await.unwrap().is_err(),
+            "stale owner must fail the real install CAS"
+        );
+        assert!(
+            !destination.exists(),
+            "takeover before authorization must not rename"
+        );
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&stage).unwrap(),
+            before,
+            "the exact staged directory remains available to the successor"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
         reason = "keeps the cancellation and claim-takeover ordering evidence together"
     )]
     async fn composition_install_authorization_orders_cancellation_and_claim_takeover() {
@@ -5779,9 +6404,60 @@ mod product_creation_delivery_replay_tests {
             .unwrap()
             .unwrap();
         assert!(successor.claim.generation > old.claim.generation);
+        let (lock_probe_tx, lock_probe_rx) = tokio::sync::oneshot::channel();
+        let parent_for_successor = takeover_parent.clone();
+        let destination_for_successor = takeover_path.clone();
+        let db_for_successor = db.clone();
+        let authority_for_successor = takeover_authority.clone();
+        let request_for_successor = takeover_request.to_owned();
+        let claim_for_successor = successor.claim.clone();
+        let stage_for_successor = takeover_stage.clone();
+        let install_authority = takeover_authority.clone();
+        let successor_worker = tokio::task::spawn_blocking(move || {
+            let lock_was_held =
+                super::super::project_workspace_composition::workspace_lock_is_held(
+                    &parent_for_successor,
+                    &destination_for_successor,
+                )?;
+            let _ = lock_probe_tx.send(lock_was_held);
+            let lock = super::super::project_workspace_composition::acquire_workspace_lock(
+                &parent_for_successor,
+                &destination_for_successor,
+            )?;
+            let result = super::super::project_workspace_composition::install(
+                &install_authority,
+                &parent_for_successor,
+                &stage_for_successor,
+                || {
+                    tokio::runtime::Handle::current()
+                        .block_on(db_for_successor.authorize_project_composition_install(
+                            &request_for_successor,
+                            &claim_for_successor,
+                            &authority_for_successor,
+                            &stage_for_successor,
+                        ))
+                        .map_err(|error| error.to_string())
+                },
+            );
+            drop(lock);
+            result
+        });
+        assert!(
+            lock_probe_rx.await.expect("successor reaches lock probe"),
+            "successor must encounter the same workspace-keyed effect lock held by the paused installer"
+        );
         rendezvous.wait();
         takeover_worker.await.unwrap().unwrap();
+        successor_worker
+            .await
+            .expect("successor reconciliation worker completes")
+            .expect("successor reconciles the installed directory");
         assert!(takeover_path.is_dir());
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&takeover_path).unwrap(),
+            takeover_stage,
+            "successor recognizes the exact physical directory installed by its predecessor"
+        );
         assert!(db
             .claimed_project_workspace(takeover_request, &old.claim)
             .await
@@ -8050,7 +8726,8 @@ mod repository_lock_tests {
         )
         .unwrap();
 
-        assert!(second.try_lock_exclusive().is_err());
+        let contention = second.try_lock_exclusive().unwrap_err();
+        assert_eq!(contention.kind(), std::io::ErrorKind::WouldBlock);
         drop(first);
         second.try_lock_exclusive().unwrap();
         second.unlock().unwrap();

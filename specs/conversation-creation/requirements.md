@@ -468,3 +468,47 @@ THE SYSTEM SHALL atomically derive replay identity from retained payloads before
 AND SHALL NOT fabricate erased execution outcomes.
 
 This payload lifetime concerns creation-request delivery copies only, not independent transcript attachments.
+
+
+### REQ-CCR-016: Private Project Composition Installation and Cleanup
+
+WHEN this creation requires a multi-root Project composition
+THE SYSTEM SHALL stage and install this composition's exact persisted plan only beneath its recorded Phoenix runtime-owned parent, under the exclusive lock keyed to that destination
+AND SHALL keep this composition private to its creation and recovery before publication: neither its directory nor a member root SHALL be exposed as a conversation root, child working directory, or published Project root before publication. This rule does not restrict other shared or independently configured workspace roots.
+
+THE SYSTEM SHALL bind staging and installation to the immutable accepted request identity, product conversation identity, persisted plan fingerprint, ownership token, destination, physical parent identity, and the stage identity durably recorded after this invocation creates the stage directory
+AND SHALL NOT replace, adopt, relocate, or delete an occupant whose exact persisted identity and owner marker do not match that authority.
+
+WHEN preparing a stage
+THE SYSTEM SHALL perform directory creation and durable persistence of the observed physical stage identity as separate steps under the destination lock
+AND SHALL NOT treat a directory left by a crash between those steps as an adopted stage or as removable owned state.
+
+WHEN installing
+THE SYSTEM SHALL acquire the destination lock before inspecting or changing the stage or destination, validate exact physical identities and ownership evidence, and fail closed on missing or changed required identity, unexpected entries, replaced parent, an unrelated occupied destination, or unavailable safe filesystem operations
+AND MAY recognize an exact already-installed destination as successful replay only when its persisted physical identity, exact marker, and expected contents match the immutable authority and no unexpected stage exists simultaneously
+AND SHALL authorize each install attempt in one immediate database transaction bound to the current worker and its held destination lock, atomically checking the exact request, product, immutable plan, stage and parent identities, and current live claim, taking its final claim-time sample inside that transaction
+AND SHALL perform the no-replace filesystem rename only after that transaction succeeds and outside the transaction
+AND SHALL require a successor to reacquire the same lock and independently reauthorize under its own current live claim before any filesystem mutation; the successor MAY inspect the stage or destination under that lock before reauthorization, but SHALL NOT mutate until reauthorization succeeds
+AND SHALL recheck claim and accepted workspace state before readiness or publication.
+
+WHEN cancellation revokes a live creation claim before composition authority is persisted
+THE SYSTEM SHALL resolve absent authority before acquiring the destination lock
+AND SHALL treat the absence of composition authority as proof that composition setup did not begin only because authority creation and cancellation serialize under the live creation claim
+AND SHALL perform no composition filesystem inspection or deletion
+AND SHALL allow cancellation finalization without composition cleanup completion when no composition authority exists, while preserving resource-reservation and aggregate guards.
+
+WHEN cancellation has persisted composition authority
+THE SYSTEM SHALL first acquire the same destination lock used by installation, then perform read-only validation of the exact durable authority, physical parent and target identities, and exact owner marker before creating or refreshing cleanup intent
+AND SHALL permit a missing marker or target during validation only when an exact cleanup intent was already durably committed before that observation, and the remaining path/identity checks reveal no replacement or ambiguity
+AND SHALL commit or refresh the exact cleanup intent in a live-claim-fenced transaction bound to the held lock only after validation succeeds, then remove only the verified Phoenix-owned empty composition and its exact owner marker using parent-relative operations
+AND SHALL persist the exact cleanup intent and durable cleanup completion, but SHALL NOT persist marker-unlinked progress or target absence, which are physical observations
+AND SHALL record cleanup completion only after confirming the authorized target is absent
+AND SHALL leave unknown, replaced, ambiguous, non-empty, or otherwise unverifiable paths untouched and report cleanup as unresolved.
+
+WHEN no composition authority exists
+THE SYSTEM SHALL resolve its absence before acquiring the destination lock
+AND SHALL perform no composition filesystem inspection or deletion.
+
+Durable composition cleanup completion records only the outcome of composition cleanup; it SHALL NOT by itself establish that Project or conversation cancellation is complete.
+
+The private directory mode, lock, owner marker, and physical identity checks coordinate Phoenix workers and can detect replacement observed during protocol checks; they are not a security boundary against a hostile process running as the same UID and do not promise atomic safety against uncontrolled same-UID mutations. The composition SHALL NOT claim isolation from such a process, and its links SHALL NOT transfer ownership of linked targets. This requirement does not define root privilege, root-owned staging, or privilege elevation.

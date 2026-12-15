@@ -1105,6 +1105,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_workspace_composition_authority",
         sql: include_str!("migrations/project_workspace_composition_authority.sql"),
     },
+    Migration {
+        version: 211,
+        name: "project_workspace_composition_cleanup_intent",
+        sql: include_str!("migrations/project_workspace_composition_cleanup_intent.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17375,7 +17380,28 @@ mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn migration_211_adds_durable_project_composition_cleanup_state() {
+        let db = crate::Database::open_in_memory_prefix_for_test(210)
+            .await
+            .unwrap();
+        assert_eq!(run_through_for_test(db.pool(), 211).await.unwrap(), 1);
+
+        let columns: Vec<(String, Option<String>)> = sqlx::query_as(
+            "SELECT name, dflt_value FROM pragma_table_info('project_workspace_composition_stage_claims')",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        for name in ["cleanup_intent", "cleanup_completed"] {
+            assert!(columns
+                .iter()
+                .any(|(column, default)| column == name && default.as_deref() == Some("0")));
+        }
+    }
+
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (211, "project_workspace_composition_cleanup_intent"),
         (210, "project_workspace_composition_authority"),
         (209, "project_workspace_plans"),
         (208, "product_creation_project_capture"),

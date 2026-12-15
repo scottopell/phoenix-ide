@@ -52,7 +52,178 @@ pub struct ProjectCompositionAuthority {
     pub parent_identity: crate::project_root_capture::DirectoryIdentity,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectCompositionCleanupState {
+    pub authority: ProjectCompositionAuthority,
+    pub stage_identity: Option<crate::project_root_capture::DirectoryIdentity>,
+    pub cleanup_intent: bool,
+    pub cleanup_completed: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ProjectCompositionCleanupLookup {
+    /// The current cleanup lease is no longer authoritative.
+    ClaimExpired,
+    /// The live cleanup lease won the transaction, but composition authority was never persisted.
+    NoAuthority,
+    Authority(ProjectCompositionCleanupState),
+}
+
 impl Database {
+    pub async fn project_composition_cleanup_state(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+    ) -> DbResult<ProjectCompositionCleanupLookup> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let row = sqlx::query(
+            "SELECT a.request_id AS authority_request_id,
+                    a.product_conversation_id, a.workspace_path, a.plan_fingerprint,
+                    a.ownership_token, a.parent_device, a.parent_file, a.parent_birth,
+                    s.stage_device, s.stage_file, s.stage_birth,
+                    s.cleanup_intent, s.cleanup_completed
+             FROM product_creation_jobs j
+             LEFT JOIN project_workspace_composition_authorities a ON a.request_id = j.request_id
+             LEFT JOIN project_workspace_composition_stage_claims s ON s.request_id = j.request_id
+             WHERE j.request_id = ?1 AND j.status IN ('cancelling', 'deletion_pending')
+               AND j.claim_generation = ?2 AND j.cleanup_worker_id = ?3
+               AND j.cleanup_token = ?4 AND j.cleanup_lease_until_unix_micros > ?5",
+        )
+        .bind(&cleanup.job.request_id)
+        .bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id)
+        .bind(&cleanup.claim.token)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        let Some(row) = row else {
+            tx.commit().await?;
+            return Ok(ProjectCompositionCleanupLookup::ClaimExpired);
+        };
+        if row
+            .try_get::<Option<String>, _>("authority_request_id")?
+            .is_none()
+        {
+            tx.commit().await?;
+            return Ok(ProjectCompositionCleanupLookup::NoAuthority);
+        }
+        let stage_device: Option<String> = row.try_get("stage_device")?;
+        let stage_file: Option<String> = row.try_get("stage_file")?;
+        let stage_birth: Option<String> = row.try_get("stage_birth")?;
+        let stage_identity = match (stage_device, stage_file, stage_birth) {
+            (None, None, None) => None,
+            (Some(device), Some(file), Some(birth)) => {
+                Some(crate::project_root_capture::DirectoryIdentity {
+                    device,
+                    file,
+                    birth,
+                })
+            }
+            _ => return Err(invalid("Project composition stage identity is incomplete")),
+        };
+        tx.commit().await?;
+        Ok(ProjectCompositionCleanupLookup::Authority(
+            ProjectCompositionCleanupState {
+                authority: ProjectCompositionAuthority {
+                    request_id: cleanup.job.request_id.clone(),
+                    product_conversation_id: ProductConversationId::parse(
+                        row.try_get::<String, _>("product_conversation_id")?,
+                    )
+                    .map_err(|error| invalid(&error.to_string()))?,
+                    workspace_path: row.try_get("workspace_path")?,
+                    plan_fingerprint: row.try_get("plan_fingerprint")?,
+                    ownership_token: row.try_get("ownership_token")?,
+                    parent_identity: crate::project_root_capture::DirectoryIdentity {
+                        device: row.try_get("parent_device")?,
+                        file: row.try_get("parent_file")?,
+                        birth: row.try_get("parent_birth")?,
+                    },
+                },
+                stage_identity,
+                cleanup_intent: row
+                    .try_get::<Option<i64>, _>("cleanup_intent")?
+                    .unwrap_or(0)
+                    != 0,
+                cleanup_completed: row
+                    .try_get::<Option<i64>, _>("cleanup_completed")?
+                    .unwrap_or(0)
+                    != 0,
+            },
+        ))
+    }
+
+    pub async fn authorize_project_composition_cleanup(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        authority: &ProjectCompositionAuthority,
+        stage_identity: &crate::project_root_capture::DirectoryIdentity,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let result = sqlx::query(
+            "UPDATE project_workspace_composition_stage_claims
+             SET cleanup_intent = 1
+             WHERE request_id = ?1 AND stage_device = ?2 AND stage_file = ?3 AND stage_birth = ?4
+               AND EXISTS (SELECT 1 FROM project_workspace_composition_authorities a
+                 WHERE a.request_id = ?1 AND a.product_conversation_id = ?5
+                   AND a.workspace_path = ?6 AND a.plan_fingerprint = ?7
+                   AND a.ownership_token = ?8 AND a.parent_device = ?9
+                   AND a.parent_file = ?10 AND a.parent_birth = ?11)
+               AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = ?1
+                 AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?12
+                 AND j.cleanup_worker_id = ?13 AND j.cleanup_token = ?14
+                 AND j.cleanup_lease_until_unix_micros > ?15)",
+        )
+        .bind(&cleanup.job.request_id)
+        .bind(&stage_identity.device)
+        .bind(&stage_identity.file)
+        .bind(&stage_identity.birth)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id)
+        .bind(&cleanup.claim.token)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
+    pub async fn complete_project_composition_cleanup(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        stage_identity: &crate::project_root_capture::DirectoryIdentity,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        let result = sqlx::query(
+            "UPDATE project_workspace_composition_stage_claims SET cleanup_completed = 1
+             WHERE request_id = ?1 AND stage_device = ?2 AND stage_file = ?3 AND stage_birth = ?4
+               AND cleanup_intent = 1 AND EXISTS (SELECT 1 FROM product_creation_jobs j
+                 WHERE j.request_id = ?1 AND j.status IN ('cancelling', 'deletion_pending')
+                   AND j.claim_generation = ?5 AND j.cleanup_worker_id = ?6 AND j.cleanup_token = ?7
+                   AND j.cleanup_lease_until_unix_micros > ?8)",
+        )
+        .bind(&cleanup.job.request_id)
+        .bind(&stage_identity.device)
+        .bind(&stage_identity.file)
+        .bind(&stage_identity.birth)
+        .bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id)
+        .bind(&cleanup.claim.token)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(result.rows_affected() == 1)
+    }
+
     /// Persist an exact plan-bound filesystem capability before materializing composition.
     pub async fn establish_project_composition_authority(
         &self,

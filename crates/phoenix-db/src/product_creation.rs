@@ -15,8 +15,9 @@ mod project_workspace_plan;
 pub(crate) use initial_execution::record_initial_execution_receipt_tx;
 pub use initial_execution::ProductCreationInitialExecution;
 pub use project_workspace_plan::{
-    PlannedProjectRoot, ProjectCompositionAuthority, ProjectWorkspacePlan,
-    ProposedProjectRootPaths, ProposedProjectWorkspacePaths,
+    PlannedProjectRoot, ProjectCompositionAuthority, ProjectCompositionCleanupLookup,
+    ProjectCompositionCleanupState, ProjectWorkspacePlan, ProposedProjectRootPaths,
+    ProposedProjectWorkspacePaths,
 };
 
 const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
@@ -4093,6 +4094,7 @@ impl Database {
     ) -> DbResult<bool> {
         let now_micros = datetime_to_unix_micros(now);
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let lease_now_micros = self.product_creation_fence_now();
         let authoritative: Option<(String, Option<String>, Option<String>)> = sqlx::query_as(
             "SELECT product_conversation_id, published_product_id, published_conversation_id
              FROM product_creation_jobs
@@ -4105,7 +4107,7 @@ impl Database {
         .bind(cleanup.claim.generation)
         .bind(&cleanup.claim.worker_id)
         .bind(&cleanup.claim.token)
-        .bind(now_micros)
+        .bind(lease_now_micros)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((reserved_id, product_id, conversation_id)) = authoritative else {
@@ -4123,6 +4125,28 @@ impl Database {
             return Err(DbError::Serialization(
                 "product creation cleanup identity mismatch".to_string(),
             ));
+        }
+        if matches!(
+            cleanup.job.status.as_str(),
+            "cancelling" | "deletion_pending"
+        ) {
+            let reconciled: bool = sqlx::query_scalar(
+                "SELECT NOT EXISTS (
+                   SELECT 1 FROM project_workspace_composition_authorities a
+                   LEFT JOIN project_workspace_composition_stage_claims s USING (request_id)
+                   WHERE a.request_id = ?1
+                     AND (s.request_id IS NULL OR s.cleanup_intent != 1 OR s.cleanup_completed != 1)
+                 )",
+            )
+            .bind(&cleanup.job.request_id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if !reconciled {
+                tx.rollback().await?;
+                return Err(DbError::Serialization(
+                    "Project composition cleanup is not reconciled".to_string(),
+                ));
+            }
         }
         let remaining: i64 = sqlx::query_scalar(
             "SELECT COUNT(*) FROM product_creation_resource_reservations
@@ -4213,13 +4237,14 @@ impl Database {
                          cleanup_lease_until_unix_micros = NULL
                      WHERE request_id = ?2 AND status = 'cancelling' AND claim_generation = ?3
                        AND cleanup_worker_id = ?4 AND cleanup_token = ?5
-                       AND cleanup_lease_until_unix_micros > ?1",
+                       AND cleanup_lease_until_unix_micros > ?6",
                 )
                 .bind(now_micros)
                 .bind(&cleanup.job.request_id)
                 .bind(cleanup.claim.generation)
                 .bind(&cleanup.claim.worker_id)
                 .bind(&cleanup.claim.token)
+                .bind(lease_now_micros)
                 .execute(&mut *tx)
                 .await?;
                 if updated.rows_affected() != 1 {
@@ -4238,7 +4263,7 @@ impl Database {
                 .bind(cleanup.claim.generation)
                 .bind(&cleanup.claim.worker_id)
                 .bind(&cleanup.claim.token)
-                .bind(now_micros)
+                .bind(lease_now_micros)
                 .execute(&mut *tx)
                 .await?;
                 if deleted.rows_affected() != 1 {
@@ -8552,16 +8577,20 @@ mod product_creation_tests {
             .unwrap();
         let mut mismatched = cleanup.clone();
         mismatched.job.published_conversation_id = Some("another-conversation".to_string());
-        assert!(db
-            .finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
-            .await
-            .is_err());
+        assert!(matches!(
+            db.finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
+                .await,
+            Err(DbError::Serialization(message))
+                if message == "product creation cleanup identity mismatch"
+        ));
         mismatched = cleanup.clone();
         mismatched.job.product_conversation_id = ProductConversationId::new();
-        assert!(db
-            .finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
-            .await
-            .is_err());
+        assert!(matches!(
+            db.finish_product_creation_cleanup(&mismatched, phoenix_time::utc_now())
+                .await,
+            Err(DbError::Serialization(message))
+                if message == "product creation cleanup identity mismatch"
+        ));
         sqlx::query("UPDATE conversations SET archived = 0 WHERE id = ?1")
             .bind(conversation_id)
             .execute(db.pool())
@@ -10130,6 +10159,210 @@ mod product_creation_tests {
     }
 
     #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "One database scenario covers cleanup fencing and durable intent across reclaim"
+    )]
+    async fn project_composition_cleanup_intent_survives_claim_reclaim_and_fences_stale_workers() {
+        use crate::project_root_capture::DirectoryIdentity;
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+
+        let db = Database::open_in_memory().await.unwrap();
+        let now = phoenix_time::utc_now();
+        db.test_set_product_creation_now(now);
+        let request = "composition-cleanup-fence";
+        let claim = accept_plan_fixture(
+            &db,
+            request,
+            &[GitCheckout, Directory],
+            ProductCreationWorkspace::ManagedWorktree,
+            now,
+        )
+        .await;
+        let plan =
+            db.load_or_create_project_workspace_plan(request, &claim, |_, _| {
+                Ok(mixed_plan_proposal())
+            })
+            .await
+            .unwrap();
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        let parent_identity = DirectoryIdentity {
+            device: "parent-device".into(),
+            file: "parent-file".into(),
+            birth: "parent-birth".into(),
+        };
+        let authority = db
+            .establish_project_composition_authority(
+                request,
+                &job.product_conversation_id,
+                &claim,
+                &plan,
+                "composition-owner",
+                &parent_identity,
+            )
+            .await
+            .unwrap();
+        let stage_identity = DirectoryIdentity {
+            device: "stage-device".into(),
+            file: "stage-file".into(),
+            birth: "stage-birth".into(),
+        };
+        db.claim_project_composition_stage(request, &claim, &authority, &stage_identity)
+            .await
+            .unwrap();
+
+        let cancelled_at = now + chrono::Duration::seconds(1);
+        assert!(db
+            .cancel_product_creation(request, cancelled_at)
+            .await
+            .unwrap());
+        let old_cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cleanup-old",
+                "cleanup-token-old",
+                cancelled_at,
+                chrono::Duration::seconds(10),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        db.test_set_product_creation_now(now + chrono::Duration::seconds(2));
+        let crate::ProjectCompositionCleanupLookup::Authority(initial_state) = db
+            .project_composition_cleanup_state(&old_cleanup)
+            .await
+            .unwrap()
+        else {
+            panic!("live cleanup claim with persisted authority must return authority state");
+        };
+        assert!(!initial_state.cleanup_intent);
+        assert!(!initial_state.cleanup_completed);
+        assert!(db
+            .authorize_project_composition_cleanup(&old_cleanup, &authority, &stage_identity)
+            .await
+            .unwrap());
+        assert!(matches!(
+            db.project_composition_cleanup_state(&old_cleanup).await.unwrap(),
+            crate::ProjectCompositionCleanupLookup::Authority(state) if state.cleanup_intent
+        ));
+
+        let successor_at = now + chrono::Duration::seconds(11);
+        db.test_set_product_creation_now(successor_at);
+        let successor = db
+            .claim_next_product_creation_cleanup(
+                "cleanup-successor",
+                "cleanup-token-successor",
+                successor_at,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(!db
+            .authorize_project_composition_cleanup(&old_cleanup, &authority, &stage_identity)
+            .await
+            .unwrap());
+        assert!(!db
+            .complete_project_composition_cleanup(&old_cleanup, &stage_identity)
+            .await
+            .unwrap());
+        assert!(matches!(
+            db.project_composition_cleanup_state(&successor).await.unwrap(),
+            crate::ProjectCompositionCleanupLookup::Authority(state) if state.cleanup_intent
+        ));
+
+        assert_eq!(
+            db.project_composition_cleanup_state(&old_cleanup)
+                .await
+                .unwrap(),
+            crate::ProjectCompositionCleanupLookup::ClaimExpired
+        );
+
+        let wrong_stage = DirectoryIdentity {
+            device: "stage-device".into(),
+            file: "replacement-file".into(),
+            birth: "replacement-birth".into(),
+        };
+        assert!(!db
+            .complete_project_composition_cleanup(&successor, &wrong_stage)
+            .await
+            .unwrap());
+        assert!(db
+            .finish_product_creation_cleanup(&successor, successor_at)
+            .await
+            .is_err());
+        assert!(db
+            .complete_project_composition_cleanup(&successor, &stage_identity)
+            .await
+            .unwrap());
+        db.test_set_product_creation_now(successor_at + chrono::Duration::seconds(30));
+        assert!(!db
+            .finish_product_creation_cleanup(&successor, successor_at)
+            .await
+            .unwrap());
+        db.test_set_product_creation_now(successor_at + chrono::Duration::seconds(29));
+        assert!(db
+            .finish_product_creation_cleanup(&successor, successor_at)
+            .await
+            .unwrap());
+        let cancelled = db
+            .get_product_creation_job("composition-cleanup-fence")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cancelled.cancelled_at, Some(successor_at));
+    }
+
+    #[tokio::test]
+    async fn project_cancellation_without_composition_authority_finalizes_for_single_and_mixed_roots(
+    ) {
+        use crate::ProjectRootKind::{Directory, GitCheckout};
+
+        for (request, roots) in [
+            ("early-mixed-cancel", vec![GitCheckout, Directory]),
+            ("early-single-cancel", vec![GitCheckout]),
+        ] {
+            let db = Database::open_in_memory().await.unwrap();
+            let now = phoenix_time::utc_now();
+            db.test_set_product_creation_now(now);
+            accept_plan_fixture(
+                &db,
+                request,
+                &roots,
+                ProductCreationWorkspace::ManagedWorktree,
+                now,
+            )
+            .await;
+            assert!(db
+                .cancel_product_creation(request, now + chrono::Duration::seconds(1))
+                .await
+                .unwrap());
+            let cleanup_at = now + chrono::Duration::seconds(2);
+            db.test_set_product_creation_now(cleanup_at);
+            let cleanup = db
+                .claim_next_product_creation_cleanup(
+                    "early-cleanup",
+                    &format!("token-{request}"),
+                    cleanup_at,
+                    chrono::Duration::seconds(30),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                db.project_composition_cleanup_state(&cleanup)
+                    .await
+                    .unwrap(),
+                crate::ProjectCompositionCleanupLookup::NoAuthority,
+                "early cancellation must observe no authority and not infer filesystem ownership"
+            );
+            assert!(db
+                .finish_product_creation_cleanup(&cleanup, cleanup_at)
+                .await
+                .unwrap());
+        }
+    }
+
+    #[tokio::test]
     async fn product_creation_cancellation_revokes_claim_and_finishes_cancelled() {
         let db = Database::open_in_memory().await.unwrap();
         let now = phoenix_time::utc_now();
@@ -10171,8 +10404,43 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
+        let successor_at = now + chrono::Duration::seconds(32);
+        let successor = db
+            .claim_next_product_creation_cleanup(
+                "successor-worker",
+                "successor-token",
+                successor_at,
+                chrono::Duration::seconds(30),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(successor.claim.generation > cleanup.claim.generation);
+
+        let mut wrong_generation = successor.clone();
+        wrong_generation.claim.generation = cleanup.claim.generation;
+        assert!(!db
+            .finish_product_creation_cleanup(&wrong_generation, successor_at)
+            .await
+            .unwrap());
+        let mut wrong_worker = successor.clone();
+        wrong_worker.claim.worker_id = cleanup.claim.worker_id.clone();
+        assert!(!db
+            .finish_product_creation_cleanup(&wrong_worker, successor_at)
+            .await
+            .unwrap());
+        let mut wrong_token = successor.clone();
+        wrong_token.claim.token = cleanup.claim.token.clone();
+        assert!(!db
+            .finish_product_creation_cleanup(&wrong_token, successor_at)
+            .await
+            .unwrap());
+        assert!(!db
+            .finish_product_creation_cleanup(&cleanup, successor_at)
+            .await
+            .unwrap());
         assert!(db
-            .finish_product_creation_cleanup(&cleanup, now + chrono::Duration::seconds(2))
+            .finish_product_creation_cleanup(&successor, successor_at)
             .await
             .unwrap());
         let cancelled = db
