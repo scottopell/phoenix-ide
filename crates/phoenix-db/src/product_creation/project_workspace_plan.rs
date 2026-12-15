@@ -58,6 +58,7 @@ pub struct ProjectCompositionCleanupState {
     pub stage_identity: Option<crate::project_root_capture::DirectoryIdentity>,
     pub cleanup_intent: bool,
     pub cleanup_completed: bool,
+    pub no_stage_cleanup_completed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -81,10 +82,12 @@ impl Database {
                     a.product_conversation_id, a.workspace_path, a.plan_fingerprint,
                     a.ownership_token, a.parent_device, a.parent_file, a.parent_birth,
                     s.stage_device, s.stage_file, s.stage_birth,
-                    s.cleanup_intent, s.cleanup_completed
+                    s.cleanup_intent, s.cleanup_completed,
+                    n.completed AS no_stage_cleanup_completed
              FROM product_creation_jobs j
              LEFT JOIN project_workspace_composition_authorities a ON a.request_id = j.request_id
              LEFT JOIN project_workspace_composition_stage_claims s ON s.request_id = j.request_id
+             LEFT JOIN project_workspace_composition_no_stage_cleanup n ON n.request_id = j.request_id
              WHERE j.request_id = ?1 AND j.status IN ('cancelling', 'deletion_pending')
                AND j.claim_generation = ?2 AND j.cleanup_worker_id = ?3
                AND j.cleanup_token = ?4 AND j.cleanup_lease_until_unix_micros > ?5",
@@ -146,6 +149,10 @@ impl Database {
                     != 0,
                 cleanup_completed: row
                     .try_get::<Option<i64>, _>("cleanup_completed")?
+                    .unwrap_or(0)
+                    != 0,
+                no_stage_cleanup_completed: row
+                    .try_get::<Option<i64>, _>("no_stage_cleanup_completed")?
                     .unwrap_or(0)
                     != 0,
             },
@@ -222,6 +229,74 @@ impl Database {
         .await?;
         tx.commit().await?;
         Ok(result.rows_affected() == 1)
+    }
+
+    /// Records a fenced cleanup result when composition authority exists but no stage inode was claimed.
+    pub async fn complete_project_composition_no_stage_cleanup(
+        &self,
+        cleanup: &ProductCreationCleanupJob,
+        authority: &ProjectCompositionAuthority,
+    ) -> DbResult<bool> {
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
+        sqlx::query(
+            "INSERT INTO project_workspace_composition_no_stage_cleanup (request_id, completed)
+             SELECT a.request_id, 1 FROM project_workspace_composition_authorities a
+             WHERE a.request_id = ?1 AND a.product_conversation_id = ?2
+               AND a.workspace_path = ?3 AND a.plan_fingerprint = ?4
+               AND a.ownership_token = ?5 AND a.parent_device = ?6
+               AND a.parent_file = ?7 AND a.parent_birth = ?8
+               AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_stage_claims s
+                 WHERE s.request_id = a.request_id)
+               AND EXISTS (SELECT 1 FROM product_creation_jobs j WHERE j.request_id = ?1
+                 AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?9
+                 AND j.cleanup_worker_id = ?10 AND j.cleanup_token = ?11
+                 AND j.cleanup_lease_until_unix_micros > ?12)
+             ON CONFLICT(request_id) DO NOTHING",
+        )
+        .bind(&cleanup.job.request_id)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id)
+        .bind(&cleanup.claim.token)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let completed: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM project_workspace_composition_no_stage_cleanup n
+             JOIN project_workspace_composition_authorities a USING (request_id)
+             JOIN product_creation_jobs j ON j.request_id = n.request_id
+             WHERE n.request_id = ?1 AND n.completed = 1 AND a.product_conversation_id = ?2
+               AND a.workspace_path = ?3 AND a.plan_fingerprint = ?4 AND a.ownership_token = ?5
+               AND a.parent_device = ?6 AND a.parent_file = ?7 AND a.parent_birth = ?8
+               AND NOT EXISTS (SELECT 1 FROM project_workspace_composition_stage_claims s
+                 WHERE s.request_id = n.request_id)
+               AND j.status IN ('cancelling', 'deletion_pending') AND j.claim_generation = ?9
+               AND j.cleanup_worker_id = ?10 AND j.cleanup_token = ?11
+               AND j.cleanup_lease_until_unix_micros > ?12)",
+        )
+        .bind(&cleanup.job.request_id)
+        .bind(authority.product_conversation_id.as_str())
+        .bind(&authority.workspace_path)
+        .bind(&authority.plan_fingerprint)
+        .bind(&authority.ownership_token)
+        .bind(&authority.parent_identity.device)
+        .bind(&authority.parent_identity.file)
+        .bind(&authority.parent_identity.birth)
+        .bind(cleanup.claim.generation)
+        .bind(&cleanup.claim.worker_id)
+        .bind(&cleanup.claim.token)
+        .bind(now)
+        .fetch_one(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(completed)
     }
 
     pub async fn claimed_project_composition_authority(

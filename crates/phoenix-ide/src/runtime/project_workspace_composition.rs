@@ -696,6 +696,36 @@ fn ensure_cleanup_parent_is_directory(parent: &Path) -> Result<(), CompositionCl
     }
 }
 
+pub(super) fn validate_no_stage_for_cleanup(
+    authority: &ProjectCompositionAuthority,
+    parent: &Path,
+) -> Result<(), CompositionCleanupError> {
+    ensure_cleanup_parent_is_directory(parent)?;
+    let (stage, leaf) = stage_path(authority, parent)?;
+    let stage_name = CString::new(
+        stage
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or("invalid stage name")?,
+    )
+    .map_err(|error| error.to_string())?;
+    let destination_name = CString::new(leaf).map_err(|error| error.to_string())?;
+    let parent_file = open_parent_directory(parent)?;
+    if identity_of_directory(&parent_file)? != authority.parent_identity {
+        return Err(CompositionCleanupError::conflict(
+            "owned composition parent physical identity changed",
+        ));
+    }
+    for name in [&stage_name, &destination_name] {
+        if open_optional_child(&parent_file, name)?.is_some() {
+            return Err(CompositionCleanupError::conflict(
+                "composition target exists without a durable stage inode claim",
+            ));
+        }
+    }
+    Ok(())
+}
+
 pub(super) fn validate_owned_for_cleanup(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
@@ -869,6 +899,28 @@ mod tests {
         create_private_directory(&stage).unwrap();
         fs::write(stage.join(".phoenix-owner"), marker(&authority)).unwrap();
         assert!(install(&authority, &parent, &identity, || Ok(())).is_err());
+    }
+
+    #[test]
+    fn no_stage_cleanup_requires_both_exact_names_to_be_absent() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        validate_no_stage_for_cleanup(&authority, &parent).unwrap();
+
+        let destination = Path::new(&authority.workspace_path);
+        create_private_directory(destination).unwrap();
+        assert!(matches!(
+            validate_no_stage_for_cleanup(&authority, &parent),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        fs::remove_dir(destination).unwrap();
+
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        create_private_directory(&stage).unwrap();
+        assert!(matches!(
+            validate_no_stage_for_cleanup(&authority, &parent),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
     }
 
     #[test]

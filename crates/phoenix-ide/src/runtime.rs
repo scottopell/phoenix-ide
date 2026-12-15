@@ -25,6 +25,7 @@ pub(crate) mod direct_turn_worker;
 mod exclusive_rename;
 pub(crate) mod executor;
 pub mod pr_status_poll;
+pub(crate) mod project_composition_parent;
 mod project_workspace_composition;
 mod recovery;
 #[cfg(test)]

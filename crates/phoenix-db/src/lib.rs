@@ -16,6 +16,8 @@ pub use pool_observer::{operation, ConnectionHolder, PoolObserver, PoolWindow, P
 pub use settlement_acquire::{reads_before_the_save, settling, SettlementWait};
 mod slack_gateway;
 pub use slack_gateway::*;
+mod project_composition_parent_binding;
+pub use project_composition_parent_binding::ProjectCompositionParentBinding;
 mod coordinator_authority;
 mod coordinator_query;
 mod coordinator_questions;

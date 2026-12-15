@@ -703,6 +703,12 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     coordinator_home::initialize(&db, &runtime_env)
         .await
         .map_err(std::io::Error::other)?;
+    startup.enter("project_composition_parent");
+    if let Err(error) =
+        runtime::project_composition_parent::initialize(&db, runtime_env.home()).await
+    {
+        tracing::warn!(%error, "Project composition parent bootstrap unavailable; Phoenix startup and legacy creation continue");
+    }
     startup.enter("clear_direct_turn_retirements");
     db.clear_direct_turn_retirements().await?;
     startup.enter("load_terminal_obligations");

@@ -4134,8 +4134,11 @@ impl Database {
                 "SELECT NOT EXISTS (
                    SELECT 1 FROM project_workspace_composition_authorities a
                    LEFT JOIN project_workspace_composition_stage_claims s USING (request_id)
+                   LEFT JOIN project_workspace_composition_no_stage_cleanup n USING (request_id)
                    WHERE a.request_id = ?1
-                     AND (s.request_id IS NULL OR s.cleanup_intent != 1 OR s.cleanup_completed != 1)
+                     AND ((s.request_id IS NULL AND (n.request_id IS NULL OR n.completed != 1))
+                       OR (s.request_id IS NOT NULL
+                         AND (s.cleanup_intent != 1 OR s.cleanup_completed != 1)))
                  )",
             )
             .bind(&cleanup.job.request_id)

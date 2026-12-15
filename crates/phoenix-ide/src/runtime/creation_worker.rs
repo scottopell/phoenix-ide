@@ -489,7 +489,7 @@ fn propose_project_workspace_paths_under(
     let composed_workspace_path = if composed {
         let path = if let Some(runtime_home) = runtime_home {
             runtime_home
-                .join("owned-project-workspaces")
+                .join("owned-project-workspaces-v2")
                 .join(format!("{product_conversation_id}-workspace"))
         } else {
             let source = workspace
@@ -612,6 +612,37 @@ async fn observe_complete_project_readiness(
         .await
         .map_err(|error| error.to_string())?;
     let pins = resolve_project_root_pins(manager, claimed, &accepted_workspace).await?;
+    if accepted_workspace.roots.len() > 1
+        && manager
+            .db()
+            .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
+            .await
+            .map_err(|error| error.to_string())?
+            .is_none()
+    {
+        let planned_parent = plan
+            .owned_workspace_path
+            .as_deref()
+            .and_then(|path| Path::new(path).parent());
+        if planned_parent
+            != Some(
+                manager
+                    .runtime_home()
+                    .join("owned-project-workspaces-v2")
+                    .as_path(),
+            )
+        {
+            return Err(
+                "legacy Project composition plan has no persisted authority; refusing v2 binding"
+                    .into(),
+            );
+        }
+        super::project_composition_parent::verified_ready_binding(
+            &manager.db(),
+            manager.runtime_home(),
+        )
+        .await?;
+    }
     for root in &accepted_workspace.roots {
         observe_project_root_identity(root)?;
     }
@@ -637,6 +668,8 @@ async fn observe_complete_project_readiness(
 #[derive(Clone, Default)]
 struct CompositionWorkerTestHooks {
     on_lock_contention: Option<Arc<dyn Fn() + Send + Sync>>,
+    after_absent_authority_lookup: Option<Arc<dyn Fn() + Send + Sync>>,
+    after_authority_commit: Option<Arc<dyn Fn() + Send + Sync>>,
     before_authorization: Option<Arc<dyn Fn() + Send + Sync>>,
     after_authorization: Option<Arc<dyn Fn() + Send + Sync>>,
     after_install: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -705,12 +738,13 @@ async fn realize_owned_project_composition_inner(
     };
 
     let runtime_home = manager.runtime_home().to_path_buf();
-    let expected_parent = manager.runtime_home().join("owned-project-workspaces");
+    let expected_parent = manager.runtime_home().join("owned-project-workspaces-v2");
     let parent = Path::new(destination)
         .parent()
         .ok_or("Project composition destination has no parent")?
         .to_path_buf();
-    if parent != expected_parent {
+    if !super::project_composition_parent::is_allowed_parent(manager.runtime_home(), &parent, true)
+    {
         return Err("Project composition plan is outside the Phoenix runtime home".into());
     }
     let persisted_authority = manager
@@ -718,7 +752,26 @@ async fn realize_owned_project_composition_inner(
         .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
         .await
         .map_err(|error| error.to_string())?;
+    #[cfg(test)]
+    let authority_was_absent = persisted_authority.is_none();
+    #[cfg(test)]
+    if authority_was_absent {
+        if let Some(hook) = hooks
+            .as_ref()
+            .and_then(|hooks| hooks.after_absent_authority_lookup.clone())
+        {
+            tokio::task::spawn_blocking(move || hook())
+                .await
+                .map_err(|error| format!("absent-authority test hook failed: {error}"))?;
+        }
+    }
 
+    if persisted_authority.is_none() && parent != expected_parent {
+        return Err(
+            "legacy Project composition plan has no persisted authority; refusing v2 binding"
+                .into(),
+        );
+    }
     if let Some(authority) = &persisted_authority {
         if authority.workspace_path != destination
             || authority.product_conversation_id != claimed.job.product_conversation_id
@@ -729,26 +782,73 @@ async fn realize_owned_project_composition_inner(
     let parent_admission = manager.acquire_local_authority_pass().map_err(|()| {
         "Project composition parent setup rejected after fatal local authority closure".to_string()
     })?;
+    let manager_for_setup = manager.clone();
     let persisted_authority_for_setup = persisted_authority.clone();
     let (parent, parent_identity) = run_admitted_blocking(parent_admission, move || {
-        let home_meta = std::fs::symlink_metadata(&runtime_home).map_err(|e| e.to_string())?;
-        if !home_meta.file_type().is_dir() {
-            return Err("Phoenix runtime home is not a real directory".to_string());
-        }
-        let identity = if let Some(authority) = &persisted_authority_for_setup {
-            authority.parent_identity.clone()
-        } else {
-            match std::fs::create_dir(&parent) {
-                Ok(()) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-                Err(error) => return Err(error.to_string()),
+        if let Some(authority) = persisted_authority_for_setup {
+            let identity = super::project_workspace_composition::parent_identity(&parent)?;
+            if identity != authority.parent_identity {
+                return Err("owned composition parent physical identity changed".into());
             }
-            super::project_workspace_composition::parent_identity(&parent)?
-        };
-        Ok::<_, String>((parent, identity))
+            Ok::<_, String>((parent, identity))
+        } else {
+            let ready = tokio::runtime::Handle::current().block_on(
+                super::project_composition_parent::verified_ready_binding(
+                    &manager_for_setup.db(),
+                    &runtime_home,
+                ),
+            )?;
+            Ok((ready.path, ready.identity))
+        }
     })
     .await
     .map_err(|error| format!("composition parent setup join failed: {error}"))??;
+
+    let authority = if let Some(authority) = persisted_authority {
+        authority
+    } else {
+        let token = uuid::Uuid::new_v4().to_string();
+        manager
+            .db()
+            .establish_project_composition_authority(
+                &claimed.job.request_id,
+                &claimed.job.product_conversation_id,
+                &claimed.claim,
+                &plan,
+                &token,
+                &parent_identity,
+            )
+            .await
+            .map_err(|error| error.to_string())?
+    };
+    #[cfg(test)]
+    if authority_was_absent {
+        if let Some(hook) = hooks
+            .as_ref()
+            .and_then(|hooks| hooks.after_authority_commit.clone())
+        {
+            tokio::task::spawn_blocking(move || hook())
+                .await
+                .map_err(|error| format!("authority-commit test hook failed: {error}"))?;
+        }
+    }
+    if authority.workspace_path != destination
+        || authority.parent_identity != parent_identity
+        || authority.product_conversation_id != claimed.job.product_conversation_id
+    {
+        return Err(
+            "persisted Project composition authority does not match the plan or parent".into(),
+        );
+    }
+    let durable_authority = manager
+        .db()
+        .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
+        .await
+        .map_err(|error| error.to_string())?
+        .ok_or("Project composition authority disappeared before lock acquisition")?;
+    if durable_authority != authority {
+        return Err("Project composition authority changed before lock acquisition".into());
+    }
 
     let lock_parent = parent.clone();
     let lock_destination = PathBuf::from(destination);
@@ -781,24 +881,6 @@ async fn realize_owned_project_composition_inner(
     })
     .await
     .map_err(|error| format!("composition lock join failed: {error}"))??;
-
-    let authority = if let Some(authority) = persisted_authority {
-        authority
-    } else {
-        let token = uuid::Uuid::new_v4().to_string();
-        manager
-            .db()
-            .establish_project_composition_authority(
-                &claimed.job.request_id,
-                &claimed.job.product_conversation_id,
-                &claimed.claim,
-                &plan,
-                &token,
-                &parent_identity,
-            )
-            .await
-            .map_err(|error| error.to_string())?
-    };
 
     let current = manager
         .db()
@@ -1866,7 +1948,11 @@ async fn reconcile_product_creation_cleanup(
         manager,
         cleanup,
         Arc::new(|| {}),
-        Arc::new(|| {}),
+        Arc::new(
+            || -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> {
+                Box::pin(async {})
+            },
+        ),
     )
     .await
 }
@@ -1879,7 +1965,9 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
     manager: &Arc<RuntimeManager>,
     cleanup: &crate::db::ProductCreationCleanupJob,
     on_lock_contention: Arc<dyn Fn() + Send + Sync>,
-    after_cleanup_completed: Arc<dyn Fn() + Send + Sync>,
+    after_cleanup_completed: Arc<
+        dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send + Sync,
+    >,
 ) -> Result<(), String> {
     if manager
         .db()
@@ -1898,96 +1986,92 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
             crate::db::ProjectCompositionCleanupLookup::Authority(state) => Some(*state),
         };
         if let Some(composition) = composition {
-            let Some(stage_identity) = composition.stage_identity.clone() else {
-                let authority = composition.authority.clone();
-                let destination = PathBuf::from(&authority.workspace_path);
-                let parent = destination
-                    .parent()
-                    .ok_or("composition destination has no parent")?
-                    .to_path_buf();
-                let expected_parent = manager.runtime_home().join("owned-project-workspaces");
-                if parent != expected_parent {
-                    return Err(
-                        "Project composition cleanup path is outside its managed parent".into(),
-                    );
-                }
-                let lock_destination = destination.clone();
-                let lock_admission = manager.acquire_local_authority_pass().map_err(|()| {
-                    "Project composition cleanup lock rejected after fatal local authority closure".to_string()
-                })?;
-                let on_lock_contention = on_lock_contention.clone();
-                let lock = run_admitted_blocking(lock_admission, move || {
-                    super::project_workspace_composition::acquire_workspace_lock_for_cleanup_with_contention_hook(
-                        &authority,
+            if composition.stage_identity.is_none() {
+                if !composition.no_stage_cleanup_completed {
+                    let authority = composition.authority.clone();
+                    let destination = PathBuf::from(&authority.workspace_path);
+                    let parent = destination
+                        .parent()
+                        .ok_or("composition destination has no parent")?
+                        .to_path_buf();
+                    if !super::project_composition_parent::is_allowed_parent(
+                        manager.runtime_home(),
                         &parent,
-                        &lock_destination,
-                        move || on_lock_contention(),
-                    )
-                })
-                .await
-                .map_err(|error| {
-                    format!("Project composition cleanup lock join failed: {error}")
+                        true,
+                    ) {
+                        return Err(
+                            "Project composition cleanup path is outside its managed parent".into(),
+                        );
+                    }
+                    let db = manager.db().clone();
+                    let cleanup_owned = cleanup.clone();
+                    let admission = manager.acquire_local_authority_pass().map_err(|()| {
+                    "Project composition cleanup rejected after fatal local authority closure".to_string()
                 })?;
-                match lock {
-                    Ok(_lock) => {}
-                    Err(
-                        super::project_workspace_composition::CompositionCleanupError::Conflict(
-                            error,
-                        ),
-                    ) => {
-                        manager
-                            .db()
-                            .mark_claimed_product_creation_cleanup_ambiguous(
-                                cleanup,
-                                &format!("Project composition cleanup ownership conflict: {error}"),
-                                product_creation_now(manager),
-                            )
-                            .await
-                            .map_err(|db_error| db_error.to_string())?;
+                    let result = run_admitted_blocking(admission, move || {
+                    let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup_with_contention_hook(
+                        &authority, &parent, &destination, move || on_lock_contention(),
+                    )?;
+                    let runtime = tokio::runtime::Handle::current();
+                    let fresh = match runtime.block_on(db.project_composition_cleanup_state(&cleanup_owned))
+                        .map_err(|error| error.to_string())? {
+                        crate::db::ProjectCompositionCleanupLookup::Authority(state) => *state,
+                        crate::db::ProjectCompositionCleanupLookup::ClaimExpired => return Err("Project cleanup claim expired before no-stage observation".into()),
+                        crate::db::ProjectCompositionCleanupLookup::NoAuthority => return Err("Project composition authority disappeared before no-stage observation".into()),
+                    };
+                    if fresh.authority != authority || fresh.stage_identity.is_some() {
+                        return Err("Project composition cleanup authority changed before no-stage observation".into());
+                    }
+                    if fresh.no_stage_cleanup_completed {
+                        return Ok::<_, super::project_workspace_composition::CompositionCleanupError>(true);
+                    }
+                    super::project_workspace_composition::validate_no_stage_for_cleanup(&authority, &parent)?;
+                    runtime.block_on(db.complete_project_composition_no_stage_cleanup(&cleanup_owned, &authority))
+                        .map_err(|error| error.to_string())
+                        .and_then(|completed| if completed { Ok(()) } else { Err("Project cleanup claim expired after no-stage observation".into()) })?;
+                    drop(lock);
+                    Ok(true)
+                }).await.map_err(|error| format!("Project no-stage cleanup join failed: {error}"))?;
+                    match result {
+                    Ok(_) => {}
+                    Err(super::project_workspace_composition::CompositionCleanupError::Conflict(error)) => {
+                        manager.db().mark_claimed_product_creation_cleanup_ambiguous(
+                            cleanup, &format!("Project composition cleanup ownership conflict: {error}"), product_creation_now(manager),
+                        ).await.map_err(|error| error.to_string())?;
                         return Ok(());
                     }
-                    Err(
-                        super::project_workspace_composition::CompositionCleanupError::Retryable(
-                            error,
-                        ),
-                    ) => {
-                        return Err(format!("Project composition cleanup will retry: {error}"));
+                    Err(super::project_workspace_composition::CompositionCleanupError::Retryable(error)) => return Err(format!("Project composition cleanup will retry: {error}")),
+                }
+                    after_cleanup_completed().await;
+                }
+            } else {
+                let stage_identity = composition.stage_identity.clone().expect("checked above");
+                if !composition.cleanup_completed {
+                    let authority = composition.authority.clone();
+                    let identity = stage_identity.clone();
+                    let destination = PathBuf::from(&authority.workspace_path);
+                    let parent = destination
+                        .parent()
+                        .ok_or("composition destination has no parent")?
+                        .to_path_buf();
+                    if !super::project_composition_parent::is_allowed_parent(
+                        manager.runtime_home(),
+                        &parent,
+                        true,
+                    ) {
+                        return Err(
+                            "Project composition cleanup path is outside its managed parent".into(),
+                        );
                     }
-                }
-                manager
-                    .db()
-                    .mark_claimed_product_creation_cleanup_ambiguous(
-                        cleanup,
-                        "Project composition stage has no durable inode claim",
-                        product_creation_now(manager),
-                    )
-                    .await
-                    .map_err(|e| e.to_string())?;
-                return Ok(());
-            };
-            if !composition.cleanup_completed {
-                let authority = composition.authority.clone();
-                let identity = stage_identity.clone();
-                let destination = PathBuf::from(&authority.workspace_path);
-                let parent = destination
-                    .parent()
-                    .ok_or("composition destination has no parent")?
-                    .to_path_buf();
-                let expected_parent = manager.runtime_home().join("owned-project-workspaces");
-                if parent != expected_parent {
-                    return Err(
-                        "Project composition cleanup path is outside its managed parent".into(),
-                    );
-                }
-                let db = manager.db().clone();
-                let cleanup_owned = cleanup.clone();
-                let cleanup_admission = manager.acquire_local_authority_pass().map_err(|()| {
+                    let db = manager.db().clone();
+                    let cleanup_owned = cleanup.clone();
+                    let cleanup_admission = manager.acquire_local_authority_pass().map_err(|()| {
                     "Project composition cleanup rejected after fatal local authority closure"
                         .to_string()
                 })?;
-                let on_lock_contention = on_lock_contention.clone();
-                let after_cleanup_completed = after_cleanup_completed.clone();
-                let removed =
+                    let on_lock_contention = on_lock_contention.clone();
+                    let after_cleanup_completed = after_cleanup_completed.clone();
+                    let removed =
                     run_admitted_blocking(cleanup_admission, move || {
                         let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup_with_contention_hook(
                             &authority,
@@ -2063,14 +2147,14 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
                         {
                             return Err("Project cleanup claim expired after filesystem removal".into());
                         }
-                        after_cleanup_completed();
+                        runtime.block_on(after_cleanup_completed());
                         drop(lock);
                         Ok::<_, super::project_workspace_composition::CompositionCleanupError>(())
                     })
                     .await
                     .map_err(|error| format!("Project composition cleanup join failed: {error}"))?;
-                if let Err(error) = removed {
-                    match error {
+                    if let Err(error) = removed {
+                        match error {
                         super::project_workspace_composition::CompositionCleanupError::Conflict(error) => {
                             manager
                                 .db()
@@ -2086,6 +2170,7 @@ async fn reconcile_product_creation_cleanup_with_contention_hook(
                         super::project_workspace_composition::CompositionCleanupError::Retryable(error) => {
                             return Err(format!("Project composition cleanup will retry: {error}"));
                         }
+                    }
                     }
                 }
             }
@@ -4535,6 +4620,18 @@ mod product_creation_delivery_replay_tests {
 
     impl InternalProjectAcceptanceState {
         async fn setup() -> Self {
+            Self::setup_with_options(false, true).await
+        }
+
+        async fn setup_all_shared() -> Self {
+            Self::setup_with_options(true, true).await
+        }
+
+        async fn setup_without_parent() -> Self {
+            Self::setup_with_options(false, false).await
+        }
+
+        async fn setup_with_options(all_shared: bool, initialize_parent: bool) -> Self {
             let db = Database::open_in_memory().await.unwrap();
             let runtime_home = tempfile::tempdir().unwrap();
             let runtime_env = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
@@ -4552,6 +4649,11 @@ mod product_creation_delivery_replay_tests {
                 None,
                 &runtime_env,
             ));
+            if initialize_parent {
+                super::super::project_composition_parent::initialize(&db, runtime_home.path())
+                    .await
+                    .expect("test fixture independently bootstraps the owned composition parent");
+            }
             let (repository_dir, first) = initialized_product_repository();
             let temp = tempfile::tempdir().unwrap();
             let second = temp.path().join("shared");
@@ -4559,7 +4661,11 @@ mod product_creation_delivery_replay_tests {
             std::fs::write(second.join("keep"), b"shared original").unwrap();
             let roots = vec![
                 crate::db::ProjectBlueprintRoot {
-                    kind: crate::db::ProjectRootKind::GitCheckout,
+                    kind: if all_shared {
+                        crate::db::ProjectRootKind::Directory
+                    } else {
+                        crate::db::ProjectRootKind::GitCheckout
+                    },
                     location: first.to_str().unwrap().to_owned(),
                 },
                 crate::db::ProjectBlueprintRoot {
@@ -6261,13 +6367,22 @@ mod product_creation_delivery_replay_tests {
         });
         let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
         let completed_tx = Arc::new(std::sync::Mutex::new(Some(completed_tx)));
-        let (resume_cleanup_tx, resume_cleanup_rx) = std::sync::mpsc::channel();
-        let resume_cleanup_rx = Arc::new(std::sync::Mutex::new(resume_cleanup_rx));
-        let after_cleanup_completed: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let (resume_cleanup_tx, resume_cleanup_rx) = tokio::sync::oneshot::channel();
+        let resume_cleanup_rx = Arc::new(std::sync::Mutex::new(Some(resume_cleanup_rx)));
+        let after_cleanup_completed: Arc<
+            dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        > = Arc::new(move || {
             if let Some(sender) = completed_tx.lock().unwrap().take() {
                 let _ = sender.send(());
             }
-            let _ = resume_cleanup_rx.lock().unwrap().recv();
+            let receiver = resume_cleanup_rx.lock().unwrap().take();
+            Box::pin(async move {
+                let _ = receiver
+                    .expect("cleanup resume receiver is used once")
+                    .await;
+            })
         });
         let manager_for_cleanup = manager.clone();
         let cleanup_for_worker = cleanup.clone();
@@ -6343,12 +6458,332 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(final_job.status, "cleanup_ambiguous");
         assert_eq!(
             final_job.last_error.as_deref(),
-            Some("Project resources other than the exact composition stage require aggregate-aware recovery")
+            Some(
+                "Project resources other than the exact composition stage require aggregate-aware recovery"
+            )
         );
         assert!(state.first.is_dir());
         assert_eq!(
             std::fs::read(state.second.join("keep")).unwrap(),
             b"shared original"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one interleaving test proves cancellation cleanup fences a paused worker"
+    )]
+    async fn cancellation_after_absent_authority_lookup_finishes_cleanup_before_stale_worker_resumes(
+    ) {
+        let state = InternalProjectAcceptanceState::setup_all_shared().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace(&claimed.job.request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                &claimed.job.request_id,
+                &claimed.claim,
+                |_, _| panic!("the persisted workspace plan must replay"),
+            )
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+        let parent = destination.parent().unwrap();
+        let parent_entries = || {
+            let mut entries = std::fs::read_dir(parent)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect::<Vec<_>>();
+            entries.sort();
+            entries
+        };
+        let entries_before = parent_entries();
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+        let paused_tx = Arc::new(std::sync::Mutex::new(Some(paused_tx)));
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Arc::new(std::sync::Mutex::new(resume_rx));
+        let after_lookup: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = paused_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            resume_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("test releases worker after cancellation cleanup");
+        });
+        let manager_for_worker = manager.clone();
+        let claimed_for_worker = claimed.clone();
+        let workspace_for_worker = workspace.clone();
+        let worker = tokio::spawn(async move {
+            realize_owned_project_composition_with_test_hooks(
+                &manager_for_worker,
+                &claimed_for_worker,
+                &workspace_for_worker,
+                &readiness,
+                CompositionWorkerTestHooks {
+                    after_absent_authority_lookup: Some(after_lookup),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), paused_rx)
+            .await
+            .expect("worker pauses after the real absent-authority lookup")
+            .expect("lookup hook signals once");
+        assert!(db
+            .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .is_none());
+
+        let cancelled_at = phoenix_time::utc_now();
+        assert!(db
+            .cancel_product_creation(&claimed.job.request_id, cancelled_at)
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "cancelled-composition-cleanup",
+                "cancelled-composition-cleanup-token",
+                cancelled_at,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .expect("cancellation creates a cleanup claim");
+        assert!(matches!(
+            db.project_composition_cleanup_state(&cleanup)
+                .await
+                .unwrap(),
+            crate::db::ProjectCompositionCleanupLookup::NoAuthority
+        ));
+        reconcile_product_creation_cleanup(manager, &cleanup)
+            .await
+            .expect("no-authority cleanup finalizes without composition filesystem work");
+        assert_eq!(
+            db.get_product_creation_job(&claimed.job.request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        assert_eq!(parent_entries(), entries_before);
+        assert!(!destination.exists());
+
+        resume_tx.send(()).unwrap();
+        assert_eq!(
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(10), worker)
+                .await
+                .expect("stale worker exits")
+                .unwrap()
+                .expect_err("the cancelled claim is fenced before staging"),
+            "Invalid product creation intent: Project creation claim is no longer live"
+        );
+        assert_eq!(parent_entries(), entries_before);
+        assert!(!destination.exists());
+        assert!(matches!(
+            db.project_composition_cleanup_state(&cleanup)
+                .await
+                .unwrap(),
+            crate::db::ProjectCompositionCleanupLookup::ClaimExpired
+        ));
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "one interleaving test proves committed authority wins cleanup serialization"
+    )]
+    async fn authority_commit_before_cleanup_wins_no_stage_lock_and_fences_stale_worker() {
+        let state = InternalProjectAcceptanceState::setup_all_shared().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace(&claimed.job.request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                &claimed.job.request_id,
+                &claimed.claim,
+                |_, _| panic!("the persisted workspace plan must replay"),
+            )
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.unwrap());
+        let parent = destination.parent().unwrap();
+        let (paused_tx, paused_rx) = tokio::sync::oneshot::channel();
+        let paused_tx = Arc::new(std::sync::Mutex::new(Some(paused_tx)));
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let resume_rx = Arc::new(std::sync::Mutex::new(resume_rx));
+        let after_commit: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            if let Some(sender) = paused_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            resume_rx
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(20))
+                .expect("test releases committed-authority worker after no-stage cleanup");
+        });
+        let manager_for_worker = manager.clone();
+        let claimed_for_worker = claimed.clone();
+        let workspace_for_worker = workspace.clone();
+        let worker = tokio::spawn(async move {
+            realize_owned_project_composition_with_test_hooks(
+                &manager_for_worker,
+                &claimed_for_worker,
+                &workspace_for_worker,
+                &readiness,
+                CompositionWorkerTestHooks {
+                    after_authority_commit: Some(after_commit),
+                    ..Default::default()
+                },
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), paused_rx)
+            .await
+            .expect("worker pauses after the real authority commit")
+            .expect("commit hook signals once");
+        let authority = db
+            .claimed_project_composition_authority(&claimed.job.request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .expect("authority is committed before the hook fires");
+        let cancelled_at = phoenix_time::utc_now();
+        assert!(db
+            .cancel_product_creation(&claimed.job.request_id, cancelled_at)
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "authority-composition-cleanup",
+                "authority-composition-cleanup-token",
+                cancelled_at,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .expect("cancellation creates a cleanup claim");
+        assert!(matches!(
+            db.project_composition_cleanup_state(&cleanup).await.unwrap(),
+            crate::db::ProjectCompositionCleanupLookup::Authority(state)
+                if state.authority == authority && state.stage_identity.is_none()
+        ));
+        let (completed_tx, completed_rx) = tokio::sync::oneshot::channel();
+        let completed_tx = Arc::new(std::sync::Mutex::new(Some(completed_tx)));
+        let (resume_cleanup_tx, resume_cleanup_rx) = tokio::sync::oneshot::channel();
+        let resume_cleanup_rx = Arc::new(std::sync::Mutex::new(Some(resume_cleanup_rx)));
+        let after_cleanup_completed: Arc<
+            dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>
+                + Send
+                + Sync,
+        > = Arc::new(move || {
+            if let Some(sender) = completed_tx.lock().unwrap().take() {
+                let _ = sender.send(());
+            }
+            let receiver = resume_cleanup_rx.lock().unwrap().take();
+            Box::pin(async move {
+                let _ = receiver
+                    .expect("cleanup resume receiver is used once")
+                    .await;
+            })
+        });
+        let manager_for_cleanup = manager.clone();
+        let cleanup_for_worker = cleanup.clone();
+        let cleanup_worker = tokio::spawn(async move {
+            reconcile_product_creation_cleanup_with_contention_hook(
+                &manager_for_cleanup,
+                &cleanup_for_worker,
+                Arc::new(|| {}),
+                after_cleanup_completed,
+            )
+            .await
+        });
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), completed_rx)
+            .await
+            .expect("no-stage cleanup reaches its completion hook")
+            .expect("cleanup completion hook signals once");
+        let cleanup_marker = match db
+            .project_composition_cleanup_state(&cleanup)
+            .await
+            .unwrap()
+        {
+            crate::db::ProjectCompositionCleanupLookup::Authority(state) => *state,
+            other => panic!("cleanup authority remains durable before finalization: {other:?}"),
+        };
+        assert!(cleanup_marker.no_stage_cleanup_completed);
+        assert!(cleanup_marker.stage_identity.is_none());
+
+        resume_cleanup_tx.send(()).unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), cleanup_worker)
+            .await
+            .expect("cleanup finalization completes")
+            .unwrap()
+            .expect("authority-backed no-stage cleanup completes under its workspace lock");
+        assert_eq!(
+            db.get_product_creation_job(&claimed.job.request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "cancelled"
+        );
+        let mut entries_after_cleanup = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries_after_cleanup.sort();
+        let stage = parent.join(format!(
+            ".{}.stage-{}",
+            destination.file_name().unwrap().to_str().unwrap(),
+            authority.ownership_token
+        ));
+        assert!(!stage.exists());
+        assert!(!destination.exists());
+
+        resume_tx.send(()).unwrap();
+        assert!(
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(10), worker)
+                .await
+                .expect("stale worker exits")
+                .unwrap()
+                .is_err()
+        );
+        let mut entries_after_worker = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        entries_after_worker.sort();
+        assert_eq!(entries_after_worker, entries_after_cleanup);
+        assert!(!stage.exists(), "stale worker must not create its stage");
+        assert!(
+            !destination.exists(),
+            "stale worker must not install a workspace"
         );
     }
 
@@ -6627,6 +7062,67 @@ mod product_creation_delivery_replay_tests {
             before,
             "the exact staged directory remains available to the successor"
         );
+    }
+
+    #[tokio::test]
+    async fn fresh_multi_root_readiness_requires_parent_before_managed_root_materialization() {
+        let state = InternalProjectAcceptanceState::setup_without_parent().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            claimed,
+            ..
+        } = &state;
+        let workspace = db
+            .claimed_project_workspace(&claimed.job.request_id, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(
+                &claimed.job.request_id,
+                &claimed.claim,
+                |capture, reserved| {
+                    propose_project_workspace_paths_under(
+                        capture,
+                        claimed.job.product_conversation_id.as_str(),
+                        reserved,
+                        Some(manager.runtime_home()),
+                    )
+                    .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+                },
+            )
+            .await
+            .unwrap();
+        let managed_checkout = PathBuf::from(
+            plan.roots[0]
+                .managed_checkout_path
+                .as_deref()
+                .expect("first fixture root is managed"),
+        );
+        assert!(!managed_checkout.exists());
+        assert!(!manager
+            .runtime_home()
+            .join("owned-project-workspaces-v2")
+            .exists());
+
+        let error = observe_complete_project_readiness(manager, claimed, workspace)
+            .await
+            .expect_err("fresh multi-root readiness requires a startup-established parent");
+        assert!(
+            error.contains("has not been initialized at startup"),
+            "{error}"
+        );
+        assert!(
+            !managed_checkout.exists(),
+            "unavailable composition parent must fail before managed checkout creation"
+        );
+        let reservations: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM project_managed_scope_roots")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(reservations, 0, "parent gate precedes root reservation");
     }
 
     #[tokio::test]

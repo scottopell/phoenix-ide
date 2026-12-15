@@ -472,6 +472,18 @@ This payload lifetime concerns creation-request delivery copies only, not indepe
 
 ### REQ-CCR-016: Private Project Composition Installation and Cleanup
 
+WHEN Phoenix starts the instance-owned Project composition capability
+THE SYSTEM SHALL reserve the exact runtime-home `owned-project-workspaces-v2` parent path durably before creating that directory, then persist its observed physical identity before making the parent available to new compositions
+
+AND SHALL generate new multi-root plans beneath `owned-project-workspaces-v2`
+
+AND SHALL permit the legacy `owned-project-workspaces` parent only when replaying or cleaning up an exact persisted composition authority, never by adopting it or using it for a legacy plan without that authority
+AND SHALL verify the same path and physical identity on subsequent starts
+AND SHALL fail closed on an existing unreserved directory, an incomplete reservation, a path mismatch, or changed physical identity
+AND, if bootstrap succeeds, SHALL verify the reserved path and persisted physical identity before making the parent available to new compositions
+AND, if bootstrap fails, SHALL log the failure, continue unrelated Phoenix startup and legacy/single-root creation, and refuse new compositions that require the unavailable parent
+AND MAY continue recovery or cancellation of an existing composition only from its own persisted authority and verified recorded parent identity; startup bootstrap failure SHALL NOT authorize adopting, recreating, or relocating that authority.
+
 WHEN this creation requires a multi-root Project composition
 THE SYSTEM SHALL stage and install this composition's exact persisted plan only beneath its recorded Phoenix runtime-owned parent, under the exclusive lock keyed to that destination
 AND SHALL keep this composition private to its creation and recovery before publication: neither its directory nor a member root SHALL be exposed as a conversation root, child working directory, or published Project root before publication. This rule does not restrict other shared or independently configured workspace roots.
@@ -497,8 +509,17 @@ AND SHALL treat the absence of composition authority as proof that composition s
 AND SHALL perform no composition filesystem inspection or deletion
 AND SHALL allow cancellation finalization without composition cleanup completion when no composition authority exists, while preserving resource-reservation and aggregate guards.
 
-WHEN cancellation has persisted composition authority
-THE SYSTEM SHALL first acquire the same destination lock used by installation, then perform read-only validation of the exact durable authority, physical parent and target identities, and exact owner marker before creating or refreshing cleanup intent
+Cancellation SHALL revoke the live creation claim immediately; composition cleanup SHALL run as follow-up reconciliation and SHALL NOT delay or reverse cancellation.
+
+WHEN cancellation has persisted composition authority but no stage identity was durably recorded
+THE SYSTEM SHALL acquire the destination lock and re-read the exact cleanup authority under the current cleanup claim
+AND SHALL verify the exact recorded parent identity and that both the exact stage name and destination name are physically absent
+AND SHALL record only the distinct no-stage cleanup completion after that locked absence observation succeeds
+AND SHALL NOT infer ownership from a marker or occupant at either name, create a cleanup intent for an uncreated stage, or remove any path
+AND SHALL leave any present, replaced, or unverifiable occupant untouched and report cleanup as unresolved.
+
+WHEN cancellation has persisted composition authority and the stage identity was durably recorded
+THE SYSTEM SHALL first acquire the same destination lock used by installation, then perform read-only validation of the exact durable authority, physical parent and stage identities, and exact owner marker before creating or refreshing cleanup intent
 AND SHALL permit a missing marker or target during validation only when an exact cleanup intent was already durably committed before that observation, and the remaining path/identity checks reveal no replacement or ambiguity
 AND SHALL commit or refresh the exact cleanup intent in a live-claim-fenced transaction bound to the held lock only after validation succeeds, then remove only the verified Phoenix-owned empty composition and its exact owner marker using parent-relative operations
 AND SHALL persist the exact cleanup intent and durable cleanup completion, but SHALL NOT persist marker-unlinked progress or target absence, which are physical observations

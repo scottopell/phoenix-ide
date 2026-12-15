@@ -212,6 +212,26 @@ entity CleanupIntent {
 -- composition_setup_did_not_begin(request_id) -> Boolean
 -- no_composition_filesystem_inspection_or_deletion(request_id) -> Boolean
 -- cancellation_may_finalize_without_composition_cleanup_completion(request_id) -> Boolean
+-- InstanceCompositionParentBootstrapSucceeded() -> Event
+-- InstanceCompositionParentBootstrapFailed() -> Event
+-- instance_parent_reserved_before_create_new() -> Boolean
+-- instance_parent_identity_persisted_before_ready() -> Boolean
+-- exact_instance_parent_binding_verified() -> Boolean
+-- exact_instance_parent_binding_available_to_new_compositions() -> Boolean
+-- instance_parent_bootstrap_failed() -> Boolean
+-- bootstrap_failure_logged() -> Boolean
+-- startup_continues_for_unrelated_and_legacy_single_root_work() -> Boolean
+-- new_multi_root_composition_refused_without_ready_parent() -> Boolean
+-- existing_authority_recovery_uses_its_recorded_parent_identity() -> Boolean
+-- CancellationRevokesCreationClaim(request_id) -> Event
+-- cancellation_revocation_commits_before_cleanup(request_id) -> Boolean
+-- cancellation_does_not_wait_for_composition_cleanup(request_id) -> Boolean
+-- CompositionNoStageCleanupRequested(composition, lock) -> Event
+-- NoStageCleanupAuthorityRechecked(composition, lock) -> Boolean
+-- both_exact_stage_and_destination_names_are_absent(composition) -> Boolean
+-- no_composition_filesystem_mutation_occurs(composition) -> Boolean
+-- no_stage_cleanup_completion_committed(composition) -> Boolean
+-- cleanup_claim_is_live(composition) -> Boolean
 -- resource_reservation_and_aggregate_guards_remain_required(request_id) -> Boolean
 
 ------------------------------------------------------------
@@ -365,12 +385,60 @@ rule CancellationBeforeCompositionAuthorityDoesNotTouchFilesystem {
     ensures: resource_reservation_and_aggregate_guards_remain_required(request_id)
 }
 
+-- Instance bootstrap is optional to overall startup, but mandatory for new compositions.
+rule InstanceCompositionParentBootstrapSucceeds {
+    when: InstanceCompositionParentBootstrapSucceeded()
+
+    requires: instance_parent_reserved_before_create_new()
+    requires: instance_parent_identity_persisted_before_ready()
+
+    ensures: exact_instance_parent_binding_verified()
+    ensures: exact_instance_parent_binding_available_to_new_compositions()
+}
+
+rule CompositionBootstrapFailureFailsClosed {
+    when: InstanceCompositionParentBootstrapFailed()
+
+    requires: instance_parent_bootstrap_failed()
+
+    ensures: bootstrap_failure_logged()
+    ensures: startup_continues_for_unrelated_and_legacy_single_root_work()
+    ensures: new_multi_root_composition_refused_without_ready_parent()
+    ensures: existing_authority_recovery_uses_its_recorded_parent_identity()
+}
+
+rule CancellationRevocationPrecedesCompositionCleanup {
+    when: CancellationRevokesCreationClaim(request_id)
+
+    requires: cancellation_revocation_commits_before_cleanup(request_id)
+
+    ensures: cancellation_does_not_wait_for_composition_cleanup(request_id)
+}
+
+rule CompositionCancellationWithoutRecordedStageUsesAbsenceProof {
+    when: CompositionNoStageCleanupRequested(composition, lock)
+
+    requires: composition.stage_identity = null
+    requires: lock.destination = composition.destination
+    requires: lock.held_by = current_worker()
+    requires: cleanup_claim_is_live(composition)
+    requires: NoStageCleanupAuthorityRechecked(composition, lock)
+    requires: exact_parent_identity_matches(composition)
+    requires: both_exact_stage_and_destination_names_are_absent(composition)
+
+    ensures: no_stage_cleanup_completion_committed(composition)
+    ensures: no_composition_filesystem_mutation_occurs(composition)
+    ensures: unknown_or_replaced_path_is_untouched(composition)
+    ensures: project_or_conversation_cancellation_not_implied_complete(composition)
+}
+
 -- Intent follows locked read-only validation; completion is only the cleanup
 -- sub-operation result, not overall cancellation completion.
 rule CompositionCleanupIntentRecorded {
     when: CancellationRequestsCompositionCleanup(composition, intent, lock)
 
     requires: composition.state in { staged, install_authorized, installed }
+    requires: composition.stage_identity != null
     requires: immutable_cleanup_authority_matches(composition, intent)
     requires: lock.destination = composition.destination
     requires: lock.held_by = current_worker()
@@ -388,6 +456,7 @@ rule CompositionCleanupReadOnlyValidation {
     when: CleanupValidatesBeforeIntent(composition, intent, lock)
 
     requires: CompositionAuthorityExists(composition)
+    requires: composition.stage_identity != null
     requires: lock.destination = composition.destination
     requires: lock.held_by = current_worker()
     requires: exact_durable_authority_matches(composition, intent)
@@ -405,6 +474,7 @@ rule CompositionCleanupReadOnlyValidation {
 rule CompositionCleanupRemovesVerifiedTarget {
     when: CleanupRemovesTarget(composition, intent, lock)
 
+    requires: composition.stage_identity != null
     requires: CleanupIntentMatches(composition, intent)
     requires: lock.destination = composition.destination
     requires: lock.held_by = current_worker()
@@ -424,6 +494,7 @@ rule CompositionCleanupRemovesVerifiedTarget {
 rule CompositionCleanupCompletionRecorded {
     when: CleanupCompletionPersisted(composition, intent)
 
+    requires: composition.stage_identity != null
     requires: CleanupIntentMatches(composition, intent)
     requires: CleanupTargetIsAbsent(composition, intent)
     requires: not intent.completed
@@ -436,6 +507,7 @@ rule CompositionCleanupCompletionRecorded {
 rule CleanupCrashRetryRetainsOnlyDurableIntent {
     when: CleanupWorkerCrashesOrRetries(composition, intent)
 
+    requires: composition.stage_identity != null
     requires: CleanupIntentMatches(composition, intent)
 
     ensures: durable_cleanup_intent_is_retained(intent)

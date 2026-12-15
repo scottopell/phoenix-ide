@@ -1110,6 +1110,16 @@ const MIGRATIONS: &[Migration] = &[
         name: "project_workspace_composition_cleanup_intent",
         sql: include_str!("migrations/project_workspace_composition_cleanup_intent.sql"),
     },
+    Migration {
+        version: 212,
+        name: "project_composition_parent_binding",
+        sql: include_str!("migrations/project_composition_parent_binding.sql"),
+    },
+    Migration {
+        version: 213,
+        name: "project_composition_no_stage_cleanup",
+        sql: include_str!("migrations/project_composition_no_stage_cleanup.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17401,6 +17411,8 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (213, "project_composition_no_stage_cleanup"),
+        (212, "project_composition_parent_binding"),
         (211, "project_workspace_composition_cleanup_intent"),
         (210, "project_workspace_composition_authority"),
         (209, "project_workspace_plans"),
