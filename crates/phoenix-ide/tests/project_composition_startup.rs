@@ -427,7 +427,7 @@ async fn seed_legacy_composition_authority(home: &IsolatedHome) {
                         .enumerate()
                         .map(|(ordinal, _root)| {
                             Ok(phoenix_db::ProposedProjectRootPaths {
-                                ordinal: ordinal as i64,
+                                ordinal: i64::try_from(ordinal).expect("root ordinal fits in i64"),
                                 exposure_path: Some(
                                     composed_path
                                         .join(format!("root-{ordinal}"))
