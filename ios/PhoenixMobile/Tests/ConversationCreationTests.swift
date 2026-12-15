@@ -542,10 +542,33 @@ final class ConversationCreationTests: XCTestCase {
                        NewChatDraft(cwd: "/repo", text: "Do it", model: "m", effort: nil))
     }
 
+    /// A failure the server will not change is final: it is shown, and not asked about again.
+    /// Only what the server offers is offered: no new request for a chat that exists.
+    func testAFinalFailureIsShownAndNotAskedAboutAgain() async {
+        for actions in [[], ["delete"]] {
+            let creation = make(), server = Server()
+            XCTAssertTrue(creation.start(request))
+            await creation.step(server)
+            server.kind = "failed"
+            server.error = actions.isEmpty ? "The first message could not be delivered." : nil
+            server.actions = actions
+            await creation.step(server)
+            XCTAssertTrue(creation.state.isFailed, "\(actions)")
+            XCTAssertFalse(creation.canEditAgain, "\(actions)")
+            XCTAssertFalse(creation.canRetryDelivery, "\(actions)")
+            XCTAssertEqual(creation.canDiscard, !actions.isEmpty, "\(actions)")
+            XCTAssertTrue(creation.canStopShowing, "\(actions)")
+            if actions.isEmpty {
+                XCTAssertEqual(creation.state, .failed("The first message could not be delivered."))
+            }
+            creation.stopShowing()
+        }
+    }
+
     /// Every other answer is one state, also one this client has never heard of.
     func testAnyOtherAnswerIsStillBeingCreated() async {
         for (kind, actions) in [
-            ("pending", ["cancel"]), ("failed", []), ("failed", ["delete"]),
+            ("pending", ["cancel"]),
             ("historical_published", []), ("something_new", ["explode"]),
         ] {
             let creation = make(), server = Server()

@@ -143,6 +143,12 @@ final class ConversationCreation {
         status.map { $0.allows("cancel") || $0.allows("delete") } ?? false
     }
 
+    /// Whether its contents may be sent again as another request: the server offers that,
+    /// or has not answered for it.
+    var canEditAgain: Bool {
+        status.map { $0.allows("start_over") } ?? true
+    }
+
     /// The chat was created and its first message was not delivered, and the server can
     /// deliver it again.
     var canRetryDelivery: Bool {
@@ -291,6 +297,9 @@ final class ConversationCreation {
                 ? "The chat was discarded." : "The chat could not be created."))
         case "failed" where answer.allows("retry_delivery"):
             state = .failed(answer.error ?? "The chat was created, and its first message was not delivered.")
+        case "failed":
+            // Final: the server will not change it, so it is not asked about again.
+            state = .failed(answer.error ?? "The chat could not be created.")
         default:
             state = .waiting(answer.error)
         }

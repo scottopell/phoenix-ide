@@ -526,8 +526,13 @@ private struct CreationSection: View {
                         Button("Stop showing") { creation.stopShowing() }
                     }
                 } else if creation.record != nil {
-                    Button("Edit and try again") { creation.editAgain().map(onEdit) }
+                    if creation.canEditAgain {
+                        Button("Edit and try again") { creation.editAgain().map(onEdit) }
+                    }
                     discard
+                    if !creation.canEditAgain, creation.canStopShowing {
+                        Button("Stop showing") { creation.stopShowing() }
+                    }
                 }
             }
         }
