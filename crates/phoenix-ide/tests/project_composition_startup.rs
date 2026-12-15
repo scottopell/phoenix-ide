@@ -226,6 +226,7 @@ fn run_fixture_git(home: &IsolatedHome, cwd: &Path, args: &[&str]) {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
+            // test-timing-allow: bound polling of an external Git child without a completion channel
             None => phoenix_time::sleep_blocking(Duration::from_millis(20)),
         }
     }
@@ -381,6 +382,7 @@ async fn wait_for_job(
                 Instant::now() < deadline,
                 "job {request_id} did not reach terminal failure containing {expected_error}"
             );
+            // test-timing-allow: poll durable state written by the external server process
             sleep(Duration::from_millis(100)).await;
         }
     })
