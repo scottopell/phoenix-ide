@@ -285,6 +285,93 @@ fn create_project_managed_worktree_if_missing(
     Ok(())
 }
 
+#[cfg(test)]
+type ProjectRootCreationPauseHooks = std::collections::HashMap<
+    (usize, String),
+    (
+        u64,
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    ),
+>;
+
+#[cfg(test)]
+static PROJECT_ROOT_CREATED_BEFORE_PRESENCE_HOOK: std::sync::OnceLock<
+    std::sync::Mutex<ProjectRootCreationPauseHooks>,
+> = std::sync::OnceLock::new();
+
+#[cfg(test)]
+static PROJECT_ROOT_CREATION_PAUSE_ID: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(1);
+
+#[cfg(test)]
+struct ProjectRootCreationPauseGuard {
+    key: (usize, String),
+    hook_id: u64,
+}
+
+#[cfg(test)]
+impl Drop for ProjectRootCreationPauseGuard {
+    fn drop(&mut self) {
+        let mut installed = PROJECT_ROOT_CREATED_BEFORE_PRESENCE_HOOK
+            .get_or_init(|| std::sync::Mutex::new(ProjectRootCreationPauseHooks::new()))
+            .lock()
+            .expect("project-root test hook mutex poisoned");
+        if installed
+            .get(&self.key)
+            .is_some_and(|(id, _, _)| *id == self.hook_id)
+        {
+            installed.remove(&self.key);
+        }
+    }
+}
+
+#[cfg(test)]
+async fn pause_after_project_root_creation_before_presence(
+    manager: &Arc<RuntimeManager>,
+    request_id: &str,
+) {
+    let key = (Arc::as_ptr(manager) as usize, request_id.to_owned());
+    let hook = PROJECT_ROOT_CREATED_BEFORE_PRESENCE_HOOK
+        .get_or_init(|| std::sync::Mutex::new(ProjectRootCreationPauseHooks::new()))
+        .lock()
+        .expect("project-root test hook mutex poisoned")
+        .remove(&key);
+    if let Some((_, entered, resume)) = hook {
+        let _ = entered.send(());
+        let _ = resume.await;
+    }
+}
+
+#[cfg(test)]
+fn install_project_root_creation_pause(
+    manager: &Arc<RuntimeManager>,
+    request_id: &str,
+) -> (
+    ProjectRootCreationPauseGuard,
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (entered_tx, entered_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel();
+    let hook_id = PROJECT_ROOT_CREATION_PAUSE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let key = (Arc::as_ptr(manager) as usize, request_id.to_owned());
+    let mut installed = PROJECT_ROOT_CREATED_BEFORE_PRESENCE_HOOK
+        .get_or_init(|| std::sync::Mutex::new(ProjectRootCreationPauseHooks::new()))
+        .lock()
+        .expect("project-root test hook mutex poisoned");
+    assert!(
+        !installed.contains_key(&key),
+        "project-root test hook already installed for manager and request"
+    );
+    installed.insert(key.clone(), (hook_id, entered_tx, resume_rx));
+    (
+        ProjectRootCreationPauseGuard { key, hook_id },
+        entered_rx,
+        resume_tx,
+    )
+}
+
 struct ReadyManagedProjectRootInput<'a> {
     manager: &'a Arc<RuntimeManager>,
     claimed: &'a crate::db::ClaimedProductCreationJob,
@@ -348,6 +435,8 @@ async fn observe_ready_managed_project_root(
         &pin.0,
         token,
     )?;
+    #[cfg(test)]
+    pause_after_project_root_creation_before_presence(manager, &claimed.job.request_id).await;
     let observation = observe_registered_project_worktree(
         &lock,
         &ProjectWorktreeObservationInput {
@@ -5820,6 +5909,215 @@ mod product_creation_delivery_replay_tests {
         );
         let outcome = process_product_creation_until_closed(manager, successor.clone()).await;
         assert!(outcome.unwrap_err().contains("publication is blocked"));
+
+        let (successor_pin, _) = db
+            .claimed_project_root_pin(request, &successor.claim, 0)
+            .await
+            .unwrap()
+            .expect("successor retains the persisted exact pin");
+        assert_eq!(successor_pin, pin);
+        let observed = db
+            .claimed_project_managed_reservation(request, &successor.claim, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            observed.reservation.resource_identity,
+            destination.to_string_lossy()
+        );
+        assert_eq!(
+            observed.reservation.ownership_token.as_deref(),
+            Some(token.as_str())
+        );
+        assert_eq!(observed.reservation.status, "present");
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            interrupted_identity,
+            "successor must retain the physical checkout created before interruption"
+        );
+        assert_eq!(
+            std::fs::read_to_string(product_creation_owner_marker_path(&destination).unwrap())
+                .unwrap(),
+            token
+        );
+        let lock = RepositoryMutationLock::acquire(Path::new(repository)).unwrap();
+        observe_registered_project_worktree(
+            &lock,
+            &ProjectWorktreeObservationInput {
+                reservation: &observed.reservation,
+                request_id: request,
+                ordinal: 0,
+                generation: successor.claim.generation,
+            },
+            Path::new(repository),
+            &destination,
+            &pin,
+        )
+        .unwrap();
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity,
+            "shared root identity survives managed-root recovery"
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "keeps interruption and replacement evidence together"
+    )]
+    async fn successor_worker_recovers_mixed_plan_after_git_add_and_witness_through_claimed_worker()
+    {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            first,
+            second,
+            claimed,
+            ..
+        } = &state;
+        let request = "worker-project-request";
+        let accepted = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let pins = resolve_project_root_pins(manager, claimed, &accepted)
+            .await
+            .unwrap();
+        let initial_plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(
+            initial_plan.roots[0]
+                .managed_checkout_path
+                .as_deref()
+                .unwrap(),
+        );
+        let (pin, _) = pins[0].clone().expect("managed root has a pin");
+        let repository = first.to_str().unwrap();
+        let shared_identity = match &accepted.roots[1] {
+            crate::db::ProjectRootIntent::SharedDirectory { identity, .. } => identity.clone(),
+            other => panic!("expected shared directory, got {other:?}"),
+        };
+        let (_pause_guard, entered, resume_old_worker) =
+            install_project_root_creation_pause(manager, request);
+        let mut claim_clock = ControlledClaimGuard::install(manager, claimed);
+        let old_worker = {
+            let manager = Arc::clone(manager);
+            let claimed = claimed.clone();
+            tokio::spawn(
+                async move { process_product_creation_until_closed(&manager, claimed).await },
+            )
+        };
+        tokio::time::timeout(Duration::from_secs(10), entered)
+            .await
+            .expect("claimed worker reaches post-worktree hook before timeout")
+            .expect("post-worktree hook reports worker arrival");
+        claim_clock.observe_renewal().await;
+        let old_reservation = db
+            .claimed_project_managed_reservation(request, &claimed.claim, 0)
+            .await
+            .unwrap()
+            .unwrap();
+        let token = old_reservation
+            .reservation
+            .ownership_token
+            .as_deref()
+            .unwrap()
+            .to_owned();
+        let interrupted_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+
+        let successor_time = claim_clock.now + chrono::Duration::seconds(31);
+        db.test_set_product_creation_now(successor_time);
+        let successor = db
+            .claim_product_creation(
+                request,
+                "successor-worker",
+                "successor-token",
+                successor_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(successor.claim.generation > claimed.claim.generation);
+
+        resume_old_worker
+            .send(())
+            .expect("interrupted worker remains paused until takeover");
+        let old_result = tokio::time::timeout(Duration::from_secs(10), old_worker)
+            .await
+            .expect("resumed old worker completes before timeout")
+            .expect("old worker task joins");
+        assert!(
+            old_result.unwrap_err().contains("claim changed"),
+            "the resumed worker must be fenced before recording presence"
+        );
+        let stale_marked = db
+            .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
+                request_id: request,
+                claim: &claimed.claim,
+                ordinal: 0,
+                repository,
+                destination: destination.to_str().unwrap(),
+                oid: &pin,
+                token: &token,
+                identity: &interrupted_identity,
+            })
+            .await
+            .unwrap();
+        assert!(!stale_marked, "interrupted worker's claim is fenced");
+        assert_eq!(
+            process_product_creation_until_closed(manager, claimed.clone())
+                .await
+                .unwrap_err(),
+            "product creation claim was lost before processing"
+        );
+        let unpublished = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert!(unpublished.published_product_id.is_none());
+        assert!(unpublished.published_conversation_id.is_none());
+
+        let replay = db
+            .load_or_create_project_workspace_plan(request, &successor.claim, |_, _| {
+                panic!("successor must use the persisted mixed-root plan")
+            })
+            .await
+            .unwrap();
+        assert_eq!(replay, initial_plan);
+        assert_eq!(
+            replay.roots[0].managed_checkout_path.as_deref(),
+            Some(destination.to_str().unwrap())
+        );
+        let outcome = process_product_creation_until_closed(manager, successor.clone()).await;
+        assert!(outcome.unwrap_err().contains("publication is blocked"));
+
+        let unpublished_after_replay = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert!(unpublished_after_replay.published_product_id.is_none());
+        assert!(unpublished_after_replay.published_conversation_id.is_none());
 
         let (successor_pin, _) = db
             .claimed_project_root_pin(request, &successor.claim, 0)
