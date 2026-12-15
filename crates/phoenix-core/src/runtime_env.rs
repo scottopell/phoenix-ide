@@ -331,7 +331,14 @@ fn is_single_path_component(s: &str) -> bool {
     matches!(components.next(), Some(Component::Normal(_))) && components.next().is_none()
 }
 
-fn user_config_path_from(xdg: Option<&Path>, home: &Path) -> Result<PathBuf, String> {
+/// Resolve the native user config under an absolute `xdg` config home, else
+/// under `home`. The one definition shared by the server and the `launchd`
+/// inspection command, which applies it to the `LaunchAgent`'s own environment.
+///
+/// # Errors
+///
+/// Returns an error when the configured directory is not absolute.
+pub fn user_config_path_from(xdg: Option<&Path>, home: &Path) -> Result<PathBuf, String> {
     let root = xdg
         .filter(|path| !path.as_os_str().is_empty())
         .map_or_else(|| home.join(".config"), Path::to_path_buf);

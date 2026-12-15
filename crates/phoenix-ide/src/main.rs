@@ -48,7 +48,40 @@ fn exit_after_fatal_record<T>(finish: impl FnOnce(), exit: impl FnOnce(i32) -> T
     exit(phoenix_ide::FATAL_LOCAL_AUTHORITY_EXIT)
 }
 
+/// The arguments after `launchd` when this invocation is the `LaunchAgent`
+/// restart command. It is recognized before any other startup work.
+fn launchd_arguments(args: impl IntoIterator<Item = std::ffi::OsString>) -> Option<Vec<String>> {
+    let mut args = args.into_iter().skip(1);
+    if args.next().as_deref() != Some(std::ffi::OsStr::new("launchd")) {
+        return None;
+    }
+    Some(
+        args.map(|argument| argument.to_string_lossy().into_owned())
+            .collect(),
+    )
+}
+
+fn run_launchd_command(args: &[String]) -> ! {
+    use std::io::Write as _;
+    let (stdout, stderr) = (std::io::stdout(), std::io::stderr());
+    let (mut out, mut err) = (stdout.lock(), stderr.lock());
+    let code = phoenix_launchd::cli::run(
+        args,
+        phoenix_core::runtime_env::user_config_path_from,
+        &mut out,
+        &mut err,
+    );
+    let _ = out.flush();
+    let _ = err.flush();
+    std::process::exit(code)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // The restart command never starts the server, reads configuration, or
+    // installs shims, so it runs before everything else.
+    if let Some(args) = launchd_arguments(std::env::args_os()) {
+        run_launchd_command(&args);
+    }
     // This private exec protocol must run before browser shims, diagnostics,
     // configuration, or the application runtime are initialized.
     let mut args_os = std::env::args_os();
@@ -143,6 +176,33 @@ mod tests {
             |code| code,
         );
         assert_eq!(exit, 70);
+    }
+
+    #[test]
+    fn recognizes_only_the_launchd_subcommand() {
+        let args = |values: &[&str]| {
+            values
+                .iter()
+                .map(std::ffi::OsString::from)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            super::launchd_arguments(args(&["phoenix_ide", "launchd", "inspect", "--json"])),
+            Some(vec!["inspect".to_string(), "--json".to_string()])
+        );
+        assert_eq!(
+            super::launchd_arguments(args(&["phoenix_ide", "launchd"])),
+            Some(vec![])
+        );
+        assert_eq!(super::launchd_arguments(args(&["phoenix_ide"])), None);
+        assert_eq!(
+            super::launchd_arguments(args(&["phoenix_ide", "--migrate-only"])),
+            None
+        );
+        assert_eq!(
+            super::launchd_arguments(args(&["phoenix_ide", "x", "launchd"])),
+            None
+        );
     }
 
     #[test]

@@ -88,7 +88,7 @@ value TargetService {
 -- preparation_complete(transaction) -> Boolean
 --   Deploy protocol 4, exact local/published source, SHA-256 and --build-identity,
 --   full candidate SHA, complete plist/environment/path binding and atomic
---   installation preparations verify. Restart retains protocol 2.
+--   installation preparations verify. Restart uses its own native handoff protocol.
 -- helper_is_launchd_owned(transaction) -> Boolean
 --   Independent one-shot helper owns activation and the matching operation lock.
 -- exact_candidate_running(transaction, service) -> Boolean
@@ -146,7 +146,8 @@ value TargetService {
 --   values. A rollback-only 12-character predecessor is not restartable.
 -- restart_helper_is_launchd_owned(restart) -> Boolean
 --   A distinct one-shot LaunchAgent owns signaling and verification
---   independently of Phoenix and the initiating shell.
+--   independently of Phoenix and the initiating shell, and runs the installed
+--   Phoenix executable in helper mode.
 -- exact_restarted_identity_running(restart, service) -> Boolean
 --   The target job has a PID distinct from restart.previous_pid and
 --   /api/version equals restart.expected and reports socket activation.

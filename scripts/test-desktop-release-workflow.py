@@ -550,7 +550,8 @@ report = macos_workflow.split('  report-main:\n', 1)[1].split('\n\n', 1)[0]
 assert '      title: macOS app failing on main\n' in report
 assert "  group: macos-app-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}\n" in macos_workflow
 assert "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n" in macos_workflow
-assert '    needs: build-and-test\n' in report and 'result: ${{ needs.build-and-test.result }}' in report
+assert '    needs: [build-and-test, native-launchd-restart]\n' in report
+assert "result: ${{ (needs.build-and-test.result == 'success' && needs.native-launchd-restart.result == 'success') && 'success' || 'failure' }}" in report
 assert "github.event_name == 'push' && github.ref == 'refs/heads/main'" in report
 
 if 'PHOENIX_EXPECTED_BUILD_IDENTITY="$expected_build_identity"' not in package_script:
