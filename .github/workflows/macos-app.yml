@@ -4,87 +4,36 @@ permissions:
   contents: read
 
 on:
-  # Pull requests run on what the job reads. The job compiles no Rust, so main
-  # alone also runs on the server sources the app is paired with, and on version
-  # bumps.
-  pull_request:
-    paths:
-      - "macos/Phoenix/**"
-      - "crates/phoenix-ide/build.rs"
-      - "dev.py"
-      - "crates/phoenix-launchd/**"
-      - "crates/phoenix-ide/src/main.rs"
-      - "crates/phoenix-core/src/runtime_env.rs"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/launchd_deploy_helper.py"
-      - "tests/devpy/test_launchd_deploy.py"
-      - "tests/devpy/test_simple_launchd_helper.py"
-      - "tests/devpy/test_launchd_deploy_harness.py"
-      - "tests/devpy/test_launchd_restart.py"
-      - "tests/integration/launchd_deploy_harness.py"
-      - ".github/workflows/macos-app.yml"
-      - ".github/workflows/release.yml"
-      - "scripts/publish-release-assets.sh"
-      - "scripts/sign-notarize-browser-cli.sh"
-      - "scripts/release_version.py"
-      - "scripts/test_release_version.py"
-      - "scripts/verify-published-release.sh"
-      - "scripts/test-desktop-release-workflow.py"
-      - "scripts/check-signed-helper.cjs"
-      - "scripts/test-check-signed-helper.cjs"
-      - "scripts/test-publish-release-assets.sh"
-      - "scripts/test-verify-published-release.sh"
-  push:
-    branches: [main]
-    paths:
-      - "macos/Phoenix/**"
-      - "crates/phoenix-ide/src/api/deployment.rs"
-      - "crates/phoenix-ide/build.rs"
-      - "crates/phoenix-ide/Cargo.toml"
-      - "crates/phoenix-ide/src/api/installation_ownership.rs"
-      - "crates/phoenix-ide/src/lib.rs"
-      - "dev.py"
-      - "crates/phoenix-launchd/**"
-      - "crates/phoenix-ide/src/main.rs"
-      - "crates/phoenix-core/src/runtime_env.rs"
-      - "Cargo.toml"
-      - "Cargo.lock"
-      - "scripts/launchd_deploy_helper.py"
-      - "tests/devpy/test_launchd_deploy.py"
-      - "tests/devpy/test_simple_launchd_helper.py"
-      - "tests/devpy/test_launchd_deploy_harness.py"
-      - "tests/devpy/test_launchd_restart.py"
-      - "tests/integration/launchd_deploy_harness.py"
-      - "ui/src/generated/DeploymentInfo.ts"
-      - ".github/workflows/macos-app.yml"
-      - ".github/workflows/main-failure-issue.yml"
-      - ".github/workflows/release.yml"
-      - "scripts/publish-release-assets.sh"
-      - "scripts/sign-notarize-browser-cli.sh"
-      - "scripts/release_version.py"
-      - "scripts/test_release_version.py"
-      - "scripts/verify-published-release.sh"
-      - "scripts/test-desktop-release-workflow.py"
-      - "scripts/check-signed-helper.cjs"
-      - "scripts/test-check-signed-helper.cjs"
-      - "scripts/test-publish-release-assets.sh"
-      - "scripts/test-verify-published-release.sh"
-
-concurrency:
-  # One group per main commit: the main run reports its result, so a newer commit
-  # must not cancel it.
-  group: macos-app-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+  workflow_call:
+    inputs:
+      source:
+        description: Full SHA to check out and test
+        type: string
+        required: true
+      suite:
+        description: macos-app or native-launchd
+        type: string
+        required: true
+  # The owned-Chrome probe checks a historical source prerequisite; it is not
+  # part of regular macOS app validation.
+  workflow_dispatch:
+    inputs:
+      source:
+        description: Full commit SHA for the historical owned-Chrome probe
+        type: string
+        required: true
 
 jobs:
   build-and-test:
+    if: inputs.suite == 'macos-app'
     runs-on: macos-latest
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source }}
           fetch-depth: 0
+          persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: 26
@@ -167,6 +116,7 @@ jobs:
           grep -F "Release builds require PHOENIX_SIDECAR_PATH" "$RUNNER_TEMP/release-without-sidecar.log"
 
   native-launchd-restart:
+    if: inputs.suite == 'native-launchd'
     name: native launchd restart (macOS)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -177,6 +127,7 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
+          ref: ${{ inputs.source }}
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@035fceb3c12fb0c6a9461b52775e16473133e591 # 1.95.0
         with:
@@ -206,22 +157,8 @@ jobs:
           uv run --no-project --managed-python --python 3.13
           python tests/integration/launchd_deploy_harness.py --restart-only
 
-  report-main:
-    needs: [build-and-test, native-launchd-restart]
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-    permissions:
-      contents: read
-      issues: write
-    uses: ./.github/workflows/main-failure-issue.yml
-    with:
-      title: macOS app failing on main
-      result: ${{ (needs.build-and-test.result == 'success' && needs.native-launchd-restart.result == 'success') && 'success' || 'failure' }}
-
   owned-chrome-teardown:
-    if: >-
-      github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository &&
-      github.head_ref == 'integration/v013-history-current-main'
+    if: github.event_name == 'workflow_dispatch' && inputs.suite == ''
     runs-on: macos-latest
     timeout-minutes: 45
     env:
@@ -232,9 +169,16 @@ jobs:
       CARGO_PROFILE_DEV_DEBUG: '0'
       CHROME_QUALIFICATION_OUTPUT: ${{ github.workspace }}/owned-chrome-macos
     steps:
+      - name: Require an immutable diagnostic source
+        id: source
+        env:
+          SOURCE: ${{ inputs.source }}
+        run: |
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ ]] || { echo 'Enter a full lowercase commit SHA' >&2; exit 1; }
+          echo "sha=$SOURCE" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ steps.source.outputs.sha }}
           fetch-depth: 0
           persist-credentials: false
       - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
@@ -260,10 +204,10 @@ jobs:
           export PHOENIX_TEST_CHROME=1
           bash scripts/qualify-owned-chrome-teardown.sh
       - name: Retain actual native test/layout evidence even on failure
-        if: always()
+        if: always() && steps.source.outputs.sha != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: owned-chrome-macos-${{ github.event.pull_request.head.sha }}
+          name: owned-chrome-macos-${{ steps.source.outputs.sha }}
           path: owned-chrome-macos/
           if-no-files-found: warn
           retention-days: 7

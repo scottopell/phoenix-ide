@@ -1,0 +1,105 @@
+name: Validate one Apple suite on main
+
+on:
+  workflow_call:
+    inputs:
+      suite:
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  source:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: write
+      contents: read
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      handed_off: ${{ steps.source.outputs.handed_off }}
+      attempt: ${{ steps.attempt.outputs.number }}
+    steps:
+      - name: Record this source selection attempt
+        id: attempt
+        run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select current main or hand off to its updated workflow
+        id: source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUITE: ${{ inputs.suite }}
+        run: python3 scripts/apple_ci_main.py resolve-source "$SUITE" >> "$GITHUB_OUTPUT"
+
+  macos:
+    name: Validate ${{ inputs.suite }} at ${{ needs.source.outputs.sha }}
+    needs: source
+    if: needs.source.outputs.sha != '' && (inputs.suite == 'macos-app' || inputs.suite == 'native-launchd')
+    permissions:
+      contents: read
+    uses: ./.github/workflows/macos-app.yml
+    with:
+      suite: ${{ inputs.suite }}
+      source: ${{ needs.source.outputs.sha }}
+
+  bash-launch:
+    name: Validate ${{ inputs.suite }} at ${{ needs.source.outputs.sha }}
+    needs: source
+    if: needs.source.outputs.sha != '' && inputs.suite == 'bash-launch'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/bash-launch.yml
+    with:
+      source: ${{ needs.source.outputs.sha }}
+
+  helper:
+    name: Validate ${{ inputs.suite }} at ${{ needs.source.outputs.sha }}
+    needs: source
+    if: needs.source.outputs.sha != '' && inputs.suite == 'helper'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-helper.yml
+    with:
+      source: ${{ needs.source.outputs.sha }}
+      platforms: '["ubuntu-latest","macos-15"]'
+
+  ios:
+    name: Validate ${{ inputs.suite }} at ${{ needs.source.outputs.sha }}
+    needs: source
+    if: needs.source.outputs.sha != '' && inputs.suite == 'ios'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/ios.yml
+    with:
+      source: ${{ needs.source.outputs.sha }}
+
+  report:
+    name: Report ${{ inputs.suite }}
+    needs: [source, macos, bash-launch, helper, ios]
+    if: always() && needs.source.outputs.handed_off != 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Report the outcome before releasing the suite slot
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUITE: ${{ inputs.suite }}
+          SOURCE: ${{ needs.source.outputs.sha }}
+          SOURCE_ATTEMPT: ${{ needs.source.outputs.attempt }}
+          RESULT: ${{ needs.macos.result == 'success' && 'success' || needs.bash-launch.result == 'success' && 'success' || needs.helper.result == 'success' && 'success' || needs.ios.result == 'success' && 'success' || 'incomplete' }}
+        run: python3 scripts/apple_ci_main.py report "$SUITE" "$SOURCE" "$SOURCE_ATTEMPT" "$RESULT"

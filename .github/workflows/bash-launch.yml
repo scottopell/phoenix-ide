@@ -4,36 +4,19 @@ name: Bash launch settlement
 # required. This job is the only CI that compiles the macOS process-identity
 # and launcher paths (ADR-213).
 on:
-  pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
-    paths:
-      - 'crates/phoenix-core/src/process_identity.rs'
-      - 'crates/phoenix-core/src/platform.rs'
-      - 'crates/phoenix-tools/src/bash.rs'
-      - 'crates/phoenix-tools/src/bash/**'
-      - 'crates/phoenix-ide/src/main.rs'
-      - '.github/workflows/bash-launch.yml'
-  push:
-    branches: [main]
-    paths:
-      - 'crates/phoenix-core/src/process_identity.rs'
-      - 'crates/phoenix-core/src/platform.rs'
-      - 'crates/phoenix-tools/src/bash.rs'
-      - 'crates/phoenix-tools/src/bash/**'
-      - 'crates/phoenix-ide/src/main.rs'
-      - '.github/workflows/bash-launch.yml'
+  workflow_call:
+    inputs:
+      source:
+        description: Full SHA to check out and test
+        type: string
+        required: true
   workflow_dispatch:
 
 permissions:
   contents: read
 
-concurrency:
-  group: bash-launch-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
-  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
-
 jobs:
   fault-tests:
-    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
     name: Bash launch faults (macos-latest, exact head)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -44,7 +27,8 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          ref: ${{ inputs.source || github.sha }}
+          persist-credentials: false
       - uses: actions-rust-lang/setup-rust-toolchain@v1
         with:
           cache: false

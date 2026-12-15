@@ -18,38 +18,19 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Only main and manual runs always qualify; a pull request does when it changes an input.
+  # Release consumes these jobs from the exact push run, never the main Apple queue.
   qualify-release-helper:
-    name: release helper qualification (${{ matrix.os }})
     needs: plan_check
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan_check.outputs.release_helper == 'true') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 1
-      - uses: astral-sh/setup-uv@v7
-      - name: Materialize and qualify candidate release helper
-        run: >-
-          uv run --no-project --managed-python --python 3.13.1 python -B -Werror::ResourceWarning
-          tests/integration/qualify_release_helper.py
-          --commit "${{ github.event.pull_request.head.sha || github.sha }}"
-          --output release-helper-qualification.json
-      - name: Upload qualification receipt
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: release-helper-qualification-${{ matrix.os }}
-          path: release-helper-qualification.json
-          if-no-files-found: warn
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
+        || (github.event_name == 'push' && needs.plan_check.outputs.release_push == 'true')
+        || (github.event_name == 'pull_request' && needs.plan_check.outputs.release_helper == 'true')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-helper.yml
+    with:
+      source: ${{ github.event.pull_request.head.sha || github.sha }}
+      platforms: ${{ github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-15"]' }}
 
   check-worker-budget:
     name: check early source (exact source)
@@ -88,7 +69,8 @@ jobs:
       ui: ${{ steps.plan.outputs.ui }}
       fast: ${{ steps.plan.outputs.fast }}
       active_lanes: ${{ steps.plan.outputs.active_lanes }}
-      release_helper: ${{ steps.release_helper.outputs.changed }}
+      release_helper: ${{ steps.release_helper.outputs.helper }}
+      release_push: ${{ steps.release_push.outputs.changed }}
     env:
       PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
       PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
@@ -108,17 +90,20 @@ jobs:
         id: release_helper
         if: github.event_name == 'pull_request'
         env:
-          BASE_REF: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_MERGE: ${{ github.sha }}
+        run: python3 scripts/apple_ci_impact.py "$EVENT_BASE" "$EVENT_MERGE" --github-output >> "$GITHUB_OUTPUT"
+      - name: Detect exact release version push
+        id: release_push
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          # A diff that cannot be computed counts as a change.
-          if git diff --quiet "origin/$BASE_REF...HEAD" -- \
-            .github/workflows/ci.yml \
-            dev.py \
-            scripts/launchd_deploy_helper.py \
-            tests/devpy/test_simple_launchd_helper.py \
-            tests/integration/qualify_release_helper.py
-          then echo changed=false >> "$GITHUB_OUTPUT"
-          else echo changed=true >> "$GITHUB_OUTPUT"
+          # A comparison error must not skip qualification or drop the Linux checks.
+          if version=$(python3 scripts/release_version.py push-version "$BEFORE" "$GITHUB_SHA") && [[ -z "$version" ]]; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
           fi
 
   check-rust-build:
@@ -1185,16 +1170,15 @@ jobs:
             gh issue create --repo "$REPO" --title "$title" --body "$body"
           fi
 
-  # Separate from the CI issue, which would otherwise wait for a macOS runner.
   report-release-helper:
-    needs: qualify-release-helper
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [plan_check, qualify-release-helper]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan_check.outputs.release_push == 'true' }}
     permissions:
       contents: read
       issues: write
     uses: ./.github/workflows/main-failure-issue.yml
     with:
-      title: Release helper qualification failing on main
+      title: Exact-source release helper qualification failing on main
       result: ${{ needs.qualify-release-helper.result }}
 
   close-main-failure:

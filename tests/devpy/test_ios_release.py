@@ -1,22 +1,25 @@
 import datetime
-import importlib.util
 import json
 import plistlib
 import os
 import re
 import stat
 import struct
+import subprocess
 import tempfile
+import textwrap
 import time
 import unittest
 from pathlib import Path
 from unittest import mock
 
+from scripts import ios_release as release
+
 ROOT = Path(__file__).resolve().parents[2]
-SPEC = importlib.util.spec_from_file_location("ios_release", ROOT / "scripts/ios_release.py")
-release = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(release)
 WORKFLOW = (ROOT / ".github/workflows/ios-testflight.yml").read_text()
+IOS_WORKFLOW = (ROOT / release.IOS_WORKFLOW).read_text()
+SHA = "a" * 40
+OTHER_SHA = "b" * 40
 TEAM = "ABCDE12345"
 KEY = {
     "APP_STORE_CONNECT_KEY_ID": "KEYID12345",
@@ -28,33 +31,147 @@ KEY = {
 def ci_run(number, **changes):
     return {
         "id": number, "run_number": number, "path": release.WORKFLOW, "event": "push",
-        "head_branch": "main", "head_sha": "a" * 40, "status": "completed", "conclusion": "success",
+        "head_branch": "main", "head_sha": SHA, "status": "completed", "conclusion": "success",
+        "updated_at": f"2026-12-15T00:00:{number:02d}Z",
     } | changes
 
 
+def ci_job(suite, source=SHA, **changes):
+    return {
+        "name": f"ios / Validate ios at {source} / {suite} tests (simulator) — {source}", "run_attempt": 1,
+        "status": "completed", "conclusion": "success", "completed_at": "2026-12-15T00:00:01Z",
+    } | changes
+
+
+def ci_pair(source=SHA):
+    return [ci_job("unit", source), ci_job("fixture", source)]
+
+
+def git_at(directory):
+    def git(*arguments):
+        return subprocess.run(
+            ["git", "-c", "user.email=test@example.invalid", "-c", "user.name=Test",
+             "-c", "commit.gpgsign=false", *arguments],
+            cwd=directory, text=True, capture_output=True, check=True,
+        ).stdout.strip()
+
+    git("init", "--quiet", "--template=", "--initial-branch=main")
+    return git
+
+
+def git_commit(git, files, subject):
+    root = Path(git("rev-parse", "--show-toplevel"))
+    for name, content in files.items():
+        path = root / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
+    git("add", "-A")
+    git("commit", "-m", subject)
+    return git("rev-parse", "HEAD")
+
+
 class GateTests(unittest.TestCase):
-    def qualify(self, *runs, same=lambda sha: sha == "a" * 40):
-        return release.qualifying_run(list(runs), same)
+    def qualify(self, *runs, jobs=None, same=lambda source, _: source == SHA):
+        by_run = {} if jobs is None else jobs
+        return release.qualifying_run(runs, lambda run_id: by_run.get(run_id, ci_pair()), same)
 
     def test_newest_run_of_the_same_sources_decides(self):
-        self.assertEqual(self.qualify(ci_run(1), ci_run(3), ci_run(2, conclusion="failure"))["id"], 3)
-        with self.assertRaisesRegex(release.ReleaseError, "run 2 .*did not pass"):
-            self.qualify(ci_run(1), ci_run(2, conclusion="failure"))
+        failed = [ci_job("unit"), ci_job("fixture", conclusion="failure")]
+        run, sources = self.qualify(ci_run(1), ci_run(3, conclusion="failure"), ci_run(2), jobs={2: failed})
+        self.assertEqual((run["id"], sources), (3, {"unit": SHA, "fixture": SHA}))
+        with self.assertRaisesRegex(release.ReleaseError, "run 2 .*fixture did not pass"):
+            self.qualify(ci_run(1), ci_run(2), jobs={2: failed})
 
-    def test_runs_of_other_sources_do_not_count(self):
-        self.assertEqual(self.qualify(ci_run(1), ci_run(2, head_sha="b" * 40, conclusion="failure"))["id"], 1)
+    def test_older_event_validating_later_takes_precedence_over_a_newer_green_run(self):
+        later = "2026-12-15T00:00:09Z"
+        failed_later = [*ci_pair(), ci_job("unit", OTHER_SHA, run_attempt=2, conclusion="failure", completed_at=later)]
+        with self.assertRaisesRegex(release.ReleaseError, f"run 1 at {OTHER_SHA}: unit did not pass"):
+            self.qualify(ci_run(1, updated_at=later), ci_run(2, event="workflow_dispatch"),
+                         jobs={1: failed_later}, same=lambda *_: True)
+
+    def test_a_late_workflow_update_is_not_a_late_ios_verdict(self):
+        failed = [ci_job("unit", conclusion="failure", completed_at="2026-12-15T00:00:03Z"), ci_job("fixture")]
+        with self.assertRaisesRegex(release.ReleaseError, "run 3 .*unit did not pass"):
+            self.qualify(ci_run(3), ci_run(4), jobs={3: failed})
+
+    def test_older_completed_workflows_do_not_need_more_job_api_calls(self):
+        scanned = mock.Mock(return_value=[
+            ci_job("unit", completed_at="2026-12-15T00:00:03Z"), ci_job("fixture"),
+        ])
+        run, _ = release.qualifying_run([ci_run(1), ci_run(2), ci_run(3)], scanned, lambda *_: True)
+        self.assertEqual(run["id"], 3)
+        scanned.assert_called_once_with(3)
+
+    def test_newest_observed_failure_is_not_hidden_by_a_cancellation(self):
+        failed = [ci_job("unit", conclusion="failure"), ci_job("fixture", conclusion="cancelled")]
+        with self.assertRaisesRegex(release.ReleaseError, "run 2 .*unit did not pass"):
+            self.qualify(ci_run(1), ci_run(2, conclusion="cancelled"), jobs={2: failed})
+
+    def test_partial_reruns_preserve_the_other_job_and_a_cancellation_does_not_erase_failure(self):
+        first = [ci_job("unit"), ci_job("fixture", conclusion="failure")]
+        with self.assertRaisesRegex(release.ReleaseError, "fixture did not pass"):
+            self.qualify(ci_run(1), jobs={1: [*first, ci_job("fixture", run_attempt=2, conclusion="cancelled")]})
+        run, sources = self.qualify(ci_run(1), jobs={1: [ci_job("fixture", run_attempt=2), *first]})
+        self.assertEqual((run["id"], sources), (1, {"unit": SHA, "fixture": SHA}))
+
+    def test_a_partial_rerun_reuses_a_passing_job_at_an_equivalent_sha(self):
+        first = [ci_job("unit"), ci_job("fixture", conclusion="failure")]
+        second = ci_job("fixture", OTHER_SHA, run_attempt=2)
+        run, sources = self.qualify(ci_run(1), jobs={1: [second, *first]}, same=lambda *_: True)
+        self.assertEqual((run["id"], sources), (1, {"unit": SHA, "fixture": OTHER_SHA}))
+        with self.assertRaisesRegex(release.ReleaseError, "fixture did not pass"):
+            self.qualify(ci_run(1), jobs={1: [*first, second]})
+        with self.assertRaisesRegex(release.ReleaseError, "fixture did not pass"):
+            self.qualify(ci_run(1), jobs={1: [*first, second | {"conclusion": "cancelled"}]}, same=lambda *_: True)
+        with self.assertRaisesRegex(release.ReleaseError, f"{OTHER_SHA}: fixture has not finished"):
+            self.qualify(ci_run(1), jobs={1: [*first, second | {"status": "in_progress", "conclusion": None}]},
+                         same=lambda *_: True)
+
+    def test_other_sources_do_not_count_and_the_trigger_sha_is_not_the_tested_source(self):
+        mismatched = [ci_job("unit", OTHER_SHA, conclusion="failure"), ci_job("fixture", OTHER_SHA)]
+        run, sources = self.qualify(ci_run(1, head_sha=OTHER_SHA), ci_run(2), jobs={2: mismatched})
+        self.assertEqual((run["id"], sources), (1, {"unit": SHA, "fixture": SHA}))
         with self.assertRaisesRegex(release.ReleaseError, "no iOS CI run"):
-            self.qualify(ci_run(1, head_sha="b" * 40))
+            self.qualify(ci_run(2, head_sha=SHA), jobs={2: mismatched})
 
-    def test_only_main_pushes_of_the_ios_workflow_count(self):
-        for change in ({"event": "pull_request"}, {"head_branch": "x"}, {"path": ".github/workflows/ci.yml"}):
+    def test_green_workflow_without_two_genuine_jobs_does_not_qualify(self):
+        for jobs in (
+            [],
+            [ci_job("unit")],
+            [ci_job("unit"), ci_job("fixture", OTHER_SHA)],
+            [ci_job("unit"), ci_job("fixture", SHA[:7])],
+            [ci_job("unit", name="ios"), ci_job("fixture", name="fixture tests (simulator)")],
+            [ci_job("unit"), ci_job("fixture", name=f"other / fixture tests (simulator) — {SHA}")],
+            [ci_job("unit"), ci_job("fixture", name=f"ios / Validate ios at {OTHER_SHA} / fixture tests (simulator) — {SHA}")],
+            [ci_job("unit", conclusion="skipped"), ci_job("fixture", conclusion="skipped")],
+        ):
+            with self.subTest(jobs=jobs), self.assertRaisesRegex(release.ReleaseError, "no iOS CI|no result for both"):
+                self.qualify(ci_run(1), jobs={1: jobs})
+        with self.assertRaisesRegex(release.ReleaseError, "no result for both"):
+            self.qualify(ci_run(1), ci_run(2, event="workflow_dispatch"),
+                         jobs={1: [ci_job("unit")], 2: [ci_job("fixture")]})
+
+    def test_only_main_pushes_and_dispatches_of_apple_main_count(self):
+        for event in ("push", "workflow_dispatch"):
+            with self.subTest(event=event):
+                self.assertEqual(self.qualify(ci_run(1, event=event))[0]["id"], 1)
+        for change in ({"event": "pull_request"}, {"event": "pull_request_target"}, {"head_branch": "x"},
+                       {"path": release.IOS_WORKFLOW},
+                       {"event": "workflow_dispatch", "head_branch": "x"},
+                       {"event": "workflow_dispatch", "path": ".github/workflows/ci.yml"}):
             with self.subTest(change), self.assertRaisesRegex(release.ReleaseError, "no iOS CI run"):
                 self.qualify(ci_run(1, **change))
 
-    def test_a_cancelled_run_is_passed_over_and_an_unfinished_one_is_not(self):
-        self.assertEqual(self.qualify(ci_run(1), ci_run(2, conclusion="cancelled"))["id"], 1)
+    def test_a_cancelled_pair_is_passed_over_and_an_unfinished_one_is_not(self):
+        cancelled = [ci_job("unit"), ci_job("fixture", conclusion="cancelled")]
+        run, _ = self.qualify(ci_run(1), ci_run(2, conclusion="cancelled"), jobs={2: cancelled})
+        self.assertEqual(run["id"], 1)
+        queued = [ci_job("unit"), ci_job("fixture", status="queued", conclusion=None)]
         with self.assertRaisesRegex(release.ReleaseError, "not finished"):
-            self.qualify(ci_run(1), ci_run(2, status="in_progress", conclusion=None))
+            self.qualify(ci_run(1), ci_run(2, status="in_progress", conclusion=None), jobs={2: queued})
+        # A run waiting on another Apple suite doesn't hold up completed iOS jobs.
+        self.assertEqual(self.qualify(ci_run(1, status="in_progress", conclusion=None))[1],
+                         {"unit": SHA, "fixture": SHA})
 
     def test_the_commit_must_be_a_full_sha(self):
         for sha in ("main", "a" * 39, "--help"):
@@ -72,22 +189,57 @@ class GateTests(unittest.TestCase):
             with remote("b" * 40), self.assertRaisesRegex(release.ReleaseError, "main is now"):
                 command("a" * 40)
 
-    def test_paths_come_from_the_push_filter(self):
-        text = 'on:\n  pull_request:\n    paths:\n      - "no"\n  push:\n    branches:\n      - main\n    paths:\n      - "ios/**"\n      - "Cargo.lock"\n\njobs:\n  a:\n    - "no"\n'
-        self.assertEqual(release.ci_paths(text), ["ios/**", "Cargo.lock"])
-        with self.assertRaises(release.ReleaseError):
-            release.ci_paths("on:\n  push:\n    branches:\n      - main\n")
+    def test_gate_reads_paginated_jobs_and_checks_each_source_and_the_trigger_recipe(self):
+        with tempfile.TemporaryDirectory() as directory:
+            git = git_at(directory)
+            tested = git_commit(git, {"ios/App.swift": "initial", release.WORKFLOW: "workflow"}, "Initial iOS app")
+            unrelated = git_commit(git, {"README.md": "unrelated"}, "Docs")
+            changed = git_commit(git, {"ios/App.swift": "new"}, "Change the app")
+            workflow_changed = git_commit(git, {release.WORKFLOW: "new workflow"}, "Change the workflow")
+            current = unrelated
+            runs = [ci_run(1, event="workflow_dispatch", head_sha=tested)]
+            jobs = {1: [ci_job("unit", tested), ci_job("fixture", tested, conclusion="failure"),
+                        ci_job("fixture", unrelated, run_attempt=2)]}
 
-    def test_a_filter_it_does_not_understand_is_refused(self):
-        for item in ('      - "!ios/x"', "      - 'ios/**'", "      - ios/**", '      - "a?"', '      - "a" # c',
-                     '    paths-ignore:', '    paths: ["ios/**"]'):
-            text = 'on:\n  push:\n    branches:\n      - main\n    paths:\n      - "ios/**"\n' + item + "\n"
-            with self.subTest(item), self.assertRaisesRegex(release.ReleaseError, "does not understand"):
-                release.ci_paths(text)
+            def api(command, **_):
+                if command[:2] == ["git", "ls-remote"]:
+                    return mock.Mock(stdout=f"{current}\trefs/heads/main\n")
+                self.assertEqual(command[:6], ["gh", "api", "--hostname", "github.com", "--paginate", "--slurp"])
+                endpoint = command[6]
+                if endpoint.endswith("/workflows/apple-main.yml/runs?branch=main&per_page=100"):
+                    return mock.Mock(stdout=json.dumps([{"workflow_runs": [run]} for run in runs]))
+                match = re.search(r"/runs/(\d+)/jobs\?filter=all&per_page=100$", endpoint)
+                self.assertIsNotNone(match)
+                return mock.Mock(stdout=json.dumps([{"jobs": [job]} for job in jobs[int(match[1])]]))
 
-    def test_the_real_ios_workflow_covers_the_app_and_this_script(self):
-        paths = release.ci_paths((ROOT / release.WORKFLOW).read_text())
-        self.assertLessEqual({"ios/**", "scripts/ios_release.py"}, set(paths))
+            with mock.patch.object(release, "ROOT", Path(directory)), mock.patch.object(release, "run", api), \
+                    mock.patch("builtins.print") as output:
+                release.gate(current)
+                output.assert_called_once_with(f"iOS CI run 1 (unit at {tested}; fixture at {unrelated}) covers {current}")
+
+                current = changed
+                jobs[1].append(ci_job("fixture", changed, run_attempt=3))
+                with self.assertRaisesRegex(release.ReleaseError, "no result for both"):
+                    release.gate(current)
+
+                current = workflow_changed
+                runs[0] = ci_run(1, head_sha=changed)
+                jobs[1] = ci_pair(current)
+                with self.assertRaisesRegex(release.ReleaseError, "no iOS CI run"):
+                    release.gate(current)
+
+                # A late push can test the new tree with the old recipe. Only the current dispatch qualifies.
+                later = "2026-12-15T00:00:09Z"
+                runs[0] |= {"updated_at": later}
+                jobs[1][1]["completed_at"] = later
+                runs.append(ci_run(2, event="workflow_dispatch", head_sha=current))
+                jobs[2] = ci_pair(current)
+                output.reset_mock()
+                release.gate(current)
+                output.assert_called_once_with(f"iOS CI run 2 (unit at {current}; fixture at {current}) covers {current}")
+                with mock.patch("scripts.apple_ci_impact.compare", return_value=mock.Mock(complete=False, suites=set())), \
+                        self.assertRaisesRegex(release.ReleaseError, "no iOS CI run"):
+                    release.gate(current)
 
 
 class VersionTests(unittest.TestCase):
@@ -766,12 +918,84 @@ class LocalTests(unittest.TestCase):
         for since in ("--output=x", "main", "HEAD~1"):
             with self.assertRaises(release.ReleaseError):
                 release.notes(since)
-        with mock.patch.object(release, "git_output", return_value="feat(ios): x\n") as git:
-            self.assertEqual(release.notes("a" * 40), "feat(ios): x")
-        self.assertIn(":(glob)ios/**", git.call_args.args)
-        self.assertIn("--", git.call_args.args)
-        with mock.patch.object(release, "git_output", return_value=""):
-            self.assertEqual(release.notes("a" * 40), "No app changes.")
+        with tempfile.TemporaryDirectory() as directory:
+            git = git_at(directory)
+            since = git_commit(git, {"ios/App.swift": "old"}, "Initial app")
+            git_commit(git, {"README.md": "new"}, "Docs")
+            git_commit(git, {"ios/App.swift": "new"}, "feat(ios): x")
+            with mock.patch.object(release, "ROOT", Path(directory)):
+                self.assertEqual(release.notes(since), "feat(ios): x")
+                self.assertEqual(release.notes(git("rev-parse", "HEAD")), "No app changes.")
+
+
+class FixtureWorkflowTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        checkout = self.root / "git"
+        checkout.mkdir()
+        self.git = git_at(checkout)
+        self.checkout = checkout
+        self.ui = "ios/PhoenixMobile/UITests"
+        self.shared = f"{self.ui}/PhoenixMobileFixtureUITests.swift"
+        self.first = f"{self.ui}/First.swift"
+        self.second = f"{self.ui}/Second.swift"
+        skip_script = "scripts/ios_capture_skips.sh"
+        self.initial = git_commit(self.git, {
+            self.shared: "// Shared fixture code\n", self.first: "func testCaptureFirst() {}\n",
+            self.second: "func testCaptureSecond() {}\n", skip_script: (ROOT / skip_script).read_text(),
+        }, "Initial fixture tests")
+        self.git("switch", "-c", "pr")
+        git_commit(self.git, {self.first: "// PR edit\nfunc testCaptureFirst() {}\n"}, "Edit first capture")
+        self.source = git_commit(self.git, {"README.md": "unrelated"}, "Unrelated PR commit")
+
+        step = IOS_WORKFLOW.split("- name: Test no-server fixture scheme\n", 1)[1].split("\n      - name:", 1)[0]
+        self.shell = textwrap.dedent(step.split("\n        run: |\n", 1)[1]).replace("${{ steps.sim.outputs.device }}", "device")
+        fake_xcodebuild = self.root / "xcodebuild"
+        fake_xcodebuild.write_text("#!/bin/bash\nprintf '%s\\n' \"$@\"\n")
+        fake_xcodebuild.chmod(0o755)
+
+    def captures_skipped(self, base, source=None):
+        result = subprocess.run(
+            ["bash", "-c", self.shell], cwd=self.checkout / "ios/PhoenixMobile", check=True, capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{self.root}:{os.environ['PATH']}", "GITHUB_WORKSPACE": str(self.checkout),
+                 "RUNNER_TEMP": str(self.root), "BASE": base, "SOURCE": source or self.source},
+        )
+        return [line.rsplit("/", 1)[-1] for line in result.stdout.splitlines() if line.startswith("-skip-testing:")]
+
+    def test_changed_fixture_file_is_selected_from_pr_merge_base_not_tip(self):
+        self.git("switch", "main")
+        base = git_commit(self.git, {self.second: "// Main edit\nfunc testCaptureSecond() {}\n"}, "Edit second capture")
+        self.git("switch", "pr")
+        self.assertEqual(self.captures_skipped(base), ["testCaptureSecond"])
+
+    def test_no_base_or_no_complete_diff_runs_every_capture(self):
+        for base in ("", OTHER_SHA, "main", "--help"):
+            with self.subTest(base=base):
+                self.assertEqual(self.captures_skipped(base), [])
+        source = git_commit(self.git, {"line\nbreak": "path with ambiguous line representation"}, "Add odd path")
+        self.assertEqual(self.captures_skipped(self.initial, source), [])
+
+    def test_moving_a_shared_input_out_of_its_old_path_runs_every_capture(self):
+        self.git("mv", self.shared, "README-fixtures.md")
+        source = git_commit(self.git, {}, "Move shared fixture file")
+        self.assertEqual(self.captures_skipped(self.initial, source), [])
+
+    def test_iOS_jobs_name_and_checkout_the_same_source(self):
+        main = (ROOT / release.WORKFLOW).read_text()
+        main_suite = (ROOT / release.MAIN_SUITE_WORKFLOW).read_text()
+        outer = re.search(r"\n  validate:\n    name: (.*)\n", main)[1].replace("${{ matrix.suite }}", "ios")
+        caller = re.search(r"\n  ios:\n    name: (.*)\n", main_suite)[1]
+        caller = caller.replace("${{ inputs.suite }}", "ios").replace("${{ needs.source.outputs.sha }}", SHA)
+        name = re.search(r"^    name: (.*)$", IOS_WORKFLOW, re.M)[1]
+        for suite in ("unit", "fixture"):
+            rendered = name.replace("${{ matrix.suite }}", suite).replace("${{ inputs.source }}", SHA)
+            match = release.IOS_JOB.fullmatch(f"{outer} / {caller} / {rendered}")
+            self.assertIsNotNone(match)
+            self.assertEqual(match.groupdict(), {"suite": suite, "source": SHA})
+        self.assertIn("ref: ${{ inputs.source }}\n", IOS_WORKFLOW)
+        self.assertIn("persist-credentials: false\n", IOS_WORKFLOW)
 
 
 class WorkflowTests(unittest.TestCase):

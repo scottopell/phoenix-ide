@@ -6,6 +6,8 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'prepare-main' || inputs.operation == 'prepare-incident-237100-arm64' || inputs.operation == 'prepare-incident-237100-linux-x86_64' || inputs.operation == 'prepare-frozen-rc8' || inputs.operation == 'prepare-frozen-rc9') && 'preparation' || 'release' }}
   cancel-in-progress: false
+  # A later Cargo.toml edit without a version change must not replace a pending version bump.
+  queue: max
 
 on:
   push:
@@ -34,9 +36,7 @@ on:
         type: string
 
 jobs:
-  # Resolve the version from Cargo.toml and, if it has not been released yet,
-  # create + push the tag at this main commit. Idempotent: an unrelated edit to
-  # Cargo.toml whose version is already tagged is a no-op.
+  # Admit a version change or explicit operation before any tag is created.
   gate:
     if: github.ref == 'refs/heads/main'
     permissions:
@@ -70,6 +70,7 @@ jobs:
         env:
           OPERATION: ${{ inputs.operation }}
           RETRY_TAG: ${{ inputs.tag }}
+          BEFORE: ${{ github.event.before }}
         run: |
           if [[ "$GITHUB_EVENT_NAME" = workflow_dispatch ]]; then
             case "$OPERATION" in
@@ -226,12 +227,14 @@ jobs:
             esac
           fi
 
-          VERSION=$(grep -m1 '^version' crates/phoenix-ide/Cargo.toml | sed 's/version = "\(.*\)"/\1/')
-          [ -n "$VERSION" ] || { echo "Could not read version from crates/phoenix-ide/Cargo.toml"; exit 1; }
-          VERSION=$(python3 scripts/release_version.py validate "$VERSION") || {
-            echo "Release version must be a supported X.Y.Z or X.Y.Z-rc.N version before a tag may be created: $VERSION"
-            exit 1
-          }
+          VERSION=$(python3 scripts/release_version.py push-version "$BEFORE" "$GITHUB_SHA") || exit 1
+          if [[ -z "$VERSION" ]]; then
+            echo "This push did not change the Phoenix package version — nothing to release."
+            echo "preparation=false" >> "$GITHUB_OUTPUT"
+            echo "release=false" >> "$GITHUB_OUTPUT"
+            echo "create_tag=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           case "$VERSION" in
             *-rc.*) CHANNEL=rc ;;
             *) CHANNEL=stable ;;
@@ -265,6 +268,7 @@ jobs:
 
       - name: Select protected macOS architecture matrix
         id: macos
+        if: steps.ver.outputs.release == 'true' || steps.ver.outputs.preparation == 'true'
         env:
           OPERATION: ${{ inputs.operation }}
           SOURCE_COMMIT: ${{ steps.ver.outputs.commit }}
