@@ -288,9 +288,12 @@ fn create_project_managed_worktree_if_missing(
 }
 
 #[cfg(test)]
-static PROJECT_ROOT_CREATION_INTERRUPTION_HOOKS: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, tokio::sync::oneshot::Sender<()>)>>,
-> = std::sync::OnceLock::new();
+type ProjectRootInterruptionHooks =
+    std::sync::Mutex<std::collections::HashMap<PathBuf, (u64, tokio::sync::oneshot::Sender<()>)>>;
+
+#[cfg(test)]
+static PROJECT_ROOT_CREATION_INTERRUPTION_HOOKS: std::sync::OnceLock<ProjectRootInterruptionHooks> =
+    std::sync::OnceLock::new();
 
 #[cfg(test)]
 static PROJECT_ROOT_CREATION_INTERRUPTION_ID: std::sync::atomic::AtomicU64 =
@@ -6308,6 +6311,10 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "Exercise interruption, takeover and cleanup as one journey"
+    )]
     async fn claimed_worker_interruption_before_owner_witness_is_not_adopted_or_removed() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {

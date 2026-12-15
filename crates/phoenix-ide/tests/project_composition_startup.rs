@@ -1,8 +1,8 @@
+use phoenix_time::{Duration, Instant};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{channel, Receiver};
-use std::time::{Duration, Instant};
 
 const STARTUP_BOUND: Duration = Duration::from_secs(90);
 const HTTP_BOUND: Duration = Duration::from_secs(5);
