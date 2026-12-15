@@ -1,3 +1,4 @@
+use phoenix_time::timer::{sleep, timeout};
 use phoenix_time::{Duration, Instant};
 use std::io::{BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
@@ -190,7 +191,7 @@ fn assert_below(path: &Path, parent: &Path) {
 }
 
 fn run_fixture_git(home: &IsolatedHome, cwd: &Path, args: &[&str]) {
-    let mut command = Command::new("git");
+    let mut command = phoenix_core::git::command();
     command
         .args([
             "-c",
@@ -211,11 +212,11 @@ fn run_fixture_git(home: &IsolatedHome, cwd: &Path, args: &[&str]) {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn().expect("spawn isolated Git fixture command");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let deadline = Instant::now() + Duration::from_secs(10);
     loop {
         match child.try_wait().expect("poll isolated Git fixture command") {
             Some(_) => break,
-            None if std::time::Instant::now() >= deadline => {
+            None if Instant::now() >= deadline => {
                 let _ = child.kill();
                 let output = child
                     .wait_with_output()
@@ -225,7 +226,7 @@ fn run_fixture_git(home: &IsolatedHome, cwd: &Path, args: &[&str]) {
                     String::from_utf8_lossy(&output.stderr)
                 );
             }
-            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+            None => phoenix_time::sleep_blocking(Duration::from_millis(20)),
         }
     }
     let output = child
@@ -319,7 +320,7 @@ async fn seed_project_jobs(home: &IsolatedHome) {
                 model: Some("gpt-5".into()),
                 effort: None,
                 workspace: ProductCreationWorkspace::default(),
-                llm_language: phoenix_core::LlmLanguage::PhoenixNative,
+                llm_language: phoenix_core::llm_language::LlmLanguage::PhoenixNative,
                 images: vec![],
             })
         })
@@ -335,18 +336,18 @@ async fn wait_for_job(
     request_id: &str,
     expected_error: &str,
 ) -> (String, String) {
-    let overall_bound = std::time::Duration::from_secs(90);
-    tokio::time::timeout(overall_bound, async {
-        let pool = sqlx::SqlitePoolOptions::new()
-            .acquire_timeout(std::time::Duration::from_secs(3))
+    let overall_bound = Duration::from_secs(90);
+    timeout(overall_bound, async {
+        let pool = sqlx::sqlite::SqlitePoolOptions::new()
+            .acquire_timeout(Duration::from_secs(3))
             .connect(&format!("sqlite://{}", home.db.display()))
             .await
             .unwrap_or_else(|error| panic!("connect to observe job {request_id}: {error}"));
-        let deadline = std::time::Instant::now() + overall_bound;
+        let deadline = Instant::now() + overall_bound;
         loop {
             server.assert_running_for_job(request_id);
-            let row: Option<(String, Option<String>)> = tokio::time::timeout(
-                std::time::Duration::from_secs(3),
+            let row: Option<(String, Option<String>)> = timeout(
+                Duration::from_secs(3),
                 sqlx::query_as(
                     "SELECT status, last_error FROM product_creation_jobs WHERE request_id = ?1",
                 )
@@ -377,10 +378,10 @@ async fn wait_for_job(
                 }
             }
             assert!(
-                std::time::Instant::now() < deadline,
+                Instant::now() < deadline,
                 "job {request_id} did not reach terminal failure containing {expected_error}"
             );
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            sleep(Duration::from_millis(100)).await;
         }
     })
     .await
