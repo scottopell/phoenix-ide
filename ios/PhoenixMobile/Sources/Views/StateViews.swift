@@ -270,6 +270,14 @@ struct StateDetailView: View {
         StateDetailBody.fallbackErrorMessage(type: type, state: state)
     }
 
+    /// Where the continuation of this conversation opens, once it has one.
+    private var followTarget: ConversationRoute? {
+        guard let successor = session.successorConversationId else { return nil }
+        return ConversationRoute(model.resolvedNavigationConversationId(
+            aggregateId: model.listStore.aggregateId(forTranscriptRowId: successor),
+            latestTranscriptRowId: successor))
+    }
+
     var body: some View {
         StateDetailBody(
             state: session.typedState,
@@ -297,12 +305,11 @@ struct StateDetailView: View {
         }
         // A conversation that continued is followed to its continuation, as the web follows
         // the product conversation.
-        .onChange(of: session.successorConversationId, initial: true) {
-            guard let successor = session.successorConversationId, let route else { return }
-            let to = ConversationRoute(model.resolvedNavigationConversationId(
-                aggregateId: model.listStore.aggregateId(forTranscriptRowId: successor),
-                latestTranscriptRowId: successor))
-            model.continuationToFollow = ContinuationFollow(from: route, to: to)
+        // Watched by where it leads, not only by the successor's id: offline it can lead
+        // back to this transcript, and is followed once it leads on.
+        .onChange(of: followTarget, initial: true) {
+            guard let followTarget, let route, followTarget != route else { return }
+            model.continuationToFollow = ContinuationFollow(from: route, to: followTarget)
         }
     }
 }
