@@ -14,6 +14,8 @@ final class ToolRendererTests: XCTestCase {
         XCTAssertEqual(ToolRenderer(toolName: "patch"), .patch)
         XCTAssertEqual(ToolRenderer(toolName: "present_svg"), .presentSvg)
         XCTAssertEqual(ToolRenderer(toolName: "read_file"), .readFile)
+        XCTAssertEqual(ToolRenderer(toolName: "browser_navigate"), .browser)
+        XCTAssertEqual(ToolRenderer(toolName: "browser_snapshot"), .browser)
         XCTAssertEqual(ToolRenderer(toolName: "search"), .search)
         XCTAssertEqual(ToolRenderer(toolName: "keyword_search"), .keywordSearch)
         XCTAssertEqual(ToolRenderer(toolName: "tool_search"), .toolSearch)
