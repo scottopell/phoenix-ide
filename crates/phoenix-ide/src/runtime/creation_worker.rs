@@ -7191,7 +7191,10 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
 
-        let cleanup_outcome = db.project_composition_cleanup_state(&cleanup).await.unwrap();
+        let cleanup_outcome = db
+            .project_composition_cleanup_state(&cleanup)
+            .await
+            .unwrap();
         let job = db.get_product_creation_job(request).await.unwrap().unwrap();
         assert!(
             !destination.exists(),
