@@ -9,6 +9,7 @@ import type { PendingUserMessage } from '../../hooks/useMessageQueue';
 import type { RenderUnit } from '../../conversation/renderUnits';
 import { findLiteralMatches, type ViewerFindMatch } from './literalMatch';
 import { formatToolInput, skillResultVisibleText } from '../toolInputDisplay';
+import { summarizeTrackingBlock, trackingTitleHintsFor, trackingVisibleFragments } from '../trackingToolSummary';
 import { buildBrowserProfileVisibleText } from '../BrowserProfileResponseView';
 import { safePrefix } from '../../utils/textBounds';
 import { bashResultLineTexts } from '../bashResultLines';
@@ -577,7 +578,8 @@ export function buildConversationSearchProjection(
           );
         }
         break;
-      case 'tool_only_agent_turn_group':
+      case 'tool_only_agent_turn_group': {
+        const trackingHints = trackingTitleHintsFor(unit.members.map((member) => ({ message: member.agent, results: member.toolResultsByUseId })));
         for (const member of unit.members) {
           for (const source of agentTurnSources(
             member.agent,
@@ -585,6 +587,7 @@ export function buildConversationSearchProjection(
             density,
             member.key === options.latestAgentKey,
                         options.liveBashProgress ?? {},
+            trackingHints,
           )) {
             addConversationSource(
               sources,
@@ -599,6 +602,7 @@ export function buildConversationSearchProjection(
           }
         }
         break;
+      }
       case 'streaming_agent':
         addConversationSource(sources, unitIndex, unit.kind, unit.key, 'streaming-agent', visibleStreamingText(options.streamingBuffer));
         break;
@@ -1462,6 +1466,7 @@ function agentTurnSources(
   density: 'full' | 'compact',
   isLatestAgentMessage: boolean,
   liveBashProgress: Readonly<Record<string, { progress: BashToolProgress }>>,
+  trackingTitleHints?: ReadonlyMap<string, string>,
 ): Array<{ role: string; text: string; fragmentId?: string; revealTarget?: ConversationFragmentRevealTarget }> {
   const forceExpandedText = isLatestAgentMessage
     || (message.display_data as { forceExpandedText?: boolean } | null | undefined)?.forceExpandedText === true;
@@ -1481,7 +1486,12 @@ function agentTurnSources(
     }
     if (block.type === 'tool_use') {
       const toolUseId = block.id ?? '';
-      const inputText = formatToolInput(block.name || 'tool', block.input ?? {}, block.display).display;
+      const trackingSummary = block.name === 'tracking'
+        ? summarizeTrackingBlock(block, toolResultsByUseId.get(toolUseId), trackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResultsByUseId }]))
+        : null;
+      const inputText = trackingSummary
+        ? trackingSummary.line
+        : formatToolInput(block.name || 'tool', block.input ?? {}, block.display).display;
       if (inputText && block.name !== 'think') {
         const fragmentId = 'tool-use-input';
         out.push({
@@ -1492,6 +1502,17 @@ function agentTurnSources(
         });
       }
       const toolResult = toolResultsByUseId.get(toolUseId);
+      if (trackingSummary) {
+        for (const fragment of trackingVisibleFragments(trackingSummary)) {
+          out.push({
+            role: `tool-use-result-${index}:${fragment.id}`,
+            text: fragment.text,
+            fragmentId: fragment.id,
+            revealTarget: { kind: 'tool-result-terminal', toolUseId, fragmentId: fragment.id, family: 'opaque' },
+          });
+        }
+        return;
+      }
       if (block.name === 'bash') {
         const visibleText = bashVisibleSearchText(block, toolResult, liveBashProgress[toolUseId]?.progress, density);
         if (visibleText) {
