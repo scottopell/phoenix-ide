@@ -23,6 +23,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingInitialPath: String?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
+        serverManager.fetchManagedDeployment = { [weak self] origin, operation in
+            guard let self else { throw ManagedLaunchdError.deploymentUnavailable }
+            return try await self.fetchManagedDeployment(origin: origin, operation: operation)
+        }
         if case .failure(let error) = hotkey.register(action: { [weak self] in self?.showWindow() }) {
             hotkeyError = error
             NSLog("Phoenix hotkey registration failed: \(error.localizedDescription)")
@@ -55,6 +59,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func switchAttachedOriginAndReconnect(_ origin: PhoenixOrigin) {
+        guard !serverManager.managedBusy else { return }
         do {
             var draft = persistence.loadConnectionDraft().draft
             draft.mode = .attached
@@ -293,6 +298,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func isCurrentBrowserOperation(_ operation: ServerManager.ConnectionOperationToken) -> Bool {
         browserOperation == operation && serverManager.currentOperationToken == operation
+    }
+
+    private func fetchManagedDeployment(
+        origin: PhoenixOrigin,
+        operation: ServerManager.ConnectionOperationToken
+    ) async throws -> DeploymentInfo {
+        guard isCurrentBrowserOperation(operation), isPrimaryWebViewAuthenticated,
+              let webView, let pageURL = webView.url, origin.exactlyMatches(pageURL) else {
+            throw ManagedLaunchdError.deploymentUnavailable
+        }
+        let result: Any?
+        do {
+            result = try await webView.callAsyncJavaScript("""
+                const response = await fetch('/api/deployment', {
+                    credentials: 'same-origin', cache: 'no-store', redirect: 'error',
+                    signal: AbortSignal.timeout(5000)
+                });
+                if (response.status !== 200) return null;
+                return { url: response.url, json: await response.text() };
+                """, arguments: [:], in: nil, contentWorld: .defaultClient)
+        } catch {
+            throw ManagedLaunchdError.deploymentUnavailable
+        }
+        guard self.webView === webView, isCurrentBrowserOperation(operation), isPrimaryWebViewAuthenticated,
+              let pageURL = webView.url, origin.exactlyMatches(pageURL),
+              let payload = result as? [String: String], let url = payload["url"],
+              DeploymentBridgeResponseDecision.accepts(responseURL: url, expectedOrigin: origin),
+              let json = payload["json"],
+              let deployment = try? JSONDecoder().decode(DeploymentInfo.self, from: Data(json.utf8)) else {
+            throw ManagedLaunchdError.deploymentUnavailable
+        }
+        return deployment
     }
 
     private func openPendingConversation() {
