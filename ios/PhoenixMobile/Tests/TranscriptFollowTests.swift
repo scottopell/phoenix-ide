@@ -280,6 +280,27 @@ final class TranscriptFollowTests: XCTestCase {
         XCTAssertEqual(after, before, accuracy: 2, "the reply's text did not move")
     }
 
+    /// A reader far above the reply keeps what they read when it ends, though a message
+    /// that arrived during it moves above it.
+    func testAReplyThatEndsLeavesAReaderFarAboveInPlace() throws {
+        let model = Model("Start.")
+        let view = try transcript(model)
+        grow(model, 30)
+        model.startedAfter = 30
+        model.duringReply = [try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"other","sequence_id":90,"message_type":"user","content":{"text":"Sent from another device, long enough to take a line or two of the screen when it is drawn."}}"#.utf8))]
+        settle()
+        read { view.contentOffset.y = 200 }
+        settle()
+        let place = view.contentOffset.y
+        let text = model.text
+        model.finished = [try JSONDecoder().decode(Message.self, from: Data(
+            #"{"message_id":"reply","sequence_id":100,"message_type":"agent","content":[{"type":"text","text":"\#(text)"}]}"#.utf8))]
+        model.text = ""
+        settle(0.8)
+        XCTAssertEqual(view.contentOffset.y, place, accuracy: 2, "the history being read did not move")
+    }
+
     func testAReaderWhoReturnsToTheBottomIsFollowedAgain() throws {
         let model = Model("Start.")
         let view = try transcript(model)

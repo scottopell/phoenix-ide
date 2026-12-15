@@ -318,10 +318,15 @@ final class TranscriptCollectionController: UIViewController, UICollectionViewDe
     /// Where the row that now holds an ended reply goes: a row shown before keeps its top,
     /// a new one takes the streaming row's.
     private func replyEndAnchor(in shown: [TranscriptRow], reply: TranscriptRow) -> (row: TranscriptRow, below: CGFloat)? {
-        let from: TranscriptRow = shown.contains(reply) ? reply : .streaming
-        guard shown.contains(from) else { return nil }
         let view = collectionView!
         let top = view.contentOffset.y + view.adjustedContentInset.top
+        let visible = CGRect(x: 0, y: top, width: view.bounds.width, height: view.bounds.height - view.adjustedContentInset.top)
+        // A reader away from the reply keeps the row they are reading: rows below them may
+        // change order as the reply ends (a message drawn below it goes above).
+        guard shown.contains(.streaming), layout.frame(of: .streaming).intersects(visible) else {
+            return readingAnchor(in: shown)
+        }
+        let from: TranscriptRow = shown.contains(reply) ? reply : .streaming
         return (reply, layout.frame(of: from).minY - top)
     }
 
