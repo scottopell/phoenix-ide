@@ -186,9 +186,12 @@ async fn resolve_project_root_pin(
     {
         return Ok(pin);
     }
+    let pin_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Project root pin resolution rejected after fatal local authority closure".to_string()
+    })?;
     let repo = repository.to_owned();
     let identity = identity.clone();
-    let pin = tokio::task::spawn_blocking(move || {
+    let pin = run_admitted_blocking(pin_admission, move || {
         let path = Path::new(&repo);
         let _lock = RepositoryMutationLock::acquire(path).map_err(|error| error.0)?;
         if crate::db::project_root_capture::DirectoryIdentity::observe(path)
@@ -709,7 +712,10 @@ async fn realize_owned_project_composition_inner(
     if parent != expected_parent {
         return Err("Project composition plan is outside the Phoenix runtime home".into());
     }
-    let (parent, parent_identity) = tokio::task::spawn_blocking(move || {
+    let parent_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Project composition parent setup rejected after fatal local authority closure".to_string()
+    })?;
+    let (parent, parent_identity) = run_admitted_blocking(parent_admission, move || {
         let home_meta = std::fs::symlink_metadata(&runtime_home).map_err(|e| e.to_string())?;
         if !home_meta.file_type().is_dir() {
             return Err("Phoenix runtime home is not a real directory".to_string());
@@ -731,7 +737,11 @@ async fn realize_owned_project_composition_inner(
     let on_lock_contention = hooks
         .as_ref()
         .and_then(|hooks| hooks.on_lock_contention.clone());
-    let lock = tokio::task::spawn_blocking(move || {
+    let lock_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Project composition lock acquisition rejected after fatal local authority closure"
+            .to_string()
+    })?;
+    let lock = run_admitted_blocking(lock_admission, move || {
         #[cfg(test)]
         if let Some(on_lock_contention) = on_lock_contention {
             return super::project_workspace_composition::acquire_workspace_lock_with_contention_hook(
@@ -803,7 +813,11 @@ async fn realize_owned_project_composition_inner(
     } else {
         let parent_for_stage = parent.clone();
         let authority_for_stage = authority.clone();
-        let (stage_identity, lock) = tokio::task::spawn_blocking(move || {
+        let stage_admission = manager.acquire_local_authority_pass().map_err(|()| {
+            "Project composition stage preparation rejected after fatal local authority closure"
+                .to_string()
+        })?;
+        let (stage_identity, lock) = run_admitted_blocking(stage_admission, move || {
             let stage_identity = super::project_workspace_composition::prepare_stage(
                 &authority_for_stage,
                 &parent_for_stage,
@@ -832,7 +846,10 @@ async fn realize_owned_project_composition_inner(
     let after_authorization = hooks
         .as_ref()
         .and_then(|hooks| hooks.after_authorization.clone());
-    let install_result = tokio::task::spawn_blocking(move || {
+    let install_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Project composition installation rejected after fatal local authority closure".to_string()
+    })?;
+    let install_result = run_admitted_blocking(install_admission, move || {
         let result = super::project_workspace_composition::install(
             &authority,
             &parent_for_install,
@@ -1001,7 +1018,10 @@ async fn materialize_managed_product_creation_worktree(
     let job = &claimed.job;
     let (planned_path, reservation) =
         reserve_managed_product_creation_worktree(manager, claimed, repository, oid).await?;
-    let materialization_lock = tokio::task::spawn_blocking({
+    let lock_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Product worktree lock acquisition rejected after fatal local authority closure".to_string()
+    })?;
+    let materialization_lock = run_admitted_blocking(lock_admission, {
         let repository = repository.to_owned();
         move || RepositoryMutationLock::acquire(Path::new(&repository)).map_err(|error| error.0)
     })
@@ -1025,8 +1045,11 @@ async fn materialize_managed_product_creation_worktree(
     {
         return Err("product creation claim was lost before materializing worktree".to_string());
     }
+    let materialization_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Product worktree materialization rejected after fatal local authority closure".to_string()
+    })?;
     let persisted_token = Some(ownership_token.clone());
-    let (worktree, ownership_token) = tokio::task::spawn_blocking({
+    let (worktree, ownership_token) = run_admitted_blocking(materialization_admission, {
         let repository = repository.to_owned();
         let oid = oid.to_owned();
         let key = job.product_conversation_id.to_string();
@@ -1201,7 +1224,10 @@ async fn resolve_product_creation_context(
         .await?;
     let shared_checkout =
         job.intent.workspace == crate::db::ProductCreationWorkspace::UseThisCheckout;
-    let cwd = tokio::task::spawn_blocking({
+    let cwd_admission = manager.acquire_local_authority_pass().map_err(|()| {
+        "Product creation directory setup rejected after fatal local authority closure".to_string()
+    })?;
+    let cwd = run_admitted_blocking(cwd_admission, {
         let cwd = job.intent.cwd.clone();
         let home = manager.runtime_home().to_path_buf();
         move || {
@@ -1819,7 +1845,7 @@ async fn reconcile_product_creation_cleanup(
         {
             crate::db::ProjectCompositionCleanupLookup::ClaimExpired => return Ok(()),
             crate::db::ProjectCompositionCleanupLookup::NoAuthority => None,
-            crate::db::ProjectCompositionCleanupLookup::Authority(state) => Some(state),
+            crate::db::ProjectCompositionCleanupLookup::Authority(state) => Some(*state),
         };
         if let Some(composition) = composition {
             let Some(stage_identity) = composition.stage_identity.clone() else {
@@ -1835,8 +1861,11 @@ async fn reconcile_product_creation_cleanup(
                     );
                 }
                 let lock_destination = destination.clone();
-                tokio::task::spawn_blocking(move || {
-                    super::project_workspace_composition::acquire_workspace_lock(
+                let lock_admission = manager.acquire_local_authority_pass().map_err(|()| {
+                    "Project composition cleanup lock rejected after fatal local authority closure".to_string()
+                })?;
+                let lock = run_admitted_blocking(lock_admission, move || {
+                    super::project_workspace_composition::acquire_workspace_lock_for_cleanup(
                         &parent,
                         &lock_destination,
                     )
@@ -1844,7 +1873,33 @@ async fn reconcile_product_creation_cleanup(
                 .await
                 .map_err(|error| {
                     format!("Project composition cleanup lock join failed: {error}")
-                })??;
+                })?;
+                match lock {
+                    Ok(_lock) => {}
+                    Err(
+                        super::project_workspace_composition::CompositionCleanupError::Conflict(
+                            error,
+                        ),
+                    ) => {
+                        manager
+                            .db()
+                            .mark_claimed_product_creation_cleanup_ambiguous(
+                                cleanup,
+                                &format!("Project composition cleanup ownership conflict: {error}"),
+                                product_creation_now(manager),
+                            )
+                            .await
+                            .map_err(|db_error| db_error.to_string())?;
+                        return Ok(());
+                    }
+                    Err(
+                        super::project_workspace_composition::CompositionCleanupError::Retryable(
+                            error,
+                        ),
+                    ) => {
+                        return Err(format!("Project composition cleanup will retry: {error}"));
+                    }
+                }
                 manager
                     .db()
                     .mark_claimed_product_creation_cleanup_ambiguous(
@@ -1872,9 +1927,13 @@ async fn reconcile_product_creation_cleanup(
                 }
                 let db = manager.db().clone();
                 let cleanup_owned = cleanup.clone();
+                let cleanup_admission = manager.acquire_local_authority_pass().map_err(|()| {
+                    "Project composition cleanup rejected after fatal local authority closure"
+                        .to_string()
+                })?;
                 let removed =
-                    tokio::task::spawn_blocking(move || {
-                        let lock = super::project_workspace_composition::acquire_workspace_lock(
+                    run_admitted_blocking(cleanup_admission, move || {
+                        let lock = super::project_workspace_composition::acquire_workspace_lock_for_cleanup(
                             &parent,
                             &destination,
                         )?;
@@ -1883,25 +1942,18 @@ async fn reconcile_product_creation_cleanup(
                             .block_on(db.project_composition_cleanup_state(&cleanup_owned))
                             .map_err(|error| error.to_string())?
                         {
-                            crate::db::ProjectCompositionCleanupLookup::Authority(state) => state,
+                            crate::db::ProjectCompositionCleanupLookup::Authority(state) => *state,
                             crate::db::ProjectCompositionCleanupLookup::ClaimExpired => {
-                                return Err("Project cleanup claim expired before deletion intent"
-                                    .to_string());
+                                return Err("Project cleanup claim expired before deletion intent".into());
                             }
                             crate::db::ProjectCompositionCleanupLookup::NoAuthority => {
-                                return Err(
-                                "Project composition authority disappeared before deletion intent"
-                                    .to_string(),
-                            );
+                                return Err("Project composition authority disappeared before deletion intent".into());
                             }
                         };
                         if fresh.authority != authority
                             || fresh.stage_identity.as_ref() != Some(&identity)
                         {
-                            return Err(
-                        "Project composition cleanup authority changed while acquiring its lock"
-                            .to_string(),
-                    );
+                            return Err("Project composition cleanup authority changed while acquiring its lock".into());
                         }
                         let prior_cleanup_intent = fresh.cleanup_intent;
                         super::project_workspace_composition::validate_owned_for_cleanup(
@@ -1918,9 +1970,7 @@ async fn reconcile_product_creation_cleanup(
                             ))
                             .map_err(|error| error.to_string())?
                         {
-                            return Err(
-                                "Project cleanup claim expired before deletion intent".to_string()
-                            );
+                            return Err("Project cleanup claim expired before deletion intent".into());
                         }
                         // The prior intent is refreshed only after the filesystem lock, so a
                         // concurrent claimant cannot make this worker infer ownership from stale state.
@@ -1928,25 +1978,18 @@ async fn reconcile_product_creation_cleanup(
                             .block_on(db.project_composition_cleanup_state(&cleanup_owned))
                             .map_err(|error| error.to_string())?
                         {
-                            crate::db::ProjectCompositionCleanupLookup::Authority(state) => state,
+                            crate::db::ProjectCompositionCleanupLookup::Authority(state) => *state,
                             crate::db::ProjectCompositionCleanupLookup::ClaimExpired => {
-                                return Err("Project cleanup claim expired after deletion intent"
-                                    .to_string());
+                                return Err("Project cleanup claim expired after deletion intent".into());
                             }
                             crate::db::ProjectCompositionCleanupLookup::NoAuthority => {
-                                return Err(
-                                "Project composition authority disappeared after deletion intent"
-                                    .to_string(),
-                            );
+                                return Err("Project composition authority disappeared after deletion intent".into());
                             }
                         };
                         if current.authority != authority
                             || current.stage_identity.as_ref() != Some(&identity)
                         {
-                            return Err(
-                            "Project composition cleanup authority changed after deletion intent"
-                                .to_string(),
-                        );
+                            return Err("Project composition cleanup authority changed after deletion intent".into());
                         }
                         super::project_workspace_composition::remove_owned(
                             &authority,
@@ -1960,25 +2003,31 @@ async fn reconcile_product_creation_cleanup(
                             )
                             .map_err(|error| error.to_string())?
                         {
-                            return Err("Project cleanup claim expired after filesystem removal"
-                                .to_string());
+                            return Err("Project cleanup claim expired after filesystem removal".into());
                         }
                         drop(lock);
-                        Ok::<_, String>(())
+                        Ok::<_, super::project_workspace_composition::CompositionCleanupError>(())
                     })
                     .await
                     .map_err(|error| format!("Project composition cleanup join failed: {error}"))?;
                 if let Err(error) = removed {
-                    manager
-                        .db()
-                        .mark_claimed_product_creation_cleanup_ambiguous(
-                            cleanup,
-                            &format!("Project composition cleanup conflict or ambiguity: {error}"),
-                            product_creation_now(manager),
-                        )
-                        .await
-                        .map_err(|db_error| db_error.to_string())?;
-                    return Ok(());
+                    match error {
+                        super::project_workspace_composition::CompositionCleanupError::Conflict(error) => {
+                            manager
+                                .db()
+                                .mark_claimed_product_creation_cleanup_ambiguous(
+                                    cleanup,
+                                    &format!("Project composition cleanup ownership conflict: {error}"),
+                                    product_creation_now(manager),
+                                )
+                                .await
+                                .map_err(|db_error| db_error.to_string())?;
+                            return Ok(());
+                        }
+                        super::project_workspace_composition::CompositionCleanupError::Retryable(error) => {
+                            return Err(format!("Project composition cleanup will retry: {error}"));
+                        }
+                    }
                 }
             }
         }
@@ -5745,6 +5794,184 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    async fn deletion_reconciles_realized_project_composition_without_touching_shared_roots() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            first,
+            second,
+            claimed,
+            ..
+        } = &state;
+        let request = "worker-project-request";
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+
+        realize_owned_project_composition(manager, claimed, &workspace, &readiness)
+            .await
+            .unwrap();
+        assert!(destination.is_dir());
+        let shared_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap();
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+
+        let deletion_time = phoenix_time::utc_now();
+        assert!(db
+            .request_product_creation_deletion(request, deletion_time)
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "composition-cleanup",
+                "composition-cleanup-token",
+                deletion_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(cleanup.job.request_id, request);
+        assert!(matches!(
+            db.project_composition_cleanup_state(&cleanup).await.unwrap(),
+            crate::db::ProjectCompositionCleanupLookup::Authority(state)
+                if state.stage_identity.is_some() && !state.cleanup_intent
+        ));
+
+        reconcile_product_creation_cleanup(manager, &cleanup)
+            .await
+            .unwrap();
+
+        assert!(!destination.exists());
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity
+        );
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert!(job
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("aggregate-aware recovery"));
+        assert!(job.published_product_id.is_none());
+        assert!(job.published_conversation_id.is_none());
+        assert!(db
+            .get_product_creation_resource_reservations(request)
+            .await
+            .unwrap()
+            .iter()
+            .any(|reservation| reservation.status == "cleanup_required"));
+        assert!(first.is_dir());
+    }
+
+    #[tokio::test]
+    async fn composition_cleanup_conflict_preserves_replacement_and_marks_aggregate_ambiguous() {
+        let state = InternalProjectAcceptanceState::setup().await;
+        let InternalProjectAcceptanceState {
+            db,
+            manager,
+            second,
+            claimed,
+            ..
+        } = &state;
+        let request = "worker-project-request";
+        let workspace = db
+            .claimed_project_workspace(request, &claimed.claim)
+            .await
+            .unwrap()
+            .unwrap();
+        let readiness = observe_complete_project_readiness(manager, claimed, workspace.clone())
+            .await
+            .unwrap();
+        let plan = db
+            .load_or_create_project_workspace_plan(request, &claimed.claim, |capture, reserved| {
+                propose_project_workspace_paths_under(
+                    capture,
+                    claimed.job.product_conversation_id.as_str(),
+                    reserved,
+                    Some(manager.runtime_home()),
+                )
+                .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+            })
+            .await
+            .unwrap();
+        let destination = PathBuf::from(plan.owned_workspace_path.as_deref().unwrap());
+        realize_owned_project_composition(manager, claimed, &workspace, &readiness)
+            .await
+            .unwrap();
+        assert!(destination.is_dir());
+
+        std::fs::remove_dir_all(&destination).unwrap();
+        std::fs::create_dir(&destination).unwrap();
+        std::fs::write(destination.join("unowned"), b"keep replacement").unwrap();
+        let deletion_time = phoenix_time::utc_now();
+        assert!(db
+            .request_product_creation_deletion(request, deletion_time)
+            .await
+            .unwrap());
+        let cleanup = db
+            .claim_next_product_creation_cleanup(
+                "composition-conflict-cleanup",
+                "composition-conflict-token",
+                deletion_time,
+                chrono::Duration::minutes(5),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+
+        reconcile_product_creation_cleanup(manager, &cleanup)
+            .await
+            .unwrap();
+
+        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert_eq!(job.status, "cleanup_ambiguous");
+        assert!(job
+            .last_error
+            .as_deref()
+            .unwrap()
+            .contains("ownership conflict"));
+        assert_eq!(
+            std::fs::read(destination.join("unowned")).unwrap(),
+            b"keep replacement"
+        );
+        assert!(second.is_dir());
+        assert_eq!(
+            std::fs::read(second.join("keep")).unwrap(),
+            b"shared original"
+        );
+        assert!(job.published_product_id.is_none());
+        assert!(job.published_conversation_id.is_none());
+    }
+
+    #[tokio::test]
     #[allow(
         clippy::too_many_lines,
         reason = "one lifecycle test proves serialized recovery"
@@ -8308,6 +8535,35 @@ mod runtime_bootstrap_settlement_tests {
         phoenix_time::timer::timeout(std::time::Duration::from_secs(10), fence.wait_for_owners())
             .await
             .expect("blocking worktree owner drains after operation completes");
+        assert_eq!(fence.owner_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn blocking_composition_cleanup_retains_process_authority_after_awaiter_is_cancelled() {
+        let fence = crate::runtime::FatalLocalAuthorityFence::new();
+        let admitted = fence
+            .try_acquire()
+            .expect("admit blocking composition cleanup");
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let awaiting = tokio::spawn(run_admitted_blocking(admitted, move || {
+            started_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+        }));
+        tokio::task::spawn_blocking(move || started_rx.recv().unwrap())
+            .await
+            .unwrap();
+
+        awaiting.abort();
+        let _ = awaiting.await;
+        fence.close("test_composition_cleanup");
+        assert_eq!(fence.owners_at_first_close(), Some(1));
+        assert_eq!(fence.owner_count(), 1);
+
+        release_tx.send(()).unwrap();
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(10), fence.wait_for_owners())
+            .await
+            .expect("composition cleanup owner drains after blocking work completes");
         assert_eq!(fence.owner_count(), 0);
     }
 

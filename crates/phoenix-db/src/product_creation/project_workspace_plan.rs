@@ -66,7 +66,7 @@ pub enum ProjectCompositionCleanupLookup {
     ClaimExpired,
     /// The live cleanup lease won the transaction, but composition authority was never persisted.
     NoAuthority,
-    Authority(ProjectCompositionCleanupState),
+    Authority(Box<ProjectCompositionCleanupState>),
 }
 
 impl Database {
@@ -122,7 +122,7 @@ impl Database {
             _ => return Err(invalid("Project composition stage identity is incomplete")),
         };
         tx.commit().await?;
-        Ok(ProjectCompositionCleanupLookup::Authority(
+        Ok(ProjectCompositionCleanupLookup::Authority(Box::new(
             ProjectCompositionCleanupState {
                 authority: ProjectCompositionAuthority {
                     request_id: cleanup.job.request_id.clone(),
@@ -149,7 +149,7 @@ impl Database {
                     .unwrap_or(0)
                     != 0,
             },
-        ))
+        )))
     }
 
     pub async fn authorize_project_composition_cleanup(

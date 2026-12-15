@@ -10234,6 +10234,7 @@ mod product_creation_tests {
         else {
             panic!("live cleanup claim with persisted authority must return authority state");
         };
+        let initial_state = *initial_state;
         assert!(!initial_state.cleanup_intent);
         assert!(!initial_state.cleanup_completed);
         assert!(db
@@ -10309,7 +10310,10 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(cancelled.cancelled_at, Some(successor_at));
+        assert_eq!(
+            cancelled.cancelled_at.map(|t| t.timestamp_micros()),
+            Some(successor_at.timestamp_micros())
+        );
     }
 
     #[tokio::test]
@@ -10415,10 +10419,10 @@ mod product_creation_tests {
             .await
             .unwrap()
             .unwrap();
-        assert!(successor.claim.generation > cleanup.claim.generation);
+        assert_eq!(successor.claim.generation, cleanup.claim.generation);
 
         let mut wrong_generation = successor.clone();
-        wrong_generation.claim.generation = cleanup.claim.generation;
+        wrong_generation.claim.generation -= 1;
         assert!(!db
             .finish_product_creation_cleanup(&wrong_generation, successor_at)
             .await

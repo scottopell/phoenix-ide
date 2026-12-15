@@ -10,6 +10,51 @@ use sha2::Digest as _;
 use crate::db::project_root_capture::DirectoryIdentity;
 use crate::db::ProjectCompositionAuthority;
 
+#[derive(Debug)]
+pub(super) enum CompositionCleanupError {
+    Retryable(String),
+    Conflict(String),
+}
+
+impl CompositionCleanupError {
+    fn conflict(message: impl Into<String>) -> Self {
+        Self::Conflict(message.into())
+    }
+}
+
+impl std::fmt::Display for CompositionCleanupError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Retryable(message) | Self::Conflict(message) => formatter.write_str(message),
+        }
+    }
+}
+
+impl From<String> for CompositionCleanupError {
+    fn from(message: String) -> Self {
+        Self::Retryable(message)
+    }
+}
+
+impl From<&str> for CompositionCleanupError {
+    fn from(message: &str) -> Self {
+        Self::Retryable(message.to_owned())
+    }
+}
+
+impl From<std::io::Error> for CompositionCleanupError {
+    fn from(error: std::io::Error) -> Self {
+        #[cfg(unix)]
+        if matches!(
+            error.raw_os_error(),
+            Some(libc::ENOTDIR | libc::ELOOP | libc::EISDIR)
+        ) {
+            return Self::conflict(error.to_string());
+        }
+        Self::Retryable(error.to_string())
+    }
+}
+
 pub(super) fn parent_identity(parent: &Path) -> Result<DirectoryIdentity, String> {
     let metadata = fs::symlink_metadata(parent).map_err(|e| e.to_string())?;
     if !metadata.file_type().is_dir() {
@@ -18,7 +63,7 @@ pub(super) fn parent_identity(parent: &Path) -> Result<DirectoryIdentity, String
     DirectoryIdentity::observe(parent).map_err(|e| e.to_string())
 }
 
-fn open_parent_directory(parent: &Path) -> Result<File, String> {
+fn open_parent_directory(parent: &Path) -> std::io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -26,9 +71,9 @@ fn open_parent_directory(parent: &Path) -> Result<File, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC);
     }
-    let file = options.open(parent).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_dir() {
-        return Err("owned composition parent is not a real directory".into());
+    let file = options.open(parent)?;
+    if !file.metadata()?.is_dir() {
+        return Err(std::io::Error::from(std::io::ErrorKind::NotADirectory));
     }
     Ok(file)
 }
@@ -118,7 +163,10 @@ pub(super) fn workspace_lock_is_held(parent: &Path, destination: &Path) -> Resul
     }
 }
 
-fn open_workspace_lock_file(parent: &Path, destination: &Path) -> Result<File, String> {
+fn open_workspace_lock_file(
+    parent: &Path,
+    destination: &Path,
+) -> Result<File, CompositionCleanupError> {
     let lock_path = workspace_lock_path(parent, destination);
     let mut options = OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
@@ -127,16 +175,25 @@ fn open_workspace_lock_file(parent: &Path, destination: &Path) -> Result<File, S
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let file = options.open(&lock_path).map_err(|e| e.to_string())?;
-    if !file.metadata().map_err(|e| e.to_string())?.is_file() {
-        return Err("workspace lock is not a regular file".into());
+    let file = options.open(&lock_path)?;
+    if !file.metadata()?.is_file() {
+        return Err(CompositionCleanupError::conflict(
+            "workspace lock is not a regular file",
+        ));
     }
     Ok(file)
 }
 
 pub(super) fn acquire_workspace_lock(parent: &Path, destination: &Path) -> Result<File, String> {
+    acquire_workspace_lock_for_cleanup(parent, destination).map_err(|error| error.to_string())
+}
+
+pub(super) fn acquire_workspace_lock_for_cleanup(
+    parent: &Path,
+    destination: &Path,
+) -> Result<File, CompositionCleanupError> {
     let file = open_workspace_lock_file(parent, destination)?;
-    FileExt::lock_exclusive(&file).map_err(|error| error.to_string())?;
+    FileExt::lock_exclusive(&file)?;
     Ok(file)
 }
 
@@ -146,7 +203,7 @@ pub(super) fn acquire_workspace_lock_with_contention_hook(
     destination: &Path,
     on_contention: impl FnOnce(),
 ) -> Result<File, String> {
-    let file = open_workspace_lock_file(parent, destination)?;
+    let file = open_workspace_lock_file(parent, destination).map_err(|error| error.to_string())?;
     match file.try_lock_exclusive() {
         Ok(()) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -161,9 +218,11 @@ pub(super) fn acquire_workspace_lock_with_contention_hook(
 fn stage_path(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
-) -> Result<(PathBuf, String), String> {
+) -> Result<(PathBuf, String), CompositionCleanupError> {
     if parent_identity(parent)? != authority.parent_identity {
-        return Err("owned composition parent physical identity changed".into());
+        return Err(CompositionCleanupError::conflict(
+            "owned composition parent physical identity changed",
+        ));
     }
     let destination = PathBuf::from(&authority.workspace_path);
     if destination.parent() != Some(parent) {
@@ -206,7 +265,7 @@ pub(super) fn prepare_stage(
     authority: &ProjectCompositionAuthority,
     parent: &Path,
 ) -> Result<DirectoryIdentity, String> {
-    let (stage, leaf) = stage_path(authority, parent)?;
+    let (stage, leaf) = stage_path(authority, parent).map_err(|error| error.to_string())?;
     let destination = parent.join(leaf);
     match fs::symlink_metadata(&destination) {
         Ok(_) => {
@@ -294,7 +353,7 @@ pub(super) fn install(
     persisted_stage_identity: &DirectoryIdentity,
     authorize: impl FnOnce() -> Result<(), String>,
 ) -> Result<(), String> {
-    let (stage, leaf) = stage_path(authority, parent)?;
+    let (stage, leaf) = stage_path(authority, parent).map_err(|error| error.to_string())?;
     let destination = parent.join(&leaf);
     match fs::symlink_metadata(&destination) {
         Ok(metadata) => {
@@ -330,7 +389,7 @@ pub(super) fn install(
     verify_owned_empty_directory(&stage, authority)?;
 
     authorize()?;
-    let parent_file = open_parent_directory(parent)?;
+    let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
     if identity_of_directory(&parent_file)? != authority.parent_identity {
         return Err("owned composition parent physical identity changed".into());
     }
@@ -367,7 +426,10 @@ pub(super) fn install(
 }
 
 #[cfg(unix)]
-fn open_optional_child(parent: &File, name: &CString) -> Result<Option<File>, String> {
+fn open_optional_child(
+    parent: &File,
+    name: &CString,
+) -> Result<Option<File>, CompositionCleanupError> {
     use std::os::fd::FromRawFd;
     let fd = unsafe {
         libc::openat(
@@ -384,7 +446,7 @@ fn open_optional_child(parent: &File, name: &CString) -> Result<Option<File>, St
     if error.kind() == std::io::ErrorKind::NotFound {
         Ok(None)
     } else {
-        Err(error.to_string())
+        Err(error.into())
     }
 }
 
@@ -420,18 +482,20 @@ fn verify_owned_directory_fd(
     directory: &File,
     authority: &ProjectCompositionAuthority,
     marker_may_be_missing: bool,
-) -> Result<bool, String> {
+) -> Result<bool, CompositionCleanupError> {
     use std::os::fd::FromRawFd;
     use std::os::unix::fs::PermissionsExt;
     if directory
         .metadata()
-        .map_err(|e| e.to_string())?
+        .map_err(CompositionCleanupError::from)?
         .permissions()
         .mode()
         & 0o077
         != 0
     {
-        return Err("composition cleanup target permissions are not private".into());
+        return Err(CompositionCleanupError::conflict(
+            "composition cleanup target permissions are not private",
+        ));
     }
     let marker_name = CString::new(".phoenix-owner").expect("static marker name");
     let marker_fd = unsafe {
@@ -443,37 +507,57 @@ fn verify_owned_directory_fd(
     };
     let marker_present = if marker_fd < 0 {
         let error = std::io::Error::last_os_error();
-        if error.kind() == std::io::ErrorKind::NotFound && marker_may_be_missing {
-            false
+        if error.kind() == std::io::ErrorKind::NotFound {
+            if marker_may_be_missing {
+                false
+            } else {
+                return Err(CompositionCleanupError::conflict(
+                    "composition owner marker is missing before durable cleanup intent",
+                ));
+            }
         } else {
-            return Err(error.to_string());
+            return Err(error.into());
         }
     } else {
         // SAFETY: openat returned a newly-owned file descriptor.
         let mut marker_file = unsafe { File::from_raw_fd(marker_fd) };
-        let metadata = marker_file.metadata().map_err(|e| e.to_string())?;
+        let metadata = marker_file
+            .metadata()
+            .map_err(CompositionCleanupError::from)?;
         if !metadata.is_file() {
-            return Err("composition owner marker is not a regular file".into());
+            return Err(CompositionCleanupError::conflict(
+                "composition owner marker is not a regular file",
+            ));
         }
         if metadata.permissions().mode() & 0o077 != 0 {
-            return Err("composition owner marker permissions are not private".into());
+            return Err(CompositionCleanupError::conflict(
+                "composition owner marker permissions are not private",
+            ));
         }
         let mut actual = String::new();
-        std::io::Read::read_to_string(&mut marker_file, &mut actual).map_err(|e| e.to_string())?;
+        std::io::Read::read_to_string(&mut marker_file, &mut actual).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::InvalidData {
+                CompositionCleanupError::conflict("composition owner marker is not valid UTF-8")
+            } else {
+                error.into()
+            }
+        })?;
         if actual != marker(authority) {
-            return Err("composition owner marker does not match persisted authority".into());
+            return Err(CompositionCleanupError::conflict(
+                "composition owner marker does not match persisted authority",
+            ));
         }
         true
     };
 
     let duplicate = unsafe { libc::dup(directory.as_raw_fd()) };
     if duplicate < 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error().into());
     }
     let stream = unsafe { libc::fdopendir(duplicate) };
     if stream.is_null() {
         unsafe { libc::close(duplicate) };
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error().into());
     }
     let stream = DirectoryStream(stream);
     let mut entries = Vec::new();
@@ -484,7 +568,7 @@ fn verify_owned_directory_fd(
         if entry.is_null() {
             let error = std::io::Error::last_os_error();
             if error.raw_os_error().unwrap_or_default() != 0 {
-                return Err(error.to_string());
+                return Err(error.into());
             }
             break;
         }
@@ -496,20 +580,25 @@ fn verify_owned_directory_fd(
     let raw_stream = stream.0;
     std::mem::forget(stream);
     if unsafe { libc::closedir(raw_stream) } != 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+        return Err(std::io::Error::last_os_error().into());
     }
     if entries
         .iter()
         .any(|name| name.as_slice() != b".phoenix-owner")
         || entries.len() != usize::from(marker_present)
     {
-        return Err("composition cleanup target contains an unknown entry".into());
+        return Err(CompositionCleanupError::conflict(
+            "composition cleanup target contains an unknown entry",
+        ));
     }
     Ok(marker_present)
 }
 
 #[cfg(not(unix))]
-fn open_optional_child(_parent: &File, _name: &CString) -> Result<Option<File>, String> {
+fn open_optional_child(
+    _parent: &File,
+    _name: &CString,
+) -> Result<Option<File>, CompositionCleanupError> {
     Err("directory-relative composition cleanup is unavailable".into())
 }
 
@@ -518,8 +607,21 @@ fn verify_owned_directory_fd(
     _directory: &File,
     _authority: &ProjectCompositionAuthority,
     _marker_may_be_missing: bool,
-) -> Result<bool, String> {
+) -> Result<bool, CompositionCleanupError> {
     Err("directory-relative composition cleanup is unavailable".into())
+}
+
+fn ensure_cleanup_parent_is_directory(parent: &Path) -> Result<(), CompositionCleanupError> {
+    match fs::symlink_metadata(parent) {
+        Ok(metadata) if metadata.file_type().is_dir() => Ok(()),
+        Ok(_) => Err(CompositionCleanupError::conflict(
+            "owned composition parent is not a real directory",
+        )),
+        Err(error) if matches!(error.raw_os_error(), Some(libc::ENOTDIR | libc::ELOOP)) => {
+            Err(CompositionCleanupError::conflict(error.to_string()))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 pub(super) fn validate_owned_for_cleanup(
@@ -527,7 +629,8 @@ pub(super) fn validate_owned_for_cleanup(
     parent: &Path,
     persisted_identity: &DirectoryIdentity,
     prior_intent_committed: bool,
-) -> Result<(), String> {
+) -> Result<(), CompositionCleanupError> {
+    ensure_cleanup_parent_is_directory(parent)?;
     let (stage, leaf) = stage_path(authority, parent)?;
     let names = [
         CString::new(
@@ -541,16 +644,22 @@ pub(super) fn validate_owned_for_cleanup(
     ];
     let parent_file = open_parent_directory(parent)?;
     if identity_of_directory(&parent_file)? != authority.parent_identity {
-        return Err("owned composition parent physical identity changed".into());
+        return Err(CompositionCleanupError::conflict(
+            "owned composition parent physical identity changed",
+        ));
     }
     let mut target = None;
     for name in &names {
         if let Some(directory) = open_optional_child(&parent_file, name)? {
             if identity_of_directory(&directory)? != *persisted_identity {
-                return Err("composition cleanup target identity is not owned".into());
+                return Err(CompositionCleanupError::conflict(
+                    "composition cleanup target identity is not owned",
+                ));
             }
             if target.is_some() {
-                return Err("multiple composition cleanup targets exist".into());
+                return Err(CompositionCleanupError::conflict(
+                    "multiple composition cleanup targets exist",
+                ));
             }
             target = Some(directory);
         }
@@ -561,9 +670,9 @@ pub(super) fn validate_owned_for_cleanup(
         }
         None if prior_intent_committed => {}
         None => {
-            return Err(
-                "composition cleanup target is missing before durable cleanup intent".into(),
-            );
+            return Err(CompositionCleanupError::conflict(
+                "composition cleanup target is missing before durable cleanup intent",
+            ));
         }
     }
     Ok(())
@@ -574,7 +683,8 @@ pub(super) fn remove_owned(
     parent: &Path,
     persisted_identity: &DirectoryIdentity,
     cleanup_intent: bool,
-) -> Result<(), String> {
+) -> Result<(), CompositionCleanupError> {
+    ensure_cleanup_parent_is_directory(parent)?;
     let (stage, leaf) = stage_path(authority, parent)?;
     let stage_name = CString::new(
         stage
@@ -586,25 +696,33 @@ pub(super) fn remove_owned(
     let destination_name = CString::new(leaf).map_err(|e| e.to_string())?;
     let parent_file = open_parent_directory(parent)?;
     if identity_of_directory(&parent_file)? != authority.parent_identity {
-        return Err("owned composition parent physical identity changed".into());
+        return Err(CompositionCleanupError::conflict(
+            "owned composition parent physical identity changed",
+        ));
     }
     let mut target = None;
     for name in [&stage_name, &destination_name] {
         if let Some(directory) = open_optional_child(&parent_file, name)? {
             if identity_of_directory(&directory)? != *persisted_identity {
-                return Err("composition cleanup target identity is not owned".into());
+                return Err(CompositionCleanupError::conflict(
+                    "composition cleanup target identity is not owned",
+                ));
             }
             if target.is_some() {
-                return Err("multiple composition cleanup targets exist".into());
+                return Err(CompositionCleanupError::conflict(
+                    "multiple composition cleanup targets exist",
+                ));
             }
             target = Some((name.clone(), directory));
         }
     }
     let Some((leaf, directory)) = target else {
         return if cleanup_intent {
-            parent_file.sync_all().map_err(|e| e.to_string())
+            parent_file.sync_all().map_err(Into::into)
         } else {
-            Err("composition cleanup target is missing before durable cleanup intent".into())
+            Err(CompositionCleanupError::conflict(
+                "composition cleanup target is missing before durable cleanup intent",
+            ))
         };
     };
     let marker_present = verify_owned_directory_fd(&directory, authority, cleanup_intent)?;
@@ -615,21 +733,23 @@ pub(super) fn remove_owned(
             // SAFETY: directory is the exact opened target and marker_name is a single component.
             let removed = unsafe { libc::unlinkat(directory.as_raw_fd(), marker_name.as_ptr(), 0) };
             if removed != 0 {
-                return Err(std::io::Error::last_os_error().to_string());
+                return Err(std::io::Error::last_os_error().into());
             }
         }
         // Reopen relative to the verified parent before removing its named child.
         let named = open_optional_child(&parent_file, &leaf)?
             .ok_or("composition cleanup target disappeared before removal")?;
         if identity_of_directory(&named)? != *persisted_identity {
-            return Err("composition cleanup target was replaced before removal".into());
+            return Err(CompositionCleanupError::conflict(
+                "composition cleanup target was replaced before removal",
+            ));
         }
         verify_owned_directory_fd(&named, authority, true)?;
         // SAFETY: parent_file is the verified parent and leaf is a single path component.
         let removed =
             unsafe { libc::unlinkat(parent_file.as_raw_fd(), leaf.as_ptr(), libc::AT_REMOVEDIR) };
         if removed != 0 {
-            return Err(std::io::Error::last_os_error().to_string());
+            return Err(std::io::Error::last_os_error().into());
         }
         if open_optional_child(&parent_file, &leaf)?.is_some() {
             return Err("composition cleanup target remains after removal".into());
@@ -640,7 +760,7 @@ pub(super) fn remove_owned(
         let _ = (parent_file, directory, leaf);
         return Err("directory-relative composition cleanup is unavailable".into());
     }
-    parent_file.sync_all().map_err(|e| e.to_string())
+    parent_file.sync_all().map_err(Into::into)
 }
 
 #[cfg(test)]
@@ -692,6 +812,166 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_transient_io_failures_remain_retryable_after_intent() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        fs::remove_dir_all(&parent).unwrap();
+
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Retryable(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_classifies_symlinked_targets_and_owner_markers_as_conflicts() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        let outside = temp.path().join("outside");
+        fs::create_dir(&outside).unwrap();
+
+        fs::remove_dir_all(&stage).unwrap();
+        symlink(&outside, &stage).unwrap();
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        assert!(outside.is_dir());
+        fs::remove_file(&stage).unwrap();
+
+        fs::write(&stage, "unowned file").unwrap();
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        assert_eq!(fs::read_to_string(&stage).unwrap(), "unowned file");
+        fs::remove_file(&stage).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_rejects_symlink_owner_marker_on_matching_stage_inode() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        fs::remove_file(stage.join(".phoenix-owner")).unwrap();
+        symlink(
+            temp.path().join("external-marker"),
+            stage.join(".phoenix-owner"),
+        )
+        .unwrap();
+
+        assert_eq!(
+            identity_of_directory(&open_parent_directory(&stage).unwrap()).unwrap(),
+            identity
+        );
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        assert!(stage.is_dir());
+        assert!(!temp.path().join("external-marker").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_lock_replaced_parent_and_symlink_are_conflicts() {
+        use std::os::unix::fs::symlink;
+
+        let (temp, _) = setup();
+        let parent = temp.path().join("managed");
+        fs::remove_dir(&parent).unwrap();
+        fs::write(&parent, "replacement").unwrap();
+        assert!(matches!(
+            acquire_workspace_lock_for_cleanup(&parent, Path::new("/workspace")),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+
+        fs::remove_file(&parent).unwrap();
+        fs::create_dir(&parent).unwrap();
+        let destination = parent.join("workspace");
+        let lock_path = workspace_lock_path(&parent, &destination);
+        symlink(temp.path().join("external-lock"), &lock_path).unwrap();
+        assert!(matches!(
+            acquire_workspace_lock_for_cleanup(&parent, &destination),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+
+        fs::remove_file(&lock_path).unwrap();
+        fs::create_dir(&lock_path).unwrap();
+        assert!(matches!(
+            acquire_workspace_lock_for_cleanup(&parent, &destination),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn cleanup_classifies_changed_parent_identity_as_conflict() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        let original = temp.path().join("original-managed");
+        fs::rename(&parent, &original).unwrap();
+        fs::create_dir(&parent).unwrap();
+
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        assert!(original
+            .join(".product-workspace.stage-owner-token")
+            .is_dir());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_classifies_replaced_parent_file_and_symlink_as_conflicts() {
+        use std::os::unix::fs::symlink;
+
+        for replacement in ["file", "symlink"] {
+            let (temp, authority) = setup();
+            let parent = temp.path().join("managed");
+            let identity = prepare_stage(&authority, &parent).unwrap();
+            fs::remove_dir_all(&parent).unwrap();
+            if replacement == "file" {
+                fs::write(&parent, "replacement").unwrap();
+            } else {
+                symlink(temp.path(), &parent).unwrap();
+            }
+
+            assert!(matches!(
+                remove_owned(&authority, &parent, &identity, true),
+                Err(CompositionCleanupError::Conflict(_))
+            ));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_classifies_invalid_utf8_owner_marker_as_conflict() {
+        let (temp, authority) = setup();
+        let parent = temp.path().join("managed");
+        let identity = prepare_stage(&authority, &parent).unwrap();
+        let stage = parent.join(".product-workspace.stage-owner-token");
+        fs::write(stage.join(".phoenix-owner"), [0xff, 0xfe]).unwrap();
+
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
+        assert!(stage.is_dir());
+    }
+
+    #[test]
     fn cleanup_refuses_replaced_or_nonempty_composition_targets() {
         let (temp, authority) = setup();
         let parent = temp.path().join("managed");
@@ -700,7 +980,10 @@ mod tests {
         fs::rename(&stage, parent.join("old-stage")).unwrap();
         fs::create_dir(&stage).unwrap();
         fs::write(stage.join("keep"), "unknown").unwrap();
-        assert!(remove_owned(&authority, &parent, &identity, true).is_err());
+        assert!(matches!(
+            remove_owned(&authority, &parent, &identity, true),
+            Err(CompositionCleanupError::Conflict(_))
+        ));
         assert_eq!(fs::read_to_string(stage.join("keep")).unwrap(), "unknown");
         fs::remove_dir_all(&stage).unwrap();
         fs::rename(parent.join("old-stage"), &stage).unwrap();
