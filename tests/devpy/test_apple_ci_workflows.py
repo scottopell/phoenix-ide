@@ -1,9 +1,12 @@
+from contextlib import redirect_stdout
+import io
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -80,17 +83,119 @@ class MainContract(unittest.TestCase):
         controller = workflow("apple-main")
         plan, validate = controller.split("\n  validate:\n")
         self.assertIn('apple_ci_main.py select "$BEFORE" "$GITHUB_SHA"', plan)
+        self.assertIn('apple_ci_main.py select-suite "$SUITE"', plan)
+        self.assertIn("if: github.ref == 'refs/heads/main'", plan)
+        self.assertIn("  workflow_dispatch:", plan)
+        self.assertIn(f"options: [{', '.join(main.SUITES)}]", plan)
         self.assertNotIn("    paths:", plan)
         self.assertIn("needs: plan", validate)
         self.assertIn("if: needs.plan.outputs.suites != '[]'", validate)
         self.assertIn("suite: ${{ fromJSON(needs.plan.outputs.suites) }}", validate)
         self.assertIn("group: apple-main-${{ matrix.suite }}\n      cancel-in-progress: false", validate)
         wrapper = workflow("apple-main-suite")
-        self.assertIn("git/ref/heads/main", wrapper)
         self.assertEqual(wrapper.count("source: ${{ needs.source.outputs.sha }}"), 4)
+        self.assertEqual(wrapper.count("if: needs.source.outputs.sha != '' &&"), 4)
         self.assertIn("needs: [source, macos, bash-launch, helper, ios]", wrapper)
-        self.assertIn("if: always()", wrapper)
+        self.assertIn("if: always() && needs.source.outputs.handed_off != 'true'", wrapper)
+        self.assertIn('run: echo "number=$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"', wrapper)
+        self.assertIn("SOURCE_ATTEMPT: ${{ needs.source.outputs.attempt }}", wrapper)
         self.assertNotIn("apple-main-", workflow("ci"))
+
+    def test_only_linux_source_has_dispatch_permissions(self):
+        controller_plan, validate = workflow("apple-main").split("\n  validate:\n")
+        self.assertNotIn(": write", controller_plan)
+        self.assertIn("uses: ./.github/workflows/apple-main-suite.yml", validate)
+        self.assertIn("actions: write", validate)  # Reusable workflow permission ceiling; no runner.
+        header, wrapper = workflow("apple-main-suite").split("\n  source:\n")
+        source, other_jobs = wrapper.split("\n  macos:\n")
+        self.assertNotIn(": write", header)
+        self.assertIn("runs-on: ubuntu-latest", source)
+        self.assertIn("actions: write", source)
+        self.assertNotIn("issues: write", source)
+        self.assertIn("ref: ${{ github.sha }}", source)
+        self.assertIn("persist-credentials: false", source)
+        self.assertIn("GH_TOKEN: ${{ github.token }}", source)
+        self.assertIn('apple_ci_main.py resolve-source "$SUITE"', source)
+        mac_jobs, report = other_jobs.split("\n  report:\n")
+        self.assertEqual(mac_jobs.count("permissions:\n      contents: read"), 4)
+        self.assertNotIn(": write", mac_jobs)
+        self.assertIn("actions: read", report)
+        self.assertIn("issues: write", report)
+        self.assertNotIn("actions: write", report)
+
+    def test_dispatch_selects_only_one_known_suite(self):
+        for suite in main.SUITES:
+            with self.subTest(suite=suite), redirect_stdout(io.StringIO()) as output:
+                main.cli(["select-suite", suite])
+                self.assertEqual(json.loads(output.getvalue().removeprefix("suites=")), [suite])
+        with self.assertRaises(SystemExit):
+            main.cli(["select-suite", "all"])
+
+    def test_older_event_hands_off_when_its_suite_recipe_changed_on_main(self):
+        with tempfile.TemporaryDirectory() as directory:
+            origin = Path(directory) / "origin"
+            runner = Path(directory) / "runner"
+            origin.mkdir()
+
+            def git(cwd, *args):
+                return subprocess.run(
+                    ["git", *args], cwd=cwd, text=True, capture_output=True, check=True,
+                ).stdout.strip()
+
+            def commit(path, text):
+                file = origin / path
+                file.parent.mkdir(parents=True, exist_ok=True)
+                file.write_text(text)
+                git(origin, "add", path)
+                git(origin, "-c", "user.name=Workflow fixture", "-c", "user.email=fixture@example.invalid",
+                    "-c", "commit.gpgSign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", path)
+                return git(origin, "rev-parse", "HEAD")
+
+            git(origin, "init", "-q", "--initial-branch=main", "--object-format=sha1")
+            trigger = commit(".github/workflows/ios.yml", "older iOS recipe\n")
+            git(Path(directory), "clone", "-q", str(origin), str(runner))
+            git(runner, "checkout", "--detach", trigger)
+            with patch.object(main, "ROOT", runner), patch.object(main, "gh") as gh, \
+                    patch.object(main, "summary"), patch.dict(os.environ, {
+                        "GITHUB_SHA": trigger, "GITHUB_REPOSITORY": "owner/repo",
+                    }):
+                new_sources = commit("ios/example.swift", "new app inputs\n")
+                with redirect_stdout(io.StringIO()) as output:
+                    main.cli(["resolve-source", "ios"])
+                self.assertEqual(output.getvalue(), f"sha={new_sources}\n")
+                gh.assert_not_called()
+
+                # The newer pending run could have been replaced; only its recipe is now valid.
+                new_recipe = commit(".github/workflows/ios.yml", "newer iOS recipe\n")
+                with redirect_stdout(io.StringIO()) as output:
+                    main.cli(["resolve-source", "ios"])
+                self.assertEqual(output.getvalue(), "handed_off=true\n")
+                gh.assert_called_once_with(
+                    "workflow", "run", "apple-main.yml", "--repo", "owner/repo", "--ref", "main", "-f", "suite=ios",
+                )
+                self.assertEqual(git(runner, "rev-parse", "HEAD"), trigger)
+
+                gh.reset_mock()
+                self.assertEqual(main.resolve_source("helper", trigger, "owner/repo"), new_recipe)
+                self.assertEqual(main.resolve_source("ios", new_recipe, "owner/repo"), new_recipe)
+                gh.assert_not_called()
+
+                for path, affected in (
+                    ("macos-app.yml", {"macos-app", "native-launchd"}),
+                    ("bash-launch.yml", {"bash-launch"}),
+                    ("release-helper.yml", {"helper"}),
+                    ("apple-main.yml", set(main.SUITES)),
+                    ("apple-main-suite.yml", set(main.SUITES)),
+                ):
+                    new = commit(f".github/workflows/{path}", "recipe change\n")
+                    main.fetch_main()
+                    self.assertEqual({s for s in main.SUITES if main.recipe_changed(s, new_recipe, new)}, affected)
+                    new_recipe = new
+
+                gh.side_effect = subprocess.CalledProcessError(1, "gh")
+                with redirect_stdout(io.StringIO()) as output, self.assertRaises(subprocess.CalledProcessError):
+                    main.cli(["resolve-source", "ios"])
+                self.assertEqual(output.getvalue(), "")
 
     def test_report_does_not_confuse_launch_failure_with_capacity(self):
         prefix = f"ios / Validate ios at {'a' * 40} / "
@@ -104,7 +209,7 @@ class MainContract(unittest.TestCase):
         self.assertIn("no completed validation (cancelled)", message)
         self.assertIn("failed in Build and test unit scheme", message)
         self.assertNotIn("wrong-url", message)
-        self.assertIn("Linux job could not resolve main", main.describe("ios", "", []))
+        self.assertIn("Linux job did not select a main commit", main.describe("ios", "", []))
 
     def test_success_does_not_close_stale_failure(self):
         for still_current in (False, True):
@@ -113,11 +218,51 @@ class MainContract(unittest.TestCase):
                 "GITHUB_SHA": "a" * 40, "GITHUB_SERVER_URL": "https://github.com",
             }), patch.object(main, "api_rows", return_value=[{"number": 8, "title": main.TITLES["ios"]}]), \
                     patch.object(main, "still_current", return_value=still_current), patch.object(main, "gh") as gh:
-                main.report("ios", "b" * 40, "success")
+                main.report("ios", "b" * 40, 1, "success")
                 if still_current:
                     self.assertEqual(gh.call_args.args[:3], ("issue", "close", "8"))
                 else:
                     gh.assert_not_called()
+
+    def test_partial_rerun_cannot_close_or_reopen_a_newer_main_issue(self):
+        source = "b" * 40
+        job = {
+            "name": f"ios / Validate ios at {source} / unit tests", "conclusion": "failure",
+            "steps": [{"name": "Build and test unit scheme", "conclusion": "failure"}], "html_url": "unit-url",
+        }
+        for result, jobs, evidence in (
+            ("success", [], "GitHub reports a successful suite result"),
+            ("incomplete", [], "no validation runner outcome in this attempt"),
+            ("incomplete", [job], "failed in Build and test unit scheme"),
+        ):
+            with self.subTest(result=result, jobs=jobs), patch.dict(os.environ, {
+                "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "52", "GITHUB_RUN_ATTEMPT": "2",
+                "GITHUB_SHA": "a" * 40, "GITHUB_SERVER_URL": "https://github.com",
+            }), patch.object(main, "api_rows", return_value=jobs) as api_rows, \
+                    patch.object(main, "still_current") as still_current, patch.object(main, "gh") as gh, \
+                    patch.object(main, "summary") as summary:
+                main.report("ios", source, 1, result)
+                gh.assert_not_called()
+                still_current.assert_not_called()
+                if result == "success":
+                    api_rows.assert_not_called()
+                else:
+                    api_rows.assert_called_once_with("repos/owner/repo/actions/runs/52/attempts/2/jobs?per_page=100", "jobs")
+                text, = summary.call_args.args
+                self.assertIn(evidence, text)
+                self.assertIn(f"Selected source `{source}`", text)
+                self.assertIn("/actions/runs/52/attempts/1", text)
+                self.assertIn("/actions/runs/52/attempts/2", text)
+                self.assertIn("The main failure issue was not changed", text)
+
+    def test_failed_source_selection_is_not_a_deliberate_handoff(self):
+        with patch.dict(os.environ, {
+            "GITHUB_REPOSITORY": "owner/repo", "GITHUB_RUN_ID": "52", "GITHUB_RUN_ATTEMPT": "2",
+            "GITHUB_SHA": "a" * 40, "GITHUB_SERVER_URL": "https://github.com",
+        }), patch.object(main, "api_rows", return_value=[]), patch.object(main, "gh") as gh:
+            main.report("ios", "", 2, "incomplete")
+            self.assertEqual(gh.call_args.args[:2], ("issue", "create"))
+            self.assertIn("Validation did not start", gh.call_args.args[-1])
 
 
 if __name__ == "__main__":

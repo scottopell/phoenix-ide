@@ -94,6 +94,7 @@ _RULES = (
     ("workspace manifest or lockfile", ("macos-app", *CARGO), ("Cargo.toml", LOCKFILE)),
     ("Rust toolchain or Cargo configuration", CARGO, ("rust-toolchain.toml", ".cargo/")),
     ("native Clippy configuration", ("native-launchd",), ("clippy.toml",)),
+    ("UI assets embedded in the native server", RUST_SERVER, ("ui/dist/",)),
     ("inputs compiled into Bash test targets", ("bash-launch",), (
         "ast-grep-rules/rust-list-writes-through-list-write.yml", "specs/blocking-waits/executive.md",
         "scripts/qa/ember-event-eval/cases.json", "scripts/qa/ember-event-eval/expected.json",

@@ -64,14 +64,14 @@ This historical-source rule does not apply to the single-target incident operati
 
 ## REQ-DESKTOP-REL-005 — Checksum the exact release set
 
-THE direct-distribution release surface SHALL publish exactly the five standalone server artifacts, three browser CLI artifacts under REQ-DESKTOP-REL-011, one desktop archive, and `SHA256SUMS`,
-AND `SHA256SUMS` SHALL contain exactly one matching SHA-256 digest for each of the nine non-manifest assets.
+THE direct-distribution release surface SHALL publish exactly the five standalone server executables and Linux symbol artifacts, one macOS dSYM, three browser CLI artifacts under REQ-DESKTOP-REL-011, one desktop archive, and `SHA256SUMS`,
+AND `SHA256SUMS` SHALL contain exactly one matching SHA-256 digest for each of the ten non-manifest assets.
 
 WHEN retrying a historical tagged source without the browser CLI entrypoint,
 THE SYSTEM SHALL omit the browser CLI artifacts from that source's exact artifact contract.
 
 WHEN retrying a historical tagged source that supports Intel macOS under REQ-DESKTOP-REL-004,
-THE SYSTEM SHALL retain that source's exact contract of six standalone server artifacts, two desktop archives, and, when the source includes the browser CLI entrypoint, four browser CLI artifacts.
+THE SYSTEM SHALL retain that source's exact contract of six standalone server executables and Linux symbol artifacts, two macOS dSYMs, two desktop archives, and, when the source includes the browser CLI entrypoint, four browser CLI artifacts.
 
 ## REQ-DESKTOP-REL-006 — Keep packaging locally verifiable
 
@@ -220,7 +220,7 @@ Artifact production alone grants no deployment or compatibility authority. The e
 
 AT initial workflow admission for an ordinary version-push release or exact-tag retry, BEFORE downstream tag or publication jobs can run, THE SYSTEM SHALL identify the latest GitHub Actions run of `ci.yml` triggered by `push` on `main` whose head commit is the exact release source commit, SHALL wait up to 3600 seconds for that run to complete, AND SHALL proceed only when it completes successfully.
 
-An automatic release SHALL require a change in the Phoenix server package version between the main push event's exact `before` and source commits. Release and CI SHALL use the same version comparison; a manifest edit that leaves the package version unchanged is not a release.
+An automatic release SHALL require a change in the Phoenix server package version between the main push event's exact `before` and source commits. Release and CI SHALL use the same version comparison; a manifest edit that leaves the package version unchanged is not a release. A later workflow invocation SHALL NOT replace a release already waiting in the publication queue.
 
 For sources that include release-helper CI, the successful run SHALL also contain successful `ubuntu-latest` and `macos-15` release-helper jobs and a matching receipt from each successful upload in the selected attempt. The receipts SHALL identify the exact source, platform, tested helper, materializer, harness and test suite. A successful helper job retained in the selected attempt may supply its own receipt; a skipped or failed job cannot borrow an older receipt. A source on main before release-helper CI existed SHALL still require successful exact push CI, without requiring jobs that did not yet exist.
 

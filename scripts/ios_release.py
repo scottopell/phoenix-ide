@@ -41,7 +41,10 @@ REPOSITORY = "scottopell/phoenix-ide"
 WORKFLOW = ".github/workflows/apple-main.yml"
 IOS_WORKFLOW = ".github/workflows/ios.yml"
 MAIN_SUITE_WORKFLOW = ".github/workflows/apple-main-suite.yml"
-IOS_JOB = re.compile(r"(unit|fixture) tests \(simulator\) — ([0-9a-f]{40})")
+IOS_JOB = re.compile(
+    r"ios / Validate ios at (?P<source>[0-9a-f]{40}) / "
+    r"(?P<suite>unit|fixture) tests \(simulator\) — (?P=source)"
+)
 BUNDLE_ID = "com.scottopell.phoenix-ide"
 MINIMUM_SDK = 26
 KEY_VARIABLES = ("APP_STORE_CONNECT_KEY_ID", "APP_STORE_CONNECT_ISSUER_ID", "APP_STORE_CONNECT_API_KEY")
@@ -189,10 +192,9 @@ def ios_inputs_changed(base, head):
 
 
 def qualifying_run(runs, list_jobs, same_inputs):
-    """Use the latest actual iOS execution, not the delivery order of push events."""
-    eligible = [run for run in runs if (run.get("path"), run.get("event"), run.get("head_branch")) == (
-        WORKFLOW, "push", "main",
-    )]
+    """Use the latest actual iOS execution, not the delivery order of workflow events."""
+    eligible = [run for run in runs if run.get("path") == WORKFLOW and run.get("head_branch") == "main"
+                and run.get("event") in {"push", "workflow_dispatch"}]
     latest = None
     # An active workflow's updated_at can predate its currently running jobs.
     # Completed workflows cannot contain a job completed after updated_at.
@@ -200,54 +202,54 @@ def qualifying_run(runs, list_jobs, same_inputs):
         if candidate["status"] == "completed" and latest and candidate["updated_at"] < latest[0][0]:
             break
 
-        relevant = {}
+        desc = f"iOS CI run {candidate['id']}"
+        coverage, jobs = {}, {}
         for job in list_jobs(candidate["id"]):
-            # Reusable workflow jobs are named "<calling jobs> / <called job>".
-            _, separator, name = job["name"].rpartition(" / ")
-            if not separator or not (match := IOS_JOB.fullmatch(name)):
+            if not (match := IOS_JOB.fullmatch(job["name"])):
                 continue
-            suite, source = match.groups()
-            attempts = relevant.setdefault(source, {}).setdefault(suite, {})
+            source, suite = match.groups()
+            if source not in coverage:
+                coverage[source] = same_inputs(source, candidate["head_sha"])
+            if not coverage[source]:
+                continue
+            attempts = jobs.setdefault(suite, {})
             attempt = job["run_attempt"]
             if type(attempt) is not int or attempt <= 0 or attempt in attempts:
-                raise ReleaseError(f"iOS CI run {candidate['id']} has invalid {suite} attempts at {source}")
-            attempts[attempt] = job
+                raise ReleaseError(f"{desc} has invalid {suite} attempts at {source}")
+            attempts[attempt] = source, job
 
-        for source, jobs in relevant.items():
-            if not same_inputs(source, candidate["head_sha"]):
-                continue
-            desc = f"iOS CI run {candidate['id']} at {source}"
-            effective = {}
-            for suite, attempts in jobs.items():
-                for _, job in sorted(attempts.items(), reverse=True):
-                    if job["status"] != "completed":
-                        raise ReleaseError(f"{desc}: {suite} has not finished")
-                    if job["conclusion"] not in {"cancelled", "skipped"}:
-                        effective[suite] = job
-                        break
-            if not effective:
-                continue
-            failed = next(((suite, job["conclusion"]) for suite, job in effective.items()
-                           if job["conclusion"] != "success"), None)
-            if failed:
-                error = f"{desc}: {failed[0]} did not pass ({failed[1]})"
-            elif effective.keys() == {"unit", "fixture"}:
-                error = None
-            elif effective.keys() == jobs.keys() and candidate["conclusion"] != "cancelled":
-                error = f"{desc} has no result for both iOS jobs"
-            else:
-                continue  # Incomplete cancellation is not a new test verdict.
-            times = [job["completed_at"] for job in effective.values()]
-            if any(not isinstance(time, str) or not time for time in times):
-                raise ReleaseError(f"{desc} has an unknown completion time")
-            order = (max(times), candidate["run_number"])
-            if latest is None or order > latest[0]:
-                latest = order, error, candidate, source
+        effective = {}
+        for suite, attempts in jobs.items():
+            for _, (source, job) in sorted(attempts.items(), reverse=True):
+                if job["status"] != "completed":
+                    raise ReleaseError(f"{desc} at {source}: {suite} has not finished")
+                if job["conclusion"] not in {"cancelled", "skipped"}:
+                    effective[suite] = source, job
+                    break
+        if not effective:
+            continue
+        failed = next(((suite, source, job["conclusion"]) for suite, (source, job) in effective.items()
+                       if job["conclusion"] != "success"), None)
+        if failed:
+            suite, source, conclusion = failed
+            error = f"{desc} at {source}: {suite} did not pass ({conclusion})"
+        elif effective.keys() == {"unit", "fixture"}:
+            error = None
+        elif effective.keys() == jobs.keys() and candidate["conclusion"] != "cancelled":
+            error = f"{desc} has no result for both iOS jobs"
+        else:
+            continue  # Incomplete cancellation is not a new test verdict.
+        times = [job["completed_at"] for _, job in effective.values()]
+        if any(not isinstance(time, str) or not time for time in times):
+            raise ReleaseError(f"{desc} has an unknown completion time")
+        order = (max(times), candidate["run_number"])
+        if latest is None or order > latest[0]:
+            latest = order, error, candidate, {suite: source for suite, (source, _) in effective.items()}
     if latest:
-        _, error, run, source = latest
+        _, error, run, sources = latest
         if error:
             raise ReleaseError(error)
-        return run, source
+        return run, sources
     raise ReleaseError("no iOS CI run on main covers these sources; both Apple Main iOS jobs must pass")
 
 
@@ -293,10 +295,10 @@ def gate(sha):
         # Rerunning only failed jobs need not run both iOS jobs again.
         return api_list(f"runs/{run_id}/jobs?filter=all&per_page=100", "jobs")
 
-    query = urllib.parse.urlencode({"event": "push", "branch": "main", "per_page": 100})
+    query = urllib.parse.urlencode({"branch": "main", "per_page": 100})
     listing = api_list(f"workflows/{Path(WORKFLOW).name}/runs?{query}", "workflow_runs")
-    found, source = qualifying_run(listing, list_jobs, same_inputs)
-    print(f"iOS CI run {found['id']} at {source} covers {sha}")
+    found, sources = qualifying_run(listing, list_jobs, same_inputs)
+    print(f"iOS CI run {found['id']} (unit at {sources['unit']}; fixture at {sources['fixture']}) covers {sha}")
 
 
 # --- archive ----------------------------------------------------------------------------------

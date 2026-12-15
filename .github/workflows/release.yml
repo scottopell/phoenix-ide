@@ -6,6 +6,8 @@ permissions:
 concurrency:
   group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && (inputs.operation == 'prepare-main' || inputs.operation == 'prepare-incident-237100-arm64' || inputs.operation == 'prepare-incident-237100-linux-x86_64' || inputs.operation == 'prepare-frozen-rc8' || inputs.operation == 'prepare-frozen-rc9') && 'preparation' || 'release' }}
   cancel-in-progress: false
+  # A later Cargo.toml edit without a version change must not replace a pending version bump.
+  queue: max
 
 on:
   push:

@@ -300,6 +300,9 @@ class WorkflowBoundaryTests(unittest.TestCase):
                 self.assertEqual(result.returncode == 0, success, result.stderr)
                 self.assertEqual(output.read_text(), "qualification_ci_run=1\nqualification_ci_attempt=2\n" if success else "")
 
+    def test_later_cargo_push_cannot_replace_a_pending_version_bump(self):
+        self.assertRegex(self.workflow, r"(?m)^concurrency:\n(?:  .*\n)*  queue: max$")
+
     def test_gate_owns_qualification_before_any_mutation_job(self):
         self.assertIn("actions: read", self.gate)
         self.assertNotIn("contents: write", self.gate)

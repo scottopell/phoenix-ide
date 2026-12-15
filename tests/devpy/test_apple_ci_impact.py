@@ -84,6 +84,13 @@ class AppleImpactGitTests(unittest.TestCase):
             "tests/integration/launchd_deploy_harness.py": {"native-launchd", "macos-app"},
             "scripts/incident_stapler_controller.py": {"macos-app"},
             "scripts/check-signed-helper.cjs": {"macos-app"},
+            "scripts/test-check-signed-helper.cjs": {"macos-app"},
+            "scripts/verify-published-release.sh": {"macos-app"},
+            "scripts/test-verify-published-release.sh": {"macos-app"},
+            "scripts/sign-notarize-browser-cli.sh": {"macos-app"},
+            "crates/phoenix-ide/build.rs": {"macos-app", *RUST},
+            "crates/phoenix-ide/src/lib.rs": {"macos-app", *RUST},
+            ".github/workflows/apple-main-suite.yml": impact.ALL_SUITES,
             "ios/PhoenixMobile/project.yml": {"ios"},
             "crates/phoenix-markdown/src/lib.rs": {"ios"},
             "crates/phoenix-markdown-ffi/include/phoenix_markdown.h": {"ios"},
@@ -198,6 +205,14 @@ version = "0.13.2-rc.43"
         result = impact.compare(base, head, cwd=self.repo)
         self.assertTrue(result.complete)
         self.assertEqual({"ios", "macos-app", "helper"}, result.suites)
+
+    def test_deleting_the_embedded_ui_directory_placeholder_selects_both_rust_builds(self):
+        placeholder = self.write("ui/dist/.gitkeep", b"")
+        base = self.commit()
+        placeholder.unlink()
+        result = impact.compare(base, self.commit(), cwd=self.repo)
+        self.assertTrue(result.complete)
+        self.assertEqual(RUST, result.suites)
 
     def test_large_diff_reads_past_the_first_thousand_paths(self):
         for index in range(1100):
