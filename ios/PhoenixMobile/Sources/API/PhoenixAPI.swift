@@ -478,6 +478,11 @@ struct PhoenixAPI: Sendable {
             "api/product-conversations/creation/\(requestId)/cancel", body: [:], as: JSONValue.self)
     }
 
+    func retryProductCreationDelivery(requestId: String) async throws {
+        _ = try await post(
+            "api/product-conversations/creation/\(requestId)/retry-delivery", body: [:], as: JSONValue.self)
+    }
+
     func deleteProductCreation(requestId: String) async throws {
         var req = try request(path: "api/product-conversations/creation/\(requestId)")
         req.httpMethod = "DELETE"
