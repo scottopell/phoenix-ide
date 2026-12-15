@@ -13,6 +13,9 @@ struct ComposerInputRow: View {
     var spoken: AccessibilityFocusState<Bool>.Binding?
     /// The most lines the field grows to before it scrolls.
     var maxLines = ComposerInputRow.minimumMaxLines
+    /// Changes on each send: the field is made anew, so text the keyboard still holds
+    /// (an autocorrection, a QuickType pick) can't outlive the draft being emptied.
+    var fieldGeneration = 0
 
     /// Six lines, the least the field grows to wherever it is shown.
     static let minimumMaxLines = 6
@@ -44,6 +47,7 @@ struct ComposerInputRow: View {
         HStack(alignment: .bottom, spacing: 8) {
             attachmentControl
             TextField("Message", text: $draft, axis: .vertical)
+                .id(fieldGeneration)
                 .lineLimit(1...maxLines)
                 .padding(.horizontal, 10)
                 .padding(.vertical, 8)
@@ -102,6 +106,7 @@ struct ComposerView: View {
     @State private var attachmentLoadTask: Task<Void, Never>?
     @State private var isSubmitting = false
     @FocusState private var focused: Bool
+    @State private var fieldGeneration = 0
 
     private static let maxAttachments = ImageProcessing.maxAttachments
 
@@ -179,7 +184,8 @@ struct ComposerView: View {
                     }
                     .disabled(draft.images.count >= Self.maxAttachments || isLoadingAttachments)),
                 spoken: $spoken,
-                maxLines: maxLines)
+                maxLines: maxLines,
+                fieldGeneration: fieldGeneration)
             .focused($focused)
             .onChange(of: focusRequest.wrappedValue) { _, requested in
                 guard requested else { return }
@@ -253,12 +259,17 @@ struct ComposerView: View {
         attachmentLoadTask = nil
     }
 
+    /// The draft leaves the field here, before any wait (ios_draft.allium
+    /// `UserSendsDraft`); only its write and queueing are awaited.
     private func send() {
-        guard canSend else { return }
+        guard canSend, let localId = session.takeDraftForSend() else { return }
+        let keepsFocus = focused
+        fieldGeneration += 1
+        if keepsFocus { Task { @MainActor in focused = true } }
         isSubmitting = true
         Task {
             defer { isSubmitting = false }
-            if await session.sendDraft() { attachmentError = nil }
+            if await session.sendTaken(localId: localId) { attachmentError = nil }
         }
     }
 }
