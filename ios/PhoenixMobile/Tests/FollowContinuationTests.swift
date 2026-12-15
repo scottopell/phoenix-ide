@@ -1,4 +1,5 @@
 import Foundation
+import SwiftUI
 import XCTest
 
 @testable import PhoenixMobile
@@ -57,5 +58,13 @@ final class FollowContinuationTests: XCTestCase {
         XCTAssertNil(ComposerClosedReason(state: .idle, acceptsActions: true, successor: nil))
         XCTAssertNil(ComposerClosedReason(state: .awaitingLlm, acceptsActions: true, successor: nil))
         XCTAssertNil(ComposerClosedReason(state: .error(message: "m", kind: .network), acceptsActions: true, successor: nil))
+    }
+
+    /// Send that cannot send is drawn grey, not in the accent color it has when it can.
+    func testSendThatCannotSendReadsAsDisabled() {
+        XCTAssertEqual(ComposerInputRow.sendTint(canSend: false, isOnline: true), Color(.tertiaryLabel))
+        XCTAssertEqual(ComposerInputRow.sendTint(canSend: false, isOnline: false), Color(.tertiaryLabel))
+        XCTAssertEqual(ComposerInputRow.sendTint(canSend: true, isOnline: true), .accentColor)
+        XCTAssertEqual(ComposerInputRow.sendTint(canSend: true, isOnline: false), .orange)
     }
 }

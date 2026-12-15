@@ -26,6 +26,13 @@ struct ComposerInputRow: View {
     /// transcript: up to two fifths of it, and six lines where there is room for them, so
     /// a long message (a review, say) is read whole; never so many that the transcript
     /// is left less than `transcriptFloor`, and never fewer than one.
+    /// Send's color: grey while it cannot send, as a disabled control reads; orange for
+    /// a send that is kept until the connection is back.
+    static func sendTint(canSend: Bool, isOnline: Bool) -> Color {
+        guard canSend else { return Color(.tertiaryLabel) }
+        return isOnline ? .accentColor : .orange
+    }
+
     static func maxLines(availableHeight: CGFloat, lineHeight: CGFloat) -> Int {
         guard lineHeight > 0 else { return minimumMaxLines }
         let wanted = max(minimumMaxLines, Int(availableHeight * 0.4 / lineHeight))
@@ -56,7 +63,7 @@ struct ComposerInputRow: View {
             Button(action: onSend) {
                 Image(systemName: "arrow.up.circle.fill")
                     .font(.title2)
-                    .foregroundStyle(isOnline ? Color.accentColor : .orange)
+                    .foregroundStyle(Self.sendTint(canSend: canSend, isOnline: isOnline))
             }
             .disabled(!canSend)
             .accessibilityIdentifier("conversation.send")
