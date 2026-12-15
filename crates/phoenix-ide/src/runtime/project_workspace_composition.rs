@@ -1503,7 +1503,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn linux_link_identity_uses_no_follow_inode_and_requires_birth_time() {
-        use std::os::unix::fs::symlink;
+        use std::os::unix::fs::{symlink, MetadataExt};
 
         assert_eq!(std::mem::size_of::<LinuxStatx>(), 256);
 
@@ -1519,7 +1519,6 @@ mod tests {
         let link_metadata = fs::symlink_metadata(&link).unwrap();
         let target_metadata = fs::metadata(&target).unwrap();
 
-        use std::os::unix::fs::MetadataExt;
         assert_eq!(observed.file, link_metadata.ino().to_string());
         assert_ne!(observed.file, target_metadata.ino().to_string());
         assert!(!observed.birth.is_empty());
