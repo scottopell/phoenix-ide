@@ -350,9 +350,7 @@ pub(super) fn prepare_stage(
 ) -> Result<DirectoryIdentity, String> {
     let (stage, leaf) = stage_path(authority, parent).map_err(|error| error.to_string())?;
     let parent_file = open_parent_directory(parent).map_err(|error| error.to_string())?;
-    if identity_of_directory(&parent_file).map_err(|error| error.to_string())?
-        != authority.parent_identity
-    {
+    if identity_of_directory(&parent_file)? != authority.parent_identity {
         return Err("owned composition parent physical identity changed".into());
     }
     let stage_name = CString::new(
@@ -379,8 +377,7 @@ pub(super) fn prepare_stage(
             }
             return Err(error.to_string());
         }
-        let stage_file =
-            open_child_directory(&parent_file, &stage_name).map_err(|error| error.to_string())?;
+        let stage_file = open_child_directory(&parent_file, &stage_name)?;
         let marker_name = CString::new(".phoenix-owner").unwrap();
         let bytes = marker(authority);
         let mut owner =
@@ -393,7 +390,7 @@ pub(super) fn prepare_stage(
         parent_file.sync_all().map_err(|error| error.to_string())?;
         verify_owned_directory_fd(&stage_file, authority, false)
             .map_err(|error| error.to_string())?;
-        identity_of_directory(&stage_file).map_err(|error| error.to_string())
+        identity_of_directory(&stage_file)
     }
     #[cfg(not(unix))]
     {
@@ -438,8 +435,7 @@ pub(super) fn install(
             return Err("composition destination and stage both exist".into());
         }
         authorize()?;
-        if parent_identity(parent).map_err(|error| error.to_string())? != authority.parent_identity
-        {
+        if parent_identity(parent)? != authority.parent_identity {
             return Err("owned composition parent pathname was replaced before install".into());
         }
         return Ok(());
@@ -451,7 +447,7 @@ pub(super) fn install(
     verify_owned_directory_fd(&source_file, authority, false).map_err(|error| error.to_string())?;
 
     authorize()?;
-    if parent_identity(parent).map_err(|error| error.to_string())? != authority.parent_identity {
+    if parent_identity(parent)? != authority.parent_identity {
         return Err("owned composition parent pathname was replaced before install".into());
     }
     let source_after_authorization = open_child_directory(&parent_file, &source_name)?;
