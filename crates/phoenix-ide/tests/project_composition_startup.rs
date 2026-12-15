@@ -120,6 +120,16 @@ impl Server {
         }
     }
 
+    fn assert_running_for_job(&mut self, request_id: &str) {
+        if let Some(status) = self.child.try_wait().unwrap() {
+            self.seen.extend(self.lines.try_iter());
+            panic!(
+                "Phoenix exited while waiting for job {request_id} (status {status}): {}",
+                self.seen.join("\n")
+            );
+        }
+    }
+
     fn stop(mut self) -> Vec<String> {
         self.child.kill().unwrap();
         self.child.wait().unwrap();
@@ -177,6 +187,289 @@ fn assert_below(path: &Path, parent: &Path) {
         path.display(),
         parent.display()
     );
+}
+
+fn run_fixture_git(home: &IsolatedHome, cwd: &Path, args: &[&str]) {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "commit.gpgsign=false",
+            "-c",
+            "init.templateDir=/dev/null",
+        ])
+        .args(args)
+        .current_dir(cwd)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .env("HOME", &home.home)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let mut child = command.spawn().expect("spawn isolated Git fixture command");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        match child.try_wait().expect("poll isolated Git fixture command") {
+            Some(_) => break,
+            None if std::time::Instant::now() >= deadline => {
+                let _ = child.kill();
+                let output = child
+                    .wait_with_output()
+                    .expect("collect timed-out Git output");
+                panic!(
+                    "Git fixture command timed out: {args:?}; stderr: {}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+            None => std::thread::sleep(std::time::Duration::from_millis(20)),
+        }
+    }
+    let output = child
+        .wait_with_output()
+        .expect("collect isolated Git output");
+    assert!(
+        output.status.success(),
+        "Git fixture command {args:?} failed ({}): {}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+async fn seed_project_jobs(home: &IsolatedHome) {
+    use phoenix_db::{
+        Database, ProductCreationIntent, ProductCreationOrigin, ProductCreationWorkspace,
+        ProjectBlueprintRoot, ProjectCreationCapture, ProjectRootKind,
+    };
+
+    let db = Database::open_migrated_for_test(home.db.to_str().unwrap())
+        .await
+        .unwrap();
+    let single_root = home.temp.path().join("single-root");
+    let mixed_managed = home.temp.path().join("mixed-managed");
+    let mixed_shared = home.temp.path().join("mixed-shared");
+    std::fs::create_dir_all(&single_root).unwrap();
+    std::fs::create_dir_all(&mixed_managed).unwrap();
+    std::fs::create_dir_all(&mixed_shared).unwrap();
+    run_fixture_git(
+        home,
+        &mixed_managed,
+        &["init", "--quiet", "--initial-branch=main"],
+    );
+    run_fixture_git(
+        home,
+        &mixed_managed,
+        &["config", "user.name", "Phoenix test"],
+    );
+    run_fixture_git(
+        home,
+        &mixed_managed,
+        &["config", "user.email", "test@example.invalid"],
+    );
+    std::fs::write(mixed_managed.join("README"), "fixture\n").unwrap();
+    run_fixture_git(home, &mixed_managed, &["add", "README"]);
+    run_fixture_git(
+        home,
+        &mixed_managed,
+        &["commit", "--quiet", "-m", "fixture"],
+    );
+
+    let roots = [
+        vec![ProjectBlueprintRoot {
+            kind: ProjectRootKind::Directory,
+            location: single_root.to_str().unwrap().to_owned(),
+        }],
+        vec![
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::GitCheckout,
+                location: mixed_managed.to_str().unwrap().to_owned(),
+            },
+            ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: mixed_shared.to_str().unwrap().to_owned(),
+            },
+        ],
+    ];
+    let projects = [
+        ("startup-single", "startup-single-request"),
+        ("startup-mixed", "startup-mixed-request"),
+    ];
+    for ((project_id, request_id), project_roots) in projects.into_iter().zip(roots) {
+        db.put_project_blueprint(project_id, "Startup fixture", &project_roots)
+            .await
+            .unwrap();
+        let capture = phoenix_db::project_root_capture::RootCapture::new(
+            &project_roots
+                .iter()
+                .map(|root| std::path::PathBuf::from(&root.location))
+                .collect::<Vec<_>>(),
+        )
+        .unwrap();
+        let accepted =
+            ProjectCreationCapture::from_validated_roots(project_id.into(), &capture).unwrap();
+        db.accept_project_product_creation(request_id, &accepted, |_| {
+            Ok(ProductCreationIntent {
+                access_plan: None,
+                origin: ProductCreationOrigin::UserApi,
+                cwd: home.temp.path().to_string_lossy().into_owned(),
+                objective: "Inspect the accepted project roots".into(),
+                model: Some("gpt-5".into()),
+                effort: None,
+                workspace: ProductCreationWorkspace::default(),
+                llm_language: phoenix_core::LlmLanguage::PhoenixNative,
+                images: vec![],
+            })
+        })
+        .await
+        .unwrap();
+    }
+    db.pool().close().await;
+}
+
+async fn wait_for_job(
+    home: &IsolatedHome,
+    server: &mut Server,
+    request_id: &str,
+    expected_error: &str,
+) -> (String, String) {
+    let overall_bound = std::time::Duration::from_secs(90);
+    tokio::time::timeout(overall_bound, async {
+        let pool = sqlx::SqlitePoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_secs(3))
+            .connect(&format!("sqlite://{}", home.db.display()))
+            .await
+            .unwrap_or_else(|error| panic!("connect to observe job {request_id}: {error}"));
+        let deadline = std::time::Instant::now() + overall_bound;
+        loop {
+            server.assert_running_for_job(request_id);
+            let row: Option<(String, Option<String>)> = tokio::time::timeout(
+                std::time::Duration::from_secs(3),
+                sqlx::query_as(
+                    "SELECT status, last_error FROM product_creation_jobs WHERE request_id = ?1",
+                )
+                .bind(request_id)
+                .fetch_optional(&pool),
+            )
+            .await
+            .unwrap_or_else(|_| panic!("timed out querying durable outcome for {request_id}"))
+            .unwrap_or_else(|error| panic!("query durable outcome for {request_id}: {error}"));
+            if let Some((status, error)) = row {
+                if matches!(
+                    status.as_str(),
+                    "failed"
+                        | "cleanup_ambiguous"
+                        | "cancelled"
+                        | "deletion_pending"
+                        | "delivery_pending"
+                        | "delivery_failed"
+                        | "published"
+                ) {
+                    let error = error.unwrap_or_else(|| "<no durable error>".into());
+                    assert!(
+                        status == "failed" && error.contains(expected_error),
+                        "job {request_id} reached unexpected terminal outcome: status={status}, error={error:?}; expected failure containing {expected_error:?}"
+                    );
+                    pool.close().await;
+                    return (status, error);
+                }
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "job {request_id} did not reach terminal failure containing {expected_error}"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("overall timeout waiting for durable job outcome: {request_id}"))
+}
+
+#[tokio::test]
+async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
+    let home = IsolatedHome::new();
+    let refused_parent = home.home.join("owned-project-workspaces-v2");
+    std::fs::create_dir(&refused_parent).unwrap();
+    std::fs::write(refused_parent.join("unowned.txt"), "preserve").unwrap();
+    seed_project_jobs(&home).await;
+
+    let mut server = home.production_server();
+    server.wait_for(BOOTSTRAP_WARNING);
+    server.wait_for(LISTENING);
+    let (single_status, single_error) = wait_for_job(
+        &home,
+        &mut server,
+        "startup-single-request",
+        "publication is blocked",
+    )
+    .await;
+    assert_eq!(single_status, "failed");
+    assert!(
+        single_error.contains("publication is blocked"),
+        "{single_error}"
+    );
+    let (mixed_status, mixed_error) = wait_for_job(
+        &home,
+        &mut server,
+        "startup-mixed-request",
+        "has not been initialized at startup",
+    )
+    .await;
+    assert_eq!(mixed_status, "failed");
+    assert!(
+        mixed_error.contains("has not been initialized at startup"),
+        "{mixed_error}"
+    );
+    assert!(refused_parent.join("unowned.txt").is_file());
+    let pool = sqlx::SqlitePool::connect(&format!("sqlite://{}", home.db.display()))
+        .await
+        .unwrap();
+    let managed_roots: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_resource_reservations WHERE request_id = 'startup-mixed-request'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        managed_roots, 0,
+        "mixed-root refusal must precede managed-root reservation"
+    );
+    let single_plan_count: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM project_workspace_plans WHERE request_id = 'startup-single-request'",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        single_plan_count, 1,
+        "single-root job must persist workspace realization"
+    );
+    let published: i64 = sqlx::query_scalar(
+        "SELECT COUNT(*) FROM product_creation_jobs WHERE request_id IN ('startup-single-request', 'startup-mixed-request') AND (published_product_id IS NOT NULL OR published_conversation_id IS NOT NULL)",
+    )
+    .fetch_one(&pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        published, 0,
+        "startup exercise must not publish either project"
+    );
+    let planned_checkout: Option<String> = sqlx::query_scalar(
+        "SELECT managed_checkout_path FROM project_workspace_plan_roots WHERE request_id = 'startup-mixed-request' AND managed_checkout_path IS NOT NULL",
+    )
+    .fetch_optional(&pool)
+    .await
+    .unwrap();
+    let planned_checkout =
+        planned_checkout.expect("mixed-root plan records managed checkout target");
+    assert!(
+        !Path::new(&planned_checkout).exists(),
+        "managed checkout was materialized: {planned_checkout}"
+    );
+    pool.close().await;
+    let _ = server.stop();
 }
 
 #[tokio::test]
