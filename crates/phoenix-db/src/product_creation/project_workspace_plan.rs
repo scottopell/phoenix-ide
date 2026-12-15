@@ -131,7 +131,7 @@ impl Database {
             product_conversation_id: ProductConversationId::parse(
                 row.try_get::<String, _>("product_conversation_id")?,
             )
-            .map_err(|error| invalid(error.to_string()))?,
+            .map_err(|error| invalid(&error.to_string()))?,
             workspace_path: row.try_get("workspace_path")?,
             plan_fingerprint: row.try_get("plan_fingerprint")?,
             ownership_token: row.try_get("ownership_token")?,
@@ -141,7 +141,7 @@ impl Database {
                 birth: row.try_get("parent_birth")?,
             },
         };
-        if authority.product_conversation_id != product_conversation_id
+        if &authority.product_conversation_id != product_conversation_id
             || authority.workspace_path != workspace_path
             || authority.plan_fingerprint != fingerprint
             || authority.parent_identity != *parent_identity
