@@ -371,7 +371,7 @@ async fn wait_for_job(
                 ) {
                     let error = error.unwrap_or_else(|| "<no durable error>".into());
                     assert!(
-                        status == "failed" && error.contains(expected_error),
+                        status == "cleanup_ambiguous" && error.contains(expected_error),
                         "job {request_id} reached unexpected terminal outcome: status={status}, error={error:?}; expected failure containing {expected_error:?}"
                     );
                     pool.close().await;
@@ -408,7 +408,7 @@ async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
         "publication is blocked",
     )
     .await;
-    assert_eq!(single_status, "failed");
+    assert_eq!(single_status, "cleanup_ambiguous");
     assert!(
         single_error.contains("publication is blocked"),
         "{single_error}"
@@ -420,7 +420,7 @@ async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
         "has not been initialized at startup",
     )
     .await;
-    assert_eq!(mixed_status, "failed");
+    assert_eq!(mixed_status, "cleanup_ambiguous");
     assert!(
         mixed_error.contains("has not been initialized at startup"),
         "{mixed_error}"
