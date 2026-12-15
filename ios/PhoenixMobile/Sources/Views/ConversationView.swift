@@ -260,11 +260,7 @@ struct ConversationView: View {
                         case .follow(let selection):
                             session.followSelection(selection)
                         case .cleared(let messageID, let blockIndex):
-                            // A tap on the note field takes the selection away before the
-                            // field reports its focus, which keeps the note.
-                            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
-                                session.draft.selectionCleared(messageID: messageID, blockIndex: Int(blockIndex))
-                            }
+                            session.draft.selectionCleared(messageID: messageID, blockIndex: Int(blockIndex))
                         }
                     } : nil)
                     .environment(\.markdownAnnotationMarks, session.draft.annotationMarks)

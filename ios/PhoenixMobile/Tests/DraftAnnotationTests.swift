@@ -81,6 +81,19 @@ final class DraftAnnotationTests: XCTestCase {
         XCTAssertNotNil(draft.unfinishedNote, "kept by Add note")
     }
 
+    /// A touch on the dock keeps the note before the selection is cleared, so a note field
+    /// whose focus is reported late still finds its note.
+    func testATouchOnTheDockKeepsTheNoteWhenFocusArrivesLate() {
+        let draft = ComposerDraft(rowId: "row")
+        draft.followSelection(at: passage("Hello", from: 0))
+        draft.keepNote()  // touch-down on the dock
+        draft.selectionCleared(messageID: "m-1", blockIndex: 0)  // the text view resigns
+        XCTAssertNotNil(draft.unfinishedNote, "still open for the field")
+        draft.keepNote()  // the field's focus, reported late
+        draft.editUnfinishedNote("why")
+        XCTAssertEqual(draft.unfinishedNote?.note, "why")
+    }
+
     /// A selection that goes away in another block leaves the note alone: selecting in a
     /// new block clears the old one's.
     func testClearingAnotherBlocksSelectionLeavesTheNote() {

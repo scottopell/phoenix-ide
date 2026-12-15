@@ -72,6 +72,9 @@ struct NoteDock: View {
         .padding(.top, 6)
         .padding(.bottom, 4)
         .background(.bar)
+        // A touch on the dock keeps its note: it lands before the transcript's text gives
+        // up its selection, which would otherwise close a blank note.
+        .simultaneousGesture(DragGesture(minimumDistance: 0).onChanged { _ in draft.keepNote() })
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("noteDock")
     }
