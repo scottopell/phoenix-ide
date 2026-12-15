@@ -548,10 +548,29 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         let lower = min(first.location, current.location)
         let upper = max(NSMaxRange(first), NSMaxRange(current))
         extending = true
+        let previous = selection
         inputDelegate?.selectionWillChange(self)
         selection = clamp(NSRange(location: lower, length: upper - lower), to: cellIndex(of: first.location))
         inputDelegate?.selectionDidChange(self)
         extending = false
+        reportSelection(was: previous)
+    }
+
+    /// The note dock follows the reader's selection in a cell, as it does a text block's
+    /// (REQ-IOS-025), and hears when it goes away. Not with VoiceOver.
+    private func reportSelection(was previous: NSRange) {
+        guard let notes, !UIAccessibility.isVoiceOverRunning, !cells.isEmpty, selection != previous else { return }
+        let current = selection.length > 0 ? selection : previous
+        let cell = cells[cellIndex(of: current.location)]
+        guard let blockIndex = cell.text.blockIndex else { return }
+        if selection.length > 0 {
+            let local = NSRange(location: selection.location - cell.start, length: selection.length)
+            let text = (cell.string as NSString).substring(with: local)
+            guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+            notes(.follow(MarkdownSelection(messageID: messageID, blockIndex: blockIndex, range: local, text: text)))
+        } else if previous.length > 0 {
+            notes(.cleared(messageID: messageID, blockIndex: blockIndex))
+        }
     }
 
     private func word(at point: CGPoint) -> NSRange? {
@@ -671,6 +690,7 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
         get { MarkdownTableTextRange(selection) }
         set {
             if pressWord != nil, !extending { return }
+            let previous = selection
             inputDelegate?.selectionWillChange(self)
             if let range = (newValue as? MarkdownTableTextRange)?.range, !cells.isEmpty {
                 // A handle drag keeps one end of the selection where it was, and stays in its
@@ -683,6 +703,7 @@ final class MarkdownTableCanvasView: UIView, MarkdownJumpTarget, UITextInput, UI
                 selection = NSRange(location: min(selection.location, document.length), length: 0)
             }
             inputDelegate?.selectionDidChange(self)
+            if !extending { reportSelection(was: previous) }
         }
     }
 
