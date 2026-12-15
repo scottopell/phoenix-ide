@@ -41,7 +41,7 @@ impl IsolatedHome {
             logs: root.join("phoenix.log"),
             // Let the OS assign the port; the listening log reports the bound port.
             port: 0,
-            temp: temp,
+            temp,
             home,
             data,
             state,
