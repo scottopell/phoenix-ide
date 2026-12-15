@@ -522,6 +522,9 @@ private struct CreationSection: View {
                     // The chat exists: another request would make a second one.
                     Button("Retry") { Task { await creation.retryDelivery(api) } }
                         .accessibilityIdentifier("newConversation.retryDelivery")
+                    if creation.canStopShowing {
+                        Button("Stop showing") { creation.stopShowing() }
+                    }
                 } else if creation.record != nil {
                     if creation.canEditAgain {
                         Button("Edit and try again") { creation.editAgain().map(onEdit) }
