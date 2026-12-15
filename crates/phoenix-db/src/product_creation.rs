@@ -29,6 +29,14 @@ const PRODUCT_CREATION_MAX_ATTEMPTS: i64 = 4;
 const PRODUCT_CREATION_RETRY_DELAYS_SECONDS: [i64; 3] = [2, 10, 30];
 const PRODUCT_CREATION_MAX_DELIVERY_ATTEMPTS: i64 = 4;
 
+type ProjectManagedScopeBindingRow = (
+    String,
+    String,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+);
+
 pub(crate) type ProjectManagedRetirementTargets = Vec<(i64, ProjectManagedRetirementTarget)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1874,7 +1882,7 @@ impl Database {
         product: &ProductConversationId,
         scope: &WorkScopeId,
     ) -> DbResult<ProjectManagedRetirementLookup> {
-        let binding: Option<(String, String, Option<String>, Option<String>, Option<String>)> = sqlx::query_as("SELECT b.product_conversation_id, b.request_id, p.kind, p.ordinary_lifecycle, s.lifecycle FROM project_managed_scope_bindings b LEFT JOIN product_conversations p ON p.id = b.product_conversation_id LEFT JOIN work_scopes s ON s.id = b.work_scope_id WHERE b.work_scope_id = ?1")
+        let binding: Option<ProjectManagedScopeBindingRow> = sqlx::query_as("SELECT b.product_conversation_id, b.request_id, p.kind, p.ordinary_lifecycle, s.lifecycle FROM project_managed_scope_bindings b LEFT JOIN product_conversations p ON p.id = b.product_conversation_id LEFT JOIN work_scopes s ON s.id = b.work_scope_id WHERE b.work_scope_id = ?1")
             .bind(scope.as_str()).fetch_optional(&mut **tx).await?;
         let Some((bound_product, request, kind, lifecycle, scope_lifecycle)) = binding else {
             return Ok(ProjectManagedRetirementLookup::Absent);
@@ -7095,13 +7103,13 @@ mod product_creation_tests {
         let oid = "b".repeat(40);
         let mut managed_checkouts = Vec::new();
         for (ordinal, repository, destination) in [
-            (0, "/repo", "/managed/binding-checkout-0"),
-            (2, "/repo-two", "/managed/binding-checkout-2"),
+            (0_i64, "/repo", "/managed/binding-checkout-0"),
+            (2_i64, "/repo-two", "/managed/binding-checkout-2"),
         ] {
             assert!(db
                 .observe_project_creation_root_pin(
                     "binding-request",
-                    ordinal,
+                    u32::try_from(ordinal).expect("fixture ordinal fits the observed ordinal type"),
                     &claimed.claim,
                     &oid,
                     "main",

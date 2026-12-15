@@ -9976,7 +9976,10 @@ mod product_creation_delivery_replay_tests {
             .unwrap();
         assert_eq!(delivered_job.status, "published");
         assert_eq!(
-            delivered_job.published_product_id.as_deref(),
+            delivered_job
+                .published_product_id
+                .as_ref()
+                .map(|id| id.as_str()),
             Some(published_product.as_str())
         );
         assert!(
