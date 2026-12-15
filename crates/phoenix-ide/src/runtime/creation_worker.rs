@@ -7122,6 +7122,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn deletion_reconciles_realized_project_composition_without_touching_shared_roots() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
