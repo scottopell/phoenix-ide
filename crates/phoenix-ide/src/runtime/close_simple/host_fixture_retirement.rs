@@ -396,12 +396,148 @@ fn retire_fresh_inner(
             "injected interruption after checked rename",
         ));
     }
+    drop(root);
+    finish_moved(
+        &fixture,
+        &checkout,
+        &admin,
+        &repository,
+        &w,
+        &target,
+        &gitfile,
+        &registration,
+        processes,
+        effect_possible,
+    )
+}
+
+/// Continue only a completely reobserved moved pair in the private fixture.
+pub(super) fn continue_moved(
+    plan: &ValidatedManagedPlan,
+    temp: &Path,
+    processes: &dyn OwnedProcesses,
+) -> Result<ManagedRootRetirementReceipt, RetirementFailure> {
+    let mut effect_possible = false;
+    continue_moved_inner(plan, temp, processes, &mut effect_possible).map_err(|error| {
+        RetirementFailure {
+            error,
+            effect_possible,
+        }
+    })
+}
+
+fn continue_moved_inner(
+    plan: &ValidatedManagedPlan,
+    temp: &Path,
+    processes: &dyn OwnedProcesses,
+    effect_possible: &mut bool,
+) -> io::Result<ManagedRootRetirementReceipt> {
+    let fixture = Fixture::bind(temp)?;
+    processes.stop_all().map_err(io::Error::other)?;
+    require(processes.running().is_empty(), "owned processes resumed")?;
+    plan.validate_moved_state()
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let [(target, _, _)]: [_; 1] = plan
+        .locked_targets()
+        .collect::<Vec<_>>()
+        .try_into()
+        .map_err(|_| io::Error::other("fixture requires exactly one moved root"))?;
+    let original = Path::new(&target.witness.destination);
+    let repo = Path::new(&target.witness.repository);
+    let repository = fixture.open(repo)?;
+    let worktree = super::worktree_target(target.scope.as_str(), original)
+        .map_err(|e| io::Error::other(format!("{e:?}")))?;
+    let admin_path = worktree
+        .admin_dir
+        .clone()
+        .ok_or_else(|| io::Error::other("missing admin"))?;
+    let registration_witness = target
+        .witness
+        .registration
+        .as_ref()
+        .ok_or_else(|| io::Error::other("missing registration witness"))?;
+    let w = FreshManagedRetirementWitness {
+        scope: target.scope.clone(),
+        ordinal: target.ordinal,
+        root: target.witness.clone(),
+        guard: worktree.retirement.clone(),
+        admin: admin_path,
+        admin_identity: registration_witness.identity().clone(),
+        backlink: original
+            .join(".git")
+            .to_str()
+            .ok_or_else(|| io::Error::other("non-UTF8 backlink"))?
+            .to_owned(),
+    };
+    let common = close_simple::inspect::common_dir(repo).map_err(io::Error::other)?;
+    require(
+        w.admin.parent() == Some(common.join("worktrees").as_path())
+            && !w.admin.starts_with(original)
+            && !original.starts_with(&common)
+            && !repo.starts_with(original),
+        "unexpected admin/checkout layout",
+    )?;
+    let checkout = Slot::bind(&fixture, original)?;
+    let admin = Slot::bind(&fixture, &w.admin)?;
+    let guard = w
+        .guard
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid guard"))?;
+    require(
+        w.guard.parent() == Some(checkout.path),
+        "guard not a sibling",
+    )?;
+    checkout.check_parent(&fixture)?;
+    admin.check_parent(&fixture)?;
+    absent(&checkout.parent, checkout.leaf)?;
+    let moved = checkout.open(guard, &w.root.identity)?;
+    let registration = admin.open(admin.leaf, &w.admin_identity)?;
+    let gitfile = exact_file(
+        &moved,
+        ".git",
+        format!("gitdir: {}\n", w.admin.display()).as_bytes(),
+    )?;
+    check_admin(&registration, &w)?;
+    drop(moved);
+    finish_moved(
+        &fixture,
+        &checkout,
+        &admin,
+        &repository,
+        &w,
+        &worktree,
+        &gitfile,
+        &registration,
+        processes,
+        effect_possible,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_moved(
+    fixture: &Fixture,
+    checkout: &Slot<'_>,
+    admin: &Slot<'_>,
+    repository: &File,
+    w: &FreshManagedRetirementWitness,
+    target: &close_simple::WorktreeTarget,
+    gitfile: &File,
+    registration: &File,
+    processes: &dyn OwnedProcesses,
+    effect_possible: &mut bool,
+) -> io::Result<ManagedRootRetirementReceipt> {
+    let original = Path::new(&w.root.destination);
+    let repo = Path::new(&w.root.repository);
+    let guard = w
+        .guard
+        .file_name()
+        .ok_or_else(|| io::Error::other("invalid guard"))?;
+    let gitdir_line = format!("gitdir: {}\n", w.admin.display());
     // Ordinary writer detection counts even read-only directory FDs. Don't
     // exempt our PID or suppress a positive result: keep the parent, read-only
     // gitfile and registration pinned; rebind the moved dir after the probe.
-    drop(root);
     require(
-        close_simple::recheck_moved(&[&target], &HostWriterProbe).is_empty(),
+        close_simple::recheck_moved(&[target], &HostWriterProbe).is_empty(),
         "moved checkout inspection blocked",
     )?;
     require(processes.running().is_empty(), "owned processes resumed")?;
@@ -415,6 +551,7 @@ fn retire_fresh_inner(
     same(fstat(&registration)?, named(&admin.parent, admin.leaf)?)?;
     check_admin(&registration, &w)?;
     absent(&checkout.parent, checkout.leaf)?;
+    *effect_possible = true;
     remove_tree(&checkout.parent, guard, &moved, 0)?;
     let checkout_gone = || -> io::Result<()> {
         checkout.check_parent(&fixture)?;
@@ -432,8 +569,8 @@ fn retire_fresh_inner(
     same(fstat(&repository)?, fstat(fixture.open(repo)?)?)?;
     listing(repo, original, &w.guard, 0)?;
     Ok(ManagedRootRetirementReceipt {
-        scope: w.scope,
+        scope: w.scope.clone(),
         ordinal: w.ordinal,
-        witness: w.root,
+        witness: w.root.clone(),
     })
 }

@@ -1303,6 +1303,57 @@ mod fresh_effect {
     }
 
     #[test]
+    fn moved_continuation_reuses_checked_removal_and_receipt() {
+        let case = Case::new(3);
+        {
+            let plan = case.plan().unwrap();
+            assert!(
+                fixture_retirement::interrupt_after_checked_rename(
+                    &plan,
+                    case.temp.path(),
+                    &IdleFixture::default(),
+                )
+                .unwrap_err()
+                .effect_possible
+            );
+        }
+        let plan = case.moved_plan().unwrap();
+        let receipt =
+            fixture_retirement::continue_moved(&plan, case.temp.path(), &IdleFixture::default())
+                .unwrap();
+        assert_eq!(receipt.scope, case.scope);
+        assert_eq!(receipt.ordinal, 7);
+        assert_eq!(receipt.witness, case.witness);
+        assert!(!case.checkout.exists());
+        assert!(!case.guard.exists());
+        assert!(!case.admin.exists());
+        assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn moved_continuation_revalidates_after_plan_acquisition() {
+        let case = Case::new(0);
+        {
+            let plan = case.plan().unwrap();
+            fixture_retirement::interrupt_after_checked_rename(
+                &plan,
+                case.temp.path(),
+                &IdleFixture::default(),
+            )
+            .unwrap_err();
+        }
+        let plan = case.moved_plan().unwrap();
+        let displaced = case.admin.with_file_name("displaced");
+        std::fs::rename(&case.admin, &displaced).unwrap();
+        let failure =
+            fixture_retirement::continue_moved(&plan, case.temp.path(), &IdleFixture::default())
+                .unwrap_err();
+        assert!(!failure.effect_possible);
+        assert!(case.guard.is_dir());
+        assert!(displaced.is_dir());
+    }
+
+    #[test]
     fn moved_state_rejects_relocated_admin_and_symlink_aliases() {
         let case = Case::new(0);
         {
