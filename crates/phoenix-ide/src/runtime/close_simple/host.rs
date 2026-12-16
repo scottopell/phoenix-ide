@@ -187,7 +187,10 @@ impl RuntimeManager {
             runtime: Arc::clone(self),
             handle: tokio::runtime::Handle::current(),
             scopes,
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             fixture_retirement: matches!(&admission, CloseAdmission::Fixture(_)),
+            #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+            fixture_retirement: false,
             stopped: Mutex::new(Vec::new()),
         });
         if !blockers.is_empty() {
@@ -233,11 +236,6 @@ impl RuntimeManager {
                 let (plan, receipt) = match result {
                     Ok(result) => result,
                     Err(failure) => {
-                        if !failure.effect_possible {
-                            processes
-                                .reopen_bash_admission_after_fixture_pre_effect()
-                                .await;
-                        }
                         return Err(CloseError::Storage(failure.error.to_string()));
                     }
                 };

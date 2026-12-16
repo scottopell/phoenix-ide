@@ -1243,6 +1243,28 @@ mod fresh_effect {
     }
 
     #[test]
+    fn partial_intent_record_is_unknown_and_never_overwritten() {
+        let case = Case::new(1);
+        let partial_record = case.temp.path().join(".managed-close-intent");
+        std::fs::write(&partial_record, b"partial intent").unwrap();
+        let before = std::fs::read(&partial_record).unwrap();
+
+        let failure = match fixture_retirement::retire_fresh(
+            &case.plan().unwrap(),
+            case.temp.path(),
+            &IdleFixture::default(),
+        ) {
+            Err(failure) => failure,
+            Ok(_) => panic!("existing intent record must prevent retirement"),
+        };
+
+        assert!(failure.effect_possible);
+        assert_eq!(std::fs::read(&partial_record).unwrap(), before);
+        assert!(case.checkout.exists());
+        assert!(case.admin.join("gitdir").is_file());
+    }
+
+    #[test]
     fn occupied_guard_or_dirty_checkout_never_reaches_removal() {
         let case = Case::new(1);
         let plan = case.plan().unwrap();
