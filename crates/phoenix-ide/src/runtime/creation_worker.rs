@@ -10328,25 +10328,37 @@ mod product_creation_delivery_replay_tests {
 
     #[tokio::test]
     async fn mixed_project_publication_reobserves_locked_witnesses_and_delivers() {
-        mixed_project_publication_and_close(MixedCloseCase::RefusalControl).await;
+        Box::pin(mixed_project_publication_and_close(
+            MixedCloseCase::RefusalControl,
+        ))
+        .await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn mixed_project_close_continues_after_checked_rename() {
-        mixed_project_publication_and_close(MixedCloseCase::Continue).await;
+        Box::pin(mixed_project_publication_and_close(
+            MixedCloseCase::Continue,
+        ))
+        .await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn successor_publishes_mixed_project_and_completes_close_retry() {
-        mixed_project_publication_and_close(MixedCloseCase::SuccessorContinue).await;
+        Box::pin(mixed_project_publication_and_close(
+            MixedCloseCase::SuccessorContinue,
+        ))
+        .await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[tokio::test]
     async fn mixed_project_close_refuses_same_metadata_admin_replacement() {
-        mixed_project_publication_and_close(MixedCloseCase::ReplacedAdmin).await;
+        Box::pin(mixed_project_publication_and_close(
+            MixedCloseCase::ReplacedAdmin,
+        ))
+        .await;
     }
 
     #[allow(clippy::too_many_lines)]
@@ -10484,6 +10496,15 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap();
             assert_eq!(replay, plan);
+            db.test_clear_product_creation_now();
+            assert!(db
+                .product_creation_claim_is_live(
+                    request_id,
+                    &successor.claim,
+                    phoenix_time::utc_now()
+                )
+                .await
+                .unwrap());
             Some((
                 successor,
                 destination,
