@@ -113,8 +113,16 @@ async fn named_prompt_and_tool_dispatch_follow_the_exact_head_without_a_work_sco
     )
     .await
     .unwrap();
-    let crate::db::ContinueOutcome::Created(successor) =
-        db.continue_conversation(&predecessor).await.unwrap()
+    let (crate::db::ContinueOutcome::Created(successor), _) = db
+        .continue_conversation_with_intent(
+            &predecessor,
+            crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+                phoenix_workflow::ClientTurnKey::new("fixture-opening").unwrap(),
+                "Keep the same instructions".into(),
+            ),
+        )
+        .await
+        .unwrap()
     else {
         panic!("expected a named successor");
     };

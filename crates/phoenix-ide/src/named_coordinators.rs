@@ -98,8 +98,13 @@ impl NamedCoordinators {
             phoenix_db::DbError::Serialization("default model has no access plan".to_owned())
         })?;
         for name in self.0.keys() {
-            db.provision_named_coordinator(name, &model, Default::default(), plan.as_str())
-                .await?;
+            db.provision_named_coordinator(
+                name,
+                &model,
+                crate::llm_language::LlmLanguage::default(),
+                plan.as_str(),
+            )
+            .await?;
         }
         Ok(())
     }

@@ -712,6 +712,8 @@ pub enum SteeringAdmissionError {
     FederationSteeringDuplicate,
     #[error("steering queue is full")]
     QueueFull,
+    #[error("named Coordinator message identity conflicts with prior admission")]
+    NamedCoordinatorMessageConflict,
     #[error("{0}")]
     Internal(String),
 }
@@ -8263,6 +8265,9 @@ impl RuntimeManager {
                 }
                 crate::db::DbError::FederationSteeringDuplicate => {
                     SteeringAdmissionError::FederationSteeringDuplicate
+                }
+                crate::db::DbError::MessageConflict(_) => {
+                    SteeringAdmissionError::NamedCoordinatorMessageConflict
                 }
                 crate::db::DbError::SteeringQueueFull => SteeringAdmissionError::QueueFull,
                 error => SteeringAdmissionError::Internal(format!(

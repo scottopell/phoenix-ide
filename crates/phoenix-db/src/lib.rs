@@ -8177,18 +8177,8 @@ impl Database {
             {
                 return Err(DbError::NamedCoordinatorInputRejected);
             }
+            named_coordinators::require_unused_named_chat_id_tx(tx, &entry.message_id).await?;
             crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
-            let accepted_direct: bool = sqlx::query_scalar(
-                "SELECT EXISTS (SELECT 1 FROM durable_turns
-                 WHERE conversation_id = ?1 AND client_turn_key = ?2)",
-            )
-            .bind(id)
-            .bind(&entry.message_id)
-            .fetch_one(&mut **tx)
-            .await?;
-            if accepted_direct {
-                return Err(DbError::MessageConflict(entry.message_id.clone()));
-            }
         }
 
         #[cfg(any(test, feature = "test-support"))]
@@ -9728,7 +9718,7 @@ impl Database {
 
         if let Some(named_coordinators::CoordinatorIdentity::Named { .. }) = coordinator_identity {
             named_coordinators::fence_named_coordinator_admission_tx(tx, parent_id).await?;
-            if intent.is_some_and(|opening| {
+            if intent.is_none_or(|opening| {
                 opening.opening_authority
                     != ContinuationOpeningAuthority::GeneratedPredecessorContext
             }) {

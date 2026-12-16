@@ -1243,7 +1243,7 @@ async fn the_native_user_config_mcp_table_never_reaches_the_coordinator() {
 }
 
 const PROPOSAL_TOOL: &str = "mock__save_proposal";
-const PROPOSAL_SCRIPT: &str = r#"
+const PROPOSAL_SCRIPT: &str = r"
 import json, sys
 from pathlib import Path
 for line in sys.stdin:
@@ -1266,7 +1266,7 @@ for line in sys.stdin:
     else:
         result = {}
     print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)
-"#;
+";
 
 #[derive(Default)]
 struct ProposalModel(std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>);
@@ -1502,7 +1502,6 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
         .read_conversation(&format!("@transcript:{transcript}"), 0)
         .await
         .unwrap()
-        .content
         .contains("mock-001"));
     let before = proposal_request(&state, history, None).await;
     assert!(before.to_string().contains("Saved mock-001."));

@@ -3587,7 +3587,7 @@ pub struct ToolRegistryExecutor {
 
 enum ToolExecutionPolicy {
     Registry(Box<RegistryToolExecutor>),
-    Named(NamedCoordinatorToolExecutor),
+    Named(Box<NamedCoordinatorToolExecutor>),
 }
 
 struct NamedCoordinatorToolExecutor {
@@ -3695,14 +3695,14 @@ impl ToolRegistryExecutor {
     ) -> Self {
         let extensions = activation.bind_named(&product_id);
         Self {
-            policy: ToolExecutionPolicy::Named(NamedCoordinatorToolExecutor {
+            policy: ToolExecutionPolicy::Named(Box::new(NamedCoordinatorToolExecutor {
                 db,
                 activation,
                 product_id,
                 transcript_id,
                 name,
                 extensions,
-            }),
+            })),
         }
     }
 

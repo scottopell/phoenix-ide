@@ -250,6 +250,31 @@ async fn named_coordinator_admission_on<'e>(
 }
 
 /// Run under the same write transaction as admission, after checking exact replay.
+pub(crate) async fn require_unused_named_chat_id_tx(
+    connection: &mut SqliteConnection,
+    message_id: &str,
+) -> DbResult<()> {
+    let used: bool = sqlx::query_scalar(
+        "SELECT EXISTS (
+           SELECT 1 FROM coordinator_identities identity
+           JOIN conversations member ON member.product_conversation_id = identity.product_conversation_id
+           JOIN durable_turns turn ON turn.conversation_id = member.id AND turn.client_turn_key = ?1
+           WHERE identity.name <> 'ember'
+           UNION ALL
+           SELECT 1 FROM steering_acceptance_receipts
+           WHERE message_id = ?1 AND named_accepted_transcript_id IS NOT NULL
+         )",
+    )
+    .bind(message_id)
+    .fetch_one(connection)
+    .await?;
+    if used {
+        return Err(DbError::MessageConflict(message_id.into()));
+    }
+    Ok(())
+}
+
+/// Check the current named head inside the admission transaction.
 /// Returns whether the transcript is a named Coordinator.
 pub(crate) async fn fence_named_coordinator_admission_tx(
     connection: &mut SqliteConnection,
@@ -403,7 +428,13 @@ mod tests {
         let (left, right, other, raced_steer) = tokio::join!(
             db.continue_conversation_with_intent(&helper_root, opening.clone()),
             second.continue_conversation_with_intent(&helper_root, opening),
-            db.continue_conversation(&solo_root),
+            db.continue_conversation_with_intent(
+                &solo_root,
+                NewContinuationDispatchIntent::generated_predecessor_context(
+                    ClientTurnKey::new("solo-opening").unwrap(),
+                    "solo handoff".into()
+                )
+            ),
             second.append_steering_entry(&helper_root, &racing_steer, "race-fingerprint"),
         );
         let (left, opening) = left.unwrap();
@@ -416,7 +447,7 @@ mod tests {
             }
             other => panic!("expected one creation and one replay: {other:?}"),
         };
-        let ContinueOutcome::Created(solo_next) = other.unwrap() else {
+        let (ContinueOutcome::Created(solo_next), _) = other.unwrap() else {
             panic!("no independent successor");
         };
         assert_eq!(opening, replay);
@@ -522,7 +553,19 @@ mod tests {
             .await
             .unwrap();
         exhaust(&db, &root).await;
-        let ContinueOutcome::Created(next) = db.continue_conversation(&root).await.unwrap() else {
+        assert!(matches!(
+            db.continue_conversation(&root).await,
+            Err(DbError::ContinuationPrecondition(_))
+        ));
+        let opening = NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new("opening").unwrap(),
+            "synthetic handoff".into(),
+        );
+        let (ContinueOutcome::Created(next), _) = db
+            .continue_conversation_with_intent(&root, opening)
+            .await
+            .unwrap()
+        else {
             panic!("expected named successor");
         };
         let content = crate::MessageContent::user("synthetic proposal");

@@ -50,7 +50,10 @@ impl ExtensionRuntime {
 
     #[must_use]
     pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
-        Self::with_named(snapshot, Default::default())
+        Self::with_named(
+            snapshot,
+            crate::named_coordinators::NamedCoordinators::default(),
+        )
     }
 
     #[cfg(test)]

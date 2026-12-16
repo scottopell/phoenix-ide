@@ -767,8 +767,7 @@ async fn get_named_coordinator_history(
     {
         return Err(AppError::NotFound(id));
     }
-    use phoenix_db::named_coordinators::CoordinatorIdentity;
-    let CoordinatorIdentity::Named { name } = state
+    let phoenix_db::named_coordinators::CoordinatorIdentity::Named { name } = state
         .db
         .coordinator_identity(&product_id)
         .await
@@ -1935,7 +1934,7 @@ mod tests {
         assert_eq!(resolved["writable_transcript_row_id"], transcript);
         assert_eq!(resolved["history_url"], history);
         assert!(state.runtime.try_get_handle(&transcript).await.is_none());
-        let resolver = super::super::global_read::GlobalReadService::new(
+        let reader = super::super::global_read::GlobalReadService::new(
             state.db.clone(),
             state.message_retriever.clone(),
         );
@@ -1943,9 +1942,9 @@ mod tests {
             format!("@transcript:{transcript}"),
             format!("@conv:{product}"),
         ] {
-            assert!(resolver.resolve_message_target(&target).await.is_err());
+            assert!(reader.resolve_message_target(&target).await.is_err());
         }
-        assert!(resolver
+        assert!(reader
             .read_conversation(&format!("@transcript:{transcript}"), 0)
             .await
             .is_ok());
@@ -2122,9 +2121,9 @@ mod tests {
         assert_eq!(response["steering"], true);
         let mut fresh = valid.clone();
         fresh["message_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
-        let (status, stale) = named_test_request(&state, &old_chat, bearer, Some(&fresh)).await;
+        let (status, rejection) = named_test_request(&state, &old_chat, bearer, Some(&fresh)).await;
         assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(stale["error_type"], "stale_head");
+        assert_eq!(rejection["error_type"], "stale_head");
         let new_chat = format!("/api/conversations/{}/chat", successor.id);
         let (status, pending) = named_test_request(&state, &new_chat, bearer, Some(&fresh)).await;
         assert_eq!(status, StatusCode::CONFLICT);

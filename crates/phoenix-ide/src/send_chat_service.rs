@@ -492,8 +492,7 @@ impl SendChatApplicationService {
         &self,
         req: SendChatRequest,
     ) -> Result<SendChatOutcome, SendChatServiceError> {
-        self.send_with_admission_guard(req, None, &mut SendChatReplay::New, None)
-            .await
+        Box::pin(self.send_with_admission_guard(req, None, &mut SendChatReplay::New, None)).await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1395,7 +1394,8 @@ fn map_steering_admission_error(
         crate::runtime::SteeringAdmissionError::FederationSendAuthorityInactive => {
             Err(SendChatServiceError::FederationSendAuthorityInactive)
         }
-        crate::runtime::SteeringAdmissionError::FederationSendIdentityConflict => {
+        crate::runtime::SteeringAdmissionError::FederationSendIdentityConflict
+        | crate::runtime::SteeringAdmissionError::NamedCoordinatorMessageConflict => {
             Err(SendChatServiceError::IdempotencyConflict)
         }
         crate::runtime::SteeringAdmissionError::FederationSteeringDuplicate => {
@@ -2093,6 +2093,23 @@ mod tests {
             InputOrigin::UserApi,
             MessageExpansionPolicy::LiteralText,
         );
+        let repo = db.workflow_repository();
+        let original = input(
+            &head,
+            "accepted",
+            "literal",
+            InputOrigin::UserApi,
+            MessageExpansionPolicy::LiteralText,
+        );
+        assert!(matches!(
+            repo.accept_authoritative_turn(&original)
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+                .outcome,
+            TurnOutcome::Created { .. }
+        ));
         db.update_conversation_state(
             &head,
             &super::ConvState::ContextExhausted {
@@ -2114,7 +2131,44 @@ mod tests {
         let ContinueOutcome::Created(successor) = outcome else {
             panic!("expected successor")
         };
-        let repo = db.workflow_repository();
+        assert!(matches!(
+            repo.accept_authoritative_turn(&original)
+                .await
+                .established()
+                .unwrap()
+                .unwrap()
+                .outcome,
+            TurnOutcome::ExactReplay { .. } | TurnOutcome::TerminalReplay { .. }
+        ));
+        let redirected = input(
+            &successor.id,
+            "accepted",
+            "literal",
+            InputOrigin::UserApi,
+            MessageExpansionPolicy::LiteralText,
+        );
+        assert!(matches!(
+            repo.accept_authoritative_turn(&redirected)
+                .await
+                .established()
+                .unwrap(),
+            Err(DbError::MessageConflict(_))
+        ));
+        let redirected_steer = phoenix_core::domain::sm_event::SteerEntry {
+            origin: InputOrigin::UserApi,
+            message_id: "accepted".into(),
+            text: "literal".into(),
+            llm_text: None,
+            user_agent: None,
+            images: vec![],
+            files: vec![],
+            skill_invocation: None,
+        };
+        assert!(matches!(
+            db.append_steering_entry(&successor.id, &redirected_steer, "fingerprint")
+                .await,
+            Err(DbError::MessageConflict(_))
+        ));
         assert!(matches!(
             repo.accept_authoritative_turn(&prepared_before_continuation)
                 .await
