@@ -2281,7 +2281,7 @@ mod tests {
                 .await,
             Err(crate::db::DbError::MessageConflict(_))
         ));
-        let (outcome, _) = state
+        let (outcome, intent) = state
             .db
             .continue_conversation_with_intent(
                 &transcript,
@@ -2360,11 +2360,35 @@ mod tests {
                 .len(),
             1
         );
+        let (status, cancelled) = named_test_request(
+            &state,
+            &format!("/api/conversations/{}/cancel", successor.id),
+            bearer,
+            Some(&serde_json::json!({})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(cancelled["no_op"], true);
+        assert_eq!(
+            state.db.steering_queue_depth(&successor.id).await.unwrap(),
+            1
+        );
+        let opening = state
+            .db
+            .add_message(
+                intent.unwrap().message_id.as_str(),
+                &successor.id,
+                &MessageContent::continuation("generated handoff"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
         let content = MessageContent::user(text);
         let moved = crate::db::Message {
             message_id: message_id.clone(),
             conversation_id: successor.id.clone(),
-            sequence_id: 1,
+            sequence_id: opening.sequence_id + 1,
             origin: InputOrigin::UserApi,
             message_type: content.message_type(),
             content,

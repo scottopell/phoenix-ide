@@ -4924,6 +4924,12 @@ where
             ));
         }
 
+        if self.steering_waits_for_named_opening().await? {
+            return Ok(AcknowledgedEventOutcome::SteeringWake(
+                SteeringWakeOutcome::NothingToDrain,
+            ));
+        }
+
         if matches!(self.state, ConvState::Idle) {
             self.process_event(Event::SteeringQueueChanged).await?;
         }
@@ -6948,9 +6954,21 @@ where
         result
     }
 
+    async fn steering_waits_for_named_opening(&self) -> Result<bool, String> {
+        if !self.context.is_named_coordinator() {
+            return Ok(false);
+        }
+        self.storage
+            .has_pending_continuation_opening(&self.context.conversation_id)
+            .await
+    }
+
     async fn prepare_immediate_steering_drain(
         &mut self,
     ) -> Result<Option<(Event, Option<tokio::sync::OwnedMutexGuard<()>>)>, String> {
+        if self.steering_waits_for_named_opening().await? {
+            return Ok(None);
+        }
         if self
             .storage
             .load_active_direct_turn(&self.context.conversation_id)

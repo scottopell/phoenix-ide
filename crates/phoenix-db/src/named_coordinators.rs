@@ -750,10 +750,15 @@ mod tests {
             .await
             .unwrap();
         exhaust(&db, &root).await;
+        let handoff = crate::MessageContent::continuation("synthetic handoff");
+        db.add_message("fixture-handoff", &root, &handoff, None, None)
+            .await
+            .unwrap();
         let opening = NewContinuationDispatchIntent::generated_predecessor_context(
             ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
             "synthetic handoff".into(),
         );
+        let opening_id = opening.message_id.as_str().to_owned();
         let (ContinueOutcome::Created(next), _) = db
             .continue_conversation_with_intent(&root, opening)
             .await
@@ -765,7 +770,7 @@ mod tests {
         let message = crate::Message {
             message_id: "first".into(),
             conversation_id: next.id.clone(),
-            sequence_id: 1,
+            sequence_id: 2,
             origin: InputOrigin::UserApi,
             message_type: content.message_type(),
             content,
@@ -773,6 +778,19 @@ mod tests {
             usage_data: None,
             created_at: phoenix_time::utc_now(),
         };
+        assert!(matches!(
+            db.commit_steering_drain(
+                &next.id,
+                std::slice::from_ref(&message),
+                &ConvState::Idle,
+                phoenix_time::utc_now()
+            )
+            .await,
+            Err(DbError::NamedCoordinatorOpeningPending)
+        ));
+        db.add_message(&opening_id, &next.id, &handoff, None, None)
+            .await
+            .unwrap();
         db.commit_steering_drain(
             &next.id,
             &[message],

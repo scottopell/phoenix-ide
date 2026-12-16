@@ -8687,6 +8687,9 @@ impl Database {
         let mut tx = self.begin_settlement_write().await?;
         let mut statuses = Vec::with_capacity(messages.len());
         require_product_conversation_admission_tx(&mut tx, id).await?;
+        if named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await? {
+            product_conversation_read::require_no_pending_named_opening_tx(&mut tx, id).await?;
+        }
 
         for message in messages {
             if message.conversation_id != id {
