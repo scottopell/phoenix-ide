@@ -10041,7 +10041,7 @@ mod product_creation_delivery_replay_tests {
         let captured_project: String = sqlx::query_scalar(
             "SELECT project_id FROM product_creation_projects WHERE request_id = ?1",
         )
-        .bind("mixed-project-worker")
+        .bind(request_id)
         .fetch_one(db.pool())
         .await
         .unwrap();
