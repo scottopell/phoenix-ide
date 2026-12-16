@@ -8180,6 +8180,9 @@ impl Database {
             named_coordinators::require_unused_named_chat_id_tx(tx, &entry.message_id, None)
                 .await?;
             crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
+        } else {
+            named_coordinators::require_unreserved_named_opening_id_tx(tx, &entry.message_id)
+                .await?;
         }
 
         #[cfg(any(test, feature = "test-support"))]

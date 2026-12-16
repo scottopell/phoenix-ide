@@ -285,6 +285,22 @@ pub(crate) async fn require_unused_named_chat_id_tx(
     Ok(())
 }
 
+pub(crate) async fn require_unreserved_named_opening_id_tx(
+    connection: &mut SqliteConnection,
+    message_id: &str,
+) -> DbResult<()> {
+    let reserved: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM continuation_dispatch_intents intent
+           JOIN conversations member ON member.id = intent.successor_conversation_id
+           JOIN coordinator_identities identity ON member.product_conversation_id = identity.product_conversation_id
+           WHERE intent.message_id = ?1 AND identity.name <> 'ember')",
+    ).bind(message_id).fetch_one(connection).await?;
+    if reserved {
+        return Err(DbError::MessageConflict(message_id.into()));
+    }
+    Ok(())
+}
+
 /// Check the current named head inside the admission transaction.
 /// Returns whether the transcript is a named Coordinator.
 pub(crate) async fn fence_named_coordinator_admission_tx(
@@ -617,6 +633,7 @@ mod tests {
             ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
             "synthetic handoff".into(),
         );
+        let opening_id = opening.message_id.as_str().to_owned();
         let (ContinueOutcome::Created(next), _) = db
             .continue_conversation_with_intent(&root, opening)
             .await
@@ -624,6 +641,20 @@ mod tests {
         else {
             panic!("expected named successor");
         };
+        let ordinary = db
+            .create_conversation("fixture-work", "fixture-work", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        assert!(matches!(
+            db.append_steering_entry(&ordinary.id, &steer(&opening_id), "fixture")
+                .await,
+            Err(DbError::MessageConflict(_))
+        ));
+        assert!(db
+            .get_steering_queue(&ordinary.id)
+            .await
+            .unwrap()
+            .is_empty());
         let content = crate::MessageContent::user("synthetic proposal");
         let message = crate::Message {
             message_id: "first".into(),
