@@ -332,23 +332,27 @@ pub(crate) async fn close_published_mixed_project(
         .close_product_conversation("host-project-close-test", &fixture.product)
         .await
         .expect("close actual published Project");
-    assert_eq!(
-        result,
-        CloseResult::Closed {
-            deleted_worktrees: 1
-        }
+    assert!(
+        matches!(result, CloseResult::Blocked { .. }),
+        "published mixed Project retirement must refuse without durable admin identity"
     );
     assert!(
-        !fixture.managed_checkout.exists(),
-        "managed checkout must be removed"
+        fixture.managed_checkout.is_dir(),
+        "refusal must preserve the managed checkout"
     );
     assert!(
         target
             .admin_dir
             .as_ref()
-            .is_some_and(|admin| !admin.exists()),
-        "only the exact checkout's Git registration is retired"
+            .is_some_and(|admin| admin.is_dir()),
+        "refusal must preserve the exact checkout's Git registration"
     );
+    assert!(matches!(
+        db.rerunnable_close_target(&fixture.product)
+            .await
+            .expect("reload published Project after refusal"),
+        crate::db::RerunnableCloseLookup::Open(_)
+    ), "refusal must not move the Project to History");
     for (path, expected) in &fixture.shared_content {
         assert_eq!(
             std::fs::read(path).expect("shared content must survive Close"),
