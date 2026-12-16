@@ -1144,6 +1144,62 @@ pub(crate) struct FixtureBashCheckpoints {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+async fn fixture_acquire_bash_scopes(
+    registry: Arc<phoenix_tools::bash::BashHandleRegistry>,
+    scopes: impl IntoIterator<Item = ResourceScopeKey>,
+) -> Result<FixtureBashSeal, String> {
+    let mut fences: Vec<(
+        ResourceScopeKey,
+        phoenix_tools::bash::registry::BashTeardownFence,
+    )> = Vec::new();
+    for key in scopes {
+        if let Some(fence) = registry.try_begin_teardown(&key).await {
+            fences.push((key, fence));
+        } else {
+            let mut superseded = false;
+            for (held_key, held_fence) in &fences {
+                if !registry
+                    .reopen_spawn_admission(held_key, held_fence.generation())
+                    .await
+                {
+                    superseded = true;
+                }
+            }
+            return Err(if superseded {
+                "fixture Bash admission already sealed; an acquired generation was superseded"
+                    .into()
+            } else {
+                "fixture Bash admission already sealed; earlier seals rolled back".into()
+            });
+        }
+    }
+    Ok(FixtureBashSeal { registry, fences })
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[tokio::test]
+async fn fixture_rolls_back_partial_bash_seal_acquisition() {
+    let registry = Arc::new(phoenix_tools::bash::BashHandleRegistry::new());
+    let first = ResourceScopeKey::Work(WorkScopeId::new());
+    let second = ResourceScopeKey::Work(WorkScopeId::new());
+    let other_fence = registry.try_begin_teardown(&second).await.unwrap();
+    let result =
+        fixture_acquire_bash_scopes(registry.clone(), [first.clone(), second.clone()]).await;
+    assert!(matches!(result, Err(error) if error.contains("earlier seals rolled back")));
+    assert!(registry
+        .reserve_spawn_for_controller(&first, &first)
+        .await
+        .is_ok());
+    assert!(matches!(
+        registry
+            .reserve_spawn_for_controller(&second, &second)
+            .await,
+        Err(phoenix_tools::bash::BashHandleError::SpawnFenced)
+    ));
+    assert!(other_fence.is_current().await);
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RuntimeManager {
     pub(crate) async fn fixture_acquire_bash_seal(
         &self,
@@ -1160,17 +1216,14 @@ impl RuntimeManager {
                 return Err("fixture product is already in History".into())
             }
         };
-        let registry = self.bash_handles().clone();
-        let mut fences = Vec::new();
-        for scope in target.scopes {
-            let key = ResourceScopeKey::Work(scope.scope);
-            let fence = registry
-                .try_begin_teardown(&key)
-                .await
-                .ok_or_else(|| "fixture Bash admission already sealed".to_string())?;
-            fences.push((key, fence));
-        }
-        Ok(FixtureBashSeal { registry, fences })
+        fixture_acquire_bash_scopes(
+            self.bash_handles().clone(),
+            target
+                .scopes
+                .into_iter()
+                .map(|scope| ResourceScopeKey::Work(scope.scope)),
+        )
+        .await
     }
 
     pub(crate) async fn fixture_interrupt_managed_close(
@@ -1413,7 +1466,7 @@ mod fresh_effect {
     use super::*;
     use std::cell::Cell;
 
-    // This private fixture assumes no concurrent non-Bash admission; inventory is not a fence.
+    // The private fixture assumes no competing teardown or non-Bash admission; inventory is not a fence.
     #[derive(Default)]
     pub(super) struct IdleFixture(Cell<bool>);
     impl OwnedProcesses for IdleFixture {

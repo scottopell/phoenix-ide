@@ -10975,9 +10975,13 @@ mod product_creation_delivery_replay_tests {
                     );
                     assert!(managed_checkout.is_dir() && admin_dir.is_dir() && !guard.exists());
                     checkpoints.release_effect.add_permits(1);
+                    Ok::<(), String>(())
                 };
-                let (result, ()) = tokio::join!(effect, exercise);
-                let seal = result.expect("checked rename reaches the interruption boundary");
+                let result = tokio::try_join!(effect, exercise);
+                if result.is_err() {
+                    probe.release.add_permits(1);
+                }
+                let (seal, ()) = result.expect("checked rename reaches the interruption boundary");
                 (seal, Some((checkpoints, context)))
             } else {
                 let seal: crate::runtime::close_simple::FixtureBashSeal = close_manager
@@ -11177,9 +11181,9 @@ mod product_creation_delivery_replay_tests {
                             crate::db::RerunnableCloseLookup::Open(_)
                         ));
                         checkpoints.release_finalizer.add_permits(1);
+                        Ok::<(), String>(())
                     };
-                    let (result, ()) = tokio::join!(effect, exercise);
-                    result.expect("reobserved pair completes Close");
+                    tokio::try_join!(effect, exercise).expect("reobserved pair completes Close");
                 } else {
                     close_manager
                         .fixture_continue_managed_close(db, &published_product, temp, &seal)
