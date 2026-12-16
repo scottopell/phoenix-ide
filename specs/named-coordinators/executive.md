@@ -82,7 +82,7 @@ Example `200` from `GET /api/coordinators/by-id/11111111-1111-4111-8111-11111111
 }
 ```
 
-After continuation the same URL shows the new latest transcript and the original segments. Follow the opaque history cursor if the old records are off-page. Use the returned `conversation_id` and `message_id` for citations. The mock proposal ID is a tool result, not derived from the chat UUID; Phoenix does not guarantee a one-to-one mapping from chat inputs to tool results.
+After continuation the same URL shows the new latest transcript and the original segments. Follow the opaque history cursor if the old records are off-page. Use the returned `conversation_id` and `message_id` for citations. The mock proposal ID is a tool result, not derived from the chat UUID; Phoenix does not guarantee a one-to-one mapping from chat inputs to tool results. An owner can also submit an exact citation to `POST /api/global/resolve` as `{"reference":"@transcript:<id>#message-<persisted-message-id>"}` and follow the returned `href` for a one-message API read. A transcript-only citation links to the product history.
 
 | Chat response | What the UUID identifies in this implementation |
 | --- | --- |

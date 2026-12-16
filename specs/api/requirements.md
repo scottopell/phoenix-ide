@@ -505,6 +505,8 @@ AND SHALL use the bounded original-message history and exact message identities 
 AND SHALL use that same URL as `canonical_route` and SHALL report no writable row for an inactive name
 AND SHALL NOT create a conversation, start a turn or expose ordinary lifecycle actions.
 
+WHEN an authenticated owner resolves an exact named transcript citation, Phoenix SHALL link to the named history URL; a citation with a message anchor SHALL link to the existing owner-only exact transcript message-range read for that message. Neither link SHALL use `/global`.
+
 These surfaces SHALL reject anonymous, peer and share credentials and SHALL return HTTP 403 on an instance without configured owner authentication. Named history SHALL NOT be shareable under REQ-AUTH-004/005. Guidance for external clients SHALL use the existing owner Bearer credential over verified TLS. A latest or writable ID is a snapshot, not a reservation or a tool-readiness signal.
 
 ### REQ-API-037: Pin Named Owner Chat to the Exact Transcript

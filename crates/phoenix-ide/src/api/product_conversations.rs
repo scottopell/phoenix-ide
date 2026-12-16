@@ -693,7 +693,7 @@ struct CoordinatorLookupResponse {
     history_url: String,
 }
 
-fn named_history_url(product_id: &ProductConversationId) -> String {
+pub(super) fn named_history_url(product_id: &ProductConversationId) -> String {
     format!(
         "/api/coordinators/by-id/{}/history",
         percent_encode_route_segment(product_id.as_str())
@@ -2023,6 +2023,46 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_reference_links_open_history_and_exact_message() {
+        let (state, product, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let message = state
+            .db
+            .add_message(
+                "fixture-evidence",
+                &transcript,
+                &MessageContent::user("Synthetic evidence"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (_, resolved) = named_test_request(
+            &state,
+            "/api/global/resolve",
+            bearer,
+            Some(&serde_json::json!({ "reference": format!("@transcript:{transcript}") })),
+        )
+        .await;
+        let history = resolved["href"].as_str().unwrap();
+        assert_eq!(history, named_history_url(&product));
+        assert_eq!(
+            named_test_request(&state, history, bearer, None).await.0,
+            StatusCode::OK
+        );
+        let (_, exact) = named_test_request(&state, "/api/global/resolve", bearer, Some(&serde_json::json!({ "reference": format!("@transcript:{transcript}#message-{}", message.message_id) }))).await;
+        assert_eq!(exact["id"], message.message_id);
+        let href = exact["href"].as_str().unwrap();
+        let (status, selected) = named_test_request(&state, href, bearer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(selected["messages"][0]["message_id"], message.message_id);
+        assert_eq!(
+            named_test_request(&state, href, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
     }
 
     async fn fill_steering_queue(state: &AppState, transcript: &str) {
