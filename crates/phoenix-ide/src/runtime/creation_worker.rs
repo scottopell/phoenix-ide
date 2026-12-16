@@ -10319,6 +10319,7 @@ mod product_creation_delivery_replay_tests {
     #[derive(Clone, Copy)]
     enum MixedCloseCase {
         RefusalControl,
+        SuccessorContinue,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Continue,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10334,6 +10335,12 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     async fn mixed_project_close_continues_after_checked_rename() {
         mixed_project_publication_and_close(MixedCloseCase::Continue).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn successor_publishes_mixed_project_and_completes_close_retry() {
+        mixed_project_publication_and_close(MixedCloseCase::SuccessorContinue).await;
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10362,9 +10369,129 @@ mod product_creation_delivery_replay_tests {
             (second.join("keep"), b"shared original".to_vec()),
             (unrelated.clone(), b"unrelated original".to_vec()),
         ];
+        let successor_evidence = if matches!(close_case, MixedCloseCase::SuccessorContinue) {
+            let accepted = db
+                .claimed_project_workspace(request_id, &claimed.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            let pins = resolve_project_root_pins(manager, claimed, &accepted)
+                .await
+                .unwrap();
+            let plan = db
+                .load_or_create_project_workspace_plan(
+                    request_id,
+                    &claimed.claim,
+                    |capture, reserved| {
+                        propose_project_workspace_paths_under(
+                            capture,
+                            claimed.job.product_conversation_id.as_str(),
+                            reserved,
+                            Some(manager.runtime_home()),
+                        )
+                        .map_err(crate::db::DbError::ProductCreationIntentInvalid)
+                    },
+                )
+                .await
+                .unwrap();
+            assert_eq!(plan.roots.len(), accepted.roots.len());
+            for (ordinal, (planned, intent)) in plan.roots.iter().zip(&accepted.roots).enumerate() {
+                assert_eq!(planned.ordinal, i64::try_from(ordinal).unwrap());
+                assert_eq!(&planned.intent, intent);
+            }
+            let destination =
+                PathBuf::from(plan.roots[0].managed_checkout_path.as_deref().unwrap());
+            let (pin, _) = pins[0].as_ref().unwrap();
+            db.reserve_project_managed_root(crate::db::ReserveProjectManagedRoot {
+                request_id,
+                claim: &claimed.claim,
+                ordinal: 0,
+                repository: first.to_str().unwrap(),
+                destination: destination.to_str().unwrap(),
+                oid: pin,
+                expected_token: None,
+            })
+            .await
+            .unwrap()
+            .unwrap();
+            observe_ready_managed_project_root(ReadyManagedProjectRootInput {
+                manager,
+                claimed,
+                workspace: &accepted,
+                ordinal: 0,
+                root: &accepted.roots[0],
+                repository: first.to_str().unwrap(),
+                pin: pins[0].as_ref().unwrap(),
+                planned_checkout_path: destination.to_str().unwrap(),
+            })
+            .await
+            .unwrap();
+            let checkout_identity =
+                crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+            let registration = test_registration_witness(first, &destination);
+            let reservation = db
+                .claimed_project_managed_reservation(request_id, &claimed.claim, 0)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(reservation.reservation.status, "present");
+            let durable_pair = db
+                .project_managed_presence_retry_target(request_id, 0, claimed.claim.generation)
+                .await
+                .unwrap()
+                .expect("complete durable creation pair");
+            assert_eq!(durable_pair.identity, checkout_identity);
+            assert_eq!(durable_pair.registration.as_ref(), Some(&registration));
+            let unpublished = db
+                .get_product_creation_job(request_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(unpublished.published_product_id.is_none());
+            assert!(unpublished.published_conversation_id.is_none());
+            let successor_time = claimed.claim.lease_until + chrono::Duration::seconds(1);
+            db.test_set_product_creation_now(successor_time);
+            let successor = db
+                .claim_product_creation(
+                    request_id,
+                    "successor-worker",
+                    "successor-token",
+                    successor_time,
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(successor.claim.generation > claimed.claim.generation);
+            let recovered = db
+                .claimed_project_workspace(request_id, &successor.claim)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered, accepted);
+            let replay = db
+                .load_or_create_project_workspace_plan(request_id, &successor.claim, |_, _| {
+                    panic!("successor must reuse the accepted ordered plan")
+                })
+                .await
+                .unwrap();
+            assert_eq!(replay, plan);
+            Some((
+                successor,
+                destination,
+                checkout_identity,
+                registration,
+                plan,
+            ))
+        } else {
+            None
+        };
+        let active_claim = successor_evidence
+            .as_ref()
+            .map_or(claimed, |evidence| &evidence.0);
         process_claimed_product_creation_with_test_handler(
             manager,
-            claimed,
+            active_claim,
             &MixedProjectPublicationForTest {
                 unrelated_path: unrelated,
             },
@@ -10413,7 +10540,7 @@ mod product_creation_delivery_replay_tests {
         else {
             panic!("published Project must be open");
         };
-        assert_eq!(published_product, claimed.job.product_conversation_id);
+        assert_eq!(published_product, active_claim.job.product_conversation_id);
         assert_eq!(target.latest_transcript_id, published_conversation_id);
         assert_eq!(target.participant_ids, [published_conversation_id]);
         let managed: Vec<_> = target
@@ -10429,6 +10556,34 @@ mod product_creation_delivery_replay_tests {
         let (managed_scope, (_, managed_root)) = managed[0];
         let managed_scope_id = managed_scope.scope.as_str().to_owned();
         let managed_checkout = PathBuf::from(&managed_root.destination);
+        assert_eq!(
+            persisted_conversation
+                .attached_work_scope_id
+                .as_ref()
+                .unwrap()
+                .as_str(),
+            managed_scope_id
+        );
+        if let Some((_, destination, checkout_identity, registration, plan)) = &successor_evidence {
+            assert_eq!(&managed_checkout, destination);
+            assert_eq!(
+                crate::db::project_root_capture::DirectoryIdentity::observe(destination).unwrap(),
+                *checkout_identity
+            );
+            assert_eq!(test_registration_witness(first, destination), *registration);
+            assert_eq!(
+                persisted_conversation.cwd,
+                *plan.owned_workspace_path.as_ref().unwrap()
+            );
+        }
+        let publication_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM conversations WHERE product_conversation_id = ?1",
+        )
+        .bind(published_product.as_str())
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(publication_count, 1);
         let lifecycle: String =
             sqlx::query_scalar("SELECT lifecycle FROM work_scopes WHERE id = ?1")
                 .bind(&managed_scope_id)
@@ -10474,6 +10629,15 @@ mod product_creation_delivery_replay_tests {
             .expect("creation objective is persisted and broadcast");
         }
         assert!(db.message_exists(request_id).await.unwrap());
+        let delivery_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM messages WHERE message_id = ?1 AND conversation_id = ?2",
+        )
+        .bind(request_id)
+        .bind(published_conversation_id)
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(delivery_count, 1);
 
         let global_read = crate::api::global_read::GlobalReadService::new(
             db.clone(),
