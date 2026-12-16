@@ -30,6 +30,7 @@ pub mod drive_turn;
 pub(crate) mod git_ops;
 mod mcp_oauth_store;
 mod message_expander;
+mod named_coordinators;
 mod pool_flight_record;
 mod reminder_delivery;
 mod reminder_service;
@@ -945,8 +946,11 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Operator extensions exist before any runtime can be materialized,
     // including startup continuation recovery inside `AppState::new`.
     startup.enter("coordinator_extensions");
-    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::new(
+    let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
+    named.provision(&db, &llm_registry).await?;
+    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::with_named(
         coordinator_extensions::ExtensionSnapshot::load_production(),
+        named,
     );
 
     // Create application state

@@ -29,6 +29,7 @@ pub mod coordinator_tracking;
 mod coordinator_watches;
 mod coordinator_work_scope;
 mod federation_conversation_authority;
+pub mod named_coordinators;
 pub use federation_conversation_authority::FederationConversationAuthority;
 mod federation_enrollment;
 pub use federation_enrollment::FederationSendAuthority;
@@ -450,6 +451,14 @@ pub enum DbError {
     ProductConversationUnavailable(
         phoenix_core::domain::product_conversation::ProductConversationId,
     ),
+    #[error("named Coordinator transcript is not the current head")]
+    NamedCoordinatorStaleHead,
+    #[error("named Coordinator continuation opening is pending")]
+    NamedCoordinatorOpeningPending,
+    #[error(
+        "named Coordinator input must be owner literal text or its reserved continuation opening"
+    )]
+    NamedCoordinatorInputRejected,
     #[error("federation send authority is no longer active")]
     FederationSendAuthorityInactive,
     #[error("product creation request identity is owned by another acceptance source")]
@@ -4357,11 +4366,17 @@ impl Database {
         &self,
         token: &str,
     ) -> DbResult<Option<(String, String)>> {
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT conversation_id, token FROM share_tokens WHERE token = ?1")
-                .bind(token)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT share.conversation_id, share.token FROM share_tokens share
+             WHERE share.token = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM conversations c
+                 JOIN coordinator_identities identity ON identity.product_conversation_id = c.product_conversation_id
+                 WHERE c.id = share.conversation_id AND identity.name <> 'ember'
+             )",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row)
     }
 
@@ -4975,7 +4990,8 @@ impl Database {
              JOIN coordinator_work_scope owner
                ON owner.singleton = 1 AND owner.work_scope_id = head.work_scope_id
              JOIN work_scopes scope ON scope.id = owner.work_scope_id
-             WHERE head.coordinator_head = 1 AND head.runtime_role = 'coordinator'
+             JOIN coordinator_identities identity ON identity.product_conversation_id = head.product_conversation_id
+             WHERE identity.name = 'ember' AND head.coordinator_head = 1 AND head.runtime_role = 'coordinator'
                AND scope.environment_kind = 'coordinator_home' AND scope.authority_kind = 'work'
                AND scope.lifecycle = 'active' AND trim(scope.cwd) <> ''",
         )
@@ -5002,7 +5018,9 @@ impl Database {
                 Self::reconcile_coordinator_work_scope_tx(&mut tx, &owned.work_scope_id).await?;
             }
             if let Some(id) = sqlx::query_scalar(
-                "SELECT id FROM conversations WHERE coordinator_head = 1",
+                "SELECT head.id FROM conversations head
+                 JOIN coordinator_identities identity ON identity.product_conversation_id = head.product_conversation_id
+                 WHERE head.coordinator_head = 1 AND identity.name = 'ember'",
             )
             .fetch_optional(&mut *tx)
             .await?
@@ -5020,6 +5038,12 @@ impl Database {
             )
             .bind(product_conversation_id.as_str())
             .execute(&mut *tx)
+            .await?;
+            Self::insert_coordinator_identity_tx(
+                &mut tx,
+                named_coordinators::EMBER_COORDINATOR_NAME,
+                &product_conversation_id,
+            )
             .await?;
             let now = phoenix_time::utc_now().to_rfc3339();
             let idle = serde_json::to_string(&ConvState::Idle)
@@ -8142,7 +8166,30 @@ impl Database {
         entry: &phoenix_core::domain::sm_event::SteerEntry,
         request_fingerprint: &str,
     ) -> DbResult<usize> {
+        let is_named = named_coordinators::fence_named_coordinator_admission_tx(tx, id).await?;
         require_product_conversation_admission_tx(tx, id).await?;
+        if is_named {
+            if !matches!(entry.origin, InputOrigin::UserApi)
+                || entry.llm_text.is_some()
+                || entry.skill_invocation.is_some()
+                || !entry.images.is_empty()
+                || !entry.files.is_empty()
+            {
+                return Err(DbError::NamedCoordinatorInputRejected);
+            }
+            crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
+            let accepted_direct: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM durable_turns
+                 WHERE conversation_id = ?1 AND client_turn_key = ?2)",
+            )
+            .bind(id)
+            .bind(&entry.message_id)
+            .fetch_one(&mut **tx)
+            .await?;
+            if accepted_direct {
+                return Err(DbError::MessageConflict(entry.message_id.clone()));
+            }
+        }
 
         #[cfg(any(test, feature = "test-support"))]
         if self
@@ -8169,13 +8216,14 @@ impl Database {
 
         sqlx::query(
             "INSERT INTO steering_acceptance_receipts
-                (conversation_id, message_id, request_fingerprint, origin_reminder_id)
-             VALUES (?1, ?2, ?3, ?4)",
+                (conversation_id, message_id, request_fingerprint, origin_reminder_id, named_accepted_transcript_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(id)
         .bind(&entry.message_id)
         .bind(request_fingerprint)
         .bind(entry.origin.reminder_id())
+        .bind(is_named.then_some(id))
         .execute(&mut **tx)
         .await?;
         insert_steering_entry_tx(tx, id, ordinal, entry).await?;
@@ -9627,6 +9675,15 @@ impl Database {
         intent: Option<&NewContinuationDispatchIntent>,
     ) -> DbResult<ContinueOutcome> {
         let parent = Self::get_conversation_on(&mut **tx, parent_id).await?;
+        let coordinator_identity = if parent.runtime_role == RuntimeRole::Coordinator {
+            Some(Self::coordinator_identity_on(&mut **tx, &parent.product_conversation_id).await?)
+        } else {
+            None
+        };
+        let is_ember = matches!(
+            coordinator_identity,
+            Some(named_coordinators::CoordinatorIdentity::Ember)
+        );
 
         let lifecycle = sqlx::query_scalar::<_, Option<String>>(
             "SELECT ordinary_lifecycle FROM product_conversations WHERE id = ?1",
@@ -9667,6 +9724,18 @@ impl Database {
             return Err(DbError::ContinuationPrecondition(
                 "subordinate executions cannot create continuation transcripts".to_string(),
             ));
+        }
+
+        if let Some(named_coordinators::CoordinatorIdentity::Named { .. }) = coordinator_identity {
+            named_coordinators::fence_named_coordinator_admission_tx(tx, parent_id).await?;
+            if intent.is_some_and(|opening| {
+                opening.opening_authority
+                    != ContinuationOpeningAuthority::GeneratedPredecessorContext
+            }) {
+                return Err(DbError::ContinuationPrecondition(
+                    "named Coordinator continuation requires generated predecessor context".into(),
+                ));
+            }
         }
 
         let new_id = uuid::Uuid::new_v4().to_string();
@@ -9747,7 +9816,7 @@ impl Database {
                 "continuation reservation was not admitted".to_string(),
             ));
         }
-        let reserved = if parent.runtime_role == RuntimeRole::Coordinator {
+        let reserved = if is_ember {
             crate::list_write::query(
                 "UPDATE conversations
                  SET continued_in_conv_id = ?1, updated_at = ?2, coordinator_head = 0
@@ -9775,7 +9844,7 @@ impl Database {
             ));
         }
 
-        let continuation_work_scope_id = if parent.runtime_role == RuntimeRole::Coordinator {
+        let continuation_work_scope_id = if is_ember {
             let owned = Self::coordinator_work_scope_tx(tx)
                 .await?
                 .map(|record| record.work_scope_id);
@@ -9796,7 +9865,7 @@ impl Database {
             let title_for_insert = schema::title_from_slug(&candidate_slug);
             let result = crate::list_write::query(
                 "INSERT INTO conversations (id, product_conversation_id, slug, title, coordinator_head, parent_conversation_id, user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived, transcript_generation, model, effort, project_id, desired_base_branch, seed_parent_id, seed_label, continued_in_conv_id, llm_language, cm_kind, cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role, work_scope_id, sub_agent_cwd_override, service_tier)
-                 VALUES (?1, ?23, ?2, ?3, CASE WHEN ?19 = 'coordinator' THEN 1 ELSE 0 END, NULL, ?18, ?4, ?5, ?6, ?6, ?6, 0, 1, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?19, ?20, ?21, ?22)",
+                 VALUES (?1, ?23, ?2, ?3, ?24, NULL, ?18, ?4, ?5, ?6, ?6, ?6, 0, 1, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?19, ?20, ?21, ?22)",
             )
             .bind(&new_id)
             .bind(&candidate_slug)
@@ -9827,6 +9896,7 @@ impl Database {
             .bind::<Option<&str>>(None)
             .bind(parent.service_tier.as_wire_name())
             .bind(parent.product_conversation_id.as_str())
+            .bind(is_ember)
             .execute(&mut **tx)
             .await;
 

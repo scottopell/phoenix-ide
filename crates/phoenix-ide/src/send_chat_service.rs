@@ -3,12 +3,13 @@ use crate::api::{FileAttachment, ImageAttachment};
 use crate::db::ConvState;
 use crate::runtime::RuntimeManager;
 use crate::state_machine::{check_user_message_acceptable, Event, TransitionError};
-use phoenix_core::domain::db_schema::ImageData;
+use phoenix_core::domain::db_schema::{ImageData, InputOrigin};
 use phoenix_core::domain::skill_invocation::SkillInvocation;
 use phoenix_core::domain::sm_event::{
     PreparedDirectTurnDelivery, PreparedDirectTurnPayload, SubmittedDirectTurnExpansionPolicy,
     SubmittedDirectTurnFileAttachment, SubmittedDirectTurnIdentity,
 };
+use phoenix_db::named_coordinators::{CoordinatorIdentity, NamedCoordinatorSteeringReplay};
 use phoenix_db::workflow::{
     AcceptAuthoritativeTurn, ScopedDirectTurnReplayError, ScopedDirectTurnReplayLookup,
 };
@@ -409,6 +410,14 @@ impl SendChatApplicationService {
         let mut replay = SendChatReplay::New;
         match target {
             SendChatTarget::ExactTranscript(conversation_id) => {
+                if self
+                    .db
+                    .is_coordinator_conversation(&conversation_id)
+                    .await
+                    .map_err(map_conversation_load_error)?
+                {
+                    return Err(SendChatServiceError::NotFound(conversation_id));
+                }
                 req.conversation_id = conversation_id.clone();
                 self.send_with_admission_guard(req, None, &mut replay, authority)
                     .await
@@ -424,6 +433,11 @@ impl SendChatApplicationService {
                         &product_conversation_id,
                     )
                     .expect("stable target has a non-empty typed id");
+                if self.db.product_conversation_kind(&typed_product_conversation_id).await.map_err(map_conversation_load_error)?
+                    != Some(phoenix_core::domain::product_conversation::ProductConversationKind::Ordinary)
+                {
+                    return Err(SendChatServiceError::NotFound(product_conversation_id));
+                }
                 if let Some(conversation_id) = self
                     .db
                     .product_conversation_client_message_owner(
@@ -518,6 +532,20 @@ impl SendChatApplicationService {
             .get_conversation(&req.conversation_id)
             .await
             .map_err(map_conversation_load_error)?;
+        let named_coordinator =
+            if conversation.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator {
+                match self
+                    .db
+                    .coordinator_identity(&conversation.product_conversation_id)
+                    .await
+                    .map_err(map_conversation_load_error)?
+                {
+                    CoordinatorIdentity::Named { name } => Some(name),
+                    CoordinatorIdentity::Ember => None,
+                }
+            } else {
+                None
+            };
         let validated_continuation_opening = if let Some(intent) = self
             .db
             .continuation_dispatch_intent_for_successor(&conversation.id)
@@ -528,6 +556,16 @@ impl SendChatApplicationService {
                     || format!("{}:{}", conversation.id, intent.message_id.as_str())
                         == req.message_id
             }) {
+            if named_coordinator.is_some()
+                && (req.origin != InputOrigin::SystemGenerated
+                    || req.expansion_policy != MessageExpansionPolicy::GeneratedPredecessorContext
+                    || intent.opening_authority != phoenix_core::domain::product_conversation::ContinuationOpeningAuthority::GeneratedPredecessorContext
+                    || req.message_id != intent.message_id.as_str()
+                    || req.text != intent.handoff
+                    || req.user_agent != intent.user_agent)
+            {
+                return Err(SendChatServiceError::IdempotencyConflict);
+            }
             if matches!(
                 req.origin,
                 phoenix_core::domain::db_schema::InputOrigin::RemoteApi { .. }
@@ -559,36 +597,12 @@ impl SendChatApplicationService {
         };
         let request_fingerprint = request_fingerprint(&req)?;
         let submitted = submitted_identity_from_request(&req);
-        match lookup_durable_replay(&self.db, &req, &submitted).await? {
-            DurableReplayOutcome::Missing => {}
-            DurableReplayOutcome::ExactMaterialized => {
-                *replay = SendChatReplay::Direct;
-                return Ok(SendChatOutcome::AlreadyPersisted);
-            }
-            DurableReplayOutcome::ExactUnmaterializedTerminal
-                if matches!(
-                    req.expansion_policy,
-                    MessageExpansionPolicy::RemoteLiteralText { .. }
-                ) =>
-            {
-                *replay = SendChatReplay::Direct;
-                return Ok(SendChatOutcome::AlreadyPersisted);
-            }
-            DurableReplayOutcome::ExactUnmaterializedTerminal => {
-                return Ok(SendChatOutcome::Rejected {
-                    message: "The accepted message was cancelled or failed before delivery."
-                        .to_string(),
-                    code: "turn_terminal",
-                });
-            }
-            DurableReplayOutcome::ExactUnmaterializedLive => {
-                *replay = SendChatReplay::Direct;
-                self.runtime.kick_direct_turn_worker();
-                return Ok(SendChatOutcome::Delivered);
-            }
+        if let Some(outcome) = self.direct_replay(&req, &submitted, replay).await? {
+            return Ok(outcome);
         }
-        if let Some(outcome) =
-            lookup_durable_steering_replay(&self.db, &req, &request_fingerprint).await?
+        if let Some(outcome) = self
+            .steering_replay(&req, &request_fingerprint, named_coordinator.is_some())
+            .await?
         {
             *replay = SendChatReplay::Steering;
             return Ok(outcome);
@@ -626,44 +640,54 @@ impl SendChatApplicationService {
         // this client identity may commit while this request waits for the
         // per-conversation admission gate, so durable replay must be checked
         // again after acquiring the gate and before choosing direct vs queue.
-        match lookup_durable_replay(&self.db, &req, &submitted).await? {
-            DurableReplayOutcome::Missing => {}
-            DurableReplayOutcome::ExactMaterialized => {
-                *replay = SendChatReplay::Direct;
-                return Ok(SendChatOutcome::AlreadyPersisted);
-            }
-            DurableReplayOutcome::ExactUnmaterializedTerminal
-                if matches!(
-                    req.expansion_policy,
-                    MessageExpansionPolicy::RemoteLiteralText { .. }
-                ) =>
-            {
-                *replay = SendChatReplay::Direct;
-                return Ok(SendChatOutcome::AlreadyPersisted);
-            }
-            DurableReplayOutcome::ExactUnmaterializedTerminal => {
-                return Ok(SendChatOutcome::Rejected {
-                    message: "The accepted message was cancelled or failed before delivery."
-                        .to_string(),
-                    code: "turn_terminal",
-                });
-            }
-            DurableReplayOutcome::ExactUnmaterializedLive => {
-                *replay = SendChatReplay::Direct;
-                self.runtime.kick_direct_turn_worker();
-                return Ok(SendChatOutcome::Delivered);
-            }
+        if let Some(outcome) = self.direct_replay(&req, &submitted, replay).await? {
+            return Ok(outcome);
         }
-        if let Some(outcome) =
-            lookup_durable_steering_replay(&self.db, &req, &request_fingerprint).await?
+        if let Some(outcome) = self
+            .steering_replay(&req, &request_fingerprint, named_coordinator.is_some())
+            .await?
         {
             *replay = SendChatReplay::Steering;
             return Ok(outcome);
         }
 
-        let effective_state = self
+        if let Some(name) = named_coordinator.as_deref() {
+            if !self.runtime.named_coordinator_enabled(name) {
+                return Err(SendChatServiceError::NotFound(conversation.id));
+            }
+            if let Some(outcome) = self
+                .named_target_refusal(&conversation, validated_continuation_opening)
+                .await?
+            {
+                return Ok(outcome);
+            }
+            if !req.images.is_empty()
+                || !req.files.is_empty()
+                || (!validated_continuation_opening
+                    && (req.origin != InputOrigin::UserApi
+                        || req.expansion_policy != MessageExpansionPolicy::LiteralText))
+            {
+                return Err(named_input_rejected());
+            }
+        }
+
+        let effective_state = match self
             .effective_state(&conversation.id, &conversation.state)
-            .await?;
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                if named_coordinator.is_some() {
+                    if let Some(outcome) = self
+                        .named_target_refusal(&conversation, validated_continuation_opening)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                return Err(error);
+            }
+        };
         let acceptability = check_user_message_acceptable(&effective_state);
         if let Err(err) = &acceptability {
             if !should_enqueue_steering(&acceptability) {
@@ -676,9 +700,23 @@ impl SendChatApplicationService {
 
         let validated_files = validate_files(&self.db, &req).await?;
         let expanded = expand_request(&self.db, &conversation, &req).await?;
-        let acceptance_state = self
+        let acceptance_state = match self
             .effective_state(&conversation.id, &conversation.state)
-            .await?;
+            .await
+        {
+            Ok(state) => state,
+            Err(error) => {
+                if named_coordinator.is_some() {
+                    if let Some(outcome) = self
+                        .named_target_refusal(&conversation, validated_continuation_opening)
+                        .await?
+                    {
+                        return Ok(outcome);
+                    }
+                }
+                return Err(error);
+            }
+        };
         let acceptance_acceptability = check_user_message_acceptable(&acceptance_state);
         if let Err(err) = &acceptance_acceptability {
             if !should_enqueue_steering(&acceptance_acceptability) {
@@ -816,10 +854,27 @@ impl SendChatApplicationService {
                     .await
             };
             if let Err(error) = enqueue {
+                if named_coordinator.is_some() {
+                    if let Some(outcome) = self.direct_replay(&req, &submitted, replay).await? {
+                        return Ok(outcome);
+                    }
+                    if let Some(outcome) = self
+                        .steering_replay(&req, &request_fingerprint, true)
+                        .await?
+                    {
+                        *replay = SendChatReplay::Steering;
+                        return Ok(outcome);
+                    }
+                    if let Some(outcome) = self.named_target_refusal(&conversation, false).await? {
+                        return Ok(outcome);
+                    }
+                }
                 return map_steering_admission_error(error, replay);
             }
             drop(acceptance_guard);
-            if req.expansion_policy != MessageExpansionPolicy::GeneratedPredecessorContext {
+            if named_coordinator.is_none()
+                && req.expansion_policy != MessageExpansionPolicy::GeneratedPredecessorContext
+            {
                 if let Err(error) = record_pr_auto_fix_context_baseline(
                     self.runtime.db(),
                     &conversation.id,
@@ -932,6 +987,33 @@ impl SendChatApplicationService {
             Err(crate::db::DbError::ProductConversationUnavailable(_)) => {
                 return Ok(history_unavailable_outcome());
             }
+            Err(
+                error @ (crate::db::DbError::NamedCoordinatorStaleHead
+                | crate::db::DbError::MessageConflict(_)),
+            ) if named_coordinator.is_some() => {
+                if let Some(outcome) = self
+                    .named_steering_replay(
+                        &conversation.id,
+                        &submitted.message_id,
+                        &request_fingerprint,
+                    )
+                    .await?
+                {
+                    *replay = SendChatReplay::Steering;
+                    return Ok(outcome);
+                }
+                return if matches!(error, crate::db::DbError::NamedCoordinatorStaleHead) {
+                    Ok(stale_named_head())
+                } else {
+                    Err(SendChatServiceError::IdempotencyConflict)
+                };
+            }
+            Err(crate::db::DbError::NamedCoordinatorOpeningPending) => {
+                return Ok(named_opening_pending())
+            }
+            Err(crate::db::DbError::NamedCoordinatorInputRejected) => {
+                return Err(named_input_rejected())
+            }
             Err(error) => return Err(map_direct_turn_accept_error(error)),
         };
         drop(acceptance_guard);
@@ -956,7 +1038,9 @@ impl SendChatApplicationService {
                 )));
             }
         }
-        if req.expansion_policy != MessageExpansionPolicy::GeneratedPredecessorContext {
+        if named_coordinator.is_none()
+            && req.expansion_policy != MessageExpansionPolicy::GeneratedPredecessorContext
+        {
             if let Err(error) = record_pr_auto_fix_context_baseline(
                 self.runtime.db(),
                 &conversation.id,
@@ -968,6 +1052,102 @@ impl SendChatApplicationService {
             }
         }
         Ok(SendChatOutcome::Delivered)
+    }
+
+    async fn direct_replay(
+        &self,
+        req: &SendChatRequest,
+        submitted: &SubmittedDirectTurnIdentity,
+        replay: &mut SendChatReplay,
+    ) -> Result<Option<SendChatOutcome>, SendChatServiceError> {
+        let outcome = match lookup_durable_replay(&self.db, req, submitted).await? {
+            DurableReplayOutcome::Missing => return Ok(None),
+            DurableReplayOutcome::ExactMaterialized => SendChatOutcome::AlreadyPersisted,
+            DurableReplayOutcome::ExactUnmaterializedTerminal
+                if matches!(
+                    req.expansion_policy,
+                    MessageExpansionPolicy::RemoteLiteralText { .. }
+                ) =>
+            {
+                SendChatOutcome::AlreadyPersisted
+            }
+            DurableReplayOutcome::ExactUnmaterializedTerminal => {
+                return Ok(Some(terminal_send_outcome()))
+            }
+            DurableReplayOutcome::ExactUnmaterializedLive => {
+                self.runtime.kick_direct_turn_worker();
+                SendChatOutcome::Delivered
+            }
+        };
+        *replay = SendChatReplay::Direct;
+        Ok(Some(outcome))
+    }
+
+    async fn steering_replay(
+        &self,
+        req: &SendChatRequest,
+        fingerprint: &str,
+        named: bool,
+    ) -> Result<Option<SendChatOutcome>, SendChatServiceError> {
+        if !named {
+            return lookup_durable_steering_replay(&self.db, req, fingerprint).await;
+        }
+        self.named_steering_replay(&req.conversation_id, &req.message_id, fingerprint)
+            .await
+    }
+
+    async fn named_steering_replay(
+        &self,
+        transcript_id: &str,
+        message_id: &str,
+        fingerprint: &str,
+    ) -> Result<Option<SendChatOutcome>, SendChatServiceError> {
+        let receipt = self
+            .db
+            .named_coordinator_steering_replay(transcript_id, message_id)
+            .await
+            .map_err(map_conversation_load_error)?;
+        match receipt {
+            None => Ok(None),
+            Some(NamedCoordinatorSteeringReplay::Pending {
+                request_fingerprint,
+            }) if request_fingerprint == fingerprint => Ok(Some(SendChatOutcome::QueuedAsSteering)),
+            Some(NamedCoordinatorSteeringReplay::Persisted {
+                request_fingerprint,
+            }) if request_fingerprint == fingerprint => Ok(Some(SendChatOutcome::AlreadyPersisted)),
+            Some(NamedCoordinatorSteeringReplay::NoLongerPending {
+                request_fingerprint,
+            }) if request_fingerprint == fingerprint => Ok(Some(terminal_send_outcome())),
+            Some(_) => Err(SendChatServiceError::IdempotencyConflict),
+        }
+    }
+
+    async fn named_target_refusal(
+        &self,
+        conversation: &crate::db::Conversation,
+        internal_opening: bool,
+    ) -> Result<Option<SendChatOutcome>, SendChatServiceError> {
+        if !self
+            .db
+            .is_current_named_coordinator_transcript(
+                &conversation.product_conversation_id,
+                &conversation.id,
+            )
+            .await
+            .map_err(map_conversation_load_error)?
+        {
+            return Ok(Some(stale_named_head()));
+        }
+        if !internal_opening
+            && self
+                .db
+                .has_pending_continuation_opening(&conversation.id)
+                .await
+                .map_err(map_conversation_load_error)?
+        {
+            return Ok(Some(named_opening_pending()));
+        }
+        Ok(None)
     }
 
     async fn effective_state(
@@ -1231,6 +1411,33 @@ fn map_steering_admission_error(
     }
 }
 
+fn terminal_send_outcome() -> SendChatOutcome {
+    SendChatOutcome::Rejected {
+        message: "The accepted message was cancelled or failed before delivery.".into(),
+        code: "turn_terminal",
+    }
+}
+
+fn stale_named_head() -> SendChatOutcome {
+    SendChatOutcome::Rejected {
+        message: "This Coordinator transcript was superseded. Resolve its name before sending a new message.".into(),
+        code: "stale_head",
+    }
+}
+
+fn named_opening_pending() -> SendChatOutcome {
+    SendChatOutcome::Rejected {
+        message: "reserved continuation opening is pending".into(),
+        code: "continuation_opening_pending",
+    }
+}
+
+fn named_input_rejected() -> SendChatServiceError {
+    SendChatServiceError::AttachmentValidation(
+        "Named Coordinators accept only owner literal_text without attachments.".into(),
+    )
+}
+
 fn steering_queue_full_outcome() -> SendChatOutcome {
     SendChatOutcome::Rejected {
         message: "Steering queue is full; try again once a queued message has been delivered."
@@ -1272,6 +1479,9 @@ fn map_conversation_load_error(error: crate::db::DbError) -> SendChatServiceErro
         | crate::db::DbError::CoordinatorWorkScope(_)
         | crate::db::DbError::ConversationTitleInvalid
         | crate::db::DbError::CurrentCoordinatorRequired
+        | crate::db::DbError::NamedCoordinatorStaleHead
+        | crate::db::DbError::NamedCoordinatorOpeningPending
+        | crate::db::DbError::NamedCoordinatorInputRejected
         | crate::db::DbError::ProductCreationIntentInvalid(_)
         | crate::db::DbError::Serialization(_)
         | crate::db::DbError::SubAgentLifecycleConflict(_)
@@ -1337,6 +1547,9 @@ fn map_direct_turn_accept_error(error: crate::db::DbError) -> SendChatServiceErr
         | crate::db::DbError::CoordinatorWorkScope(_)
         | crate::db::DbError::ConversationTitleInvalid
         | crate::db::DbError::CurrentCoordinatorRequired
+        | crate::db::DbError::NamedCoordinatorStaleHead
+        | crate::db::DbError::NamedCoordinatorOpeningPending
+        | crate::db::DbError::NamedCoordinatorInputRejected
         | crate::db::DbError::ProductCreationIntentInvalid(_)
         | crate::db::DbError::Serialization(_)
         | crate::db::DbError::SubAgentLifecycleConflict(_)
@@ -1559,7 +1772,7 @@ fn persisted_skill_matches(
             })
 }
 
-fn request_fingerprint(req: &SendChatRequest) -> Result<String, SendChatServiceError> {
+pub(crate) fn request_fingerprint(req: &SendChatRequest) -> Result<String, SendChatServiceError> {
     request_fingerprint_version(req, true)
 }
 
@@ -1832,6 +2045,125 @@ mod tests {
         drain.await.unwrap();
         assert!(runtime.fatal_local_authority_is_latched());
         assert!(runtime.acquire_local_authority_pass().is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn named_direct_turn_fence_checks_head_and_opening_inside_write_transaction() {
+        use crate::db::{ContinueOutcome, DbError, NewContinuationDispatchIntent};
+        use phoenix_core::domain::db_schema::InputOrigin;
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let product = db
+            .provision_named_coordinator(
+                "helper",
+                "fixture-model",
+                Default::default(),
+                "fixture-plan",
+            )
+            .await
+            .unwrap();
+        let head = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let input = |transcript: &str, message_id: &str, text: &str, origin, expansion_policy| {
+            let req = SendChatRequest {
+                conversation_id: transcript.into(),
+                message_id: message_id.into(),
+                text: text.into(),
+                origin,
+                expansion_policy,
+                ..request()
+            };
+            let mut payload = prepared_payload(&req, text);
+            payload.delivery.llm_text = None;
+            AcceptAuthoritativeTurn {
+                client_key: ClientTurnKey::new(message_id).unwrap(),
+                prepared: prepared_turn(&ConversationAuthority(transcript.to_string()), &payload),
+                disposition: AcceptedDisposition::Runtime,
+                accepted_at: Timestamp(1),
+            }
+        };
+        let prepared_before_continuation = input(
+            &head,
+            "old-address",
+            "literal",
+            InputOrigin::UserApi,
+            MessageExpansionPolicy::LiteralText,
+        );
+        db.update_conversation_state(
+            &head,
+            &super::ConvState::ContextExhausted {
+                summary: "generated handoff".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let (outcome, _) = db
+            .continue_conversation_with_intent(
+                &head,
+                NewContinuationDispatchIntent::generated_predecessor_context(
+                    ClientTurnKey::new("opening").unwrap(),
+                    "generated handoff".into(),
+                ),
+            )
+            .await
+            .unwrap();
+        let ContinueOutcome::Created(successor) = outcome else {
+            panic!("expected successor")
+        };
+        let repo = db.workflow_repository();
+        assert!(matches!(
+            repo.accept_authoritative_turn(&prepared_before_continuation)
+                .await
+                .established()
+                .unwrap(),
+            Err(DbError::NamedCoordinatorStaleHead)
+        ));
+        let pending = input(
+            &successor.id,
+            "fresh",
+            "literal",
+            InputOrigin::UserApi,
+            MessageExpansionPolicy::LiteralText,
+        );
+        assert!(matches!(
+            repo.accept_authoritative_turn(&pending)
+                .await
+                .established()
+                .unwrap(),
+            Err(DbError::NamedCoordinatorOpeningPending)
+        ));
+        let forged = input(
+            &successor.id,
+            "opening",
+            "not the handoff",
+            InputOrigin::SystemGenerated,
+            MessageExpansionPolicy::GeneratedPredecessorContext,
+        );
+        assert!(matches!(
+            repo.accept_authoritative_turn(&forged)
+                .await
+                .established()
+                .unwrap(),
+            Err(DbError::NamedCoordinatorInputRejected)
+        ));
+        let opening = input(
+            &successor.id,
+            "opening",
+            "generated handoff",
+            InputOrigin::SystemGenerated,
+            MessageExpansionPolicy::GeneratedPredecessorContext,
+        );
+        let accepted = repo
+            .accept_authoritative_turn(&opening)
+            .await
+            .established()
+            .unwrap()
+            .unwrap();
+        assert!(matches!(accepted.outcome, TurnOutcome::Created { .. }));
     }
 
     #[test]

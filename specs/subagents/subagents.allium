@@ -374,6 +374,7 @@ rule SpawnRejectedSystemRootCwd {
     when: SpawnAgentsToolInvoked(invocation, tasks)
     let parent = invocation.parent
     requires: not coordinator_parent(parent)
+    requires: not named_coordinator_parent(parent)
     requires: any_task_effective_cwd_resolves_to_system_root(
         tasks, parent.working_dir)
     ensures: SpawnAgentsRejected(invocation,
@@ -415,6 +416,7 @@ rule SpawnRejectedWorkCwdOutsideWorktree {
 rule SpawnedSubAgentCwdAssignment {
     when: SubAgentSpawnSucceeded(parent, sub_agent, execution_authority, cwd_override)
     requires: not coordinator_parent(parent)
+    requires: not named_coordinator_parent(parent)
     ensures:
         if cwd_override != absent:
             sub_agent.working_dir = cwd_override
@@ -460,6 +462,7 @@ rule SubAgentSpecsResolved {
     when: SpawnAgentsToolInvoked(invocation, tasks)
     let parent = invocation.parent
     requires: not coordinator_parent(parent)
+    requires: not named_coordinator_parent(parent)
     requires: tasks.count >= 1
     requires: tasks.count <= config.max_sub_agents_per_spawn
     requires: parent.execution_authority = write_capable
@@ -1124,13 +1127,16 @@ surface NativeSpawnAdoptionBoundary {
 --   succeeds for the complete batch.
 -- batch_is_admissible(parent: Conversation, tasks: List<SubAgentTask>) -> Boolean
 --   True exactly when the complete batch satisfies every validation and the
---   applicable qualified or sequential Work admission rule.
+--   applicable qualified or sequential Work admission rule. False for a
+--   named Coordinator parent, which has no spawn authority (REQ-NCO-003).
 -- TrustedSharedWorkScopeInstructionsComposed(parent, tasks) -> Boolean
 --   True exactly when parent instructions assign partitioning and integration,
 --   and each Work child is told that trusted collaborators share the exact
 --   WorkScope, to preserve unrelated edits, and to report overlap or conflict.
 -- coordinator_parent(parent: Conversation) -> Boolean
---   True exactly when the durable parent's runtime role is Coordinator.
+--   True exactly when the durable parent belongs to Ember.
+-- named_coordinator_parent(parent: Conversation) -> Boolean
+--   True exactly when the durable parent belongs to a named Coordinator.
 -- filesystem_free_coordinator_child(child: Conversation) -> Boolean
 --   True exactly for an inline Coordinator child whose resolved execution
 --   environment is no_filesystem and which has no WorkScope attachment.

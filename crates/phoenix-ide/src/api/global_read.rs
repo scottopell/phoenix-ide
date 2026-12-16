@@ -1145,33 +1145,16 @@ impl GlobalReadService {
     }
 
     pub(crate) async fn search_request(&self, query: &str) -> Result<RetrievalRequest, String> {
-        let coordinator_chain = self.coordinator_chain_ids().await?;
+        let coordinator_chain = self
+            .db
+            .coordinator_retrieval_exclusions()
+            .await
+            .map_err(|error| format!("failed to read Coordinator retrieval exclusions: {error}"))?;
         Ok(RetrievalRequest::natural_language(
             query,
             RetrievalScope::GlobalExcluding(coordinator_chain),
             SEARCH_TOP_K,
         ))
-    }
-
-    async fn coordinator_chain_ids(&self) -> Result<Vec<String>, String> {
-        let Some(coordinator_id) = self
-            .db
-            .coordinator_conversation_id()
-            .await
-            .map_err(|e| format!("failed to resolve Coordinator: {e}"))?
-        else {
-            return Ok(Vec::new());
-        };
-        let root_id = self
-            .db
-            .chain_root_of(&coordinator_id)
-            .await
-            .map_err(|e| format!("failed to resolve Coordinator chain: {e}"))?
-            .unwrap_or(coordinator_id);
-        self.db
-            .chain_members_forward(&root_id)
-            .await
-            .map_err(|e| format!("failed to read Coordinator chain: {e}"))
     }
 
     pub(crate) async fn read_event_evidence(
@@ -1334,6 +1317,12 @@ impl GlobalReadService {
             .get_conversation(transcript_id.as_str())
             .await
             .map_err(|error| BoundedReadError::Read(format!("transcript not found: {error}")))?;
+        if named_coordinator_transcript(self, &conversation)
+            .await
+            .map_err(|error| BoundedReadError::Read(error.to_string()))?
+        {
+            return Err(BoundedReadError::Read("transcript not found".into()));
+        }
         render_bounded_message_page(
             self,
             conversation,
@@ -1405,17 +1394,20 @@ impl GlobalReadService {
         let reference = raw.trim();
         if let Some(rest) = reference.strip_prefix("@transcript:") {
             let (id, fragment) = split_fragment(rest);
+            let conversation = self
+                .db
+                .get_conversation(id)
+                .await
+                .map_err(map_db_not_found)?;
+            if named_coordinator_transcript(self, &conversation).await? {
+                return Err(AppError::NotFound(id.into()));
+            }
             if let Some(fragment) = fragment {
                 let message_id = message_id_fragment(fragment).ok_or_else(|| {
                     AppError::BadRequest(
                         "transcript fragment must be #message-<message_id>".to_string(),
                     )
                 })?;
-                let conversation = self
-                    .db
-                    .get_conversation(id)
-                    .await
-                    .map_err(map_db_not_found)?;
                 return resolve_bounded_message(self, conversation, message_id, content_limit)
                     .await;
             }
@@ -1428,11 +1420,21 @@ pub async fn resolve_reference(
     State(state): State<AppState>,
     Json(req): Json<ResolveGlobalReferenceRequest>,
 ) -> Result<Json<ResolveGlobalReferenceResponse>, AppError> {
-    Ok(Json(
-        GlobalReadService::from_state(&state)
-            .resolve_reference(&req.reference)
-            .await?,
-    ))
+    let service = GlobalReadService::from_state(&state);
+    if state.password.is_none() {
+        if let Some(exact) = req.reference.trim().strip_prefix("@transcript:") {
+            let (id, _) = split_fragment(exact);
+            let conversation = state
+                .db
+                .get_conversation(id)
+                .await
+                .map_err(map_db_not_found)?;
+            if named_coordinator_transcript(&service, &conversation).await? {
+                super::product_conversations::require_configured_coordinator_auth(&state)?;
+            }
+        }
+    }
+    Ok(Json(service.resolve_reference(&req.reference).await?))
 }
 
 async fn resolve_conversation_read_target(
@@ -2375,30 +2377,43 @@ fn parse_transcript_pins(query: &str) -> Result<Vec<String>, AppError> {
     Ok(pins)
 }
 
+async fn named_coordinator_transcript(
+    service: &GlobalReadService,
+    conv: &Conversation,
+) -> Result<bool, AppError> {
+    if conv.runtime_role != phoenix_core::work_scope::RuntimeRole::Coordinator {
+        return Ok(false);
+    }
+    use phoenix_db::named_coordinators::CoordinatorIdentity;
+    Ok(matches!(
+        service
+            .db
+            .coordinator_identity(&conv.product_conversation_id)
+            .await
+            .map_err(map_db_not_found)?,
+        CoordinatorIdentity::Named { .. }
+    ))
+}
+
 async fn exact_global_domain(
     service: &GlobalReadService,
     conv: &Conversation,
     global: bool,
 ) -> Result<bool, AppError> {
-    let coordinator = service
-        .db
-        .product_conversation_kind(&conv.product_conversation_id)
-        .await
-        .map_err(map_db_not_found)?
-        == Some(phoenix_core::domain::product_conversation::ProductConversationKind::Coordinator);
-    if global
-        && (!coordinator
-            || conv.parent_conversation_id.is_some()
-            || conv.runtime_role != phoenix_core::work_scope::RuntimeRole::User)
+    if conv.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator
+        && conv.parent_conversation_id.is_none()
     {
+        if named_coordinator_transcript(service, conv).await? {
+            return Err(AppError::NotFound(conv.id.clone()));
+        }
+        return Ok(true);
+    }
+    if global {
         return Err(AppError::BadRequest(
-            "Global route requires a Coordinator conversation".into(),
+            "Global route requires an Ember conversation".into(),
         ));
     }
-    let global = coordinator
-        && conv.parent_conversation_id.is_none()
-        && conv.runtime_role == phoenix_core::work_scope::RuntimeRole::User;
-    Ok(global)
+    Ok(false)
 }
 
 async fn resolve_anchored_product_member(
@@ -2657,12 +2672,7 @@ async fn resolve_global_message_target(
     if conversation.parent_conversation_id.is_some() {
         return Err(GlobalMessageTargetError::SubAgentRejected);
     }
-    if service
-        .coordinator_chain_ids()
-        .await
-        .map_err(GlobalMessageTargetError::ResolutionFailed)?
-        .contains(&conversation.id)
-    {
+    if conversation.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator {
         return Err(GlobalMessageTargetError::CoordinatorChainRejected);
     }
     Ok(GlobalMessageTarget::ExactTranscript {
@@ -2990,6 +3000,9 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::CloseFoundationConflict(_)
         | DbError::ProductConversationUnavailable(_)
         | DbError::SteeringQueueFull
+        | DbError::NamedCoordinatorStaleHead
+        | DbError::NamedCoordinatorOpeningPending
+        | DbError::NamedCoordinatorInputRejected
         | DbError::ProductCreationClaimLost
         | DbError::ProductCreationRequestConflict
         | DbError::CloseFoundationPrecondition(_)

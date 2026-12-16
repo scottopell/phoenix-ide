@@ -17,15 +17,45 @@ const MAX_SCHEMA_BYTES: usize = 32 * 1024;
 pub struct ExtensionRuntime {
     snapshot: ExtensionSnapshot,
     manager: Arc<McpClientManager>,
+    named: crate::named_coordinators::NamedCoordinators,
 }
 
 impl ExtensionRuntime {
-    #[must_use]
-    pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
+    pub(crate) fn with_named(
+        snapshot: ExtensionSnapshot,
+        named: crate::named_coordinators::NamedCoordinators,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             manager: Arc::new(McpClientManager::new()),
+            named,
         })
+    }
+
+    pub(crate) fn named_instructions(&self, name: &str) -> Option<Arc<str>> {
+        self.named.instructions(name)
+    }
+
+    pub(crate) fn bind_named(
+        &self,
+        identity: &ProductConversationId,
+    ) -> Option<CoordinatorExtensions> {
+        self.snapshot
+            .named_policy_for(identity)
+            .map(|policy| CoordinatorExtensions {
+                policy,
+                manager: Arc::clone(&self.manager),
+            })
+    }
+
+    #[must_use]
+    pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
+        Self::with_named(snapshot, Default::default())
+    }
+
+    #[cfg(test)]
+    pub(super) async fn shutdown_for_test(&self) {
+        self.manager.shutdown().await;
     }
 
     /// Connect the activated servers, wait (bounded) for them to settle, and

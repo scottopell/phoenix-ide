@@ -3038,6 +3038,14 @@ impl ConversationExecutionEnvironment {
     }
 }
 
+/// Prompt and tool authority, distinct from the persisted coordinator role.
+#[derive(Debug, Clone)]
+pub enum RuntimeProfile {
+    Ordinary,
+    Ember,
+    NamedCoordinator { instructions: std::sync::Arc<str> },
+}
+
 /// Context for a conversation (immutable configuration)
 #[derive(Debug, Clone)]
 pub struct ConvContext {
@@ -3106,8 +3114,7 @@ pub struct ConvContext {
     /// agent (see `specs/agents/`). Replaces the base preamble in the system
     /// prompt (REQ-AG-006). Only ever set for sub-agents.
     pub persona: Option<String>,
-    /// True only for the singleton global Coordinator runtime.
-    pub is_coordinator: bool,
+    pub profile: RuntimeProfile,
 }
 
 /// Default context window for unknown models (conservative)
@@ -3168,7 +3175,7 @@ impl ConvContext {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: crate::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: RuntimeProfile::Ordinary,
         }
     }
 
@@ -3189,8 +3196,46 @@ impl ConvContext {
             access_plan,
         );
         context.resource_scope = crate::work_scope::ResourceScopeKey::Coordinator;
-        context.is_coordinator = true;
+        context.profile = RuntimeProfile::Ember;
         context
+    }
+
+    #[must_use]
+    pub fn named_coordinator(
+        conversation_id: impl Into<String>,
+        model_id: impl Into<String>,
+        context_window: usize,
+        output_budget: usize,
+        access_plan: Option<String>,
+        instructions: std::sync::Arc<str>,
+    ) -> Self {
+        let mut context = Self::with_execution_environment(
+            conversation_id,
+            ConversationExecutionEnvironment::NoFilesystem,
+            model_id,
+            context_window,
+            output_budget,
+            access_plan,
+        );
+        context.resource_scope =
+            crate::work_scope::ResourceScopeKey::Unattached(context.conversation_id.clone());
+        context.profile = RuntimeProfile::NamedCoordinator { instructions };
+        context
+    }
+
+    #[must_use]
+    pub fn is_ember(&self) -> bool {
+        matches!(self.profile, RuntimeProfile::Ember)
+    }
+
+    #[must_use]
+    pub fn is_named_coordinator(&self) -> bool {
+        matches!(self.profile, RuntimeProfile::NamedCoordinator { .. })
+    }
+
+    #[must_use]
+    pub fn is_ordinary_parent(&self) -> bool {
+        matches!(self.profile, RuntimeProfile::Ordinary) && !self.is_sub_agent
     }
 
     /// Return the conversation's filesystem root.
@@ -3272,7 +3317,7 @@ impl ConvContext {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: crate::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: RuntimeProfile::Ordinary,
         }
     }
 }

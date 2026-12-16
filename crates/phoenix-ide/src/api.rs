@@ -133,6 +133,10 @@ async fn reconcile_startup_continuations(
 }
 
 impl AppState {
+    pub(crate) fn named_coordinator_enabled(&self, name: &str) -> bool {
+        self.password.is_some() && self.runtime.named_coordinator_enabled(name)
+    }
+
     /// Federation is available only when startup found an owner password.
     pub fn federation(&self) -> Option<federation::FederationEnabled> {
         self.runtime.federation()

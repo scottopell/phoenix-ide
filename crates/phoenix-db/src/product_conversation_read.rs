@@ -10,6 +10,20 @@ use tracing::Instrument;
 
 use crate::{Database, DbError, DbResult, MessageContent, MessageType};
 
+pub(crate) async fn require_no_pending_named_opening_tx(
+    connection: &mut SqliteConnection,
+    transcript_id: &str,
+) -> DbResult<()> {
+    let pending: bool = sqlx::query_scalar(Database::PENDING_CONTINUATION_OPENING_SQL)
+        .bind(transcript_id)
+        .fetch_one(connection)
+        .await?;
+    if pending {
+        return Err(DbError::NamedCoordinatorOpeningPending);
+    }
+    Ok(())
+}
+
 // Shared by native routing and integrations that offer native conversation links.
 pub(crate) const ORDINARY_PRODUCT_ROUTE_PREDICATE: &str = "p.kind = 'ordinary' AND c.runtime_role = 'user' AND c.parent_conversation_id IS NULL AND NOT EXISTS (SELECT 1 FROM product_creation_jobs creation WHERE creation.product_conversation_id = p.id AND creation.status <> 'published')";
 
@@ -1118,32 +1132,79 @@ impl Database {
                 ProductConversationKind::Coordinator,
             )
             .await?;
-            let aggregate = Self::get_product_conversation_on(
+            Self::read_coordinator_product_snapshot_on(
                 &mut tx,
                 &resolved.product_conversation_id,
-                ProductConversationKind::Coordinator,
-            )
-            .await?;
-            let latest_opening =
-                Self::read_continuation_opening_on(&mut tx, &aggregate.latest_transcript_row_id)
-                    .await?;
-            let messages = Self::get_product_conversation_messages_page_on(
-                &mut tx,
-                aggregate.product_conversation.id(),
+                Some(resolved.requested_transcript_row_id),
                 before,
                 limit,
             )
-            .await?;
-            Ok(CoordinatorConversationSnapshotRead {
-                aggregate,
-                latest_opening,
-                messages,
-                requested_transcript_row_id: resolved.requested_transcript_row_id,
-            })
+            .await
         }
         .await;
         tx.rollback().await?;
         result
+    }
+
+    /// Transcript IDs excluded from general conversation retrieval.
+    ///
+    /// # Errors
+    /// Returns an error if Coordinator transcript membership cannot be read.
+    pub async fn coordinator_retrieval_exclusions(&self) -> DbResult<Vec<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT id FROM conversations WHERE runtime_role = 'coordinator'")
+                .fetch_all(&self.pool)
+                .await?,
+        )
+    }
+
+    /// Read Coordinator history by exact product ID, never by transcript ID or slug.
+    ///
+    /// # Errors
+    /// Returns an error for absent/non-Coordinator products or invalid persisted topology.
+    pub async fn read_coordinator_product_snapshot_by_id(
+        &self,
+        product_id: &ProductConversationId,
+        before: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> DbResult<CoordinatorConversationSnapshotRead> {
+        let mut tx = self.pool.begin().await?;
+        let result =
+            Self::read_coordinator_product_snapshot_on(&mut tx, product_id, None, before, limit)
+                .await;
+        tx.rollback().await?;
+        result
+    }
+
+    async fn read_coordinator_product_snapshot_on(
+        connection: &mut SqliteConnection,
+        product_id: &ProductConversationId,
+        requested_transcript_row_id: Option<String>,
+        before: Option<(i64, i64, String)>,
+        limit: usize,
+    ) -> DbResult<CoordinatorConversationSnapshotRead> {
+        let aggregate = Self::get_product_conversation_on(
+            connection,
+            product_id,
+            ProductConversationKind::Coordinator,
+        )
+        .await?;
+        let latest_opening =
+            Self::read_continuation_opening_on(connection, &aggregate.latest_transcript_row_id)
+                .await?;
+        let messages = if limit == 0 {
+            Vec::new()
+        } else {
+            Self::get_product_conversation_messages_page_on(connection, product_id, before, limit)
+                .await?
+        };
+        Ok(CoordinatorConversationSnapshotRead {
+            requested_transcript_row_id: requested_transcript_row_id
+                .unwrap_or_else(|| aggregate.latest_transcript_row_id.clone()),
+            aggregate,
+            latest_opening,
+            messages,
+        })
     }
 
     pub(crate) async fn resolve_ordinary_product_conversation_on(
@@ -1167,6 +1228,8 @@ impl Database {
             "SELECT c.product_conversation_id, c.id
              FROM conversations c JOIN product_conversations p ON p.id = c.product_conversation_id
              WHERE p.kind = ?2 AND c.runtime_role = ?3 AND c.parent_conversation_id IS NULL
+               AND (?2 <> 'coordinator' OR EXISTS (SELECT 1 FROM conversations global_head
+                   WHERE global_head.product_conversation_id = p.id AND global_head.coordinator_head = 1))
                AND NOT EXISTS (SELECT 1 FROM product_creation_jobs creation
                    WHERE creation.product_conversation_id = p.id AND creation.status <> 'published')
                AND (p.id = ?1 OR c.id = ?1 OR c.slug = ?1)

@@ -439,6 +439,9 @@ async fn continue_with_operation(
             | DbError::Serialization(_)
             | DbError::CloseFoundationConflict(_)
             | DbError::SteeringQueueFull
+            | DbError::NamedCoordinatorStaleHead
+            | DbError::NamedCoordinatorOpeningPending
+            | DbError::NamedCoordinatorInputRejected
             | DbError::ProductCreationClaimLost
             | DbError::ProductCreationRequestConflict
             | DbError::CloseFoundationPrecondition(_)

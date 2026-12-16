@@ -33,6 +33,8 @@ config {
 -- peer_bearer_shape(value: String) -> Boolean
 --     True exactly when value is `phx_peer_` followed by 43 URL-safe base64
 --     characters, the complete receiver-issued peer bearer credential domain.
+-- named_coordinator(conversation: bedrock/Conversation) -> Boolean
+--     True for a transcript whose persisted product binding is named and is not Ember.
 
 ------------------------------------------------------------
 -- External Entities
@@ -183,6 +185,7 @@ surface OwnerConversation {
         UserTriggersContinuation(conversation, operation_id)
             when conversation.core_status in { idle, recoverable_continuation_failure }
         CreateShareToken(conversation)
+            when not named_coordinator(conversation)
         RevokeShareToken(conversation)
             when conversation.share_token != null
 }
@@ -202,6 +205,9 @@ surface SharedConversation {
         conversation.context_usage_ratio
 
     -- No provides block: viewers cannot trigger any actions.
+
+    @guarantee NamedHistoryIsNotShared
+        -- A named Coordinator transcript cannot be served through this surface.
 
     @guarantee LiveUpdates
         -- When the conversation has a running runtime, the viewer attaches
@@ -299,6 +305,7 @@ rule CreateShareToken {
     when: CreateShareToken(conversation)
 
     requires: config.auth_enabled
+    requires: not named_coordinator(conversation)
     requires: conversation.share_token = null
 
     ensures: ShareToken.created(
