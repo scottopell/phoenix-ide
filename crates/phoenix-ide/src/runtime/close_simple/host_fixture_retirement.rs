@@ -1,5 +1,5 @@
 //! One fresh effect in a private hosted fixture. Not a crash-recovery protocol.
-//! The caller owns the TempDir, fences admission and all cooperative mutations
+//! The caller owns the `TempDir`, fences admission and all cooperative mutations
 //! there (including repository mutations via the plan), and supplies its owned
 //! process inventory. The fixture has no bind mounts or independently writable
 //! aliases. POSIX check + unlink is not hostile same-UID containment.
@@ -302,6 +302,7 @@ fn record(
 
 /// The returned inventory tuple is minted *after* both removals, while the
 /// same plan still owns the mutation guard. Does not authorize DB finalization.
+#[allow(clippy::too_many_lines)]
 pub(super) fn retire_fresh(
     plan: &ValidatedManagedPlan,
     temp: &Path,
