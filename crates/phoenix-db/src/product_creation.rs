@@ -184,9 +184,46 @@ async fn bind_fresh_project_scope(
 pub struct ProjectCreationPublicationSnapshot {
     pub accepted: AcceptedProjectWorkspace,
     pub plan: ProjectWorkspacePlan,
+    /// Filesystem observations under the caller's locks, ordered by managed root ordinal.
+    pub managed_roots: Vec<(i64, ProjectManagedRetirementTarget)>,
     pub composition_authority: Option<ProjectCompositionAuthority>,
     pub composition_stage_identity: Option<crate::project_root_capture::DirectoryIdentity>,
     pub link_receipts: Vec<ProjectCompositionLinkReceipt>,
+}
+
+#[cfg(any(test, feature = "test-support"))]
+async fn project_publication_managed_roots_match(
+    conn: &mut SqliteConnection,
+    request_id: &str,
+    claim: &ProductCreationClaim,
+    snapshot: &ProjectCreationPublicationSnapshot,
+) -> DbResult<bool> {
+    let mut observed = snapshot.managed_roots.iter();
+    for planned in &snapshot.plan.roots {
+        let ProjectRootIntent::ManagedGit { resolved, .. } = &planned.intent else {
+            continue;
+        };
+        let Some((ordinal, target)) = observed.next() else {
+            return Ok(false);
+        };
+        if *ordinal != planned.ordinal
+            || target.registration.is_none()
+            || resolved != &target.repository
+            || planned.managed_checkout_path.as_deref() != Some(target.destination.as_str())
+            || Database::project_managed_retirement_target_on(
+                conn,
+                request_id,
+                *ordinal,
+                Some(claim.generation),
+            )
+            .await?
+            .as_ref()
+                != Some(target)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(observed.next().is_none())
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -888,6 +925,71 @@ pub struct ProjectCreationCapture {
     roots: Vec<ProjectCreationRootCapture>,
 }
 
+/// Physical evidence for one exact, direct child of the repository's Git `worktrees` admin directory.
+/// The caller must verify that relationship and observe the directory under the repository lock.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProjectManagedRegistrationWitness {
+    admin_name: String,
+    identity: crate::project_root_capture::DirectoryIdentity,
+}
+
+impl ProjectManagedRegistrationWitness {
+    pub fn new(
+        admin_name: String,
+        identity: crate::project_root_capture::DirectoryIdentity,
+    ) -> DbResult<Self> {
+        if admin_name.is_empty()
+            || matches!(admin_name.as_str(), "." | "..")
+            || admin_name.contains(['/', '\\', ':'])
+            || admin_name.chars().any(char::is_control)
+            || [&identity.device, &identity.file, &identity.birth]
+                .iter()
+                .any(|part| part.is_empty())
+        {
+            return Err(DbError::ProductCreationIntentInvalid(
+                "invalid Project managed Git registration witness".into(),
+            ));
+        }
+        Ok(Self {
+            admin_name,
+            identity,
+        })
+    }
+
+    #[must_use]
+    pub fn admin_name(&self) -> &str {
+        &self.admin_name
+    }
+
+    #[must_use]
+    pub fn identity(&self) -> &crate::project_root_capture::DirectoryIdentity {
+        &self.identity
+    }
+
+    fn from_row(row: &sqlx::sqlite::SqliteRow) -> DbResult<Option<Self>> {
+        match (
+            row.try_get("registration_admin_name")?,
+            row.try_get("registration_identity_device")?,
+            row.try_get("registration_identity_file")?,
+            row.try_get("registration_identity_birth")?,
+        ) {
+            (None, None, None, None) => Ok(None),
+            (Some(name), Some(device), Some(file), Some(birth)) => Self::new(
+                name,
+                crate::project_root_capture::DirectoryIdentity {
+                    device,
+                    file,
+                    birth,
+                },
+            )
+            .map(Some),
+            _ => Err(DbError::ProductCreationIntentInvalid(
+                "partial Project managed Git registration witness".into(),
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectManagedRetirementTarget {
     pub repository: String,
@@ -895,6 +997,8 @@ pub struct ProjectManagedRetirementTarget {
     pub oid: String,
     pub token: String,
     pub identity: crate::project_root_capture::DirectoryIdentity,
+    /// `None` is legacy checkout-only evidence, not authority over a registration.
+    pub registration: Option<ProjectManagedRegistrationWitness>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -952,6 +1056,7 @@ pub struct MarkProjectManagedRootPresent<'a> {
     pub oid: &'a str,
     pub token: &'a str,
     pub identity: &'a crate::project_root_capture::DirectoryIdentity,
+    pub registration: &'a ProjectManagedRegistrationWitness,
 }
 
 impl ProjectCreationCapture {
@@ -1911,7 +2016,9 @@ impl Database {
         let mut targets = Vec::with_capacity(accepted.len());
         for ordinal in accepted {
             let row = sqlx::query("SELECT r.repository_identity, r.resource_identity, r.ownership_token, root.exact_checkout_oid,
-                i.identity_device, i.identity_file, i.identity_birth
+                i.identity_device, i.identity_file, i.identity_birth,
+                i.registration_admin_name, i.registration_identity_device,
+                i.registration_identity_file, i.registration_identity_birth
                 FROM product_creation_project_roots root
                 JOIN product_creation_resource_reservations r ON r.id = root.request_id || ':project-root:' || root.ordinal
                   AND r.request_id = root.request_id AND r.repository_identity = root.resolved_path
@@ -1936,6 +2043,7 @@ impl Database {
                         file: row.try_get("identity_file")?,
                         birth: row.try_get("identity_birth")?,
                     },
+                    registration: ProjectManagedRegistrationWitness::from_row(&row)?,
                 },
             ));
         }
@@ -1947,8 +2055,20 @@ impl Database {
         request_id: &str,
         ordinal: i64,
     ) -> DbResult<Option<ProjectManagedRetirementTarget>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::project_managed_retirement_target_on(&mut conn, request_id, ordinal, None).await
+    }
+
+    async fn project_managed_retirement_target_on(
+        conn: &mut SqliteConnection,
+        request_id: &str,
+        ordinal: i64,
+        generation: Option<i64>,
+    ) -> DbResult<Option<ProjectManagedRetirementTarget>> {
         let row = sqlx::query("SELECT r.repository_identity, r.resource_identity, r.ownership_token,
-            root.exact_checkout_oid, i.identity_device, i.identity_file, i.identity_birth
+            root.exact_checkout_oid, i.identity_device, i.identity_file, i.identity_birth,
+            i.registration_admin_name, i.registration_identity_device,
+            i.registration_identity_file, i.registration_identity_birth
             FROM product_creation_project_roots root
             JOIN product_creation_projects project ON project.request_id = root.request_id
             JOIN product_creation_resource_reservations r ON r.id = root.request_id || ':project-root:' || root.ordinal
@@ -1956,8 +2076,9 @@ impl Database {
             JOIN product_creation_project_realized_roots i ON i.reservation_id = r.id
             WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.kind = 'git_checkout'
                 AND project.git_policy = 'managed_worktree' AND root.exact_checkout_oid IS NOT NULL
-                AND r.status = 'present' AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0")
-            .bind(request_id).bind(ordinal).fetch_optional(&self.pool).await?;
+                AND r.status = 'present' AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0
+                AND (?3 IS NULL OR r.generation = ?3)")
+            .bind(request_id).bind(ordinal).bind(generation).fetch_optional(conn).await?;
         row.map(|r| {
             Ok(ProjectManagedRetirementTarget {
                 repository: r.try_get("repository_identity")?,
@@ -1969,6 +2090,7 @@ impl Database {
                     file: r.try_get("identity_file")?,
                     birth: r.try_get("identity_birth")?,
                 },
+                registration: ProjectManagedRegistrationWitness::from_row(&r)?,
             })
         })
         .transpose()
@@ -1988,9 +2110,11 @@ impl Database {
             oid,
             token,
             identity,
+            registration,
         } = input;
-        let now = self.product_creation_fence_now();
+        let reservation_id = format!("{request_id}:project-root:{ordinal}");
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let now = self.product_creation_fence_now();
         let result = sqlx::query("UPDATE product_creation_resource_reservations SET status = 'present', updated_at_unix_micros = ?1
             WHERE id = ?2 AND request_id = ?3 AND generation = ?4 AND repository_identity = ?5
               AND resource_identity = ?6 AND ownership_token = ?7 AND status IN ('reserved', 'present')
@@ -2002,19 +2126,31 @@ impl Database {
                 AND job.status = 'claimed' AND job.claim_generation = ?4 AND job.claim_worker_id = ?10
                 AND job.claim_token = ?11 AND job.claim_lease_until_unix_micros > ?1
                 AND job.published_product_id IS NULL AND job.published_conversation_id IS NULL)
-              AND NOT EXISTS (SELECT 1 FROM product_creation_project_realized_roots i WHERE i.reservation_id = product_creation_resource_reservations.id
-                  AND (i.identity_device <> ?12 OR i.identity_file <> ?13 OR i.identity_birth <> ?14))")
-            .bind(now).bind(format!("{request_id}:project-root:{ordinal}")).bind(request_id).bind(claim.generation)
+              AND ((status = 'reserved' AND NOT EXISTS (
+                    SELECT 1 FROM product_creation_project_realized_roots i WHERE i.reservation_id = ?2))
+                OR EXISTS (SELECT 1 FROM product_creation_project_realized_roots i
+                    WHERE i.reservation_id = ?2
+                      AND i.identity_device = ?12 AND i.identity_file = ?13 AND i.identity_birth = ?14
+                      AND i.registration_admin_name = ?15 AND i.registration_identity_device = ?16
+                      AND i.registration_identity_file = ?17 AND i.registration_identity_birth = ?18))")
+            .bind(now).bind(&reservation_id).bind(request_id).bind(claim.generation)
             .bind(repository).bind(destination).bind(token).bind(ordinal).bind(oid)
             .bind(&claim.worker_id).bind(&claim.token).bind(&identity.device).bind(&identity.file).bind(&identity.birth)
+            .bind(registration.admin_name()).bind(&registration.identity().device)
+            .bind(&registration.identity().file).bind(&registration.identity().birth)
             .execute(&mut *tx).await?;
         if result.rows_affected() != 1 {
             tx.rollback().await?;
             return Ok(false);
         }
-        sqlx::query("INSERT INTO product_creation_project_realized_roots (reservation_id, identity_device, identity_file, identity_birth)
-            VALUES (?1, ?2, ?3, ?4) ON CONFLICT(reservation_id) DO NOTHING")
-            .bind(format!("{request_id}:project-root:{ordinal}")).bind(&identity.device).bind(&identity.file).bind(&identity.birth)
+        // The writer lock covers both the exact guard and this insert; conflicts can only be exact retries.
+        sqlx::query("INSERT INTO product_creation_project_realized_roots
+                (reservation_id, identity_device, identity_file, identity_birth, registration_admin_name,
+                 registration_identity_device, registration_identity_file, registration_identity_birth)
+            VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(reservation_id) DO NOTHING")
+            .bind(&reservation_id).bind(&identity.device).bind(&identity.file).bind(&identity.birth)
+            .bind(registration.admin_name()).bind(&registration.identity().device)
+            .bind(&registration.identity().file).bind(&registration.identity().birth)
             .execute(&mut *tx).await?;
         tx.commit().await?;
         Ok(true)
@@ -3482,6 +3618,17 @@ impl Database {
                 || input.git_publication.is_some()
                 || snapshot.composition_authority.is_none()
                 || snapshot.plan.roots.len() < 2
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+            if !project_publication_managed_roots_match(
+                &mut tx,
+                &input.request_id,
+                &input.claim,
+                snapshot,
+            )
+            .await?
             {
                 tx.rollback().await?;
                 return Ok(false);
@@ -7008,7 +7155,7 @@ mod product_creation_tests {
             retirement_lookup(db, product, scope).await,
             ProjectManagedRetirementLookup::Inconsistent
         );
-        sqlx::query("INSERT INTO product_creation_project_realized_roots VALUES ('binding-request:project-root:2', '1', '2', '3')").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_realized_roots (reservation_id, identity_device, identity_file, identity_birth) VALUES ('binding-request:project-root:2', '1', '2', '3')").execute(db.pool()).await.unwrap();
         sqlx::query("DROP TRIGGER project_managed_roots_immutable_delete")
             .execute(db.pool())
             .await
@@ -7176,6 +7323,7 @@ mod product_creation_tests {
         let snapshot = ProjectCreationPublicationSnapshot {
             accepted,
             plan,
+            managed_roots: Vec::new(),
             composition_authority: None,
             composition_stage_identity: None,
             link_receipts: Vec::new(),
