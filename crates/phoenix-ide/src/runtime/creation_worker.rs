@@ -10198,7 +10198,7 @@ mod product_creation_delivery_replay_tests {
             .expect("normal Close inspects the project");
         assert!(matches!(
             refused,
-            crate::runtime::close_simple::CloseResult::Blocked(_)
+            crate::runtime::close_simple::CloseResult::Blocked { .. }
         ));
         assert!(managed_checkout.exists() && admin_dir.exists());
         let close_result = close_manager
