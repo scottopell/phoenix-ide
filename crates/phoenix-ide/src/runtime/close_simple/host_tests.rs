@@ -1328,13 +1328,10 @@ mod fresh_effect {
         let case = Case::new(1);
         let plan = case.plan().unwrap();
         std::os::unix::fs::symlink("missing", &case.guard).unwrap();
-        let failure = match fixture_retirement::retire_fresh(
-            &plan,
-            case.temp.path(),
-            &IdleFixture::default(),
-        ) {
-            Err(failure) => failure,
-            Ok(_) => panic!("occupied guard must refuse before the effect"),
+        let Err(failure) =
+            fixture_retirement::retire_fresh(&plan, case.temp.path(), &IdleFixture::default())
+        else {
+            panic!("occupied guard must refuse before the effect");
         };
         assert!(!failure.effect_possible);
         assert_eq!(case.guard.read_link().unwrap(), Path::new("missing"));

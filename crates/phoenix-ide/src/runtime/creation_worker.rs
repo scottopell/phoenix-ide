@@ -477,6 +477,7 @@ struct ReadyManagedProjectRootInput<'a> {
     planned_checkout_path: &'a str,
 }
 
+#[allow(clippy::too_many_lines)]
 async fn observe_ready_managed_project_root(
     input: ReadyManagedProjectRootInput<'_>,
 ) -> Result<ReadyProjectRoot, String> {
@@ -5353,6 +5354,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn project_observation_rejects_unregistered_matching_checkout() {
         let (_temp, repo) = initialized_product_repository();
         let repo = std::fs::canonicalize(repo).unwrap();
