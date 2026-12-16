@@ -10323,6 +10323,8 @@ mod product_creation_delivery_replay_tests {
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         Continue,
         #[cfg(any(target_os = "linux", target_os = "macos"))]
+        BashAdmission,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
         ReplacedAdmin,
     }
 
@@ -10341,6 +10343,22 @@ mod product_creation_delivery_replay_tests {
             MixedCloseCase::Continue,
         ))
         .await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn mixed_project_private_close_qualifies_bash_admission() {
+        if !crate::tools::bash::native_launcher_available() {
+            return;
+        }
+        phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(180),
+            Box::pin(mixed_project_publication_and_close(
+                MixedCloseCase::BashAdmission,
+            )),
+        )
+        .await
+        .expect("Bash admission qualification completes");
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -10864,10 +10882,101 @@ mod product_creation_delivery_replay_tests {
             guard_name.push(managed_checkout.file_name().unwrap());
             guard_name.push(".closing");
             let guard = managed_checkout.with_file_name(guard_name);
-            close_manager
-                .fixture_interrupt_managed_close(db, &published_product, temp)
-                .await
-                .expect("checked rename reaches the interruption boundary");
+            let qualification = if matches!(close_case, MixedCloseCase::BashAdmission) {
+                use phoenix_core::work_scope::ResourceScopeKey;
+                use phoenix_tools::Tool;
+                use tokio::sync::Semaphore;
+
+                let semaphore = || Arc::new(Semaphore::new(0));
+                let checkpoints = crate::runtime::close_simple::FixtureBashCheckpoints {
+                    before_effect: semaphore(),
+                    release_effect: semaphore(),
+                    before_finalizer: semaphore(),
+                    release_finalizer: semaphore(),
+                };
+                let probe = phoenix_tools::bash::BashAdmissionProbe {
+                    scope: ResourceScopeKey::Work(managed_scope.scope.clone()),
+                    reserved: semaphore(),
+                    release: semaphore(),
+                    sealed: semaphore(),
+                };
+                close_manager
+                    .bash_handles()
+                    .set_admission_probe(probe.clone());
+                let context = phoenix_tools::ToolContext::new(
+                    tokio_util::sync::CancellationToken::new(),
+                    published_conversation_id.to_string(),
+                    managed_checkout.clone(),
+                    close_manager.browser_sessions().clone(),
+                    close_manager.bash_handles().clone(),
+                    Arc::new(phoenix_llm::ModelRegistry::new_empty()),
+                    phoenix_terminal::ActiveTerminals::new(),
+                    close_manager.tmux_registry().clone(),
+                    Some(managed_checkout.clone()),
+                    managed_scope.scope.clone(),
+                );
+                let first_context = context.clone();
+                let first = tokio::spawn(async move {
+                    phoenix_tools::bash::BashTool.run(
+                        serde_json::json!({"op":"run", "cmd":"printf qualification-bash", "wait_seconds":30}),
+                        first_context,
+                    ).await
+                });
+                probe.reserved.acquire().await.unwrap().forget();
+                let effect = close_manager.fixture_qualify_bash_managed_close(
+                    db,
+                    &published_product,
+                    temp,
+                    false,
+                    &checkpoints,
+                );
+                let exercise = async {
+                    probe.sealed.acquire().await.unwrap().forget();
+                    assert!(checkpoints.before_effect.try_acquire().is_err());
+                    assert!(managed_checkout.is_dir() && admin_dir.is_dir() && !guard.exists());
+                    let late = phoenix_tools::bash::BashTool
+                        .run(
+                            serde_json::json!({"op":"run", "cmd":"true", "wait_seconds":30}),
+                            context.clone(),
+                        )
+                        .await;
+                    assert!(
+                        late.output().contains("bash launch admission is closed"),
+                        "{}",
+                        late.output()
+                    );
+                    probe.release.add_permits(1);
+                    let first = first.await.unwrap();
+                    assert!(
+                        first.output().contains("qualification-bash"),
+                        "{}",
+                        first.output()
+                    );
+                    checkpoints.before_effect.acquire().await.unwrap().forget();
+                    let late = phoenix_tools::bash::BashTool
+                        .run(
+                            serde_json::json!({"op":"run", "cmd":"true", "wait_seconds":30}),
+                            context.clone(),
+                        )
+                        .await;
+                    assert!(
+                        late.output().contains("bash launch admission is closed"),
+                        "{}",
+                        late.output()
+                    );
+                    assert!(managed_checkout.is_dir() && admin_dir.is_dir() && !guard.exists());
+                    checkpoints.release_effect.add_permits(1);
+                };
+                let (result, ()) = tokio::join!(effect, exercise);
+                result.expect("checked rename reaches the interruption boundary");
+                Some((checkpoints, context))
+            } else {
+                close_manager
+                    .fixture_interrupt_managed_close(db, &published_product, temp)
+                    .await
+                    .expect("checked rename reaches the interruption boundary");
+                None
+            };
             assert!(!managed_checkout.exists());
             assert!(guard.is_dir() && admin_dir.is_dir());
             assert!(matches!(
@@ -10982,10 +11091,63 @@ mod product_creation_delivery_replay_tests {
                 let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'").bind(published_conversation_id).fetch_one(db.pool()).await.unwrap();
                 assert_eq!(outcomes, 0);
             } else {
-                close_manager
-                    .fixture_continue_managed_close(db, &published_product, temp)
-                    .await
-                    .expect("reobserved pair completes Close");
+                if let Some((checkpoints, context)) = qualification {
+                    use phoenix_tools::Tool;
+                    let effect = close_manager.fixture_qualify_bash_managed_close(
+                        db,
+                        &published_product,
+                        temp,
+                        true,
+                        &checkpoints,
+                    );
+                    let exercise = async {
+                        checkpoints.before_effect.acquire().await.unwrap().forget();
+                        let late = phoenix_tools::bash::BashTool
+                            .run(
+                                serde_json::json!({"op":"run", "cmd":"true", "wait_seconds":30}),
+                                context.clone(),
+                            )
+                            .await;
+                        assert!(
+                            late.output().contains("bash launch admission is closed"),
+                            "{}",
+                            late.output()
+                        );
+                        assert!(guard.is_dir() && admin_dir.is_dir());
+                        checkpoints.release_effect.add_permits(1);
+                        checkpoints
+                            .before_finalizer
+                            .acquire()
+                            .await
+                            .unwrap()
+                            .forget();
+                        let late = phoenix_tools::bash::BashTool
+                            .run(
+                                serde_json::json!({"op":"run", "cmd":"true", "wait_seconds":30}),
+                                context.clone(),
+                            )
+                            .await;
+                        assert!(
+                            late.output().contains("bash launch admission is closed"),
+                            "{}",
+                            late.output()
+                        );
+                        assert!(matches!(
+                            db.rerunnable_close_target(&published_product)
+                                .await
+                                .unwrap(),
+                            crate::db::RerunnableCloseLookup::Open(_)
+                        ));
+                        checkpoints.release_finalizer.add_permits(1);
+                    };
+                    let (result, ()) = tokio::join!(effect, exercise);
+                    result.expect("reobserved pair completes Close");
+                } else {
+                    close_manager
+                        .fixture_continue_managed_close(db, &published_product, temp)
+                        .await
+                        .expect("reobserved pair completes Close");
+                }
                 assert!(!managed_checkout.exists() && !guard.exists() && !admin_dir.exists());
                 assert_eq!(registration_count(), 0);
                 assert!(matches!(

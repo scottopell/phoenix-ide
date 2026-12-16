@@ -1126,6 +1126,15 @@ async fn live_turn_blocks_close_until_its_conversation_is_terminal() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[derive(Clone)]
+pub(crate) struct FixtureBashCheckpoints {
+    pub before_effect: Arc<tokio::sync::Semaphore>,
+    pub release_effect: Arc<tokio::sync::Semaphore>,
+    pub before_finalizer: Arc<tokio::sync::Semaphore>,
+    pub release_finalizer: Arc<tokio::sync::Semaphore>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RuntimeManager {
     pub(crate) async fn fixture_interrupt_managed_close(
         self: &Arc<Self>,
@@ -1133,7 +1142,7 @@ impl RuntimeManager {
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
     ) -> Result<(), String> {
-        self.fixture_drive_managed_close(db, product, temp, false)
+        self.fixture_drive_managed_close(db, product, temp, false, None)
             .await
     }
 
@@ -1143,7 +1152,19 @@ impl RuntimeManager {
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
     ) -> Result<(), String> {
-        self.fixture_drive_managed_close(db, product, temp, true)
+        self.fixture_drive_managed_close(db, product, temp, true, None)
+            .await
+    }
+
+    pub(crate) async fn fixture_qualify_bash_managed_close(
+        self: &Arc<Self>,
+        db: &crate::db::Database,
+        product: &ProductConversationId,
+        temp: &tempfile::TempDir,
+        moved: bool,
+        checkpoints: &FixtureBashCheckpoints,
+    ) -> Result<(), String> {
+        self.fixture_drive_managed_close(db, product, temp, moved, Some(checkpoints))
             .await
     }
 
@@ -1154,6 +1175,7 @@ impl RuntimeManager {
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
         moved: bool,
+        checkpoints: Option<&FixtureBashCheckpoints>,
     ) -> Result<(), String> {
         let gate = self.conversation_admission(product.as_str()).await;
         let _serialized = gate.lock().await;
@@ -1211,52 +1233,98 @@ impl RuntimeManager {
         {
             return Err("fixture requires exactly one managed root and no other worktree".into());
         }
-        self.fixture_runtime_proofs(&target).await?;
-        let temp = temp.path().to_path_buf();
-        let (plan, receipt) = tokio::task::spawn_blocking(move || -> Result<_, String> {
-            let processes = fresh_effect::IdleFixture::default();
-            if moved {
-                let plan = ValidatedManagedPlan::acquire_moved_state(targets)
-                    .map_err(|e| format!("{e:?}"))?;
-                let receipt = fixture_retirement::continue_moved(&plan, &temp, &processes)
-                    .map_err(|e| e.error.to_string())?;
-                Ok((plan, Some(receipt)))
-            } else {
-                let plan = ValidatedManagedPlan::acquire(targets).map_err(|e| format!("{e:?}"))?;
-                match fixture_retirement::interrupt_after_checked_rename(&plan, &temp, &processes) {
-                    Err(failure)
-                        if failure.effect_possible
-                            && failure.error.to_string()
-                                == "injected interruption after checked rename" =>
-                    {
-                        Ok((plan, None))
+        let mut fences = Vec::new();
+        for scope in &target.scopes {
+            let key = ResourceScopeKey::Work(scope.scope.clone());
+            match self.bash_handles().try_begin_teardown(&key).await {
+                Some(fence) => fences.push((key, fence)),
+                None => {
+                    for (key, fence) in &fences {
+                        self.bash_handles()
+                            .reopen_spawn_admission(key, fence.generation())
+                            .await;
                     }
-                    Err(failure) => Err(failure.error.to_string()),
-                    Ok(_) => Err("fixture interruption unexpectedly returned a receipt".into()),
+                    return Err("fixture Bash admission already sealed".into());
                 }
             }
-        })
-        .await
-        .map_err(|e| e.to_string())??;
-        if let Some(receipt) = receipt {
-            let proofs = self.fixture_runtime_proofs(&target).await?;
-            let finish = db
-                .finish_rerunnable_close_with_managed_receipts_for_fixture(
-                    product,
-                    &target,
-                    proofs,
-                    &[receipt],
-                    &closed_message(1),
-                )
-                .await
-                .map_err(|e| e.to_string())?;
-            if !matches!(finish, RerunnableCloseFinish::Closed { .. }) {
-                return Err("fixture product entered History before finalization".into());
+        }
+        let result = async {
+            if let Some(checkpoints) = checkpoints {
+                checkpoints.before_effect.add_permits(1);
+                checkpoints.release_effect.acquire().await.unwrap().forget();
+            }
+            self.fixture_runtime_proofs(&target).await?;
+            let temp = temp.path().to_path_buf();
+            let (plan, receipt) = tokio::task::spawn_blocking(move || -> Result<_, String> {
+                let processes = fresh_effect::IdleFixture::default();
+                if moved {
+                    let plan = ValidatedManagedPlan::acquire_moved_state(targets)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let receipt = fixture_retirement::continue_moved(&plan, &temp, &processes)
+                        .map_err(|e| e.error.to_string())?;
+                    Ok((plan, Some(receipt)))
+                } else {
+                    let plan =
+                        ValidatedManagedPlan::acquire(targets).map_err(|e| format!("{e:?}"))?;
+                    match fixture_retirement::interrupt_after_checked_rename(
+                        &plan, &temp, &processes,
+                    ) {
+                        Err(failure)
+                            if failure.effect_possible
+                                && failure.error.to_string()
+                                    == "injected interruption after checked rename" =>
+                        {
+                            Ok((plan, None))
+                        }
+                        Err(failure) => Err(failure.error.to_string()),
+                        Ok(_) => Err("fixture interruption unexpectedly returned a receipt".into()),
+                    }
+                }
+            })
+            .await
+            .map_err(|e| e.to_string())??;
+            if let Some(receipt) = receipt {
+                if let Some(checkpoints) = checkpoints {
+                    checkpoints.before_finalizer.add_permits(1);
+                    checkpoints
+                        .release_finalizer
+                        .acquire()
+                        .await
+                        .unwrap()
+                        .forget();
+                }
+                let proofs = self.fixture_runtime_proofs(&target).await?;
+                let finish = db
+                    .finish_rerunnable_close_with_managed_receipts_for_fixture(
+                        product,
+                        &target,
+                        proofs,
+                        &[receipt],
+                        &closed_message(1),
+                    )
+                    .await
+                    .map_err(|e| e.to_string())?;
+                if !matches!(finish, RerunnableCloseFinish::Closed { .. }) {
+                    return Err("fixture product entered History before finalization".into());
+                }
+            }
+            drop(plan);
+            Ok(())
+        }
+        .await;
+        if !moved || result.is_err() {
+            for (key, fence) in &fences {
+                if !self
+                    .bash_handles()
+                    .reopen_spawn_admission(key, fence.generation())
+                    .await
+                {
+                    return Err("fixture Bash admission generation changed".into());
+                }
             }
         }
-        drop(plan);
         drop(acceptance);
-        Ok(())
+        result
     }
 
     async fn fixture_runtime_proofs(
@@ -1304,8 +1372,7 @@ mod fresh_effect {
     use super::*;
     use std::cell::Cell;
 
-    // This disposable fixture never launches an owned runtime resource. Git
-    // setup commands have exited; filesystem and writer inspections are real.
+    // Git setup commands have exited; the fixture checks runtime inventory before effects.
     #[derive(Default)]
     pub(super) struct IdleFixture(Cell<bool>);
     impl OwnedProcesses for IdleFixture {

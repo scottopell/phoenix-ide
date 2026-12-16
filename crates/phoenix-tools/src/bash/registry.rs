@@ -726,6 +726,15 @@ pub struct BashLifecycleEvent {
 /// path.
 pub type BashLifecycleSink = tokio::sync::mpsc::UnboundedSender<BashLifecycleEvent>;
 
+#[cfg(feature = "test-support")]
+#[derive(Debug, Clone)]
+pub struct BashAdmissionProbe {
+    pub scope: ResourceScopeKey,
+    pub reserved: Arc<tokio::sync::Semaphore>,
+    pub release: Arc<tokio::sync::Semaphore>,
+    pub sealed: Arc<tokio::sync::Semaphore>,
+}
+
 /// Top-level registry: maps `ResourceScopeKey` -> per-`ResourceScopeKey` handle table.
 ///
 /// One registry instance per Phoenix process. Owned by the runtime layer
@@ -734,6 +743,8 @@ pub type BashLifecycleSink = tokio::sync::mpsc::UnboundedSender<BashLifecycleEve
 /// continuation chain share its handle table (REQ-BASH-WS-001).
 #[derive(Debug, Default)]
 pub struct BashHandleRegistry {
+    #[cfg(feature = "test-support")]
+    admission_probe: std::sync::Mutex<Option<BashAdmissionProbe>>,
     inner: RwLock<HashMap<ResourceScopeKey, Arc<RwLock<ResourceScopeKeyHandles>>>>,
     handles_by_id: Arc<RwLock<HashMap<HandleId, RegisteredHandle>>>,
     /// Per-handle ring byte cap. Defaults to [`RING_BUFFER_BYTES`]; tests
@@ -750,6 +761,26 @@ pub struct BashHandleRegistry {
 }
 
 impl BashHandleRegistry {
+    #[cfg(feature = "test-support")]
+    pub fn set_admission_probe(&self, probe: BashAdmissionProbe) {
+        *self.admission_probe.lock().unwrap() = Some(probe);
+    }
+
+    #[cfg(feature = "test-support")]
+    pub(crate) async fn probe_reserved(&self, scope: &ResourceScopeKey) {
+        let probe = self
+            .admission_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|p| &p.scope == scope)
+            .cloned();
+        if let Some(probe) = probe {
+            probe.reserved.add_permits(1);
+            probe.release.acquire().await.unwrap().forget();
+        }
+    }
+
     /// Create a registry with default caps and no lifecycle sink.
     #[must_use]
     pub fn new() -> Self {
@@ -759,6 +790,8 @@ impl BashHandleRegistry {
             ring_bytes_cap: RING_BUFFER_BYTES,
             live_handle_cap: LIVE_HANDLE_CAP,
             lifecycle_sink: None,
+            #[cfg(feature = "test-support")]
+            admission_probe: std::sync::Mutex::new(None),
         }
     }
 
@@ -774,6 +807,8 @@ impl BashHandleRegistry {
             ring_bytes_cap: RING_BUFFER_BYTES,
             live_handle_cap: LIVE_HANDLE_CAP,
             lifecycle_sink: sink,
+            #[cfg(feature = "test-support")]
+            admission_probe: std::sync::Mutex::new(None),
         }
     }
 
@@ -787,6 +822,8 @@ impl BashHandleRegistry {
             ring_bytes_cap,
             live_handle_cap,
             lifecycle_sink: None,
+            #[cfg(feature = "test-support")]
+            admission_probe: std::sync::Mutex::new(None),
         }
     }
 
@@ -1401,6 +1438,16 @@ impl BashHandleRegistry {
             drop(table);
             (entry, generation)
         };
+        #[cfg(feature = "test-support")]
+        if let Some(probe) = self
+            .admission_probe
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|p| &p.scope == work_scope)
+        {
+            probe.sealed.add_permits(1);
+        }
         loop {
             let notified = {
                 let mut table = entry.write().await;

@@ -722,6 +722,12 @@ async fn run_run_with_identity_probe_mode(
         Err(SpawnChildError::Unregistered(_)) => reservation.mark_unregistered(),
         Err(SpawnChildError::NotSpawned(_)) => {}
     }
+    #[cfg(feature = "test-support")]
+    if launched.is_ok() {
+        registry
+            .probe_reserved(&spawn_context.lifecycle_scope)
+            .await;
+    }
     let fallback_cmd = cmd.to_string();
     let fallback_label = label.clone();
     let cmd = cmd.to_string();
