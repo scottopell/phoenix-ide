@@ -10043,7 +10043,10 @@ mod product_creation_delivery_replay_tests {
                 deleted_worktrees: 1
             }
         );
-        assert!(!managed_checkout.exists(), "Close retires the managed checkout");
+        assert!(
+            !managed_checkout.exists(),
+            "Close retires the managed checkout"
+        );
         assert!(
             !admin_dir.exists(),
             "Close retires its Git worktree registration"
