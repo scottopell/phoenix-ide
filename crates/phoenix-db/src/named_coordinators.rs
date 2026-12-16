@@ -262,8 +262,11 @@ pub(crate) async fn require_unused_named_chat_id_tx(
            JOIN durable_turns turn ON turn.conversation_id = member.id AND turn.client_turn_key = ?1
            WHERE identity.name <> 'ember'
            UNION ALL
-           SELECT 1 FROM steering_acceptance_receipts
-           WHERE message_id = ?1 AND named_accepted_transcript_id IS NOT NULL
+           SELECT 1 FROM steering_acceptance_receipts WHERE message_id = ?1
+           UNION ALL
+           SELECT 1 FROM messages WHERE message_id = ?1
+           UNION ALL
+           SELECT 1 FROM steering_messages WHERE message_id = ?1
            UNION ALL
            SELECT 1 FROM continuation_dispatch_intents intent
            JOIN conversations member ON member.id = intent.successor_conversation_id
@@ -338,6 +341,31 @@ mod tests {
             user_agent: None,
             skill_invocation: None,
         }
+    }
+
+    #[tokio::test]
+    async fn named_steering_refuses_a_uuid_already_persisted_by_ember() {
+        let db = Database::open_in_memory().await.unwrap();
+        let ember = db
+            .get_or_create_coordinator(None, LlmLanguage::default())
+            .await
+            .unwrap();
+        let (_, head) = provision(&db, "helper").await;
+        db.add_message(
+            "existing-message",
+            &ember.id,
+            &crate::MessageContent::user("Synthetic input"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.append_steering_entry(&head, &steer("existing-message"), "fixture")
+                .await,
+            Err(DbError::MessageConflict(_))
+        ));
+        assert!(db.get_steering_queue(&head).await.unwrap().is_empty());
     }
 
     #[tokio::test]
