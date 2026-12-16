@@ -1292,3 +1292,14 @@ mod fresh_effect {
         assert!(case.admin.join("gitdir").is_file());
     }
 }
+
+#[test]
+fn fixture_teardown_rejects_stale_fence_outcome() {
+    use phoenix_tools::bash::registry::{BashRetirementOutcome, CascadeBashReport};
+
+    let stale = BashRetirementOutcome::StaleGeneration(CascadeBashReport::default());
+    assert!(super::fixture_teardown_report(stale).is_err());
+
+    let retired = BashRetirementOutcome::Retired(CascadeBashReport::default());
+    assert!(super::fixture_teardown_report(retired).is_ok());
+}

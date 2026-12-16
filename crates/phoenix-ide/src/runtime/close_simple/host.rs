@@ -15,7 +15,7 @@ use phoenix_db::{
     ProjectManagedRetirementTarget, RerunnableCloseFinish, RerunnableCloseLookup,
     RerunnableCloseTarget,
 };
-use phoenix_tools::bash::registry::BashTeardownGeneration;
+use phoenix_tools::bash::registry::{BashRetirementOutcome, BashTeardownGeneration};
 
 use super::{
     Blocker, BlockerKind, CloseOutcome, OwnedProcesses, RunningOwnedProcess, WorktreeTarget,
@@ -856,6 +856,17 @@ fn registration_naming(original: &Path) -> Result<Option<PathBuf>, String> {
     Ok(None)
 }
 
+fn fixture_teardown_report(
+    outcome: BashRetirementOutcome,
+) -> Result<phoenix_tools::bash::registry::CascadeBashReport, ()> {
+    match outcome {
+        BashRetirementOutcome::Retired(report) | BashRetirementOutcome::AbsenceVerified(report) => {
+            Ok(report)
+        }
+        BashRetirementOutcome::StaleGeneration(_) => Err(()),
+    }
+}
+
 struct HostProcesses {
     runtime: Arc<RuntimeManager>,
     handle: tokio::runtime::Handle,
@@ -929,11 +940,19 @@ impl HostProcesses {
                     .lock()
                     .expect("Close stop record poisoned")
                     .push((scope.key.clone(), Some(generation)));
-                runtime
+                let outcome = runtime
                     .bash_handles()
                     .complete_teardown(&fence)
-                    .await
-                    .into_report()
+                    .await;
+                match fixture_teardown_report(outcome) {
+                    Ok(report) => report,
+                    Err(()) => {
+                        return Err(format!(
+                            "bash in {}: fixture teardown fence was superseded",
+                            scope.key
+                        ));
+                    }
+                }
             } else {
                 let bash = crate::tools::bash::registry::cascade_bash_on_delete(
                     runtime.bash_handles(),
