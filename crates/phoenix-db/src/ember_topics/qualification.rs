@@ -53,6 +53,9 @@ async fn unattended_burst_reaches_three_independent_leads_within_budget() {
     let path = dir.path().join("recap.sqlite");
     let path = path.to_str().unwrap();
     let db = Database::open(path).await.unwrap();
+    crate::migrations::run_pending_migrations(db.pool())
+        .await
+        .unwrap();
     let ember = db
         .get_or_create_coordinator(None, LlmLanguage::default())
         .await
@@ -250,7 +253,10 @@ async fn recap_and_feedback_are_hidden_from_both_generic_query_audiences() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("private.sqlite");
     let path = file.to_str().unwrap();
-    let _db = Database::open(path).await.unwrap();
+    let db = Database::open(path).await.unwrap();
+    crate::migrations::run_pending_migrations(db.pool())
+        .await
+        .unwrap();
     for audience in [
         CoordinatorQueryAudience::Local,
         CoordinatorQueryAudience::Peer,
@@ -384,4 +390,150 @@ async fn tool_only_seed_advances_when_live_inference_has_no_route_or_spend() {
             36
         );
     }
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn replay_grouped_baseline_and_separate_recap_against_the_same_endorsement() {
+    use crate::coordinator_scanner::{
+        ScanAction, ScanApplyOutcome, ScanPreparation, ScanQuote, ScanReservation, ScanResult,
+    };
+    use crate::coordinator_tracking::TrackingKind;
+
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = db
+        .get_or_create_coordinator(None, LlmLanguage::default())
+        .await
+        .unwrap()
+        .id;
+    let text = format!(
+        "These three suggested questions were useful: {} {} {}",
+        LEADS[0].1, LEADS[1].1, LEADS[2].1
+    );
+    user(&db, &ember, "shared-endorsement", 1, &text).await;
+    db.ember_topic_set_mode(Mode::On).await.unwrap();
+    let now = 1_000_000;
+    let metrics = || ScanMetrics {
+        elapsed_ms: 1,
+        usage: None,
+    };
+    let Step::Ready(batch) = db.ember_topic_prepare(now, true).await.unwrap() else {
+        panic!("expected recap source")
+    };
+    let fragment = &batch.batch.fragments[0];
+    let proposals: Vec<_> = LEADS
+        .iter()
+        .map(|(title, q)| topic(title, fragment, q))
+        .collect();
+    let bytes = serde_json::to_vec(&batch.batch).unwrap().len() + super::super::INSTRUCTIONS.len();
+    let receipt = db
+        .ember_topic_reserve(*batch, bytes, now)
+        .await
+        .unwrap()
+        .unwrap();
+    db.ember_topic_finish(
+        receipt,
+        Ok(serde_json::from_value(json!({"topics": proposals})).unwrap()),
+        metrics(),
+        now,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        db.ember_topic_state(None, now).await.unwrap().topics.len(),
+        3
+    );
+    let count: i64 = sqlx::query_scalar("SELECT count(*) FROM coordinator_tracking_items")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+    assert_eq!(count, 0);
+
+    let profile = ScanProfile {
+        connection: ScanConnection::Codex,
+        endpoint_hash: [1; 32],
+        prompt_hash: [2; 32],
+        instruction_bytes: 64,
+    };
+    let ScanPreparation::Ready(batch) = db
+        .prepare_coordinator_scan(Some(&profile), now)
+        .await
+        .established()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected baseline source")
+    };
+    let fragment = batch
+        .input()
+        .fragments
+        .iter()
+        .find(|f| f.message_id == "shared-endorsement")
+        .unwrap();
+    let quote = |q: &str| ScanQuote {
+        fragment_id: fragment.fragment_id.clone(),
+        quotation: q.to_owned(),
+    };
+    // This fixture reproduces the reported grouping, not a prediction of baseline model quality.
+    let result = ScanResult::Complete {
+        actions: vec![
+            ScanAction::New {
+                kind: TrackingKind::Bookmark,
+                title: "Kiln and bike storage".into(),
+                note: "Two questions were useful".into(),
+                resumption: "Revisit if asked".into(),
+                quotes: vec![quote(LEADS[0].1), quote(LEADS[1].1)],
+            },
+            ScanAction::New {
+                kind: TrackingKind::Bookmark,
+                title: "Seed swaps".into(),
+                note: "A useful question".into(),
+                resumption: "Revisit if asked".into(),
+                quotes: vec![quote(LEADS[2].1)],
+            },
+        ],
+    };
+    let bytes = profile.instruction_bytes + serde_json::to_vec(batch.input()).unwrap().len();
+    let ScanReservation::Reserved(attempt) = db
+        .reserve_coordinator_scan(batch, bytes, now)
+        .await
+        .established()
+        .unwrap()
+        .unwrap()
+    else {
+        panic!("expected baseline reservation")
+    };
+    let applied = db
+        .apply_coordinator_scan(
+            &attempt,
+            &result,
+            ScanMetrics {
+                elapsed_ms: 1,
+                usage: Some(crate::coordinator_scanner::ScanUsage {
+                    input_tokens: None,
+                    cache_read_tokens: None,
+                    cache_creation_tokens: None,
+                    output_tokens: Some(100),
+                }),
+            },
+            now,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+    assert!(
+        matches!(
+            applied,
+            ScanApplyOutcome::Applied {
+                changed_item_count: 2,
+                ..
+            }
+        ),
+        "{applied:?}"
+    );
+    assert_eq!(
+        db.ember_topic_state(None, now).await.unwrap().topics.len(),
+        3
+    );
 }
