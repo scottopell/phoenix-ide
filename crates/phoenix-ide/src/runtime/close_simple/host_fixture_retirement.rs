@@ -1,4 +1,4 @@
-//! One fresh effect in a private hosted fixture. Not a crash-recovery protocol.
+//! One fresh effect in a private offline fixture. Not a crash-recovery protocol.
 //! The caller owns the `TempDir`, fences admission and all cooperative mutations
 //! there (including repository mutations via the plan), and supplies its owned
 //! process inventory. The fixture has no bind mounts or independently writable
@@ -251,20 +251,46 @@ fn remove_tree(parent: &File, leaf: &OsStr, dir: &File, depth: usize) -> io::Res
     Ok(())
 }
 
-fn listing(repository: &Path, original: &Path, guard: &Path, expected: usize) -> io::Result<()> {
+fn listing(
+    repository: &Path,
+    original: &Path,
+    guard: &Path,
+    expected: usize,
+    moved: bool,
+) -> io::Result<()> {
     let list =
         crate::git_ops::run_git_for_test(repository, &["worktree", "list", "--porcelain", "-z"])
             .map_err(io::Error::other)?;
     // This narrow fixture permits no missing/stale or aliased worktree
     // registrations, even for a sibling. Never count a lossy path match.
     require(!list.contains('\u{fffd}'), "non-UTF8 registration listing")?;
+    for record in list.split("\0\0").filter(|record| !record.is_empty()) {
+        let mut fields = record.split('\0');
+        let path = fields
+            .next()
+            .and_then(|field| field.strip_prefix("worktree "))
+            .ok_or_else(|| io::Error::other("invalid worktree registration record"))?;
+        let prunable = fields.any(|field| field == "prunable" || field.starts_with("prunable "));
+        require(
+            !prunable || (moved && Path::new(path) == original),
+            "unexpected prunable worktree registration",
+        )?;
+    }
     let mut roots = std::collections::BTreeSet::new();
     for path in list.split('\0').filter_map(|s| s.strip_prefix("worktree ")) {
         let path = Path::new(path);
-        require(
-            path != guard && path.canonicalize()?.as_os_str() == path.as_os_str(),
-            "ambiguous registration path",
-        )?;
+        if moved && path == original {
+            require(!original.exists(), "original checkout reappeared")?;
+            require(
+                guard.canonicalize()?.as_os_str() == guard.as_os_str(),
+                "ambiguous moved checkout path",
+            )?;
+        } else {
+            require(
+                path != guard && path.canonicalize()?.as_os_str() == path.as_os_str(),
+                "ambiguous registration path",
+            )?;
+        }
         require(roots.insert(path), "duplicate worktree registration")?;
     }
     require(
@@ -368,7 +394,7 @@ fn retire_fresh_inner(
         fresh.as_slice() == std::slice::from_ref(&w),
         "host witness changed",
     )?;
-    listing(repo, original, &w.guard, 1)?;
+    listing(repo, original, &w.guard, 1, false)?;
     checkout.check_parent(&fixture)?;
     admin.check_parent(&fixture)?;
     let root = checkout.open(checkout.leaf, &w.root.identity)?;
@@ -551,6 +577,8 @@ fn finish_moved(
     same(fstat(registration)?, named(&admin.parent, admin.leaf)?)?;
     check_admin(registration, w)?;
     absent(&checkout.parent, checkout.leaf)?;
+    same(fstat(repository)?, fstat(fixture.open(repo)?)?)?;
+    listing(repo, original, &w.guard, 1, true)?;
     *effect_possible = true;
     remove_tree(&checkout.parent, guard, &moved, 0)?;
     let checkout_gone = || -> io::Result<()> {
@@ -567,7 +595,7 @@ fn finish_moved(
     absent(&admin.parent, admin.leaf)?;
     checkout_gone()?;
     same(fstat(repository)?, fstat(fixture.open(repo)?)?)?;
-    listing(repo, original, &w.guard, 0)?;
+    listing(repo, original, &w.guard, 0, false)?;
     Ok(ManagedRootRetirementReceipt {
         scope: w.scope.clone(),
         ordinal: w.ordinal,

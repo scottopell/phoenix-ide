@@ -1213,7 +1213,7 @@ impl RuntimeManager {
         }
         self.fixture_runtime_proofs(&target).await?;
         let temp = temp.path().to_path_buf();
-        let (plan, receipt) = tokio::task::spawn_blocking(move || {
+        let (plan, receipt) = tokio::task::spawn_blocking(move || -> Result<_, String> {
             let processes = fresh_effect::IdleFixture::default();
             if moved {
                 let plan = ValidatedManagedPlan::acquire_moved_state(targets)
@@ -1446,25 +1446,33 @@ mod fresh_effect {
         drop(moved_attempt);
 
         let displaced = case.admin.with_file_name("admin-displaced");
-        let original_admin_metadata = std::fs::metadata(&case.admin).unwrap();
-        let admin_files: Vec<_> = std::fs::read_dir(&case.admin)
-            .unwrap()
-            .map(|entry| {
-                let entry = entry.unwrap();
-                (entry.file_name(), std::fs::read(entry.path()).unwrap())
-            })
-            .collect();
-        std::fs::rename(&case.admin, &displaced).unwrap();
-        std::fs::create_dir(&case.admin).unwrap();
-        for (name, bytes) in admin_files {
-            std::fs::write(case.admin.join(name), bytes).unwrap();
+        fn copy_tree(source: &Path, destination: &Path) {
+            let metadata = std::fs::symlink_metadata(source).unwrap();
+            assert!(!metadata.file_type().is_symlink());
+            if metadata.is_dir() {
+                std::fs::create_dir(destination).unwrap();
+                for entry in std::fs::read_dir(source).unwrap() {
+                    let entry = entry.unwrap();
+                    copy_tree(&entry.path(), &destination.join(entry.file_name()));
+                }
+            } else {
+                assert!(metadata.is_file());
+                std::fs::copy(source, destination).unwrap();
+            }
+            std::fs::set_permissions(destination, metadata.permissions()).unwrap();
+            let copy_metadata = std::fs::metadata(destination).unwrap();
+            assert_eq!(metadata.permissions(), copy_metadata.permissions());
+            assert_eq!(metadata.is_dir(), copy_metadata.is_dir());
+            if metadata.is_file() {
+                assert_eq!(metadata.len(), copy_metadata.len());
+                assert_eq!(
+                    std::fs::read(source).unwrap(),
+                    std::fs::read(destination).unwrap()
+                );
+            }
         }
-        let replacement_metadata = std::fs::metadata(&case.admin).unwrap();
-        assert_eq!(original_admin_metadata.len(), replacement_metadata.len());
-        assert_eq!(
-            original_admin_metadata.permissions(),
-            replacement_metadata.permissions()
-        );
+        std::fs::rename(&case.admin, &displaced).unwrap();
+        copy_tree(&displaced, &case.admin);
         let replacement_attempt = case.moved_plan();
         assert!(
             replacement_attempt.is_err(),
@@ -1525,6 +1533,48 @@ mod fresh_effect {
         assert!(!failure.effect_possible);
         assert!(case.guard.is_dir());
         assert!(displaced.is_dir());
+    }
+
+    #[test]
+    fn moved_continuation_refuses_stale_or_aliased_sibling_registration_before_deletion() {
+        for alias in [false, true] {
+            let case = Case::new(0);
+            {
+                let plan = case.plan().unwrap();
+                fixture_retirement::interrupt_after_checked_rename(
+                    &plan,
+                    case.temp.path(),
+                    &IdleFixture::default(),
+                )
+                .unwrap_err();
+            }
+            let plan = case.moved_plan().unwrap();
+            let home = case.checkout.parent().unwrap();
+            let other = home.join("other");
+            let registration = home.join("repo/.git/worktrees/other/gitdir");
+            let bad_root = if alias {
+                let path = home.join("other-alias");
+                std::os::unix::fs::symlink(&other, &path).unwrap();
+                path
+            } else {
+                home.join("missing-sibling")
+            };
+            std::fs::write(
+                &registration,
+                format!("{}\n", bad_root.join(".git").display()),
+            )
+            .unwrap();
+            let failure = fixture_retirement::continue_moved(
+                &plan,
+                case.temp.path(),
+                &IdleFixture::default(),
+            )
+            .unwrap_err();
+            assert!(!failure.effect_possible);
+            assert!(!case.checkout.exists());
+            assert!(case.guard.is_dir() && case.admin.is_dir() && other.is_dir());
+            assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
+        }
     }
 
     #[test]
