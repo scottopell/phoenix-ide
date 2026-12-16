@@ -17394,7 +17394,8 @@ pub(crate) mod tests {
         prior.pool().close().await;
 
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 207).await.unwrap(), 1);
+        run_pending_migrations(db.pool()).await.unwrap();
         assert_eq!(
             db.coordinator_identity(&ember.product_conversation_id)
                 .await
