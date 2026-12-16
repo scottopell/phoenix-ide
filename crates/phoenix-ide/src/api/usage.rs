@@ -1065,6 +1065,10 @@ pub async fn usage_conversation_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = super::handlers::require_configured_owner_for_transcript(&state, &id).await
+    {
+        return error.into_response();
+    }
     let turns_projection =
         match crate::analytics::project_usage_turns_for_root(&state.db, &id).await {
             Ok(t) => t,

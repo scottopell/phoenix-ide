@@ -2384,14 +2384,13 @@ async fn named_coordinator_transcript(
     if conv.runtime_role != phoenix_core::work_scope::RuntimeRole::Coordinator {
         return Ok(false);
     }
-    use phoenix_db::named_coordinators::CoordinatorIdentity;
     Ok(matches!(
         service
             .db
             .coordinator_identity(&conv.product_conversation_id)
             .await
             .map_err(map_db_not_found)?,
-        CoordinatorIdentity::Named { .. }
+        phoenix_db::named_coordinators::CoordinatorIdentity::Named { .. }
     ))
 }
 
@@ -2859,6 +2858,9 @@ async fn resolve_chain(
         .get_conversation(root_id)
         .await
         .map_err(map_db_not_found)?;
+    if named_coordinator_transcript(service, &root).await? {
+        return Err(AppError::NotFound(root.id));
+    }
     let members = service
         .db
         .chain_members_forward(root_id)
@@ -2919,6 +2921,9 @@ async fn resolve_work(
         .get_conversation(id)
         .await
         .map_err(map_db_not_found)?;
+    if named_coordinator_transcript(service, &root).await? {
+        return Err(AppError::NotFound(root.id));
+    }
     let chain_root = service
         .db
         .chain_root_of(id)

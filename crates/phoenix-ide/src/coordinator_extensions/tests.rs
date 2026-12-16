@@ -1303,7 +1303,7 @@ impl phoenix_llm::LlmService for ProposalModel {
         Ok(phoenix_llm::LlmResponse::non_streaming(
             vec![block],
             !is_proposal,
-            Default::default(),
+            phoenix_llm::Usage::default(),
         ))
     }
 
@@ -1371,31 +1371,47 @@ async fn proposal_request(state: &crate::api::AppState, path: &str, body: Option
 }
 
 async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &str) {
-    use crate::{db::ConvState, runtime::SseEvent};
-    let mut events = state.runtime.subscribe(transcript).await.unwrap();
+    let events = state.runtime.subscribe(transcript).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
     let response = proposal_request(
         state,
         &format!("/api/conversations/{transcript}/chat"),
         Some(json!({
-            "text": text, "message_id": uuid::Uuid::new_v4(), "expansion_policy": "literal_text",
+            "text": text, "message_id": id, "expansion_policy": "literal_text",
         })),
     )
     .await;
     assert_eq!(response["queued"], true);
+    wait_for_proposal_turn(state, transcript, events).await;
+    let qualified = format!("{transcript}:{id}");
+    assert!(state.db.get_messages(transcript).await.unwrap().iter().any(|message| {
+        (message.message_id == qualified || message.message_id == id)
+            && message.origin == crate::db::InputOrigin::UserApi
+            && matches!(&message.content, crate::db::MessageContent::User(content) if content.text == text && content.llm_text.is_none())
+    }));
+}
+
+async fn wait_for_proposal_turn(
+    state: &crate::api::AppState,
+    transcript: &str,
+    mut events: tokio::sync::broadcast::Receiver<crate::runtime::SseEvent>,
+) {
+    use crate::{db::ConvState, runtime::SseEvent};
     let outcome = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         let mut requested = false;
         loop {
-            match events.recv().await.unwrap() {
-                SseEvent::StateChange {
-                    state: ConvState::LlmRequesting { .. } | ConvState::SeededLlmRequesting { .. },
-                    ..
-                } => requested = true,
-                SseEvent::StateChange {
-                    state: ConvState::Idle,
-                    ..
-                } if requested => break,
-                SseEvent::ConversationBecameTerminal { .. } => break,
-                _ => {}
+            let event = events.recv().await.unwrap();
+            if matches!(event, SseEvent::ConversationBecameTerminal { .. }) {
+                break;
+            }
+            if let SseEvent::StateChange { state, .. } = event {
+                if requested && matches!(state, ConvState::Idle) {
+                    break;
+                }
+                requested |= matches!(
+                    state,
+                    ConvState::LlmRequesting { .. } | ConvState::SeededLlmRequesting { .. }
+                );
             }
         }
     })
@@ -1417,9 +1433,9 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     let ledger = fixture.anchor.join("proposals.jsonl");
     let db_path = fixture.anchor.join("fixture.db");
     let db_path = db_path.to_str().unwrap();
-    let db = Database::open(db_path).await.unwrap();
+    let db = Database::open_migrated_for_test(db_path).await.unwrap();
     let ember = db
-        .get_or_create_coordinator(None, Default::default())
+        .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
         .await
         .unwrap();
     db.create_conversation(
@@ -1540,6 +1556,20 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     assert_eq!(after["product_conversation_id"], product);
     assert_eq!(after["latest_transcript_row_id"], successor.id);
     assert!(after.to_string().contains("Saved mock-001."));
+    assert!(after["writable_transcript_row_id"].is_null());
+    let events = state.runtime.subscribe(&successor.id).await.unwrap();
+    let retried = proposal_request(
+        &state,
+        &format!("/api/conversations/{transcript}/retry-continuation-opening"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(retried["status"], "already_exists", "{retried}");
+    wait_for_proposal_turn(&state, &successor.id, events).await;
+    let resolved_again = proposal_request(&state, "/api/coordinators/helper", None).await;
+    assert_eq!(resolved_again["writable_transcript_row_id"], successor.id);
+    assert_eq!(resolved_again["history_url"], history);
+    proposal_chat(&state, &successor.id, "literal steering smoke test").await;
     let system_prompt = proposal_request(
         &state,
         &format!("/api/conversations/{}/system-prompt", successor.id),

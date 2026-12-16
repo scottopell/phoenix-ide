@@ -85,6 +85,9 @@ async fn trajectory_export_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = require_configured_owner_for_transcript(&state, &id).await {
+        return error.into_response();
+    }
     match crate::analytics::trajectory_export(&state.db, &id).await {
         Ok(payload) => Json(payload).into_response(),
         Err(e) => {
@@ -4403,8 +4406,8 @@ async fn reconcile_accepted_messages(
     Path(id): Path<String>,
     Json(req): Json<ReconcileAcceptedMessagesRequest>,
 ) -> Result<Json<ReconcileAcceptedMessagesResponse>, AppError> {
-    require_configured_owner_for_transcript(&state, &id).await?;
     const MAX_MESSAGE_IDS: usize = 100;
+    require_configured_owner_for_transcript(&state, &id).await?;
     if req.message_ids.is_empty() || req.message_ids.len() > MAX_MESSAGE_IDS {
         return Err(AppError::BadRequest(format!(
             "message_ids must contain between 1 and {MAX_MESSAGE_IDS} entries"
@@ -5107,20 +5110,19 @@ async fn named_coordinator_name(
     if conversation.runtime_role != crate::work_scope::RuntimeRole::Coordinator {
         return Ok(None);
     }
-    use phoenix_db::named_coordinators::CoordinatorIdentity;
     Ok(
         match state
             .db
             .coordinator_identity(&conversation.product_conversation_id)
             .await?
         {
-            CoordinatorIdentity::Ember => None,
-            CoordinatorIdentity::Named { name } => Some(name),
+            phoenix_db::named_coordinators::CoordinatorIdentity::Ember => None,
+            phoenix_db::named_coordinators::CoordinatorIdentity::Named { name } => Some(name),
         },
     )
 }
 
-async fn require_configured_owner_for_transcript(
+pub(super) async fn require_configured_owner_for_transcript(
     state: &AppState,
     transcript_id: &str,
 ) -> Result<(), AppError> {
@@ -5170,6 +5172,15 @@ async fn get_system_prompt(
         return Ok(Json(SystemPromptResponse { system_prompt }));
     }
 
+    let system_prompt = legacy_system_prompt(&state, &conversation).await?;
+    Ok(Json(SystemPromptResponse { system_prompt }))
+}
+
+async fn legacy_system_prompt(
+    state: &AppState,
+    conversation: &crate::db::Conversation,
+) -> Result<String, AppError> {
+    let id = &conversation.id;
     let is_coordinator = conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator;
     // Reflect the real prompt for named sub-agents: a sub-agent (one with a
     // parent) gets the sub-agent suffix, and its persona replaces the base
@@ -5180,7 +5191,7 @@ async fn get_system_prompt(
         state
             .runtime
             .db()
-            .get_sub_agent_persona(&id)
+            .get_sub_agent_persona(id)
             .await
             .ok()
             .flatten()
@@ -5191,7 +5202,7 @@ async fn get_system_prompt(
     // Explore guidance) so the inspected prompt matches what the model sees.
     let mode_context = crate::runtime::conv_mode_to_context(&conversation.conv_mode);
     let resource_authority =
-        crate::resource_authority::resolve_resource_authority(state.runtime.db(), &conversation)
+        crate::resource_authority::resolve_resource_authority(state.runtime.db(), conversation)
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?;
     let has_approved_explore_authority = resource_authority.authority
@@ -5203,7 +5214,7 @@ async fn get_system_prompt(
         && state
             .runtime
             .db()
-            .get_approved_task_objective(&id)
+            .get_approved_task_objective(id)
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
             .is_some();
@@ -5267,12 +5278,12 @@ async fn get_system_prompt(
             explore_bash,
         );
         if !is_sub_agent {
-            append_delegated_authority(&state, &conversation.id, &mut prompt).await?;
+            append_delegated_authority(state, id, &mut prompt).await?;
         }
         prompt
     };
 
-    Ok(Json(SystemPromptResponse { system_prompt }))
+    Ok(system_prompt)
 }
 
 #[cfg(test)]

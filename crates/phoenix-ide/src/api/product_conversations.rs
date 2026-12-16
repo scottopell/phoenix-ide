@@ -1841,6 +1841,7 @@ mod tests {
     const NAMED_TEST_OWNER: &str = "named-fixture-owner-password";
 
     async fn named_test_state() -> (AppState, ProductConversationId, String) {
+        use crate::coordinator_extensions::{ExtensionRuntime, ExtensionSnapshot};
         let mut state = make_test_state().await;
         let named = crate::named_coordinators::NamedCoordinators::parse(
             "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = \"Synthetic proposals only.\"",
@@ -1863,7 +1864,6 @@ mod tests {
             .unwrap()
             .aggregate
             .latest_transcript_row_id;
-        use crate::coordinator_extensions::{ExtensionRuntime, ExtensionSnapshot};
         state.runtime = std::sync::Arc::new(
             crate::runtime::RuntimeManager::new_with_coordinator_extensions(
                 state.db.clone(),
@@ -1974,7 +1974,7 @@ mod tests {
         }
         let ember = state
             .db
-            .get_or_create_coordinator(None, Default::default())
+            .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
             .await
             .unwrap();
         let (_, resolved_ember) =
@@ -2007,6 +2007,9 @@ mod tests {
             lookup.to_string(),
             history,
             format!("/api/conversations/{transcript}/messages/latest"),
+            format!("/api/analytics/conversation/{transcript}/trajectory-export"),
+            format!("/api/chains/{transcript}"),
+            format!("/api/usage/conversation/{transcript}"),
         ] {
             assert_eq!(
                 named_test_request(&state, &path, None, None).await.0,

@@ -466,7 +466,7 @@ mod tests {
         match raced_steer {
             Ok(1) => assert_eq!(db.steering_queue_depth(&helper_next.id).await.unwrap(), 2),
             Err(DbError::NamedCoordinatorStaleHead) => {
-                assert_eq!(db.steering_queue_depth(&helper_next.id).await.unwrap(), 1)
+                assert_eq!(db.steering_queue_depth(&helper_next.id).await.unwrap(), 1);
             }
             other => panic!("unexpected steering race: {other:?}"),
         }

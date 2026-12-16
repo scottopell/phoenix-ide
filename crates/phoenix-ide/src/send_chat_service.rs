@@ -419,7 +419,7 @@ impl SendChatApplicationService {
                     return Err(SendChatServiceError::NotFound(conversation_id));
                 }
                 req.conversation_id = conversation_id.clone();
-                self.send_with_admission_guard(req, None, &mut replay, authority)
+                Box::pin(self.send_with_admission_guard(req, None, &mut replay, authority))
                     .await
                     .map(|outcome| (conversation_id, outcome, replay))
             }
@@ -448,10 +448,14 @@ impl SendChatApplicationService {
                     .map_err(map_conversation_load_error)?
                 {
                     req.conversation_id = conversation_id.clone();
-                    return self
-                        .send_with_admission_guard(req, None, &mut replay, authority)
-                        .await
-                        .map(|outcome| (conversation_id, outcome, replay));
+                    return Box::pin(self.send_with_admission_guard(
+                        req,
+                        None,
+                        &mut replay,
+                        authority,
+                    ))
+                    .await
+                    .map(|outcome| (conversation_id, outcome, replay));
                 }
                 let aggregate = self
                     .db
@@ -480,10 +484,14 @@ impl SendChatApplicationService {
                     ));
                 }
                 req.conversation_id = conversation_id.clone();
-                return self
-                    .send_with_admission_guard(req, Some(admission_guard), &mut replay, authority)
-                    .await
-                    .map(|outcome| (conversation_id, outcome, replay));
+                return Box::pin(self.send_with_admission_guard(
+                    req,
+                    Some(admission_guard),
+                    &mut replay,
+                    authority,
+                ))
+                .await
+                .map(|outcome| (conversation_id, outcome, replay));
             }
         }
     }
@@ -2057,7 +2065,7 @@ mod tests {
             .provision_named_coordinator(
                 "helper",
                 "fixture-model",
-                Default::default(),
+                crate::llm_language::LlmLanguage::default(),
                 "fixture-plan",
             )
             .await

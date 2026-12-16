@@ -6,7 +6,7 @@ use phoenix_core::domain::product_conversation::ProductConversationId;
 
 pub(super) async fn provision(db: &Database, name: &str) -> (ProductConversationId, String) {
     let product = db
-        .provision_named_coordinator(name, "claude-sonnet-5-5", Default::default(), "mock")
+        .provision_named_coordinator(name, "claude-sonnet-5-5", crate::llm_language::LlmLanguage::default(), "mock")
         .await
         .unwrap();
     let head = db
@@ -35,6 +35,7 @@ fn activated() -> Arc<ExtensionRuntime> {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)] // One runtime before and after continuation.
 async fn named_prompt_and_tool_dispatch_follow_the_exact_head_without_a_work_scope() {
     let mut manager = super::scope_liveness_tests::test_manager().await;
     let db = manager.db().clone();

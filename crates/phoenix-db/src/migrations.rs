@@ -13978,7 +13978,7 @@ END;
 ";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -17297,7 +17297,7 @@ mod tests {
         );
     }
 
-    async fn seed_legacy_ember(db: &crate::Database) -> crate::Conversation {
+    pub(crate) async fn seed_legacy_ember(db: &crate::Database) -> crate::Conversation {
         sqlx::raw_sql(
             "INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
                  VALUES ('legacy-ember-product', 'coordinator', NULL);
