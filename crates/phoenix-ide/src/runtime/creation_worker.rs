@@ -7710,7 +7710,7 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(final_job.status, "cleanup_ambiguous");
         assert_eq!(
             final_job.last_error.as_deref(),
-            Some("composition cleanup target contains an unknown entry")
+            Some("Project composition cleanup ownership conflict: composition cleanup target contains an unknown entry")
         );
         assert!(state.first.is_dir());
         assert_eq!(
@@ -9730,7 +9730,7 @@ mod product_creation_delivery_replay_tests {
         };
         assert_eq!(
             refusal.to_string(),
-            "Project composition link authorization already exists; admission cannot be retried",
+            "Invalid product creation intent: Project composition link authorization already exists; admission cannot be retried",
             "successor must receive the existing-authorization refusal"
         );
         let successor_receipts = db

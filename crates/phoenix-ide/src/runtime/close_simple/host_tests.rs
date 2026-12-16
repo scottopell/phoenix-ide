@@ -1,3 +1,12 @@
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn fixture_refuses_without_scope_exclusion() {
+    assert!(matches!(
+        super::require_fixture_scope_exclusion(),
+        Err(super::CloseError::Storage(_))
+    ));
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 

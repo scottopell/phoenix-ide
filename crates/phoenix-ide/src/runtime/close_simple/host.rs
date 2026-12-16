@@ -210,6 +210,7 @@ impl RuntimeManager {
         if !managed_targets.is_empty() {
             #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
             if let CloseAdmission::Fixture(temp) = &admission {
+                require_fixture_scope_exclusion()?;
                 if managed_targets.len() != 1
                     || worktrees.len() != 1
                     || !processes.running_async().await.is_empty()
@@ -854,6 +855,13 @@ fn registration_naming(original: &Path) -> Result<Option<PathBuf>, String> {
         }
     }
     Ok(None)
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+fn require_fixture_scope_exclusion() -> Result<(), CloseError> {
+    Err(CloseError::Storage(
+        "fixture scope exclusion is not established".into(),
+    ))
 }
 
 fn fixture_teardown_report(
