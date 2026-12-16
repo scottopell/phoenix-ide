@@ -289,12 +289,19 @@ pub(crate) async fn require_unreserved_named_opening_id_tx(
     connection: &mut SqliteConnection,
     message_id: &str,
 ) -> DbResult<()> {
+    let canonical = message_id.split_once(':');
     let reserved: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM continuation_dispatch_intents intent
            JOIN conversations member ON member.id = intent.successor_conversation_id
            JOIN coordinator_identities identity ON member.product_conversation_id = identity.product_conversation_id
-           WHERE intent.message_id = ?1 AND identity.name <> 'ember')",
-    ).bind(message_id).fetch_one(connection).await?;
+           WHERE (intent.message_id = ?1 OR (intent.successor_conversation_id = ?2 AND intent.message_id = ?3))
+             AND identity.name <> 'ember')",
+    )
+    .bind(message_id)
+    .bind(canonical.map(|(transcript, _)| transcript))
+    .bind(canonical.map(|(_, submitted)| submitted))
+    .fetch_one(connection)
+    .await?;
     if reserved {
         return Err(DbError::MessageConflict(message_id.into()));
     }
@@ -595,19 +602,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn named_coordinator_steering_replay_keeps_original_address_through_materialization() {
+    async fn named_coordinator_opening_reserves_both_submitted_and_persisted_ids() {
         let db = Database::open_in_memory().await.unwrap();
         let product_id = db
             .provision_named_coordinator("helper", "mock", LlmLanguage::default(), "mock")
             .await
             .unwrap();
         let root = head(&db, &product_id).await;
-        db.append_steering_entry(&root, &steer("first"), "fingerprint-a")
-            .await
-            .unwrap();
-        db.append_steering_entry(&root, &steer("second"), "fingerprint-b")
-            .await
-            .unwrap();
         exhaust(&db, &root).await;
         assert!(matches!(
             db.continue_conversation(&root).await,
@@ -645,16 +646,46 @@ mod tests {
             .create_conversation("fixture-work", "fixture-work", "/tmp", true, None, None)
             .await
             .unwrap();
-        assert!(matches!(
-            db.append_steering_entry(&ordinary.id, &steer(&opening_id), "fixture")
-                .await,
-            Err(DbError::MessageConflict(_))
-        ));
+        for spelling in [&opening_id, &format!("{}:{opening_id}", next.id)] {
+            assert!(matches!(
+                db.append_steering_entry(&ordinary.id, &steer(spelling), "fixture")
+                    .await,
+                Err(DbError::MessageConflict(_))
+            ));
+        }
         assert!(db
             .get_steering_queue(&ordinary.id)
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_steering_replay_keeps_original_address_through_materialization() {
+        let db = Database::open_in_memory().await.unwrap();
+        let product_id = db
+            .provision_named_coordinator("helper", "mock", LlmLanguage::default(), "mock")
+            .await
+            .unwrap();
+        let root = head(&db, &product_id).await;
+        db.append_steering_entry(&root, &steer("first"), "fingerprint-a")
+            .await
+            .unwrap();
+        db.append_steering_entry(&root, &steer("second"), "fingerprint-b")
+            .await
+            .unwrap();
+        exhaust(&db, &root).await;
+        let opening = NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+            "synthetic handoff".into(),
+        );
+        let (ContinueOutcome::Created(next), _) = db
+            .continue_conversation_with_intent(&root, opening)
+            .await
+            .unwrap()
+        else {
+            panic!("expected named successor");
+        };
         let content = crate::MessageContent::user("synthetic proposal");
         let message = crate::Message {
             message_id: "first".into(),

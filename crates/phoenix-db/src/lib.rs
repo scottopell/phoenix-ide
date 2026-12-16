@@ -8180,9 +8180,6 @@ impl Database {
             named_coordinators::require_unused_named_chat_id_tx(tx, &entry.message_id, None)
                 .await?;
             crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
-        } else {
-            named_coordinators::require_unreserved_named_opening_id_tx(tx, &entry.message_id)
-                .await?;
         }
 
         #[cfg(any(test, feature = "test-support"))]
@@ -15924,6 +15921,7 @@ async fn insert_steering_entry_tx(
     ordinal: i64,
     entry: &phoenix_core::domain::sm_event::SteerEntry,
 ) -> DbResult<()> {
+    named_coordinators::require_unreserved_named_opening_id_tx(tx, &entry.message_id).await?;
     let (skill_name, skill_body, skill_dir) = match &entry.skill_invocation {
         Some(s) => (
             Some(s.name.as_str()),
