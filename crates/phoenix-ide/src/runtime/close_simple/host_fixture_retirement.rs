@@ -541,32 +541,32 @@ fn finish_moved(
         "moved checkout inspection blocked",
     )?;
     require(processes.running().is_empty(), "owned processes resumed")?;
-    checkout.check_parent(&fixture)?;
+    checkout.check_parent(fixture)?;
     let moved = checkout.open(guard, &w.root.identity)?;
     same(
-        fstat(&gitfile)?,
+        fstat(gitfile)?,
         fstat(exact_file(&moved, ".git", gitdir_line.as_bytes())?)?,
     )?;
-    admin.check_parent(&fixture)?;
-    same(fstat(&registration)?, named(&admin.parent, admin.leaf)?)?;
-    check_admin(&registration, &w)?;
+    admin.check_parent(fixture)?;
+    same(fstat(registration)?, named(&admin.parent, admin.leaf)?)?;
+    check_admin(registration, w)?;
     absent(&checkout.parent, checkout.leaf)?;
     *effect_possible = true;
     remove_tree(&checkout.parent, guard, &moved, 0)?;
     let checkout_gone = || -> io::Result<()> {
-        checkout.check_parent(&fixture)?;
+        checkout.check_parent(fixture)?;
         absent(&checkout.parent, checkout.leaf)?;
         absent(&checkout.parent, guard)
     };
     checkout_gone()?;
-    admin.check_parent(&fixture)?;
-    same(fstat(&registration)?, named(&admin.parent, admin.leaf)?)?;
-    check_admin(&registration, &w)?;
-    remove_tree(&admin.parent, admin.leaf, &registration, 0)?;
-    admin.check_parent(&fixture)?;
+    admin.check_parent(fixture)?;
+    same(fstat(registration)?, named(&admin.parent, admin.leaf)?)?;
+    check_admin(registration, w)?;
+    remove_tree(&admin.parent, admin.leaf, registration, 0)?;
+    admin.check_parent(fixture)?;
     absent(&admin.parent, admin.leaf)?;
     checkout_gone()?;
-    same(fstat(&repository)?, fstat(fixture.open(repo)?)?)?;
+    same(fstat(repository)?, fstat(fixture.open(repo)?)?)?;
     listing(repo, original, &w.guard, 0)?;
     Ok(ManagedRootRetirementReceipt {
         scope: w.scope.clone(),

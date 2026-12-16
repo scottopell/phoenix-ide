@@ -1126,6 +1126,181 @@ async fn live_turn_blocks_close_until_its_conversation_is_terminal() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+#[allow(dead_code)] // The integration fixture consumes these helpers in the next change.
+impl RuntimeManager {
+    pub(crate) async fn fixture_interrupt_managed_close(
+        self: &Arc<Self>,
+        db: &crate::db::Database,
+        product: &ProductConversationId,
+        temp: &tempfile::TempDir,
+    ) -> Result<(), String> {
+        self.fixture_drive_managed_close(db, product, temp, false)
+            .await
+    }
+
+    pub(crate) async fn fixture_continue_managed_close(
+        self: &Arc<Self>,
+        db: &crate::db::Database,
+        product: &ProductConversationId,
+        temp: &tempfile::TempDir,
+    ) -> Result<(), String> {
+        self.fixture_drive_managed_close(db, product, temp, true)
+            .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn fixture_drive_managed_close(
+        self: &Arc<Self>,
+        db: &crate::db::Database,
+        product: &ProductConversationId,
+        temp: &tempfile::TempDir,
+        moved: bool,
+    ) -> Result<(), String> {
+        let gate = self.conversation_admission(product.as_str()).await;
+        let _serialized = gate.lock().await;
+        let _messages = self.lock_product_message_admission(product.as_str()).await;
+        let target = match db
+            .rerunnable_close_target(product)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            RerunnableCloseLookup::Open(target) => target,
+            RerunnableCloseLookup::History => {
+                return Err("fixture product is already in History".into())
+            }
+        };
+        if !target.creating_ids.is_empty() {
+            return Err("fixture has creating participants".into());
+        }
+        let mut ids = target.participant_ids.clone();
+        ids.sort();
+        let mut acceptance = Vec::with_capacity(ids.len());
+        for id in &ids {
+            acceptance.push(self.lock_message_acceptance(id).await);
+        }
+        let participants = self
+            .close_participants(&target)
+            .await
+            .map_err(|e| e.to_string())?;
+        if !self
+            .working_participants(&participants, "")
+            .await
+            .map_err(|e| e.to_string())?
+            .is_empty()
+        {
+            return Err("fixture has working participants".into());
+        }
+        let targets: Vec<_> = target
+            .scopes
+            .iter()
+            .flat_map(|scope| {
+                scope
+                    .managed_roots
+                    .iter()
+                    .map(|(ordinal, witness)| ManagedCloseTarget {
+                        scope: scope.scope.clone(),
+                        ordinal: *ordinal,
+                        witness: witness.clone(),
+                    })
+            })
+            .collect();
+        if targets.len() != 1
+            || target
+                .scopes
+                .iter()
+                .any(|scope| scope.managed_roots.is_empty() && scope.worktree_path.is_some())
+        {
+            return Err("fixture requires exactly one managed root and no other worktree".into());
+        }
+        self.fixture_runtime_proofs(&target).await?;
+        let temp = temp.path().to_path_buf();
+        let (plan, receipt) = tokio::task::spawn_blocking(move || {
+            let processes = fresh_effect::IdleFixture::default();
+            if moved {
+                let plan = ValidatedManagedPlan::acquire_moved_state(targets)
+                    .map_err(|e| format!("{e:?}"))?;
+                let receipt = fixture_retirement::continue_moved(&plan, &temp, &processes)
+                    .map_err(|e| e.error.to_string())?;
+                Ok((plan, Some(receipt)))
+            } else {
+                let plan = ValidatedManagedPlan::acquire(targets).map_err(|e| format!("{e:?}"))?;
+                match fixture_retirement::interrupt_after_checked_rename(&plan, &temp, &processes) {
+                    Err(failure)
+                        if failure.effect_possible
+                            && failure.error.to_string()
+                                == "injected interruption after checked rename" =>
+                    {
+                        Ok((plan, None))
+                    }
+                    Err(failure) => Err(failure.error.to_string()),
+                    Ok(_) => Err("fixture interruption unexpectedly returned a receipt".into()),
+                }
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())??;
+        if let Some(receipt) = receipt {
+            let proofs = self.fixture_runtime_proofs(&target).await?;
+            let finish = db
+                .finish_rerunnable_close_with_managed_receipts_for_fixture(
+                    product,
+                    &target,
+                    proofs,
+                    &[receipt],
+                    &closed_message(1),
+                )
+                .await
+                .map_err(|e| e.to_string())?;
+            if !matches!(finish, RerunnableCloseFinish::Closed { .. }) {
+                return Err("fixture product entered History before finalization".into());
+            }
+        }
+        drop(plan);
+        drop(acceptance);
+        Ok(())
+    }
+
+    async fn fixture_runtime_proofs(
+        &self,
+        target: &RerunnableCloseTarget,
+    ) -> Result<Vec<WorkScopeRetirementPrecondition>, String> {
+        let mut proofs = Vec::with_capacity(target.scopes.len());
+        for scope in &target.scopes {
+            let key = ResourceScopeKey::Work(scope.scope.clone());
+            let inventory = phoenix_tools::work_scope_inventory::assemble_inventory(
+                &key,
+                None,
+                true,
+                self.bash_handles(),
+                self.tmux_registry(),
+                self.browser_sessions(),
+            )
+            .await;
+            if self.terminals.get(&key).is_some()
+                || inventory.bash.iter().any(|handle| handle.state.is_live())
+                || inventory
+                    .tmux
+                    .is_some_and(|tmux| tmux.status != TmuxServerStatus::Gone)
+                || inventory
+                    .browser
+                    .is_some_and(|browser| browser.state != BrowserSessionLiveness::TornDown)
+            {
+                return Err(format!(
+                    "fixture runtime resource remains live in WorkScope {}",
+                    scope.scope
+                ));
+            }
+            proofs.push(
+                WorkScopeRetirementPrecondition::after_runtime_inventory_found_no_live_resource(
+                    scope.scope.clone(),
+                ),
+            );
+        }
+        Ok(proofs)
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod fresh_effect {
     use super::*;
     use std::cell::Cell;
@@ -1133,7 +1308,7 @@ mod fresh_effect {
     // This disposable fixture never launches an owned runtime resource. Git
     // setup commands have exited; filesystem and writer inspections are real.
     #[derive(Default)]
-    struct IdleFixture(Cell<bool>);
+    pub(super) struct IdleFixture(Cell<bool>);
     impl OwnedProcesses for IdleFixture {
         fn running(&self) -> Vec<RunningOwnedProcess> {
             Vec::new()
