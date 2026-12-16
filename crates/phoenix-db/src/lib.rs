@@ -9727,9 +9727,11 @@ impl Database {
                     "named Coordinator continuation requires generated predecessor context".into(),
                 ));
             };
-            if uuid::Uuid::parse_str(opening.message_id.as_str()).is_err() {
+            if phoenix_core::domain::db_schema::is_coordinator_question_reply_message_id(
+                opening.message_id.as_str(),
+            ) {
                 return Err(DbError::ContinuationPrecondition(
-                    "named Coordinator opening message ID must be a UUID".into(),
+                    "named Coordinator opening ID cannot use the question-reply namespace".into(),
                 ));
             }
             named_coordinators::require_unused_named_chat_id_tx(

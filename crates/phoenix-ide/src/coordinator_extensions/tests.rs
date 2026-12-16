@@ -1583,7 +1583,10 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     .await
     .unwrap();
     let opening = NewContinuationDispatchIntent::generated_predecessor_context(
-        phoenix_workflow::ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+        phoenix_workflow::ClientTurnKey::new(format!(
+            "automatic-continuation-{transcript}-fixture"
+        ))
+        .unwrap(),
         summary.into(),
     );
     let (ContinueOutcome::Created(successor), _) = db
