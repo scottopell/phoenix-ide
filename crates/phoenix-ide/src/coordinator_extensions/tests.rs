@@ -1408,7 +1408,7 @@ async fn proposal_request(state: &crate::api::AppState, path: &str, body: Option
     serde_json::from_slice(&bytes).unwrap()
 }
 
-async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &str) {
+async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &str) -> String {
     let events = state.runtime.subscribe(transcript).await.unwrap();
     let id = uuid::Uuid::new_v4().to_string();
     let response = proposal_request(
@@ -1427,6 +1427,7 @@ async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &st
             && message.origin == crate::db::InputOrigin::UserApi
             && matches!(&message.content, crate::db::MessageContent::User(content) if content.text == text && content.llm_text.is_none())
     }));
+    id
 }
 
 async fn wait_for_proposal_turn(
@@ -1523,7 +1524,7 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     state.runtime.start_direct_turn_worker().await.unwrap();
     proposal_chat(&state, transcript, "literal steering smoke test").await;
     let text = "Save one eligible synthetic proposal.";
-    proposal_chat(&state, transcript, text).await;
+    let proposal_input_id = proposal_chat(&state, transcript, text).await;
     proposal_chat(&state, &ember.id, text).await;
     proposal_chat(&state, "ordinary", text).await;
     assert_eq!(
@@ -1560,6 +1561,17 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
         .await
         .unwrap()
         .contains("mock-001"));
+    let reconciled = proposal_request(
+        &state,
+        &format!("/api/conversations/{transcript}/messages/reconcile"),
+        Some(json!({"message_ids":[proposal_input_id]})),
+    )
+    .await;
+    assert_eq!(reconciled["entries"][0]["status"], "persisted");
+    assert_eq!(
+        reconciled["entries"][0]["message"]["message_id"],
+        format!("{transcript}:{proposal_input_id}")
+    );
     let before = proposal_request(&state, history, None).await;
     assert!(before.to_string().contains("Saved mock-001."));
     state.runtime.begin_process_shutdown();

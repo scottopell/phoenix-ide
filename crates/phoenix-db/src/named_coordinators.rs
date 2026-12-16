@@ -229,6 +229,24 @@ impl Database {
         .transpose()
     }
 
+    /// Resolve a submitted ID through the exact named transcript's materialized receipt.
+    ///
+    /// # Errors
+    /// Returns storage errors without treating them as an absent receipt.
+    pub async fn named_direct_canonical_message_id(
+        &self,
+        transcript: &str,
+        message_id: &str,
+    ) -> DbResult<Option<String>> {
+        Ok(sqlx::query_scalar(
+            "SELECT turn.canonical_message_id FROM durable_turns turn
+             JOIN conversations c ON c.id = turn.conversation_id
+             JOIN coordinator_identities identity ON identity.product_conversation_id = c.product_conversation_id
+             WHERE c.id = ?1 AND turn.client_turn_key = ?2 AND identity.name <> 'ember'
+               AND turn.canonical_message_id IS NOT NULL",
+        ).bind(transcript).bind(message_id).fetch_optional(&self.pool).await?)
+    }
+
     /// Check whether a durable named direct receipt belongs to another transcript.
     ///
     /// # Errors

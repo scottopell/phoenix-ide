@@ -4467,7 +4467,16 @@ async fn reconcile_transcript_message(
         }
         _ => false,
     };
-    match db.get_message_by_id(message_id).await {
+    let canonical_id = if moved_steering {
+        None
+    } else {
+        db.named_direct_canonical_message_id(transcript, message_id)
+            .await?
+    };
+    match db
+        .get_message_by_id(canonical_id.as_deref().unwrap_or(message_id))
+        .await
+    {
         Ok(message) if moved_steering || message.conversation_id == transcript => {
             Ok(AcceptedMessageDisposition::Persisted {
                 message: Box::new(

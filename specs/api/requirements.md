@@ -532,6 +532,9 @@ HTTP 200 `queued: true` means admission only. `steering: true` identifies steeri
 
 Client guidance SHALL retain the original transcript, client-generated UUID `message_id`, payload and policy for any uncertain send; never silently resend on the successor. After a confirmed refusal, resolve again before issuing a fresh intent. Follow REQ-API-031: verify the exact receiver's immutable `git_sha` via `/api/version` immediately before use and each retry, and confirm the harmless literal-text smoke on that authorized target before sending expandable content.
 
+WHEN reconciling a materialized named direct UUID on its original transcript
+THE SYSTEM SHALL resolve the persisted message by its durable receipt on that transcript. An unmaterialized direct receipt is not a persisted message and SHALL NOT be presented as one.
+
 WHEN reconciling a named steering UUID on its original transcript
 THE SYSTEM SHALL follow its durable acceptance to the current placement and report whether it is queued or persisted. Reconciling that UUID on a different transcript SHALL return `absent`, even if that transcript now holds the message.
 
