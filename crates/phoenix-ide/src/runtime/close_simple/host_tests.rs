@@ -1259,12 +1259,16 @@ mod fresh_effect {
                 &first_attempt,
                 case.temp.path(),
                 &IdleFixture::default(),
-            ).unwrap_err();
+            )
+            .err()
+            .expect("injected interruption must fail");
             assert!(failure.effect_possible);
         }
         assert!(!case.checkout.exists());
         assert!(case.guard.is_dir());
-        let moved_attempt = case.moved_plan().expect("exact moved checkout/admin pair is reobserved");
+        let moved_attempt = case
+            .moved_plan()
+            .expect("exact moved checkout/admin pair is reobserved");
         drop(moved_attempt);
 
         let displaced = case.admin.with_file_name("admin-displaced");
@@ -1283,12 +1287,80 @@ mod fresh_effect {
         }
         let replacement_metadata = std::fs::metadata(&case.admin).unwrap();
         assert_eq!(original_admin_metadata.len(), replacement_metadata.len());
-        assert_eq!(original_admin_metadata.permissions(), replacement_metadata.permissions());
+        assert_eq!(
+            original_admin_metadata.permissions(),
+            replacement_metadata.permissions()
+        );
         let replacement_attempt = case.moved_plan();
-        assert!(replacement_attempt.is_err(), "replacement admin identity must refuse before effects");
+        assert!(
+            replacement_attempt.is_err(),
+            "replacement admin identity must refuse before effects"
+        );
         assert!(case.guard.is_dir());
         assert!(case.admin.is_dir());
         assert!(displaced.is_dir());
+        assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn moved_state_rejects_relocated_admin_and_symlink_aliases() {
+        let case = Case::new(0);
+        {
+            let plan = case.plan().unwrap();
+            fixture_retirement::interrupt_after_checked_rename(
+                &plan,
+                case.temp.path(),
+                &IdleFixture::default(),
+            )
+            .err()
+            .expect("injected interruption must fail");
+        }
+        let displaced = case.admin.with_file_name("relocated");
+        std::fs::rename(&case.admin, &displaced).unwrap();
+        std::fs::write(
+            case.guard.join(".git"),
+            format!("gitdir: {}\n", displaced.display()),
+        )
+        .unwrap();
+        assert!(
+            case.moved_plan().is_err(),
+            "same inode at a different name must be rejected"
+        );
+        std::os::unix::fs::symlink(&displaced, &case.admin).unwrap();
+        std::fs::write(
+            case.guard.join(".git"),
+            format!("gitdir: {}\n", case.admin.display()),
+        )
+        .unwrap();
+        assert!(case.moved_plan().is_err(), "admin symlink must be rejected");
+        std::fs::remove_file(&case.admin).unwrap();
+        std::fs::rename(&displaced, &case.admin).unwrap();
+        drop(
+            case.moved_plan()
+                .expect("restored original slot must validate"),
+        );
+        let worktrees = case.admin.parent().unwrap();
+        let alias = worktrees.join("..").join("worktrees").join("managed");
+        std::fs::write(
+            case.guard.join(".git"),
+            format!("gitdir: {}\n", alias.display()),
+        )
+        .unwrap();
+        assert!(case.moved_plan().is_err(), "lexical alias must be rejected");
+        std::fs::write(
+            case.guard.join(".git"),
+            format!("gitdir: {}\n", case.admin.display()),
+        )
+        .unwrap();
+        let moved_worktrees = worktrees.with_file_name("worktrees-relocated");
+        std::fs::rename(worktrees, &moved_worktrees).unwrap();
+        std::os::unix::fs::symlink(&moved_worktrees, worktrees).unwrap();
+        assert!(
+            case.moved_plan().is_err(),
+            "worktrees symlink must be rejected"
+        );
+        assert!(case.guard.is_dir());
+        assert!(moved_worktrees.join("managed").is_dir());
         assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
     }
 

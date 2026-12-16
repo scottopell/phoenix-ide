@@ -38,7 +38,7 @@ fn require(ok: bool, message: &'static str) -> io::Result<()> {
     }
 }
 
-fn directory(parent: &File, leaf: &OsStr) -> io::Result<File> {
+pub(super) fn directory(parent: &File, leaf: &OsStr) -> io::Result<File> {
     Ok(openat(
         parent,
         leaf,
@@ -48,7 +48,7 @@ fn directory(parent: &File, leaf: &OsStr) -> io::Result<File> {
     .into())
 }
 
-fn identity(dir: &File) -> io::Result<DirectoryIdentity> {
+pub(super) fn identity(dir: &File) -> io::Result<DirectoryIdentity> {
     let meta = dir.metadata()?;
     require(meta.is_dir(), "not a directory")?;
     let birth = meta

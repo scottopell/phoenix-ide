@@ -4323,6 +4323,11 @@ pub(crate) struct RepositoryMutationLock {
 }
 
 impl RepositoryMutationLock {
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) fn common_directory(&self) -> Option<&Path> {
+        self.lock_path.parent()
+    }
+
     pub(crate) fn acquire(repo_root: &Path) -> Result<Self, (String, ErrorKind)> {
         Self::acquire_with_timeout(repo_root, Duration::from_secs(30))
     }

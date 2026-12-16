@@ -559,7 +559,7 @@ impl ValidatedManagedPlan {
         Ok(plan)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn acquire_moved_state(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
         let plan = Self::acquire_locks(targets)?;
         plan.validate_moved_state()?;
@@ -613,13 +613,16 @@ impl ValidatedManagedPlan {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
     fn validate_moved_state(&self) -> Result<(), Blocker> {
         let fail = |target: &ManagedCloseTarget, detail: String| {
             managed_target_blocker(
                 target.scope.as_str(),
                 Path::new(&target.witness.destination),
-                format!("managed root ordinal {} moved-state check failed: {detail}", target.ordinal),
+                format!(
+                    "managed root ordinal {} moved-state check failed: {detail}",
+                    target.ordinal
+                ),
             )
         };
         if self.roots.len() != 1 {
@@ -629,9 +632,12 @@ impl ValidatedManagedPlan {
                 item: "managed checkout".into(),
                 detail: Some("expected exactly one reobserved moved checkout".into()),
             })?;
-            return Err(fail(target, "expected exactly one reobserved moved checkout".into()));
+            return Err(fail(
+                target,
+                "expected exactly one reobserved moved checkout".into(),
+            ));
         }
-        for (target, _, _) in self.locked_targets() {
+        for (target, _, lock) in self.locked_targets() {
             let original = Path::new(&target.witness.destination);
             let worktree = worktree_target(target.scope.as_str(), original)
                 .map_err(|b| fail(target, format!("{b:?}")))?;
@@ -642,24 +648,66 @@ impl ValidatedManagedPlan {
             let identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(moved)
                 .map_err(|e| fail(target, e.to_string()))?;
             if identity != target.witness.identity {
-                return Err(fail(target, "moved checkout identity differs from durable witness".into()));
+                return Err(fail(
+                    target,
+                    "moved checkout identity differs from durable witness".into(),
+                ));
             }
-            let registration = target.witness.registration.as_ref()
-                .ok_or_else(|| fail(target, "durable registration witness is missing".into()))?;
-            let admin = worktree.admin_dir.as_ref()
+            let registration =
+                target.witness.registration.as_ref().ok_or_else(|| {
+                    fail(target, "durable registration witness is missing".into())
+                })?;
+            let admin = worktree
+                .admin_dir
+                .as_ref()
                 .ok_or_else(|| fail(target, "Git administrative directory is missing".into()))?;
-            let admin_identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(admin)
+            let common = lock
+                .common_directory()
+                .ok_or_else(|| fail(target, "repository lock has no common directory".into()))?;
+            let canonical_common =
+                std::fs::canonicalize(common).map_err(|e| fail(target, e.to_string()))?;
+            let expected = canonical_common
+                .join("worktrees")
+                .join(registration.admin_name());
+            if admin.as_os_str() != expected.as_os_str() {
+                return Err(fail(
+                    target,
+                    "administrative directory path differs from durable slot".into(),
+                ));
+            }
+            use std::os::unix::fs::OpenOptionsExt;
+            let common_dir = std::fs::File::options()
+                .read(true)
+                .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+                .open(&canonical_common)
+                .map_err(|e| fail(target, e.to_string()))?;
+            let worktrees =
+                fixture_retirement::directory(&common_dir, std::ffi::OsStr::new("worktrees"))
+                    .map_err(|e| fail(target, e.to_string()))?;
+            let admin_dir = fixture_retirement::directory(
+                &worktrees,
+                std::ffi::OsStr::new(registration.admin_name()),
+            )
+            .map_err(|e| fail(target, e.to_string()))?;
+            let admin_identity = fixture_retirement::identity(&admin_dir)
                 .map_err(|e| fail(target, e.to_string()))?;
             if &admin_identity != registration.identity() {
-                return Err(fail(target, "administrative directory identity differs from durable pair".into()));
+                return Err(fail(
+                    target,
+                    "administrative directory identity differs from durable pair".into(),
+                ));
             }
-            let (_, backlink) = phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
-                .map_err(|e| fail(target, e.to_string()))?;
+            let (_, backlink) =
+                phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
+                    .map_err(|e| fail(target, e.to_string()))?;
             let backlink = std::str::from_utf8(&backlink)
                 .map_err(|e| fail(target, e.to_string()))?
                 .trim_end_matches(['\r', '\n']);
             if Path::new(backlink) != original.join(".git") {
-                return Err(fail(target, "administrative backlink differs from durable checkout pair".into()));
+                return Err(fail(
+                    target,
+                    "administrative backlink differs from durable checkout pair".into(),
+                ));
             }
         }
         Ok(())
