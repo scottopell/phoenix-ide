@@ -9786,6 +9786,7 @@ mod product_creation_delivery_replay_tests {
     }
 
     impl ProjectCreationPublicationHandler for MixedProjectPublicationForTest {
+        #[allow(clippy::too_many_lines)]
         fn publish<'a>(
             &'a self,
             manager: &'a Arc<RuntimeManager>,
