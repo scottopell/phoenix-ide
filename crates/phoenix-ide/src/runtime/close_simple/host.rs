@@ -216,7 +216,7 @@ impl RuntimeManager {
                 }
                 let temp = temp.clone();
                 let core_processes = Arc::clone(&processes);
-                let (plan, receipt) = tokio::task::spawn_blocking(move || {
+                let result = tokio::task::spawn_blocking(move || {
                     let plan = ValidatedManagedPlan::acquire(managed_targets).map_err(|error| {
                         fixture_retirement::RetirementFailure {
                             error: std::io::Error::other(format!("{error:?}")),
@@ -912,17 +912,26 @@ impl HostProcesses {
         let runtime = &self.runtime;
         let mut failures = Vec::new();
         for scope in &self.scopes {
-            let bash = crate::tools::bash::registry::cascade_bash_on_delete(
-                runtime.bash_handles(),
-                &scope.key,
-                &scope.actor,
-                None,
-            )
-            .await;
-            self.stopped
-                .lock()
-                .expect("Close stop record poisoned")
-                .push((scope.key.clone(), bash.teardown_generation));
+            let bash = match runtime.bash_handles().try_begin_teardown(&scope.key).await {
+                Some(fence) => {
+                    let generation = fence.generation();
+                    self.stopped
+                        .lock()
+                        .expect("Close stop record poisoned")
+                        .push((scope.key.clone(), Some(generation)));
+                    runtime
+                        .bash_handles()
+                        .complete_teardown(&fence)
+                        .await
+                        .into_report()
+                }
+                None => {
+                    return Err(format!(
+                        "bash in {}: another retirement already owns admission",
+                        scope.key
+                    ));
+                }
+            };
             if bash.has_failures() {
                 failures.push(format!(
                     "bash in {}: {:?} {:?}",
