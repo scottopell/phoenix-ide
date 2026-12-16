@@ -66,6 +66,20 @@ struct ScopeExecution {
     conversation: Conversation,
 }
 
+enum CloseFinish<'a> {
+    Normal,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    Fixture(&'a [phoenix_db::ManagedRootRetirementReceipt]),
+    #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+    _Lifetime(std::marker::PhantomData<&'a ()>),
+}
+
+enum CloseAdmission {
+    Normal,
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    Fixture(PathBuf),
+}
+
 impl RuntimeManager {
     /// Run one complete Close for `product`. `caller_transcript_id` is the
     /// transcript whose running tool call requested Close; its own turn is not
@@ -76,6 +90,34 @@ impl RuntimeManager {
         caller_transcript_id: &str,
         product: &ProductConversationId,
     ) -> Result<CloseResult, CloseError> {
+        self.close_product_conversation_inner(caller_transcript_id, product, CloseAdmission::Normal)
+            .await
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    pub(crate) async fn close_product_conversation_fixture(
+        self: &Arc<Self>,
+        caller_transcript_id: &str,
+        product: &ProductConversationId,
+        temp: &tempfile::TempDir,
+    ) -> Result<CloseResult, CloseError> {
+        self.close_product_conversation_inner(
+            caller_transcript_id,
+            product,
+            CloseAdmission::Fixture(temp.path().to_path_buf()),
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn close_product_conversation_inner(
+        self: &Arc<Self>,
+        caller_transcript_id: &str,
+        product: &ProductConversationId,
+        admission: CloseAdmission,
+    ) -> Result<CloseResult, CloseError> {
+        #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+        let _ = &admission;
         let gate = self.conversation_admission(product.as_str()).await;
         let _serialized = gate.lock().await;
         let target = match self.db().rerunnable_close_target(product).await {
@@ -162,6 +204,37 @@ impl RuntimeManager {
         // Never pass managed roots to ordinary Close. Repository locks alone do not
         // pin checkout identity through the move/delete boundary.
         if !managed_targets.is_empty() {
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            if let CloseAdmission::Fixture(temp) = &admission {
+                if managed_targets.len() != 1
+                    || worktrees.len() != 1
+                    || !processes.running_async().await.is_empty()
+                {
+                    return Err(CloseError::Storage(
+                        "fixture requires one managed root and no live owned resources".into(),
+                    ));
+                }
+                let temp = temp.clone();
+                let core_processes = Arc::clone(&processes);
+                let (plan, receipt) = tokio::task::spawn_blocking(move || {
+                    let plan = ValidatedManagedPlan::acquire(managed_targets)
+                        .map_err(|e| format!("{e:?}"))?;
+                    let receipt =
+                        fixture_retirement::retire_fresh(&plan, &temp, core_processes.as_ref())
+                            .map_err(|e| e.to_string())?;
+                    Ok::<_, String>((plan, receipt))
+                })
+                .await
+                .map_err(|e| CloseError::Storage(e.to_string()))?
+                .map_err(CloseError::Storage)?;
+                self.finish_close_fixture(product, &target, &processes, &[receipt])
+                    .await?;
+                drop(plan);
+                drop(acceptance);
+                return Ok(CloseResult::Closed {
+                    deleted_worktrees: 1,
+                });
+            }
             let blockers =
                 tokio::task::spawn_blocking(move || {
                     match ValidatedManagedPlan::acquire(managed_targets) {
@@ -298,6 +371,42 @@ impl RuntimeManager {
         deleted_worktrees: usize,
         processes: &HostProcesses,
     ) -> Result<(), CloseError> {
+        self.finish_close_inner(
+            product,
+            target,
+            deleted_worktrees,
+            processes,
+            CloseFinish::Normal,
+        )
+        .await
+    }
+
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    async fn finish_close_fixture(
+        &self,
+        product: &ProductConversationId,
+        target: &RerunnableCloseTarget,
+        processes: &HostProcesses,
+        receipts: &[phoenix_db::ManagedRootRetirementReceipt],
+    ) -> Result<(), CloseError> {
+        self.finish_close_inner(
+            product,
+            target,
+            1,
+            processes,
+            CloseFinish::Fixture(receipts),
+        )
+        .await
+    }
+
+    async fn finish_close_inner(
+        &self,
+        product: &ProductConversationId,
+        target: &RerunnableCloseTarget,
+        deleted_worktrees: usize,
+        processes: &HostProcesses,
+        finish_mode: CloseFinish<'_>,
+    ) -> Result<(), CloseError> {
         let mut proofs = Vec::with_capacity(target.scopes.len());
         for scope in &target.scopes {
             let resource_scope = ResourceScopeKey::Work(scope.scope.clone());
@@ -331,16 +440,33 @@ impl RuntimeManager {
                 ),
             );
         }
-        let finish = self
-            .db()
-            .finish_rerunnable_close_with_retirement(
-                product,
-                target,
-                proofs,
-                &closed_message(deleted_worktrees),
-            )
-            .await
-            .map_err(|error| CloseError::Storage(error.to_string()))?;
+        let finish = match finish_mode {
+            #[cfg(not(all(test, any(target_os = "linux", target_os = "macos"))))]
+            CloseFinish::_Lifetime(_) => unreachable!(),
+            CloseFinish::Normal => {
+                self.db()
+                    .finish_rerunnable_close_with_retirement(
+                        product,
+                        target,
+                        proofs,
+                        &closed_message(deleted_worktrees),
+                    )
+                    .await
+            }
+            #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+            CloseFinish::Fixture(receipts) => {
+                self.db()
+                    .finish_rerunnable_close_with_managed_receipts_for_fixture(
+                        product,
+                        target,
+                        proofs,
+                        receipts,
+                        &closed_message(deleted_worktrees),
+                    )
+                    .await
+            }
+        }
+        .map_err(|error| CloseError::Storage(error.to_string()))?;
         let RerunnableCloseFinish::Closed {
             archived_conversation_ids,
         } = finish
@@ -907,6 +1033,11 @@ fn publish_archived(broadcasters: Vec<crate::runtime::SseBroadcaster>) {
         });
     }
 }
+
+// No effect API exists in production or on platforms without exclusive rename.
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[path = "host_fixture_retirement.rs"]
+mod fixture_retirement;
 
 #[cfg(test)]
 #[path = "host_tests.rs"]

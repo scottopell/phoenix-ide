@@ -4992,7 +4992,16 @@ mod product_creation_delivery_replay_tests {
     }
 
     fn initialized_product_repository() -> (tempfile::TempDir, std::path::PathBuf) {
-        let directory = tempfile::tempdir().unwrap();
+        initialized_product_repository_in(None)
+    }
+
+    fn initialized_product_repository_in(
+        parent: Option<&Path>,
+    ) -> (tempfile::TempDir, std::path::PathBuf) {
+        let directory = match parent {
+            Some(parent) => tempfile::tempdir_in(parent).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
         let repo = directory.path().canonicalize().unwrap();
         for args in [
             vec!["init", "--initial-branch=main"],
@@ -5351,7 +5360,8 @@ mod product_creation_delivery_replay_tests {
             db: Database,
             database_dir: Option<tempfile::TempDir>,
         ) -> Self {
-            let runtime_home = tempfile::tempdir().unwrap();
+            let temp = tempfile::tempdir().unwrap();
+            let runtime_home = tempfile::tempdir_in(temp.path()).unwrap();
             let runtime_env = phoenix_core::runtime_env::PhoenixRuntimeEnvironment::with_root(
                 runtime_home.path(),
             );
@@ -5372,8 +5382,8 @@ mod product_creation_delivery_replay_tests {
                     .await
                     .expect("test fixture independently bootstraps the owned composition parent");
             }
-            let (repository_dir, repository_first) = initialized_product_repository();
-            let temp = tempfile::tempdir().unwrap();
+            let (repository_dir, repository_first) =
+                initialized_product_repository_in(Some(temp.path()));
             let first = if all_shared {
                 let path = temp.path().join("shared-first");
                 std::fs::create_dir(&path).unwrap();
@@ -10182,10 +10192,23 @@ mod product_creation_delivery_replay_tests {
             admin_dir.is_dir(),
             "managed checkout is Git-registered before Close"
         );
-        let close_result = close_manager
-            .close_product_conversation("mixed-project-close-test", &published_product)
+        let refused = close_manager
+            .close_product_conversation("mixed-project-close-control", &published_product)
             .await
-            .expect("run the real guarded Close path against the published Project");
+            .expect("normal Close inspects the project");
+        assert!(matches!(
+            refused,
+            crate::runtime::close_simple::CloseResult::Blocked(_)
+        ));
+        assert!(managed_checkout.exists() && admin_dir.exists());
+        let close_result = close_manager
+            .close_product_conversation_fixture(
+                "mixed-project-close-test",
+                &published_product,
+                &state.temp,
+            )
+            .await
+            .expect("run the disposable guarded Close path against the published Project");
         assert_eq!(
             close_result,
             crate::runtime::close_simple::CloseResult::Closed {
@@ -10200,6 +10223,12 @@ mod product_creation_delivery_replay_tests {
             !admin_dir.exists(),
             "Close retires its Git worktree registration"
         );
+        assert!(matches!(
+            db.rerunnable_close_target(&published_product)
+                .await
+                .unwrap(),
+            crate::db::RerunnableCloseLookup::History
+        ));
         for (path, expected) in shared_content {
             assert_eq!(
                 std::fs::read(path).expect("Close preserves shared and unrelated content"),

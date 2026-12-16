@@ -1099,3 +1099,170 @@ async fn live_turn_blocks_close_until_its_conversation_is_terminal() {
         }
     );
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod fresh_effect {
+    use super::*;
+    use std::cell::Cell;
+
+    // This disposable fixture never launches an owned runtime resource. Git
+    // setup commands have exited; filesystem and writer inspections are real.
+    #[derive(Default)]
+    struct IdleFixture(Cell<bool>);
+    impl OwnedProcesses for IdleFixture {
+        fn running(&self) -> Vec<RunningOwnedProcess> {
+            Vec::new()
+        }
+        fn stop_all(&self) -> Result<(), String> {
+            self.0.set(true);
+            Ok(())
+        }
+    }
+
+    struct Case {
+        temp: tempfile::TempDir,
+        checkout: PathBuf,
+        admin: PathBuf,
+        guard: PathBuf,
+        shared: PathBuf,
+        scope: WorkScopeId,
+        witness: ProjectManagedRetirementTarget,
+    }
+    impl Case {
+        fn new(depth: usize) -> Self {
+            let temp = tempfile::tempdir().unwrap();
+            let home = temp.path().canonicalize().unwrap();
+            let repo = home.join("repo");
+            std::fs::create_dir(&repo).unwrap();
+            run(&repo, &["init", "-q", "-b", "main"]);
+            let shared = home.join("shared");
+            std::fs::create_dir(&shared).unwrap();
+            std::fs::write(shared.join("keep"), b"shared").unwrap();
+            let mut nested = repo.clone();
+            for _ in 0..depth {
+                nested.push("d");
+            }
+            std::fs::create_dir_all(&nested).unwrap();
+            std::os::unix::fs::symlink(&shared, nested.join("shared-link")).unwrap();
+            std::fs::write(nested.join("tracked"), b"nested").unwrap();
+            run(&repo, &["add", "."]);
+            run(&repo, &["commit", "-qm", "base"]);
+            let checkout = home.join("managed");
+            run(
+                &repo,
+                &["worktree", "add", "--detach", checkout.to_str().unwrap()],
+            );
+            let other = home.join("other");
+            run(
+                &repo,
+                &["worktree", "add", "--detach", other.to_str().unwrap()],
+            );
+            let admin = repo.join(".git/worktrees/managed");
+            let token = "fixture-owner";
+            std::fs::write(admin.join("phoenix-product-creation-owner"), token).unwrap();
+            let witness = ProjectManagedRetirementTarget {
+                repository: repo.to_str().unwrap().into(),
+                destination: checkout.to_str().unwrap().into(),
+                oid: crate::git_ops::run_git_for_test(&repo, &["rev-parse", "HEAD"])
+                    .unwrap()
+                    .trim()
+                    .into(),
+                token: token.into(),
+                identity: crate::db::project_root_capture::DirectoryIdentity::observe(&checkout)
+                    .unwrap(),
+            };
+            Self {
+                temp,
+                checkout,
+                admin,
+                guard: home.join(".managed.closing"),
+                shared,
+                scope: WorkScopeId::new(),
+                witness,
+            }
+        }
+        fn plan(&self) -> Result<ValidatedManagedPlan, Blocker> {
+            ValidatedManagedPlan::acquire(vec![ManagedCloseTarget {
+                scope: self.scope.clone(),
+                ordinal: 7,
+                witness: self.witness.clone(),
+            }])
+        }
+    }
+
+    #[test]
+    fn fresh_effect_removes_only_checked_trees_then_yields_exact_receipt() {
+        let case = Case::new(3);
+        let plan = case.plan().unwrap();
+        assert_eq!(plan.retirement_blockers().len(), 1); // normal managed Close still refuses
+        let idle = IdleFixture::default();
+        let receipt = fixture_retirement::retire_fresh(&plan, case.temp.path(), &idle).unwrap();
+        assert!(idle.0.get());
+        assert_eq!(
+            (receipt.scope, receipt.ordinal, receipt.witness),
+            (case.scope.clone(), 7, case.witness.clone())
+        );
+        for gone in [&case.checkout, &case.guard, &case.admin] {
+            assert_eq!(
+                gone.symlink_metadata().unwrap_err().kind(),
+                std::io::ErrorKind::NotFound
+            );
+        }
+        assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
+        assert!(case.admin.with_file_name("other").join("HEAD").is_file());
+        assert!(case.plan().is_err(), "absence cannot yield another receipt");
+    }
+
+    #[test]
+    fn checkout_removal_failure_keeps_exact_registration() {
+        // The real recursive remover refuses a tree past its depth limit.
+        let case = Case::new(50);
+        let before = std::fs::read(case.admin.join("gitdir")).unwrap();
+        let registration =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&case.admin).unwrap();
+        let result = fixture_retirement::retire_fresh(
+            &case.plan().unwrap(),
+            case.temp.path(),
+            &IdleFixture::default(),
+        );
+        assert!(result
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("fixture tree too deep"));
+        assert!(case.guard.is_dir());
+        assert!(!case.checkout.exists());
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&case.admin).unwrap(),
+            registration
+        );
+        assert_eq!(std::fs::read(case.admin.join("gitdir")).unwrap(), before);
+        assert!(case.admin.join("phoenix-product-creation-owner").is_file());
+        assert!(
+            case.plan().is_err(),
+            "no adoption of a partially removed guard"
+        );
+    }
+
+    #[test]
+    fn occupied_guard_or_dirty_checkout_never_reaches_removal() {
+        let case = Case::new(1);
+        let plan = case.plan().unwrap();
+        std::os::unix::fs::symlink("missing", &case.guard).unwrap();
+        assert!(
+            fixture_retirement::retire_fresh(&plan, case.temp.path(), &IdleFixture::default())
+                .is_err()
+        );
+        assert_eq!(case.guard.read_link().unwrap(), Path::new("missing"));
+        std::fs::remove_file(&case.guard).unwrap();
+        std::fs::write(case.checkout.join("private-note"), b"work").unwrap();
+        let idle = IdleFixture::default();
+        assert!(
+            fixture_retirement::retire_fresh(&case.plan().unwrap(), case.temp.path(), &idle)
+                .is_err()
+        );
+        assert!(!idle.0.get(), "dirty check precedes stop");
+        assert!(case.checkout.join("private-note").is_file());
+        assert!(case.admin.join("gitdir").is_file());
+    }
+}
