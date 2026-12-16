@@ -62,6 +62,23 @@ fn managed_plan_retains_shared_repository_lock_through_refusal() {
     }
 
     let plan = ValidatedManagedPlan::acquire(targets).unwrap();
+    let witnesses = plan.fresh_retirement_witnesses().unwrap();
+    assert_eq!(witnesses.len(), 2);
+    for witness in &witnesses {
+        assert_eq!(witness.scope, scope);
+        assert_eq!(
+            witness.backlink,
+            format!("{}/.git", witness.root.destination)
+        );
+        assert_eq!(
+            witness.admin_identity,
+            crate::db::project_root_capture::DirectoryIdentity::observe(&witness.admin).unwrap()
+        );
+        assert!(!witness.guard.exists());
+    }
+    std::fs::create_dir(&witnesses[0].guard).unwrap();
+    assert!(plan.fresh_retirement_witnesses().is_err());
+    std::fs::remove_dir(&witnesses[0].guard).unwrap();
     let blockers = plan.retirement_blockers();
     assert_eq!(blockers.len(), 2);
     for (blocker, ordinal) in blockers.iter().zip([7, 2]) {

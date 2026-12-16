@@ -394,6 +394,18 @@ struct ValidatedManagedPlan {
     locks: BTreeMap<PathBuf, RepositoryMutationLock>,
 }
 
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+struct FreshManagedRetirementWitness {
+    scope: WorkScopeId,
+    ordinal: i64,
+    root: ProjectManagedRetirementTarget,
+    guard: PathBuf,
+    admin: PathBuf,
+    admin_identity: phoenix_db::project_root_capture::DirectoryIdentity,
+    backlink: String,
+}
+
 impl ValidatedManagedPlan {
     fn acquire(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
         // Bind each root before acquiring locks; drifting to *another* repository
@@ -443,6 +455,51 @@ impl ValidatedManagedPlan {
         self.roots
             .iter()
             .map(|(target, repository)| (target, repository.as_path(), &self.locks[repository]))
+    }
+
+    #[cfg(test)]
+    fn fresh_retirement_witnesses(&self) -> Result<Vec<FreshManagedRetirementWitness>, Blocker> {
+        self.locked_targets()
+            .map(|(target, _, lock)| {
+                let original = Path::new(&target.witness.destination);
+                let fail = |detail: String| {
+                    managed_target_blocker(target.scope.as_str(), original, detail)
+                };
+                validate_project_managed_retirement_target(lock, &target.witness).map_err(&fail)?;
+                let worktree = worktree_target(target.scope.as_str(), original)?;
+                if super::path_exists(&worktree.retirement).map_err(|e| fail(e.to_string()))? {
+                    return Err(fail("managed retirement path is occupied".into()));
+                }
+                let admin = worktree
+                    .admin_dir
+                    .ok_or_else(|| fail("managed registration is missing".into()))?;
+                let metadata =
+                    std::fs::symlink_metadata(&admin).map_err(|e| fail(e.to_string()))?;
+                if !metadata.file_type().is_dir() {
+                    return Err(fail("managed registration is not a directory".into()));
+                }
+                let identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(&admin)
+                    .map_err(|e| fail(e.to_string()))?;
+                let (_, backlink) =
+                    phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
+                        .map_err(|e| fail(e.to_string()))?;
+                let backlink = std::str::from_utf8(&backlink)
+                    .map_err(|e| fail(e.to_string()))?
+                    .trim_end_matches(['\r', '\n']);
+                if Path::new(backlink) != original.join(".git") {
+                    return Err(fail("managed registration backlink changed".into()));
+                }
+                Ok(FreshManagedRetirementWitness {
+                    scope: target.scope.clone(),
+                    ordinal: target.ordinal,
+                    root: target.witness.clone(),
+                    guard: worktree.retirement,
+                    admin,
+                    admin_identity: identity,
+                    backlink: backlink.to_string(),
+                })
+            })
+            .collect()
     }
 
     fn retirement_blockers(&self) -> Vec<Blocker> {
