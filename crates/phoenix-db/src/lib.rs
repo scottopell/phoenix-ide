@@ -9706,6 +9706,13 @@ impl Database {
             return Ok(ContinueOutcome::AlreadyContinued(existing));
         }
 
+        if matches!(
+            coordinator_identity,
+            Some(named_coordinators::CoordinatorIdentity::Named { .. })
+        ) {
+            product_conversation_read::require_no_pending_named_opening_tx(tx, parent_id).await?;
+        }
+
         // Gate on context-exhausted state.
         let revised_capacity_handoff = intent.is_some()
             && matches!(&parent.state,
@@ -10994,7 +11001,9 @@ impl Database {
     ) -> DbResult<()> {
         let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await?;
+        if named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await? {
+            product_conversation_read::require_no_pending_named_opening_tx(&mut tx, id).await?;
+        }
         if let Some(request) = continuation_replan {
             let next_state = ConvState::AwaitingContinuation {
                 request: request.clone(),

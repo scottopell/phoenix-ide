@@ -543,3 +543,6 @@ THE SYSTEM SHALL return HTTP 409 `stale_head` to the authenticated owner if that
 
 WHILE a named successor has a reserved opening that has not materialized
 THE SYSTEM SHALL refuse conversation cancellation with HTTP 409 `continuation_opening_pending`, leaving the opening retryable and carried steering queued.
+
+WHILE an enabled named successor's opening has not materialized
+THE SYSTEM SHALL refuse another continuation or model change with HTTP 409 `continuation_opening_pending` without changing the opening.

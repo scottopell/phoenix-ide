@@ -2486,6 +2486,27 @@ mod tests {
             assert_eq!(status, StatusCode::CONFLICT);
             assert_eq!(cancelled["error_type"], "continuation_opening_pending");
         }
+        for (action, body) in [
+            ("trigger-continuation", serde_json::json!({})),
+            (
+                "continue",
+                serde_json::json!({"message_id":"fixture-next", "handoff":"Not yet", "source":{"kind":"manual"}}),
+            ),
+            (
+                "upgrade-model",
+                serde_json::json!({"model":"fixture-replacement"}),
+            ),
+        ] {
+            let (status, response) = named_test_request(
+                &state,
+                &format!("/api/conversations/{}/{action}", successor.id),
+                bearer,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(response["error_type"], "continuation_opening_pending");
+        }
         assert_eq!(
             state.db.steering_queue_depth(&successor.id).await.unwrap(),
             1

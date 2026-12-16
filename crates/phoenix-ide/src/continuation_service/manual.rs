@@ -433,6 +433,7 @@ async fn continue_with_operation(
         .await
         .map_err(|e| match e {
             DbError::ConversationNotFound(msg) => AppError::NotFound(msg),
+            DbError::NamedCoordinatorOpeningPending => crate::api::handlers::named_opening_pending_conflict(),
             DbError::MessageConflict(_) => AppError::Conflict(Box::new(
                 ConflictErrorResponse::new("Message ID was already used or reserved", "idempotency_conflict"),
             )),
@@ -462,7 +463,6 @@ async fn continue_with_operation(
             | DbError::CloseFoundationConflict(_)
             | DbError::SteeringQueueFull
             | DbError::NamedCoordinatorStaleHead
-            | DbError::NamedCoordinatorOpeningPending
             | DbError::NamedCoordinatorInputRejected
             | DbError::ProductCreationClaimLost
             | DbError::ProductCreationRequestConflict

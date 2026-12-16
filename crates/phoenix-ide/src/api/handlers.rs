@@ -5186,6 +5186,13 @@ async fn require_enabled_named_transcript(state: &AppState, id: &str) -> Result<
     Ok(true)
 }
 
+pub(crate) fn named_opening_pending_conflict() -> AppError {
+    AppError::Conflict(Box::new(ConflictErrorResponse::new(
+        "The named continuation opening is still pending. Retry the opening if needed.",
+        "continuation_opening_pending",
+    )))
+}
+
 async fn get_system_prompt(
     State(state): State<AppState>,
     Path(id): Path<String>,
@@ -6083,10 +6090,7 @@ async fn cancel_conversation_inner(
     if let Some(name) = named_coordinator_name(&state, &conversation).await? {
         super::product_conversations::require_configured_coordinator_auth(&state)?;
         if state.db.has_pending_continuation_opening(&id).await? {
-            return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                "The named continuation opening must finish before cancelling. Retry the opening if needed.",
-                "continuation_opening_pending",
-            ))));
+            return Err(named_opening_pending_conflict());
         }
         if !state.named_coordinator_enabled(&name) {
             return Err(AppError::NotFound(id));
@@ -6338,13 +6342,17 @@ async fn upgrade_conversation_model(
     Path(id): Path<String>,
     Json(req): Json<UpgradeModelRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    require_enabled_named_transcript(&state, &id).await?;
+    let named = require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
         .await
         .map_err(map_admission_db_error)?;
     let _admission = admission.lock().await;
+
+    if named && state.db.has_pending_continuation_opening(&id).await? {
+        return Err(named_opening_pending_conflict());
+    }
 
     // Validate conversation exists and is in a state that allows model change
     let conv = state.runtime.db().get_conversation(&id).await?;
@@ -6473,6 +6481,7 @@ async fn upgrade_conversation_model(
                     "stale_head",
                 )))
             }
+            DbError::NamedCoordinatorOpeningPending => named_opening_pending_conflict(),
             other => AppError::Internal(other.to_string()),
         })?;
 
@@ -6654,7 +6663,7 @@ async fn trigger_continuation(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    require_enabled_named_transcript(&state, &id).await?;
+    let named = require_enabled_named_transcript(&state, &id).await?;
     let parent = state.db.get_conversation(&id).await?;
     let _product_admission = state
         .runtime
@@ -6666,6 +6675,9 @@ async fn trigger_continuation(
         .await
         .map_err(map_admission_db_error)?;
     let _admission = admission.lock().await;
+    if named && state.db.has_pending_continuation_opening(&id).await? {
+        return Err(named_opening_pending_conflict());
+    }
     require_ordinary_mutation_admission(&state, &id, "continuation retry").await?;
     let effective_state = match state.runtime.effective_conversation_state(&id).await {
         Some(runtime_state) => runtime_state,
@@ -6799,7 +6811,11 @@ async fn continue_conversation(
     Path(id): Path<String>,
     Json(req): Json<ContinueConversationRequest>,
 ) -> Result<Json<ContinueConversationResponse>, AppError> {
-    require_enabled_named_transcript(&state, &id).await?;
+    if require_enabled_named_transcript(&state, &id).await?
+        && state.db.has_pending_continuation_opening(&id).await?
+    {
+        return Err(named_opening_pending_conflict());
+    }
     crate::continuation_service::ContinuationApplicationService::new(state.runtime)
         .continue_manual(&id, req)
         .await
