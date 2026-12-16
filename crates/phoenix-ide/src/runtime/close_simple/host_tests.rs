@@ -1268,8 +1268,22 @@ mod fresh_effect {
         drop(moved_attempt);
 
         let displaced = case.admin.with_file_name("admin-displaced");
+        let original_admin_metadata = std::fs::metadata(&case.admin).unwrap();
+        let admin_files: Vec<_> = std::fs::read_dir(&case.admin)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                (entry.file_name(), std::fs::read(entry.path()).unwrap())
+            })
+            .collect();
         std::fs::rename(&case.admin, &displaced).unwrap();
         std::fs::create_dir(&case.admin).unwrap();
+        for (name, bytes) in admin_files {
+            std::fs::write(case.admin.join(name), bytes).unwrap();
+        }
+        let replacement_metadata = std::fs::metadata(&case.admin).unwrap();
+        assert_eq!(original_admin_metadata.len(), replacement_metadata.len());
+        assert_eq!(original_admin_metadata.permissions(), replacement_metadata.permissions());
         let replacement_attempt = case.moved_plan();
         assert!(replacement_attempt.is_err(), "replacement admin identity must refuse before effects");
         assert!(case.guard.is_dir());
