@@ -2048,6 +2048,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_coordinator_owner_can_hydrate_exact_transcript_without_resource_authority() {
+        use futures::StreamExt as _;
+
+        let (state, _, transcript) = named_test_state().await;
+        let (status, exact) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}"),
+            Some(NAMED_TEST_OWNER),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(exact["conversation"]["id"], transcript);
+        assert_eq!(exact["conversation"]["browser_session_active"], false);
+        assert_eq!(exact["conversation"]["terminal_uses_tmux"], false);
+
+        let response = create_router(state)
+            .oneshot(
+                Request::get(format!("/api/conversations/{transcript}/stream"))
+                    .header("Authorization", format!("Bearer {NAMED_TEST_OWNER}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let chunk = phoenix_time::timer::timeout(std::time::Duration::from_secs(10), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let chunk = std::str::from_utf8(&chunk).unwrap();
+        assert!(chunk.lines().any(|line| line == "event: init"));
+        let data = chunk
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let init: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(init["conversation"]["id"], transcript);
+        assert_eq!(init["conversation"]["browser_session_active"], false);
+        assert_eq!(init["conversation"]["terminal_uses_tmux"], false);
+    }
+
+    #[tokio::test]
     async fn named_coordinator_missing_model_metadata_keeps_history_readable_but_not_writable() {
         let (state, product, transcript) = named_test_state().await;
         state
