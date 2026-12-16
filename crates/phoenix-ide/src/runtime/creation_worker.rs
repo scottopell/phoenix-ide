@@ -9952,14 +9952,13 @@ mod product_creation_delivery_replay_tests {
                     staging_repo: None,
                     staging_oid: None,
                 };
-                let mut conversation = build_product_creation_conversation(
+                let conversation = build_product_creation_conversation(
                     &claimed.job,
                     &target,
                     uuid::Uuid::new_v4().to_string(),
                     WorkScopeId::new(),
                     phoenix_time::utc_now(),
                 );
-                conversation.project_id = Some(plan.project_id.clone());
                 let snapshot = crate::db::ProjectCreationPublicationSnapshot {
                     accepted: accepted.clone(),
                     plan,
@@ -10038,7 +10037,22 @@ mod product_creation_delivery_replay_tests {
             .get_conversation(published_conversation_id)
             .await
             .unwrap();
-        assert!(persisted_conversation.project_id.is_some());
+        assert!(persisted_conversation.project_id.is_none());
+        let captured_project: String = sqlx::query_scalar(
+            "SELECT project_id FROM product_creation_projects WHERE request_id = ?1",
+        )
+        .bind("mixed-project-worker")
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(captured_project, "worker-project");
+        let legacy_project_count: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM projects WHERE id = ?1")
+                .bind(&captured_project)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(legacy_project_count, 0);
         assert!(Path::new(&persisted_conversation.cwd).is_dir());
         let published_product = delivered_job
             .published_product_id

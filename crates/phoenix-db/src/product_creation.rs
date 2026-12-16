@@ -3471,7 +3471,7 @@ impl Database {
                     .first()
                     .map(|root| root.exposure_path.as_str())
             });
-            if input.conversation.project_id.as_deref() != Some(snapshot.plan.project_id.as_str())
+            if input.conversation.project_id.is_some()
                 || expected_cwd != Some(input.conversation.cwd.as_str())
                 || !matches!(
                     &input.environment,
