@@ -10114,6 +10114,54 @@ mod product_creation_delivery_replay_tests {
             read.contains("Please inspect the composed workspace and report its contents."),
             "global read includes the published user message, not merely its title: {read}"
         );
+        let mut state_rx = manager
+            .subscribe_state(published_conversation_id)
+            .await
+            .expect("observe the published conversation lifecycle");
+        let mut app_state =
+            crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(db.clone());
+        app_state.runtime = manager.clone();
+        let response = tower::ServiceExt::oneshot(
+            crate::api::handlers::create_router(app_state),
+            axum::http::Request::builder()
+                .method("POST")
+                .uri(format!(
+                    "/api/conversations/{published_conversation_id}/cancel"
+                ))
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("cancel request reaches the runtime");
+        assert!(
+            response.status().is_success(),
+            "cancel: {}",
+            response.status()
+        );
+        phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+            loop {
+                let conversation = db
+                    .get_conversation(published_conversation_id)
+                    .await
+                    .unwrap();
+                let active = db
+                    .workflow_repository()
+                    .load_active_runtime_turn(&phoenix_workflow::ConversationAuthority(
+                        published_conversation_id.to_string(),
+                    ))
+                    .await
+                    .unwrap();
+                if !conversation.state.is_busy() && active.is_none() {
+                    break;
+                }
+                state_rx
+                    .changed()
+                    .await
+                    .expect("runtime state stays observable");
+            }
+        })
+        .await
+        .expect("cancelled conversation reaches the Close readiness boundary");
         let shutdown_manager = manager.clone();
         let close_manager = manager.clone();
         let close_request_id = request_id.clone();
