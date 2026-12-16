@@ -413,24 +413,104 @@ fn retirement_proofs(
         .collect()
 }
 
+fn fixture_managed_witness() -> ProjectManagedRetirementTarget {
+    ProjectManagedRetirementTarget {
+        repository: "/repo".into(),
+        destination: "/root".into(),
+        oid: "0123456789abcdef".into(),
+        token: "token".into(),
+        identity: crate::project_root_capture::DirectoryIdentity {
+            device: "device".into(),
+            file: "file".into(),
+            birth: "birth".into(),
+        },
+    }
+}
+
+#[test]
+fn managed_receipts_match_scope_ordinal_and_full_witness_once() {
+    // Synthetic DB metadata only: two scopes may each have a root at ordinal 2.
+    let first = ManagedRootRetirementReceipt {
+        scope: WorkScopeId::new(),
+        ordinal: 2,
+        witness: fixture_managed_witness(),
+    };
+    let mut other = first.clone();
+    other.scope = WorkScopeId::new();
+    other.witness.destination = "/other".into();
+    let receipts = [first.clone(), other.clone()];
+    let scopes = receipts.each_ref().map(|receipt| RerunnableCloseScope {
+        scope: receipt.scope.clone(),
+        worktree_path: None,
+        managed_roots: vec![(receipt.ordinal, receipt.witness.clone())],
+    });
+    let check = |receipts: &[ManagedRootRetirementReceipt]| {
+        validate_managed_retirement_receipts(&scopes, receipts)
+    };
+    check(&[other.clone(), first.clone()]).unwrap();
+    assert!(check(&[]).is_err());
+    assert!(check(&receipts[..1]).is_err());
+    assert!(check(&[first.clone(), first.clone()]).is_err());
+    let mut wrong_scope = first.clone();
+    wrong_scope.scope = WorkScopeId::new();
+    assert!(check(&[first.clone(), other.clone(), wrong_scope.clone()]).is_err());
+    assert!(check(&[wrong_scope, other.clone()]).is_err());
+    let mut wrong_ordinal = first.clone();
+    wrong_ordinal.ordinal += 1;
+    assert!(check(&[wrong_ordinal, other.clone()]).is_err());
+    let mut stale = first;
+    stale.witness.identity.birth = "replacement".into();
+    assert!(check(&[stale, other]).is_err());
+}
+
+#[tokio::test]
+async fn fixture_receipts_do_not_authorize_extra_or_unbound_roots() {
+    let db = Database::open_in_memory().await.unwrap();
+    let (product, target) = continuation_close_fixture(&db, "close-unbound-root").await;
+    let receipt = ManagedRootRetirementReceipt {
+        scope: target.scopes[0].scope.clone(),
+        ordinal: 0,
+        witness: fixture_managed_witness(),
+    };
+    let mut stale = target.clone();
+    stale.scopes[0]
+        .managed_roots
+        .push((receipt.ordinal, receipt.witness.clone()));
+    for (snapshot, expected_error) in [
+        (&target, "unexpected managed retirement receipt"),
+        (&stale, "retirement inventory changed"),
+    ] {
+        let error = db
+            .finish_rerunnable_close_with_managed_receipts_for_fixture(
+                &product,
+                snapshot,
+                retirement_proofs(snapshot),
+                std::slice::from_ref(&receipt),
+                "Closed.",
+            )
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(expected_error), "{error}");
+    }
+    assert!(
+        !db.get_conversation(&target.latest_transcript_id)
+            .await
+            .unwrap()
+            .archived
+    );
+    assert_eq!(
+        db.rerunnable_close_target(&product).await.unwrap(),
+        RerunnableCloseLookup::Open(target)
+    );
+}
+
 #[tokio::test]
 async fn retirement_finalizer_rejects_managed_inventory_not_in_snapshot() {
     let db = Database::open_in_memory().await.unwrap();
     let (product, mut target) = continuation_close_fixture(&db, "close-managed-snapshot").await;
-    target.scopes[0].managed_roots.push((
-        0,
-        ProjectManagedRetirementTarget {
-            repository: "/repo".into(),
-            destination: "/root".into(),
-            oid: "0123456789abcdef".into(),
-            token: "token".into(),
-            identity: crate::project_root_capture::DirectoryIdentity {
-                device: "device".into(),
-                file: "file".into(),
-                birth: "birth".into(),
-            },
-        },
-    ));
+    target.scopes[0]
+        .managed_roots
+        .push((0, fixture_managed_witness()));
 
     let error = db
         .finish_rerunnable_close_with_retirement(

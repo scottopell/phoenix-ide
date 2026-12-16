@@ -3,6 +3,7 @@
 //! Close retains no operation state: these reads describe the aggregate as it
 //! is now, and the finish transaction moves it to History with its outcome.
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 use phoenix_core::domain::close::ProductConversationId;
@@ -26,6 +27,15 @@ pub struct RerunnableCloseScope {
     /// Project-managed root inventory, keyed by its managed-root ordinal.
     /// Empty when this scope has no managed retirement inventory.
     pub managed_roots: Vec<(i64, ProjectManagedRetirementTarget)>,
+}
+
+/// Caller-reported retirement of one managed root. The database compares this
+/// witness with its bound inventory; it does not verify filesystem effects.
+#[derive(Clone)]
+pub struct ManagedRootRetirementReceipt {
+    pub scope: WorkScopeId,
+    pub ordinal: i64,
+    pub witness: ProjectManagedRetirementTarget,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -136,8 +146,39 @@ async fn validate_scope_retirement_tx(
     Ok(())
 }
 
-async fn validate_close_scope_bindings_tx(
-    database: &Database,
+fn validate_managed_retirement_receipts(
+    scopes: &[RerunnableCloseScope],
+    receipts: &[ManagedRootRetirementReceipt],
+) -> DbResult<()> {
+    let mut remaining = BTreeMap::new();
+    for receipt in receipts {
+        let key = (receipt.scope.as_str(), receipt.ordinal);
+        if remaining.insert(key, &receipt.witness).is_some() {
+            return Err(DbError::CloseFoundationConflict(format!(
+                "duplicate managed retirement receipt for scope {} ordinal {}",
+                key.0, key.1
+            )));
+        }
+    }
+    for scope in scopes {
+        for (ordinal, target) in &scope.managed_roots {
+            if remaining.remove(&(scope.scope.as_str(), *ordinal)) != Some(target) {
+                return Err(DbError::CloseFoundationConflict(format!(
+                    "missing or stale managed retirement receipt for scope {} ordinal {ordinal}",
+                    scope.scope
+                )));
+            }
+        }
+    }
+    if !remaining.is_empty() {
+        return Err(DbError::CloseFoundationConflict(
+            "unexpected managed retirement receipt outside Close inventory".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn reject_mapping_only_scope_tx(
     tx: &mut Transaction<'_, Sqlite>,
     product: &ProductConversationId,
 ) -> DbResult<()> {
@@ -149,6 +190,15 @@ async fn validate_close_scope_bindings_tx(
         ));
     }
 
+    Ok(())
+}
+
+async fn validate_close_scope_bindings_tx(
+    database: &Database,
+    tx: &mut Transaction<'_, Sqlite>,
+    product: &ProductConversationId,
+) -> DbResult<()> {
+    reject_mapping_only_scope_tx(tx, product).await?;
     let active_scopes: Vec<String> = sqlx::query_scalar("SELECT scope.id FROM work_scopes scope WHERE scope.lifecycle = 'active' AND (EXISTS(SELECT 1 FROM conversations participant WHERE participant.product_conversation_id = ?1 AND participant.work_scope_id = scope.id) OR EXISTS(SELECT 1 FROM product_conversation_work_scopes mapping WHERE mapping.product_conversation_id = ?1 AND mapping.work_scope_id = scope.id)) ORDER BY scope.id")
         .bind(product.as_str()).fetch_all(&mut **tx).await?;
     for scope_id in active_scopes {
@@ -186,13 +236,7 @@ impl Database {
         let topology = read_topology_tx(&mut tx, product)
             .await?
             .ok_or_else(|| DbError::CloseFoundationNotFound(product.to_string()))?;
-        let mapping_only_scope: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM product_conversation_work_scopes mapping JOIN work_scopes scope ON scope.id = mapping.work_scope_id AND scope.lifecycle = 'active' WHERE mapping.product_conversation_id = ?1 AND NOT EXISTS(SELECT 1 FROM conversations participant WHERE participant.product_conversation_id = mapping.product_conversation_id AND participant.work_scope_id = mapping.work_scope_id))")
-            .bind(product.as_str()).fetch_one(&mut *tx).await?;
-        if mapping_only_scope {
-            return Err(DbError::CloseFoundationConflict(
-                "Close scope mapping has no attached runtime participant".into(),
-            ));
-        }
+        reject_mapping_only_scope_tx(&mut tx, product).await?;
         let participant_ids: Vec<String> = sqlx::query_scalar(
             "SELECT id FROM conversations WHERE product_conversation_id = ?1 ORDER BY created_at, id",
         )
@@ -264,6 +308,7 @@ impl Database {
 
     /// Finalize an inspected aggregate and its exact runtime-inventoried scopes atomically.
     /// The caller must hold the aggregate admission fence through inspection and this call.
+    /// This ordinary entrypoint refuses all Project-managed retirement inventory.
     ///
     /// # Errors
     /// Returns [`DbError`] when the aggregate changed, scope retirement is refused, or persistence fails.
@@ -272,6 +317,43 @@ impl Database {
         product: &ProductConversationId,
         expected: &RerunnableCloseTarget,
         proofs: Vec<WorkScopeRetirementPrecondition>,
+        outcome: &str,
+    ) -> DbResult<RerunnableCloseFinish> {
+        self.finish_rerunnable_close_with_receipts(product, expected, proofs, &[], outcome)
+            .await
+    }
+
+    /// Fixture-only handoff to the retirement finalizer. The caller must hold the admission
+    /// fence and supply one receipt per retired managed root, in addition to runtime proofs.
+    /// Matching metadata here neither verifies host retirement nor records durable intent.
+    ///
+    /// # Errors
+    /// Returns [`DbError`] on a receipt mismatch or any ordinary finalization failure.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn finish_rerunnable_close_with_managed_receipts_for_fixture(
+        &self,
+        product: &ProductConversationId,
+        expected: &RerunnableCloseTarget,
+        proofs: Vec<WorkScopeRetirementPrecondition>,
+        managed_receipts: &[ManagedRootRetirementReceipt],
+        outcome: &str,
+    ) -> DbResult<RerunnableCloseFinish> {
+        self.finish_rerunnable_close_with_receipts(
+            product,
+            expected,
+            proofs,
+            managed_receipts,
+            outcome,
+        )
+        .await
+    }
+
+    async fn finish_rerunnable_close_with_receipts(
+        &self,
+        product: &ProductConversationId,
+        expected: &RerunnableCloseTarget,
+        proofs: Vec<WorkScopeRetirementPrecondition>,
+        managed_receipts: &[ManagedRootRetirementReceipt],
         outcome: &str,
     ) -> DbResult<RerunnableCloseFinish> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
@@ -300,8 +382,10 @@ impl Database {
                 "participant creation is active".into(),
             ));
         }
-        validate_close_scope_bindings_tx(self, &mut tx, product).await?;
+        reject_mapping_only_scope_tx(&mut tx, product).await?;
         validate_scope_retirement_tx(self, &mut tx, product, expected, &proofs).await?;
+        // The inspected scopes and full managed witnesses now equal the writer's inventory.
+        validate_managed_retirement_receipts(&expected.scopes, managed_receipts)?;
         let children = sqlx::query("SELECT id, state FROM conversations WHERE product_conversation_id = ?1 AND runtime_role = 'sub_agent' AND archived = 0")
             .bind(product.as_str()).fetch_all(&mut *tx).await?;
         for child in children {

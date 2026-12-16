@@ -117,6 +117,8 @@ pub use product_conversation_read_state::{
 };
 mod rerunnable_close;
 pub mod retrieval;
+#[cfg(any(test, feature = "test-support"))]
+pub use rerunnable_close::ManagedRootRetirementReceipt;
 pub use rerunnable_close::{
     RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseScope, RerunnableCloseTarget,
 };
