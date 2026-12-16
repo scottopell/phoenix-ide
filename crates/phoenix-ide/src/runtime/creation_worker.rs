@@ -9836,7 +9836,8 @@ mod product_creation_delivery_replay_tests {
                 let workspace_lock =
                     super::super::project_workspace_composition::acquire_workspace_effect_lock(
                         &authority, &parent,
-                    )?;
+                    )
+                    .map_err(|error| error.to_string())?;
                 let pins = resolve_project_root_pins(manager, claimed, accepted).await?;
                 let managed_path = plan.roots[managed_ordinal]
                     .managed_checkout_path
