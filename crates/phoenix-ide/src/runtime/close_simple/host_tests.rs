@@ -1216,7 +1216,8 @@ mod fresh_effect {
                 case.temp.path(),
                 &IdleFixture::default(),
             )
-            .unwrap_err()
+            .err()
+            .expect("injected interruption must fail")
         };
         assert!(failure.effect_possible);
         assert_eq!(
