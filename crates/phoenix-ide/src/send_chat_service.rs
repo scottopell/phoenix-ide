@@ -2144,6 +2144,36 @@ mod tests {
         let ContinueOutcome::Created(successor) = outcome else {
             panic!("expected successor")
         };
+        let other = db
+            .provision_named_coordinator(
+                "another",
+                "fixture-model",
+                crate::llm_language::LlmLanguage::default(),
+                "mock-plan",
+            )
+            .await
+            .unwrap();
+        let other_head = db
+            .read_coordinator_product_snapshot_by_id(&other, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let reserved = format!("{}:opening", successor.id);
+        let competing = input(
+            &other_head,
+            &reserved,
+            "literal",
+            InputOrigin::UserApi,
+            MessageExpansionPolicy::LiteralText,
+        );
+        assert!(matches!(
+            repo.accept_authoritative_turn(&competing)
+                .await
+                .established()
+                .unwrap(),
+            Err(DbError::MessageConflict(_))
+        ));
         assert!(matches!(
             repo.accept_authoritative_turn(&original)
                 .await

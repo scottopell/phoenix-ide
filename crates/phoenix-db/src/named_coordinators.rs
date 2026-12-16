@@ -255,6 +255,7 @@ pub(crate) async fn require_unused_named_chat_id_tx(
     message_id: &str,
     own_reserved_opening: Option<&str>,
 ) -> DbResult<()> {
+    require_unreserved_named_opening_id_tx(connection, message_id, own_reserved_opening).await?;
     let used: bool = sqlx::query_scalar(
         "SELECT EXISTS (
            SELECT 1 FROM coordinator_identities identity
@@ -267,16 +268,9 @@ pub(crate) async fn require_unused_named_chat_id_tx(
            SELECT 1 FROM messages WHERE message_id = ?1
            UNION ALL
            SELECT 1 FROM steering_messages WHERE message_id = ?1
-           UNION ALL
-           SELECT 1 FROM continuation_dispatch_intents intent
-           JOIN conversations member ON member.id = intent.successor_conversation_id
-           JOIN coordinator_identities identity ON member.product_conversation_id = identity.product_conversation_id
-           WHERE intent.message_id = ?1 AND identity.name <> 'ember'
-             AND intent.successor_conversation_id IS NOT ?2
          )",
     )
     .bind(message_id)
-    .bind(own_reserved_opening)
     .fetch_one(connection)
     .await?;
     if used {
@@ -288,6 +282,7 @@ pub(crate) async fn require_unused_named_chat_id_tx(
 pub(crate) async fn require_unreserved_named_opening_id_tx(
     connection: &mut SqliteConnection,
     message_id: &str,
+    own_reserved_opening: Option<&str>,
 ) -> DbResult<()> {
     let canonical = message_id.split_once(':');
     let reserved: bool = sqlx::query_scalar(
@@ -295,11 +290,12 @@ pub(crate) async fn require_unreserved_named_opening_id_tx(
            JOIN conversations member ON member.id = intent.successor_conversation_id
            JOIN coordinator_identities identity ON member.product_conversation_id = identity.product_conversation_id
            WHERE (intent.message_id = ?1 OR (intent.successor_conversation_id = ?2 AND intent.message_id = ?3))
-             AND identity.name <> 'ember')",
+             AND identity.name <> 'ember' AND intent.successor_conversation_id IS NOT ?4)",
     )
     .bind(message_id)
     .bind(canonical.map(|(transcript, _)| transcript))
     .bind(canonical.map(|(_, submitted)| submitted))
+    .bind(own_reserved_opening)
     .fetch_one(connection)
     .await?;
     if reserved {

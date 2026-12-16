@@ -15929,7 +15929,7 @@ async fn insert_steering_entry_tx(
     ordinal: i64,
     entry: &phoenix_core::domain::sm_event::SteerEntry,
 ) -> DbResult<()> {
-    named_coordinators::require_unreserved_named_opening_id_tx(tx, &entry.message_id).await?;
+    named_coordinators::require_unreserved_named_opening_id_tx(tx, &entry.message_id, None).await?;
     let (skill_name, skill_body, skill_dir) = match &entry.skill_invocation {
         Some(s) => (
             Some(s.name.as_str()),
