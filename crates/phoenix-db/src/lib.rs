@@ -10992,6 +10992,7 @@ impl Database {
     ) -> DbResult<()> {
         let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await?;
         if let Some(request) = continuation_replan {
             let next_state = ConvState::AwaitingContinuation {
                 request: request.clone(),

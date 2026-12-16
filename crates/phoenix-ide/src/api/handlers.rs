@@ -6316,6 +6316,7 @@ async fn upgrade_conversation_model(
     Path(id): Path<String>,
     Json(req): Json<UpgradeModelRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -6443,7 +6444,15 @@ async fn upgrade_conversation_model(
             capacity_replan_request.as_ref(),
         )
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|error| match error {
+            DbError::NamedCoordinatorStaleHead => {
+                AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                    "Resolve the current Coordinator transcript before changing its model",
+                    "stale_head",
+                )))
+            }
+            other => AppError::Internal(other.to_string()),
+        })?;
 
     // Evict the active runtime so it gets recreated with the new model
     state

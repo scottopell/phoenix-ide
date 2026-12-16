@@ -2008,7 +2008,25 @@ mod tests {
         let (status, disabled) = named_test_request(&state, &history, bearer, None).await;
         assert_eq!(status, StatusCode::OK);
         assert!(disabled["writable_transcript_row_id"].is_null());
+        let original = state.db.get_conversation(&transcript).await.unwrap();
+        let upgrade = format!("/api/conversations/{transcript}/upgrade-model");
+        let attempted_model = serde_json::json!({"model":"fixture-replacement"});
+        assert_eq!(
+            named_test_request(&state, &upgrade, bearer, Some(&attempted_model))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
         state.password = None;
+        assert_eq!(
+            named_test_request(&state, &upgrade, None, Some(&attempted_model))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let retained = state.db.get_conversation(&transcript).await.unwrap();
+        assert_eq!(retained.model, original.model);
+        assert_eq!(retained.state, original.state);
         for path in [
             lookup.to_string(),
             history,
