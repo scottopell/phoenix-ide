@@ -6723,6 +6723,7 @@ fn map_steering_cancel_error(error: DbError) -> AppError {
                 "stale_head",
             )))
         }
+        DbError::NamedCoordinatorOpeningPending => named_opening_pending_conflict(),
         other => AppError::Internal(other.to_string()),
     }
 }

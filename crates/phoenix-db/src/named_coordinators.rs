@@ -846,6 +846,10 @@ mod tests {
             .await,
             Err(DbError::NamedCoordinatorOpeningPending)
         ));
+        assert!(matches!(
+            db.remove_steering_entry(&next.id, "first").await,
+            Err(DbError::NamedCoordinatorOpeningPending)
+        ));
         db.add_message(&opening_id, &next.id, &handoff, None, None)
             .await
             .unwrap();

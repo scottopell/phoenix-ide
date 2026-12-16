@@ -8604,7 +8604,9 @@ impl Database {
     pub async fn remove_steering_entry(&self, id: &str, message_id: &str) -> DbResult<bool> {
         let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await?;
+        if named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await? {
+            product_conversation_read::require_no_pending_named_opening_tx(&mut tx, id).await?;
+        }
         let removed = sqlx::query(
             "DELETE FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
         )
