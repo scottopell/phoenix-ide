@@ -929,7 +929,8 @@ impl HostProcesses {
         let mut failures = Vec::new();
         for scope in &self.scopes {
             let bash = if self.fixture_retirement {
-                let Some(fence) = runtime.bash_handles().try_begin_teardown(&scope.key).await else {
+                let Some(fence) = runtime.bash_handles().try_begin_teardown(&scope.key).await
+                else {
                     return Err(format!(
                         "bash in {}: another retirement already owns admission",
                         scope.key
