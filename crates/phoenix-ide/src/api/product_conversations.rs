@@ -739,7 +739,7 @@ async fn get_coordinator_by_name(
     } else {
         named_history_url(&product_id)
     };
-    let writable_transcript_row_id = coordinator_writable_transcript(&snapshot, !is_ember);
+    let writable_transcript_row_id = coordinator_writable_transcript(&snapshot, true);
     Ok(Json(CoordinatorLookupResponse {
         name,
         product_conversation_id: product_id,
@@ -2025,20 +2025,18 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn named_coordinator_lookup_and_history_report_a_full_steering_queue() {
+    async fn fill_steering_queue(state: &AppState, transcript: &str) {
         use phoenix_core::domain::{db_schema::InputOrigin, sm_event::SteerEntry};
-        let (state, product, transcript) = named_test_state().await;
         state
             .db
-            .update_conversation_state(&transcript, &ConvState::LlmRequesting { attempt: 1 })
+            .update_conversation_state(transcript, &ConvState::LlmRequesting { attempt: 1 })
             .await
             .unwrap();
         for index in 0..crate::db::MAX_STEERING_QUEUE_DEPTH {
             let entry = SteerEntry {
                 origin: InputOrigin::UserApi,
                 text: "Synthetic input".into(),
-                message_id: format!("fixture-{index}"),
+                message_id: format!("{transcript}:fixture-{index}"),
                 llm_text: None,
                 user_agent: None,
                 images: vec![],
@@ -2047,21 +2045,40 @@ mod tests {
             };
             state
                 .db
-                .append_steering_entry(&transcript, &entry, "fixture")
+                .append_steering_entry(transcript, &entry, "fixture")
                 .await
                 .unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_lookup_and_history_report_a_full_steering_queue() {
+        let (state, product, transcript) = named_test_state().await;
+        let ember = state
+            .db
+            .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        fill_steering_queue(&state, &transcript).await;
+        fill_steering_queue(&state, &ember.id).await;
         let history = named_history_url(&product);
-        for path in ["/api/coordinators/helper", &history] {
+        for (path, expected_transcript) in [
+            ("/api/coordinators/helper", &transcript),
+            (&history, &transcript),
+            ("/api/coordinators/ember", &ember.id),
+        ] {
             let (status, result) =
                 named_test_request(&state, path, Some(NAMED_TEST_OWNER), None).await;
             assert_eq!(status, StatusCode::OK);
-            assert_eq!(result["latest_transcript_row_id"], transcript);
+            assert_eq!(
+                result["latest_transcript_row_id"],
+                expected_transcript.as_str()
+            );
             assert!(result["writable_transcript_row_id"].is_null());
         }
         state
             .db
-            .remove_steering_entry(&transcript, "fixture-0")
+            .remove_steering_entry(&transcript, &format!("{transcript}:fixture-0"))
             .await
             .unwrap();
         let (_, lookup) = named_test_request(
@@ -2072,6 +2089,50 @@ mod tests {
         )
         .await;
         assert_eq!(lookup["writable_transcript_row_id"], transcript);
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_handoff_cannot_rewrite_owner_text_as_generated_context() {
+        let (state, _, transcript) = named_test_state().await;
+        state
+            .db
+            .update_conversation_state(
+                &transcript,
+                &ConvState::ContextExhausted {
+                    summary: "Original generated summary".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let bearer = Some(NAMED_TEST_OWNER);
+        let review = serde_json::json!({ "handoff": "Owner text", "source": {"kind":"manual"}, "shorten": true });
+        let (status, body) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}/handoff-review"),
+            bearer,
+            Some(&review),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("exact generated summary"));
+        assert!(state
+            .db
+            .continuation_handoff_candidates(&transcript)
+            .await
+            .unwrap()
+            .is_empty());
+        let fabricated = serde_json::json!({"handoff":"Owner text", "message_id":"fixture", "source": {"kind":"candidate", "candidate_id":"fixture-candidate"}});
+        let (status, body) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}/continue"),
+            bearer,
+            Some(&fabricated),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body
+            .to_string()
+            .contains("exact generated predecessor summary"));
     }
 
     #[tokio::test]

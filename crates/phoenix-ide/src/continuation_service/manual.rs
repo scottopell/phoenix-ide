@@ -157,7 +157,27 @@ async fn continue_with_operation(
     let _mutation_admission = admission.lock().await;
     let parent = service.runtime.db().get_conversation(id).await?;
     let req = match operation {
-        ManualContinuationOperation::Selected(req) => req,
+        ManualContinuationOperation::Selected(req) => {
+            if parent.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator
+                && !matches!(
+                    req.source,
+                    crate::api::ContinueHandoffSource::Summary { .. }
+                )
+                && matches!(
+                    service
+                        .runtime
+                        .db()
+                        .coordinator_identity(&parent.product_conversation_id)
+                        .await?,
+                    phoenix_db::named_coordinators::CoordinatorIdentity::Named { .. },
+                )
+            {
+                return Err(AppError::BadRequest(
+                    "Named Coordinators require an exact generated predecessor summary".into(),
+                ));
+            }
+            req
+        }
         ManualContinuationOperation::RetryPending => {
             let lifecycle = service
                 .runtime

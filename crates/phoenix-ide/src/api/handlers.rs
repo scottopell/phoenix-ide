@@ -6514,7 +6514,18 @@ async fn review_continuation_handoff(
     Path(id): Path<String>,
     Json(req): Json<crate::api::types::HandoffReviewRequest>,
 ) -> Result<Json<crate::runtime::HandoffReviewResponse>, AppError> {
-    require_enabled_named_transcript(&state, &id).await?;
+    if require_enabled_named_transcript(&state, &id).await?
+        && (req.shorten
+            || !matches!(
+                req.source,
+                crate::api::ContinueHandoffSource::Summary { .. }
+            ))
+    {
+        return Err(AppError::BadRequest(
+            "Named Coordinators can only review an exact generated summary without shortening"
+                .into(),
+        ));
+    }
     let parent = state.db.get_conversation(&id).await?;
     let _product_admission = state
         .runtime
@@ -6711,13 +6722,7 @@ async fn continue_conversation(
     Path(id): Path<String>,
     Json(req): Json<ContinueConversationRequest>,
 ) -> Result<Json<ContinueConversationResponse>, AppError> {
-    if require_enabled_named_transcript(&state, &id).await?
-        && matches!(&req.source, crate::api::ContinueHandoffSource::Manual)
-    {
-        return Err(AppError::BadRequest(
-            "Named Coordinators only accept a generated continuation opening".into(),
-        ));
-    }
+    require_enabled_named_transcript(&state, &id).await?;
     crate::continuation_service::ContinuationApplicationService::new(state.runtime)
         .continue_manual(&id, req)
         .await
