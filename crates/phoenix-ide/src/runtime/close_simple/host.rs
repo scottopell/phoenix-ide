@@ -187,6 +187,7 @@ impl RuntimeManager {
             runtime: Arc::clone(self),
             handle: tokio::runtime::Handle::current(),
             scopes,
+            fixture_retirement: matches!(&admission, CloseAdmission::Fixture(_)),
             stopped: Mutex::new(Vec::new()),
         });
         if !blockers.is_empty() {
@@ -856,6 +857,7 @@ struct HostProcesses {
     runtime: Arc<RuntimeManager>,
     handle: tokio::runtime::Handle,
     scopes: Vec<ScopeExecution>,
+    fixture_retirement: bool,
     stopped: Mutex<Vec<(ResourceScopeKey, Option<BashTeardownGeneration>)>>,
 }
 
@@ -912,25 +914,36 @@ impl HostProcesses {
         let runtime = &self.runtime;
         let mut failures = Vec::new();
         for scope in &self.scopes {
-            let bash = match runtime.bash_handles().try_begin_teardown(&scope.key).await {
-                Some(fence) => {
-                    let generation = fence.generation();
-                    self.stopped
-                        .lock()
-                        .expect("Close stop record poisoned")
-                        .push((scope.key.clone(), Some(generation)));
-                    runtime
-                        .bash_handles()
-                        .complete_teardown(&fence)
-                        .await
-                        .into_report()
-                }
-                None => {
+            let bash = if self.fixture_retirement {
+                let Some(fence) = runtime.bash_handles().try_begin_teardown(&scope.key).await else {
                     return Err(format!(
                         "bash in {}: another retirement already owns admission",
                         scope.key
                     ));
-                }
+                };
+                let generation = fence.generation();
+                self.stopped
+                    .lock()
+                    .expect("Close stop record poisoned")
+                    .push((scope.key.clone(), Some(generation)));
+                runtime
+                    .bash_handles()
+                    .complete_teardown(&fence)
+                    .await
+                    .into_report()
+            } else {
+                let bash = crate::tools::bash::registry::cascade_bash_on_delete(
+                    runtime.bash_handles(),
+                    &scope.key,
+                    &scope.actor,
+                    None,
+                )
+                .await;
+                self.stopped
+                    .lock()
+                    .expect("Close stop record poisoned")
+                    .push((scope.key.clone(), bash.teardown_generation));
+                bash
             };
             if bash.has_failures() {
                 failures.push(format!(
