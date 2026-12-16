@@ -419,6 +419,17 @@ fn fixture_managed_witness() -> ProjectManagedRetirementTarget {
         destination: "/root".into(),
         oid: "0123456789abcdef".into(),
         token: "token".into(),
+        registration: Some(
+            crate::ProjectManagedRegistrationWitness::new(
+                "root".into(),
+                crate::project_root_capture::DirectoryIdentity {
+                    device: "device".into(),
+                    file: "admin-file".into(),
+                    birth: "birth".into(),
+                },
+            )
+            .unwrap(),
+        ),
         identity: crate::project_root_capture::DirectoryIdentity {
             device: "device".into(),
             file: "file".into(),
@@ -458,6 +469,14 @@ fn managed_receipts_match_scope_ordinal_and_full_witness_once() {
     let mut wrong_ordinal = first.clone();
     wrong_ordinal.ordinal += 1;
     assert!(check(&[wrong_ordinal, other.clone()]).is_err());
+    let mut legacy = first.clone();
+    legacy.witness.registration = None;
+    let legacy_scopes = [RerunnableCloseScope {
+        scope: legacy.scope.clone(),
+        worktree_path: None,
+        managed_roots: vec![(legacy.ordinal, legacy.witness.clone())],
+    }];
+    assert!(validate_managed_retirement_receipts(&legacy_scopes, &[legacy]).is_err());
     let mut stale = first;
     stale.witness.identity.birth = "replacement".into();
     assert!(check(&[stale, other]).is_err());

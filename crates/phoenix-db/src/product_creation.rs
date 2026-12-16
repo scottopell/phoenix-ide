@@ -215,6 +215,7 @@ async fn project_publication_managed_roots_match(
                 request_id,
                 *ordinal,
                 Some(claim.generation),
+                false,
             )
             .await?
             .as_ref()
@@ -2056,7 +2057,26 @@ impl Database {
         ordinal: i64,
     ) -> DbResult<Option<ProjectManagedRetirementTarget>> {
         let mut conn = self.pool.acquire().await?;
-        Self::project_managed_retirement_target_on(&mut conn, request_id, ordinal, None).await
+        Self::project_managed_retirement_target_on(&mut conn, request_id, ordinal, None, false)
+            .await
+    }
+
+    /// Read the realized pair for a creation retry, including a reservation reset by takeover.
+    pub async fn project_managed_presence_retry_target(
+        &self,
+        request_id: &str,
+        ordinal: i64,
+        generation: i64,
+    ) -> DbResult<Option<ProjectManagedRetirementTarget>> {
+        let mut conn = self.pool.acquire().await?;
+        Self::project_managed_retirement_target_on(
+            &mut conn,
+            request_id,
+            ordinal,
+            Some(generation),
+            true,
+        )
+        .await
     }
 
     async fn project_managed_retirement_target_on(
@@ -2064,6 +2084,7 @@ impl Database {
         request_id: &str,
         ordinal: i64,
         generation: Option<i64>,
+        include_reserved: bool,
     ) -> DbResult<Option<ProjectManagedRetirementTarget>> {
         let row = sqlx::query("SELECT r.repository_identity, r.resource_identity, r.ownership_token,
             root.exact_checkout_oid, i.identity_device, i.identity_file, i.identity_birth,
@@ -2076,9 +2097,10 @@ impl Database {
             JOIN product_creation_project_realized_roots i ON i.reservation_id = r.id
             WHERE root.request_id = ?1 AND root.ordinal = ?2 AND root.kind = 'git_checkout'
                 AND project.git_policy = 'managed_worktree' AND root.exact_checkout_oid IS NOT NULL
-                AND r.status = 'present' AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0
+                AND (r.status = 'present' OR (?4 AND r.status = 'reserved'))
+                AND r.ownership_token IS NOT NULL AND length(r.ownership_token) > 0
                 AND (?3 IS NULL OR r.generation = ?3)")
-            .bind(request_id).bind(ordinal).bind(generation).fetch_optional(conn).await?;
+            .bind(request_id).bind(ordinal).bind(generation).bind(include_reserved).fetch_optional(conn).await?;
         row.map(|r| {
             Ok(ProjectManagedRetirementTarget {
                 repository: r.try_get("repository_identity")?,

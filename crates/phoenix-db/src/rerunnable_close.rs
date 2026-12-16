@@ -162,7 +162,9 @@ fn validate_managed_retirement_receipts(
     }
     for scope in scopes {
         for (ordinal, target) in &scope.managed_roots {
-            if remaining.remove(&(scope.scope.as_str(), *ordinal)) != Some(target) {
+            if target.registration.is_none()
+                || remaining.remove(&(scope.scope.as_str(), *ordinal)) != Some(target)
+            {
                 return Err(DbError::CloseFoundationConflict(format!(
                     "missing or stale managed retirement receipt for scope {} ordinal {ordinal}",
                     scope.scope

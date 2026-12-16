@@ -30,6 +30,14 @@ fn run(dir: &Path, args: &[&str]) {
     );
 }
 
+fn fixture_registration(admin: &Path) -> crate::db::ProjectManagedRegistrationWitness {
+    crate::db::ProjectManagedRegistrationWitness::new(
+        admin.file_name().unwrap().to_str().unwrap().into(),
+        crate::db::project_root_capture::DirectoryIdentity::observe(admin).unwrap(),
+    )
+    .unwrap()
+}
+
 #[test]
 fn managed_plan_retains_shared_repository_lock_through_refusal() {
     let dir = tempfile::tempdir().unwrap();
@@ -64,6 +72,7 @@ fn managed_plan_retains_shared_repository_lock_through_refusal() {
                 destination: destination.to_str().unwrap().into(),
                 oid: oid.trim().into(),
                 token,
+                registration: Some(fixture_registration(Path::new(admin.trim()))),
                 identity: crate::db::project_root_capture::DirectoryIdentity::observe(&destination)
                     .unwrap(),
             },
@@ -1184,6 +1193,7 @@ mod fresh_effect {
                     .trim()
                     .into(),
                 token: token.into(),
+                registration: Some(fixture_registration(&admin)),
                 identity: crate::db::project_root_capture::DirectoryIdentity::observe(&checkout)
                     .unwrap(),
             };

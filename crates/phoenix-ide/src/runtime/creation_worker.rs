@@ -1,6 +1,7 @@
 use crate::api::handlers::{generate_slug, slugify_label, title_from_text};
 use crate::db::{
     ConvMode, ConversationCreationMetadataUpdate, CreationClaimOutcome, ErrorKind, NonEmptyString,
+    ProjectManagedRegistrationWitness, ProjectManagedRetirementTarget,
 };
 use crate::runtime::{ConversationMetadataUpdate, EvictionReason, RuntimeManager, SseEvent};
 use crate::state_machine::{ConvState, Event};
@@ -96,6 +97,7 @@ async fn checkpoint_product_creation_stage(
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ReadyProjectRoot {
     Managed {
+        registration: ProjectManagedRegistrationWitness,
         ordinal: i64,
         path: PathBuf,
         oid: String,
@@ -130,6 +132,9 @@ enum ManagedRetirementObservation {
 fn observe_managed_retirement_target(
     target: &crate::db::ProjectManagedRetirementTarget,
 ) -> Result<ManagedRetirementObservation, String> {
+    if target.registration.is_none() {
+        return Err("managed retirement target lacks a durable registration witness".into());
+    }
     let path = Path::new(&target.destination);
     match crate::db::project_root_capture::DirectoryIdentity::observe(path) {
         Ok(identity) if identity == target.identity => Ok(ManagedRetirementObservation::Present),
@@ -256,6 +261,12 @@ async fn resolve_project_root_pins(
     Ok(pins)
 }
 
+#[derive(PartialEq, Eq)]
+enum ProjectCheckoutCreation {
+    Existing,
+    CreatedAndMarked,
+}
+
 fn create_project_managed_worktree_if_missing(
     workspace: &crate::db::AcceptedProjectWorkspace,
     root: &crate::db::ProjectRootIntent,
@@ -264,29 +275,32 @@ fn create_project_managed_worktree_if_missing(
     destination_str: &str,
     oid: &str,
     token: &str,
-) -> Result<(), String> {
-    if !destination.try_exists().map_err(|e| e.to_string())? {
-        for captured in &workspace.roots {
-            observe_project_root_identity(captured)?;
-        }
-        ensure_phoenix_staging_ignored(Path::new(repository))?;
-        std::fs::create_dir_all(
-            destination
-                .parent()
-                .ok_or("Project destination lacks parent")?,
-        )
-        .map_err(|e| e.to_string())?;
-        observe_project_root_identity(root)?;
-        run_git_with_timeout(
-            Path::new(repository),
-            &["worktree", "add", "--detach", destination_str, oid],
-            Duration::from_secs(30),
-        )?;
-        #[cfg(test)]
-        inject_project_root_creation_interruption(destination)?;
-        write_project_creation_owner_witness(destination, token)?;
+) -> Result<ProjectCheckoutCreation, String> {
+    match destination.symlink_metadata() {
+        Ok(_) => return Ok(ProjectCheckoutCreation::Existing),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
-    Ok(())
+    for captured in &workspace.roots {
+        observe_project_root_identity(captured)?;
+    }
+    ensure_phoenix_staging_ignored(Path::new(repository))?;
+    std::fs::create_dir_all(
+        destination
+            .parent()
+            .ok_or("Project destination lacks parent")?,
+    )
+    .map_err(|e| e.to_string())?;
+    observe_project_root_identity(root)?;
+    run_git_with_timeout(
+        Path::new(repository),
+        &["worktree", "add", "--detach", destination_str, oid],
+        Duration::from_secs(30),
+    )?;
+    #[cfg(test)]
+    inject_project_root_creation_interruption(destination)?;
+    write_project_creation_owner_witness(destination, token)?;
+    Ok(ProjectCheckoutCreation::CreatedAndMarked)
 }
 
 #[cfg(test)]
@@ -506,15 +520,29 @@ async fn observe_ready_managed_project_root(
         .ownership_token
         .as_deref()
         .ok_or("Project reservation token missing")?;
-    create_project_managed_worktree_if_missing(
-        workspace,
-        root,
-        repository,
-        &destination,
-        destination_str,
-        &pin.0,
-        token,
-    )?;
+    let durable = manager
+        .db()
+        .project_managed_presence_retry_target(
+            &claimed.job.request_id,
+            ordinal,
+            claimed.claim.generation,
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+    // A previously realized checkout is never recreated, even if its path disappeared.
+    let creation = if durable.is_some() || reservation.reservation.status == "present" {
+        ProjectCheckoutCreation::Existing
+    } else {
+        create_project_managed_worktree_if_missing(
+            workspace,
+            root,
+            repository,
+            &destination,
+            destination_str,
+            &pin.0,
+            token,
+        )?
+    };
     #[cfg(test)]
     pause_after_project_root_creation_before_presence(manager, &claimed.job.request_id).await;
     let observation = observe_registered_project_worktree(
@@ -529,6 +557,14 @@ async fn observe_ready_managed_project_root(
         &destination,
         &pin.0,
     )?;
+    if creation == ProjectCheckoutCreation::Existing
+        && durable.as_ref() != Some(&observation.target()?)
+    {
+        return Err(
+            "existing Project checkout did not match a durable checkout and registration pair"
+                .into(),
+        );
+    }
     if !manager
         .db()
         .mark_project_managed_root_present(crate::db::MarkProjectManagedRootPresent {
@@ -546,6 +582,7 @@ async fn observe_ready_managed_project_root(
             oid: &observation.oid,
             token: &observation.token,
             identity: &observation.identity,
+            registration: &observation.registration,
         })
         .await
         .map_err(|e| e.to_string())?
@@ -558,6 +595,7 @@ async fn observe_ready_managed_project_root(
         oid: observation.oid,
         token: observation.token,
         identity: observation.identity,
+        registration: observation.registration,
     })
 }
 
@@ -570,7 +608,7 @@ async fn observe_ready_managed_project_root_with_lock(
     planned_checkout_path: &str,
     expected_oid: &str,
     lock: &RepositoryMutationLock,
-) -> Result<ReadyProjectRoot, String> {
+) -> Result<(ReadyProjectRoot, ProjectManagedRetirementTarget), String> {
     let ordinal_i64 = i64::try_from(ordinal).map_err(|error| error.to_string())?;
     let reservation = manager
         .db()
@@ -578,7 +616,8 @@ async fn observe_ready_managed_project_root_with_lock(
         .await
         .map_err(|error| error.to_string())?
         .ok_or("Project managed-root reservation disappeared before publication")?;
-    if reservation.reservation.repository_identity != repository
+    if reservation.reservation.status != "present"
+        || reservation.reservation.repository_identity != repository
         || reservation.reservation.resource_identity != planned_checkout_path
         || reservation.checkout != repository
         || reservation.exact_checkout_oid != expected_oid
@@ -605,13 +644,18 @@ async fn observe_ready_managed_project_root_with_lock(
     if observation.token != token {
         return Err("Project managed-root ownership token changed before publication".into());
     }
-    Ok(ReadyProjectRoot::Managed {
-        ordinal: ordinal_i64,
-        path: observation.destination,
-        oid: observation.oid,
-        token: observation.token,
-        identity: observation.identity,
-    })
+    let target = observation.target()?;
+    Ok((
+        ReadyProjectRoot::Managed {
+            ordinal: ordinal_i64,
+            path: observation.destination,
+            oid: observation.oid,
+            token: observation.token,
+            identity: observation.identity,
+            registration: observation.registration,
+        },
+        target,
+    ))
 }
 
 async fn observe_ready_project_root(
@@ -984,6 +1028,7 @@ fn verify_project_composition_target_witness(
             oid,
             token,
             identity,
+            registration,
         } => {
             if planned.managed_checkout_path.as_deref() != Some(target)
                 || ready_path != path
@@ -1000,6 +1045,15 @@ fn verify_project_composition_target_witness(
                 return Err("managed Project composition target identity changed".into());
             }
             verify_existing_product_creation_staging(path, oid, Some(token))?;
+            let crate::db::ProjectRootIntent::ManagedGit { resolved, .. } = &planned.intent else {
+                return Err("managed Project composition target has no managed repository".into());
+            };
+            let common =
+                std::fs::canonicalize(git_common_dir_for_repository_root(Path::new(resolved))?)
+                    .map_err(|error| error.to_string())?;
+            if observe_project_managed_registration(&common, path)? != *registration {
+                return Err("managed Project composition target registration changed".into());
+            }
         }
         ReadyProjectRoot::Shared {
             path: ready_path,
@@ -2969,6 +3023,28 @@ struct ObservedProjectWorktree {
     oid: String,
     token: String,
     identity: crate::db::project_root_capture::DirectoryIdentity,
+    registration: ProjectManagedRegistrationWitness,
+}
+
+impl ObservedProjectWorktree {
+    fn target(&self) -> Result<ProjectManagedRetirementTarget, String> {
+        Ok(ProjectManagedRetirementTarget {
+            repository: self
+                .repository
+                .to_str()
+                .ok_or("repository is not UTF-8")?
+                .into(),
+            destination: self
+                .destination
+                .to_str()
+                .ok_or("destination is not UTF-8")?
+                .into(),
+            oid: self.oid.clone(),
+            token: self.token.clone(),
+            identity: self.identity.clone(),
+            registration: Some(self.registration.clone()),
+        })
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3003,7 +3079,7 @@ fn observe_registered_project_worktree(
     {
         return Err("project worktree reservation identity mismatch".into());
     }
-    let (token, identity) = verify_project_managed_checkout_witness(
+    let (token, identity, registration) = verify_project_managed_checkout_witness(
         lock,
         &repository,
         destination,
@@ -3021,6 +3097,7 @@ fn observe_registered_project_worktree(
         oid: expected_oid.into(),
         token,
         identity,
+        registration,
     })
 }
 
@@ -3030,15 +3107,72 @@ pub(crate) fn validate_project_managed_retirement_target(
     lock: &RepositoryMutationLock,
     target: &crate::db::ProjectManagedRetirementTarget,
 ) -> Result<(), String> {
-    verify_project_managed_checkout_witness(
+    let expected = target
+        .registration
+        .as_ref()
+        .ok_or("managed retirement target lacks a durable registration witness")?;
+    let (_, _, registration) = verify_project_managed_checkout_witness(
         lock,
         Path::new(&target.repository),
         Path::new(&target.destination),
         &target.oid,
         Some(&target.token),
         Some(&target.identity),
-    )
-    .map(|_| ())
+    )?;
+    if &registration != expected {
+        return Err("managed retirement target registration changed".into());
+    }
+    Ok(())
+}
+
+fn observe_project_managed_registration(
+    common: &Path,
+    destination: &Path,
+) -> Result<ProjectManagedRegistrationWitness, String> {
+    let dot_git = destination.join(".git");
+    let (_, gitfile) = phoenix_core::git::read_worktree_registration_file(&dot_git)
+        .map_err(|error| error.to_string())?;
+    let admin = std::str::from_utf8(&gitfile)
+        .map_err(|error| error.to_string())?
+        .strip_prefix("gitdir: ")
+        .ok_or("Project checkout does not name a Git administrative directory")?
+        .trim_end_matches(['\r', '\n']);
+    let admin = Path::new(admin);
+    let parent = common.join("worktrees");
+    if admin.parent() != Some(parent.as_path())
+        || std::fs::canonicalize(admin)
+            .map_err(|error| error.to_string())?
+            .as_os_str()
+            != admin.as_os_str()
+        || !parent
+            .symlink_metadata()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+        || !admin
+            .symlink_metadata()
+            .map_err(|error| error.to_string())?
+            .is_dir()
+    {
+        return Err(
+            "Project Git administrative directory is not a canonical direct child of worktrees"
+                .into(),
+        );
+    }
+    let (_, backlink) = phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
+        .map_err(|error| error.to_string())?;
+    let dot_git = dot_git
+        .to_str()
+        .ok_or("Project checkout .git path is not UTF-8")?;
+    if backlink != format!("{dot_git}\n").as_bytes() {
+        return Err("Project Git registration backlink does not exactly name the checkout".into());
+    }
+    let name = admin
+        .file_name()
+        .and_then(|name| name.to_str())
+        .ok_or("Project Git administrative directory name is not UTF-8")?;
+    let identity = crate::db::project_root_capture::DirectoryIdentity::observe(admin)
+        .map_err(|error| error.to_string())?;
+    ProjectManagedRegistrationWitness::new(name.into(), identity).map_err(|error| error.to_string())
 }
 
 fn verify_project_managed_checkout_witness(
@@ -3048,7 +3182,14 @@ fn verify_project_managed_checkout_witness(
     expected_oid: &str,
     ownership_token: Option<&str>,
     expected_identity: Option<&crate::db::project_root_capture::DirectoryIdentity>,
-) -> Result<(String, crate::db::project_root_capture::DirectoryIdentity), String> {
+) -> Result<
+    (
+        String,
+        crate::db::project_root_capture::DirectoryIdentity,
+        ProjectManagedRegistrationWitness,
+    ),
+    String,
+> {
     let repository = std::fs::canonicalize(repository).map_err(|e| e.to_string())?;
     let actual = std::fs::canonicalize(destination).map_err(|e| e.to_string())?;
     if actual != destination {
@@ -3085,7 +3226,8 @@ fn verify_project_managed_checkout_witness(
     if expected_identity.is_some_and(|expected| &identity != expected) {
         return Err("managed retirement target physical identity changed".into());
     }
-    Ok((token, identity))
+    let registration = observe_project_managed_registration(&root_common, destination)?;
+    Ok((token, identity, registration))
 }
 
 fn verify_existing_product_creation_staging(
@@ -5283,6 +5425,7 @@ mod product_creation_delivery_replay_tests {
         )
         .is_ok());
         let target = crate::db::ProjectManagedRetirementTarget {
+            registration: Some(test_registration_witness(&repo, &destination)),
             repository: repo.to_string_lossy().into_owned(),
             destination: destination.to_string_lossy().into_owned(),
             oid: oid.clone(),
@@ -5291,11 +5434,39 @@ mod product_creation_delivery_replay_tests {
                 .unwrap(),
         };
         assert!(validate_project_managed_retirement_target(&lock, &target).is_ok());
+        let legacy = ProjectManagedRetirementTarget {
+            registration: None,
+            ..target.clone()
+        };
+        assert!(validate_project_managed_retirement_target(&lock, &legacy).is_err());
+        let registration = target.registration.as_ref().unwrap();
+        let mut wrong_registration_identity = registration.identity().clone();
+        wrong_registration_identity.file.push('x');
+        let wrong_registration = ProjectManagedRetirementTarget {
+            registration: Some(
+                ProjectManagedRegistrationWitness::new(
+                    registration.admin_name().into(),
+                    wrong_registration_identity,
+                )
+                .unwrap(),
+            ),
+            ..target.clone()
+        };
+        assert!(validate_project_managed_retirement_target(&lock, &wrong_registration).is_err());
         let wrong_owner = crate::db::ProjectManagedRetirementTarget {
             token: "not-owner".into(),
             ..target
         };
         assert!(validate_project_managed_retirement_target(&lock, &wrong_owner).is_err());
+    }
+
+    fn test_registration_witness(
+        repo: &Path,
+        destination: &Path,
+    ) -> ProjectManagedRegistrationWitness {
+        let common =
+            std::fs::canonicalize(git_common_dir_for_repository_root(repo).unwrap()).unwrap();
+        observe_project_managed_registration(&common, destination).unwrap()
     }
 
     struct InternalProjectAcceptanceState {
@@ -5785,13 +5956,16 @@ mod product_creation_delivery_replay_tests {
                 .await
                 .unwrap_err();
             if witnessed {
-                assert!(error.contains("publication is blocked"), "{error}");
+                assert!(
+                    error.contains("did not match a durable checkout and registration pair"),
+                    "{error}"
+                );
                 let observed = db
                     .claimed_project_managed_reservation(request, &successor.claim, 0)
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(observed.reservation.status, "present");
+                assert_eq!(observed.reservation.status, "reserved");
                 assert_eq!(
                     observed.reservation.ownership_token.as_deref(),
                     Some("stable-witness")
@@ -6273,6 +6447,7 @@ mod product_creation_delivery_replay_tests {
                     oid: reservation.exact_checkout_oid.as_str(),
                     token: reservation.reservation.ownership_token.as_deref().unwrap(),
                     identity: &wrong,
+                    registration: target.registration.as_ref().unwrap(),
                 })
                 .await
                 .unwrap());
@@ -6331,6 +6506,10 @@ mod product_creation_delivery_replay_tests {
                         Path::new(destination)
                     )
                     .unwrap(),
+                    registration: &test_registration_witness(
+                        Path::new(repo),
+                        Path::new(destination)
+                    ),
                 })
                 .await
                 .unwrap());
@@ -6415,6 +6594,10 @@ mod product_creation_delivery_replay_tests {
                         Path::new(destination)
                     )
                     .unwrap(),
+                    registration: &test_registration_witness(
+                        Path::new(repo),
+                        Path::new(destination)
+                    ),
                 })
                 .await
                 .unwrap());
@@ -6462,7 +6645,7 @@ mod product_creation_delivery_replay_tests {
         clippy::too_many_lines,
         reason = "keeps interruption and replacement evidence together"
     )]
-    async fn successor_worker_recovers_mixed_plan_after_git_add_and_witness() {
+    async fn successor_worker_recovers_mixed_plan_after_durable_pair() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
             db,
@@ -6520,15 +6703,17 @@ mod product_creation_delivery_replay_tests {
             .as_deref()
             .unwrap()
             .to_owned();
-        create_project_managed_worktree_if_missing(
-            &accepted,
-            &accepted.roots[0],
+        observe_ready_managed_project_root(ReadyManagedProjectRootInput {
+            manager,
+            claimed,
+            workspace: &accepted,
+            ordinal: 0,
+            root: &accepted.roots[0],
             repository,
-            &destination,
-            destination.to_str().unwrap(),
-            &pin,
-            &token,
-        )
+            pin: pins[0].as_ref().unwrap(),
+            planned_checkout_path: destination.to_str().unwrap(),
+        })
+        .await
         .unwrap();
         let interrupted_identity =
             crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
@@ -6570,6 +6755,7 @@ mod product_creation_delivery_replay_tests {
                 oid: &pin,
                 token: &token,
                 identity: &interrupted_identity,
+                registration: &test_registration_witness(Path::new(repository), &destination),
             })
             .await
             .unwrap();
@@ -6658,8 +6844,7 @@ mod product_creation_delivery_replay_tests {
         clippy::too_many_lines,
         reason = "keeps interruption and replacement evidence together"
     )]
-    async fn successor_worker_recovers_mixed_plan_after_git_add_and_witness_through_claimed_worker()
-    {
+    async fn claimed_worker_interruption_after_marker_without_pair_is_not_adopted() {
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
             db,
@@ -6831,6 +7016,7 @@ mod product_creation_delivery_replay_tests {
                 oid: &pin,
                 token: &token,
                 identity: &interrupted_identity,
+                registration: &test_registration_witness(Path::new(repository), &destination),
             })
             .await
             .unwrap();
@@ -6857,7 +7043,8 @@ mod product_creation_delivery_replay_tests {
             Some(destination.to_str().unwrap())
         );
         let outcome = process_product_creation_until_closed(manager, successor.clone()).await;
-        assert!(outcome.unwrap_err().contains("publication is blocked"));
+        let successor_error = outcome.unwrap_err();
+        assert!(successor_error.contains("did not match a durable checkout and registration pair"));
 
         let unpublished_after_replay = db.get_product_creation_job(request).await.unwrap().unwrap();
         assert!(unpublished_after_replay.published_product_id.is_none());
@@ -6882,17 +7069,27 @@ mod product_creation_delivery_replay_tests {
             observed.reservation.ownership_token.as_deref(),
             Some(token.as_str())
         );
-        assert_eq!(observed.reservation.status, "present");
+        assert_eq!(observed.reservation.status, "reserved");
+        assert!(db
+            .project_managed_presence_retry_target(request, 0, successor.claim.generation)
+            .await
+            .unwrap()
+            .is_none());
         assert_eq!(
             crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
             interrupted_identity,
-            "successor must retain the physical checkout created before interruption"
+            "successor must not adopt, replace or delete the marker-only checkout"
         );
         assert_eq!(
             std::fs::read_to_string(product_creation_owner_marker_path(&destination).unwrap())
                 .unwrap(),
             token
         );
+        handle_claimed_creation_failure(manager, &successor, &successor_error)
+            .await
+            .unwrap();
+        let failed = db.get_product_creation_job(request).await.unwrap().unwrap();
+        assert_eq!(failed.status, "cleanup_ambiguous");
         let lock = RepositoryMutationLock::acquire(Path::new(repository)).unwrap();
         observe_registered_project_worktree(
             &lock,
@@ -6919,12 +7116,12 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(
             crate::db::project_root_capture::DirectoryIdentity::observe(first).unwrap(),
             accepted_repository_identity,
-            "managed source identity is unchanged by successor recovery"
+            "managed source identity is unchanged by successor refusal"
         );
         assert_eq!(
             std::fs::read(unrelated_path.join("foreign")).unwrap(),
             b"unrelated occupant",
-            "recovery must preserve an unrelated occupant at its deterministic checkout path"
+            "refusal must preserve an unrelated occupant at its deterministic checkout path"
         );
     }
 
@@ -9842,6 +10039,17 @@ mod product_creation_delivery_replay_tests {
                         _ => None,
                     })
                     .ok_or_else(|| "mixed fixture has no managed Project root".to_string())?;
+                if accepted
+                    .roots
+                    .iter()
+                    .filter(|root| matches!(root, crate::db::ProjectRootIntent::ManagedGit { .. }))
+                    .count()
+                    != 1
+                {
+                    return Err(
+                        "mixed publication fixture requires exactly one managed root".into(),
+                    );
+                }
                 let repo_lock = RepositoryMutationLock::acquire(Path::new(&managed_root))
                     .map_err(|error| error.0)?;
                 let workspace_lock =
@@ -9861,16 +10069,17 @@ mod product_creation_delivery_replay_tests {
                 let (expected_oid, _) = pins[managed_ordinal]
                     .as_ref()
                     .ok_or_else(|| "managed root has no resolved pin".to_string())?;
-                let managed_ready = observe_ready_managed_project_root_with_lock(
-                    manager,
-                    claimed,
-                    managed_ordinal,
-                    &managed_root,
-                    managed_path,
-                    expected_oid,
-                    &repo_lock,
-                )
-                .await?;
+                let (managed_ready, observed_managed) =
+                    observe_ready_managed_project_root_with_lock(
+                        manager,
+                        claimed,
+                        managed_ordinal,
+                        &managed_root,
+                        managed_path,
+                        expected_oid,
+                        &repo_lock,
+                    )
+                    .await?;
                 let mut roots = Vec::with_capacity(accepted.roots.len());
                 for (ordinal, root) in accepted.roots.iter().enumerate() {
                     if ordinal == managed_ordinal {
@@ -9921,6 +10130,7 @@ mod product_creation_delivery_replay_tests {
                     &stage_identity,
                     &receipts,
                 )?;
+                let mut managed_roots = Vec::new();
                 for ((planned, ready), (_, target)) in
                     plan.roots.iter().zip(&readiness.roots).zip(&entries)
                 {
@@ -9939,6 +10149,11 @@ mod product_creation_delivery_replay_tests {
                         return Err("composition entry differs from its planned root".into());
                     }
                     verify_project_composition_target_witness(planned, ready, target_path)?;
+                    if matches!(ready, ReadyProjectRoot::Managed { .. }) {
+                        // Independently observed from the checkout under these same locks.
+                        validate_project_managed_retirement_target(&repo_lock, &observed_managed)?;
+                        managed_roots.push((planned.ordinal, observed_managed.clone()));
+                    }
                 }
                 advance_product_metadata_for_test(db, claimed).await;
                 std::fs::write(&self.unrelated_path, b"unrelated original")
@@ -9972,6 +10187,7 @@ mod product_creation_delivery_replay_tests {
                 let snapshot = crate::db::ProjectCreationPublicationSnapshot {
                     accepted: accepted.clone(),
                     plan,
+                    managed_roots,
                     composition_authority: Some(authority),
                     composition_stage_identity: Some(stage_identity),
                     link_receipts: receipts,
