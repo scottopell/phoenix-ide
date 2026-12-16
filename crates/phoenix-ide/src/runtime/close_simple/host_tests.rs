@@ -1126,7 +1126,6 @@ async fn live_turn_blocks_close_until_its_conversation_is_terminal() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-#[allow(dead_code)] // The integration fixture consumes these helpers in the next change.
 impl RuntimeManager {
     pub(crate) async fn fixture_interrupt_managed_close(
         self: &Arc<Self>,

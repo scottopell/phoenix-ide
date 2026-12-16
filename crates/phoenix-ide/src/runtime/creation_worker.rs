@@ -10230,9 +10230,75 @@ mod product_creation_delivery_replay_tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn fixture_tree_snapshot(root: &Path) -> Vec<(PathBuf, u32, u64, Vec<u8>)> {
+        use std::os::unix::fs::MetadataExt;
+        fn visit(root: &Path, relative: &Path, entries: &mut Vec<(PathBuf, u32, u64, Vec<u8>)>) {
+            let path = root.join(relative);
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            let value = if metadata.is_file() {
+                std::fs::read(&path).unwrap()
+            } else if metadata.file_type().is_symlink() {
+                use std::os::unix::ffi::OsStrExt;
+                std::fs::read_link(&path)
+                    .unwrap()
+                    .as_os_str()
+                    .as_bytes()
+                    .to_vec()
+            } else {
+                assert!(metadata.is_dir());
+                Vec::new()
+            };
+            entries.push((
+                relative.to_path_buf(),
+                metadata.mode(),
+                metadata.ino(),
+                value,
+            ));
+            if metadata.is_dir() {
+                let mut children: Vec<_> = std::fs::read_dir(path)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                children.sort();
+                for child in children {
+                    visit(root, &relative.join(child), entries);
+                }
+            }
+        }
+        let mut entries = Vec::new();
+        visit(root, Path::new(""), &mut entries);
+        entries
+    }
+
+    #[derive(Clone, Copy)]
+    enum MixedCloseCase {
+        RefusalControl,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        Continue,
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        ReplacedAdmin,
+    }
+
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
     async fn mixed_project_publication_reobserves_locked_witnesses_and_delivers() {
+        mixed_project_publication_and_close(MixedCloseCase::RefusalControl).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn mixed_project_close_continues_after_checked_rename() {
+        mixed_project_publication_and_close(MixedCloseCase::Continue).await;
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn mixed_project_close_refuses_same_metadata_admin_replacement() {
+        mixed_project_publication_and_close(MixedCloseCase::ReplacedAdmin).await;
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn mixed_project_publication_and_close(close_case: MixedCloseCase) {
         let state = InternalProjectAcceptanceState::setup_for_mixed_publication().await;
         let InternalProjectAcceptanceState {
             db,
@@ -10245,6 +10311,8 @@ mod product_creation_delivery_replay_tests {
         } = &state;
         let request_id = &claimed.job.request_id;
         let unrelated = temp.path().join("unrelated-sentinel");
+        let shared_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap();
         let shared_content = vec![
             (second.join("keep"), b"shared original".to_vec()),
             (unrelated.clone(), b"unrelated original".to_vec()),
@@ -10484,6 +10552,159 @@ mod product_creation_delivery_replay_tests {
         let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'")
             .bind(published_conversation_id).fetch_one(db.pool()).await.unwrap();
         assert_eq!(outcomes, 0);
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        if !matches!(close_case, MixedCloseCase::RefusalControl) {
+            let mut guard_name = std::ffi::OsString::from(".");
+            guard_name.push(managed_checkout.file_name().unwrap());
+            guard_name.push(".closing");
+            let guard = managed_checkout.with_file_name(guard_name);
+            close_manager
+                .fixture_interrupt_managed_close(db, &published_product, temp)
+                .await
+                .expect("checked rename reaches the interruption boundary");
+            assert!(!managed_checkout.exists());
+            assert!(guard.is_dir() && admin_dir.is_dir());
+            assert!(matches!(
+                db.rerunnable_close_target(&published_product)
+                    .await
+                    .unwrap(),
+                crate::db::RerunnableCloseLookup::Open(_)
+            ));
+
+            if matches!(close_case, MixedCloseCase::ReplacedAdmin) {
+                let displaced = admin_dir.with_file_name("displaced-admin");
+                let original_identity =
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&admin_dir)
+                        .unwrap();
+                let original_permissions = std::fs::metadata(&admin_dir).unwrap().permissions();
+                std::fs::rename(&admin_dir, &displaced).unwrap();
+                let copied = std::process::Command::new("cp")
+                    .args(["-pR"])
+                    .arg(&displaced)
+                    .arg(&admin_dir)
+                    .status()
+                    .expect("copy administrative directory");
+                assert!(copied.success());
+                assert_eq!(
+                    std::fs::metadata(&admin_dir).unwrap().permissions(),
+                    original_permissions
+                );
+                assert_ne!(
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&admin_dir)
+                        .unwrap(),
+                    original_identity
+                );
+                for name in [
+                    "HEAD",
+                    "gitdir",
+                    "commondir",
+                    "phoenix-product-creation-owner",
+                ] {
+                    assert_eq!(
+                        std::fs::read(admin_dir.join(name)).unwrap(),
+                        std::fs::read(displaced.join(name)).unwrap()
+                    );
+                }
+                let guard_before = fixture_tree_snapshot(&guard);
+                let replacement_before = fixture_tree_snapshot(&admin_dir);
+                let displaced_before = fixture_tree_snapshot(&displaced);
+                let without_inode = |entries: &[(PathBuf, u32, u64, Vec<u8>)]| {
+                    entries
+                        .iter()
+                        .map(|(path, mode, _, value)| (path.clone(), *mode, value.clone()))
+                        .collect::<Vec<_>>()
+                };
+                assert_eq!(
+                    without_inode(&replacement_before),
+                    without_inode(&displaced_before)
+                );
+                let guard_identity =
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&guard).unwrap();
+                let replacement_identity =
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&admin_dir)
+                        .unwrap();
+                let error = close_manager
+                    .fixture_continue_managed_close(db, &published_product, temp)
+                    .await
+                    .expect_err("replacement must be refused");
+                assert!(
+                    error.contains("administrative directory identity differs from durable pair"),
+                    "unexpected refusal: {error}"
+                );
+                assert!(!managed_checkout.exists());
+                assert_eq!(fixture_tree_snapshot(&guard), guard_before);
+                assert_eq!(fixture_tree_snapshot(&admin_dir), replacement_before);
+                assert_eq!(fixture_tree_snapshot(&displaced), displaced_before);
+                assert_eq!(
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&guard).unwrap(),
+                    guard_identity
+                );
+                assert_eq!(
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&admin_dir)
+                        .unwrap(),
+                    replacement_identity
+                );
+                assert_eq!(
+                    crate::db::project_root_capture::DirectoryIdentity::observe(&displaced)
+                        .unwrap(),
+                    original_identity
+                );
+                for name in [
+                    "HEAD",
+                    "gitdir",
+                    "commondir",
+                    "phoenix-product-creation-owner",
+                ] {
+                    assert_eq!(
+                        std::fs::read(admin_dir.join(name)).unwrap(),
+                        std::fs::read(displaced.join(name)).unwrap()
+                    );
+                }
+                assert!(matches!(
+                    db.rerunnable_close_target(&published_product)
+                        .await
+                        .unwrap(),
+                    crate::db::RerunnableCloseLookup::Open(_)
+                ));
+                let lifecycle: String =
+                    sqlx::query_scalar("SELECT lifecycle FROM work_scopes WHERE id = ?1")
+                        .bind(&managed_scope_id)
+                        .fetch_one(db.pool())
+                        .await
+                        .unwrap();
+                assert_eq!(lifecycle, "active");
+                let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'").bind(published_conversation_id).fetch_one(db.pool()).await.unwrap();
+                assert_eq!(outcomes, 0);
+            } else {
+                close_manager
+                    .fixture_continue_managed_close(db, &published_product, temp)
+                    .await
+                    .expect("reobserved pair completes Close");
+                assert!(!managed_checkout.exists() && !guard.exists() && !admin_dir.exists());
+                assert_eq!(registration_count(), 0);
+                assert!(matches!(
+                    db.rerunnable_close_target(&published_product)
+                        .await
+                        .unwrap(),
+                    crate::db::RerunnableCloseLookup::History
+                ));
+                let lifecycle: String =
+                    sqlx::query_scalar("SELECT lifecycle FROM work_scopes WHERE id = ?1")
+                        .bind(&managed_scope_id)
+                        .fetch_one(db.pool())
+                        .await
+                        .unwrap();
+                assert_eq!(lifecycle, "retired");
+                let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'").bind(published_conversation_id).fetch_one(db.pool()).await.unwrap();
+                assert_eq!(outcomes, 1);
+            }
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+        let _ = close_case;
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
+            shared_identity
+        );
         for (path, expected) in shared_content {
             assert_eq!(
                 std::fs::read(path).expect("Close preserves shared and unrelated content"),
