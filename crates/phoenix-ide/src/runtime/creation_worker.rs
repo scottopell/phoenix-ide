@@ -10463,6 +10463,16 @@ mod product_creation_delivery_replay_tests {
                 .unwrap()
                 .unwrap();
             assert!(successor.claim.generation > claimed.claim.generation);
+            assert!(
+                db.claimed_project_workspace(request_id, &claimed.claim)
+                    .await
+                    .is_err()
+            );
+            assert!(
+                db.product_creation_claim_is_live(request_id, &successor.claim, successor_time)
+                    .await
+                    .unwrap()
+            );
             let recovered = db
                 .claimed_project_workspace(request_id, &successor.claim)
                 .await
@@ -10638,6 +10648,76 @@ mod product_creation_delivery_replay_tests {
         .await
         .unwrap();
         assert_eq!(delivery_count, 1);
+
+        if matches!(close_case, MixedCloseCase::SuccessorContinue) {
+            let replay = crate::conversation_actions::accept_project_creation(
+                db,
+                request_id,
+                "worker-project",
+                &state.intent,
+            )
+            .await
+            .unwrap();
+            let crate::db::ProductCreationAcceptOutcome::Replayed(replayed) = replay else {
+                panic!("published creation request must replay");
+            };
+            assert_eq!(replayed.status, "published");
+            assert_eq!(
+                replayed.published_product_id.as_ref(),
+                Some(&published_product)
+            );
+            assert_eq!(
+                replayed.published_conversation_id.as_deref(),
+                Some(published_conversation_id)
+            );
+            let recovered = db
+                .read_public_product_creation_status(request_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(recovered.job.status, "published");
+            assert!(matches!(
+                recovered.publication,
+                Some(crate::db::ProductCreationPublicationRead::Available { ref conversation_id, .. })
+                    if conversation_id == published_conversation_id
+            ));
+            assert!(
+                db.claim_product_creation(
+                    request_id,
+                    "replay-worker",
+                    "replay-token",
+                    phoenix_time::utc_now(),
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert!(
+                db.claim_next_product_creation_delivery(
+                    "replay-delivery-worker",
+                    "replay-delivery-token",
+                    phoenix_time::utc_now() + chrono::Duration::days(1),
+                    chrono::Duration::minutes(5),
+                )
+                .await
+                .unwrap()
+                .is_none()
+            );
+            assert_eq!(
+                global_objective_artifact_counts(db, request_id).await,
+                (1, 0)
+            );
+            let replay_publication_count: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM conversations WHERE product_conversation_id = ?1",
+            )
+            .bind(published_product.as_str())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+            assert_eq!(replay_publication_count, 1);
+            assert_eq!(registration_count(), 1);
+        }
 
         let global_read = crate::api::global_read::GlobalReadService::new(
             db.clone(),
