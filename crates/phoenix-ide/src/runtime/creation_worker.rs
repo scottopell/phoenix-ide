@@ -10015,6 +10015,7 @@ mod product_creation_delivery_replay_tests {
             db,
             manager,
             claimed,
+            first,
             second,
             temp,
             ..
@@ -10076,16 +10077,42 @@ mod product_creation_delivery_replay_tests {
         else {
             panic!("published Project must be open");
         };
-        let managed_checkout = PathBuf::from(
-            &target
-                .scopes
-                .iter()
-                .flat_map(|scope| &scope.managed_roots)
-                .next()
-                .expect("mixed Project has a managed checkout")
-                .1
-                .destination,
+        assert_eq!(published_product, claimed.job.product_conversation_id);
+        assert_eq!(target.latest_transcript_id, published_conversation_id);
+        assert_eq!(target.participant_ids, [published_conversation_id]);
+        let managed: Vec<_> = target
+            .scopes
+            .iter()
+            .flat_map(|scope| scope.managed_roots.iter().map(move |root| (scope, root)))
+            .collect();
+        assert_eq!(
+            managed.len(),
+            1,
+            "mixed Project has exactly one managed root"
         );
+        let (managed_scope, (_, managed_root)) = managed[0];
+        let managed_scope_id = managed_scope.scope.as_str().to_owned();
+        let managed_checkout = PathBuf::from(&managed_root.destination);
+        let lifecycle: String =
+            sqlx::query_scalar("SELECT lifecycle FROM work_scopes WHERE id = ?1")
+                .bind(&managed_scope_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(lifecycle, "active");
+        let registration_count = || {
+            let listing =
+                crate::git_ops::run_git(first, &["worktree", "list", "--porcelain", "-z"]).unwrap();
+            listing
+                .split('\0')
+                .filter(|field| {
+                    field
+                        .strip_prefix("worktree ")
+                        .is_some_and(|path| Path::new(path) == managed_checkout)
+                })
+                .count()
+        };
+        assert_eq!(registration_count(), 1);
         assert_eq!(delivered_job.status, "published");
         assert!(delivered_job.staging_repo_root.is_none());
 
@@ -10201,6 +10228,12 @@ mod product_creation_delivery_replay_tests {
             crate::runtime::close_simple::CloseResult::Blocked { .. }
         ));
         assert!(managed_checkout.exists() && admin_dir.exists());
+        let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'")
+            .bind(published_conversation_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(outcomes, 0);
         let close_result = close_manager
             .close_product_conversation_fixture(
                 "mixed-project-close-test",
@@ -10223,6 +10256,24 @@ mod product_creation_delivery_replay_tests {
             !admin_dir.exists(),
             "Close retires its Git worktree registration"
         );
+        assert_eq!(registration_count(), 0);
+        let (lifecycle, retired_reason, retired_at): (String, Option<String>, Option<String>) =
+            sqlx::query_as(
+                "SELECT lifecycle, retired_reason, retired_at FROM work_scopes WHERE id = ?1",
+            )
+            .bind(&managed_scope_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(lifecycle, "retired");
+        assert_eq!(retired_reason.as_deref(), Some("closed"));
+        assert!(retired_at.is_some());
+        let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'")
+            .bind(published_conversation_id)
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(outcomes, 1);
         assert!(matches!(
             db.rerunnable_close_target(&published_product)
                 .await
