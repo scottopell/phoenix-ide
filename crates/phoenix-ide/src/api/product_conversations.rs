@@ -2362,7 +2362,7 @@ mod tests {
                 state.db.clone(),
             )
             .runtime;
-        let cancelled_at_old_address = create_router(disabled)
+        let cancelled_at_old_address = create_router(disabled.clone())
             .oneshot(
                 Request::delete(format!(
                     "/api/conversations/{transcript}/steering-queue/{message_id}"
@@ -2421,15 +2421,17 @@ mod tests {
                 .len(),
             1
         );
-        let (status, cancelled) = named_test_request(
-            &state,
-            &format!("/api/conversations/{}/cancel", successor.id),
-            bearer,
-            Some(&serde_json::json!({})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CONFLICT);
-        assert_eq!(cancelled["error_type"], "continuation_opening_pending");
+        for target_state in [&state, &disabled] {
+            let (status, cancelled) = named_test_request(
+                target_state,
+                &format!("/api/conversations/{}/cancel", successor.id),
+                bearer,
+                Some(&serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(cancelled["error_type"], "continuation_opening_pending");
+        }
         assert_eq!(
             state.db.steering_queue_depth(&successor.id).await.unwrap(),
             1

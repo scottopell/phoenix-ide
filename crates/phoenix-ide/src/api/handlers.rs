@@ -6064,24 +6064,28 @@ async fn cancel_conversation_inner(
     state: AppState,
     id: String,
 ) -> Result<Json<CancelResponse>, AppError> {
-    let named = require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
         .await
         .map_err(map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
-    if named && state.db.has_pending_continuation_opening(&id).await? {
-        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
-            "The named continuation opening must finish before cancelling. Retry the opening if needed.",
-            "continuation_opening_pending",
-        ))));
+    let conversation = state.runtime.db().get_conversation(&id).await?;
+    if let Some(name) = named_coordinator_name(&state, &conversation).await? {
+        super::product_conversations::require_configured_coordinator_auth(&state)?;
+        if state.db.has_pending_continuation_opening(&id).await? {
+            return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                "The named continuation opening must finish before cancelling. Retry the opening if needed.",
+                "continuation_opening_pending",
+            ))));
+        }
+        if !state.named_coordinator_enabled(&name) {
+            return Err(AppError::NotFound(id));
+        }
     }
     require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     // Provisioning cancellation is DB-owned because no conversation runtime
     // owns that lifecycle yet.
-    let conversation = state.runtime.db().get_conversation(&id).await?;
-
     if matches!(conversation.state, ConvState::Provisioning { .. }) {
         let mut admitted = state.runtime.acquire_local_authority_pass().map_err(|()| {
             AppError::Internal(
