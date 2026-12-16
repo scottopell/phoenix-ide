@@ -1523,17 +1523,27 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     assert!(before.to_string().contains("Saved mock-001."));
     state.runtime.begin_process_shutdown();
     state.runtime.drain_process_shutdown().await;
+    let summary = "Saved mock-001; no meeting was booked.";
+    db.add_message(
+        "fixture-handoff",
+        transcript,
+        &crate::db::MessageContent::continuation(summary),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
     db.update_conversation_state(
         transcript,
         &crate::db::ConvState::ContextExhausted {
-            summary: "Saved mock-001.".into(),
+            summary: summary.into(),
         },
     )
     .await
     .unwrap();
     let opening = NewContinuationDispatchIntent::generated_predecessor_context(
         phoenix_workflow::ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
-        "Saved mock-001; no meeting was booked.".into(),
+        summary.into(),
     );
     let (ContinueOutcome::Created(successor), _) = db
         .continue_conversation_with_intent(transcript, opening)

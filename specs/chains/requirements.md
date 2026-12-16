@@ -231,12 +231,14 @@ beside the transcript without making that row the attachment owner.
 
 ### REQ-CHN-009: Lineage Q&A Is a Read-Only Agentic Loop Scoped to One Product Conversation
 
-WHEN the user asks a lineage-wide recall question
+WHEN the user asks a lineage-wide recall question on an ordinary ProductConversation
 THE SYSTEM SHALL answer it by running a read-only agent that is given
 tools to (a) search the ProductConversation's transcript content by relevance and (b) read
 the full content of any exact transcript member in that ProductConversation's continuation
 lineage, and that iterates — searching, reading, and reasoning — until
 it can answer, then streams the answer
+
+Coordinator products SHALL NOT start a lineage Q&A agent. Their history remains accessible through the Coordinator read surfaces.
 
 THE agent's tools SHALL be scope-bound to that one product conversation:
 the search tool retrieves only across that ProductConversation's transcript rows,
