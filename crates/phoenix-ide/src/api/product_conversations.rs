@@ -2352,6 +2352,35 @@ mod tests {
             named_test_request(&state, &reconcile, bearer, Some(&payload)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(disposition["entries"][0]["status"], "steering_queued");
+        let moved_reconcile = format!("/api/conversations/{}/messages/reconcile", successor.id);
+        let (_, wrong_address) =
+            named_test_request(&state, &moved_reconcile, bearer, Some(&payload)).await;
+        assert_eq!(wrong_address["entries"][0]["status"], "absent");
+        let mut disabled = state.clone();
+        disabled.runtime =
+            crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(
+                state.db.clone(),
+            )
+            .runtime;
+        let cancelled_at_old_address = create_router(disabled)
+            .oneshot(
+                Request::delete(format!(
+                    "/api/conversations/{transcript}/steering-queue/{message_id}"
+                ))
+                .header("Authorization", format!("Bearer {NAMED_TEST_OWNER}"))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled_at_old_address.status(), StatusCode::CONFLICT);
+        let body = to_bytes(cancelled_at_old_address.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error_type"],
+            "stale_head"
+        );
         let mut fresh = valid.clone();
         fresh["message_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
         let (status, rejection) = named_test_request(&state, &old_chat, bearer, Some(&fresh)).await;
@@ -2440,6 +2469,9 @@ mod tests {
             .unwrap();
         let (_, disposition) = named_test_request(&state, &reconcile, bearer, Some(&payload)).await;
         assert_eq!(disposition["entries"][0]["status"], "persisted");
+        let (_, wrong_address) =
+            named_test_request(&state, &moved_reconcile, bearer, Some(&payload)).await;
+        assert_eq!(wrong_address["entries"][0]["status"], "absent");
         assert_eq!(
             disposition["entries"][0]["message"]["conversation_id"],
             successor.id

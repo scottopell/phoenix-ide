@@ -533,7 +533,7 @@ HTTP 200 `queued: true` means admission only. `steering: true` identifies steeri
 Client guidance SHALL retain the original transcript, client-generated UUID `message_id`, payload and policy for any uncertain send; never silently resend on the successor. After a confirmed refusal, resolve again before issuing a fresh intent. Follow REQ-API-031: verify the exact receiver's immutable `git_sha` via `/api/version` immediately before use and each retry, and confirm the harmless literal-text smoke on that authorized target before sending expandable content.
 
 WHEN reconciling a named steering UUID on its original transcript
-THE SYSTEM SHALL follow its durable acceptance to the current placement and report whether it is queued or persisted.
+THE SYSTEM SHALL follow its durable acceptance to the current placement and report whether it is queued or persisted. Reconciling that UUID on a different transcript SHALL return `absent`, even if that transcript now holds the message.
 
 WHEN cancelling a queued named Coordinator message by transcript ID
-THE SYSTEM SHALL return HTTP 409 `stale_head` if that transcript has been superseded, without silently cancelling on a different transcript or reporting success on the old one.
+THE SYSTEM SHALL return HTTP 409 `stale_head` to the authenticated owner if that transcript has been superseded, even if the name is disabled. It SHALL NOT silently cancel on a different transcript or report success on the old one.

@@ -4462,6 +4462,9 @@ async fn reconcile_transcript_message(
             return Ok(AcceptedMessageDisposition::SteeringQueued)
         }
         Some(NamedCoordinatorSteeringReplay::Persisted { .. }) => true,
+        Some(NamedCoordinatorSteeringReplay::AcceptedOnDifferentTranscript) => {
+            return Ok(AcceptedMessageDisposition::Absent);
+        }
         _ => false,
     };
     match db.get_message_by_id(message_id).await {
@@ -6681,6 +6684,18 @@ mod continuation_operation_id_tests {
     }
 }
 
+fn map_steering_cancel_error(error: DbError) -> AppError {
+    match error {
+        DbError::NamedCoordinatorStaleHead => {
+            AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                "Resolve the current Coordinator transcript before cancelling",
+                "stale_head",
+            )))
+        }
+        other => AppError::Internal(other.to_string()),
+    }
+}
+
 /// Cancel a specific queued steering message (task 01001).
 ///
 /// Removes the entry with the given `message_id` from the conversation's
@@ -6691,9 +6706,22 @@ async fn cancel_steering_message(
     State(state): State<AppState>,
     Path((id, message_id)): Path<(String, String)>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    require_enabled_named_transcript(&state, &id).await?;
-    // 404 if the conversation does not exist; the removal itself is idempotent.
-    state.runtime.db().get_conversation(&id).await?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
+    if let Some(name) = named_coordinator_name(&state, &conversation).await? {
+        super::product_conversations::require_configured_coordinator_auth(&state)?;
+        if !state
+            .db
+            .is_current_named_coordinator_transcript(&conversation.product_conversation_id, &id)
+            .await?
+        {
+            return Err(map_steering_cancel_error(
+                DbError::NamedCoordinatorStaleHead,
+            ));
+        }
+        if !state.named_coordinator_enabled(&name) {
+            return Err(AppError::NotFound(id));
+        }
+    }
 
     // Serialize removal and publication with queue admission. This preserves
     // one durable mutation order and prevents a cancel event from overtaking
@@ -6709,15 +6737,7 @@ async fn cancel_steering_message(
             .db()
             .remove_steering_entry(&id, &message_id)
             .await
-            .map_err(|error| match error {
-                DbError::NamedCoordinatorStaleHead => {
-                    AppError::Conflict(Box::new(ConflictErrorResponse::new(
-                        "Resolve the current Coordinator transcript before cancelling",
-                        "stale_head",
-                    )))
-                }
-                other => AppError::Internal(other.to_string()),
-            })?;
+            .map_err(map_steering_cancel_error)?;
 
         if removed {
             let broadcaster = state.runtime.conversation_broadcaster(&id).await;
