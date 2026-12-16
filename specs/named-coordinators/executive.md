@@ -2,14 +2,14 @@
 
 ## Status
 
-Proposed; integration and end-to-end verification pending. No live service, credentials or real scheduling data were used.
+Implemented and verified with disposable SQLite databases, a deterministic model, and a mock MCP server. No live scheduling service or real scheduling data was used.
 
-| Requirement | Proposed verification |
+| Requirement | Verification |
 | --- | --- |
-| REQ-NCO-001/002 | Upgrade a file-backed fixture with existing Ember history, home, Authority and a pending delivery. Race name provisioning, restart with and without config, verify binding reuse and Ember-only delivery. |
-| REQ-NCO-003/004 | Use an authenticated disposable server, deterministic model and mock MCP transport. Verify denied native and unlisted tools at discovery and dispatch, separate head moves, blocked recovery when disabled, preserved instructions and generated-only openings after restart, and explicit Ember reads without automatic ingestion. |
-| REQ-API-036/037 | Exercise opt-in/authentication failures, literal-only sends, exact direct and steering retries, continuation races, pending openings and bounded original history. |
-| REQ-CEXT-009 | Verify no tool before activation or connection, same-file explicit allowlist, and no cross-identity or ordinary-pool fallback, including for retained selections. |
+| REQ-NCO-001/002 | File-backed upgrade retains Ember’s identity, history, home, Authority and pending event. Independent DB handles converge on one named binding; head moves are separate and the pending event reaches only Ember. |
+| REQ-NCO-003/004 | The mock workflow records one proposal. After continuation and restart, the successor retains its instructions and tool policy, accepts its reserved opening, and the same history URL still contains the original proposal. Disabled recovery does not start a named actor. |
+| REQ-API-036/037 | Router and commit-boundary tests cover owner-only reads, literal input, stale and pending-opening refusals, and direct and steering retries at the original address. |
+| REQ-CEXT-009 | The model sees the mock tool only for the granted identity. Attempts by Ember and ordinary work do not call it. Retained native selections and inactive named heads are refused. |
 
 ## Synthetic workflow
 

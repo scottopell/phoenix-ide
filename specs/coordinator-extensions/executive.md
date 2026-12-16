@@ -33,7 +33,7 @@ separate `external_skill` tool. ADR-377 records the decision.
 | **REQ-CEXT-006:** External Content Is Untrusted And Separate | ✅ Complete | Spoofed markup stays an ordinary result; `skill` tool definition identical with and without extensions. |
 | **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth definitions are dropped. |
 | **REQ-CEXT-008:** Absent Configuration Changes Nothing | ✅ Complete | Definitions and prompt hook identical without a policy; ordinary executors see no extension tools. |
-| **REQ-CEXT-009:** Explicit Tool Allowlist for Named Coordinators | Proposed; unverified | Verify identity/head checks, explicit allowlist, connection match and retained selections. |
+| **REQ-CEXT-009:** Explicit Tool Allowlist for Named Coordinators | Verified with a mock MCP server | Named lookup and chat exercise product-bound discovery and dispatch; Ember and ordinary work cannot call the mock tool. |
 
 The completed rows describe the Ember baseline, not named Coordinator verification.
 
@@ -76,7 +76,7 @@ creating files owned by another user.
 ## Scope Boundaries
 
 No reload endpoint, no hot reload, no database storage, no OAuth flow for
-extension servers, no companion skill files and no extension UI. For the proposed
+extension servers, no companion skill files and no extension UI. For the
 named workflow, see [Named Coordinators](../named-coordinators/executive.md).
 Authority text, not this feature, decides whether Ember should act through a
 state-changing external tool; no code gate enforces that.
