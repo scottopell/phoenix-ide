@@ -767,6 +767,11 @@ pub struct BashHandleRegistry {
 }
 
 impl BashHandleRegistry {
+    /// Sets the probe used to coordinate admission in tests.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the admission probe mutex is poisoned.
     #[cfg(feature = "test-support")]
     pub fn set_admission_probe(&self, probe: BashAdmissionProbe) {
         *self.admission_probe.lock().unwrap() = Some(probe);
