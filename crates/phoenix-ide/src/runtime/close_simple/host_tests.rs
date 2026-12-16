@@ -1495,7 +1495,8 @@ mod fresh_effect {
                     case.temp.path(),
                     &IdleFixture::default(),
                 )
-                .unwrap_err()
+                .err()
+                .expect("interruption after checked rename must fail")
                 .effect_possible
             );
         }
@@ -1522,14 +1523,16 @@ mod fresh_effect {
                 case.temp.path(),
                 &IdleFixture::default(),
             )
-            .unwrap_err();
+            .err()
+            .expect("interruption after checked rename must fail");
         }
         let plan = case.moved_plan().unwrap();
         let displaced = case.admin.with_file_name("displaced");
         std::fs::rename(&case.admin, &displaced).unwrap();
         let failure =
             fixture_retirement::continue_moved(&plan, case.temp.path(), &IdleFixture::default())
-                .unwrap_err();
+                .err()
+                .expect("relocated admin must refuse continuation");
         assert!(!failure.effect_possible);
         assert!(case.guard.is_dir());
         assert!(displaced.is_dir());
@@ -1546,7 +1549,8 @@ mod fresh_effect {
                     case.temp.path(),
                     &IdleFixture::default(),
                 )
-                .unwrap_err();
+                .err()
+                .expect("interruption after checked rename must fail");
             }
             let plan = case.moved_plan().unwrap();
             let home = case.checkout.parent().unwrap();
@@ -1569,7 +1573,8 @@ mod fresh_effect {
                 case.temp.path(),
                 &IdleFixture::default(),
             )
-            .unwrap_err();
+            .err()
+            .expect("invalid sibling registration must refuse continuation");
             assert!(!failure.effect_possible);
             assert!(!case.checkout.exists());
             assert!(case.guard.is_dir() && case.admin.is_dir() && other.is_dir());
