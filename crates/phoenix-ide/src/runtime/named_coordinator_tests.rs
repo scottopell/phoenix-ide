@@ -6,7 +6,12 @@ use phoenix_core::domain::product_conversation::ProductConversationId;
 
 pub(super) async fn provision(db: &Database, name: &str) -> (ProductConversationId, String) {
     let product = db
-        .provision_named_coordinator(name, "claude-sonnet-5-5", crate::llm_language::LlmLanguage::default(), "mock")
+        .provision_named_coordinator(
+            name,
+            "claude-sonnet-5-5",
+            crate::llm_language::LlmLanguage::default(),
+            "mock",
+        )
         .await
         .unwrap();
     let head = db
