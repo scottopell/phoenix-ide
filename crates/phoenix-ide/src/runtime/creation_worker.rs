@@ -10463,16 +10463,14 @@ mod product_creation_delivery_replay_tests {
                 .unwrap()
                 .unwrap();
             assert!(successor.claim.generation > claimed.claim.generation);
-            assert!(
-                db.claimed_project_workspace(request_id, &claimed.claim)
-                    .await
-                    .is_err()
-            );
-            assert!(
-                db.product_creation_claim_is_live(request_id, &successor.claim, successor_time)
-                    .await
-                    .unwrap()
-            );
+            assert!(db
+                .claimed_project_workspace(request_id, &claimed.claim)
+                .await
+                .is_err());
+            assert!(db
+                .product_creation_claim_is_live(request_id, &successor.claim, successor_time)
+                .await
+                .unwrap());
             let recovered = db
                 .claimed_project_workspace(request_id, &successor.claim)
                 .await
@@ -10681,20 +10679,19 @@ mod product_creation_delivery_replay_tests {
                 Some(crate::db::ProductCreationPublicationRead::Available { ref conversation_id, .. })
                     if conversation_id == published_conversation_id
             ));
-            assert!(
-                db.claim_product_creation(
+            assert!(db
+                .claim_product_creation(
                     request_id,
                     "replay-worker",
                     "replay-token",
-                    phoenix_time::utc_now(),
+                    active_claim.claim.lease_until + chrono::Duration::seconds(1),
                     chrono::Duration::minutes(5),
                 )
                 .await
                 .unwrap()
-                .is_none()
-            );
-            assert!(
-                db.claim_next_product_creation_delivery(
+                .is_none());
+            assert!(db
+                .claim_next_product_creation_delivery(
                     "replay-delivery-worker",
                     "replay-delivery-token",
                     phoenix_time::utc_now() + chrono::Duration::days(1),
@@ -10702,8 +10699,7 @@ mod product_creation_delivery_replay_tests {
                 )
                 .await
                 .unwrap()
-                .is_none()
-            );
+                .is_none());
             assert_eq!(
                 global_objective_artifact_counts(db, request_id).await,
                 (1, 0)
