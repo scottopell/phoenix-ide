@@ -1255,6 +1255,7 @@ mod fresh_effect {
         );
         assert_eq!(case.guard.read_link().unwrap(), Path::new("missing"));
         std::fs::remove_file(&case.guard).unwrap();
+        drop(plan);
         std::fs::write(case.checkout.join("private-note"), b"work").unwrap();
         let idle = IdleFixture::default();
         assert!(
