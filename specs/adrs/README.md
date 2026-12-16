@@ -589,3 +589,5 @@ Global Coordinator extensions come only from operator-owned system and user root
 macOS production restart is a command of the installed `phoenix_ide` executable whose independent one-shot helper runs that same executable, with machine-readable restart, status and inspection output and no dependency on a checkout, Python or `uv`: [379](379_native-launchd-restart-command-in-the-installed-executable.md), superseding the helper location in ADR-050 and implementing REQ-LDD-014 through REQ-LDD-016 and REQ-LDD-036.
 
 The Coordinator's decision tool puts feedback only in a closed request-changes branch and decodes valid earlier calls to the same guarded action: [380](380_close-the-model-facing-task-proposal-decision-shape.md), extending ADR-373 and affecting REQ-TAT-003.
+
+Ember’s opt-in recap uses a separate disposable topic index, exact cited evidence and durable source-bound feedback without changing chat or tracking: [382](382_ember-recap-is-a-separate-opt-in-index.md), implementing REQ-ETR-001–006.

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 pub use phoenix_core::domain::db_schema::InputOriginKind as ScanOriginKind;
 
 mod apply;
-mod source;
+pub(crate) mod source;
 mod storage;
 
 pub const SCAN_MODEL: &str = phoenix_core::builtin_models::BuiltinModelId::Gpt6Luna.as_str();

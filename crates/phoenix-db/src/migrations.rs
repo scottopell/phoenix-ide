@@ -1090,6 +1090,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "named_coordinators",
         sql: include_str!("migrations/named_coordinators.sql"),
     },
+    Migration {
+        version: 208,
+        name: "ember_topic_shadow_recap",
+        sql: include_str!("ember_topics/schema.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17389,7 +17394,8 @@ pub(crate) mod tests {
         prior.pool().close().await;
 
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 207).await.unwrap(), 1);
+        run_pending_migrations(db.pool()).await.unwrap();
         assert_eq!(
             db.coordinator_identity(&ember.product_conversation_id)
                 .await
@@ -17583,6 +17589,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (208, "ember_topic_shadow_recap"),
         (207, "named_coordinators"),
         (206, "product_creation_workspace"),
         (205, "task_proposal_decisions"),

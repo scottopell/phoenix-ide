@@ -1,0 +1,76 @@
+-- allium: 3
+
+enum Mode { off paused on }
+enum AttemptState { reserved accepted discarded }
+
+entity Recap {
+    mode: Mode
+    revision: Integer
+}
+
+entity IndexAttempt {
+    recap: Recap
+    captured_revision: Integer
+    state: AttemptState
+
+    transitions state {
+        reserved -> accepted
+        reserved -> discarded
+    }
+
+    @invariant ChargeBeforeUse
+        -- Each reservation is charged before provider dispatch. Discard, timeout,
+        -- restart, mode changes and rebuild do not refund an attempt.
+}
+
+rule SetMode {
+    when: OwnerSetsMode(recap, mode)
+    requires: recap.mode != mode
+    ensures:
+        recap.mode = mode
+        recap.revision = recap.revision + 1
+    @guidance
+        -- On schedules independent reconciliation. Off and paused neither
+        -- schedule inference nor accept results from an older revision.
+}
+
+rule Reserve {
+    when: CurrentBatchAdmitted(recap)
+    requires: recap.mode = on
+    ensures:
+        IndexAttempt.created(recap: recap, captured_revision: recap.revision, state: reserved)
+    @guidance
+        -- Admit only a source-checked, nonempty batch with spend available
+        -- and no other live lease. Empty, usable ranges can advance on their own.
+}
+
+rule Accept {
+    when: BoundResultValidated(attempt)
+    requires: attempt.state = reserved
+    requires: attempt.recap.mode = on
+    requires: attempt.recap.revision = attempt.captured_revision
+    ensures:
+        attempt.state = accepted
+        attempt.recap.revision = attempt.recap.revision + 1
+    @guidance
+        -- Recheck source, generation, range and checkpoint before applying
+        -- validated claims and advancing coverage together. An append outside
+        -- the frozen range remains pending and does not invalidate that range.
+}
+
+rule Reject {
+    when: AttemptRefusedOrExpired(attempt)
+    requires: attempt.state = reserved
+    ensures:
+        attempt.state = discarded
+}
+
+rule DiscardDerivedIndex {
+    when: DerivedIndexInvalidated(recap)
+    ensures:
+        recap.revision = recap.revision + 1
+    @guidance
+        -- Invalidate older results after a rebuild or source replacement.
+        -- Never discard the transcript, feedback or usage. Reapply feedback
+        -- only by exact unambiguous source anchors, not by title or row ID.
+}

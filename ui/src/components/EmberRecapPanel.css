@@ -1,0 +1,106 @@
+.ember-recap {
+  flex: none;
+  border-bottom: 1px solid var(--border-subtle);
+  background: var(--bg-secondary);
+  font-size: 0.85rem;
+  line-height: 1.45;
+}
+
+.ember-recap button {
+  padding: 5px 9px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-primary);
+  color: var(--text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+
+.ember-recap button:disabled {
+  color: var(--text-muted);
+  cursor: default;
+}
+
+.ember-recap .ember-recap__toggle {
+  min-height: 36px;
+  padding-inline: 12px;
+  border: 0;
+  background: transparent;
+  font-weight: 600;
+}
+
+.ember-recap__body {
+  display: grid;
+  gap: 8px;
+  max-height: min(36dvh, 28rem);
+  padding: 4px 12px 12px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  overflow-wrap: anywhere;
+  color: var(--text-secondary);
+}
+
+.ember-recap__card,
+.ember-recap__edit {
+  display: grid;
+  gap: 6px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-color);
+  border-radius: 6px;
+  background: var(--bg-primary);
+}
+
+.ember-recap__card p {
+  white-space: pre-wrap;
+}
+
+.ember-recap__card h3 {
+  color: var(--text-primary);
+  font-size: 1rem;
+}
+
+.ember-recap__row,
+.ember-recap__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  align-items: baseline;
+}
+
+.ember-recap__claims {
+  padding-inline-start: 1.25em;
+}
+
+.ember-recap__claims a {
+  color: var(--accent-blue);
+  white-space: nowrap;
+}
+
+.ember-recap__edit label {
+  display: grid;
+  gap: 4px;
+}
+
+.ember-recap__edit input {
+  min-width: 0;
+  padding: 6px 8px;
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  font: inherit;
+}
+
+.ember-recap__error {
+  color: var(--accent-red);
+}
+
+@media (pointer: coarse) {
+  .ember-recap button {
+    min-height: 44px;
+  }
+
+  .ember-recap .ember-recap__toggle {
+    min-height: 44px;
+  }
+}

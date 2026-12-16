@@ -411,6 +411,7 @@ fn read_allowed(table: &str, column: &str) -> bool {
     let column = column.to_ascii_lowercase();
     !table.starts_with("sqlite_")
         && !table.starts_with("message_fts_")
+        && !table.starts_with("ember_topic_")
         && table != "message_fts"
         && !matches!(
             (table.as_str(), column.as_str()),
