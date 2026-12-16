@@ -659,6 +659,14 @@ impl SendChatApplicationService {
         }
 
         if let Some(name) = named_coordinator.as_deref() {
+            if self
+                .db
+                .named_direct_message_admitted_elsewhere(&conversation.id, &req.message_id)
+                .await
+                .map_err(|error| map_db_internal_error(&error))?
+            {
+                return Err(SendChatServiceError::IdempotencyConflict);
+            }
             if !self.runtime.named_coordinator_enabled(name) {
                 return Err(SendChatServiceError::NotFound(conversation.id));
             }

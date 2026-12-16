@@ -2222,6 +2222,60 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_direct_retry_on_pending_successor_reports_idempotency_conflict() {
+        let (state, _, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let message = serde_json::json!({
+            "message_id": uuid::Uuid::new_v4().to_string(), "text": "Synthetic proposal", "expansion_policy": "literal_text",
+        });
+        let original = format!("/api/conversations/{transcript}/chat");
+        assert_eq!(
+            named_test_request(&state, &original, bearer, Some(&message))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let summary = "Synthetic handoff";
+        state
+            .db
+            .update_conversation_state(
+                &transcript,
+                &ConvState::ContextExhausted {
+                    summary: summary.into(),
+                },
+            )
+            .await
+            .unwrap();
+        let reserved = crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+            summary.into(),
+        );
+        let (ContinueOutcome::Created(next), _) = state
+            .db
+            .continue_conversation_with_intent(&transcript, reserved)
+            .await
+            .unwrap()
+        else {
+            panic!("expected named successor");
+        };
+        let (status, response) = named_test_request(
+            &state,
+            &format!("/api/conversations/{}/chat", next.id),
+            bearer,
+            Some(&message),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(response["error_type"], "idempotency_conflict");
+        assert!(state
+            .db
+            .has_pending_continuation_opening(&next.id)
+            .await
+            .unwrap());
+        assert!(state.db.get_messages(&next.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn named_chat_replays_the_old_steering_address_and_refuses_new_stale_or_pending_input() {
         use crate::send_chat_service::{

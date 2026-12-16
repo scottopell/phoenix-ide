@@ -228,6 +228,18 @@ impl Database {
         })
         .transpose()
     }
+
+    /// Check whether a durable named direct receipt belongs to another transcript.
+    ///
+    /// # Errors
+    /// Returns storage errors without treating them as an absent receipt.
+    pub async fn named_direct_message_admitted_elsewhere(
+        &self,
+        transcript: &str,
+        message_id: &str,
+    ) -> DbResult<bool> {
+        named_direct_message_used_on(&self.pool, message_id, Some(transcript)).await
+    }
 }
 
 async fn named_coordinator_admission_on<'e>(
@@ -249,6 +261,19 @@ async fn named_coordinator_admission_on<'e>(
     .await?)
 }
 
+async fn named_direct_message_used_on<'e>(
+    executor: impl Executor<'e, Database = Sqlite>,
+    message_id: &str,
+    except_transcript: Option<&str>,
+) -> DbResult<bool> {
+    Ok(sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM coordinator_identities identity
+           JOIN conversations member ON member.product_conversation_id = identity.product_conversation_id
+           JOIN durable_turns turn ON turn.conversation_id = member.id AND turn.client_turn_key = ?1
+           WHERE identity.name <> 'ember' AND member.id IS NOT ?2)",
+    ).bind(message_id).bind(except_transcript).fetch_one(executor).await?)
+}
+
 pub(crate) async fn require_named_owner_chat_id_tx(
     connection: &mut SqliteConnection,
     message_id: &str,
@@ -267,13 +292,11 @@ pub(crate) async fn require_unused_named_chat_id_tx(
     own_reserved_opening: Option<&str>,
 ) -> DbResult<()> {
     require_unreserved_named_opening_id_tx(connection, message_id, own_reserved_opening).await?;
+    if named_direct_message_used_on(&mut *connection, message_id, None).await? {
+        return Err(DbError::MessageConflict(message_id.into()));
+    }
     let used: bool = sqlx::query_scalar(
         "SELECT EXISTS (
-           SELECT 1 FROM coordinator_identities identity
-           JOIN conversations member ON member.product_conversation_id = identity.product_conversation_id
-           JOIN durable_turns turn ON turn.conversation_id = member.id AND turn.client_turn_key = ?1
-           WHERE identity.name <> 'ember'
-           UNION ALL
            SELECT 1 FROM steering_acceptance_receipts WHERE message_id = ?1
            UNION ALL
            SELECT 1 FROM messages WHERE message_id = ?1
