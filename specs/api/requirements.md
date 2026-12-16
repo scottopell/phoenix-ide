@@ -512,6 +512,9 @@ These surfaces SHALL reject anonymous, peer and share credentials and SHALL retu
 WHEN owner authentication is not configured
 THE SYSTEM SHALL omit named Coordinator conversation rows and identity-bearing capacity diagnostics from the usage overview.
 
+WHEN the named head's saved model cannot be resolved to runtime model metadata
+THE SYSTEM SHALL preserve the history read and return a null `writable_transcript_row_id` without starting a runtime.
+
 ### REQ-API-037: Pin Named Owner Chat to the Exact Transcript
 
 WHEN an authenticated owner on an instance with owner authentication configured sends fresh input to a named Coordinator through `POST /api/conversations/{transcript_row_id}/chat`

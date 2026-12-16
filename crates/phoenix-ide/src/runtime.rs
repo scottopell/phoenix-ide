@@ -2669,6 +2669,28 @@ impl RuntimeManager {
         Ok(NamedRuntimeConfiguration { name, instructions })
     }
 
+    fn resolve_runtime_model_id(
+        &self,
+        conversation: &crate::db::Conversation,
+    ) -> Result<String, String> {
+        if let Some(admitted_model) = persisted_overload_model(&conversation.state) {
+            return Ok(admitted_model.to_owned());
+        }
+        let stored = conversation
+            .model
+            .as_deref()
+            .map_or_else(|| self.llm_registry.default_model_id(), str::to_owned);
+        self.llm_registry.resolve_model_id(&stored)
+    }
+
+    pub(crate) fn has_runtime_model_metadata(
+        &self,
+        conversation: &crate::db::Conversation,
+    ) -> bool {
+        self.resolve_runtime_model_id(conversation)
+            .is_ok_and(|model| self.llm_registry.output_token_limit(&model).is_some())
+    }
+
     /// Whether the operator enabled this exact name in the startup snapshot.
     pub(crate) fn named_coordinator_enabled(&self, name: &str) -> bool {
         self.coordinator_extensions
@@ -6791,16 +6813,7 @@ impl RuntimeManager {
         // An overload incident owns its already-resolved model identity. Do not
         // run that identity through catalog replacement after restart: doing so
         // would silently move the admitted request to another selected model.
-        let persisted_overload_model = persisted_overload_model(&conv.state);
-        let model_id = if let Some(model_id) = persisted_overload_model {
-            model_id.to_string()
-        } else {
-            let stored_model_id = conv
-                .model
-                .clone()
-                .unwrap_or_else(|| self.llm_registry.default_model_id());
-            self.llm_registry.resolve_model_id(&stored_model_id)?
-        };
+        let model_id = self.resolve_runtime_model_id(&conv)?;
         let stored_plan = self
             .db
             .get_conversation_access_plan(conversation_id)

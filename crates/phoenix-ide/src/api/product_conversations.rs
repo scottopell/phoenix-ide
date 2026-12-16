@@ -735,7 +735,11 @@ async fn get_coordinator_by_name(
     } else {
         named_history_url(&product_id)
     };
-    let writable_transcript_row_id = coordinator_writable_transcript(&snapshot, true);
+    let writable_transcript_row_id = coordinator_writable_transcript(
+        &snapshot,
+        true,
+        (!is_ember).then_some(state.runtime.as_ref()),
+    );
     Ok(Json(CoordinatorLookupResponse {
         name,
         product_conversation_id: product_id,
@@ -783,7 +787,7 @@ async fn get_named_coordinator_history(
         .await
         .map_err(db_to_app)?;
     let writable = if state.named_coordinator_enabled(&name) {
-        coordinator_writable_transcript(&snapshot, true)
+        coordinator_writable_transcript(&snapshot, true, Some(&state.runtime))
     } else {
         None
     };
@@ -811,6 +815,7 @@ fn coordinator_cursor(cursor: Option<&AggregateCursor>) -> Option<(i64, i64, Str
 fn coordinator_writable_transcript(
     snapshot: &crate::db::CoordinatorConversationSnapshotRead,
     check_steering_capacity: bool,
+    named_runtime: Option<&crate::runtime::RuntimeManager>,
 ) -> Option<String> {
     let latest = &snapshot
         .aggregate
@@ -818,6 +823,9 @@ fn coordinator_writable_transcript(
         .last()?
         .transcript_row
         .conversation;
+    if named_runtime.is_some_and(|runtime| !runtime.has_runtime_model_metadata(latest)) {
+        return None;
+    }
     let accepts_input = if check_steering_capacity && snapshot.latest_steering_queue_full {
         crate::send_chat_service::accepts_fresh_input_at_steering_capacity(&latest.state)
     } else {
@@ -866,7 +874,7 @@ async fn get_coordinator_history_snapshot(
         )
         .await
         .map_err(db_to_app)?;
-    let writable = coordinator_writable_transcript(&snapshot, false);
+    let writable = coordinator_writable_transcript(&snapshot, false, None);
     coordinator_history_view(&state, snapshot, cursor.as_ref(), limit, None, writable).await
 }
 
@@ -2036,6 +2044,30 @@ mod tests {
                 StatusCode::FORBIDDEN,
                 "{path}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_missing_model_metadata_keeps_history_readable_but_not_writable() {
+        let (state, product, transcript) = named_test_state().await;
+        state
+            .db
+            .update_conversation_model_and_effort(
+                &transcript,
+                "removed-fixture-model",
+                None,
+                phoenix_core::domain::llm_types::ServiceTier::Standard,
+                "fixture-plan",
+            )
+            .await
+            .unwrap();
+        let history = named_history_url(&product);
+        for path in ["/api/coordinators/helper", history.as_str()] {
+            let (status, snapshot) =
+                named_test_request(&state, path, Some(NAMED_TEST_OWNER), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(snapshot["latest_transcript_row_id"], transcript);
+            assert!(snapshot["writable_transcript_row_id"].is_null());
         }
     }
 
