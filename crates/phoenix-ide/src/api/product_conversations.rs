@@ -493,13 +493,9 @@ pub(crate) async fn read_product_conversation_list(
         .list_product_conversation_read_states(scope)
         .await
         .map_err(db_to_app)?;
-    let ember = db
-        .coordinator_product_id_by_name("ember")
-        .await
-        .map_err(db_to_app)?;
     let coordinator = read_states
         .iter()
-        .find(|entry| ember.as_ref() == Some(&entry.product_conversation_id))
+        .find(|entry| entry.is_ember)
         .map(|entry| CoordinatorListEntryView {
             product_conversation_id: entry.product_conversation_id.to_string(),
             read_state: entry.read_state.into(),

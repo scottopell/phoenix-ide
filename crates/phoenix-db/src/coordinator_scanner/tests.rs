@@ -389,11 +389,7 @@ async fn origin_label_migration_preserves_preexisting_question_reply_evidence() 
     crate::migrations::run_through_for_test(&db.pool, 171)
         .await
         .unwrap();
-    let source = db
-        .get_or_create_coordinator(None, LlmLanguage::default())
-        .await
-        .unwrap()
-        .id;
+    let source = crate::migrations::tests::seed_legacy_ember(&db).await.id;
     let id = capture_question_reply(&db, &source).await;
     let provenance = "SELECT json_array(item_id,evidence_ordinal,origin_kind,source_role,source_generation,fragment_id,utf8_start,utf8_end,attempt_id) FROM coordinator_scan_evidence_origins";
     let before: String = sqlx::query_scalar(provenance)
