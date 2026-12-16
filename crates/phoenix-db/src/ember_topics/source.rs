@@ -404,6 +404,13 @@ impl CaptureBuilder {
                     digest,
                     kind,
                     fact,
+                    opening_context: (kind == SourceKind::User && offset > 0).then(|| {
+                        let mut end = offset.min(240);
+                        while !text.is_char_boundary(end) {
+                            end -= 1;
+                        }
+                        text[..end].to_owned()
+                    }),
                     text: String::new(),
                 };
                 let Some((fragment, bytes)) = fit_fragment(
@@ -779,11 +786,13 @@ mod tests {
                 InputOrigin::CoordinatorQuestionReply,
             ),
             (
-                "remote",
+                "report",
                 4,
                 MessageContent::User(UserContent::new("[looks finished]")),
-                InputOrigin::SubscriptionEvent {
-                    event_id: "federation:remote".into(),
+                InputOrigin::InternalConversation {
+                    product_conversation_id: product.parse().unwrap(),
+                    transcript_id: head.clone(),
+                    source_call: None,
                 },
             ),
             (

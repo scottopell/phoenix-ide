@@ -16,7 +16,7 @@ const topic = (id: number, overrides: Partial<RecapCard> = {}): RecapCard => ({
 
 function reply(overrides: Partial<Recap> = {}) {
   const data: Recap = {
-    mode: 'on', coverage: 'caught_up', attempts_today: 2, input_bytes_today: 612,
+    mode: 'on', provider: 'Codex', coverage: 'caught_up', attempts_today: 2, input_bytes_today: 612,
     input_tokens_today: null, output_tokens_today: 0, unmatched_feedback: 0,
     topics: [], next_cursor: null, omitted_topics: 0, ...overrides,
   };

@@ -135,6 +135,7 @@ pub struct SourceFragment {
     pub digest: String,
     pub kind: SourceKind,
     pub fact: Option<SourceFact>,
+    pub opening_context: Option<String>,
     pub text: String,
 }
 

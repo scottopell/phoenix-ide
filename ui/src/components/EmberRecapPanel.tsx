@@ -139,12 +139,12 @@ function RecapContent({ onWriting }: { onWriting: (writing: boolean) => void }) 
   return (
     <div className="ember-recap__body">
       <p>Ember scans only its local conversation and its continuations in the background when on. The initial scan covers up to 2,048 recent transcript rows across at most four transcripts; earlier history is not included.</p>
-      <p>Only a configured OpenAI or Codex route for <code>gpt-6-luna</code> at Low reasoning receives excerpts: up to 8 KiB of Ember text per attempt, at most 32 attempts per UTC day. Opening this panel only reads saved results; it does not send a chat message or start work.</p>
+      <p>Only a configured OpenAI or Codex route for <code>gpt-6-luna</code> at Low reasoning receives excerpts: up to 8 KiB of Ember text per attempt, at most eight attempts per hour and 32 per UTC day. Opening this panel only reads saved results; it does not send a chat message or start work.</p>
       {error && <p role="alert" className="ember-recap__error">{error}</p>}
       {!recap && !error && <p role="status">{pending === 'write' ? 'Loading the updated recap…' : 'Loading saved recap…'}</p>}
       {recap && <>
         <p role="status"><strong>{MODE[recap.mode]}.</strong> {COVERAGE[recap.coverage]}</p>
-        <p>Usage today (UTC): {format.format(recap.attempts_today)} attempts · {format.format(recap.input_bytes_today)} input bytes · observed tokens: {observedTokens(recap.input_tokens_today)} input / {observedTokens(recap.output_tokens_today)} output.</p>
+        <p>Provider: {recap.provider ?? 'No eligible route'}. Usage today (UTC): {format.format(recap.attempts_today)} attempts · {format.format(recap.input_bytes_today)} input bytes · observed tokens: {observedTokens(recap.input_tokens_today)} input / {observedTokens(recap.output_tokens_today)} output.</p>
         <div className="ember-recap__actions">
           {recap.mode !== 'on' && <button type="button" disabled={pending !== null} onClick={() => void update({ kind: 'mode', mode: 'on' })}>{recap.mode === 'off' ? 'Enable recap' : 'Resume'}</button>}
           {recap.mode === 'on' && <button type="button" disabled={pending !== null} onClick={() => void update({ kind: 'mode', mode: 'paused' })}>Pause</button>}

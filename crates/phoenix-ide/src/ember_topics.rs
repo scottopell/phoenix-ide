@@ -136,6 +136,16 @@ async fn infer(
     }
 }
 
+pub(crate) fn selected_provider(runtime: &RuntimeManager) -> Option<&'static str> {
+    model::eligible_service(runtime.model_registry()).map(|service| {
+        if service.uses_codex_bridge() {
+            "Codex"
+        } else {
+            "OpenAI Responses"
+        }
+    })
+}
+
 pub(crate) fn now() -> i64 {
     phoenix_time::utc_now().timestamp_micros()
 }

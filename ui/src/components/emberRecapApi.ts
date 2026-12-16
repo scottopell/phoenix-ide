@@ -25,6 +25,7 @@ const card = v.object({
 });
 const recap = v.object({
   mode,
+  provider: v.nullable(v.picklist(['Codex', 'OpenAI Responses'])),
   coverage: v.picklist(['off', 'paused', 'catching_up', 'caught_up', 'budget_limited', 'source_unavailable', 'route_unavailable', 'retrying']),
   attempts_today: count,
   input_bytes_today: count,

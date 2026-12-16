@@ -875,16 +875,16 @@ async fn write_feedback(tx: &mut Tx<'_>, req: &FeedbackRequest) -> DbResult<bool
 }
 
 async fn candidates(tx: &mut Tx<'_>, fragments: &[SourceFragment]) -> DbResult<Vec<Candidate>> {
-    let user_prose = fragments
+    let source_prose = fragments
         .iter()
-        .filter(|f| matches!(f.kind, SourceKind::User))
+        .filter(|f| !matches!(f.kind, SourceKind::Assistant))
         .map(|f| f.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
     sqlx::query("SELECT topic_id, title, text, posture FROM ember_topic_heads
                  ORDER BY (instr(lower(?), lower(title)) > 0) DESC,
                           ordinal DESC, sequence DESC, part DESC, byte_start DESC, topic_id DESC LIMIT ?")
-        .bind(user_prose)
+        .bind(source_prose)
         .bind(CANDIDATES)
         .fetch_all(&mut **tx)
         .await?
@@ -1399,3 +1399,7 @@ mod tests {
         ));
     }
 }
+
+#[cfg(test)]
+#[path = "qualification.rs"]
+mod qualification;

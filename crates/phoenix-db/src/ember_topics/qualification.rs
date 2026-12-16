@@ -1,0 +1,265 @@
+use super::*;
+use crate::{
+    coordinator_query::{execute_coordinator_query_for, CoordinatorQueryAudience},
+    coordinator_scanner::{ScanConnection, ScanProfile},
+    MessageContent, UserContent,
+};
+use phoenix_core::{domain::db_schema::InputOrigin, llm_language::LlmLanguage};
+use serde_json::{json, Value};
+use std::collections::HashSet;
+
+const LEADS: [(&str, &str); 3] = [
+    (
+        "Kiln temperature",
+        "Which firing temperature uses less power?",
+    ),
+    ("Bike storage", "Would a vertical rack fit behind the door?"),
+    ("Seed swaps", "When should the library host a seed swap?"),
+];
+
+async fn user(db: &Database, transcript: &str, id: &str, sequence: i64, text: &str) {
+    db.add_message_with_seq_and_origin(
+        id,
+        transcript,
+        sequence,
+        &MessageContent::User(UserContent::new(text)),
+        None,
+        None,
+        &InputOrigin::UserApi,
+    )
+    .await
+    .unwrap();
+}
+
+fn topic(title: &str, fragment: &SourceFragment, quote: &str) -> Value {
+    json!({"title":title,"candidate_id":null,"claims":[{
+        "kind":"lead","posture":"revisit","where_left":quote,
+        "why_now":"You said this question was useful, not an assignment.",
+        "fragment_id":fragment.id,"quote":quote
+    }]})
+}
+
+#[tokio::test]
+async fn unattended_burst_reaches_three_independent_leads_within_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("recap.sqlite");
+    let path = path.to_str().unwrap();
+    let db = Database::open(path).await.unwrap();
+    let ember = db
+        .get_or_create_coordinator(None, LlmLanguage::default())
+        .await
+        .unwrap()
+        .id;
+    let named = db
+        .provision_named_coordinator(
+            "recap-isolation-fixture",
+            "gpt-test",
+            LlmLanguage::default(),
+            "fixture",
+        )
+        .await
+        .unwrap();
+    let named_head: String =
+        sqlx::query_scalar("SELECT id FROM conversations WHERE product_conversation_id=?")
+            .bind(named.as_str())
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+    user(
+        &db,
+        &named_head,
+        "not-ember",
+        10000,
+        "This named conversation is not Ember.",
+    )
+    .await;
+    db.ember_topic_set_mode(Mode::On).await.unwrap();
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
+        INSERT INTO messages(message_id, conversation_id, sequence_id, message_type, content, created_at)
+        SELECT 'tool-'||i, ?1, 3*i, 'tool', 'not prose', '2025-01-01T00:00:00Z' FROM n")
+        .bind(&ember).execute(db.pool()).await.unwrap();
+    for i in 0..12 {
+        user(
+            &db,
+            &ember,
+            &format!("source-{i}"),
+            3 * (800 + 52 * i) + 1,
+            &format!("Useful refinement {i}: defer consideration unless the measurements change."),
+        )
+        .await;
+    }
+    let long = format!(
+        "All three of these suggested questions were useful. {} {} {} {} {}",
+        LEADS[0].1,
+        "測".repeat(1800),
+        LEADS[1].1,
+        "栽".repeat(1800),
+        LEADS[2].1
+    );
+    assert!(long.len() > 8192);
+    user(&db, &ember, "long-endorsement", 4501, &long).await;
+
+    let initial = db.ember_topic_state(None, 0).await.unwrap();
+    assert_eq!(initial.coverage, Coverage::CatchingUp);
+    assert!(matches!(
+        db.ember_topic_prepare(0, true).await.unwrap(),
+        Step::Progress
+    ));
+    assert_eq!(
+        db.ember_topic_state(None, 0).await.unwrap().attempts_today,
+        0
+    );
+    db.pool().close().await;
+    let db = Database::open(path).await.unwrap();
+    let mut tx = db.pool().begin().await.unwrap();
+    assert_eq!(
+        seq(&live_checkpoint(&mut tx).await.unwrap().unwrap().position),
+        768
+    );
+    tx.commit().await.unwrap();
+
+    let mut useful = HashSet::new();
+    let mut fragments = 0;
+    let mut useful_leads = HashSet::new();
+    let mut simulated_us = 0;
+    // Drive each bounded background quantum using virtual time, without opening the recap.
+    loop {
+        simulated_us += 250_000;
+        assert!(simulated_us < 120_000_000, "worker did not catch up");
+        let Step::Ready(batch) = (match db.ember_topic_prepare(simulated_us, true).await.unwrap() {
+            Step::Progress => continue,
+            Step::Idle => break,
+            ready => ready,
+        }) else {
+            unreachable!()
+        };
+        assert!(batch
+            .batch
+            .fragments
+            .iter()
+            .all(|f| f.message_id != "not-ember"));
+        let mut proposals = Vec::new();
+        for f in &batch.batch.fragments {
+            fragments += 1;
+            useful.insert(f.message_id.clone());
+            for (title, quote) in LEADS {
+                if f.text.contains(quote) {
+                    assert!(
+                        f.text
+                            .contains("All three of these suggested questions were useful")
+                            || f.opening_context.as_deref().is_some_and(|context| context
+                                .contains("All three of these suggested questions were useful"))
+                    );
+                    assert!(useful_leads.insert(title));
+                    proposals.push(topic(title, f, quote));
+                }
+            }
+        }
+        let bytes =
+            serde_json::to_vec(&batch.batch).unwrap().len() + super::super::INSTRUCTIONS.len();
+        let attempt = db
+            .ember_topic_reserve(*batch, bytes, simulated_us)
+            .await
+            .unwrap()
+            .unwrap();
+        db.ember_topic_finish(
+            attempt,
+            Ok(serde_json::from_value(json!({"topics":proposals})).unwrap()),
+            ScanMetrics {
+                elapsed_ms: 10,
+                usage: None,
+            },
+            simulated_us,
+        )
+        .await
+        .unwrap();
+    }
+    let recap = db.ember_topic_state(None, simulated_us).await.unwrap();
+    assert_eq!(recap.coverage, Coverage::CaughtUp);
+    assert_eq!(useful.len(), 13);
+    assert_eq!(recap.topics.len(), 3);
+    assert!((1..=8).contains(&recap.attempts_today));
+    let mut distinct_spans = HashSet::new();
+    for card in &recap.topics {
+        assert_eq!(card.posture, Posture::Revisit);
+        let claim = &card.claims[0];
+        assert_eq!(claim.kind, ClaimKind::Lead);
+        assert_eq!(claim.source.transcript_id, ember);
+        assert_eq!(claim.source.message_id, "long-endorsement");
+        assert_eq!(&long[claim.source.start..claim.source.end], claim.text);
+        assert!(distinct_spans.insert(claim.source.start));
+    }
+    for _ in 0..3 {
+        assert!(matches!(
+            db.ember_topic_prepare(simulated_us, true).await.unwrap(),
+            Step::Idle
+        ));
+    }
+    assert_eq!(
+        db.ember_topic_state(None, simulated_us)
+            .await
+            .unwrap()
+            .attempts_today,
+        recap.attempts_today
+    );
+    for table in ["coordinator_scan_attempts", "coordinator_tracking_items"] {
+        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
+            .fetch_one(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(count, 0, "shadow touched {table}");
+    }
+    let baseline = db
+        .prepare_coordinator_scan(
+            Some(&ScanProfile {
+                connection: ScanConnection::Codex,
+                endpoint_hash: [1; 32],
+                prompt_hash: [2; 32],
+                instruction_bytes: 64,
+            }),
+            simulated_us,
+        )
+        .await
+        .established()
+        .unwrap()
+        .unwrap();
+    // The unchanged scanner can process source, but its output can only express tracking
+    // mutations; it cannot publish separate non-assignment recap leads or quiet feedback.
+    assert!(matches!(
+        baseline,
+        crate::coordinator_scanner::ScanPreparation::Ready(_)
+    ));
+    assert_eq!(recap.input_tokens_today, None);
+    println!("1500 tool rows; {} useful message changes / {fragments} fragments; {} attempts / {} input bytes; {}ms simulated; 3 cited leads, 0 requests", useful.len(), recap.attempts_today, recap.input_bytes_today, simulated_us / 1000);
+}
+
+#[tokio::test]
+async fn recap_and_feedback_are_hidden_from_both_generic_query_audiences() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("private.sqlite");
+    let path = file.to_str().unwrap();
+    let _db = Database::open(path).await.unwrap();
+    for audience in [
+        CoordinatorQueryAudience::Local,
+        CoordinatorQueryAudience::Peer,
+    ] {
+        for table in [
+            "ember_topic_feedback",
+            "ember_topic_visible",
+            "ember_topic_attempts",
+        ] {
+            assert!(execute_coordinator_query_for(
+                path,
+                &format!("SELECT count(*) FROM {table}"),
+                audience
+            )
+            .is_err());
+        }
+        assert!(execute_coordinator_query_for(
+            path,
+            "SELECT count(*) FROM conversations",
+            audience
+        )
+        .is_ok());
+    }
+}
