@@ -22,6 +22,8 @@ Keep ADR-377's same-file per-product activation and matching-connection checks. 
 
 Use the existing owner Bearer credential over verified TLS and the existing `/chat` admission and receipt meanings. Pin new sends to the supplied writable row at commit, including steering. Reconcile an exact accepted retry on its original row before rejecting a stale head; never follow the head on an uncertain response. Use the product-ID history URL for reopening. ADR-124's exact-receiver preflight still applies.
 
+Keep the instance's single-owner trust model. Named Coordinators have independent prompts, transcripts and MCP grants; the typed history endpoints and model tools retain their caller checks. We considered withholding raw database queries after the first named Coordinator is provisioned, but that would remove ordinary local and cross-instance operational queries. Keep existing read-only SQL authority for trusted local callers and enrolled peer callers, including access to named application rows. Disabling a name stops its execution, not those existing readers. Named Coordinators are not private storage or a tenant boundary.
+
 ## Consequences
 
 - **Positive:** The product, tool activation and original transcript evidence stay addressable across continuation without widening Ember's privileges or changing its delivery target.

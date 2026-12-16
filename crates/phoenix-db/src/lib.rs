@@ -747,11 +747,14 @@ async fn admit_automatic_continuation_tx(
              no_progress_attempts, last_error,
              admitted_at_unix_micros, updated_at_unix_micros
          )
-         SELECT conversation.id, conversation.product_conversation_id, ?2, ?3, ?4,
+         SELECT conversation.id, conversation.product_conversation_id, ?2, ?3,
+                CASE WHEN identity.name <> 'ember' THEN ?6 ELSE ?4 END,
                 'generated_predecessor_context', 'admitted', 0, NULL, ?5, ?5
          FROM conversations conversation
          JOIN product_conversations product
            ON product.id = conversation.product_conversation_id
+         LEFT JOIN coordinator_identities identity
+           ON identity.product_conversation_id = product.id
          WHERE conversation.id = ?1
            AND conversation.parent_conversation_id IS NULL
            AND conversation.runtime_role IN ('user', 'coordinator')
@@ -776,6 +779,7 @@ async fn admit_automatic_continuation_tx(
     .bind(operation_id)
     .bind(first_message_id)
     .bind(admitted_at_unix_micros)
+    .bind(uuid::Uuid::new_v4().to_string())
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -9718,6 +9722,8 @@ impl Database {
             ));
         }
 
+        let new_id = uuid::Uuid::new_v4().to_string();
+
         if let Some(named_coordinators::CoordinatorIdentity::Named { .. }) = coordinator_identity {
             named_coordinators::fence_named_coordinator_admission_tx(tx, parent_id).await?;
             let Some(opening) = intent.filter(|opening| {
@@ -9728,22 +9734,17 @@ impl Database {
                     "named Coordinator continuation requires generated predecessor context".into(),
                 ));
             };
-            if phoenix_core::domain::db_schema::is_coordinator_question_reply_message_id(
-                opening.message_id.as_str(),
-            ) {
+            let opening_id = opening.message_id.as_str();
+            // Named successors use UUID transcript IDs, so their qualified opening ID has exactly one colon.
+            if opening_id.contains(':') {
                 return Err(DbError::ContinuationPrecondition(
-                    "named Coordinator opening ID cannot use the question-reply namespace".into(),
+                    "named Coordinator opening ID must be unqualified (no colon)".into(),
                 ));
             }
-            named_coordinators::require_unused_named_chat_id_tx(
-                tx,
-                opening.message_id.as_str(),
-                None,
-            )
-            .await?;
+            named_coordinators::require_unused_named_chat_id_tx(tx, opening_id, None).await?;
+            let persisted_id = workflow::qualify_direct_message_id(&new_id, opening_id);
+            named_coordinators::require_unused_named_chat_id_tx(tx, &persisted_id, None).await?;
         }
-
-        let new_id = uuid::Uuid::new_v4().to_string();
 
         // Sequential slug: walk to chain root, count existing members, then
         // assign `{root_slug}-{N}` where N = member_count + 1 (e.g. root-only
@@ -20014,6 +20015,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(host.rows.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_history_retains_existing_local_and_peer_sql_visibility() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sql-visibility.sqlite");
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let product = db
+            .provision_named_coordinator("helper", "mock", LlmLanguage::default(), "mock")
+            .await
+            .unwrap();
+        let head = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let text = "Synthetic proposal evidence";
+        db.add_message(
+            "fixture-evidence",
+            &head,
+            &MessageContent::user(text),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for audience in [
+            CoordinatorQueryAudience::Local,
+            CoordinatorQueryAudience::Peer,
+        ] {
+            let result = db
+                .coordinator_query_for(
+                    "SELECT content FROM messages WHERE message_id = 'fixture-evidence'",
+                    audience,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(result.rows.as_slice(), [row] if matches!(row.as_slice(),
+                [coordinator_query::CoordinatorCell::Text(content)] if content.contains(text)))
+            );
+        }
     }
 
     #[tokio::test]

@@ -614,18 +614,20 @@ mod tests {
             db.continue_conversation(&root).await,
             Err(DbError::ContinuationPrecondition(_))
         ));
-        let reserved_namespace = NewContinuationDispatchIntent::generated_predecessor_context(
-            ClientTurnKey::new(
-                phoenix_core::domain::db_schema::coordinator_question_reply_message_id("fixture"),
-            )
-            .unwrap(),
-            "synthetic handoff".into(),
-        );
-        assert!(matches!(
-            db.continue_conversation_with_intent(&root, reserved_namespace)
-                .await,
-            Err(DbError::ContinuationPrecondition(_))
-        ));
+        for invalid_id in [
+            phoenix_core::domain::db_schema::coordinator_question_reply_message_id("fixture"),
+            crate::workflow::qualify_direct_message_id("fixture-work", "proposal-request"),
+        ] {
+            let invalid_opening = NewContinuationDispatchIntent::generated_predecessor_context(
+                ClientTurnKey::new(invalid_id).unwrap(),
+                "synthetic handoff".into(),
+            );
+            assert!(matches!(
+                db.continue_conversation_with_intent(&root, invalid_opening)
+                    .await,
+                Err(DbError::ContinuationPrecondition(_))
+            ));
+        }
         assert!(db
             .is_current_named_coordinator_transcript(&product_id, &root)
             .await
@@ -646,7 +648,10 @@ mod tests {
             .create_conversation("fixture-work", "fixture-work", "/tmp", true, None, None)
             .await
             .unwrap();
-        for spelling in [&opening_id, &format!("{}:{opening_id}", next.id)] {
+        for spelling in [
+            &opening_id,
+            &crate::workflow::qualify_direct_message_id(&next.id, &opening_id),
+        ] {
             assert!(matches!(
                 db.append_steering_entry(&ordinary.id, &steer(spelling), "fixture")
                     .await,
@@ -658,6 +663,58 @@ mod tests {
             .await
             .unwrap()
             .is_empty());
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_automatic_admission_persists_an_unqualified_opening_id() {
+        let db = Database::open_in_memory().await.unwrap();
+        let product = db
+            .provision_named_coordinator("helper", "mock", LlmLanguage::default(), "mock")
+            .await
+            .unwrap();
+        let root = head(&db, &product).await;
+        let summary = "Synthetic summary";
+        exhaust(&db, &root).await;
+        db.add_message(
+            "fixture-summary",
+            &root,
+            &crate::MessageContent::continuation(summary),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let mut tx = db.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        for _ in 0..2 {
+            crate::admit_automatic_continuation_tx(
+                &mut tx,
+                &root,
+                "request:fixture",
+                "fixture-summary",
+                1,
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let admission = db
+            .automatic_continuation_admission(&root)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(admission.operation_id, "request:fixture");
+        assert!(uuid::Uuid::parse_str(admission.first_message_id.as_str()).is_ok());
+        let opening = NewContinuationDispatchIntent::generated_predecessor_context(
+            admission.first_message_id,
+            summary.into(),
+        );
+        assert!(matches!(
+            db.continue_conversation_with_intent(&root, opening)
+                .await
+                .unwrap()
+                .0,
+            ContinueOutcome::Created(_)
+        ));
     }
 
     #[tokio::test]

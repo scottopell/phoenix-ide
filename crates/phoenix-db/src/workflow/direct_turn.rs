@@ -3205,11 +3205,18 @@ async fn insert_direct_turn_workflow_tx(
     }
 }
 
+pub(crate) fn qualify_direct_message_id(transcript_id: &str, submitted_id: &str) -> String {
+    format!("{transcript_id}:{submitted_id}")
+}
+
 fn canonical_message_id_for_turn(
     turn: &DurableTurn,
     prepared: &PreparedDirectTurnPayload,
 ) -> CanonicalMessageId {
-    CanonicalMessageId(format!("{}:{}", turn.conversation.0, prepared.message_id()))
+    CanonicalMessageId(qualify_direct_message_id(
+        &turn.conversation.0,
+        prepared.message_id(),
+    ))
 }
 
 async fn persist_terminal_obligation_tx(

@@ -11,6 +11,8 @@ Implemented and verified with disposable SQLite databases, a deterministic model
 | REQ-API-036/037 | Router and commit-boundary tests cover owner-only reads, literal input, stale and pending-opening refusals, and direct and steering retries at the original address. |
 | REQ-CEXT-009 | The model sees the mock tool only for the granted identity. Attempts by Ember and ordinary work do not call it. Retained native selections and inactive named heads are refused. |
 
+**Trust boundary:** Names separate prompts, transcripts, background activity and model tool grants; they are not private storage. Ordinary Work and enrolled peer callers that already have read-only SQL access can read named application rows under the existing SQL restrictions. Disabling a name does not hide its stored history. Typed peer reads still reject named transcript and message references, and a named runtime gets no SQL tool.
+
 ## Synthetic workflow
 
 1. Add the following to `/etc/phoenix-ide/coordinators.toml` on an instance with owner authentication. Restart Phoenix to provision the name.
