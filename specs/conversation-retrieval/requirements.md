@@ -65,6 +65,7 @@ THE scope SHALL be one of:
   application-wide case)
 - `GlobalExcluding(ids)` — retrieval spans every conversation except those
   whose id is in the supplied set
+- `GlobalExcludingCoordinators` — retrieval excludes stored Coordinator transcripts before ranking in the retrieval query itself, including successors that appear after the request is built
 
 THE result policy SHALL select structurally:
 - whether all in-scope conversations or only user-visible top-level
