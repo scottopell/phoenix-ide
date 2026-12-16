@@ -580,7 +580,7 @@ async fn observe_ready_managed_project_root_with_lock(
         .ok_or("Project managed-root reservation disappeared before publication")?;
     if reservation.reservation.repository_identity != repository
         || reservation.reservation.resource_identity != planned_checkout_path
-        || reservation.checkout != planned_checkout_path
+        || reservation.checkout != repository
         || reservation.exact_checkout_oid != expected_oid
     {
         return Err("Project managed-root reservation changed before publication".into());
@@ -9844,6 +9844,10 @@ mod product_creation_delivery_replay_tests {
                     .managed_checkout_path
                     .as_deref()
                     .ok_or_else(|| "managed root has no durable checkout path".to_string())?;
+                assert_ne!(
+                    managed_root, managed_path,
+                    "managed checkout must differ from source"
+                );
                 let (expected_oid, _) = pins[managed_ordinal]
                     .as_ref()
                     .ok_or_else(|| "managed root has no resolved pin".to_string())?;
