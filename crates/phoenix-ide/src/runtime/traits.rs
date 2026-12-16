@@ -881,6 +881,11 @@ pub trait ToolExecutor: Send + Sync {
         None
     }
 
+    /// Check the named prompt still belongs to the current transcript.
+    async fn require_current_named_coordinator(&self) -> Result<(), String> {
+        Err("Named Coordinator requires a named tool executor".into())
+    }
+
     /// Replace the tool set (e.g., Explore -> Work mode transition).
     /// Default is a no-op for test doubles that don't need dynamic swapping.
     fn upgrade_to_work_mode(&self) {
@@ -1847,6 +1852,10 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
         &self,
     ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
         (**self).coordinator_skill_catalog()
+    }
+
+    async fn require_current_named_coordinator(&self) -> Result<(), String> {
+        (**self).require_current_named_coordinator().await
     }
 
     fn coordinator_extension_prompt(&self) -> Option<String> {
@@ -3576,11 +3585,251 @@ impl LlmClient for FrozenServiceClient {
     }
 }
 
+pub struct ToolRegistryExecutor {
+    policy: ToolExecutionPolicy,
+}
+
+enum ToolExecutionPolicy {
+    Registry(Box<RegistryToolExecutor>),
+    Named(Box<NamedCoordinatorToolExecutor>),
+}
+
+struct NamedCoordinatorToolExecutor {
+    db: crate::db::Database,
+    activation: Arc<crate::coordinator_extensions::ExtensionRuntime>,
+    product_id: phoenix_core::domain::product_conversation::ProductConversationId,
+    transcript_id: String,
+    name: String,
+    extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
+}
+
+impl NamedCoordinatorToolExecutor {
+    async fn require_current(&self) -> Result<(), String> {
+        if self.activation.named_instructions(&self.name).is_none() {
+            return Err("Named Coordinator is disabled or not configured".into());
+        }
+        if !self
+            .db
+            .is_current_named_coordinator_transcript(&self.product_id, &self.transcript_id)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            return Err("Named Coordinator transcript is no longer current".into());
+        }
+        Ok(())
+    }
+
+    async fn definitions(&self) -> Vec<phoenix_llm::ToolDefinition> {
+        if let Err(error) = self.require_current().await {
+            tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked");
+            return Vec::new();
+        }
+        let Some(extensions) = &self.extensions else {
+            return Vec::new();
+        };
+        let mut definitions = extensions
+            .definitions(&std::collections::HashSet::new())
+            .await;
+        for definition in &mut definitions {
+            definition.defer_loading = false;
+        }
+        if let Err(error) = self.require_current().await {
+            tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked before publication");
+            return Vec::new();
+        }
+        definitions
+    }
+
+    async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
+        let (name, input, expected_schema) = call.into_bound_parts();
+        let unavailable = || {
+            Some(ToolOutput::error(
+                "EUNAVAIL: tool is unavailable under the current Named Coordinator policy",
+            ))
+        };
+        if ctx.conversation_id != self.transcript_id {
+            return unavailable();
+        }
+        let Some(extensions) = &self.extensions else {
+            return unavailable();
+        };
+        if self.require_current().await.is_err() {
+            return unavailable();
+        }
+        let Some(tool) = extensions.resolve(&name, expected_schema.as_ref()).await else {
+            return unavailable();
+        };
+        // Live discovery can wait on MCP state; recheck the head at dispatch.
+        if self.require_current().await.is_err() {
+            return unavailable();
+        }
+        Some(tool.run(input, ctx).await)
+    }
+}
+
+impl ToolRegistryExecutor {
+    pub fn builtin_only(
+        registry: ToolRegistry,
+        agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
+    ) -> Self {
+        Self::registry(RegistryToolExecutor::builtin_only(registry, agent_catalog))
+    }
+
+    pub fn with_mcp(
+        registry: ToolRegistry,
+        manager: Arc<crate::tools::mcp::McpClientManager>,
+        agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
+    ) -> Self {
+        Self::registry(RegistryToolExecutor::with_mcp(
+            registry,
+            manager,
+            agent_catalog,
+        ))
+    }
+
+    fn registry(executor: RegistryToolExecutor) -> Self {
+        Self {
+            policy: ToolExecutionPolicy::Registry(Box::new(executor)),
+        }
+    }
+
+    pub(super) fn named_coordinator(
+        db: crate::db::Database,
+        activation: Arc<crate::coordinator_extensions::ExtensionRuntime>,
+        product_id: phoenix_core::domain::product_conversation::ProductConversationId,
+        transcript_id: String,
+        name: String,
+    ) -> Self {
+        let extensions = activation.bind(&product_id);
+        Self {
+            policy: ToolExecutionPolicy::Named(Box::new(NamedCoordinatorToolExecutor {
+                db,
+                activation,
+                product_id,
+                transcript_id,
+                name,
+                extensions,
+            })),
+        }
+    }
+
+    fn map_registry(self, f: impl FnOnce(RegistryToolExecutor) -> RegistryToolExecutor) -> Self {
+        match self.policy {
+            ToolExecutionPolicy::Registry(executor) => Self::registry(f(*executor)),
+            ToolExecutionPolicy::Named(_) => self,
+        }
+    }
+
+    #[must_use]
+    pub fn with_coordinator_skill_catalog(
+        self,
+        catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
+    ) -> Self {
+        self.map_registry(|registry| registry.with_coordinator_skill_catalog(catalog))
+    }
+
+    #[must_use]
+    pub fn with_coordinator_extensions(
+        self,
+        extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
+    ) -> Self {
+        self.map_registry(|registry| registry.with_coordinator_extensions(extensions))
+    }
+
+    #[must_use]
+    pub fn with_writing_tools(self, tools: Option<WritingConversationTools>) -> Self {
+        self.map_registry(|registry| registry.with_writing_tools(tools))
+    }
+
+    #[must_use]
+    pub fn with_predecessor_tool(self, tool: Arc<dyn crate::tools::Tool>) -> Self {
+        self.with_host_bound_tool(tool)
+    }
+
+    #[must_use]
+    pub fn with_host_bound_tool(self, tool: Arc<dyn crate::tools::Tool>) -> Self {
+        self.map_registry(|registry| registry.with_host_bound_tool(tool))
+    }
+}
+
+#[async_trait]
+impl ToolExecutor for ToolRegistryExecutor {
+    fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.foreground_execution(name),
+            // Named tools may have external side effects. Preserve call order.
+            ToolExecutionPolicy::Named(_) => crate::tools::ForegroundExecution::Serial,
+        }
+    }
+
+    async fn execute(&self, call: CheckedToolCall, ctx: ToolContext) -> Option<ToolOutput> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.execute(call, ctx).await,
+            ToolExecutionPolicy::Named(executor) => executor.execute(call, ctx).await,
+        }
+    }
+
+    async fn definitions(&self) -> Vec<phoenix_llm::ToolDefinition> {
+        self.definitions_for_language(crate::llm_language::LlmLanguage::default())
+            .await
+    }
+
+    async fn definitions_for_language(
+        &self,
+        language: crate::llm_language::LlmLanguage,
+    ) -> Vec<phoenix_llm::ToolDefinition> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => {
+                executor.definitions_for_language(language).await
+            }
+            ToolExecutionPolicy::Named(executor) => executor.definitions().await,
+        }
+    }
+
+    fn clearable_tool_names(&self) -> std::collections::HashSet<String> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.clearable_tool_names(),
+            ToolExecutionPolicy::Named(_) => std::collections::HashSet::new(),
+        }
+    }
+
+    fn coordinator_skill_catalog(
+        &self,
+    ) -> Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.coordinator_skill_catalog(),
+            ToolExecutionPolicy::Named(_) => None,
+        }
+    }
+
+    fn coordinator_extension_prompt(&self) -> Option<String> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(executor) => executor.coordinator_extension_prompt(),
+            ToolExecutionPolicy::Named(_) => None,
+        }
+    }
+
+    async fn require_current_named_coordinator(&self) -> Result<(), String> {
+        match &self.policy {
+            ToolExecutionPolicy::Registry(_) => {
+                Err("Named Coordinator requires a named tool executor".into())
+            }
+            ToolExecutionPolicy::Named(executor) => executor.require_current().await,
+        }
+    }
+
+    fn upgrade_to_work_mode(&self) {
+        if let ToolExecutionPolicy::Registry(executor) = &self.policy {
+            executor.upgrade_to_work_mode();
+        }
+    }
+}
+
 /// Adapter to use `ToolRegistry` as `ToolExecutor`
 ///
 /// Uses `RwLock` for interior mutability so the registry can be swapped
 /// at runtime (e.g., Explore -> Work mode transition after task approval).
-pub struct ToolRegistryExecutor {
+struct RegistryToolExecutor {
     registry: std::sync::RwLock<ToolRegistry>,
     /// When set, MCP tools are resolved live from the manager on every
     /// `definitions()` and `execute()` call instead of being snapshotted
@@ -3598,11 +3847,11 @@ pub struct ToolRegistryExecutor {
     coordinator_extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
 }
 
-impl ToolRegistryExecutor {
+impl RegistryToolExecutor {
     /// Create an executor with built-in tools only (no MCP).
     /// Used for sub-agents which have a restricted tool set.
     #[allow(dead_code)]
-    pub fn builtin_only(
+    fn builtin_only(
         registry: ToolRegistry,
         agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
     ) -> Self {
@@ -3620,7 +3869,7 @@ impl ToolRegistryExecutor {
     /// Create an executor with built-in tools + live MCP tool resolution.
     /// MCP tools are resolved from the manager on every `definitions()` and
     /// `execute()` call, so enable/disable and reload take effect immediately.
-    pub fn with_mcp(
+    fn with_mcp(
         registry: ToolRegistry,
         manager: Arc<crate::tools::mcp::McpClientManager>,
         agent_catalog: Arc<[phoenix_agents::AgentDefinition]>,
@@ -3637,7 +3886,7 @@ impl ToolRegistryExecutor {
     }
 
     #[must_use]
-    pub fn with_coordinator_skill_catalog(
+    fn with_coordinator_skill_catalog(
         mut self,
         catalog: Option<phoenix_skills::AuthenticatedCoordinatorSkillCatalog>,
     ) -> Self {
@@ -3646,7 +3895,7 @@ impl ToolRegistryExecutor {
     }
 
     #[must_use]
-    pub fn with_coordinator_extensions(
+    fn with_coordinator_extensions(
         mut self,
         extensions: Option<crate::coordinator_extensions::CoordinatorExtensions>,
     ) -> Self {
@@ -3655,24 +3904,19 @@ impl ToolRegistryExecutor {
     }
 
     #[must_use]
-    pub fn with_writing_tools(mut self, tools: Option<WritingConversationTools>) -> Self {
+    fn with_writing_tools(mut self, tools: Option<WritingConversationTools>) -> Self {
         self.writing_tools = tools;
         self
     }
 
     #[must_use]
-    pub fn with_predecessor_tool(self, tool: Arc<dyn crate::tools::Tool>) -> Self {
-        self.with_host_bound_tool(tool)
-    }
-
-    #[must_use]
-    pub fn with_host_bound_tool(mut self, tool: Arc<dyn crate::tools::Tool>) -> Self {
+    fn with_host_bound_tool(mut self, tool: Arc<dyn crate::tools::Tool>) -> Self {
         self.host_bound_tools.push(tool);
         self
     }
 
     /// Replace the inner `ToolRegistry` (e.g., after Explore -> Work mode transition).
-    pub fn swap_registry(&self, new_registry: ToolRegistry) {
+    fn swap_registry(&self, new_registry: ToolRegistry) {
         let mut guard = self
             .registry
             .write()
@@ -3682,7 +3926,7 @@ impl ToolRegistryExecutor {
 }
 
 #[async_trait]
-impl ToolExecutor for ToolRegistryExecutor {
+impl ToolExecutor for RegistryToolExecutor {
     fn foreground_execution(&self, name: &str) -> crate::tools::ForegroundExecution {
         let registered = self
             .registry

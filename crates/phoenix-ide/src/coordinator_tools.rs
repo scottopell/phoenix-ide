@@ -1441,14 +1441,17 @@ impl instance::RoutedTool for ResolveReference {
         &self,
         input: Value,
         route: instance::Route<crate::api::federation::ResolvedPeer>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> ToolOutput {
         let parsed = match serde_json::from_value::<ResolveReferenceInput>(input) {
             Ok(value) => value,
             Err(error) => return ToolOutput::error(error.to_string()),
         };
         match route {
-            instance::Route::Local => match self.service.resolve_reference(&parsed.reference).await
+            instance::Route::Local => match self
+                .service
+                .resolve_reference_for_tool(&parsed.reference, &ctx.conversation_id)
+                .await
             {
                 Ok(value) => match serde_json::to_string(&value) {
                     Ok(value) => ToolOutput::success(value),
@@ -1869,7 +1872,9 @@ async fn read_local_conversation(
     let reference = service
         .resolve_self_reference(&ctx.conversation_id, reference)
         .await?;
-    service.read_conversation(&reference, cursor).await
+    service
+        .read_conversation_for_tool(&ctx.conversation_id, &reference, cursor)
+        .await
 }
 
 fn result(value: Result<String, String>) -> ToolOutput {
@@ -1938,6 +1943,60 @@ mod tests {
 
     fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
         tools.iter().map(|tool| tool.name().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_evidence_requires_the_current_ember_caller() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let language = crate::llm_language::LlmLanguage::default();
+        let ember = db.get_or_create_coordinator(None, language).await.unwrap();
+        let ordinary = db
+            .create_conversation("fixture-work", "fixture-work", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let product = db
+            .provision_named_coordinator("helper", "mock", language, "mock")
+            .await
+            .unwrap();
+        let transcript = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let text = "Synthetic proposal evidence";
+        db.add_message(
+            "fixture-evidence",
+            &transcript,
+            &crate::db::MessageContent::user(text),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
+        let exact = format!("@transcript:{transcript}#message-fixture-evidence");
+        assert!(service
+            .resolve_reference_for_tool(&exact, &ordinary.id)
+            .await
+            .is_err());
+        assert!(service
+            .resolve_reference_for_tool(&exact, &ember.id)
+            .await
+            .unwrap()
+            .summary
+            .contains(text));
+        assert!(
+            read_local_conversation(&service, &context(&ordinary.id), &exact, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_local_conversation(&service, &context(&ember.id), &exact, 0)
+                .await
+                .unwrap()
+                .contains(text)
+        );
     }
 
     #[tokio::test]
@@ -3036,11 +3095,7 @@ mod tests {
             let policy_retriever = Arc::new(ValidatedFixtureRetriever(policy_db.fts_retriever()));
             let policy_service = GlobalReadService::new(policy_db, policy_retriever.clone());
             if case_id == "broad-common" {
-                let request = policy_service
-                    .search_request(query)
-                    .await
-                    .expect("broad policy")
-                    .with_limit(1000);
+                let request = GlobalReadService::search_request(query).with_limit(1000);
                 let eligible = phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(300),
                     policy_retriever.retrieve(request),
@@ -3070,10 +3125,7 @@ mod tests {
                     10,
                 )
             } else {
-                policy_service
-                    .search_request(query)
-                    .await
-                    .expect("build search request")
+                GlobalReadService::search_request(query)
             };
             let lexical_expression = crate::db::Fts5Retriever::lexical_expression(&policy_request);
             let policy = serde_json::json!({

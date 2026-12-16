@@ -26,7 +26,7 @@ THE SYSTEM SHALL answer 400
 WHEN the client requests `GET /api/product-conversations` with `lifecycle=open`
 THE SYSTEM SHALL list no closed ones and SHALL read none of their transcripts to do so
 AND SHALL return the number of closed ones as `history_count`, as it does with `lifecycle=all`
-AND SHALL still return the Coordinator entry
+AND SHALL still return the Ember entry, without adding named Coordinators to that entry or the ordinary list
 
 WHEN the client requests to mark a closed ordinary ProductConversation unread
 THE SYSTEM SHALL answer 200 with read state `read` and store nothing (REQ-CONV-027)
@@ -101,8 +101,8 @@ THE SYSTEM SHALL durably queue the message as steering and report that admission
 WHEN the target cannot accept direct input or steering
 THE SYSTEM SHALL return the applicable admission refusal without claiming delivery
 
-WHEN client sends chat message with inline images
-THE SYSTEM SHALL accept base64-encoded image data in message payload
+WHEN a client sends chat with inline images to a target that supports attachments
+THE SYSTEM SHALL accept base64-encoded image data in the message payload. Named Coordinator chat does not accept attachments (REQ-API-037).
 
 WHEN client requests cancellation
 THE SYSTEM SHALL forward cancel event to state machine
@@ -374,7 +374,7 @@ Public literal-chat guidance SHALL require complete HTTP-200 `GET /api/version` 
 ### REQ-API-030: Bounded Global Aggregate History
 
 WHEN an owner requests `GET /api/global/coordinator/history/:reference`
-THE SYSTEM SHALL resolve the reference only within Coordinator aggregate membership
+THE SYSTEM SHALL resolve the reference only within Ember's aggregate membership
 AND SHALL read reference resolution, ordered topology, message-page contents, and cursor watermarks from one database snapshot
 AND SHALL reuse the aggregate cursor's message limits, deterministic ordering, and position validation under REQ-API-034
 AND SHALL return original continuation message records with their exact identity and transcript-local coordinates
@@ -386,8 +386,8 @@ AND SHALL retain every user-authorized accepted opening, including unchanged sum
 AND SHALL identify the newest writable Coordinator member independently of the requested historical member
 AND SHALL NOT create a Coordinator, admit a turn, or expose ordinary lifecycle, Close, or work actions as a side effect of the read
 
-WHEN an ordinary aggregate, sub-agent, or nonmember reference is supplied to this endpoint
-THE SYSTEM SHALL reject it rather than substituting the current Coordinator.
+WHEN a named Coordinator, ordinary aggregate, sub-agent, or nonmember reference is supplied to this endpoint
+THE SYSTEM SHALL reject it rather than substituting Ember.
 
 Ordinary aggregate reads SHALL retain their ordinary lifecycle and mutation boundaries.
 
@@ -401,7 +401,7 @@ AND SHALL omit the boundary navigation roster.
 
 THE SYSTEM SHALL reject unknown boundary representations.
 
-WHEN a caller requests Coordinator route membership for an exact row ID or member slug
+WHEN a caller requests Global route membership for an exact row ID or member slug
 THE SYSTEM SHALL return the immutable Coordinator root identity for a member rather than its changing newest member identity
 AND SHALL return no Coordinator identity for a nonmember
 AND SHALL preserve that membership identity across continuation so independent exact-source validations compare the same aggregate.
@@ -487,3 +487,62 @@ WHEN the `lifecycle` query is not one the list read accepts
 THE SYSTEM SHALL refuse the stream as the list read refuses the request
 
 **Rationale:** A list read separate from the stream misses any change between the read and the subscription, and a client that only reads the list again on a timer or a gesture shows a stale list in between. Sending the whole list on each change keeps clients free of per-change merge logic while the list is small. One write path, checked mechanically, keeps a new writer from silently leaving the list stale.
+
+
+### REQ-API-036: Resolve a Named Coordinator and Reopen Its History
+
+WHEN an authenticated owner requests `GET /api/coordinators/{name}` on an instance with owner authentication configured
+THE SYSTEM SHALL resolve the exact enabled name without creating a conversation or starting a turn
+AND SHALL return HTTP 200 with `name`, immutable `product_conversation_id`, snapshot `latest_transcript_row_id`, nullable `writable_transcript_row_id`, and `history_url`
+AND SHALL report a null writable ID when the head cannot accept direct input or steering, including while its continuation opening is pending; the client can wait and resolve again
+AND SHALL return 404 for an unknown, disabled, unconfigured or not yet provisioned name without falling back to Ember.
+
+The reserved name `ember` SHALL resolve only if Ember exists and SHALL link to `/api/global/coordinator/history/{reference}` using Ember's root transcript ID. A named Coordinator's `history_url` SHALL be `/api/coordinators/by-id/{product_conversation_id}/history`.
+
+WHEN an authenticated owner opens that named history URL on an instance with owner authentication configured
+THE SYSTEM SHALL read only that named aggregate, even if the name is no longer enabled, and SHALL reject other product kinds, Ember and transcript IDs rather than remapping them
+AND SHALL use the bounded original-message history and exact message identities of REQ-API-030/034, with `message_limit`, an opaque `before` cursor and `has_older`, across predecessors and successor
+AND SHALL use that same URL as `canonical_route` and SHALL report no writable row for an inactive name
+AND SHALL NOT create a conversation, start a turn or expose ordinary lifecycle actions.
+
+WHEN an authenticated owner resolves an exact named transcript citation, Phoenix SHALL link to the named history URL; a citation with a message anchor SHALL link to the existing owner-only exact transcript message-range read for that message. Neither link SHALL use `/global`.
+
+These surfaces SHALL reject anonymous, peer and share credentials and SHALL return HTTP 403 on an instance without configured owner authentication. Named history SHALL NOT be shareable under REQ-AUTH-004/005. Guidance for external clients SHALL use the existing owner Bearer credential over verified TLS. A latest or writable ID is a snapshot, not a reservation or a tool-readiness signal.
+
+WHEN owner authentication is not configured
+THE SYSTEM SHALL omit named Coordinator conversation rows and identity-bearing capacity diagnostics from the usage overview.
+
+WHEN the named head's saved model cannot be resolved to runtime model metadata
+THE SYSTEM SHALL preserve the history read and return a null `writable_transcript_row_id` without starting a runtime.
+
+### REQ-API-037: Pin Named Owner Chat to the Exact Transcript
+
+WHEN an authenticated owner on an instance with owner authentication configured sends fresh input to a named Coordinator through `POST /api/conversations/{transcript_row_id}/chat`
+THE SYSTEM SHALL require the name to be enabled and accept only explicit `literal_text` with no attachments, with `UserApi` provenance derived by Phoenix
+AND SHALL refuse transcript-qualified message IDs (with a colon) in both direct and steering admission
+AND SHALL NOT take sender identity, Coordinator identity or tool permissions from the body, or expose generated continuation openings as user input
+AND SHALL commit either direct or steering acceptance only on the exact current writable transcript under the continuation fence, never redirect the send to another row
+AND SHALL refuse a superseded row without a write (HTTP 409 `stale_head`) or an unopened successor with the existing HTTP 409 `continuation_opening_pending`.
+
+WHEN reconciling an already accepted `message_id`
+THE SYSTEM SHALL compare the original exact transcript and submitted intent under REQ-API-031 using the ordinary durable direct and steering acceptance outcomes, before any stale-head refusal
+AND SHALL NOT accept a duplicate or accept reuse of that identity on the successor as a retry. A changed intent SHALL conflict without a write.
+
+HTTP 200 `queued: true` means admission only. `steering: true` identifies steering admission; `already_persisted: true` identifies the existing persisted-message outcome. Neither admission nor replay claims that the model ran, a proposal exists, or an external tool effect happened exactly once.
+
+Client guidance SHALL retain the original transcript, client-generated UUID `message_id`, payload and policy for any uncertain send; never silently resend on the successor. After a confirmed refusal, resolve again before issuing a fresh intent. Follow REQ-API-031: verify the exact receiver's immutable `git_sha` via `/api/version` immediately before use and each retry, and confirm the harmless literal-text smoke on that authorized target before sending expandable content.
+
+WHEN reconciling a materialized named direct UUID on its original transcript
+THE SYSTEM SHALL resolve the persisted message by its durable receipt on that transcript. An unmaterialized direct receipt is not a persisted message and SHALL NOT be presented as one.
+
+WHEN reconciling a named steering UUID on its original transcript
+THE SYSTEM SHALL follow its durable acceptance to the current placement and report whether it is queued or persisted. Reconciling that UUID on a different transcript SHALL return `absent`, even if that transcript now holds the message.
+
+WHEN cancelling a queued named Coordinator message by transcript ID
+THE SYSTEM SHALL return HTTP 409 `stale_head` to the authenticated owner if that transcript has been superseded, even if the name is disabled. It SHALL NOT silently cancel on a different transcript or report success on the old one.
+
+WHILE a named successor has a reserved opening that has not materialized
+THE SYSTEM SHALL refuse conversation cancellation with HTTP 409 `continuation_opening_pending`, leaving the opening retryable and carried steering queued.
+
+WHILE an enabled named successor's opening has not materialized
+THE SYSTEM SHALL refuse another continuation or model change with HTTP 409 `continuation_opening_pending` without changing the opening.

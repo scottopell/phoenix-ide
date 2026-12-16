@@ -248,6 +248,10 @@ async fn scanner_external_unlink_rejects_reserved_detached_same_product_source()
         .execute(db.pool())
         .await
         .unwrap();
+    sqlx::query("DROP INDEX conversations_one_coordinator_leaf_per_product")
+        .execute(db.pool())
+        .await
+        .unwrap();
     sqlx::query("UPDATE conversations SET continued_in_conv_id=NULL WHERE id=?")
         .bind(&first)
         .execute(db.pool())

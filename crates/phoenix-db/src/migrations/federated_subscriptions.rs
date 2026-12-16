@@ -129,10 +129,7 @@ mod tests {
             .create_conversation("historical-source", "source", "/tmp", true, None, None)
             .await
             .unwrap();
-        let target = db
-            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
-            .await
-            .unwrap();
+        let target = crate::migrations::tests::seed_legacy_ember(&db).await;
         let coordinator_kind: (String, Option<String>) =
             sqlx::query_as("SELECT kind, ordinary_lifecycle FROM product_conversations WHERE id=?")
                 .bind(target.product_conversation_id.as_str())

@@ -31,6 +31,7 @@ pub enum ProductConversationReadAdvance {
 pub struct ProductConversationReadStateEntry {
     pub product_conversation_id: ProductConversationId,
     pub kind: ProductConversationKind,
+    pub is_ember: bool,
     pub read_state: ProductConversationReadState,
 }
 
@@ -114,7 +115,7 @@ impl Database {
     ) -> DbResult<Vec<ProductConversationReadStateEntry>> {
         let rows = sqlx::query(
             "WITH head AS (
-                 SELECT id, product_conversation_id
+                 SELECT id, product_conversation_id, coordinator_head
                  FROM conversations
                  WHERE product_conversation_id IS NOT NULL
                    AND (?1 IS NULL OR product_conversation_id = ?1)
@@ -127,7 +128,7 @@ impl Database {
                          AND (scoped.ordinary_lifecycle = ?2 OR scoped.kind = 'coordinator')
                    ))
              ), latest AS MATERIALIZED (
-                 SELECT head.product_conversation_id, (
+                 SELECT head.product_conversation_id, head.coordinator_head, (
                      SELECT message.message_id FROM messages message
                      WHERE message.conversation_id = head.id
                      ORDER BY message.sequence_id DESC
@@ -136,6 +137,7 @@ impl Database {
                  FROM head
              )
              SELECT product.id AS product_conversation_id, product.kind, product.ordinary_lifecycle,
+                    COALESCE(latest.coordinator_head, 0) AS is_ember,
                     state.read_through_message_id,
                     COALESCE(state.marked_unread, 0) AS marked_unread,
                     latest.message_id AS latest_message_id,
@@ -162,6 +164,7 @@ impl Database {
             let kind = ProductConversationKind::from_db_str(&kind_text).ok_or_else(|| {
                 DbError::Serialization(format!("unknown product conversation kind {kind_text}"))
             })?;
+            let is_ember: bool = row.try_get("is_ember")?;
             let read_through: Option<String> = row.try_get("read_through_message_id")?;
             let lifecycle: Option<String> = row.try_get("ordinary_lifecycle")?;
             let marked_unread: i64 = row.try_get("marked_unread")?;
@@ -177,6 +180,7 @@ impl Database {
             // A product has one live head; should several rows appear, any
             // unread head makes the product unread.
             if let Some(&existing) = index.get(&id) {
+                entries[existing].is_ember |= is_ember;
                 if entries[existing].read_state == ProductConversationReadState::Read {
                     entries[existing].read_state = read_state;
                 }
@@ -188,6 +192,7 @@ impl Database {
             entries.push(ProductConversationReadStateEntry {
                 product_conversation_id,
                 kind,
+                is_ember,
                 read_state,
             });
         }

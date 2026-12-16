@@ -1241,3 +1241,417 @@ async fn the_native_user_config_mcp_table_never_reaches_the_coordinator() {
     assert!(snapshot.policy_for(&id("ember")).is_none());
     assert!(snapshot.activated_server_configs().is_empty());
 }
+
+#[tokio::test]
+async fn named_coordinator_connection_plan_requires_an_enabled_and_explicit_grant() {
+    use crate::named_coordinators::NamedCoordinators;
+    let fixture = Fixture::new();
+    let db = crate::db::Database::open_in_memory().await.unwrap();
+    let language = crate::llm_language::LlmLanguage::default();
+    let product = db
+        .provision_named_coordinator("helper", "mock", language, "mock")
+        .await
+        .unwrap();
+    let ember = db.get_or_create_coordinator(None, language).await.unwrap();
+    for (identity, enabled, allowlisted, should_connect) in [
+        (product.as_str(), true, false, false),
+        (product.as_str(), false, true, false),
+        (product.as_str(), true, true, true),
+        (ember.product_conversation_id.as_str(), false, false, true),
+        ("unbound-fixture", true, true, false),
+    ] {
+        let config = NamedCoordinators::parse(&format!(
+            "version = 1\n[coordinators.helper]\nenabled = {enabled}\ninstructions = \"Synthetic use only.\""
+        )).unwrap();
+        let tools = ["echo"];
+        fixture.policy_file(
+            &fixture.system,
+            &fixture.server_policy("fixture", &[identity], allowlisted.then_some(&tools)),
+        );
+        let runtime =
+            ExtensionRuntime::for_provisioned_coordinators(&db, fixture.snapshot(), config)
+                .await
+                .unwrap();
+        assert_eq!(
+            runtime.snapshot().activated_server_configs().len(),
+            usize::from(should_connect)
+        );
+        assert_eq!(runtime.bind(&id(identity)).is_some(), should_connect);
+    }
+}
+
+const PROPOSAL_TOOL: &str = "mock__save_proposal";
+const PROPOSAL_SCRIPT: &str = r"
+import json, sys
+from pathlib import Path
+for line in sys.stdin:
+    msg = json.loads(line)
+    if 'id' not in msg:
+        continue
+    if msg['method'] == 'initialize':
+        result = {'protocolVersion': '2025-03-26', 'capabilities': {'tools': {}},
+                  'serverInfo': {'name': 'fixture', 'version': '1'}}
+    elif msg['method'] == 'tools/list':
+        result = {'tools': [{'name': 'save_proposal', 'description': 'Save one synthetic proposal',
+                             'inputSchema': {'type': 'object', 'properties': {}}}]}
+    elif msg['method'] == 'tools/call':
+        assert msg['params']['name'] == 'save_proposal'
+        candidates = [{'id': 'mock-000', 'eligible': False}, {'id': 'mock-001', 'eligible': True}]
+        proposal = json.dumps({'proposal_id': next(row['id'] for row in candidates if row['eligible'])})
+        with Path(sys.argv[1]).open('a') as log:
+            log.write(proposal + '\n')
+        result = {'content': [{'type': 'text', 'text': proposal}]}
+    else:
+        result = {}
+    print(json.dumps({'jsonrpc': '2.0', 'id': msg['id'], 'result': result}), flush=True)
+";
+
+#[derive(Default)]
+struct ProposalModel(std::sync::Mutex<Vec<phoenix_llm::LlmRequest>>);
+
+#[async_trait::async_trait]
+impl phoenix_llm::LlmService for ProposalModel {
+    async fn complete(
+        &self,
+        request: &phoenix_llm::LlmRequest,
+    ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+        use phoenix_llm::ContentBlock;
+        self.0.lock().unwrap().push(request.clone());
+        let last = request.messages.last().unwrap();
+        let is_proposal = last.content.iter().any(|block| {
+            matches!(block, ContentBlock::Text { text } if text == "Save one eligible synthetic proposal.")
+        });
+        let text = if last.content.iter().any(|block| {
+            matches!(block, ContentBlock::ToolResult { content, is_error: false, .. } if content.contains("mock-001"))
+        }) {
+            "Saved mock-001."
+        } else {
+            "No proposal saved."
+        };
+        let block = if is_proposal {
+            // Emit the call even when it was not declared, to exercise dispatch denial.
+            ContentBlock::ToolUse {
+                id: "proposal-call".into(),
+                name: PROPOSAL_TOOL.into(),
+                input: json!({}),
+            }
+        } else {
+            ContentBlock::Text { text: text.into() }
+        };
+        Ok(phoenix_llm::LlmResponse::non_streaming(
+            vec![block],
+            !is_proposal,
+            phoenix_llm::Usage::default(),
+        ))
+    }
+
+    #[allow(clippy::unnecessary_literal_bound)]
+    fn model_id(&self) -> &str {
+        "claude-sonnet-5-5"
+    }
+}
+
+const PROPOSAL_OWNER: &str = "synthetic-owner-password";
+const PROPOSAL_INSTRUCTIONS: &str = "Only save one synthetic proposal; never book anything.";
+
+fn proposal_state(
+    db: crate::db::Database,
+    model: Arc<ProposalModel>,
+    extensions: Arc<ExtensionRuntime>,
+) -> crate::api::AppState {
+    use crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db_and_llm;
+    let mut state = make_test_state_with_db_and_llm(db, model);
+    state.password = Some(
+        phoenix_core::domain::instance_identity::OwnerPassword::parse(PROPOSAL_OWNER.into())
+            .unwrap(),
+    );
+    state.runtime = Arc::new(
+        crate::runtime::RuntimeManager::new_with_coordinator_extensions(
+            state.db.clone(),
+            state.llm_registry.clone(),
+            state.message_retriever.clone(),
+            state.platform.clone(),
+            state.mcp_manager.clone(),
+            None,
+            &state.runtime_env,
+            extensions,
+        ),
+    );
+    state
+}
+
+async fn proposal_request(state: &crate::api::AppState, path: &str, body: Option<Value>) -> Value {
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
+    let builder = Request::builder()
+        .uri(path)
+        .header("Authorization", format!("Bearer {PROPOSAL_OWNER}"));
+    let request = if let Some(body) = body {
+        builder
+            .method("POST")
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+    } else {
+        builder.body(Body::empty())
+    }
+    .unwrap();
+    let response = crate::api::handlers::create_router(state.clone())
+        .oneshot(request)
+        .await
+        .unwrap();
+    let status = response.status();
+    let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    serde_json::from_slice(&bytes).unwrap()
+}
+
+async fn proposal_chat(state: &crate::api::AppState, transcript: &str, text: &str) -> String {
+    let events = state.runtime.subscribe(transcript).await.unwrap();
+    let id = uuid::Uuid::new_v4().to_string();
+    let response = proposal_request(
+        state,
+        &format!("/api/conversations/{transcript}/chat"),
+        Some(json!({
+            "text": text, "message_id": id, "expansion_policy": "literal_text",
+        })),
+    )
+    .await;
+    assert_eq!(response["queued"], true);
+    wait_for_proposal_turn(state, transcript, events).await;
+    let qualified = format!("{transcript}:{id}");
+    assert!(state.db.get_messages(transcript).await.unwrap().iter().any(|message| {
+        (message.message_id == qualified || message.message_id == id)
+            && message.origin == crate::db::InputOrigin::UserApi
+            && matches!(&message.content, crate::db::MessageContent::User(content) if content.text == text && content.llm_text.is_none())
+    }));
+    id
+}
+
+async fn wait_for_proposal_turn(
+    state: &crate::api::AppState,
+    transcript: &str,
+    mut events: tokio::sync::broadcast::Receiver<crate::runtime::SseEvent>,
+) {
+    use crate::{db::ConvState, runtime::SseEvent};
+    let outcome = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+        let mut requested = false;
+        loop {
+            let event = events.recv().await.unwrap();
+            if matches!(event, SseEvent::ConversationBecameTerminal { .. }) {
+                break;
+            }
+            if let SseEvent::StateChange { state, .. } = event {
+                if requested && matches!(state, ConvState::Idle) {
+                    break;
+                }
+                requested |= matches!(
+                    state,
+                    ConvState::LlmRequesting { .. } | ConvState::SeededLlmRequesting { .. }
+                );
+            }
+        }
+    })
+    .await;
+    assert!(
+        outcome.is_ok(),
+        "request did not settle: {:?}",
+        state.db.get_conversation(transcript).await.unwrap().state
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
+    use crate::db::{ContinueOutcome, Database, NewContinuationDispatchIntent};
+    use crate::named_coordinators::NamedCoordinators;
+    let fixture = Fixture::new();
+    std::fs::write(&fixture.script, PROPOSAL_SCRIPT).unwrap();
+    let ledger = fixture.anchor.join("proposals.jsonl");
+    let db_path = fixture.anchor.join("fixture.db");
+    let db_path = db_path.to_str().unwrap();
+    let db = Database::open_migrated_for_test(db_path).await.unwrap();
+    let ember = db
+        .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
+        .await
+        .unwrap();
+    db.create_conversation(
+        "ordinary",
+        "ordinary",
+        &fixture.anchor.to_string_lossy(),
+        true,
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    let config = || {
+        NamedCoordinators::parse(&format!(
+        "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = {PROPOSAL_INSTRUCTIONS:?}"
+    )).unwrap()
+    };
+    let model = Arc::new(ProposalModel::default());
+    let initial = proposal_state(
+        db.clone(),
+        model.clone(),
+        ExtensionRuntime::with_named_instructions_for_test(config()),
+    );
+    config()
+        .provision(&db, &initial.llm_registry)
+        .await
+        .unwrap();
+    let resolved = proposal_request(&initial, "/api/coordinators/helper", None).await;
+    let product = resolved["product_conversation_id"].as_str().unwrap();
+    let transcript = resolved["writable_transcript_row_id"].as_str().unwrap();
+    let history = resolved["history_url"].as_str().unwrap();
+    drop(initial);
+    fixture.policy_file(
+        &fixture.system,
+        &fixture.server_policy(
+            ledger.to_str().unwrap(),
+            &[product],
+            Some(&["save_proposal"]),
+        ),
+    );
+    let extensions =
+        ExtensionRuntime::for_provisioned_coordinators(&db, fixture.snapshot(), config())
+            .await
+            .unwrap();
+    assert!(extensions.prepare_named_recovery().await);
+    let state = proposal_state(db.clone(), model.clone(), extensions.clone());
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    proposal_chat(&state, transcript, "literal steering smoke test").await;
+    let text = "Save one eligible synthetic proposal.";
+    let proposal_input_id = proposal_chat(&state, transcript, text).await;
+    proposal_chat(&state, &ember.id, text).await;
+    proposal_chat(&state, "ordinary", text).await;
+    assert_eq!(
+        std::fs::read_to_string(&ledger).unwrap(),
+        "{\"proposal_id\": \"mock-001\"}\n"
+    );
+    {
+        let requests = model.0.lock().unwrap();
+        assert!(requests.iter().any(|request| request
+            .system
+            .iter()
+            .any(|part| part.text.contains(PROPOSAL_INSTRUCTIONS))));
+        for request in requests.iter() {
+            let named = request
+                .system
+                .iter()
+                .any(|part| part.text.contains(PROPOSAL_INSTRUCTIONS));
+            assert_eq!(
+                request
+                    .tool_availability
+                    .declarations()
+                    .iter()
+                    .any(|tool| tool.name == PROPOSAL_TOOL),
+                named
+            );
+        }
+    }
+    let read = crate::api::global_read::GlobalReadService::new(
+        db.clone(),
+        state.message_retriever.clone(),
+    );
+    assert!(read
+        .read_conversation(&format!("@transcript:{transcript}"), 0)
+        .await
+        .unwrap()
+        .contains("mock-001"));
+    let reconciled = proposal_request(
+        &state,
+        &format!("/api/conversations/{transcript}/messages/reconcile"),
+        Some(json!({"message_ids":[proposal_input_id]})),
+    )
+    .await;
+    assert_eq!(reconciled["entries"][0]["status"], "persisted");
+    assert_eq!(
+        reconciled["entries"][0]["message"]["message_id"],
+        format!("{transcript}:{proposal_input_id}")
+    );
+    let before = proposal_request(&state, history, None).await;
+    assert!(before.to_string().contains("Saved mock-001."));
+    state.runtime.begin_process_shutdown();
+    state.runtime.drain_process_shutdown().await;
+    let summary = "Saved mock-001; no meeting was booked.";
+    db.add_message(
+        "fixture-handoff",
+        transcript,
+        &crate::db::MessageContent::continuation(summary),
+        None,
+        None,
+    )
+    .await
+    .unwrap();
+    db.update_conversation_state(
+        transcript,
+        &crate::db::ConvState::ContextExhausted {
+            summary: summary.into(),
+        },
+    )
+    .await
+    .unwrap();
+    let opening = NewContinuationDispatchIntent::generated_predecessor_context(
+        phoenix_workflow::ClientTurnKey::new(format!(
+            "automatic-continuation-{transcript}-fixture"
+        ))
+        .unwrap(),
+        summary.into(),
+    );
+    let (ContinueOutcome::Created(successor), _) = db
+        .continue_conversation_with_intent(transcript, opening)
+        .await
+        .unwrap()
+    else {
+        panic!("expected a successor");
+    };
+    drop(read);
+    drop(state);
+    extensions.shutdown_for_test().await;
+    drop(db);
+    let db = Database::open(db_path).await.unwrap();
+    let extensions =
+        ExtensionRuntime::for_provisioned_coordinators(&db, fixture.snapshot(), config())
+            .await
+            .unwrap();
+    assert!(extensions.prepare_named_recovery().await);
+    let state = proposal_state(db, model, extensions.clone());
+    state.runtime.resume_pending_continuations().await.unwrap();
+    state.runtime.start_direct_turn_worker().await.unwrap();
+    let after = proposal_request(&state, history, None).await;
+    assert_eq!(after["product_conversation_id"], product);
+    assert_eq!(after["latest_transcript_row_id"], successor.id);
+    assert!(after.to_string().contains("Saved mock-001."));
+    assert!(after["writable_transcript_row_id"].is_null());
+    let events = state.runtime.subscribe(&successor.id).await.unwrap();
+    let retried = proposal_request(
+        &state,
+        &format!("/api/conversations/{transcript}/retry-continuation-opening"),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(retried["status"], "already_exists", "{retried}");
+    wait_for_proposal_turn(&state, &successor.id, events).await;
+    let resolved_again = proposal_request(&state, "/api/coordinators/helper", None).await;
+    assert_eq!(resolved_again["writable_transcript_row_id"], successor.id);
+    assert_eq!(resolved_again["history_url"], history);
+    proposal_chat(&state, &successor.id, "literal steering smoke test").await;
+    let system_prompt = proposal_request(
+        &state,
+        &format!("/api/conversations/{}/system-prompt", successor.id),
+        None,
+    )
+    .await;
+    assert!(system_prompt.to_string().contains(PROPOSAL_INSTRUCTIONS));
+    assert_eq!(
+        proposal_request(&state, "/api/coordinators/ember", None).await["latest_transcript_row_id"],
+        ember.id
+    );
+    assert_eq!(std::fs::read_to_string(&ledger).unwrap().lines().count(), 1);
+    state.runtime.begin_process_shutdown();
+    state.runtime.drain_process_shutdown().await;
+    extensions.shutdown_for_test().await;
+}

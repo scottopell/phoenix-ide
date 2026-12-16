@@ -15,5 +15,5 @@ mod trust;
 mod tests;
 
 pub use binding::{CoordinatorExtensions, ExtensionRuntime};
-pub use policy::{EffectiveExtensionPolicy, ExtensionRoots, ExtensionSnapshot};
+pub use policy::{EffectiveExtensionPolicy, ExtensionRoots, ExtensionSnapshot, SYSTEM_ROOT};
 pub use trust::{PathTrust, TrustError};

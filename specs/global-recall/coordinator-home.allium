@@ -1,5 +1,5 @@
 -- allium: 3
--- REQ-GR-016–018: local instance ownership, initialization and continuation.
+-- REQ-GR-016–018: Ember-only local home ownership, initialization and continuation.
 
 entity InstanceHome {
     configured_path: String
@@ -8,7 +8,7 @@ entity InstanceHome {
     state: unbound | ready | unavailable
 }
 
-entity CoordinatorMember {
+entity EmberMember {
     scope_id: String?
 }
 
@@ -57,8 +57,8 @@ rule RejectInvalidBoundHome {
         -- retained bytes. Never silently recreate, relocate, or delete a bound home.
 }
 
-rule CoordinatorContinues {
-    when: CoordinatorContinuationAccepted(home, successor)
+rule EmberContinues {
+    when: EmberContinuationAccepted(home, successor)
     requires: home.scope_id != null
     ensures:
         successor.scope_id = home.scope_id
@@ -89,9 +89,9 @@ surface ServerHomeInitialization {
         -- surface does not accept paths or identities from model-authored notes.
 }
 
-surface CoordinatorContinuation {
-    facing successor: CoordinatorMember
+surface EmberContinuation {
+    facing successor: EmberMember
     context home: InstanceHome
     provides:
-        CoordinatorContinuationAccepted(home, successor)
+        EmberContinuationAccepted(home, successor)
 }

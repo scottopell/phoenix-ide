@@ -84,7 +84,7 @@ impl Session {
             MAX_OUTPUT,
             Some("anthropic".into()),
         );
-        context.is_coordinator = true;
+        context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
         context.llm_language = phoenix_core::llm_language::LlmLanguage::PhoenixNative;
         context.effort = conversation.effort;
         let registry = fixture

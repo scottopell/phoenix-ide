@@ -526,8 +526,9 @@ is surfaced as structured data, not scraped from a subprocess's stderr.
 
 ### REQ-MCP-014: Tool Exposure and Live Resolution
 
-THE SYSTEM SHALL expose each connected, enabled server's tools to the
-conversation runtime under the name `{server}__{tool}`
+THE SYSTEM SHALL expose each connected, enabled server's admitted tools to the
+conversation runtime under the name `{server}__{tool}`, subject to the
+per-Coordinator policy in [REQ-CEXT-004/009](../coordinator-extensions/requirements.md)
 AND resolve tool definitions live from the manager at LLM-request time, so that
 servers finishing connection (or arriving via reload) after a conversation
 starts still contribute their tools.

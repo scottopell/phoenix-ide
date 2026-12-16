@@ -1,0 +1,42 @@
+# Named Coordinators
+
+## User Story
+
+As a Phoenix operator, I want a client I trust as owner to ask a configured Coordinator to use only an explicitly approved MCP tool, then reopen the same conversation after continuation without granting the Coordinator Ember's capabilities.
+
+## Requirements
+
+### REQ-NCO-001: Opt In at Startup and Retain Identity
+
+WHEN Phoenix starts after migration with owner authentication configured
+THE SYSTEM SHALL read `/etc/phoenix-ide/coordinators.toml` once into a startup snapshot, applying [REQ-CEXT-002](../coordinator-extensions/requirements.md) path and file trust checks with a 64 KiB file limit
+AND SHALL accept `version = 1` entries of the form `[coordinators.<name>]`, with an explicit `enabled` boolean and, for enabled entries, nonblank `instructions` of at most 8 KiB
+AND SHALL match exact names without case folding (1–64 ASCII characters, starting with a lowercase letter and containing only lowercase letters, digits or hyphens), reserving `ember` for the existing Global Coordinator.
+
+For each valid enabled name, Phoenix SHALL atomically establish one unique, immutable name-to-product binding and its initial top-level transcript with a model plan if absent. Concurrent provisioning SHALL retain one binding and root. If no default model route is available, Phoenix SHALL leave existing bindings and history accessible and defer new bindings without blocking startup. A missing, untrusted or invalid file SHALL enable no names. An invalid entry SHALL make the file invalid. Diagnostics SHALL NOT include configuration contents. Without owner authentication Phoenix SHALL NOT enable named execution; Ember's existing behavior is unaffected.
+
+WHEN a name is removed or disabled at restart
+THE SYSTEM SHALL block new execution and preserve its binding and owner history access. Re-enabling SHALL reuse that identity; there is no rename, reassignment or reload API.
+
+### REQ-NCO-002: Keep Ember the Only Global Coordinator
+
+THE SYSTEM SHALL distinguish Ember from named Coordinators using persisted identity, not a request label or the generic Coordinator runtime role. Both kinds SHALL retain Coordinator product kind and runtime role; only Ember's current transcript SHALL have the singleton `coordinator_head` marker. The marker SHALL continue to identify the authoritative Ember head, not the head of an arbitrary Coordinator product.
+
+THE SYSTEM SHALL bind `ember` to the existing Ember product without changing its ID, chain, Authority, home or pending deliveries, and bind it on normal lazy creation for an instance without Ember. Named provisioning SHALL NOT create Ember early. `/global`, existing Global lookup, history and action defaults, the singleton home and playbook, and scanner, tracking, reminder and watch delivery SHALL remain Ember-only. Named histories SHALL NOT enter automatic Ember context or scanning. Ember MAY inspect named history explicitly with its existing bounded local `read_conversation` and an exact reference. This is separate conversation context and tool authority, not private storage.
+
+### REQ-NCO-003: Run Only the Named Instructions and Approved Tools
+
+WHEN a named transcript runs, including after continuation or restart
+THE SYSTEM SHALL resolve its persisted identity and load that identity's enabled startup instructions and [extension policy](../coordinator-extensions/requirements.md) before building or recovering its runtime. Missing, disabled or invalid configuration SHALL block execution through the existing recovery handling, never run with another identity's instructions or fall back to ordinary Work.
+
+THE SYSTEM SHALL provide no WorkScope, Phoenix filesystem or shell tools, Ember Authority or playbook, native tools, embedded or external skills, agent catalog, delegated or ordinary recall, cross-instance tools, SQL, spawn, watches, tracking, Goals, reminders or admin powers. This exclusion SHALL apply to discovery, dispatch and side paths such as resource inspection, prompt inspection, recovery and lifecycle actions. Without an explicitly allowed and connected extension under REQ-CEXT-009, the named runtime SHALL offer no tools.
+
+### REQ-NCO-004: Continue Without Moving the Product or Its Evidence
+
+THE SYSTEM SHALL derive each named product's head from its own unique top-level continuation leaf and fail closed if that head is invalid. It SHALL reuse shared continuation reservation, opening and durable dispatch-intent handling without attaching a WorkScope or changing the product binding. A successor MAY exist before it is writable. Steering carried from the predecessor SHALL remain queued until the reserved opening materializes, including during restart and cancellation. The reserved opening SHALL accept only generated predecessor context through the internal intent, not an owner-authored chat or handoff. The head change SHALL reserve both the unqualified opening message ID (without a colon) and its transcript-qualified ID in the same transaction. No competing steering input or other named input SHALL consume either reserved ID. A user-selected named handoff SHALL exactly match a retained generated predecessor summary, without an interactive rewrite or shortening step. An opening carries working context, not a promise that all old messages fit the model window. The persisted original messages remain the evidence.
+
+## Scope
+
+Existing operator-level [local SQL](../global-recall/requirements.md) and [enrolled peer SQL](../remote-query-database/requirements.md) SHALL remain available to the same callers under their existing restrictions. Where those tools can read application rows, named history is readable too, including after disablement. This does not grant SQL to the named runtime or expose named history through typed peer reads. It does not redact copies of information an authorized reader saved elsewhere.
+
+This is owner chat and a model-tool boundary, not a delegated credential, a federation protocol or host-OS isolation from the operator or same-user programs. An allowed MCP server owns its own actions and data. Phoenix stores the conversation, not a schedule or proposal record. No new UI, proposal protocol, live revocation, automatic replay of MCP effects, or cross-version compatibility guarantee is included.

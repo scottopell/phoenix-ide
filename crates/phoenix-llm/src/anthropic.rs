@@ -2743,6 +2743,24 @@ mod tests {
         )]));
     }
 
+    #[test]
+    fn current_eager_policy_does_not_advertise_deferred_search_or_revoked_tools() {
+        let mut request = test_request_with_tools();
+        request.tool_availability = ToolAvailability::live_eager(
+            request.tool_availability.declarations().to_vec(),
+            ["mcp_tool".to_owned()].into_iter().collect(),
+        )
+        .unwrap();
+        for native in [false, true] {
+            let wire = translate_request(&test_spec(true), &request, native, true).unwrap();
+            let json = serde_json::to_value(wire).unwrap();
+            let tools = json["tools"].as_array().unwrap();
+            assert_eq!(tools.len(), 1);
+            assert_eq!(tools[0]["name"], "mcp_tool");
+            assert!(tools[0].get("defer_loading").is_none());
+        }
+    }
+
     #[tokio::test]
     async fn test_tool_search_enabled_serialization() {
         let spec = test_spec(true);

@@ -30,6 +30,8 @@ not establish concurrent-round acceptance or production behavior.
 | **REQ-API-002:** Conversation Creation | Slug: day-time-word-word format | Implemented; durable creation cutover incomplete |
 | **REQ-API-003:** Message Retrieval | GET with `after_sequence` param | Implemented |
 | **REQ-API-004:** User Actions | POST chat, cancel endpoints | Implemented |
+| **REQ-API-036:** Named Coordinator resolution and history | Owner name lookup and product-ID history | Verified by owner-only router and mock restart tests |
+| **REQ-API-037:** Exact named owner chat | Existing chat route; continuation fence and replay | Verified by direct/steering admission and replay tests |
 | **REQ-API-032:** Reminder visibility and management | Owner reminder list, cancel/reschedule and global recent-due feed | Implemented; three focused API tests pass; integrated browser QA pending |
 | **REQ-API-033:** Reserved reminder input identities | Shared fresh input admission; public chat conflict response | Implemented; exact accepted replay retains its existing contract |
 | **REQ-API-034:** Opening work is bounded by the page and the members | Shared aggregate history read | Partial: fixed-size position cursor and its validation, and message rows visited by the page query. Not implemented: content-free members, no per-member message counts, and content read only for boundaries it resolves |

@@ -1,0 +1,129 @@
+-- allium: 3
+-- REQ-NCO-004 and REQ-API-037: named head movement and exact chat admission.
+-- This models the shared commit boundary, not all chat admission state.
+
+entity NamedCoordinator {
+    enabled: Boolean
+    head: Transcript
+}
+
+entity Transcript {
+    coordinator: NamedCoordinator
+    opening: pending | accepted
+}
+
+entity OwnerChatIdentity {
+    message_id: String
+}
+
+entity OwnerChatReceipt {
+    identity: OwnerChatIdentity
+    target: Transcript
+    fingerprint: String
+}
+
+rule ReserveNamedSuccessor {
+    when: SuccessorReserved(coordinator, predecessor, successor)
+    requires: coordinator.enabled
+    requires: coordinator.head = predecessor
+    requires: successor != predecessor
+    requires: successor.coordinator = coordinator
+    requires: successor.opening = pending
+    ensures: coordinator.head = successor
+    @guidance
+        -- Commit reservation and the internal opening intent using the shared
+        -- continuation machinery. Neither opening nor head movement can be
+        -- authorized by a public chat payload.
+}
+
+rule AcceptNamedOpening {
+    when: GeneratedOpeningCommitted(coordinator, successor)
+    requires: coordinator.enabled
+    requires: coordinator.head = successor
+    requires: successor.opening = pending
+    ensures: successor.opening = accepted
+}
+
+rule AcceptFreshNamedChat {
+    when: OwnerChatCommitting(identity, target, fingerprint)
+    requires: not exists OwnerChatReceipt{identity: identity}
+    requires: target.coordinator.enabled
+    requires: target.coordinator.head = target
+    requires: target.opening = accepted
+    ensures: OwnerChatReceipt.created(identity: identity, target: target, fingerprint: fingerprint)
+    @guidance
+        -- Apply the same predicate at direct or steering commit, after ordinary
+        -- admission checks and owner literal-input validation. An earlier read
+        -- of the head is not a fence.
+}
+
+rule RefuseFreshStaleNamedChat {
+    when: OwnerChatCommitting(identity, target, fingerprint)
+    requires: not exists OwnerChatReceipt{identity: identity}
+    requires: target.coordinator.enabled
+    requires: target.coordinator.head != target
+    ensures: ChatRefused(identity, "stale_head")
+}
+
+rule RefuseFreshChatWhileOpeningPending {
+    when: OwnerChatCommitting(identity, target, fingerprint)
+    requires: not exists OwnerChatReceipt{identity: identity}
+    requires: target.coordinator.enabled
+    requires: target.coordinator.head = target
+    requires: target.opening = pending
+    ensures: ChatRefused(identity, "continuation_opening_pending")
+}
+
+rule ReconcileAcceptedNamedChat {
+    when: OwnerChatCommitting(identity, target, fingerprint)
+    let receipt = OwnerChatReceipt{identity: identity}
+    requires: exists receipt
+    requires: receipt.target = target
+    requires: receipt.fingerprint = fingerprint
+    ensures: ChatReplayReconciled(identity)
+    @guidance
+        -- Reconcile the existing receipt on the original target before testing
+        -- whether it is still the head. Never write another acceptance or
+        -- enqueue on a successor.
+}
+
+rule RefuseChangedNamedChatRetry {
+    when: OwnerChatCommitting(identity, target, fingerprint)
+    let receipt = OwnerChatReceipt{identity: identity}
+    requires: exists receipt
+    requires: receipt.target != target or receipt.fingerprint != fingerprint
+    ensures: ChatRefused(identity, "idempotency_conflict")
+}
+
+invariant NamedHeadBelongsToItsCoordinator {
+    for coordinator in NamedCoordinator:
+        coordinator.head.coordinator = coordinator
+}
+
+invariant OwnerChatIdentityIsUnique {
+    for a in OwnerChatIdentity:
+        for b in OwnerChatIdentity:
+            a.message_id = b.message_id implies a = b
+}
+
+surface ContinuationCommit {
+    facing coordinator: NamedCoordinator
+    context predecessor: Transcript, successor: Transcript
+    provides:
+        SuccessorReserved(coordinator, predecessor, successor)
+        GeneratedOpeningCommitted(coordinator, successor)
+    @guarantee InternalOnly
+        -- Only the validated shared continuation transaction supplies these
+        -- triggers; a caller cannot nominate a head or submit the opening.
+}
+
+surface OwnerChatCommit {
+    facing identity: OwnerChatIdentity
+    context target: Transcript, fingerprint: String
+    provides:
+        OwnerChatCommitting(identity, target, fingerprint)
+    @guarantee ExactAddress
+        -- The chat service binds the authenticated request's message id to its
+        -- exact transcript and submitted intent. Success does not certify any
+        -- external tool side effect.
+}

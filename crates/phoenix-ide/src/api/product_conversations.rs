@@ -312,6 +312,11 @@ pub fn automatic_continuation_routes() -> crate::api::handlers::RecordedRouter<A
             "/api/global/coordinator/history/{reference}",
             get(get_coordinator_history),
         )
+        .route("/api/coordinators/{name}", get(get_coordinator_by_name))
+        .route(
+            "/api/coordinators/by-id/{id}/history",
+            get(get_named_coordinator_history),
+        )
         .route(
             "/api/product-conversations/{reference}/automatic-continuation",
             get(get_product_conversation_automatic_continuation)
@@ -490,10 +495,7 @@ pub(crate) async fn read_product_conversation_list(
         .map_err(db_to_app)?;
     let coordinator = read_states
         .iter()
-        .find(|entry| {
-            entry.kind
-                == phoenix_core::domain::product_conversation::ProductConversationKind::Coordinator
-        })
+        .find(|entry| entry.is_ember)
         .map(|entry| CoordinatorListEntryView {
             product_conversation_id: entry.product_conversation_id.to_string(),
             read_state: entry.read_state.into(),
@@ -678,6 +680,163 @@ pub async fn list_product_conversation_creations(
     }))
 }
 
+#[derive(Serialize)]
+struct CoordinatorLookupResponse {
+    name: String,
+    product_conversation_id: ProductConversationId,
+    latest_transcript_row_id: String,
+    writable_transcript_row_id: Option<String>,
+    history_url: String,
+}
+
+pub(super) fn named_history_url(product_id: &ProductConversationId) -> String {
+    format!(
+        "/api/coordinators/by-id/{}/history",
+        percent_encode_route_segment(product_id.as_str())
+    )
+}
+
+pub(super) fn require_configured_coordinator_auth(state: &AppState) -> Result<(), AppError> {
+    if state.password.is_none() {
+        return Err(AppError::Forbidden(
+            "Coordinator access requires configured owner authentication".into(),
+        ));
+    }
+    Ok(())
+}
+
+async fn get_coordinator_by_name(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    Path(name): Path<String>,
+) -> Result<Json<CoordinatorLookupResponse>, AppError> {
+    require_configured_coordinator_auth(&state)?;
+    let not_found = || AppError::NotFound(format!("Coordinator {name} not found"));
+    let is_ember = name == "ember";
+    if !is_ember && !state.named_coordinator_enabled(&name) {
+        return Err(not_found());
+    }
+    let product_id = state
+        .db
+        .coordinator_product_id_by_name(&name)
+        .await
+        .map_err(db_to_app)?
+        .ok_or_else(not_found)?;
+    let snapshot = state
+        .db
+        .read_coordinator_product_snapshot_by_id(&product_id, None, 0)
+        .await
+        .map_err(db_to_app)?;
+    let history_url = if is_ember {
+        format!(
+            "/api/global/coordinator/history/{}",
+            percent_encode_route_segment(&snapshot.aggregate.root.conversation.id)
+        )
+    } else {
+        named_history_url(&product_id)
+    };
+    let writable_transcript_row_id = coordinator_writable_transcript(
+        &snapshot,
+        true,
+        (!is_ember).then_some(state.runtime.as_ref()),
+    );
+    Ok(Json(CoordinatorLookupResponse {
+        name,
+        product_conversation_id: product_id,
+        latest_transcript_row_id: snapshot.aggregate.latest_transcript_row_id,
+        writable_transcript_row_id,
+        history_url,
+    }))
+}
+
+async fn get_named_coordinator_history(
+    State(state): State<AppState>,
+    _owner: super::auth::OwnerAuthenticated,
+    Path(id): Path<String>,
+    Query(query): Query<CoordinatorHistoryQuery>,
+) -> Result<Json<CoordinatorConversationSnapshotView>, AppError> {
+    require_configured_coordinator_auth(&state)?;
+    let product_id = ProductConversationId::parse(&id)
+        .map_err(|error| AppError::BadRequest(error.to_string()))?;
+    if state
+        .db
+        .product_conversation_kind(&product_id)
+        .await
+        .map_err(db_to_app)?
+        != Some(phoenix_core::domain::product_conversation::ProductConversationKind::Coordinator)
+    {
+        return Err(AppError::NotFound(id));
+    }
+    let phoenix_db::named_coordinators::CoordinatorIdentity::Named { name } = state
+        .db
+        .coordinator_identity(&product_id)
+        .await
+        .map_err(db_to_app)?
+    else {
+        return Err(AppError::NotFound(id));
+    };
+    let limit = message_limit(query.message_limit)?;
+    let cursor = query.before.as_deref().map(decode_cursor).transpose()?;
+    let snapshot = state
+        .db
+        .read_coordinator_product_snapshot_by_id(
+            &product_id,
+            coordinator_cursor(cursor.as_ref()),
+            limit + 1,
+        )
+        .await
+        .map_err(db_to_app)?;
+    let writable = if state.named_coordinator_enabled(&name) {
+        coordinator_writable_transcript(&snapshot, true, Some(&state.runtime))
+    } else {
+        None
+    };
+    coordinator_history_view(
+        &state,
+        snapshot,
+        cursor.as_ref(),
+        limit,
+        Some(named_history_url(&product_id)),
+        writable,
+    )
+    .await
+}
+
+fn coordinator_cursor(cursor: Option<&AggregateCursor>) -> Option<(i64, i64, String)> {
+    cursor.map(|cursor| {
+        (
+            cursor.before_segment_ordinal,
+            cursor.before_sequence_id,
+            cursor.before_message_id.clone(),
+        )
+    })
+}
+
+fn coordinator_writable_transcript(
+    snapshot: &crate::db::CoordinatorConversationSnapshotRead,
+    check_steering_capacity: bool,
+    named_runtime: Option<&crate::runtime::RuntimeManager>,
+) -> Option<String> {
+    let latest = &snapshot
+        .aggregate
+        .segments
+        .last()?
+        .transcript_row
+        .conversation;
+    if named_runtime.is_some_and(|runtime| !runtime.has_runtime_model_metadata(latest)) {
+        return None;
+    }
+    let accepts_input = if check_steering_capacity && snapshot.latest_steering_queue_full {
+        crate::send_chat_service::accepts_fresh_input_at_steering_capacity(&latest.state)
+    } else {
+        accepts_user_message_direct_or_steering(&latest.state)
+    };
+    (accepts_input
+        && latest.continued_in_conv_id.is_none()
+        && !snapshot.latest_opening.is_pending())
+    .then(|| latest.id.clone())
+}
+
 pub async fn get_coordinator_history(
     State(state): State<AppState>,
     Path(reference): Path<String>,
@@ -710,23 +869,29 @@ async fn get_coordinator_history_snapshot(
         .db
         .read_coordinator_product_conversation_snapshot(
             &reference,
-            cursor.as_ref().map(|cursor| {
-                (
-                    cursor.before_segment_ordinal,
-                    cursor.before_sequence_id,
-                    cursor.before_message_id.clone(),
-                )
-            }),
+            coordinator_cursor(cursor.as_ref()),
             limit + 1,
         )
         .await
         .map_err(db_to_app)?;
+    let writable = coordinator_writable_transcript(&snapshot, false, None);
+    coordinator_history_view(&state, snapshot, cursor.as_ref(), limit, None, writable).await
+}
+
+async fn coordinator_history_view(
+    state: &AppState,
+    snapshot: crate::db::CoordinatorConversationSnapshotRead,
+    cursor: Option<&AggregateCursor>,
+    limit: usize,
+    canonical_route: Option<String>,
+    writable: Option<String>,
+) -> Result<Json<CoordinatorConversationSnapshotView>, AppError> {
     let aggregate = snapshot.aggregate;
     tracing::Span::current().record(
         "product_conversation.id",
         aggregate.product_conversation.id().as_str(),
     );
-    if let Some(cursor) = &cursor {
+    if let Some(cursor) = cursor {
         validate_cursor(&aggregate, cursor)?;
     }
     let (messages, has_older, page, _) = aggregate_messages(
@@ -737,19 +902,10 @@ async fn get_coordinator_history_snapshot(
         BoundaryRepresentation::OriginalMessages,
     )
     .await;
-    let latest = &aggregate
-        .segments
-        .last()
-        .expect("aggregate has segment")
-        .transcript_row
-        .conversation;
-    let writable = (accepts_user_message_direct_or_steering(&latest.state)
-        && latest.continued_in_conv_id.is_none()
-        && !snapshot.latest_opening.is_pending())
-    .then(|| latest.id.clone());
     Ok(Json(CoordinatorConversationSnapshotView {
         product_conversation_id: aggregate.product_conversation.id().to_string(),
-        canonical_route: format!("/global/{}", aggregate.latest_transcript_row_id),
+        canonical_route: canonical_route
+            .unwrap_or_else(|| format!("/global/{}", aggregate.latest_transcript_row_id)),
         requested_transcript_row_id: snapshot.requested_transcript_row_id,
         canonical_root: ProductConversationTranscriptRowView {
             transcript_row_id: aggregate.root.conversation.id.clone(),
@@ -760,7 +916,7 @@ async fn get_coordinator_history_snapshot(
         writable_transcript_row_id: writable,
         latest_opening: snapshot.latest_opening.into(),
         updated_at: aggregate.updated_at.to_rfc3339(),
-        segments: page_segments(&aggregate, cursor.as_ref())
+        segments: page_segments(&aggregate, cursor)
             .map(|segment| history_segment_view(segment, &messages))
             .collect(),
         boundaries: history_boundaries(&aggregate),
@@ -1691,6 +1847,758 @@ mod tests {
     use crate::api::handlers::{create_router, hard_delete_cascade_tests::make_test_state};
     use crate::db::{ContinuationContent, ContinueOutcome, ConvState, MessageContent};
     use phoenix_workflow::ClientTurnKey;
+
+    const NAMED_TEST_OWNER: &str = "named-fixture-owner-password";
+
+    async fn named_test_state() -> (AppState, ProductConversationId, String) {
+        use crate::coordinator_extensions::ExtensionRuntime;
+        let mut state = make_test_state().await;
+        let named = crate::named_coordinators::NamedCoordinators::parse(
+            "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = \"Synthetic proposals only.\"",
+        )
+        .unwrap();
+        named
+            .provision(&state.db, &state.llm_registry)
+            .await
+            .unwrap();
+        let product = state
+            .db
+            .coordinator_product_id_by_name("helper")
+            .await
+            .unwrap()
+            .unwrap();
+        let transcript = state
+            .db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        state.runtime = std::sync::Arc::new(
+            crate::runtime::RuntimeManager::new_with_coordinator_extensions(
+                state.db.clone(),
+                state.llm_registry.clone(),
+                state.message_retriever.clone(),
+                state.platform.clone(),
+                state.mcp_manager.clone(),
+                None,
+                &state.runtime_env,
+                ExtensionRuntime::with_named_instructions_for_test(named),
+            ),
+        );
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse(NAMED_TEST_OWNER.into())
+                .unwrap(),
+        );
+        (state, product, transcript)
+    }
+
+    async fn named_test_request(
+        state: &AppState,
+        path: &str,
+        bearer: Option<&str>,
+        payload: Option<&serde_json::Value>,
+    ) -> (StatusCode, serde_json::Value) {
+        let mut request = Request::builder().uri(path);
+        if let Some(bearer) = bearer {
+            request = request.header("Authorization", format!("Bearer {bearer}"));
+        }
+        let body = if let Some(payload) = payload {
+            request = request
+                .method("POST")
+                .header("content-type", "application/json");
+            Body::from(payload.to_string())
+        } else {
+            Body::empty()
+        };
+        let response = create_router(state.clone())
+            .oneshot(request.body(body).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        let data = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+        (status, data)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn named_coordinator_history_and_lookup_are_owner_only_and_do_not_fall_back() {
+        let (mut state, product, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let lookup = "/api/coordinators/helper";
+        let history = named_history_url(&product);
+        assert_eq!(
+            named_test_request(&state, lookup, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            named_test_request(&state, &history, Some("share-link-token"), None)
+                .await
+                .0,
+            StatusCode::UNAUTHORIZED
+        );
+        let (status, resolved) = named_test_request(&state, lookup, bearer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(resolved["product_conversation_id"], product.as_str());
+        assert_eq!(resolved["writable_transcript_row_id"], transcript);
+        assert_eq!(resolved["history_url"], history);
+        assert!(state.runtime.try_get_handle(&transcript).await.is_none());
+        let reader = super::super::global_read::GlobalReadService::new(
+            state.db.clone(),
+            state.message_retriever.clone(),
+        );
+        for target in [
+            format!("@transcript:{transcript}"),
+            format!("@conv:{product}"),
+        ] {
+            assert!(reader.resolve_message_target(&target).await.is_err());
+        }
+        assert!(reader
+            .read_conversation(&format!("@transcript:{transcript}"), 0)
+            .await
+            .is_ok());
+        let previous_share = state.db.create_share_token(&transcript).await.unwrap();
+        assert_eq!(
+            named_test_request(
+                &state,
+                &format!("/api/share/{previous_share}/conversation"),
+                None,
+                None
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        for path in [
+            "/api/coordinators/Helper".into(),
+            "/api/coordinators/ember".into(),
+            format!("/api/coordinators/by-id/{transcript}/history"),
+            format!("/api/global/coordinator/history/{transcript}"),
+        ] {
+            assert_eq!(
+                named_test_request(&state, &path, bearer, None).await.0,
+                StatusCode::NOT_FOUND,
+                "{path}"
+            );
+        }
+        let ember = state
+            .db
+            .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        let (_, resolved_ember) =
+            named_test_request(&state, "/api/coordinators/ember", bearer, None).await;
+        assert_eq!(
+            resolved_ember["product_conversation_id"],
+            ember.product_conversation_id.as_str()
+        );
+        let (_, list) =
+            named_test_request(&state, "/api/product-conversations", bearer, None).await;
+        assert_eq!(
+            list["coordinator"]["product_conversation_id"],
+            ember.product_conversation_id.as_str()
+        );
+        let (_, named) = named_test_request(&state, &history, bearer, None).await;
+        assert_eq!(named["canonical_route"], history);
+        state.runtime = crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(
+            state.db.clone(),
+        )
+        .runtime;
+        assert_eq!(
+            named_test_request(&state, lookup, bearer, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, disabled) = named_test_request(&state, &history, bearer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(disabled["writable_transcript_row_id"].is_null());
+        let original = state.db.get_conversation(&transcript).await.unwrap();
+        let upgrade = format!("/api/conversations/{transcript}/upgrade-model");
+        let attempted_model = serde_json::json!({"model":"fixture-replacement"});
+        assert_eq!(
+            named_test_request(&state, &upgrade, bearer, Some(&attempted_model))
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        state.password = None;
+        assert_eq!(
+            named_test_request(&state, &upgrade, None, Some(&attempted_model))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+        let retained = state.db.get_conversation(&transcript).await.unwrap();
+        assert_eq!(retained.model, original.model);
+        assert_eq!(retained.state, original.state);
+        for path in [
+            lookup.to_string(),
+            history,
+            format!("/api/conversations/{transcript}/messages/latest"),
+            format!("/api/analytics/conversation/{transcript}/trajectory-export"),
+            format!("/api/chains/{transcript}"),
+            format!("/api/usage/conversation/{transcript}"),
+        ] {
+            assert_eq!(
+                named_test_request(&state, &path, None, None).await.0,
+                StatusCode::FORBIDDEN,
+                "{path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_owner_can_hydrate_exact_transcript_without_resource_authority() {
+        use futures::StreamExt as _;
+
+        let (state, _, transcript) = named_test_state().await;
+        let (status, exact) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}"),
+            Some(NAMED_TEST_OWNER),
+            None,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(exact["conversation"]["id"], transcript);
+        assert_eq!(exact["conversation"]["browser_session_active"], false);
+        assert_eq!(exact["conversation"]["terminal_uses_tmux"], false);
+
+        let response = create_router(state)
+            .oneshot(
+                Request::get(format!("/api/conversations/{transcript}/stream"))
+                    .header("Authorization", format!("Bearer {NAMED_TEST_OWNER}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let mut body = response.into_body().into_data_stream();
+        let chunk = phoenix_time::timer::timeout(std::time::Duration::from_secs(10), body.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let chunk = std::str::from_utf8(&chunk).unwrap();
+        assert!(chunk.lines().any(|line| line == "event: init"));
+        let data = chunk
+            .lines()
+            .find_map(|line| line.strip_prefix("data: "))
+            .unwrap();
+        let init: serde_json::Value = serde_json::from_str(data).unwrap();
+        assert_eq!(init["conversation"]["id"], transcript);
+        assert_eq!(init["conversation"]["browser_session_active"], false);
+        assert_eq!(init["conversation"]["terminal_uses_tmux"], false);
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_missing_model_metadata_keeps_history_readable_but_not_writable() {
+        let (state, product, transcript) = named_test_state().await;
+        state
+            .db
+            .update_conversation_model_and_effort(
+                &transcript,
+                "removed-fixture-model",
+                None,
+                phoenix_core::domain::llm_types::ServiceTier::Standard,
+                "fixture-plan",
+            )
+            .await
+            .unwrap();
+        let history = named_history_url(&product);
+        for path in ["/api/coordinators/helper", history.as_str()] {
+            let (status, snapshot) =
+                named_test_request(&state, path, Some(NAMED_TEST_OWNER), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(snapshot["latest_transcript_row_id"], transcript);
+            assert!(snapshot["writable_transcript_row_id"].is_null());
+        }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_reference_links_open_history_and_exact_message() {
+        let (state, product, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let message = state
+            .db
+            .add_message(
+                "fixture-evidence",
+                &transcript,
+                &MessageContent::user("Synthetic evidence"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let (_, resolved) = named_test_request(
+            &state,
+            "/api/global/resolve",
+            bearer,
+            Some(&serde_json::json!({ "reference": format!("@transcript:{transcript}") })),
+        )
+        .await;
+        let history = resolved["href"].as_str().unwrap();
+        assert_eq!(history, named_history_url(&product));
+        assert_eq!(
+            named_test_request(&state, history, bearer, None).await.0,
+            StatusCode::OK
+        );
+        let (_, exact) = named_test_request(&state, "/api/global/resolve", bearer, Some(&serde_json::json!({ "reference": format!("@transcript:{transcript}#message-{}", message.message_id) }))).await;
+        assert_eq!(exact["id"], message.message_id);
+        let href = exact["href"].as_str().unwrap();
+        let (status, selected) = named_test_request(&state, href, bearer, None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(selected["messages"][0]["message_id"], message.message_id);
+        assert_eq!(
+            named_test_request(&state, href, None, None).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+
+    async fn fill_steering_queue(state: &AppState, transcript: &str) {
+        use phoenix_core::domain::{db_schema::InputOrigin, sm_event::SteerEntry};
+        state
+            .db
+            .update_conversation_state(transcript, &ConvState::LlmRequesting { attempt: 1 })
+            .await
+            .unwrap();
+        for index in 0..crate::db::MAX_STEERING_QUEUE_DEPTH {
+            let entry = SteerEntry {
+                origin: InputOrigin::UserApi,
+                text: "Synthetic input".into(),
+                message_id: format!("{transcript}-fixture-{index}"),
+                llm_text: None,
+                user_agent: None,
+                images: vec![],
+                files: vec![],
+                skill_invocation: None,
+            };
+            state
+                .db
+                .append_steering_entry(transcript, &entry, "fixture")
+                .await
+                .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_lookup_and_history_report_a_full_steering_queue() {
+        let (state, product, transcript) = named_test_state().await;
+        let ember = state
+            .db
+            .get_or_create_coordinator(None, crate::llm_language::LlmLanguage::default())
+            .await
+            .unwrap();
+        fill_steering_queue(&state, &transcript).await;
+        fill_steering_queue(&state, &ember.id).await;
+        let history = named_history_url(&product);
+        for (path, expected_transcript) in [
+            ("/api/coordinators/helper", &transcript),
+            (&history, &transcript),
+            ("/api/coordinators/ember", &ember.id),
+        ] {
+            let (status, result) =
+                named_test_request(&state, path, Some(NAMED_TEST_OWNER), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                result["latest_transcript_row_id"],
+                expected_transcript.as_str()
+            );
+            assert!(result["writable_transcript_row_id"].is_null());
+        }
+        state
+            .db
+            .remove_steering_entry(&transcript, &format!("{transcript}-fixture-0"))
+            .await
+            .unwrap();
+        let (_, lookup) = named_test_request(
+            &state,
+            "/api/coordinators/helper",
+            Some(NAMED_TEST_OWNER),
+            None,
+        )
+        .await;
+        assert_eq!(lookup["writable_transcript_row_id"], transcript);
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_handoff_cannot_rewrite_owner_text_as_generated_context() {
+        let (state, _, transcript) = named_test_state().await;
+        state
+            .db
+            .update_conversation_state(
+                &transcript,
+                &ConvState::ContextExhausted {
+                    summary: "Original generated summary".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let bearer = Some(NAMED_TEST_OWNER);
+        let review = serde_json::json!({ "handoff": "Owner text", "source": {"kind":"manual"}, "shorten": true });
+        let (status, body) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}/handoff-review"),
+            bearer,
+            Some(&review),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.to_string().contains("exact generated summary"));
+        assert!(state
+            .db
+            .continuation_handoff_candidates(&transcript)
+            .await
+            .unwrap()
+            .is_empty());
+        let fabricated = serde_json::json!({"handoff":"Owner text", "message_id":"fixture", "source": {"kind":"candidate", "candidate_id":"fixture-candidate"}});
+        let (status, body) = named_test_request(
+            &state,
+            &format!("/api/conversations/{transcript}/continue"),
+            bearer,
+            Some(&fabricated),
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body
+            .to_string()
+            .contains("exact generated predecessor summary"));
+    }
+
+    #[tokio::test]
+    async fn named_direct_retry_on_pending_successor_reports_idempotency_conflict() {
+        let (state, _, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let message = serde_json::json!({
+            "message_id": uuid::Uuid::new_v4().to_string(), "text": "Synthetic proposal", "expansion_policy": "literal_text",
+        });
+        let original = format!("/api/conversations/{transcript}/chat");
+        assert_eq!(
+            named_test_request(&state, &original, bearer, Some(&message))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let summary = "Synthetic handoff";
+        state
+            .db
+            .update_conversation_state(
+                &transcript,
+                &ConvState::ContextExhausted {
+                    summary: summary.into(),
+                },
+            )
+            .await
+            .unwrap();
+        let reserved = crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+            summary.into(),
+        );
+        let (ContinueOutcome::Created(next), _) = state
+            .db
+            .continue_conversation_with_intent(&transcript, reserved)
+            .await
+            .unwrap()
+        else {
+            panic!("expected named successor");
+        };
+        let (status, response) = named_test_request(
+            &state,
+            &format!("/api/conversations/{}/chat", next.id),
+            bearer,
+            Some(&message),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(response["error_type"], "idempotency_conflict");
+        assert!(state
+            .db
+            .has_pending_continuation_opening(&next.id)
+            .await
+            .unwrap());
+        assert!(state.db.get_messages(&next.id).await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn named_chat_replays_the_old_steering_address_and_refuses_new_stale_or_pending_input() {
+        use crate::send_chat_service::{
+            request_fingerprint, MessageExpansionPolicy, SendChatRequest,
+        };
+        use phoenix_core::domain::{db_schema::InputOrigin, sm_event::SteerEntry};
+        let (state, product, transcript) = named_test_state().await;
+        let bearer = Some(NAMED_TEST_OWNER);
+        let old_chat = format!("/api/conversations/{transcript}/chat");
+        let message_id = uuid::Uuid::new_v4().to_string();
+        let text = "Literal @README.md";
+        let valid = serde_json::json!({"message_id": message_id, "text": text, "expansion_policy": "literal_text"});
+        let mut expanding = valid.clone();
+        expanding
+            .as_object_mut()
+            .unwrap()
+            .remove("expansion_policy");
+        assert_eq!(
+            named_test_request(&state, &old_chat, bearer, Some(&expanding))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let mut attached = valid.clone();
+        attached["images"] = serde_json::json!([{"data":"YQ==","media_type":"image/png"}]);
+        assert_eq!(
+            named_test_request(&state, &old_chat, bearer, Some(&attached))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let request = SendChatRequest {
+            conversation_id: transcript.clone(),
+            message_id: message_id.clone(),
+            text: text.into(),
+            origin: InputOrigin::UserApi,
+            expansion_policy: MessageExpansionPolicy::LiteralText,
+            user_agent: None,
+            images: vec![],
+            files: vec![],
+        };
+        let entry = SteerEntry {
+            origin: InputOrigin::UserApi,
+            text: text.into(),
+            message_id: message_id.clone(),
+            llm_text: None,
+            user_agent: None,
+            images: vec![],
+            files: vec![],
+            skill_invocation: None,
+        };
+        let fingerprint = request_fingerprint(&request).unwrap();
+        state
+            .db
+            .append_steering_entry(&transcript, &entry, &fingerprint)
+            .await
+            .unwrap();
+        state
+            .db
+            .update_conversation_state(
+                &transcript,
+                &ConvState::ContextExhausted {
+                    summary: "generated handoff".into(),
+                },
+            )
+            .await
+            .unwrap();
+        state
+            .db
+            .add_message(
+                "named-boundary",
+                &transcript,
+                &MessageContent::Continuation(ContinuationContent {
+                    summary: "generated handoff".into(),
+                }),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let conflicting = crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new(message_id.clone()).unwrap(),
+            "generated handoff".into(),
+        );
+        assert!(matches!(
+            state
+                .db
+                .continue_conversation_with_intent(&transcript, conflicting)
+                .await,
+            Err(crate::db::DbError::MessageConflict(_))
+        ));
+        let (outcome, intent) = state
+            .db
+            .continue_conversation_with_intent(
+                &transcript,
+                crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+                    ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+                    "generated handoff".into(),
+                ),
+            )
+            .await
+            .unwrap();
+        let ContinueOutcome::Created(successor) = outcome else {
+            panic!("expected successor")
+        };
+        let (_, resolved) =
+            named_test_request(&state, "/api/coordinators/helper", bearer, None).await;
+        assert_eq!(resolved["product_conversation_id"], product.as_str());
+        assert_eq!(resolved["latest_transcript_row_id"], successor.id);
+        assert!(resolved["writable_transcript_row_id"].is_null());
+        assert_eq!(
+            named_test_request(
+                &state,
+                &format!("/api/chains/{transcript}/qa"),
+                bearer,
+                Some(&serde_json::json!({"question": "Describe the previous work."}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
+        let (status, response) = named_test_request(&state, &old_chat, bearer, Some(&valid)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(response["steering"], true);
+        let reconcile = format!("/api/conversations/{transcript}/messages/reconcile");
+        let payload = serde_json::json!({"message_ids": [message_id]});
+        let (status, disposition) =
+            named_test_request(&state, &reconcile, bearer, Some(&payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(disposition["entries"][0]["status"], "steering_queued");
+        let moved_reconcile = format!("/api/conversations/{}/messages/reconcile", successor.id);
+        let (_, wrong_address) =
+            named_test_request(&state, &moved_reconcile, bearer, Some(&payload)).await;
+        assert_eq!(wrong_address["entries"][0]["status"], "absent");
+        let mut disabled = state.clone();
+        disabled.runtime =
+            crate::api::handlers::hard_delete_cascade_tests::make_test_state_with_db(
+                state.db.clone(),
+            )
+            .runtime;
+        let cancelled_at_old_address = create_router(disabled.clone())
+            .oneshot(
+                Request::delete(format!(
+                    "/api/conversations/{transcript}/steering-queue/{message_id}"
+                ))
+                .header("Authorization", format!("Bearer {NAMED_TEST_OWNER}"))
+                .body(Body::empty())
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancelled_at_old_address.status(), StatusCode::CONFLICT);
+        let body = to_bytes(cancelled_at_old_address.into_body(), 1024)
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()["error_type"],
+            "stale_head"
+        );
+        let mut fresh = valid.clone();
+        fresh["message_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
+        let (status, rejection) = named_test_request(&state, &old_chat, bearer, Some(&fresh)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(rejection["error_type"], "stale_head");
+        let new_chat = format!("/api/conversations/{}/chat", successor.id);
+        let (status, pending) = named_test_request(&state, &new_chat, bearer, Some(&fresh)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(pending["error_type"], "continuation_opening_pending");
+        let (status, moved_replay) =
+            named_test_request(&state, &new_chat, bearer, Some(&valid)).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        assert_eq!(moved_replay["error_type"], "idempotency_conflict");
+        let new_entry = SteerEntry {
+            message_id: fresh["message_id"].as_str().unwrap().into(),
+            ..entry
+        };
+        assert!(matches!(
+            state
+                .db
+                .append_steering_entry(&transcript, &new_entry, &fingerprint)
+                .await,
+            Err(DbError::NamedCoordinatorStaleHead)
+        ));
+        assert!(matches!(
+            state
+                .db
+                .append_steering_entry(&successor.id, &new_entry, &fingerprint)
+                .await,
+            Err(DbError::NamedCoordinatorOpeningPending)
+        ));
+        assert_eq!(
+            state
+                .db
+                .get_steering_queue(&successor.id)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        for target_state in [&state, &disabled] {
+            let (status, cancelled) = named_test_request(
+                target_state,
+                &format!("/api/conversations/{}/cancel", successor.id),
+                bearer,
+                Some(&serde_json::json!({})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(cancelled["error_type"], "continuation_opening_pending");
+        }
+        for (action, body) in [
+            ("trigger-continuation", serde_json::json!({})),
+            (
+                "continue",
+                serde_json::json!({"message_id":"fixture-next", "handoff":"Not yet", "source":{"kind":"manual"}}),
+            ),
+            (
+                "upgrade-model",
+                serde_json::json!({"model":"fixture-replacement"}),
+            ),
+        ] {
+            let (status, response) = named_test_request(
+                &state,
+                &format!("/api/conversations/{}/{action}", successor.id),
+                bearer,
+                Some(&body),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CONFLICT);
+            assert_eq!(response["error_type"], "continuation_opening_pending");
+        }
+        assert_eq!(
+            state.db.steering_queue_depth(&successor.id).await.unwrap(),
+            1
+        );
+        let opening = state
+            .db
+            .add_message(
+                intent.unwrap().message_id.as_str(),
+                &successor.id,
+                &MessageContent::continuation("generated handoff"),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let content = MessageContent::user(text);
+        let moved = crate::db::Message {
+            message_id: message_id.clone(),
+            conversation_id: successor.id.clone(),
+            sequence_id: opening.sequence_id + 1,
+            origin: InputOrigin::UserApi,
+            message_type: content.message_type(),
+            content,
+            display_data: None,
+            usage_data: None,
+            created_at: phoenix_time::utc_now(),
+        };
+        state
+            .db
+            .commit_steering_drain(
+                &successor.id,
+                &[moved],
+                &ConvState::Idle,
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap();
+        let (_, disposition) = named_test_request(&state, &reconcile, bearer, Some(&payload)).await;
+        assert_eq!(disposition["entries"][0]["status"], "persisted");
+        let (_, wrong_address) =
+            named_test_request(&state, &moved_reconcile, bearer, Some(&payload)).await;
+        assert_eq!(wrong_address["entries"][0]["status"], "absent");
+        assert_eq!(
+            disposition["entries"][0]["message"]["conversation_id"],
+            successor.id
+        );
+    }
 
     #[test]
     fn routed_history_reads_export_initial_cursor_and_recovery_identity() {
