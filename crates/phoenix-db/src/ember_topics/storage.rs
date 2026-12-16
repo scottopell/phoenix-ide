@@ -51,6 +51,7 @@ struct Binding {
     end: ScanPosition,
     fingerprint: String,
     blocked_after: bool,
+    gaps: Vec<i64>,
 }
 
 struct Settings {
@@ -469,7 +470,11 @@ async fn prepare(tx: &mut Tx<'_>, now: i64, route_available: bool) -> DbResult<S
             }
             continue;
         }
-        return prepare_quantum(tx, p, member, settings.revision, &owner, now, available).await;
+        let step =
+            prepare_quantum(tx, p, member, settings.revision, &owner, now, available).await?;
+        if !matches!(step, Step::Idle) {
+            return Ok(step);
+        }
     }
     Ok(Step::Idle)
 }
@@ -484,7 +489,11 @@ async fn prepare_quantum(
     available: bool,
 ) -> DbResult<Step> {
     let tail = p.frozen_tail.unwrap_or(member.tail);
-    let capture = source::capture(tx, member, &p.position, tail).await?;
+    let capture = if available {
+        source::capture(tx, member, &p.position, tail).await?
+    } else {
+        source::capture_pages(tx, member, &p.position, tail, 1).await?
+    };
     tracing::debug!(
         rows = capture.raw_rows,
         fragments = capture.fragments.len(),
@@ -504,8 +513,13 @@ async fn prepare_quantum(
         end: capture.end,
         fingerprint: capture.fingerprint,
         blocked_after: capture.blocked,
+        gaps: capture.gaps,
     };
-    if capture.fragments.is_empty() {
+    if capture
+        .fragments
+        .iter()
+        .all(|f| f.kind == SourceKind::Assistant)
+    {
         if binding.end != binding.start {
             advance(tx, &binding, capture.blocked).await?;
             return Ok(Step::Progress);
@@ -564,6 +578,15 @@ async fn binding_current(tx: &mut Tx<'_>, bound: &Binding) -> DbResult<bool> {
 }
 
 async fn advance(tx: &mut Tx<'_>, bound: &Binding, blocked: bool) -> DbResult<()> {
+    for sequence in &bound.gaps {
+        sqlx::query(
+            "INSERT OR IGNORE INTO ember_topic_source_gaps(transcript_id, sequence) VALUES (?, ?)",
+        )
+        .bind(&bound.member.id)
+        .bind(sequence)
+        .execute(&mut **tx)
+        .await?;
+    }
     let (message, part, offset, digest) = match &bound.end {
         ScanPosition::Boundary { .. } => (None, None, None, None),
         ScanPosition::Fragment {
@@ -662,7 +685,8 @@ async fn read_state(tx: &mut Tx<'_>, cursor: Option<i64>, now: i64) -> DbResult<
     let settings = settings(tx).await?;
     let (attempts_today, input_bytes_today, input_tokens_today, output_tokens_today) =
         sqlx::query_as(
-            "SELECT count(*), coalesce(sum(input_bytes), 0), sum(input_tokens), sum(output_tokens)
+            "SELECT count(*), coalesce(sum(input_bytes), 0), CASE WHEN count(input_tokens) = count(*) THEN sum(input_tokens) END,
+                    CASE WHEN count(output_tokens) = count(*) THEN sum(output_tokens) END
                        FROM ember_topic_attempts WHERE reserved_at >= ?",
         )
         .bind(day_start(now))
@@ -676,6 +700,7 @@ async fn read_state(tx: &mut Tx<'_>, cursor: Option<i64>, now: i64) -> DbResult<
         input_tokens_today,
         output_tokens_today,
         unmatched_feedback: 0,
+        unavailable_rows: 0,
         topics: Vec::new(),
         next_cursor: None,
         omitted_topics: 0,
@@ -705,11 +730,17 @@ async fn read_state(tx: &mut Tx<'_>, cursor: Option<i64>, now: i64) -> DbResult<
     if source_changed {
         return Ok(state);
     }
+    state.unavailable_rows = sqlx::query_scalar("SELECT count(*) FROM ember_topic_source_gaps")
+        .fetch_one(&mut **tx)
+        .await?;
     if !paused {
         let (Some(live), Some(member)) = (live, member) else {
             return Ok(state);
         };
         state.coverage = coverage(tx, &live, &member, &head, now, settings.route_available).await?;
+        if state.coverage == Coverage::CaughtUp && state.unavailable_rows > 0 {
+            state.coverage = Coverage::SourceUnavailable;
+        }
     }
     recap_page(tx, cursor, &mut state).await?;
     Ok(state)
@@ -763,33 +794,34 @@ async fn coverage(
     )
 }
 
-macro_rules! after_cursor {
-    ($prefix:literal $(, $suffix:literal)?) => {
-        concat!($prefix, " FROM ember_topic_visible h WHERE
-            (?1 IS NULL OR ?1 = 0 OR
-             (h.posture, -h.ordinal, -h.sequence, -h.part, -h.byte_start, -h.topic_id) > (
-                SELECT old.posture, -old.ordinal, -old.sequence, -old.part, -old.byte_start, -old.topic_id
-                FROM ember_topic_heads old WHERE old.topic_id = ?1))", $($suffix)?)
-    };
-}
-
 async fn recap_page(tx: &mut Tx<'_>, cursor: Option<i64>, state: &mut State) -> DbResult<()> {
-    let total: i64 = sqlx::query_scalar(after_cursor!("SELECT count(*)"))
-        .bind(cursor)
-        .fetch_one(&mut **tx)
-        .await?;
-    let rows = sqlx::query(after_cursor!("SELECT *",
-        " AND (?1 IS NOT NULL OR h.posture < 3)
-          ORDER BY h.posture, h.ordinal DESC, h.sequence DESC, h.part DESC, h.byte_start DESC, h.topic_id DESC LIMIT ?2"))
-        .bind(cursor)
+    let total: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM ember_topic_visible WHERE topic_id > COALESCE(?1, 0)",
+    )
+    .bind(cursor)
+    .fetch_one(&mut **tx)
+    .await?;
+    let rows = if let Some(after) = cursor {
+        sqlx::query(
+            "SELECT * FROM ember_topic_visible WHERE topic_id > ?1 ORDER BY topic_id LIMIT ?2",
+        )
+        .bind(after)
         .bind(PAGE_SIZE)
         .fetch_all(&mut **tx)
-        .await?;
+        .await?
+    } else {
+        sqlx::query("SELECT * FROM ember_topic_visible WHERE posture < 3
+            ORDER BY posture, ordinal DESC, sequence DESC, part DESC, byte_start DESC, topic_id DESC LIMIT ?1")
+            .bind(PAGE_SIZE).fetch_all(&mut **tx).await?
+    };
     for row in rows {
         let id = row.try_get("topic_id")?;
         let correction: Option<String> = row.try_get("correction")?;
         let claims = sqlx::query(
-            "SELECT c.* FROM ember_topic_claims c JOIN ember_topic_members m USING (transcript_id)
+            "SELECT c.*, coalesce((SELECT f.correction FROM ember_topic_feedback_matches f
+                    WHERE f.claim_id = c.id AND f.correction IS NOT NULL ORDER BY f.id DESC LIMIT 1), c.text) AS shown_text,
+                    EXISTS (SELECT 1 FROM ember_topic_feedback_matches f WHERE f.claim_id = c.id AND f.correction IS NOT NULL) AS corrected
+             FROM ember_topic_claims c JOIN ember_topic_members m USING (transcript_id)
              WHERE c.topic_id = ?1
              ORDER BY (c.id = ?2) DESC, m.ordinal DESC, c.sequence DESC, c.part DESC, c.byte_start DESC, c.id DESC LIMIT ?3",
         )
@@ -799,7 +831,7 @@ async fn recap_page(tx: &mut Tx<'_>, cursor: Option<i64>, state: &mut State) -> 
         .fetch_all(&mut **tx)
         .await?
         .iter()
-        .map(|c| Ok(CardClaim { kind: kind_from_number(c.try_get("kind")?)?, text: c.try_get("text")?, source: anchor(c)? }))
+        .map(|c| Ok(CardClaim { kind: kind_from_number(c.try_get("kind")?)?, text: c.try_get("shown_text")?, source: anchor(c)?, corrected: c.try_get("corrected")? }))
         .collect::<DbResult<Vec<_>>>()?;
         let corrected = correction.is_some();
         state.topics.push(Card {
@@ -819,7 +851,8 @@ async fn recap_page(tx: &mut Tx<'_>, cursor: Option<i64>, state: &mut State) -> 
     }
     state.omitted_topics = total - as_i64(state.topics.len())?;
     if state.omitted_topics > 0 {
-        state.next_cursor = Some(state.topics.last().map_or(0, |c| c.id));
+        state.next_cursor =
+            Some(cursor.map_or(0, |after| state.topics.last().map_or(after, |c| c.id)));
     }
     Ok(())
 }
@@ -1354,6 +1387,84 @@ mod tests {
         assert_ne!(corrected.id, card.id);
         assert_eq!(corrected.where_left, correction);
         assert_eq!(corrected.claims[0].source.start, 5);
+    }
+
+    #[tokio::test]
+    async fn earlier_correction_does_not_replace_newer_prose_and_paging_survives_reranking() {
+        let (db, transcript) = fixture().await;
+        db.ember_topic_set_mode(Mode::On).await.unwrap();
+        for seq in 1..=7 {
+            apply_fixture(
+                &db,
+                &[change(
+                    &transcript,
+                    seq,
+                    0,
+                    Posture::Active,
+                    ClaimKind::Request,
+                )],
+            )
+            .await;
+        }
+        let first = db.ember_topic_state(None, 0).await.unwrap();
+        assert_eq!(first.topics.len(), 5);
+        let selected = first.topics.last().unwrap();
+        assert!(db
+            .ember_topic_feedback(FeedbackRequest {
+                topic_id: selected.id,
+                revision: selected.revision,
+                feedback: Feedback::Correct {
+                    text: "I already spoke to them; I promised a harder assignment.".into()
+                },
+            })
+            .await
+            .unwrap());
+        let current = db.ember_topic_state(None, 0).await.unwrap();
+        assert!(
+            current
+                .topics
+                .iter()
+                .find(|t| t.id == selected.id)
+                .unwrap()
+                .corrected
+        );
+        let moved = Change {
+            topic_id: Some(selected.id),
+            ..change(&transcript, 8, 0, Posture::Waiting, ClaimKind::Decision)
+        };
+        apply_fixture(&db, &[moved]).await;
+        let page = db.ember_topic_state(first.next_cursor, 0).await.unwrap();
+        assert_eq!(
+            page.topics.iter().map(|t| t.id).collect::<Vec<_>>(),
+            vec![1, 2, 3, 4, 5]
+        );
+        let updated = page.topics.iter().find(|t| t.id == selected.id).unwrap();
+        assert_eq!(updated.where_left, "Context 8:0");
+        assert!(!updated.corrected);
+        assert!(updated
+            .claims
+            .iter()
+            .any(|c| c.corrected && c.text.contains("harder assignment")));
+    }
+
+    #[tokio::test]
+    async fn any_unobserved_usage_prevents_showing_a_complete_token_total() {
+        let (db, _) = fixture().await;
+        sqlx::query("INSERT INTO ember_topic_attempts(reserved_at,input_bytes,input_tokens,output_tokens) VALUES (0,100,0,0)")
+            .execute(db.pool()).await.unwrap();
+        assert_eq!(
+            db.ember_topic_state(None, 1)
+                .await
+                .unwrap()
+                .input_tokens_today,
+            Some(0)
+        );
+        sqlx::query("INSERT INTO ember_topic_attempts(reserved_at,input_bytes,input_tokens,output_tokens) VALUES (1,100,NULL,0)")
+            .execute(db.pool()).await.unwrap();
+        let usage = db.ember_topic_state(None, 2).await.unwrap();
+        assert_eq!(usage.input_tokens_today, None);
+        assert_eq!(usage.output_tokens_today, Some(0));
+        assert_eq!(usage.attempts_today, 2);
     }
 
     #[tokio::test]

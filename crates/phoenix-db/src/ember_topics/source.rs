@@ -1,5 +1,5 @@
 use phoenix_core::domain::db_schema::InputOrigin;
-use sqlx::{Sqlite, Transaction};
+use sqlx::{Row, Sqlite, Transaction};
 
 use super::{SourceFact, SourceFragment, SourceKind};
 use crate::coordinator_scanner::source::{
@@ -175,6 +175,7 @@ pub(super) struct Capture {
     pub fragments: Vec<SourceFragment>,
     pub fingerprint: String,
     pub raw_rows: usize,
+    pub gaps: Vec<i64>,
     pub blocked: bool,
 }
 
@@ -184,18 +185,29 @@ pub(super) async fn capture(
     start: &ScanPosition,
     tail: i64,
 ) -> DbResult<Capture> {
+    capture_pages(tx, member, start, tail, SOURCE_PAGES).await
+}
+
+pub(super) async fn capture_pages(
+    tx: &mut Transaction<'_, Sqlite>,
+    member: &Member,
+    start: &ScanPosition,
+    tail: i64,
+    pages: usize,
+) -> DbResult<Capture> {
     let mut batch = CaptureBuilder {
         remaining: SOURCE_BYTES - 2,
         end: start.clone(),
         fragments: Vec::new(),
         rows: Vec::new(),
+        gaps: Vec::new(),
     };
     let through = ScanPosition::Boundary { sequence_id: tail };
     if seq(start) > tail || tail > member.tail {
         return batch.finish(member, start, tail, 0, true);
     }
     let mut raw_rows = 0;
-    'pages: for _ in 0..SOURCE_PAGES {
+    'pages: for _ in 0..pages.min(SOURCE_PAGES) {
         if batch.end == through {
             break;
         }
@@ -212,8 +224,13 @@ pub(super) async fn capture(
         raw_rows += rows.len();
         for row in rows {
             let Ok(message) = project_source(&row) else {
-                tracing::debug!(transcript=%member.id, "Ember recap source row unavailable");
-                break 'pages;
+                let sequence = row.try_get("sequence_id")?;
+                batch.gaps.push(sequence);
+                batch.end = ScanPosition::Boundary {
+                    sequence_id: sequence,
+                };
+                tracing::debug!(transcript=%member.id, sequence, "Ember recap source row unavailable");
+                continue;
             };
             let projected = project_parts(tx, &member.id, message).await?;
             if let Advance::Yield = batch.advance(member, start, projected)? {
@@ -334,6 +351,7 @@ struct CaptureBuilder {
     end: ScanPosition,
     fragments: Vec<SourceFragment>,
     rows: Vec<(String, i64, InputOrigin)>,
+    gaps: Vec<i64>,
 }
 
 enum Advance {
@@ -409,7 +427,7 @@ impl CaptureBuilder {
                         while !text.is_char_boundary(end) {
                             end -= 1;
                         }
-                        text[..end].to_owned()
+                        text.get(..end).unwrap_or_default().to_owned()
                     }),
                     text: String::new(),
                 };
@@ -467,6 +485,7 @@ impl CaptureBuilder {
             &self.end,
             tail,
             &self.rows,
+            &self.gaps,
             &self.fragments,
             blocked,
         ))?);
@@ -475,6 +494,7 @@ impl CaptureBuilder {
             fragments: self.fragments,
             fingerprint,
             raw_rows,
+            gaps: self.gaps,
             blocked,
         })
     }
@@ -497,10 +517,10 @@ fn fit_fragment(
         while !text.is_char_boundary(stop) {
             stop -= 1;
         }
-        fragment.text = text
+        let chunk = text
             .get(fragment.start..stop)
-            .ok_or_else(|| DbError::Serialization("invalid recap source byte span".into()))?
-            .to_owned();
+            .ok_or_else(|| DbError::Serialization("invalid recap source byte span".into()))?;
+        chunk.clone_into(&mut fragment.text);
         let size = encoded(&fragment)?.len();
         if size <= budget {
             // Search raw byte offsets; round down only for measuring a valid span.
@@ -526,10 +546,10 @@ fn fit_fragment(
         stop,
         &fragment.digest,
     ))?);
-    fragment.text = text
+    let chunk = text
         .get(fragment.start..stop)
-        .ok_or_else(|| DbError::Serialization("invalid recap source byte span".into()))?
-        .to_owned();
+        .ok_or_else(|| DbError::Serialization("invalid recap source byte span".into()))?;
+    chunk.clone_into(&mut fragment.text);
     Ok(Some((fragment, bytes)))
 }
 
@@ -765,7 +785,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_typing_precedes_inference_and_unreadable_prose_stops_coverage() {
+    async fn source_typing_precedes_inference_and_unreadable_rows_leave_exact_gaps() {
         use phoenix_core::domain::db_schema::coordinator_question_reply_message_id;
         let (db, product, head) = setup().await;
         let mut meta = UserContent::new("not human intent");
@@ -834,17 +854,13 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(page.fragments.len(), 3);
+        assert_eq!(page.fragments.len(), 4);
         assert!(matches!(page.fragments[0].kind, SourceKind::User));
         assert!(matches!(page.fragments[1].kind, SourceKind::Report));
         assert!(page.fragments[1].fact.is_none());
         assert!(matches!(page.fragments[2].kind, SourceKind::Assistant));
-        assert_eq!(seq(&page.end), 5);
-        let blocked = capture(&mut tx, &member, &page.end, member.tail)
-            .await
-            .unwrap();
-        assert!(blocked.blocked);
-        assert_eq!(blocked.end, page.end);
-        assert!(blocked.fragments.is_empty());
+        assert_eq!(page.gaps, vec![6]);
+        assert_eq!(seq(&page.end), 7);
+        assert_eq!(page.fragments[3].message_id, "pending");
     }
 }

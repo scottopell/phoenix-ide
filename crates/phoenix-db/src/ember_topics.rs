@@ -53,6 +53,7 @@ pub struct State {
     pub input_tokens_today: Option<i64>,
     pub output_tokens_today: Option<i64>,
     pub unmatched_feedback: i64,
+    pub unavailable_rows: i64,
     pub topics: Vec<Card>,
     pub next_cursor: Option<i64>,
     pub omitted_topics: i64,
@@ -75,6 +76,7 @@ pub struct CardClaim {
     pub kind: ClaimKind,
     pub text: String,
     pub source: Anchor,
+    pub corrected: bool,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]

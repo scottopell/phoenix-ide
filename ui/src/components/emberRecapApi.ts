@@ -12,6 +12,7 @@ const card = v.object({
   claims: v.array(v.object({
     kind: v.string(),
     text: v.string(),
+    corrected: v.boolean(),
     source: v.object({
       transcript_id: v.string(),
       message_id: v.string(),
@@ -32,6 +33,7 @@ const recap = v.object({
   input_tokens_today: v.nullable(count),
   output_tokens_today: v.nullable(count),
   unmatched_feedback: count,
+  unavailable_rows: count,
   topics: v.array(card),
   next_cursor: v.nullable(count),
   omitted_topics: count,

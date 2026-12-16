@@ -31,6 +31,13 @@ async fn user(db: &Database, transcript: &str, id: &str, sequence: i64, text: &s
     .unwrap();
 }
 
+async fn tools(db: &Database, ember: &str, first: i64, last: i64) {
+    sqlx::query("WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i+1 FROM n WHERE i<?3)
+        INSERT INTO messages(message_id, conversation_id, sequence_id, message_type, content, created_at)
+        SELECT 'tool-'||i, ?1, 3*i, 'tool', 'not prose', '2025-01-01T00:00:00Z' FROM n ORDER BY i")
+        .bind(ember).bind(first).bind(last).execute(db.pool()).await.unwrap();
+}
+
 fn topic(title: &str, fragment: &SourceFragment, quote: &str) -> Value {
     json!({"title":title,"candidate_id":null,"claims":[{
         "kind":"lead","posture":"revisit","where_left":quote,
@@ -40,6 +47,7 @@ fn topic(title: &str, fragment: &SourceFragment, quote: &str) -> Value {
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn unattended_burst_reaches_three_independent_leads_within_budget() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("recap.sqlite");
@@ -74,20 +82,21 @@ async fn unattended_burst_reaches_three_independent_leads_within_budget() {
     )
     .await;
     db.ember_topic_set_mode(Mode::On).await.unwrap();
-    sqlx::query("WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<1500)
-        INSERT INTO messages(message_id, conversation_id, sequence_id, message_type, content, created_at)
-        SELECT 'tool-'||i, ?1, 3*i, 'tool', 'not prose', '2025-01-01T00:00:00Z' FROM n")
-        .bind(&ember).execute(db.pool()).await.unwrap();
+    let mut first = 1;
     for i in 0..12 {
+        let last = 800 + 52 * i;
+        tools(&db, &ember, first, last).await;
         user(
             &db,
             &ember,
             &format!("source-{i}"),
-            3 * (800 + 52 * i) + 1,
+            3 * last + 1,
             &format!("Useful refinement {i}: defer consideration unless the measurements change."),
         )
         .await;
+        first = last + 1;
     }
+    tools(&db, &ember, first, 1500).await;
     let long = format!(
         "All three of these suggested questions were useful. {} {} {} {} {}",
         LEADS[0].1,
@@ -186,7 +195,10 @@ async fn unattended_burst_reaches_three_independent_leads_within_budget() {
         assert_eq!(claim.kind, ClaimKind::Lead);
         assert_eq!(claim.source.transcript_id, ember);
         assert_eq!(claim.source.message_id, "long-endorsement");
-        assert_eq!(&long[claim.source.start..claim.source.end], claim.text);
+        assert_eq!(
+            long.get(claim.source.start..claim.source.end).unwrap(),
+            claim.text
+        );
         assert!(distinct_spans.insert(claim.source.start));
     }
     for _ in 0..3 {
@@ -202,12 +214,12 @@ async fn unattended_burst_reaches_three_independent_leads_within_budget() {
             .attempts_today,
         recap.attempts_today
     );
-    for table in ["coordinator_scan_attempts", "coordinator_tracking_items"] {
-        let count: i64 = sqlx::query_scalar(&format!("SELECT count(*) FROM {table}"))
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(count, 0, "shadow touched {table}");
+    for sql in [
+        "SELECT count(*) FROM coordinator_scan_attempts",
+        "SELECT count(*) FROM coordinator_tracking_items",
+    ] {
+        let count: i64 = sqlx::query_scalar(sql).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(count, 0, "shadow touched baseline: {sql}");
     }
     let baseline = db
         .prepare_coordinator_scan(
@@ -261,5 +273,115 @@ async fn recap_and_feedback_are_hidden_from_both_generic_query_audiences() {
             audience
         )
         .is_ok());
+    }
+}
+
+#[tokio::test]
+async fn unreadable_row_is_a_gap_not_a_barrier_to_the_successor() {
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = db
+        .get_or_create_coordinator(None, LlmLanguage::default())
+        .await
+        .unwrap()
+        .id;
+    db.ember_topic_set_mode(Mode::On).await.unwrap();
+    user(&db, &ember, "source-gap", 1, "Unreadable fixture").await;
+    sqlx::query("UPDATE messages SET content='{' WHERE message_id='source-gap'")
+        .execute(db.pool())
+        .await
+        .unwrap();
+    db.update_conversation_state(
+        &ember,
+        &crate::ConvState::ContextExhausted {
+            summary: "Synthetic handoff".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let crate::ContinueOutcome::Created(next) = db.continue_conversation(&ember).await.unwrap()
+    else {
+        panic!("expected Ember successor")
+    };
+    user(
+        &db,
+        &next.id,
+        "successor-lead",
+        10,
+        "Would a new source help?",
+    )
+    .await;
+    let mut batch = None;
+    for t in 0..6 {
+        if let Step::Ready(prepared) = db.ember_topic_prepare(t, true).await.unwrap() {
+            batch = Some(prepared);
+            break;
+        }
+    }
+    let batch = batch.expect("successor was blocked by unreadable predecessor");
+    assert!(batch
+        .batch
+        .fragments
+        .iter()
+        .any(|f| f.message_id == "successor-lead"));
+    let proposal = batch
+        .batch
+        .fragments
+        .iter()
+        .find(|f| f.message_id == "successor-lead")
+        .map(|f| topic("New source", f, &f.text))
+        .unwrap();
+    let attempt = db
+        .ember_topic_reserve(*batch, 100, 10)
+        .await
+        .unwrap()
+        .unwrap();
+    db.ember_topic_finish(
+        attempt,
+        Ok(serde_json::from_value(json!({"topics":[proposal]})).unwrap()),
+        ScanMetrics {
+            elapsed_ms: 1,
+            usage: None,
+        },
+        11,
+    )
+    .await
+    .unwrap();
+    let recap = db.ember_topic_state(None, 12).await.unwrap();
+    assert_eq!(recap.unavailable_rows, 1);
+    assert_eq!(recap.coverage, Coverage::SourceUnavailable);
+    assert_eq!(recap.topics[0].claims[0].source.transcript_id, next.id);
+}
+
+#[tokio::test]
+async fn tool_only_seed_advances_when_live_inference_has_no_route_or_spend() {
+    for route in [false, true] {
+        let db = Database::open_in_memory().await.unwrap();
+        let ember = db
+            .get_or_create_coordinator(None, LlmLanguage::default())
+            .await
+            .unwrap()
+            .id;
+        tools(&db, &ember, 1, 12).await;
+        db.ember_topic_set_mode(Mode::On).await.unwrap();
+        user(&db, &ember, "live-pending", 40, "Could we revisit this?").await;
+        if route {
+            sqlx::query(
+                "INSERT INTO ember_topic_attempts(reserved_at,input_bytes)
+                VALUES (0,100),(0,100),(0,100),(0,100),(0,100),(0,100),(0,100),(0,100)",
+            )
+            .execute(db.pool())
+            .await
+            .unwrap();
+        }
+        assert!(matches!(
+            db.ember_topic_prepare(1, route).await.unwrap(),
+            Step::Progress
+        ));
+        let mut tx = db.pool().begin().await.unwrap();
+        assert!(seed_checkpoints(&mut tx).await.unwrap().is_empty());
+        assert_eq!(
+            seq(&live_checkpoint(&mut tx).await.unwrap().unwrap().position),
+            36
+        );
     }
 }

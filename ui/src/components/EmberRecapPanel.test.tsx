@@ -17,7 +17,7 @@ const topic = (id: number, overrides: Partial<RecapCard> = {}): RecapCard => ({
 function reply(overrides: Partial<Recap> = {}) {
   const data: Recap = {
     mode: 'on', provider: 'Codex', coverage: 'caught_up', attempts_today: 2, input_bytes_today: 612,
-    input_tokens_today: null, output_tokens_today: 0, unmatched_feedback: 0,
+    input_tokens_today: null, output_tokens_today: 0, unmatched_feedback: 0, unavailable_rows: 0,
     topics: [], next_cursor: null, omitted_topics: 0, ...overrides,
   };
   return Response.json(data);
@@ -122,8 +122,8 @@ describe('Ember recap', () => {
   it('routes claims to an exact transcript and message and keeps the existing Ember return link', async () => {
     const source = { transcript_id: 'old%2Fember/雪', message_id: 'message:reply/5', part: 0, start: 17, end: 53, digest: 'sha256' };
     fetchRecap.mockResolvedValueOnce(reply({ topics: [topic(1, { claims: [
-      { kind: 'attributed_fact', text: 'Mina said she’d confirm the room.', source },
-      { kind: 'request', text: 'Invalid source ID', source: { ...source, transcript_id: '' } },
+      { kind: 'attributed_fact', corrected: false, text: 'Mina said she’d confirm the room.', source },
+      { kind: 'request', corrected: false, text: 'Invalid source ID', source: { ...source, transcript_id: '' } },
     ] })] }));
     mount();
     toggle();

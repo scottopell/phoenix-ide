@@ -35,16 +35,16 @@ function TopicCard({ card, disabled, onFeedback }: { card: RecapCard; disabled: 
   return (
     <article className="ember-recap__card" aria-label={card.title}>
       <div className="ember-recap__row">
-        <h3>{card.title}</h3><span>{POSTURE[card.posture]}</span>
+        <h3>{card.title}</h3><span>{card.corrected ? 'Corrected' : POSTURE[card.posture]}</span>
       </div>
       <p><strong>{card.corrected ? 'Your correction:' : 'Where we left off:'}</strong>{' '}{card.where_left}</p>
       {card.why_now && <p><strong>Why now:</strong> {card.why_now}</p>}
       {card.claims.length > 0 && <ul className="ember-recap__claims" aria-label="Evidence">
-        {card.claims.map(({ kind, text, source }, index) => {
+        {card.claims.map(({ kind, text, source, corrected }, index) => {
           const href = transcriptReferenceHref(`@transcript:${source.transcript_id}#message-${source.message_id}`);
           const label = kind.replaceAll('_', ' ');
           return <li key={JSON.stringify([source.transcript_id, source.message_id, source.part, source.start, source.end, source.digest, kind, index])}>
-            <span>{label}: {text}</span>{' '}
+            <span>{corrected ? 'Your correction' : label}: {text}</span>{' '}
             {href ? <Link to={href} state={coordinatorConversationLinkState(origin, href)} aria-label={`Open source ${index + 1}: ${label}`}>Source {index + 1} →</Link> : <span>Source unavailable</span>}
           </li>;
         })}
@@ -93,7 +93,10 @@ function RecapContent({ onWriting }: { onWriting: (writing: boolean) => void }) 
     setPending('more');
     setError(null);
     try {
-      const next = await readEmberRecap(signal, cursor);
+      let next = await readEmberRecap(signal, cursor);
+      if (!signal.aborted && next.next_cursor !== null && next.topics.every(topic => recap.topics.some(shown => shown.id === topic.id))) {
+        next = await readEmberRecap(signal, next.next_cursor);
+      }
       if (!signal.aborted) {
         const topics = new Map((next.mode === 'off' ? [] : [...recap.topics, ...next.topics]).map(topic => [topic.id, topic]));
         setRecap({ ...next, topics: Array.from(topics.values()) });
@@ -144,6 +147,7 @@ function RecapContent({ onWriting }: { onWriting: (writing: boolean) => void }) 
       {!recap && !error && <p role="status">{pending === 'write' ? 'Loading the updated recap…' : 'Loading saved recap…'}</p>}
       {recap && <>
         <p role="status"><strong>{MODE[recap.mode]}.</strong> {COVERAGE[recap.coverage]}</p>
+        {recap.unavailable_rows > 0 && <p>{format.format(recap.unavailable_rows)} unreadable transcript rows were skipped. Later readable messages can still be indexed.</p>}
         <p>Provider: {recap.provider ?? 'No eligible route'}. Usage today (UTC): {format.format(recap.attempts_today)} attempts · {format.format(recap.input_bytes_today)} input bytes · observed tokens: {observedTokens(recap.input_tokens_today)} input / {observedTokens(recap.output_tokens_today)} output.</p>
         <div className="ember-recap__actions">
           {recap.mode !== 'on' && <button type="button" disabled={pending !== null} onClick={() => void update({ kind: 'mode', mode: 'on' })}>{recap.mode === 'off' ? 'Enable recap' : 'Resume'}</button>}

@@ -32,6 +32,12 @@ CREATE TABLE ember_topic_checkpoints (
                AND byte_offset IS NOT NULL AND byte_offset >= 0 AND digest IS NOT NULL))
 ) STRICT;
 
+CREATE TABLE ember_topic_source_gaps (
+    transcript_id TEXT NOT NULL REFERENCES ember_topic_members(transcript_id) ON DELETE CASCADE,
+    sequence INTEGER NOT NULL,
+    PRIMARY KEY (transcript_id, sequence)
+) STRICT;
+
 CREATE TABLE ember_topic_cards (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision > 0)
@@ -76,7 +82,7 @@ CREATE INDEX ember_topic_feedback_by_anchor
     ON ember_topic_feedback(owner_id, transcript_id, message_id, part, byte_start, byte_end, digest, kind);
 
 CREATE VIEW ember_topic_feedback_matches AS
-    SELECT f.id, c.topic_id, f.correction
+    SELECT f.id, c.id AS claim_id, c.topic_id, f.correction
     FROM ember_topic_feedback AS f
     JOIN ember_topic_settings AS s ON s.owner_id = f.owner_id
     JOIN ember_topic_claims AS c
@@ -118,7 +124,7 @@ CREATE VIEW ember_topic_visible AS
     FROM ember_topic_heads AS h
     JOIN ember_topic_cards AS t ON t.id = h.topic_id
     LEFT JOIN ember_topic_feedback_matches AS f ON f.id = (
-        SELECT max(m.id) FROM ember_topic_feedback_matches AS m WHERE m.topic_id = h.topic_id
+        SELECT max(m.id) FROM ember_topic_feedback_matches AS m WHERE m.claim_id = h.claim_id
     )
     WHERE (f.id IS NULL OR f.correction IS NOT NULL)
       AND NOT EXISTS (
@@ -127,5 +133,4 @@ CREATE VIEW ember_topic_visible AS
         JOIN ember_topic_settings AS s ON s.owner_id = d.owner_id
         WHERE c.topic_id = h.topic_id AND d.correction IS NULL
           AND c.byte_start < d.byte_end AND d.byte_start < c.byte_end
-          AND (f.id IS NULL OR f.id < d.id)
       );
