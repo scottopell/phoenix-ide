@@ -470,6 +470,8 @@ def _write_nextest_profile_config(profile: CheckWorkProfile) -> Path:
         'experimental = ["wrapper-scripts"]\n\n'
         '[scripts.wrapper.phoenix-cpu]\n'
         f'command = {command}\n\n'
+        '[profile.phoenix-cpu]\n'
+        'fail-fast = false\n\n'
         '[[profile.phoenix-cpu.scripts]]\n'
         'filter = "all()"\n'
         'run-wrapper = "phoenix-cpu"\n'
