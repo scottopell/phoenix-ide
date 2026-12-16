@@ -141,6 +141,7 @@ pub(crate) fn create_router_with_inventory(
         // Static assets (embedded or filesystem fallback)
         .merge(crate::api::product_conversations::automatic_continuation_routes())
         .merge(super::goal_commands::routes())
+        .merge(super::ember_recap::routes())
         .merge(exact_reads::routes())
         .route("/assets/{*path}", get(serve_static))
         // Preview: serves files from absolute paths so relative references work

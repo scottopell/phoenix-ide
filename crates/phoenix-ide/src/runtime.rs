@@ -860,6 +860,7 @@ pub struct RuntimeManager {
     direct_turn_kick_tx: tokio::sync::watch::Sender<u64>,
     direct_turn_kick_rx: RwLock<Option<tokio::sync::watch::Receiver<u64>>>,
     coordinator_scanner: crate::coordinator_scanner::ScannerWake,
+    ember_topics: crate::coordinator_scanner::ScannerWake,
     fatal_local_authority_fence: Arc<FatalLocalAuthorityFence>,
 }
 
@@ -1528,6 +1529,7 @@ pub struct SseBroadcaster {
     persisted_message_reservation: Arc<Semaphore>,
     fatal_local_authority_fence: Option<Arc<FatalLocalAuthorityFence>>,
     scanner_kick: Option<Arc<Notify>>,
+    ember_topic_hint: Option<Arc<Notify>>,
 }
 
 impl SseBroadcaster {
@@ -1552,6 +1554,7 @@ impl SseBroadcaster {
             persisted_message_reservation: Arc::new(Semaphore::new(1)),
             fatal_local_authority_fence: None,
             scanner_kick: None,
+            ember_topic_hint: None,
         }
     }
 
@@ -1570,6 +1573,11 @@ impl SseBroadcaster {
 
     fn with_scanner_kick(mut self, notify: Arc<Notify>) -> Self {
         self.scanner_kick = Some(notify);
+        self
+    }
+
+    fn with_ember_topic_hint(mut self, notify: Arc<Notify>) -> Self {
+        self.ember_topic_hint = Some(notify);
         self
     }
 
@@ -1671,6 +1679,9 @@ impl SseBroadcaster {
             )
         {
             if let Some(notify) = &self.scanner_kick {
+                notify.notify_one();
+            }
+            if let Some(notify) = &self.ember_topic_hint {
                 notify.notify_one();
             }
         }
@@ -2924,6 +2935,7 @@ impl RuntimeManager {
             direct_turn_kick_tx,
             direct_turn_kick_rx: RwLock::new(Some(direct_turn_kick_rx)),
             coordinator_scanner: crate::coordinator_scanner::ScannerWake::default(),
+            ember_topics: crate::coordinator_scanner::ScannerWake::default(),
             fatal_local_authority_fence,
         }
     }
@@ -4739,6 +4751,14 @@ impl RuntimeManager {
 
     pub(crate) fn start_coordinator_scanner(self: &Arc<Self>) {
         crate::coordinator_scanner::start(self.clone(), &self.coordinator_scanner);
+    }
+
+    pub(crate) fn start_ember_topics(self: &Arc<Self>) {
+        crate::ember_topics::start(self.clone(), &self.ember_topics);
+    }
+
+    pub(crate) fn reconcile_ember_topics(&self) {
+        self.ember_topics.notifier().notify_one();
     }
 
     pub async fn start_direct_turn_worker(
@@ -8470,10 +8490,13 @@ impl RuntimeManager {
         let mut candidate = SseBroadcaster::new(SSE_BROADCAST_CAPACITY, initial_last_seq)
             .with_fatal_local_authority_fence(Arc::clone(&self.fatal_local_authority_fence));
         let scanner_wake = match self.db.get_conversation(conversation_id).await {
-            Ok(conversation) => matches!(
-                coordinator_identity_for_runtime(&self.db, &conversation).await,
-                Ok(Some(CoordinatorIdentity::Ember) | None)
-            ),
+            Ok(conversation) => {
+                let identity = coordinator_identity_for_runtime(&self.db, &conversation).await;
+                if matches!(&identity, Ok(Some(CoordinatorIdentity::Ember))) {
+                    candidate = candidate.with_ember_topic_hint(self.ember_topics.notifier());
+                }
+                matches!(identity, Ok(Some(CoordinatorIdentity::Ember) | None))
+            }
             // Ordinary creation can reserve its broadcaster before inserting the row.
             Err(crate::db::DbError::ConversationNotFound(_)) => true,
             Err(_) => false,

@@ -28,6 +28,7 @@ pub mod coordinator_scanner;
 pub mod coordinator_tracking;
 mod coordinator_watches;
 mod coordinator_work_scope;
+pub mod ember_topics;
 mod federation_conversation_authority;
 pub mod named_coordinators;
 pub use federation_conversation_authority::FederationConversationAuthority;

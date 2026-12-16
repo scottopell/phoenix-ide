@@ -1090,6 +1090,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "named_coordinators",
         sql: include_str!("migrations/named_coordinators.sql"),
     },
+    Migration {
+        version: 208,
+        name: "ember_topic_shadow_recap",
+        sql: include_str!("ember_topics/schema.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17583,6 +17588,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (208, "ember_topic_shadow_recap"),
         (207, "named_coordinators"),
         (206, "product_creation_workspace"),
         (205, "task_proposal_decisions"),
