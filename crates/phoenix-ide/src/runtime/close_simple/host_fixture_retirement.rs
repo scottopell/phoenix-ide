@@ -300,6 +300,13 @@ fn record(
     fixture.dir.sync_all()
 }
 
+#[derive(Debug)]
+pub(super) struct RetirementFailure {
+    pub error: io::Error,
+    /// The durable intent record may have been partially written or an effect may have begun.
+    pub effect_possible: bool,
+}
+
 /// The returned inventory tuple is minted *after* both removals, while the
 /// same plan still owns the mutation guard. Does not authorize DB finalization.
 #[allow(clippy::too_many_lines)]
@@ -307,6 +314,21 @@ pub(super) fn retire_fresh(
     plan: &ValidatedManagedPlan,
     temp: &Path,
     processes: &dyn OwnedProcesses,
+) -> Result<ManagedRootRetirementReceipt, RetirementFailure> {
+    let mut effect_possible = false;
+    let result = retire_fresh_inner(plan, temp, processes, &mut effect_possible);
+    result.map_err(|error| RetirementFailure {
+        error,
+        effect_possible,
+    })
+}
+
+#[allow(clippy::too_many_lines)]
+fn retire_fresh_inner(
+    plan: &ValidatedManagedPlan,
+    temp: &Path,
+    processes: &dyn OwnedProcesses,
+    effect_possible: &mut bool,
 ) -> io::Result<ManagedRootRetirementReceipt> {
     let fixture = Fixture::bind(temp)?;
     let [w]: [_; 1] = plan
@@ -367,6 +389,8 @@ pub(super) fn retire_fresh(
     let gitfile = exact_file(&root, ".git", gitdir_line.as_bytes())?;
     check_admin(&registration, &w)?;
     absent(&checkout.parent, guard)?;
+    // Creation can leave a partial record, so any failure from this point is unknown.
+    *effect_possible = true;
     record(&fixture, &w, &checkout, &admin)?;
     let from = CString::new(checkout.leaf.as_bytes())?;
     let to = CString::new(guard.as_bytes())?;

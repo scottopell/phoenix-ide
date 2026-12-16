@@ -1225,11 +1225,9 @@ mod fresh_effect {
             case.temp.path(),
             &IdleFixture::default(),
         );
-        assert!(result
-            .err()
-            .unwrap()
-            .to_string()
-            .contains("fixture tree too deep"));
+        let failure = result.err().unwrap();
+        assert!(failure.effect_possible);
+        assert!(failure.error.to_string().contains("fixture tree too deep"));
         assert!(case.guard.is_dir());
         assert!(!case.checkout.exists());
         assert_eq!(
@@ -1249,10 +1247,15 @@ mod fresh_effect {
         let case = Case::new(1);
         let plan = case.plan().unwrap();
         std::os::unix::fs::symlink("missing", &case.guard).unwrap();
-        assert!(
-            fixture_retirement::retire_fresh(&plan, case.temp.path(), &IdleFixture::default())
-                .is_err()
-        );
+        let failure = match fixture_retirement::retire_fresh(
+            &plan,
+            case.temp.path(),
+            &IdleFixture::default(),
+        ) {
+            Err(failure) => failure,
+            Ok(_) => panic!("occupied guard must refuse before the effect"),
+        };
+        assert!(!failure.effect_possible);
         assert_eq!(case.guard.read_link().unwrap(), Path::new("missing"));
         std::fs::remove_file(&case.guard).unwrap();
         drop(plan);

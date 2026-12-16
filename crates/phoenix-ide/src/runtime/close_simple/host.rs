@@ -217,16 +217,29 @@ impl RuntimeManager {
                 let temp = temp.clone();
                 let core_processes = Arc::clone(&processes);
                 let (plan, receipt) = tokio::task::spawn_blocking(move || {
-                    let plan = ValidatedManagedPlan::acquire(managed_targets)
-                        .map_err(|e| format!("{e:?}"))?;
+                    let plan = ValidatedManagedPlan::acquire(managed_targets).map_err(|error| {
+                        fixture_retirement::RetirementFailure {
+                            error: std::io::Error::other(format!("{error:?}")),
+                            effect_possible: false,
+                        }
+                    })?;
                     let receipt =
-                        fixture_retirement::retire_fresh(&plan, &temp, core_processes.as_ref())
-                            .map_err(|e| e.to_string())?;
-                    Ok::<_, String>((plan, receipt))
+                        fixture_retirement::retire_fresh(&plan, &temp, core_processes.as_ref())?;
+                    Ok::<_, fixture_retirement::RetirementFailure>((plan, receipt))
                 })
                 .await
-                .map_err(|e| CloseError::Storage(e.to_string()))?
-                .map_err(CloseError::Storage)?;
+                .map_err(|error| CloseError::Storage(error.to_string()))?;
+                let (plan, receipt) = match result {
+                    Ok(result) => result,
+                    Err(failure) => {
+                        if !failure.effect_possible {
+                            processes
+                                .reopen_bash_admission_after_fixture_pre_effect()
+                                .await;
+                        }
+                        return Err(CloseError::Storage(failure.error.to_string()));
+                    }
+                };
                 self.finish_close_fixture(product, &target, &processes, &[receipt])
                     .await?;
                 drop(plan);
@@ -428,7 +441,9 @@ impl RuntimeManager {
                 .browser
                 .is_some_and(|browser| browser.state != BrowserSessionLiveness::TornDown);
             if bash_live || tmux_live || terminal_live || browser_live {
-                processes.reopen_after_blocked().await;
+                if matches!(&finish_mode, CloseFinish::Normal) {
+                    processes.reopen_after_blocked().await;
+                }
                 return Err(CloseError::Storage(format!(
                     "runtime resource remains live in WorkScope {} after Close stop",
                     scope.scope
@@ -945,6 +960,22 @@ impl HostProcesses {
             Ok(())
         } else {
             Err(failures.join("; "))
+        }
+    }
+
+    /// Fixture admission is reopened only for bash generations recorded by this attempt.
+    /// Tmux exposes no attempt-owned fence token here, so that fence remains closed.
+    #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+    async fn reopen_bash_admission_after_fixture_pre_effect(&self) {
+        let stopped =
+            std::mem::take(&mut *self.stopped.lock().expect("Close stop record poisoned"));
+        for (key, generation) in stopped {
+            if let Some(generation) = generation {
+                self.runtime
+                    .bash_handles()
+                    .reopen_spawn_admission(&key, generation)
+                    .await;
+            }
         }
     }
 
