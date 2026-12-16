@@ -1,10 +1,15 @@
 //! Operator configuration for tool-only named Coordinators.
 
 use crate::coordinator_extensions::{PathTrust, TrustError};
+use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_db::{named_coordinators::is_valid_coordinator_name, Database, DbResult};
 use phoenix_llm::ModelRegistry;
 use serde::Deserialize;
-use std::{collections::BTreeMap, path::Path, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    path::Path,
+    sync::Arc,
+};
 
 const FILE: &str = "coordinators.toml";
 const MAX_BYTES: u64 = 64 * 1024;
@@ -91,6 +96,19 @@ impl NamedCoordinators {
 
     pub(crate) fn instructions(&self, name: &str) -> Option<Arc<str>> {
         self.0.get(name).cloned()
+    }
+
+    pub(crate) async fn bound_products(
+        &self,
+        db: &Database,
+    ) -> DbResult<BTreeSet<ProductConversationId>> {
+        let mut bound = BTreeSet::new();
+        for name in self.0.keys() {
+            if let Some(product) = db.coordinator_product_id_by_name(name).await? {
+                bound.insert(product);
+            }
+        }
+        Ok(bound)
     }
 
     pub(crate) async fn provision(&self, db: &Database, models: &ModelRegistry) -> DbResult<()> {

@@ -1847,7 +1847,7 @@ mod tests {
     const NAMED_TEST_OWNER: &str = "named-fixture-owner-password";
 
     async fn named_test_state() -> (AppState, ProductConversationId, String) {
-        use crate::coordinator_extensions::{ExtensionRuntime, ExtensionSnapshot};
+        use crate::coordinator_extensions::ExtensionRuntime;
         let mut state = make_test_state().await;
         let named = crate::named_coordinators::NamedCoordinators::parse(
             "version = 1\n[coordinators.helper]\nenabled = true\ninstructions = \"Synthetic proposals only.\"",
@@ -1879,7 +1879,7 @@ mod tests {
                 state.mcp_manager.clone(),
                 None,
                 &state.runtime_env,
-                ExtensionRuntime::with_named(ExtensionSnapshot::empty(), named),
+                ExtensionRuntime::with_named_instructions_for_test(named),
             ),
         );
         state.password = Some(

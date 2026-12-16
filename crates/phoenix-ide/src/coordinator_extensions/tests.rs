@@ -1242,6 +1242,44 @@ async fn the_native_user_config_mcp_table_never_reaches_the_coordinator() {
     assert!(snapshot.activated_server_configs().is_empty());
 }
 
+#[tokio::test]
+async fn named_coordinator_connection_plan_requires_an_enabled_and_explicit_grant() {
+    use crate::named_coordinators::NamedCoordinators;
+    let fixture = Fixture::new();
+    let db = crate::db::Database::open_in_memory().await.unwrap();
+    let language = crate::llm_language::LlmLanguage::default();
+    let product = db
+        .provision_named_coordinator("helper", "mock", language, "mock")
+        .await
+        .unwrap();
+    let ember = db.get_or_create_coordinator(None, language).await.unwrap();
+    for (identity, enabled, allowlisted, should_connect) in [
+        (product.as_str(), true, false, false),
+        (product.as_str(), false, true, false),
+        (product.as_str(), true, true, true),
+        (ember.product_conversation_id.as_str(), false, false, true),
+        ("unbound-fixture", true, true, false),
+    ] {
+        let config = NamedCoordinators::parse(&format!(
+            "version = 1\n[coordinators.helper]\nenabled = {enabled}\ninstructions = \"Synthetic use only.\""
+        )).unwrap();
+        let tools = ["echo"];
+        fixture.policy_file(
+            &fixture.system,
+            &fixture.server_policy("fixture", &[identity], allowlisted.then_some(&tools)),
+        );
+        let runtime =
+            ExtensionRuntime::for_provisioned_coordinators(&db, fixture.snapshot(), config)
+                .await
+                .unwrap();
+        assert_eq!(
+            runtime.snapshot().activated_server_configs().len(),
+            usize::from(should_connect)
+        );
+        assert_eq!(runtime.bind(&id(identity)).is_some(), should_connect);
+    }
+}
+
 const PROPOSAL_TOOL: &str = "mock__save_proposal";
 const PROPOSAL_SCRIPT: &str = r"
 import json, sys
@@ -1457,7 +1495,7 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     let initial = proposal_state(
         db.clone(),
         model.clone(),
-        ExtensionRuntime::with_named(ExtensionSnapshot::empty(), config()),
+        ExtensionRuntime::with_named_instructions_for_test(config()),
     );
     config()
         .provision(&db, &initial.llm_registry)
@@ -1476,7 +1514,10 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
             Some(&["save_proposal"]),
         ),
     );
-    let extensions = ExtensionRuntime::with_named(fixture.snapshot(), config());
+    let extensions =
+        ExtensionRuntime::for_provisioned_coordinators(&db, fixture.snapshot(), config())
+            .await
+            .unwrap();
     assert!(extensions.prepare_named_recovery().await);
     let state = proposal_state(db.clone(), model.clone(), extensions.clone());
     state.runtime.start_direct_turn_worker().await.unwrap();
@@ -1557,7 +1598,10 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     extensions.shutdown_for_test().await;
     drop(db);
     let db = Database::open(db_path).await.unwrap();
-    let extensions = ExtensionRuntime::with_named(fixture.snapshot(), config());
+    let extensions =
+        ExtensionRuntime::for_provisioned_coordinators(&db, fixture.snapshot(), config())
+            .await
+            .unwrap();
     assert!(extensions.prepare_named_recovery().await);
     let state = proposal_state(db, model, extensions.clone());
     state.runtime.resume_pending_continuations().await.unwrap();

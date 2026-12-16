@@ -948,10 +948,13 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     startup.enter("coordinator_extensions");
     let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
     named.provision(&db, &llm_registry).await?;
-    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::with_named(
-        coordinator_extensions::ExtensionSnapshot::load_production(),
-        named,
-    );
+    let coordinator_extensions =
+        coordinator_extensions::ExtensionRuntime::for_provisioned_coordinators(
+            &db,
+            coordinator_extensions::ExtensionSnapshot::load_production(),
+            named,
+        )
+        .await?;
 
     let started_extensions = coordinator_extensions.prepare_named_recovery().await;
 

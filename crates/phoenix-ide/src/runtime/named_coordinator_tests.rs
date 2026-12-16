@@ -1,5 +1,5 @@
 use super::*;
-use crate::coordinator_extensions::{ExtensionRuntime, ExtensionSnapshot};
+use crate::coordinator_extensions::ExtensionRuntime;
 use crate::named_coordinators::NamedCoordinators;
 use crate::tools::ToolContext;
 use phoenix_core::domain::product_conversation::ProductConversationId;
@@ -36,7 +36,7 @@ fn activated() -> Arc<ExtensionRuntime> {
         "#,
     )
     .unwrap();
-    ExtensionRuntime::with_named(ExtensionSnapshot::empty(), named)
+    ExtensionRuntime::with_named_instructions_for_test(named)
 }
 
 #[tokio::test]

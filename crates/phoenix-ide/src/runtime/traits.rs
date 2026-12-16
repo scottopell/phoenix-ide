@@ -3697,7 +3697,7 @@ impl ToolRegistryExecutor {
         transcript_id: String,
         name: String,
     ) -> Self {
-        let extensions = activation.bind_named(&product_id);
+        let extensions = activation.bind(&product_id);
         Self {
             policy: ToolExecutionPolicy::Named(Box::new(NamedCoordinatorToolExecutor {
                 db,

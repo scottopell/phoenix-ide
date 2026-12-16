@@ -21,7 +21,7 @@ pub struct ExtensionRuntime {
 }
 
 impl ExtensionRuntime {
-    pub(crate) fn with_named(
+    fn from_snapshot(
         snapshot: ExtensionSnapshot,
         named: crate::named_coordinators::NamedCoordinators,
     ) -> Arc<Self> {
@@ -32,25 +32,33 @@ impl ExtensionRuntime {
         })
     }
 
+    pub(crate) async fn for_provisioned_coordinators(
+        db: &phoenix_db::Database,
+        mut snapshot: ExtensionSnapshot,
+        named: crate::named_coordinators::NamedCoordinators,
+    ) -> phoenix_db::DbResult<Arc<Self>> {
+        let ember = db
+            .coordinator_product_id_by_name(phoenix_db::named_coordinators::EMBER_COORDINATOR_NAME)
+            .await?;
+        let enabled_named = named.bound_products(db).await?;
+        snapshot.restrict_to_provisioned_coordinators(ember.as_ref(), &enabled_named);
+        Ok(Self::from_snapshot(snapshot, named))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_named_instructions_for_test(
+        named: crate::named_coordinators::NamedCoordinators,
+    ) -> Arc<Self> {
+        Self::from_snapshot(ExtensionSnapshot::empty(), named)
+    }
+
     pub(crate) fn named_instructions(&self, name: &str) -> Option<Arc<str>> {
         self.named.instructions(name)
     }
 
-    pub(crate) fn bind_named(
-        &self,
-        identity: &ProductConversationId,
-    ) -> Option<CoordinatorExtensions> {
-        self.snapshot
-            .named_policy_for(identity)
-            .map(|policy| CoordinatorExtensions {
-                policy,
-                manager: Arc::clone(&self.manager),
-            })
-    }
-
     #[must_use]
     pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
-        Self::with_named(
+        Self::from_snapshot(
             snapshot,
             crate::named_coordinators::NamedCoordinators::default(),
         )
