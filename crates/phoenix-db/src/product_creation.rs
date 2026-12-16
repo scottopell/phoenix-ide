@@ -7274,8 +7274,8 @@ mod product_creation_tests {
         let oid = "b".repeat(40);
         let mut managed_checkouts = Vec::new();
         for (ordinal, repository, destination) in [
-            (0_i64, "/repo", "/managed/binding-checkout-0"),
-            (2_i64, "/repo-two", "/managed/binding-checkout-2"),
+            (0_i64, "/resolved/repo", "/managed/binding-checkout-0"),
+            (2_i64, "/resolved/repo-two", "/managed/binding-checkout-2"),
         ] {
             assert!(db
                 .observe_project_creation_root_pin(

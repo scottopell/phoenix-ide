@@ -171,6 +171,7 @@ mod tests {
             .connect("sqlite::memory:")
             .await
             .unwrap();
+        super::super::setup_real_179_for_test(&pool).await;
         run_through_for_test(&pool, 214).await.unwrap();
         sqlx::query(
             "INSERT INTO work_scopes

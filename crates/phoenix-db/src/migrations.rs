@@ -17433,6 +17433,7 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (216, "project_managed_registration_witness"),
         (215, "project_composition_work_scope_environment"),
         (214, "project_composition_link_receipts"),
         (213, "project_composition_no_stage_cleanup"),
