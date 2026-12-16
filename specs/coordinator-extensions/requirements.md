@@ -120,7 +120,7 @@ no Coordinator runtime, including one recovered during startup, is built without
 it.
 
 WHEN named Coordinators are enabled
-THE SYSTEM SHALL give activated MCP servers one bounded startup connection attempt before recovering named turns.
+THE SYSTEM SHALL start activated MCP connections and wait at most five seconds for them to settle before recovering turns. Pending connections SHALL continue in the background without advertising tools until ready.
 
 THE SYSTEM SHALL NOT include configuration file content, including quoted values
 and source excerpts, in parse diagnostics or logs; a parse failure reports the

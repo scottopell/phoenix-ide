@@ -74,7 +74,12 @@ impl ExtensionRuntime {
         if self.named.is_empty() {
             return false;
         }
-        self.connect().await;
+        for line in self
+            .connect_and_report_with_initial_wait(Some(std::time::Duration::from_secs(5)))
+            .await
+        {
+            tracing::warn!("Coordinator extensions: {line}");
+        }
         true
     }
 
@@ -89,12 +94,24 @@ impl ExtensionRuntime {
     /// Connect and settle; returns one sanitized line per server that is not
     /// ready, so an operator can see why an activated server has no tools.
     pub async fn connect_and_report(&self) -> Vec<String> {
+        self.connect_and_report_with_initial_wait(None).await
+    }
+
+    async fn connect_and_report_with_initial_wait(
+        &self,
+        initial_wait: Option<std::time::Duration>,
+    ) -> Vec<String> {
         let configs = self.snapshot.activated_server_configs();
         if configs.is_empty() {
             return Vec::new();
         }
         self.manager.reload_with_configs(configs).await;
-        self.manager.wait_for_servers_settled().await;
+        let settling = self.manager.wait_for_servers_settled();
+        if let Some(initial_wait) = initial_wait {
+            let _ = phoenix_time::timer::timeout(initial_wait, settling).await;
+        } else {
+            settling.await;
+        }
         let mut lines: Vec<String> = self
             .manager
             .status()

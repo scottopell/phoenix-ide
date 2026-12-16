@@ -1420,7 +1420,15 @@ impl GlobalReadService {
         &self,
         reference: &str,
     ) -> Result<ResolveGlobalReferenceResponse, AppError> {
-        resolve_reference_impl(self, reference).await
+        resolve_reference_impl(self, reference, None).await
+    }
+
+    pub(crate) async fn resolve_reference_for_tool(
+        &self,
+        reference: &str,
+        caller_transcript: &str,
+    ) -> Result<ResolveGlobalReferenceResponse, AppError> {
+        resolve_reference_impl(self, reference, Some(caller_transcript)).await
     }
 
     pub(crate) async fn resolve_reference_bounded(
@@ -2607,6 +2615,7 @@ async fn resolve_web_reference(
 async fn resolve_reference_impl(
     service: &GlobalReadService,
     raw: &str,
+    tool_caller: Option<&str>,
 ) -> Result<ResolveGlobalReferenceResponse, AppError> {
     let reference = raw.trim();
     let canonical_product = match resolve_web_reference(service, reference).await? {
@@ -2684,6 +2693,12 @@ async fn resolve_reference_impl(
             .await
             .map_err(map_db_not_found)?;
         let link = exact_evidence_link(&service.db, &conv).await?;
+        if let (ConversationEvidenceLink::Named, Some(caller)) = (link, tool_caller) {
+            service
+                .db
+                .require_current_coordinator_transcript(caller)
+                .await?;
+        }
         if let Some(message_id) = message_id {
             return resolve_message(service, conv, message_id, link).await;
         }
@@ -3973,7 +3988,7 @@ mod tests {
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
 
         for reference in ["@conv:   ", "/product-conversations/   ", "bare-id"] {
-            let error = resolve_reference_impl(&service, reference)
+            let error = resolve_reference_impl(&service, reference, None)
                 .await
                 .unwrap_err();
             assert!(

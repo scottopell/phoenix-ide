@@ -1441,14 +1441,17 @@ impl instance::RoutedTool for ResolveReference {
         &self,
         input: Value,
         route: instance::Route<crate::api::federation::ResolvedPeer>,
-        _ctx: ToolContext,
+        ctx: ToolContext,
     ) -> ToolOutput {
         let parsed = match serde_json::from_value::<ResolveReferenceInput>(input) {
             Ok(value) => value,
             Err(error) => return ToolOutput::error(error.to_string()),
         };
         match route {
-            instance::Route::Local => match self.service.resolve_reference(&parsed.reference).await
+            instance::Route::Local => match self
+                .service
+                .resolve_reference_for_tool(&parsed.reference, &ctx.conversation_id)
+                .await
             {
                 Ok(value) => match serde_json::to_string(&value) {
                     Ok(value) => ToolOutput::success(value),
@@ -1973,6 +1976,16 @@ mod tests {
         .unwrap();
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
         let exact = format!("@transcript:{transcript}#message-fixture-evidence");
+        assert!(service
+            .resolve_reference_for_tool(&exact, &ordinary.id)
+            .await
+            .is_err());
+        assert!(service
+            .resolve_reference_for_tool(&exact, &ember.id)
+            .await
+            .unwrap()
+            .summary
+            .contains(text));
         assert!(
             read_local_conversation(&service, &context(&ordinary.id), &exact, 0)
                 .await
