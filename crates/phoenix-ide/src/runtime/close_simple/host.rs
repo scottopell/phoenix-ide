@@ -949,10 +949,7 @@ impl HostProcesses {
                     .lock()
                     .expect("Close stop record poisoned")
                     .push((scope.key.clone(), Some(generation)));
-                let outcome = runtime
-                    .bash_handles()
-                    .complete_teardown(&fence)
-                    .await;
+                let outcome = runtime.bash_handles().complete_teardown(&fence).await;
                 match fixture_teardown_report(outcome) {
                     Ok(report) => report,
                     Err(()) => {

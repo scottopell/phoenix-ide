@@ -11,11 +11,11 @@ use super::{
 use crate::runtime::{close_simple, exclusive_rename};
 use nix::{
     errno::Errno,
-    fcntl::{AtFlags, OFlag, openat},
-    sys::stat::{FileStat, Mode, SFlag, fstat, fstatat},
-    unistd::{UnlinkatFlags, unlinkat},
+    fcntl::{openat, AtFlags, OFlag},
+    sys::stat::{fstat, fstatat, FileStat, Mode, SFlag},
+    unistd::{unlinkat, UnlinkatFlags},
 };
-use phoenix_db::{ManagedRootRetirementReceipt, project_root_capture::DirectoryIdentity};
+use phoenix_db::{project_root_capture::DirectoryIdentity, ManagedRootRetirementReceipt};
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
     fs::File,

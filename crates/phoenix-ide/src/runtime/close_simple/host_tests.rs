@@ -96,13 +96,11 @@ fn managed_plan_retains_shared_repository_lock_through_refusal() {
             Path::new(&blocker.item),
             root.join(format!("checkout-{ordinal}"))
         );
-        assert!(
-            blocker
-                .detail
-                .as_ref()
-                .unwrap()
-                .contains(&format!("ordinal {ordinal} cannot be retired safely"))
-        );
+        assert!(blocker
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains(&format!("ordinal {ordinal} cannot be retired safely")));
     }
     let contender = std::fs::OpenOptions::new()
         .read(true)
@@ -689,13 +687,11 @@ fn missing_worktree_in_non_git_subdir_of_ancestor_repo_fails_closed() {
     let worktree = sub.join(".phoenix/worktrees/wt");
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
-    assert!(
-        blocker
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("not a Git repository root")
-    );
+    assert!(blocker
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("not a Git repository root"));
 }
 
 #[test]
@@ -725,13 +721,11 @@ fn missing_worktree_outside_phoenix_layout_fails_closed() {
     let worktree = tmp.path().join("gone/custom/path/wt");
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
-    assert!(
-        blocker
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("not under a Phoenix worktree layout")
-    );
+    assert!(blocker
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("not under a Phoenix worktree layout"));
 }
 
 #[cfg(unix)]
@@ -832,13 +826,11 @@ fn existing_worktree_without_dot_git_fails_closed() {
     std::fs::remove_file(worktree.join(".git")).unwrap();
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
-    assert!(
-        blocker
-            .detail
-            .as_deref()
-            .unwrap_or_default()
-            .contains("not a linked worktree")
-    );
+    assert!(blocker
+        .detail
+        .as_deref()
+        .unwrap_or_default()
+        .contains("not a linked worktree"));
 }
 
 #[test]
@@ -994,15 +986,14 @@ async fn own_agent_closes_its_conversation_through_the_self_close_tool() {
         None,
         phoenix_core::work_scope::WorkScopeId::parse("self-close-test").unwrap(),
     );
-    assert!(
-        tool.run(
+    assert!(tool
+        .run(
             serde_json::json!({"product_conversation_id": "other"}),
             context.clone()
         )
         .await
         .output()
-        .contains("invalid_input")
-    );
+        .contains("invalid_input"));
     let output = tool.run(serde_json::json!({}), context).await;
     let value: serde_json::Value = serde_json::from_str(output.output()).unwrap();
     assert_eq!(value["status"], "closed");
