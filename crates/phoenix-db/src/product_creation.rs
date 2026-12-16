@@ -7248,15 +7248,15 @@ mod product_creation_tests {
         db.put_project_blueprint("binding-project", "Project", &roots)
             .await
             .unwrap();
-        db.accept_project_product_creation(
-            "binding-request",
-            &project_capture("binding-project", &roots),
-            |_| {
-                let mut i = intent("/repo", "inspect");
-                i.workspace = ProductCreationWorkspace::ManagedWorktree;
-                Ok(i)
-            },
-        )
+        let mut capture = project_capture("binding-project", &roots);
+        for (ordinal, root) in capture.roots.iter_mut().enumerate() {
+            root.identity.file = (ordinal + 2).to_string();
+        }
+        db.accept_project_product_creation("binding-request", &capture, |_| {
+            let mut i = intent("/repo", "inspect");
+            i.workspace = ProductCreationWorkspace::ManagedWorktree;
+            Ok(i)
+        })
         .await
         .unwrap();
         let claimed = db

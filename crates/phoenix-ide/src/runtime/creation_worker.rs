@@ -7577,6 +7577,9 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
         assert!(destination.is_dir());
+        let link_targets: Vec<_> = (0..2)
+            .map(|ordinal| std::fs::read_link(destination.join(format!("root-{ordinal}"))).unwrap())
+            .collect();
         let shared_identity =
             crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap();
         assert_eq!(
@@ -7609,18 +7612,17 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
 
-        let cleanup_outcome = db
-            .project_composition_cleanup_state(&cleanup)
-            .await
-            .unwrap();
-        let job = db.get_product_creation_job(request).await.unwrap().unwrap();
         assert!(
-            !destination.exists(),
-            "expected deleted managed destination; destination_exists={}, cleanup_state={cleanup_outcome:?}, job_status={}, last_error={:?}",
-            destination.exists(),
-            job.status,
-            job.last_error
+            destination.is_dir(),
+            "nonempty composition must be retained"
         );
+        for (ordinal, target) in link_targets.iter().enumerate() {
+            assert_eq!(
+                std::fs::read_link(destination.join(format!("root-{ordinal}"))).unwrap(),
+                *target
+            );
+        }
+        assert_eq!(link_targets[1], std::fs::canonicalize(second).unwrap());
         assert_eq!(
             crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
             shared_identity
@@ -7635,7 +7637,7 @@ mod product_creation_delivery_replay_tests {
             .last_error
             .as_deref()
             .unwrap()
-            .contains("aggregate-aware recovery"));
+            .contains("composition cleanup target contains an unknown entry"));
         assert!(job.published_product_id.is_none());
         assert!(job.published_conversation_id.is_none());
         assert!(db

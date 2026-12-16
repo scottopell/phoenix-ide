@@ -638,6 +638,8 @@ impl ValidatedManagedPlan {
             ));
         }
         for (target, _, lock) in self.locked_targets() {
+            use std::os::unix::fs::OpenOptionsExt;
+
             let original = Path::new(&target.witness.destination);
             let worktree = worktree_target(target.scope.as_str(), original)
                 .map_err(|b| fail(target, format!("{b:?}")))?;
@@ -675,7 +677,6 @@ impl ValidatedManagedPlan {
                     "administrative directory path differs from durable slot".into(),
                 ));
             }
-            use std::os::unix::fs::OpenOptionsExt;
             let common_dir = std::fs::File::options()
                 .read(true)
                 .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)

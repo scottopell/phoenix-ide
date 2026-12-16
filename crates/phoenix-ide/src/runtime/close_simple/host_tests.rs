@@ -1426,26 +1426,6 @@ mod fresh_effect {
 
     #[test]
     fn moved_state_reacquires_locks_and_requires_original_admin_identity() {
-        let case = Case::new(0);
-        {
-            let first_attempt = case.plan().unwrap();
-            let failure = fixture_retirement::interrupt_after_checked_rename(
-                &first_attempt,
-                case.temp.path(),
-                &IdleFixture::default(),
-            )
-            .err()
-            .expect("injected interruption must fail");
-            assert!(failure.effect_possible);
-        }
-        assert!(!case.checkout.exists());
-        assert!(case.guard.is_dir());
-        let moved_attempt = case
-            .moved_plan()
-            .expect("exact moved checkout/admin pair is reobserved");
-        drop(moved_attempt);
-
-        let displaced = case.admin.with_file_name("admin-displaced");
         fn copy_tree(source: &Path, destination: &Path) {
             let metadata = std::fs::symlink_metadata(source).unwrap();
             assert!(!metadata.file_type().is_symlink());
@@ -1471,6 +1451,27 @@ mod fresh_effect {
                 );
             }
         }
+
+        let case = Case::new(0);
+        {
+            let first_attempt = case.plan().unwrap();
+            let failure = fixture_retirement::interrupt_after_checked_rename(
+                &first_attempt,
+                case.temp.path(),
+                &IdleFixture::default(),
+            )
+            .err()
+            .expect("injected interruption must fail");
+            assert!(failure.effect_possible);
+        }
+        assert!(!case.checkout.exists());
+        assert!(case.guard.is_dir());
+        let moved_attempt = case
+            .moved_plan()
+            .expect("exact moved checkout/admin pair is reobserved");
+        drop(moved_attempt);
+
+        let displaced = case.admin.with_file_name("admin-displaced");
         std::fs::rename(&case.admin, &displaced).unwrap();
         copy_tree(&displaced, &case.admin);
         let replacement_attempt = case.moved_plan();
