@@ -1614,8 +1614,8 @@ async fn read_conversation_around_message(
         .get_message_by_id_in_conversation(&conv.id, message_id)
         .await?;
     let mut header = format!("target_message: {message_id}\n");
-    let link = exact_evidence_link(db, conv).await?;
-    header.push_str(&local_conversation_header(db, conv, "exact evidence", link).await?);
+    let citation = exact_evidence_link(db, conv).await?;
+    header.push_str(&local_conversation_header(db, conv, "exact evidence", citation).await?);
     let mut window = LocalReadWindow::new(cursor);
     let mut sender_kinds = std::collections::HashMap::new();
     if cursor == MAX_CONVERSATION_READ_CURSOR {
@@ -1623,7 +1623,7 @@ async fn read_conversation_around_message(
     }
     if !message_is_hidden(&target) {
         let line =
-            render_global_message_line_with_cache(db, conv, &target, link, &mut sender_kinds)
+            render_global_message_line_with_cache(db, conv, &target, citation, &mut sender_kinds)
                 .await?;
         if !window.push(&line) {
             return Ok(window.finish(header));
@@ -1649,9 +1649,14 @@ async fn read_conversation_around_message(
     before.retain(|message| !message_is_hidden(message));
     if !before.is_empty() && window.push("Nearby messages in transcript order:\n") {
         for message in &before {
-            let line =
-                render_global_message_line_with_cache(db, conv, message, link, &mut sender_kinds)
-                    .await?;
+            let line = render_global_message_line_with_cache(
+                db,
+                conv,
+                message,
+                citation,
+                &mut sender_kinds,
+            )
+            .await?;
             if !window.push(&line) {
                 break;
             }
@@ -1671,7 +1676,7 @@ async fn render_message_page(
     conv: &Conversation,
     cursor: usize,
     header: String,
-    link: ConversationEvidenceLink,
+    citation: ConversationEvidenceLink,
 ) -> Result<LocalReadPage, DbError> {
     let mut window = LocalReadWindow::new(cursor);
     if cursor == MAX_CONVERSATION_READ_CURSOR {
@@ -1691,9 +1696,14 @@ async fn render_message_page(
             if message_is_hidden(&message) {
                 continue;
             }
-            let line =
-                render_global_message_line_with_cache(db, conv, &message, link, &mut sender_kinds)
-                    .await?;
+            let line = render_global_message_line_with_cache(
+                db,
+                conv,
+                &message,
+                citation,
+                &mut sender_kinds,
+            )
+            .await?;
             if !window.push(&line) {
                 break 'batches;
             }

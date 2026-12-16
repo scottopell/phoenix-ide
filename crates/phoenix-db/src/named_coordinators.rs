@@ -597,6 +597,22 @@ mod tests {
             db.continue_conversation(&root).await,
             Err(DbError::ContinuationPrecondition(_))
         ));
+        let reserved_namespace = NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new(
+                phoenix_core::domain::db_schema::coordinator_question_reply_message_id("fixture"),
+            )
+            .unwrap(),
+            "synthetic handoff".into(),
+        );
+        assert!(matches!(
+            db.continue_conversation_with_intent(&root, reserved_namespace)
+                .await,
+            Err(DbError::ContinuationPrecondition(_))
+        ));
+        assert!(db
+            .is_current_named_coordinator_transcript(&product_id, &root)
+            .await
+            .unwrap());
         let opening = NewContinuationDispatchIntent::generated_predecessor_context(
             ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
             "synthetic handoff".into(),
