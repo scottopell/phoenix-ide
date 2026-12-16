@@ -10882,7 +10882,7 @@ mod product_creation_delivery_replay_tests {
             guard_name.push(managed_checkout.file_name().unwrap());
             guard_name.push(".closing");
             let guard = managed_checkout.with_file_name(guard_name);
-            let qualification = if matches!(close_case, MixedCloseCase::BashAdmission) {
+            let (seal, qualification) = if matches!(close_case, MixedCloseCase::BashAdmission) {
                 use phoenix_core::work_scope::ResourceScopeKey;
                 use phoenix_tools::Tool;
                 use tokio::sync::Semaphore;
@@ -10923,13 +10923,22 @@ mod product_creation_delivery_replay_tests {
                     ).await
                 });
                 probe.reserved.acquire().await.unwrap().forget();
-                let effect = close_manager.fixture_qualify_bash_managed_close(
-                    db,
-                    &published_product,
-                    temp,
-                    false,
-                    &checkpoints,
-                );
+                let effect = async {
+                    let seal = close_manager
+                        .fixture_acquire_bash_seal(db, &published_product)
+                        .await?;
+                    close_manager
+                        .fixture_qualify_bash_managed_close(
+                            db,
+                            &published_product,
+                            temp,
+                            false,
+                            &seal,
+                            &checkpoints,
+                        )
+                        .await?;
+                    Ok::<_, String>(seal)
+                };
                 let exercise = async {
                     probe.sealed.acquire().await.unwrap().forget();
                     assert!(checkpoints.before_effect.try_acquire().is_err());
@@ -10968,14 +10977,18 @@ mod product_creation_delivery_replay_tests {
                     checkpoints.release_effect.add_permits(1);
                 };
                 let (result, ()) = tokio::join!(effect, exercise);
-                result.expect("checked rename reaches the interruption boundary");
-                Some((checkpoints, context))
+                let seal = result.expect("checked rename reaches the interruption boundary");
+                (seal, Some((checkpoints, context)))
             } else {
+                let seal: crate::runtime::close_simple::FixtureBashSeal = close_manager
+                    .fixture_acquire_bash_seal(db, &published_product)
+                    .await
+                    .expect("fixture acquires Bash admission");
                 close_manager
-                    .fixture_interrupt_managed_close(db, &published_product, temp)
+                    .fixture_interrupt_managed_close(db, &published_product, temp, &seal)
                     .await
                     .expect("checked rename reaches the interruption boundary");
-                None
+                (seal, None)
             };
             assert!(!managed_checkout.exists());
             assert!(guard.is_dir() && admin_dir.is_dir());
@@ -10985,6 +10998,21 @@ mod product_creation_delivery_replay_tests {
                     .unwrap(),
                 crate::db::RerunnableCloseLookup::Open(_)
             ));
+
+            if let Some((_, context)) = &qualification {
+                use phoenix_tools::Tool;
+                let late = phoenix_tools::bash::BashTool
+                    .run(
+                        serde_json::json!({"op":"run", "cmd":"true", "wait_seconds":30}),
+                        context.clone(),
+                    )
+                    .await;
+                assert!(
+                    late.output().contains("bash launch admission is closed"),
+                    "{}",
+                    late.output()
+                );
+            }
 
             if matches!(close_case, MixedCloseCase::ReplacedAdmin) {
                 let displaced = admin_dir.with_file_name("displaced-admin");
@@ -11039,13 +11067,22 @@ mod product_creation_delivery_replay_tests {
                     crate::db::project_root_capture::DirectoryIdentity::observe(&admin_dir)
                         .unwrap();
                 let error = close_manager
-                    .fixture_continue_managed_close(db, &published_product, temp)
+                    .fixture_continue_managed_close(db, &published_product, temp, &seal)
                     .await
                     .expect_err("replacement must be refused");
                 assert!(
                     error.contains("administrative directory identity differs from durable pair"),
                     "unexpected refusal: {error}"
                 );
+                let key =
+                    phoenix_core::work_scope::ResourceScopeKey::Work(managed_scope.scope.clone());
+                assert!(matches!(
+                    close_manager
+                        .bash_handles()
+                        .reserve_spawn_for_controller(&key, &key)
+                        .await,
+                    Err(phoenix_tools::bash::BashHandleError::SpawnFenced)
+                ));
                 assert!(!managed_checkout.exists());
                 assert_eq!(fixture_tree_snapshot(&guard), guard_before);
                 assert_eq!(fixture_tree_snapshot(&admin_dir), replacement_before);
@@ -11098,6 +11135,7 @@ mod product_creation_delivery_replay_tests {
                         &published_product,
                         temp,
                         true,
+                        &seal,
                         &checkpoints,
                     );
                     let exercise = async {
@@ -11144,7 +11182,7 @@ mod product_creation_delivery_replay_tests {
                     result.expect("reobserved pair completes Close");
                 } else {
                     close_manager
-                        .fixture_continue_managed_close(db, &published_product, temp)
+                        .fixture_continue_managed_close(db, &published_product, temp, &seal)
                         .await
                         .expect("reobserved pair completes Close");
                 }

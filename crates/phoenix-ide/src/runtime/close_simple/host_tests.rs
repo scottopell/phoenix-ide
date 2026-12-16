@@ -1126,6 +1126,15 @@ async fn live_turn_blocks_close_until_its_conversation_is_terminal() {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) struct FixtureBashSeal {
+    registry: Arc<phoenix_tools::bash::BashHandleRegistry>,
+    fences: Vec<(
+        ResourceScopeKey,
+        phoenix_tools::bash::registry::BashTeardownFence,
+    )>,
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 #[derive(Clone)]
 pub(crate) struct FixtureBashCheckpoints {
     pub before_effect: Arc<tokio::sync::Semaphore>,
@@ -1136,13 +1145,42 @@ pub(crate) struct FixtureBashCheckpoints {
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 impl RuntimeManager {
+    pub(crate) async fn fixture_acquire_bash_seal(
+        &self,
+        db: &crate::db::Database,
+        product: &ProductConversationId,
+    ) -> Result<FixtureBashSeal, String> {
+        let target = match db
+            .rerunnable_close_target(product)
+            .await
+            .map_err(|e| e.to_string())?
+        {
+            RerunnableCloseLookup::Open(target) => target,
+            RerunnableCloseLookup::History => {
+                return Err("fixture product is already in History".into())
+            }
+        };
+        let registry = self.bash_handles().clone();
+        let mut fences = Vec::new();
+        for scope in target.scopes {
+            let key = ResourceScopeKey::Work(scope.scope);
+            let fence = registry
+                .try_begin_teardown(&key)
+                .await
+                .ok_or_else(|| "fixture Bash admission already sealed".to_string())?;
+            fences.push((key, fence));
+        }
+        Ok(FixtureBashSeal { registry, fences })
+    }
+
     pub(crate) async fn fixture_interrupt_managed_close(
         self: &Arc<Self>,
         db: &crate::db::Database,
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
+        seal: &FixtureBashSeal,
     ) -> Result<(), String> {
-        self.fixture_drive_managed_close(db, product, temp, false, None)
+        self.fixture_drive_managed_close(db, product, temp, false, seal, None)
             .await
     }
 
@@ -1151,8 +1189,9 @@ impl RuntimeManager {
         db: &crate::db::Database,
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
+        seal: &FixtureBashSeal,
     ) -> Result<(), String> {
-        self.fixture_drive_managed_close(db, product, temp, true, None)
+        self.fixture_drive_managed_close(db, product, temp, true, seal, None)
             .await
     }
 
@@ -1162,19 +1201,21 @@ impl RuntimeManager {
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
         moved: bool,
+        seal: &FixtureBashSeal,
         checkpoints: &FixtureBashCheckpoints,
     ) -> Result<(), String> {
-        self.fixture_drive_managed_close(db, product, temp, moved, Some(checkpoints))
+        self.fixture_drive_managed_close(db, product, temp, moved, seal, Some(checkpoints))
             .await
     }
 
-    #[allow(clippy::too_many_lines)]
+    #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
     async fn fixture_drive_managed_close(
         self: &Arc<Self>,
         db: &crate::db::Database,
         product: &ProductConversationId,
         temp: &tempfile::TempDir,
         moved: bool,
+        seal: &FixtureBashSeal,
         checkpoints: Option<&FixtureBashCheckpoints>,
     ) -> Result<(), String> {
         let gate = self.conversation_admission(product.as_str()).await;
@@ -1233,25 +1274,31 @@ impl RuntimeManager {
         {
             return Err("fixture requires exactly one managed root and no other worktree".into());
         }
-        let mut fences = Vec::new();
-        for scope in &target.scopes {
-            let key = ResourceScopeKey::Work(scope.scope.clone());
-            match self.bash_handles().try_begin_teardown(&key).await {
-                Some(fence) => fences.push((key, fence)),
-                None => {
-                    for (key, fence) in &fences {
-                        self.bash_handles()
-                            .reopen_spawn_admission(key, fence.generation())
-                            .await;
-                    }
-                    return Err("fixture Bash admission already sealed".into());
-                }
+        if target.scopes.len() != seal.fences.len()
+            || !Arc::ptr_eq(self.bash_handles(), &seal.registry)
+            || target.scopes.iter().any(|scope| {
+                !seal
+                    .fences
+                    .iter()
+                    .any(|(key, _)| *key == ResourceScopeKey::Work(scope.scope.clone()))
+            })
+        {
+            return Err("fixture Bash seal does not own these WorkScopes".into());
+        }
+        for (_, fence) in &seal.fences {
+            if !fence.is_current().await {
+                return Err("fixture Bash seal was superseded".into());
             }
         }
         let result = async {
             if let Some(checkpoints) = checkpoints {
                 checkpoints.before_effect.add_permits(1);
                 checkpoints.release_effect.acquire().await.unwrap().forget();
+            }
+            for (_, fence) in &seal.fences {
+                if !fence.is_current().await {
+                    return Err("fixture Bash seal was superseded before effect".into());
+                }
             }
             self.fixture_runtime_proofs(&target).await?;
             let temp = temp.path().to_path_buf();
@@ -1293,6 +1340,11 @@ impl RuntimeManager {
                         .unwrap()
                         .forget();
                 }
+                for (_, fence) in &seal.fences {
+                    if !fence.is_current().await {
+                        return Err("fixture Bash seal was superseded before finalizer".into());
+                    }
+                }
                 let proofs = self.fixture_runtime_proofs(&target).await?;
                 let finish = db
                     .finish_rerunnable_close_with_managed_receipts_for_fixture(
@@ -1312,17 +1364,6 @@ impl RuntimeManager {
             Ok(())
         }
         .await;
-        if !moved || result.is_err() {
-            for (key, fence) in &fences {
-                if !self
-                    .bash_handles()
-                    .reopen_spawn_admission(key, fence.generation())
-                    .await
-                {
-                    return Err("fixture Bash admission generation changed".into());
-                }
-            }
-        }
         drop(acceptance);
         result
     }
@@ -1372,7 +1413,7 @@ mod fresh_effect {
     use super::*;
     use std::cell::Cell;
 
-    // Git setup commands have exited; the fixture checks runtime inventory before effects.
+    // This private fixture assumes no concurrent non-Bash admission; inventory is not a fence.
     #[derive(Default)]
     pub(super) struct IdleFixture(Cell<bool>);
     impl OwnedProcesses for IdleFixture {

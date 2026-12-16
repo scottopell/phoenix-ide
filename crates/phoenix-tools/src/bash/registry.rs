@@ -133,6 +133,12 @@ pub struct BashTeardownFence {
 }
 
 impl BashTeardownFence {
+    #[cfg(feature = "test-support")]
+    pub async fn is_current(&self) -> bool {
+        let table = self.entry.read().await;
+        table.teardown_started && table.teardown_generation == self.generation.0
+    }
+
     #[must_use]
     pub fn generation(&self) -> BashTeardownGeneration {
         self.generation
