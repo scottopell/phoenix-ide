@@ -6835,6 +6835,26 @@ mod tests {
     }
 
     #[test]
+    fn current_eager_policy_omits_revoked_tools_from_openai_requests() {
+        let mut request = restricted_request(&["bash"]);
+        request.tool_availability =
+            phoenix_core::domain::tool_availability::ToolAvailability::live_eager(
+                request.tool_availability.declarations().to_vec(),
+                request.tool_availability.callable_names().clone(),
+            )
+            .unwrap();
+        let responses = serde_json::to_value(translate_to_responses_request(
+            "gpt-6", &request, false, true,
+        ))
+        .unwrap();
+        assert_eq!(responses["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(responses["tools"][0]["name"], "bash");
+        let chat = serde_json::to_value(translate_to_chat_request("gpt-6", &request)).unwrap();
+        assert_eq!(chat["tools"].as_array().unwrap().len(), 1);
+        assert_eq!(chat["tools"][0]["function"]["name"], "bash");
+    }
+
+    #[test]
     fn tool_policy_uses_distinct_native_shapes_and_advisory_on_unknown_routes() {
         let request = restricted_request(&["bash"]);
         let responses = serde_json::to_value(translate_to_responses_request(

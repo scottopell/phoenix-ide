@@ -147,5 +147,8 @@ AND SHALL NOT expose embedded or external skills to the named runtime.
 WHEN preparing operator-activated MCP connections
 THE SYSTEM SHALL connect only servers granted to a provisioned enabled Coordinator by its effective policy. A named Coordinator's grant requires its nonempty tool allowlist even at connection setup. Invalid or disabled named grants SHALL NOT prevent a connection independently authorized for Ember.
 
+WHEN preparing a named Coordinator model request
+THE SYSTEM SHALL advertise only currently admitted tool definitions. It SHALL NOT advertise a retained definition for a revoked tool or add provider-side tool search.
+
 WHEN advertising or admitting a named Coordinator tool call
 THE SYSTEM SHALL check the persisted caller's identity, enabled configuration and current head, apply that product's effective allowlist, and require the matching connected definition under REQ-CEXT-004. This SHALL also apply to direct resolution without advertisement and to retained tool selections. Lookup or activation alone SHALL NOT imply tool readiness.

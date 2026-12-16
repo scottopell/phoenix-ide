@@ -356,6 +356,29 @@ impl Database {
             .filter(|name| discovery_mode.uses_local_search() || name.as_str() != TOOL_SEARCH_NAME)
             .cloned()
             .collect::<BTreeSet<_>>();
+        if crate::named_coordinators::fence_named_coordinator_admission_tx(&mut tx, conversation_id)
+            .await?
+        {
+            let live = ToolAvailability::live_eager(live_definitions.to_vec(), callable_names)
+                .map_err(DbError::Serialization)?;
+            retain_policy(
+                &mut tx,
+                conversation_id,
+                live.declarations(),
+                live.callable_names(),
+            )
+            .await?;
+            let current = crate::tool_discovery::project_tx(
+                &mut tx,
+                conversation_id,
+                ToolDiscoveryMode::Eager,
+                live,
+                &[],
+            )
+            .await?;
+            tx.commit().await?;
+            return Ok(current);
+        }
         let policy =
             retain_policy(&mut tx, conversation_id, live_definitions, &callable_names).await?;
         establish_context(
@@ -420,6 +443,60 @@ impl Database {
 mod tests {
     use super::*;
     use phoenix_core::domain::db_schema::{MessageContent, UserContent};
+
+    #[tokio::test]
+    async fn named_coordinator_eager_requests_do_not_readvertise_retained_tools() {
+        let db = Database::open_in_memory().await.unwrap();
+        let product = db
+            .provision_named_coordinator(
+                "helper",
+                "mock",
+                phoenix_core::llm_language::LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let transcript = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let mut allowed = tool("mock__allowed", 1);
+        allowed.defer_loading = true;
+        let mut definitions = vec![allowed, tool("mock__revoked", 1)];
+        for expected in [2, 1] {
+            let callable = definitions.iter().map(|tool| tool.name.clone()).collect();
+            let request = db
+                .prepare_tool_availability(
+                    &transcript,
+                    "route",
+                    None,
+                    &definitions,
+                    &callable,
+                    &[],
+                    &[],
+                    ToolDiscoveryMode::Eager,
+                )
+                .await
+                .unwrap();
+            assert_eq!(request.declarations().len(), expected);
+            assert!(request
+                .anthropic_initial_declarations()
+                .iter()
+                .all(|tool| !tool.defer_loading));
+            assert!(request.anthropic_changes().is_empty());
+            assert_eq!(request.is_callable("mock__revoked"), expected == 2);
+            assert_eq!(
+                db.load_tool_admission_policy(&transcript)
+                    .await
+                    .unwrap()
+                    .is_callable("mock__revoked"),
+                expected == 2
+            );
+            definitions.truncate(1);
+        }
+    }
 
     fn visible() -> Vec<ToolPolicyMessage> {
         use phoenix_core::domain::llm_types::MessageRole::{Assistant, User};

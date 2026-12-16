@@ -3627,9 +3627,12 @@ impl NamedCoordinatorToolExecutor {
         let Some(extensions) = &self.extensions else {
             return Vec::new();
         };
-        let definitions = extensions
+        let mut definitions = extensions
             .definitions(&std::collections::HashSet::new())
             .await;
+        for definition in &mut definitions {
+            definition.defer_loading = false;
+        }
         if let Err(error) = self.require_current().await {
             tracing::debug!(conv_id = %self.transcript_id, %error, "Named Coordinator tool discovery blocked before publication");
             return Vec::new();
