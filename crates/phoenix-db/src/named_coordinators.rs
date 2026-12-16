@@ -461,7 +461,7 @@ mod tests {
         exhaust(&db, &helper_root).await;
         exhaust(&db, &solo_root).await;
         let opening = NewContinuationDispatchIntent::generated_predecessor_context(
-            ClientTurnKey::new("opening").unwrap(),
+            ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
             "synthetic handoff".into(),
         );
         let racing_steer = steer("racing-steer");
@@ -471,7 +471,7 @@ mod tests {
             db.continue_conversation_with_intent(
                 &solo_root,
                 NewContinuationDispatchIntent::generated_predecessor_context(
-                    ClientTurnKey::new("solo-opening").unwrap(),
+                    ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
                     "solo handoff".into()
                 )
             ),
@@ -598,7 +598,7 @@ mod tests {
             Err(DbError::ContinuationPrecondition(_))
         ));
         let opening = NewContinuationDispatchIntent::generated_predecessor_context(
-            ClientTurnKey::new("opening").unwrap(),
+            ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
             "synthetic handoff".into(),
         );
         let (ContinueOutcome::Created(next), _) = db

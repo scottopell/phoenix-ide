@@ -123,7 +123,7 @@ async fn named_prompt_and_tool_dispatch_follow_the_exact_head_without_a_work_sco
         .continue_conversation_with_intent(
             &predecessor,
             crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
-                phoenix_workflow::ClientTurnKey::new("fixture-opening").unwrap(),
+                phoenix_workflow::ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
                 "Keep the same instructions".into(),
             ),
         )

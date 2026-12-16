@@ -9727,6 +9727,11 @@ impl Database {
                     "named Coordinator continuation requires generated predecessor context".into(),
                 ));
             };
+            if uuid::Uuid::parse_str(opening.message_id.as_str()).is_err() {
+                return Err(DbError::ContinuationPrecondition(
+                    "named Coordinator opening message ID must be a UUID".into(),
+                ));
+            }
             named_coordinators::require_unused_named_chat_id_tx(
                 tx,
                 opening.message_id.as_str(),

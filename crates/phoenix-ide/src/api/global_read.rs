@@ -4181,7 +4181,7 @@ mod tests {
             .continue_conversation_with_intent(
                 &root,
                 NewContinuationDispatchIntent::generated_predecessor_context(
-                    phoenix_workflow::ClientTurnKey::new("opening").unwrap(),
+                    phoenix_workflow::ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
                     "Carry context".into(),
                 ),
             )

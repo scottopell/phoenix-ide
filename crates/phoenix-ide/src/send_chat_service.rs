@@ -2135,7 +2135,7 @@ mod tests {
             .continue_conversation_with_intent(
                 &head,
                 NewContinuationDispatchIntent::generated_predecessor_context(
-                    ClientTurnKey::new("opening").unwrap(),
+                    ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
                     "generated handoff".into(),
                 ),
             )
