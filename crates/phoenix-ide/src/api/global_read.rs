@@ -1217,6 +1217,7 @@ impl GlobalReadService {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_conversation(
         &self,
         conversation: &str,
@@ -1227,10 +1228,36 @@ impl GlobalReadService {
             .map(LocalReadPage::into_tool_text)
     }
 
+    #[cfg(test)]
     async fn read_conversation_page(
         &self,
         conversation: &str,
         cursor: usize,
+    ) -> Result<LocalReadPage, String> {
+        self.read_conversation_for_audience(conversation, cursor, LocalEvidenceAudience::Fixture)
+            .await
+    }
+
+    pub(crate) async fn read_conversation_for_tool(
+        &self,
+        caller_transcript: &str,
+        conversation: &str,
+        cursor: usize,
+    ) -> Result<String, String> {
+        self.read_conversation_for_audience(
+            conversation,
+            cursor,
+            LocalEvidenceAudience::Tool(caller_transcript),
+        )
+        .await
+        .map(LocalReadPage::into_tool_text)
+    }
+
+    async fn read_conversation_for_audience(
+        &self,
+        conversation: &str,
+        cursor: usize,
+        audience: LocalEvidenceAudience<'_>,
     ) -> Result<LocalReadPage, String> {
         if cursor > MAX_CONVERSATION_READ_CURSOR {
             return Err(format!(
@@ -1252,6 +1279,21 @@ impl GlobalReadService {
             .get_conversation(transcript_id.as_str())
             .await
             .map_err(|e| format!("transcript not found: {e}"))?;
+        if named_coordinator_transcript(&self.db, &conv)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            match audience {
+                LocalEvidenceAudience::Tool(caller) => {
+                    self.db
+                        .require_current_coordinator_transcript(caller)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                #[cfg(test)]
+                LocalEvidenceAudience::Fixture => {}
+            }
+        }
         if let Some(message_id) = message_id {
             read_conversation_around_message(&self.db, &conv, message_id, cursor)
                 .await
@@ -2745,6 +2787,12 @@ async fn load_conversation_by_slug_or_id(
             .map_err(map_db_not_found),
         Err(e) => Err(map_db_not_found(e)),
     }
+}
+
+enum LocalEvidenceAudience<'a> {
+    Tool(&'a str),
+    #[cfg(test)]
+    Fixture,
 }
 
 #[derive(Clone, Copy)]

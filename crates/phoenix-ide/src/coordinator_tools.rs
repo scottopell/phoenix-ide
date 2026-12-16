@@ -1869,7 +1869,9 @@ async fn read_local_conversation(
     let reference = service
         .resolve_self_reference(&ctx.conversation_id, reference)
         .await?;
-    service.read_conversation(&reference, cursor).await
+    service
+        .read_conversation_for_tool(&ctx.conversation_id, &reference, cursor)
+        .await
 }
 
 fn result(value: Result<String, String>) -> ToolOutput {
@@ -1938,6 +1940,50 @@ mod tests {
 
     fn tool_names(tools: &[Arc<dyn Tool>]) -> Vec<String> {
         tools.iter().map(|tool| tool.name().to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_evidence_requires_the_current_ember_caller() {
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let language = crate::llm_language::LlmLanguage::default();
+        let ember = db.get_or_create_coordinator(None, language).await.unwrap();
+        let ordinary = db
+            .create_conversation("fixture-work", "fixture-work", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let product = db
+            .provision_named_coordinator("helper", "mock", language, "mock")
+            .await
+            .unwrap();
+        let transcript = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let text = "Synthetic proposal evidence";
+        db.add_message(
+            "fixture-evidence",
+            &transcript,
+            &crate::db::MessageContent::user(text),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
+        let exact = format!("@transcript:{transcript}#message-fixture-evidence");
+        assert!(
+            read_local_conversation(&service, &context(&ordinary.id), &exact, 0)
+                .await
+                .is_err()
+        );
+        assert!(
+            read_local_conversation(&service, &context(&ember.id), &exact, 0)
+                .await
+                .unwrap()
+                .contains(text)
+        );
     }
 
     #[tokio::test]
