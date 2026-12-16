@@ -10079,6 +10079,29 @@ mod product_creation_delivery_replay_tests {
         assert_eq!(delivered_job.status, "published");
         assert!(delivered_job.staging_repo_root.is_none());
 
+        let mut events = manager
+            .subscribe(published_conversation_id)
+            .await
+            .expect("subscribe to the published conversation runtime");
+        if !db.message_exists(request_id).await.unwrap() {
+            phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
+                loop {
+                    if let SseEvent::Message { message, .. } = events
+                        .recv()
+                        .await
+                        .expect("conversation event stream stays open")
+                    {
+                        if message.message_id == *request_id {
+                            break;
+                        }
+                    }
+                }
+            })
+            .await
+            .expect("creation objective is persisted and broadcast");
+        }
+        assert!(db.message_exists(request_id).await.unwrap());
+
         let global_read = crate::api::global_read::GlobalReadService::new(
             db.clone(),
             Arc::new(db.fts_retriever()),
