@@ -253,6 +253,7 @@ async fn named_coordinator_admission_on<'e>(
 pub(crate) async fn require_unused_named_chat_id_tx(
     connection: &mut SqliteConnection,
     message_id: &str,
+    own_reserved_opening: Option<&str>,
 ) -> DbResult<()> {
     let used: bool = sqlx::query_scalar(
         "SELECT EXISTS (
@@ -263,9 +264,16 @@ pub(crate) async fn require_unused_named_chat_id_tx(
            UNION ALL
            SELECT 1 FROM steering_acceptance_receipts
            WHERE message_id = ?1 AND named_accepted_transcript_id IS NOT NULL
+           UNION ALL
+           SELECT 1 FROM continuation_dispatch_intents intent
+           JOIN conversations member ON member.id = intent.successor_conversation_id
+           JOIN coordinator_identities identity ON member.product_conversation_id = identity.product_conversation_id
+           WHERE intent.message_id = ?1 AND identity.name <> 'ember'
+             AND intent.successor_conversation_id IS NOT ?2
          )",
     )
     .bind(message_id)
+    .bind(own_reserved_opening)
     .fetch_one(connection)
     .await?;
     if used {

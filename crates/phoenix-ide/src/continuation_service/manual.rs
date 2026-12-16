@@ -433,6 +433,9 @@ async fn continue_with_operation(
         .await
         .map_err(|e| match e {
             DbError::ConversationNotFound(msg) => AppError::NotFound(msg),
+            DbError::MessageConflict(_) => AppError::Conflict(Box::new(
+                ConflictErrorResponse::new("Message ID was already used or reserved", "idempotency_conflict"),
+            )),
             DbError::ContinuationPrecondition(msg) => AppError::Conflict(Box::new(
                 ConflictErrorResponse::new(msg, "continuation_not_allowed"),
             )),
@@ -453,7 +456,6 @@ async fn continue_with_operation(
             | DbError::ProductCreationIntentInvalid(_)
             | DbError::ConversationAlreadyExists(_)
             | DbError::MessageNotFound(_)
-            | DbError::MessageConflict(_)
             | DbError::SlugExists(_)
             | DbError::TranscriptSnapshotChanged
             | DbError::Serialization(_)

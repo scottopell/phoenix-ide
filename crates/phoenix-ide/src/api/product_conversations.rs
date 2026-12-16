@@ -2256,6 +2256,17 @@ mod tests {
             )
             .await
             .unwrap();
+        let conflicting = crate::db::NewContinuationDispatchIntent::generated_predecessor_context(
+            ClientTurnKey::new(message_id.clone()).unwrap(),
+            "generated handoff".into(),
+        );
+        assert!(matches!(
+            state
+                .db
+                .continue_conversation_with_intent(&transcript, conflicting)
+                .await,
+            Err(crate::db::DbError::MessageConflict(_))
+        ));
         let (outcome, _) = state
             .db
             .continue_conversation_with_intent(
@@ -2289,6 +2300,12 @@ mod tests {
         let (status, response) = named_test_request(&state, &old_chat, bearer, Some(&valid)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["steering"], true);
+        let reconcile = format!("/api/conversations/{transcript}/messages/reconcile");
+        let payload = serde_json::json!({"message_ids": [message_id]});
+        let (status, disposition) =
+            named_test_request(&state, &reconcile, bearer, Some(&payload)).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(disposition["entries"][0]["status"], "steering_queued");
         let mut fresh = valid.clone();
         fresh["message_id"] = serde_json::json!(uuid::Uuid::new_v4().to_string());
         let (status, rejection) = named_test_request(&state, &old_chat, bearer, Some(&fresh)).await;
@@ -2328,6 +2345,34 @@ mod tests {
                 .unwrap()
                 .len(),
             1
+        );
+        let content = MessageContent::user(text);
+        let moved = crate::db::Message {
+            message_id: message_id.clone(),
+            conversation_id: successor.id.clone(),
+            sequence_id: 1,
+            origin: InputOrigin::UserApi,
+            message_type: content.message_type(),
+            content,
+            display_data: None,
+            usage_data: None,
+            created_at: phoenix_time::utc_now(),
+        };
+        state
+            .db
+            .commit_steering_drain(
+                &successor.id,
+                &[moved],
+                &ConvState::Idle,
+                phoenix_time::utc_now(),
+            )
+            .await
+            .unwrap();
+        let (_, disposition) = named_test_request(&state, &reconcile, bearer, Some(&payload)).await;
+        assert_eq!(disposition["entries"][0]["status"], "persisted");
+        assert_eq!(
+            disposition["entries"][0]["message"]["conversation_id"],
+            successor.id
         );
     }
 

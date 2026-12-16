@@ -8177,7 +8177,8 @@ impl Database {
             {
                 return Err(DbError::NamedCoordinatorInputRejected);
             }
-            named_coordinators::require_unused_named_chat_id_tx(tx, &entry.message_id).await?;
+            named_coordinators::require_unused_named_chat_id_tx(tx, &entry.message_id, None)
+                .await?;
             crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
         }
 
@@ -9718,14 +9719,20 @@ impl Database {
 
         if let Some(named_coordinators::CoordinatorIdentity::Named { .. }) = coordinator_identity {
             named_coordinators::fence_named_coordinator_admission_tx(tx, parent_id).await?;
-            if intent.is_none_or(|opening| {
+            let Some(opening) = intent.filter(|opening| {
                 opening.opening_authority
-                    != ContinuationOpeningAuthority::GeneratedPredecessorContext
-            }) {
+                    == ContinuationOpeningAuthority::GeneratedPredecessorContext
+            }) else {
                 return Err(DbError::ContinuationPrecondition(
                     "named Coordinator continuation requires generated predecessor context".into(),
                 ));
-            }
+            };
+            named_coordinators::require_unused_named_chat_id_tx(
+                tx,
+                opening.message_id.as_str(),
+                None,
+            )
+            .await?;
         }
 
         let new_id = uuid::Uuid::new_v4().to_string();

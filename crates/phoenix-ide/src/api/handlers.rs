@@ -4427,24 +4427,8 @@ async fn reconcile_accepted_messages(
 
     let mut entries = Vec::with_capacity(req.message_ids.len());
     for message_id in req.message_ids {
-        let disposition = match state.db.get_message_by_id(&message_id).await {
-            Ok(message) if message.conversation_id == id => AcceptedMessageDisposition::Persisted {
-                message: Box::new(
-                    EventPresentations::load(&state.db, [&message])
-                        .await
-                        .enrich(&message),
-                ),
-            },
-            Err(crate::db::DbError::MessageNotFound(_))
-                if queued_ids.contains(message_id.as_str()) =>
-            {
-                AcceptedMessageDisposition::SteeringQueued
-            }
-            Ok(_) | Err(crate::db::DbError::MessageNotFound(_)) => {
-                AcceptedMessageDisposition::Absent
-            }
-            Err(error) => return Err(AppError::Internal(error.to_string())),
-        };
+        let disposition =
+            reconcile_transcript_message(&state.db, &id, &message_id, &queued_ids).await?;
         entries.push(AcceptedMessageReconciliation {
             message_id,
             disposition,
@@ -4461,6 +4445,43 @@ async fn reconcile_accepted_messages(
         conversation_idle: matches!(effective_state, ConvState::Idle),
         entries,
     }))
+}
+
+async fn reconcile_transcript_message(
+    db: &crate::db::Database,
+    transcript: &str,
+    message_id: &str,
+    queued_ids: &std::collections::HashSet<&str>,
+) -> Result<AcceptedMessageDisposition, AppError> {
+    use phoenix_db::named_coordinators::NamedCoordinatorSteeringReplay;
+    let moved_steering = match db
+        .named_coordinator_steering_replay(transcript, message_id)
+        .await?
+    {
+        Some(NamedCoordinatorSteeringReplay::Pending { .. }) => {
+            return Ok(AcceptedMessageDisposition::SteeringQueued)
+        }
+        Some(NamedCoordinatorSteeringReplay::Persisted { .. }) => true,
+        _ => false,
+    };
+    match db.get_message_by_id(message_id).await {
+        Ok(message) if moved_steering || message.conversation_id == transcript => {
+            Ok(AcceptedMessageDisposition::Persisted {
+                message: Box::new(
+                    EventPresentations::load(db, [&message])
+                        .await
+                        .enrich(&message),
+                ),
+            })
+        }
+        Err(crate::db::DbError::MessageNotFound(_)) if queued_ids.contains(message_id) => {
+            Ok(AcceptedMessageDisposition::SteeringQueued)
+        }
+        Ok(_) | Err(crate::db::DbError::MessageNotFound(_)) => {
+            Ok(AcceptedMessageDisposition::Absent)
+        }
+        Err(error) => Err(AppError::Internal(error.to_string())),
+    }
 }
 
 async fn get_conversation_messages_latest(

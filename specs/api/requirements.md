@@ -524,3 +524,6 @@ AND SHALL NOT accept a duplicate or accept reuse of that identity on the success
 HTTP 200 `queued: true` means admission only. `steering: true` identifies steering admission; `already_persisted: true` identifies the existing persisted-message outcome. Neither admission nor replay claims that the model ran, a proposal exists, or an external tool effect happened exactly once.
 
 Client guidance SHALL retain the original transcript, client-generated UUID `message_id`, payload and policy for any uncertain send; never silently resend on the successor. After a confirmed refusal, resolve again before issuing a fresh intent. Follow REQ-API-031: verify the exact receiver's immutable `git_sha` via `/api/version` immediately before use and each retry, and confirm the harmless literal-text smoke on that authorized target before sending expandable content.
+
+WHEN reconciling a named steering UUID on its original transcript
+THE SYSTEM SHALL follow its durable acceptance to the current placement and report whether it is queued or persisted.
