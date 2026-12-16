@@ -6700,7 +6700,15 @@ async fn cancel_steering_message(
             .db()
             .remove_steering_entry(&id, &message_id)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(|error| match error {
+                DbError::NamedCoordinatorStaleHead => {
+                    AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                        "Resolve the current Coordinator transcript before cancelling",
+                        "stale_head",
+                    )))
+                }
+                other => AppError::Internal(other.to_string()),
+            })?;
 
         if removed {
             let broadcaster = state.runtime.conversation_broadcaster(&id).await;

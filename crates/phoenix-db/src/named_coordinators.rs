@@ -714,6 +714,10 @@ mod tests {
                 request_fingerprint: "fingerprint-a".into()
             })
         );
+        assert!(matches!(
+            db.remove_steering_entry(&root, "second").await,
+            Err(DbError::NamedCoordinatorStaleHead)
+        ));
         assert!(db.remove_steering_entry(&next.id, "second").await.unwrap());
         assert_eq!(
             db.named_coordinator_steering_replay(&root, "second")

@@ -852,7 +852,11 @@ pub async fn usage_overview(State(state): State<AppState>) -> impl IntoResponse 
             return (StatusCode::INTERNAL_SERVER_ERROR, "usage query failed").into_response();
         }
     };
-    let conv_rows = match state.db.usage_by_conversation().await {
+    let conv_rows = match state
+        .db
+        .usage_by_conversation(state.password.is_some())
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "usage_by_conversation failed");
@@ -1030,6 +1034,7 @@ pub async fn usage_overview(State(state): State<AppState>) -> impl IntoResponse 
         .usage_capacity_diagnostics(
             None,
             &(phoenix_time::utc_now() - Duration::days(30)).to_rfc3339(),
+            state.password.is_some(),
         )
         .await
     {
@@ -1116,7 +1121,11 @@ pub async fn usage_conversation_detail(
         .collect();
     totals.finish_cost();
 
-    let capacity = match state.db.usage_capacity_diagnostics(Some(&id), "").await {
+    let capacity = match state
+        .db
+        .usage_capacity_diagnostics(Some(&id), "", state.password.is_some())
+        .await
+    {
         Ok(rows) => capacity_diagnostics(rows),
         Err(error) => {
             tracing::error!(%error, "failed to load capacity diagnostics");

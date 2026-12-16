@@ -509,6 +509,9 @@ WHEN an authenticated owner resolves an exact named transcript citation, Phoenix
 
 These surfaces SHALL reject anonymous, peer and share credentials and SHALL return HTTP 403 on an instance without configured owner authentication. Named history SHALL NOT be shareable under REQ-AUTH-004/005. Guidance for external clients SHALL use the existing owner Bearer credential over verified TLS. A latest or writable ID is a snapshot, not a reservation or a tool-readiness signal.
 
+WHEN owner authentication is not configured
+THE SYSTEM SHALL omit named Coordinator conversation rows and identity-bearing capacity diagnostics from the usage overview.
+
 ### REQ-API-037: Pin Named Owner Chat to the Exact Transcript
 
 WHEN an authenticated owner on an instance with owner authentication configured sends fresh input to a named Coordinator through `POST /api/conversations/{transcript_row_id}/chat`
@@ -527,3 +530,6 @@ Client guidance SHALL retain the original transcript, client-generated UUID `mes
 
 WHEN reconciling a named steering UUID on its original transcript
 THE SYSTEM SHALL follow its durable acceptance to the current placement and report whether it is queued or persisted.
+
+WHEN cancelling a queued named Coordinator message by transcript ID
+THE SYSTEM SHALL return HTTP 409 `stale_head` if that transcript has been superseded, without silently cancelling on a different transcript or reporting success on the old one.

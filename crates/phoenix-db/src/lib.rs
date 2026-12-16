@@ -8600,7 +8600,8 @@ impl Database {
     /// Returns a database error if the delete transaction cannot be committed.
     pub async fn remove_steering_entry(&self, id: &str, message_id: &str) -> DbResult<bool> {
         let now = phoenix_time::utc_now();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await?;
         let removed = sqlx::query(
             "DELETE FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
         )
@@ -15247,7 +15248,10 @@ impl Database {
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn usage_by_conversation(&self) -> DbResult<Vec<UsageConversationModelRow>> {
+    pub async fn usage_by_conversation(
+        &self,
+        include_named: bool,
+    ) -> DbResult<Vec<UsageConversationModelRow>> {
         let rows = sqlx::query(
             "SELECT tu.root_conversation_id AS rid, tu.model AS model, tu.service_tier AS service_tier, \
              c.slug AS slug, c.title AS title, c.project_id AS project_id, \
@@ -15260,8 +15264,11 @@ impl Database {
              FROM turn_usage tu \
              LEFT JOIN conversations c ON c.id = tu.root_conversation_id \
              LEFT JOIN work_scope_environments e ON e.work_scope_id = c.work_scope_id \
+             WHERE ?1 OR NOT EXISTS (SELECT 1 FROM coordinator_identities identity \
+                 WHERE identity.product_conversation_id = c.product_conversation_id AND identity.name <> 'ember') \
              GROUP BY tu.root_conversation_id, tu.model, tu.service_tier",
         )
+        .bind(include_named)
         .fetch_all(&self.pool)
         .await?;
 
