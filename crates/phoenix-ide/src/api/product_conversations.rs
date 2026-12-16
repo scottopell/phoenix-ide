@@ -2119,6 +2119,17 @@ mod tests {
         assert_eq!(resolved["product_conversation_id"], product.as_str());
         assert_eq!(resolved["latest_transcript_row_id"], successor.id);
         assert!(resolved["writable_transcript_row_id"].is_null());
+        assert_eq!(
+            named_test_request(
+                &state,
+                &format!("/api/chains/{transcript}/qa"),
+                bearer,
+                Some(&serde_json::json!({"question": "Describe the previous work."}))
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
+        );
         let (status, response) = named_test_request(&state, &old_chat, bearer, Some(&valid)).await;
         assert_eq!(status, StatusCode::OK);
         assert_eq!(response["steering"], true);

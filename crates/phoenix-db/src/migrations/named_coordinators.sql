@@ -4,7 +4,7 @@ CREATE TABLE coordinator_identities (
             AND substr(name, 1, 1) GLOB '[a-z]'
             AND name NOT GLOB '*[^a-z0-9-]*'
             AND length(name) = length(CAST(name AS BLOB))),
-    product_conversation_id TEXT NOT NULL UNIQUE REFERENCES product_conversations(id) ON DELETE RESTRICT
+    product_conversation_id TEXT NOT NULL UNIQUE REFERENCES product_conversations(id)
 );
 
 INSERT INTO coordinator_identities (name, product_conversation_id)

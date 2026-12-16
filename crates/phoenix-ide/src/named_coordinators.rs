@@ -94,9 +94,12 @@ impl NamedCoordinators {
             return Ok(());
         }
         let model = models.default_model_id();
-        let plan = models.default_plan_for(&model).ok_or_else(|| {
-            phoenix_db::DbError::Serialization("default model has no access plan".to_owned())
-        })?;
+        let Some(plan) = models.default_plan_for(&model) else {
+            tracing::warn!(
+                "No default model route; unprovisioned named Coordinators remain unavailable"
+            );
+            return Ok(());
+        };
         for name in self.0.keys() {
             db.provision_named_coordinator(
                 name,
@@ -113,6 +116,45 @@ impl NamedCoordinators {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn missing_default_model_route_does_not_block_startup_or_rebind_names() {
+        let db = Database::open_in_memory().await.unwrap();
+        let existing = db
+            .provision_named_coordinator(
+                "helper",
+                "fixture-model",
+                crate::llm_language::LlmLanguage::default(),
+                "fixture-plan",
+            )
+            .await
+            .unwrap();
+        let config = NamedCoordinators::parse(
+            r#"
+            version = 1
+            [coordinators.helper]
+            enabled = true
+            instructions = "Use approved tools only."
+            [coordinators.other]
+            enabled = true
+            instructions = "Use approved tools only."
+        "#,
+        )
+        .unwrap();
+        let registry = ModelRegistry::new(&phoenix_llm::LlmConfig::default());
+        assert!(registry
+            .default_plan_for(&registry.default_model_id())
+            .is_none());
+        config.provision(&db, &registry).await.unwrap();
+        assert_eq!(
+            db.coordinator_product_id_by_name("helper").await.unwrap(),
+            Some(existing)
+        );
+        assert_eq!(
+            db.coordinator_product_id_by_name("other").await.unwrap(),
+            None
+        );
+    }
 
     #[test]
     fn only_valid_enabled_names_load_and_errors_disclose_no_values() {

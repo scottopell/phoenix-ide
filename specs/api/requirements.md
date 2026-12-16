@@ -495,7 +495,7 @@ WHEN an authenticated owner requests `GET /api/coordinators/{name}` on an instan
 THE SYSTEM SHALL resolve the exact enabled name without creating a conversation or starting a turn
 AND SHALL return HTTP 200 with `name`, immutable `product_conversation_id`, snapshot `latest_transcript_row_id`, nullable `writable_transcript_row_id`, and `history_url`
 AND SHALL report a null writable ID when the head cannot accept direct input or steering, including while its continuation opening is pending; the client can wait and resolve again
-AND SHALL return 404 for an unknown, disabled or unconfigured name without falling back to Ember.
+AND SHALL return 404 for an unknown, disabled, unconfigured or not yet provisioned name without falling back to Ember.
 
 The reserved name `ember` SHALL resolve only if Ember exists and SHALL link to `/api/global/coordinator/history/{reference}` using Ember's root transcript ID. A named Coordinator's `history_url` SHALL be `/api/coordinators/by-id/{product_conversation_id}/history`.
 

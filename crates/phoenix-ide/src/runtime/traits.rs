@@ -1854,6 +1854,10 @@ impl<T: ToolExecutor + ?Sized> ToolExecutor for Arc<T> {
         (**self).coordinator_skill_catalog()
     }
 
+    async fn require_current_named_coordinator(&self) -> Result<(), String> {
+        (**self).require_current_named_coordinator().await
+    }
+
     fn coordinator_extension_prompt(&self) -> Option<String> {
         (**self).coordinator_extension_prompt()
     }

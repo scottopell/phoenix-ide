@@ -295,21 +295,13 @@ pub async fn stream_chain(
 /// surfaced as 404 here instead of bubbling up as 500 from the Q&A backend.
 async fn validate_chain_root(state: &AppState, root_id: &str) -> Result<(), AppError> {
     super::handlers::require_configured_owner_for_transcript(state, root_id).await?;
-    if let Some(coordinator_id) = state
+    if state
         .db
-        .coordinator_conversation_id()
+        .is_coordinator_conversation(root_id)
         .await
         .map_err(db_to_app)?
     {
-        let coordinator_root = state
-            .db
-            .chain_root_of(&coordinator_id)
-            .await
-            .map_err(db_to_app)?
-            .unwrap_or(coordinator_id);
-        if coordinator_root == root_id {
-            return Err(AppError::NotFound(format!("no chain rooted at {root_id}")));
-        }
+        return Err(AppError::NotFound(format!("no chain rooted at {root_id}")));
     }
 
     // chain_root_of returns None when the conversation does not exist; the
