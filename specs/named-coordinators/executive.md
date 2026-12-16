@@ -44,3 +44,52 @@ Proposed; integration and end-to-end verification pending. No live service, cred
    ```
 
 4. Keep the returned `history_url` (`/api/coordinators/by-id/11111111-1111-4111-8111-111111111111/history` in this example), and follow `before` while `has_older` with `message_limit=30`. Use `@transcript:22222222-2222-4222-8222-222222222222#message-<persisted-message-id>` to cite the exact mock result, e.g. `{"proposal_id":"mock-001"}`. Resolve the name again for the next intent; retry an uncertain prior send only on its exact original transcript, using its original UUID and payload.
+
+### Read a proposal back
+
+Example `200` from `GET /api/coordinators/by-id/11111111-1111-4111-8111-111111111111/history?message_limit=30` after the direct send above, before continuation (selected response fields):
+
+```json
+{
+  "product_conversation_id": "11111111-1111-4111-8111-111111111111",
+  "canonical_route": "/api/coordinators/by-id/11111111-1111-4111-8111-111111111111/history",
+  "latest_transcript_row_id": "22222222-2222-4222-8222-222222222222",
+  "writable_transcript_row_id": "22222222-2222-4222-8222-222222222222",
+  "latest_opening": {"status": "none"},
+  "segments": [{
+    "segment_ordinal": 0,
+    "transcript_row_id": "22222222-2222-4222-8222-222222222222",
+    "messages": [
+      {
+        "message_id": "22222222-2222-4222-8222-222222222222:33333333-3333-4333-8333-333333333333",
+        "conversation_id": "22222222-2222-4222-8222-222222222222",
+        "sequence_id": 1,
+        "message_type": "user",
+        "origin": {"kind": "user_api"},
+        "content": {"text": "Find one eligible synthetic 1:1 and save a proposal. Do not book it. Report the proposal ID."}
+      },
+      {
+        "message_id": "44444444-4444-4444-8444-444444444444",
+        "conversation_id": "22222222-2222-4222-8222-222222222222",
+        "sequence_id": 3,
+        "message_type": "tool",
+        "content": {"tool_use_id": "fixture-call", "content": "{\"proposal_id\":\"mock-001\"}", "is_error": false}
+      }
+    ]
+  }],
+  "before": null,
+  "has_older": false
+}
+```
+
+After continuation the same URL shows the new latest transcript and the original segments. Follow the opaque history cursor if the old records are off-page. Use the returned `conversation_id` and `message_id` for citations. The mock proposal ID is a tool result, not derived from the chat UUID; Phoenix does not guarantee a one-to-one mapping from chat inputs to tool results.
+
+| Chat response | What the UUID identifies in this implementation |
+| --- | --- |
+| `{"queued":true}` | Accepted direct input. There may be no history row yet. When it materializes, its user message has `message_id = <original transcript>:<UUID>` on the original transcript. |
+| `{"queued":true,"steering":true}` | Accepted steering, not a history row yet. When drained, the user message keeps the raw UUID. If still queued when continuation moves the queue, it can appear on the successor; read its actual `conversation_id` from history. A message already in history doesn't move. |
+| `{"queued":true,"already_persisted":true}` | An exact retry found the materialized input. The response does not carry the history row ID, transcript ID, proposal ID or completion status. Use product history to find the row. |
+
+**After a timeout or head move:** Retry the exact original transcript, UUID and intent, including `literal_text`. A durable receipt can still report pending admission, materialization or `409 turn_terminal` after the head moves. If the old row refuses a new admission as `409 stale_head`, don't send that UUID to the successor. A timeout or a missing row on a history page is not proof that the earlier attempt did not commit. The transcript-local accepted-message reconciliation endpoint is not a cross-head receipt lookup. If you cannot establish what happened, leave the outcome unknown rather than automatically issuing a new UUID. The generated opening on the successor is a separate input, not a replay of the original UUID.
+
+**Version and side-effect limits:** `/api/version` is a client-side preflight, not a server-checked write precondition. `/chat` does not bind a request to the verified SHA or promise the receiver won't change between the check and admission. Admission or materialization does not prove the model finished, a proposal exists, or an MCP side effect ran exactly once.
