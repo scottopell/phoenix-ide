@@ -756,8 +756,8 @@ async fn get_named_coordinator_history(
     Query(query): Query<CoordinatorHistoryQuery>,
 ) -> Result<Json<CoordinatorConversationSnapshotView>, AppError> {
     require_configured_coordinator_auth(&state)?;
-    let product_id =
-        ProductConversationId::parse(&id).map_err(|_| AppError::NotFound(id.clone()))?;
+    let product_id = ProductConversationId::parse(&id)
+        .map_err(|error| AppError::BadRequest(error.to_string()))?;
     if state
         .db
         .product_conversation_kind(&product_id)
