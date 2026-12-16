@@ -333,6 +333,7 @@ async fn require_named_direct_input_tx(
     {
         return Err(DbError::NamedCoordinatorInputRejected);
     }
+    let qualified_id = qualify_direct_message_id(&input.conversation().0, &submitted.message_id);
     match (&submitted.origin, submitted.expansion_policy) {
         (InputOrigin::UserApi, SubmittedDirectTurnExpansionPolicy::LiteralText)
             if delivery.llm_text.is_none() =>
@@ -340,6 +341,15 @@ async fn require_named_direct_input_tx(
             crate::named_coordinators::require_unused_named_chat_id_tx(
                 connection,
                 &submitted.message_id,
+                None,
+            )
+            .await?;
+            if submitted.message_id.contains(':') {
+                return Err(DbError::NamedCoordinatorInputRejected);
+            }
+            crate::named_coordinators::require_unused_named_chat_id_tx(
+                connection,
+                &qualified_id,
                 None,
             )
             .await?;
@@ -374,7 +384,12 @@ async fn require_named_direct_input_tx(
                 Some(&input.conversation().0),
             )
             .await?;
-            Ok(())
+            crate::named_coordinators::require_unused_named_chat_id_tx(
+                connection,
+                &qualified_id,
+                Some(&input.conversation().0),
+            )
+            .await
         }
         _ => Err(DbError::NamedCoordinatorInputRejected),
     }

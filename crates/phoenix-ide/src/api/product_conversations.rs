@@ -2076,7 +2076,7 @@ mod tests {
             let entry = SteerEntry {
                 origin: InputOrigin::UserApi,
                 text: "Synthetic input".into(),
-                message_id: format!("{transcript}:fixture-{index}"),
+                message_id: format!("{transcript}-fixture-{index}"),
                 llm_text: None,
                 user_agent: None,
                 images: vec![],
@@ -2118,7 +2118,7 @@ mod tests {
         }
         state
             .db
-            .remove_steering_entry(&transcript, &format!("{transcript}:fixture-0"))
+            .remove_steering_entry(&transcript, &format!("{transcript}-fixture-0"))
             .await
             .unwrap();
         let (_, lookup) = named_test_request(

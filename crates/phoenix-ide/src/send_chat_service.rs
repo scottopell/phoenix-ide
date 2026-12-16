@@ -2107,6 +2107,30 @@ mod tests {
             MessageExpansionPolicy::LiteralText,
         );
         let repo = db.workflow_repository();
+        let occupied = format!("{head}:occupied");
+        db.add_message(
+            &occupied,
+            &head,
+            &crate::db::MessageContent::user("Synthetic earlier steering"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let collision = input(
+            &head,
+            "occupied",
+            "literal",
+            InputOrigin::UserApi,
+            MessageExpansionPolicy::LiteralText,
+        );
+        assert!(matches!(
+            repo.accept_authoritative_turn(&collision)
+                .await
+                .established()
+                .unwrap(),
+            Err(DbError::MessageConflict(_))
+        ));
         let original = input(
             &head,
             "accepted",

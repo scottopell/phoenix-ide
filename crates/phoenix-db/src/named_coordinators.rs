@@ -304,6 +304,21 @@ pub(crate) async fn require_unreserved_named_opening_id_tx(
     Ok(())
 }
 
+pub(crate) async fn require_unqualified_steering_id_tx(
+    connection: &mut SqliteConnection,
+    message_id: &str,
+) -> DbResult<()> {
+    if let Some((transcript, _)) = message_id.split_once(':') {
+        if named_coordinator_admission_on(connection, transcript)
+            .await?
+            .is_some()
+        {
+            return Err(DbError::MessageConflict(message_id.into()));
+        }
+    }
+    Ok(())
+}
+
 /// Check the current named head inside the admission transaction.
 /// Returns whether the transcript is a named Coordinator.
 pub(crate) async fn fence_named_coordinator_admission_tx(
@@ -654,6 +669,13 @@ mod tests {
                 Err(DbError::MessageConflict(_))
             ));
         }
+        let qualified_chat =
+            crate::workflow::qualify_direct_message_id(&next.id, "future-owner-input");
+        assert!(matches!(
+            db.append_steering_entry(&ordinary.id, &steer(&qualified_chat), "fixture")
+                .await,
+            Err(DbError::MessageConflict(_))
+        ));
         assert!(db
             .get_steering_queue(&ordinary.id)
             .await
