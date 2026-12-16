@@ -350,7 +350,11 @@ mod tests {
             .get_or_create_coordinator(None, LlmLanguage::default())
             .await
             .unwrap();
-        let (_, head) = provision(&db, "helper").await;
+        let product = db
+            .provision_named_coordinator("helper", "mock", LlmLanguage::default(), "mock")
+            .await
+            .unwrap();
+        let head = head(&db, &product).await;
         db.add_message(
             "existing-message",
             &ember.id,
