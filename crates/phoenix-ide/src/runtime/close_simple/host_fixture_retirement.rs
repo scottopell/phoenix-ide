@@ -289,10 +289,24 @@ pub(super) fn retire_fresh(
     processes: &dyn OwnedProcesses,
 ) -> Result<ManagedRootRetirementReceipt, RetirementFailure> {
     let mut effect_possible = false;
-    let result = retire_fresh_inner(plan, temp, processes, &mut effect_possible);
+    let result = retire_fresh_inner(plan, temp, processes, &mut effect_possible, false);
     result.map_err(|error| RetirementFailure {
         error,
         effect_possible,
+    })
+}
+
+pub(super) fn interrupt_after_checked_rename(
+    plan: &ValidatedManagedPlan,
+    temp: &Path,
+    processes: &dyn OwnedProcesses,
+) -> Result<ManagedRootRetirementReceipt, RetirementFailure> {
+    let mut effect_possible = false;
+    retire_fresh_inner(plan, temp, processes, &mut effect_possible, true).map_err(|error| {
+        RetirementFailure {
+            error,
+            effect_possible,
+        }
     })
 }
 
@@ -302,6 +316,7 @@ fn retire_fresh_inner(
     temp: &Path,
     processes: &dyn OwnedProcesses,
     effect_possible: &mut bool,
+    interrupt: bool,
 ) -> io::Result<ManagedRootRetirementReceipt> {
     let fixture = Fixture::bind(temp)?;
     let [w]: [_; 1] = plan
@@ -376,6 +391,11 @@ fn retire_fresh_inner(
     }
     same(fstat(&root)?, named(&checkout.parent, guard)?)?;
     absent(&checkout.parent, checkout.leaf)?;
+    if interrupt {
+        return Err(io::Error::other(
+            "injected interruption after checked rename",
+        ));
+    }
     // Ordinary writer detection counts even read-only directory FDs. Don't
     // exempt our PID or suppress a positive result: keep the parent, read-only
     // gitfile and registration pinned; rebind the moved dir after the probe.

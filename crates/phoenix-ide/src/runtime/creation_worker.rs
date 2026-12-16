@@ -10234,52 +10234,33 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
         assert_eq!(outcomes, 0);
-        let close_result = close_manager
+        let close_error = close_manager
             .close_product_conversation_fixture(
                 "mixed-project-close-test",
                 &published_product,
                 &state.temp,
             )
             .await
-            .expect("run the disposable guarded Close path against the published Project");
-        assert_eq!(
-            close_result,
-            crate::runtime::close_simple::CloseResult::Closed {
-                deleted_worktrees: 1
-            }
-        );
-        assert!(
-            !managed_checkout.exists(),
-            "Close retires the managed checkout"
-        );
-        assert!(
-            !admin_dir.exists(),
-            "Close retires its Git worktree registration"
-        );
-        assert_eq!(registration_count(), 0);
-        let (lifecycle, retired_reason, retired_at): (String, Option<String>, Option<String>) =
-            sqlx::query_as(
-                "SELECT lifecycle, retired_reason, retired_at FROM work_scopes WHERE id = ?1",
-            )
-            .bind(&managed_scope_id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(lifecycle, "retired");
-        assert_eq!(retired_reason.as_deref(), Some("closed"));
-        assert!(retired_at.is_some());
-        let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'")
-            .bind(published_conversation_id)
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
-        assert_eq!(outcomes, 1);
+            .expect_err("fixture refuses without scope exclusion");
+        assert!(format!("{close_error:?}").contains("fixture scope exclusion is not established"));
+        assert!(managed_checkout.is_dir() && admin_dir.is_dir());
+        assert_eq!(registration_count(), 1);
         assert!(matches!(
             db.rerunnable_close_target(&published_product)
                 .await
                 .unwrap(),
-            crate::db::RerunnableCloseLookup::History
+            crate::db::RerunnableCloseLookup::Open(_)
         ));
+        let lifecycle: String =
+            sqlx::query_scalar("SELECT lifecycle FROM work_scopes WHERE id = ?1")
+                .bind(&managed_scope_id)
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(lifecycle, "active");
+        let outcomes: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM messages WHERE conversation_id = ?1 AND message_id LIKE 'close-outcome:%'")
+            .bind(published_conversation_id).fetch_one(db.pool()).await.unwrap();
+        assert_eq!(outcomes, 0);
         for (path, expected) in shared_content {
             assert_eq!(
                 std::fs::read(path).expect("Close preserves shared and unrelated content"),

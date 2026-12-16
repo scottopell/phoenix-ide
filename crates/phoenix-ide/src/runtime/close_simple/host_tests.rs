@@ -347,12 +347,15 @@ pub(crate) async fn close_published_mixed_project(
             .is_some_and(|admin| admin.is_dir()),
         "refusal must preserve the exact checkout's Git registration"
     );
-    assert!(matches!(
-        db.rerunnable_close_target(&fixture.product)
-            .await
-            .expect("reload published Project after refusal"),
-        crate::db::RerunnableCloseLookup::Open(_)
-    ), "refusal must not move the Project to History");
+    assert!(
+        matches!(
+            db.rerunnable_close_target(&fixture.product)
+                .await
+                .expect("reload published Project after refusal"),
+            crate::db::RerunnableCloseLookup::Open(_)
+        ),
+        "refusal must not move the Project to History"
+    );
     for (path, expected) in &fixture.shared_content {
         assert_eq!(
             std::fs::read(path).expect("shared content must survive Close"),
@@ -1210,6 +1213,33 @@ mod fresh_effect {
                 witness: self.witness.clone(),
             }])
         }
+    }
+
+    #[test]
+    fn interrupted_managed_registration_identity_is_unverifiable() {
+        let case = Case::new(0);
+        let failure = {
+            let plan = case.plan().unwrap();
+            fixture_retirement::interrupt_after_checked_rename(
+                &plan,
+                case.temp.path(),
+                &IdleFixture::default(),
+            )
+            .unwrap_err()
+        };
+        assert!(failure.effect_possible);
+        assert_eq!(
+            failure.error.to_string(),
+            "injected interruption after checked rename"
+        );
+        assert!(!case.checkout.exists());
+        assert!(case.guard.is_dir() && case.admin.is_dir());
+        assert!(
+            case.plan().is_err(),
+            "fresh inspection must refuse the interrupted path"
+        );
+        assert!(case.guard.is_dir() && case.admin.is_dir());
+        assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
     }
 
     #[test]
