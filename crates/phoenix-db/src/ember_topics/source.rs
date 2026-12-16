@@ -572,7 +572,7 @@ mod tests {
     }
 
     async fn tool_rows(db: &Database, transcript: &str, count: i64) {
-        sqlx::query(
+        crate::list_write::query(
             "WITH RECURSIVE numbers(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM numbers WHERE n<?2)
              INSERT INTO messages(message_id, conversation_id, sequence_id, message_type, content, created_at)
              SELECT ?1 || '-tool-' || n, ?1, n*3, 'tool', 'ignored opaque payload', '2025-01-01T00:00:00Z'
@@ -596,7 +596,10 @@ mod tests {
         .unwrap();
         match db.continue_conversation(transcript).await.unwrap() {
             ContinueOutcome::Created(next) => next.id,
-            outcome => panic!("expected continuation: {outcome:?}"),
+            outcome @ (ContinueOutcome::AlreadyContinued(_)
+            | ContinueOutcome::ParentNotContextExhausted { .. }) => {
+                panic!("expected continuation: {outcome:?}")
+            }
         }
     }
 

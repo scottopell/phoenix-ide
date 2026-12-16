@@ -32,7 +32,7 @@ async fn user(db: &Database, transcript: &str, id: &str, sequence: i64, text: &s
 }
 
 async fn tools(db: &Database, ember: &str, first: i64, last: i64) {
-    sqlx::query("WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i+1 FROM n WHERE i<?3)
+    crate::list_write::query("WITH RECURSIVE n(i) AS (SELECT ?2 UNION ALL SELECT i+1 FROM n WHERE i<?3)
         INSERT INTO messages(message_id, conversation_id, sequence_id, message_type, content, created_at)
         SELECT 'tool-'||i, ?1, 3*i, 'tool', 'not prose', '2025-01-01T00:00:00Z' FROM n ORDER BY i")
         .bind(ember).bind(first).bind(last).execute(db.pool()).await.unwrap();
@@ -138,12 +138,10 @@ async fn unattended_burst_reaches_three_independent_leads_within_budget() {
     loop {
         simulated_us += 250_000;
         assert!(simulated_us < 120_000_000, "worker did not catch up");
-        let Step::Ready(batch) = (match db.ember_topic_prepare(simulated_us, true).await.unwrap() {
+        let batch = match db.ember_topic_prepare(simulated_us, true).await.unwrap() {
             Step::Progress => continue,
             Step::Idle => break,
-            ready => ready,
-        }) else {
-            unreachable!()
+            Step::Ready(batch) => batch,
         };
         assert!(batch
             .batch

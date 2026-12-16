@@ -910,7 +910,12 @@ async fn candidates(tx: &mut Tx<'_>, fragments: &[SourceFragment]) -> DbResult<V
         .map(|f| f.text.as_str())
         .collect::<Vec<_>>()
         .join("\n");
-    sqlx::query("SELECT topic_id, title, text, posture FROM ember_topic_heads
+    sqlx::query("SELECT topic_id, title, posture,
+                 CASE WHEN EXISTS (SELECT 1 FROM ember_topic_feedback_matches f
+                                   WHERE f.claim_id = h.claim_id AND f.correction IS NOT NULL)
+                      THEN 'Owner corrected this claim; use new source evidence instead.'
+                      ELSE h.text END AS text
+                 FROM ember_topic_heads h
                  ORDER BY (instr(lower(?), lower(title)) > 0) DESC,
                           ordinal DESC, sequence DESC, part DESC, byte_start DESC, topic_id DESC LIMIT ?")
         .bind(source_prose)
@@ -1424,6 +1429,17 @@ mod tests {
                 .unwrap()
                 .corrected
         );
+        let mut tx = db.pool().begin().await.unwrap();
+        let against_corrected_claim = candidates(&mut tx, &[]).await.unwrap();
+        let candidate = against_corrected_claim
+            .iter()
+            .find(|c| c.id == selected.id)
+            .unwrap();
+        assert_eq!(
+            candidate.where_left,
+            "Owner corrected this claim; use new source evidence instead."
+        );
+        tx.commit().await.unwrap();
         let moved = Change {
             topic_id: Some(selected.id),
             ..change(&transcript, 8, 0, Posture::Waiting, ClaimKind::Decision)
