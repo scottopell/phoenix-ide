@@ -3036,11 +3036,7 @@ mod tests {
             let policy_retriever = Arc::new(ValidatedFixtureRetriever(policy_db.fts_retriever()));
             let policy_service = GlobalReadService::new(policy_db, policy_retriever.clone());
             if case_id == "broad-common" {
-                let request = policy_service
-                    .search_request(query)
-                    .await
-                    .expect("broad policy")
-                    .with_limit(1000);
+                let request = GlobalReadService::search_request(query).with_limit(1000);
                 let eligible = phoenix_time::timer::timeout(
                     std::time::Duration::from_secs(300),
                     policy_retriever.retrieve(request),
@@ -3070,10 +3066,7 @@ mod tests {
                     10,
                 )
             } else {
-                policy_service
-                    .search_request(query)
-                    .await
-                    .expect("build search request")
+                GlobalReadService::search_request(query)
             };
             let lexical_expression = crate::db::Fts5Retriever::lexical_expression(&policy_request);
             let policy = serde_json::json!({

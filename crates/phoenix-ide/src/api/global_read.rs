@@ -1125,7 +1125,7 @@ impl GlobalReadService {
         }
         let hits = self
             .message_retriever
-            .retrieve(self.search_request(query).await?)
+            .retrieve(Self::search_request(query))
             .await
             .map_err(|e| format!("search failed: {e}"))?;
         Ok(hits)
@@ -1144,17 +1144,12 @@ impl GlobalReadService {
         }
     }
 
-    pub(crate) async fn search_request(&self, query: &str) -> Result<RetrievalRequest, String> {
-        let coordinator_chain = self
-            .db
-            .coordinator_retrieval_exclusions()
-            .await
-            .map_err(|error| format!("failed to read Coordinator retrieval exclusions: {error}"))?;
-        Ok(RetrievalRequest::natural_language(
+    pub(crate) fn search_request(query: &str) -> RetrievalRequest {
+        RetrievalRequest::natural_language(
             query,
-            RetrievalScope::GlobalExcluding(coordinator_chain),
+            RetrievalScope::GlobalExcludingCoordinators,
             SEARCH_TOP_K,
-        ))
+        )
     }
 
     pub(crate) async fn read_event_evidence(
@@ -4094,6 +4089,96 @@ mod tests {
             coordinator.id
         )));
         assert!(!rendered.contains(&format!("@conv:{}", coordinator.product_conversation_id)));
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_successor_created_after_search_is_planned_does_not_leak() {
+        use crate::db::{
+            ContinueOutcome, ConvState, MessageContent, NewContinuationDispatchIntent,
+        };
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let product = db
+            .provision_named_coordinator(
+                "helper",
+                "mock",
+                crate::llm_language::LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let root = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let request = GlobalReadService::search_request("fixtureword");
+        db.update_conversation_state(
+            &root,
+            &ConvState::ContextExhausted {
+                summary: "Carry context".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let (ContinueOutcome::Created(next), _) = db
+            .continue_conversation_with_intent(
+                &root,
+                NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::new("opening").unwrap(),
+                    "Carry context".into(),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected successor");
+        };
+        db.add_message(
+            "named-search-hit",
+            &next.id,
+            &MessageContent::user("fixtureword"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ordinary = db
+            .create_conversation(
+                "ordinary-recall",
+                "ordinary-recall",
+                "/tmp",
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        db.add_message(
+            "ordinary-search-hit",
+            &ordinary.id,
+            &MessageContent::user("fixtureword"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let retriever = db.fts_retriever();
+        assert_eq!(
+            retriever
+                .retrieve(RetrievalRequest::natural_language(
+                    "fixtureword",
+                    RetrievalScope::Global,
+                    10
+                ))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let filtered = retriever.retrieve(request).await.unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].conversation_id, ordinary.id);
     }
 
     #[tokio::test]

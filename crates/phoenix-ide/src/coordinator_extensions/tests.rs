@@ -1477,7 +1477,7 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
         ),
     );
     let extensions = ExtensionRuntime::with_named(fixture.snapshot(), config());
-    assert!(extensions.connect_and_report().await.is_empty());
+    assert!(extensions.prepare_named_recovery().await);
     let state = proposal_state(db.clone(), model.clone(), extensions.clone());
     state.runtime.start_direct_turn_worker().await.unwrap();
     proposal_chat(&state, transcript, "literal steering smoke test").await;
@@ -1558,7 +1558,7 @@ async fn named_coordinator_mock_proposal_survives_continuation_and_restart() {
     drop(db);
     let db = Database::open(db_path).await.unwrap();
     let extensions = ExtensionRuntime::with_named(fixture.snapshot(), config());
-    assert!(extensions.connect_and_report().await.is_empty());
+    assert!(extensions.prepare_named_recovery().await);
     let state = proposal_state(db, model, extensions.clone());
     state.runtime.resume_pending_continuations().await.unwrap();
     state.runtime.start_direct_turn_worker().await.unwrap();

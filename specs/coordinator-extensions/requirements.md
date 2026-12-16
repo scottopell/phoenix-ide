@@ -119,6 +119,9 @@ THE SYSTEM SHALL make that snapshot part of the runtime manager at construction,
 no Coordinator runtime, including one recovered during startup, is built without
 it.
 
+WHEN named Coordinators are enabled
+THE SYSTEM SHALL give activated MCP servers one bounded startup connection attempt before recovering named turns.
+
 THE SYSTEM SHALL NOT include configuration file content, including quoted values
 and source excerpts, in parse diagnostics or logs; a parse failure reports the
 parser's message with quoted text redacted and the line number.

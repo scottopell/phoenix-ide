@@ -953,6 +953,8 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         named,
     );
 
+    let started_extensions = coordinator_extensions.prepare_named_recovery().await;
+
     // Create application state
     let state = AppState::new(
         db,
@@ -968,7 +970,9 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         &mut startup,
     )
     .await?;
-    tokio::spawn(async move { coordinator_extensions.connect().await });
+    if !started_extensions {
+        tokio::spawn(async move { coordinator_extensions.connect().await });
+    }
 
     startup.enter("start_background_services");
     if let Some(recorder) = resource_recorder {

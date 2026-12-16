@@ -739,7 +739,7 @@ async fn get_coordinator_by_name(
     } else {
         named_history_url(&product_id)
     };
-    let writable_transcript_row_id = coordinator_writable_transcript(&snapshot);
+    let writable_transcript_row_id = coordinator_writable_transcript(&snapshot, !is_ember);
     Ok(Json(CoordinatorLookupResponse {
         name,
         product_conversation_id: product_id,
@@ -786,7 +786,11 @@ async fn get_named_coordinator_history(
         )
         .await
         .map_err(db_to_app)?;
-    let writable = state.named_coordinator_enabled(&name);
+    let writable = if state.named_coordinator_enabled(&name) {
+        coordinator_writable_transcript(&snapshot, true)
+    } else {
+        None
+    };
     coordinator_history_view(
         &state,
         snapshot,
@@ -810,6 +814,7 @@ fn coordinator_cursor(cursor: Option<&AggregateCursor>) -> Option<(i64, i64, Str
 
 fn coordinator_writable_transcript(
     snapshot: &crate::db::CoordinatorConversationSnapshotRead,
+    check_steering_capacity: bool,
 ) -> Option<String> {
     let latest = &snapshot
         .aggregate
@@ -817,7 +822,12 @@ fn coordinator_writable_transcript(
         .last()?
         .transcript_row
         .conversation;
-    (accepts_user_message_direct_or_steering(&latest.state)
+    let accepts_input = if check_steering_capacity && snapshot.latest_steering_queue_full {
+        crate::send_chat_service::accepts_fresh_input_at_steering_capacity(&latest.state)
+    } else {
+        accepts_user_message_direct_or_steering(&latest.state)
+    };
+    (accepts_input
         && latest.continued_in_conv_id.is_none()
         && !snapshot.latest_opening.is_pending())
     .then(|| latest.id.clone())
@@ -860,7 +870,8 @@ async fn get_coordinator_history_snapshot(
         )
         .await
         .map_err(db_to_app)?;
-    coordinator_history_view(&state, snapshot, cursor.as_ref(), limit, None, true).await
+    let writable = coordinator_writable_transcript(&snapshot, false);
+    coordinator_history_view(&state, snapshot, cursor.as_ref(), limit, None, writable).await
 }
 
 async fn coordinator_history_view(
@@ -869,13 +880,8 @@ async fn coordinator_history_view(
     cursor: Option<&AggregateCursor>,
     limit: usize,
     canonical_route: Option<String>,
-    writes_enabled: bool,
+    writable: Option<String>,
 ) -> Result<Json<CoordinatorConversationSnapshotView>, AppError> {
-    let writable = if writes_enabled {
-        coordinator_writable_transcript(&snapshot)
-    } else {
-        None
-    };
     let aggregate = snapshot.aggregate;
     tracing::Span::current().record(
         "product_conversation.id",
@@ -2017,6 +2023,55 @@ mod tests {
                 "{path}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_lookup_and_history_report_a_full_steering_queue() {
+        use phoenix_core::domain::{db_schema::InputOrigin, sm_event::SteerEntry};
+        let (state, product, transcript) = named_test_state().await;
+        state
+            .db
+            .update_conversation_state(&transcript, &ConvState::LlmRequesting { attempt: 1 })
+            .await
+            .unwrap();
+        for index in 0..crate::db::MAX_STEERING_QUEUE_DEPTH {
+            let entry = SteerEntry {
+                origin: InputOrigin::UserApi,
+                text: "Synthetic input".into(),
+                message_id: format!("fixture-{index}"),
+                llm_text: None,
+                user_agent: None,
+                images: vec![],
+                files: vec![],
+                skill_invocation: None,
+            };
+            state
+                .db
+                .append_steering_entry(&transcript, &entry, "fixture")
+                .await
+                .unwrap();
+        }
+        let history = named_history_url(&product);
+        for path in ["/api/coordinators/helper", &history] {
+            let (status, result) =
+                named_test_request(&state, path, Some(NAMED_TEST_OWNER), None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(result["latest_transcript_row_id"], transcript);
+            assert!(result["writable_transcript_row_id"].is_null());
+        }
+        state
+            .db
+            .remove_steering_entry(&transcript, "fixture-0")
+            .await
+            .unwrap();
+        let (_, lookup) = named_test_request(
+            &state,
+            "/api/coordinators/helper",
+            Some(NAMED_TEST_OWNER),
+            None,
+        )
+        .await;
+        assert_eq!(lookup["writable_transcript_row_id"], transcript);
     }
 
     #[tokio::test]

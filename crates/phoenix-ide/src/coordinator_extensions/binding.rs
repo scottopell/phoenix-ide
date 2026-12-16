@@ -61,6 +61,15 @@ impl ExtensionRuntime {
         self.manager.shutdown().await;
     }
 
+    /// With named execution enabled, complete the initial connection attempt before turn recovery.
+    pub(crate) async fn prepare_named_recovery(&self) -> bool {
+        if self.named.is_empty() {
+            return false;
+        }
+        self.connect().await;
+        true
+    }
+
     /// Connect the activated servers, wait (bounded) for them to settle, and
     /// warn about each server that did not become ready.
     pub async fn connect(&self) {

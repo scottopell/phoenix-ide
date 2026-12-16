@@ -7333,6 +7333,8 @@ async fn get_by_slug(
         Err(error) => return Err(error.into()),
     };
 
+    require_configured_owner_for_transcript(&state, &conversation.id).await?;
+
     let stable =
         stable_transcript_read(state.runtime.db(), &conversation.id, |db, id, _attempt| {
             Box::pin(async move {
@@ -7353,8 +7355,6 @@ async fn get_by_slug(
         .filter_map(|m| m.usage_data.as_ref())
         .next_back()
         .map_or(0, crate::db::UsageData::context_window_used);
-
-    require_configured_owner_for_transcript(&state, &conversation.id).await?;
 
     Ok(Json(ConversationWithMessagesResponse {
         conversation: conversation_to_json_with_seed(&state, &conversation, true).await?,

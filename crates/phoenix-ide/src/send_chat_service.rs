@@ -1194,6 +1194,11 @@ pub(crate) fn accepts_user_message_direct_or_steering(state: &ConvState) -> bool
     acceptability.is_ok() || should_enqueue_steering(&acceptability)
 }
 
+pub(crate) fn accepts_fresh_input_at_steering_capacity(state: &ConvState) -> bool {
+    check_user_message_acceptable(state).is_ok()
+        && !pending_queue_fences_direct_acceptance(state, true)
+}
+
 fn should_enqueue_steering(acceptability: &Result<(), TransitionError>) -> bool {
     matches!(
         acceptability,

@@ -233,6 +233,7 @@ pub struct ProductConversationSnapshotRead {
 pub struct CoordinatorConversationSnapshotRead {
     pub aggregate: ProductConversationAggregate,
     pub latest_opening: ContinuationOpeningRead,
+    pub latest_steering_queue_full: bool,
     pub messages: Vec<(i64, crate::Message)>,
     pub requested_transcript_row_id: String,
 }
@@ -1146,18 +1147,6 @@ impl Database {
         result
     }
 
-    /// Transcript IDs excluded from general conversation retrieval.
-    ///
-    /// # Errors
-    /// Returns an error if Coordinator transcript membership cannot be read.
-    pub async fn coordinator_retrieval_exclusions(&self) -> DbResult<Vec<String>> {
-        Ok(
-            sqlx::query_scalar("SELECT id FROM conversations WHERE runtime_role = 'coordinator'")
-                .fetch_all(&self.pool)
-                .await?,
-        )
-    }
-
     /// Read Coordinator history by exact product ID, never by transcript ID or slug.
     ///
     /// # Errors
@@ -1198,11 +1187,19 @@ impl Database {
             Self::get_product_conversation_messages_page_on(connection, product_id, before, limit)
                 .await?
         };
+        let latest_steering_queue_full = sqlx::query_scalar(
+            "SELECT COUNT(*) >= ?2 FROM steering_messages WHERE conversation_id = ?1",
+        )
+        .bind(&aggregate.latest_transcript_row_id)
+        .bind(i64::try_from(crate::MAX_STEERING_QUEUE_DEPTH).expect("steering limit fits SQLite"))
+        .fetch_one(connection)
+        .await?;
         Ok(CoordinatorConversationSnapshotRead {
             requested_transcript_row_id: requested_transcript_row_id
                 .unwrap_or_else(|| aggregate.latest_transcript_row_id.clone()),
             aggregate,
             latest_opening,
+            latest_steering_queue_full,
             messages,
         })
     }

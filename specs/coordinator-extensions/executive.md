@@ -91,6 +91,4 @@ advertised. Parse diagnostics keep only the parser's message before its first
 quote or backtick and a line number. The runtime manager receives the extension
 snapshot at construction on the server path; the ordinary-only `drive_turn`
 runtime and test constructors default to an empty one and never serve a
-Coordinator. Extension servers connect shortly after startup; until then a
-recovered Coordinator lists no extension tools, as with a late-connecting MCP
-server, and gains them on a later request.
+Coordinator. With named Coordinators enabled, the initial MCP connection attempt finishes (or times out) before turn recovery. Without them, the existing Ember-only startup connects extensions in the background. A server that has not connected does not expose tools.

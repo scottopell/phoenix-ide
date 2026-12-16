@@ -85,12 +85,16 @@ impl NamedCoordinators {
         Ok(Self(instructions))
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
     pub(crate) fn instructions(&self, name: &str) -> Option<Arc<str>> {
         self.0.get(name).cloned()
     }
 
     pub(crate) async fn provision(&self, db: &Database, models: &ModelRegistry) -> DbResult<()> {
-        if self.0.is_empty() {
+        if self.is_empty() {
             return Ok(());
         }
         let model = models.default_model_id();
