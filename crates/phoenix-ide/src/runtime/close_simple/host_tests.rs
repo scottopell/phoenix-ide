@@ -21,6 +21,76 @@ fn run(dir: &Path, args: &[&str]) {
     );
 }
 
+#[test]
+fn managed_plan_retains_shared_repository_lock_through_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+    let repo = root.join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    run(&repo, &["init", "-q"]);
+    run(&repo, &["commit", "--allow-empty", "-qm", "base"]);
+    let oid = crate::git_ops::run_git_for_test(&repo, &["rev-parse", "HEAD"]).unwrap();
+    let scope = WorkScopeId::new();
+    let mut targets = Vec::new();
+    for ordinal in [7, 2] {
+        let destination = root.join(format!("checkout-{ordinal}"));
+        run(
+            &repo,
+            &["worktree", "add", "--detach", destination.to_str().unwrap()],
+        );
+        let admin =
+            crate::git_ops::run_git_for_test(&destination, &["rev-parse", "--absolute-git-dir"])
+                .unwrap();
+        let token = format!("owner-{ordinal}");
+        std::fs::write(
+            Path::new(admin.trim()).join("phoenix-product-creation-owner"),
+            &token,
+        )
+        .unwrap();
+        targets.push(ManagedCloseTarget {
+            scope: scope.clone(),
+            ordinal,
+            witness: ProjectManagedRetirementTarget {
+                repository: repo.to_str().unwrap().into(),
+                destination: destination.to_str().unwrap().into(),
+                oid: oid.trim().into(),
+                token,
+                identity: crate::db::project_root_capture::DirectoryIdentity::observe(&destination)
+                    .unwrap(),
+            },
+        });
+    }
+
+    let plan = ValidatedManagedPlan::acquire(targets).unwrap();
+    let blockers = plan.retirement_blockers();
+    assert_eq!(blockers.len(), 2);
+    for (blocker, ordinal) in blockers.iter().zip([7, 2]) {
+        assert_eq!(blocker.scope, scope.as_str());
+        assert_eq!(
+            Path::new(&blocker.item),
+            root.join(format!("checkout-{ordinal}"))
+        );
+        assert!(blocker
+            .detail
+            .as_ref()
+            .unwrap()
+            .contains(&format!("ordinal {ordinal} cannot be retired safely")));
+    }
+    let contender = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(repo.join(".git/phoenix-creation.lock"))
+        .unwrap();
+    assert_eq!(
+        fs2::FileExt::try_lock_exclusive(&contender)
+            .unwrap_err()
+            .kind(),
+        std::io::ErrorKind::WouldBlock
+    );
+    drop(plan);
+    fs2::FileExt::try_lock_exclusive(&contender).unwrap();
+}
+
 #[allow(dead_code)]
 struct Harness {
     _tmp: tempfile::TempDir,

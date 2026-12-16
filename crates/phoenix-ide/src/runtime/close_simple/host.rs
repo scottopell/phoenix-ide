@@ -2,15 +2,19 @@
 //! process registries and the host writer detectors, runs the core, and moves
 //! a closed aggregate to History (REQ-WL-002b, REQ-WL-002f, REQ-BED-029).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use phoenix_core::domain::close::ProductConversationId;
 use phoenix_core::domain::work_scope_inventory::{BrowserSessionLiveness, TmuxServerStatus};
 use phoenix_core::work_scope::{
-    EffectiveResourceAccess, ResourceScopeKey, WorkScopeRetirementPrecondition,
+    EffectiveResourceAccess, ResourceScopeKey, WorkScopeId, WorkScopeRetirementPrecondition,
 };
-use phoenix_db::{RerunnableCloseFinish, RerunnableCloseLookup, RerunnableCloseTarget};
+use phoenix_db::{
+    ProjectManagedRetirementTarget, RerunnableCloseFinish, RerunnableCloseLookup,
+    RerunnableCloseTarget,
+};
 use phoenix_tools::bash::registry::BashTeardownGeneration;
 
 use super::{
@@ -18,6 +22,9 @@ use super::{
     WriterEvidence, WriterProbe,
 };
 use crate::db::Conversation;
+use crate::runtime::creation_worker::{
+    validate_project_managed_retirement_target, RepositoryMutationLock,
+};
 use crate::runtime::RuntimeManager;
 
 /// The success text recorded in the transcript and returned to the caller.
@@ -124,7 +131,11 @@ impl RuntimeManager {
                         } else {
                             worktrees.push(worktree);
                         }
-                        managed_targets.push((scope.scope.clone(), *ordinal, witness.clone()));
+                        managed_targets.push(ManagedCloseTarget {
+                            scope: scope.scope.clone(),
+                            ordinal: *ordinal,
+                            witness: witness.clone(),
+                        });
                     }
                     Err(blocker) => blockers.push(blocker),
                 }
@@ -148,31 +159,18 @@ impl RuntimeManager {
                 running_owned_processes: processes.running_async().await,
             });
         }
-        // Validate each managed checkout against its durable ownership witness
-        // while holding the repository mutation lock. The lock and pathname-based
-        // Git checks do not pin identity through the later filesystem move/delete,
-        // so retain the fail-closed boundary until retirement is descriptor-bound.
+        // Never pass managed roots to ordinary Close. Repository locks alone do not
+        // pin checkout identity through the move/delete boundary.
         if !managed_targets.is_empty() {
-            let targets = managed_targets.clone();
-            let validation =
-                tokio::task::spawn_blocking(move || validate_managed_targets(&targets))
-                    .await
-                    .map_err(|error| CloseError::Storage(error.to_string()))?;
-            let blockers = match validation {
-                Ok(()) => managed_targets
-                    .iter()
-                    .map(|(scope, ordinal, witness)| {
-                        managed_target_blocker(
-                            scope.as_str(),
-                            Path::new(&witness.destination),
-                            format!(
-                                "managed root ordinal {ordinal} cannot be retired safely: physical identity is not protected at the move/delete boundary"
-                            ),
-                        )
-                    })
-                    .collect(),
-                Err(blocker) => vec![blocker],
-            };
+            let blockers =
+                tokio::task::spawn_blocking(move || {
+                    match ValidatedManagedPlan::acquire(managed_targets) {
+                        Ok(plan) => plan.retirement_blockers(),
+                        Err(blocker) => vec![blocker],
+                    }
+                })
+                .await
+                .map_err(|error| CloseError::Storage(error.to_string()))?;
             return Ok(CloseResult::Blocked {
                 blockers,
                 running_owned_processes: processes.running_async().await,
@@ -180,12 +178,7 @@ impl RuntimeManager {
         }
         let core_processes = Arc::clone(&processes);
         let outcome = match tokio::task::spawn_blocking(move || {
-            close_with_managed_targets(
-                &worktrees,
-                &managed_targets,
-                core_processes.as_ref(),
-                &HostWriterProbe,
-            )
+            super::close_worktrees(&worktrees, core_processes.as_ref(), &HostWriterProbe)
         })
         .await
         {
@@ -374,97 +367,92 @@ fn managed_target_blocker(scope: &str, path: &Path, detail: String) -> Blocker {
     }
 }
 
-/// Acquires every distinct repository lock and verifies each durable Project witness.
-/// The locks are held throughout validation, but are not retirement authority.
-fn validate_managed_targets(
-    managed: &[(
-        phoenix_core::work_scope::WorkScopeId,
-        i64,
-        phoenix_db::ProjectManagedRetirementTarget,
-    )],
-) -> Result<(), Blocker> {
-    use crate::runtime::creation_worker::{
-        validate_project_managed_retirement_target, RepositoryMutationLock,
-    };
-
-    let mut repositories = Vec::with_capacity(managed.len());
-    for (scope, ordinal, witness) in managed {
-        match std::fs::canonicalize(&witness.repository) {
-            Ok(repository) => repositories.push(repository),
-            Err(error) => {
-                return Err(managed_target_blocker(
-                    scope.as_str(),
-                    Path::new(&witness.repository),
-                    format!(
-                        "managed root ordinal {ordinal} repository cannot be resolved: {error}"
-                    ),
-                ));
-            }
-        }
-    }
-    repositories.sort();
-    repositories.dedup();
-    let mut locks = Vec::with_capacity(repositories.len());
-    for repository in &repositories {
-        match RepositoryMutationLock::acquire(repository) {
-            Ok(lock) => locks.push(lock),
-            Err((error, _)) => {
-                return Err(managed_target_blocker("", Path::new(repository), error));
-            }
-        }
-    }
-    for (scope, ordinal, witness) in managed {
-        let canonical_repository = match std::fs::canonicalize(&witness.repository) {
-            Ok(repository) => repository,
-            Err(error) => {
-                return Err(managed_target_blocker(
-                    scope.as_str(),
-                    Path::new(&witness.repository),
-                    format!(
-                        "managed root ordinal {ordinal} repository cannot be resolved: {error}"
-                    ),
-                ));
-            }
-        };
-        let Some(index) = repositories
-            .iter()
-            .position(|repository| repository == &canonical_repository)
-        else {
-            return Err(managed_target_blocker(
-                scope.as_str(),
-                Path::new(&witness.repository),
-                format!(
-                    "managed root ordinal {ordinal} repository changed while Close acquired locks"
-                ),
-            ));
-        };
-        if let Err(error) = validate_project_managed_retirement_target(&locks[index], witness) {
-            return Err(managed_target_blocker(
-                scope.as_str(),
-                Path::new(&witness.destination),
-                format!("managed root ordinal {ordinal} ownership check failed: {error}"),
-            ));
-        }
-    }
-    Ok(())
+struct ManagedCloseTarget {
+    scope: WorkScopeId,
+    ordinal: i64,
+    witness: ProjectManagedRetirementTarget,
 }
 
-fn close_with_managed_targets(
-    targets: &[WorktreeTarget],
-    managed: &[(
-        phoenix_core::work_scope::WorkScopeId,
-        i64,
-        phoenix_db::ProjectManagedRetirementTarget,
-    )],
-    processes: &dyn OwnedProcesses,
-    probe: &dyn WriterProbe,
-) -> CloseOutcome {
-    match validate_managed_targets(managed) {
-        Ok(()) => super::close_worktrees(targets, processes, probe),
-        Err(blocker) => CloseOutcome::Blocked {
-            blockers: vec![blocker],
-            running_owned_processes: processes.running(),
-        },
+impl ManagedCloseTarget {
+    fn canonical_repository(&self) -> Result<PathBuf, Blocker> {
+        std::fs::canonicalize(&self.witness.repository).map_err(|error| {
+            managed_target_blocker(
+                self.scope.as_str(),
+                Path::new(&self.witness.repository),
+                format!(
+                    "managed root ordinal {} repository cannot be resolved: {error}",
+                    self.ordinal
+                ),
+            )
+        })
+    }
+}
+
+/// Owns every guard used to validate these witnesses. This is not retirement authority.
+struct ValidatedManagedPlan {
+    roots: Vec<(ManagedCloseTarget, PathBuf)>,
+    locks: BTreeMap<PathBuf, RepositoryMutationLock>,
+}
+
+impl ValidatedManagedPlan {
+    fn acquire(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
+        // Bind each root before acquiring locks; drifting to *another* repository
+        // in this same plan must fail just like drifting to an unlocked repository.
+        let mut roots = Vec::with_capacity(targets.len());
+        for target in targets {
+            let repository = target.canonical_repository()?;
+            roots.push((target, repository));
+        }
+        let repositories: BTreeSet<_> = roots.iter().map(|(_, repository)| repository).collect();
+        let mut locks = BTreeMap::new();
+        for repository in repositories {
+            let lock = RepositoryMutationLock::acquire(repository)
+                .map_err(|(error, _)| managed_target_blocker("", repository, error))?;
+            locks.insert(repository.clone(), lock);
+        }
+        let plan = Self { roots, locks };
+        for (target, repository, lock) in plan.locked_targets() {
+            if target.canonical_repository()? != repository {
+                return Err(managed_target_blocker(
+                    target.scope.as_str(),
+                    Path::new(&target.witness.repository),
+                    format!(
+                        "managed root ordinal {} repository changed while Close acquired locks",
+                        target.ordinal
+                    ),
+                ));
+            }
+            validate_project_managed_retirement_target(lock, &target.witness).map_err(|error| {
+                managed_target_blocker(
+                    target.scope.as_str(),
+                    Path::new(&target.witness.destination),
+                    format!(
+                        "managed root ordinal {} ownership check failed: {error}",
+                        target.ordinal
+                    ),
+                )
+            })?;
+        }
+        Ok(plan)
+    }
+
+    fn locked_targets(
+        &self,
+    ) -> impl Iterator<Item = (&ManagedCloseTarget, &Path, &RepositoryMutationLock)> {
+        // `acquire` populates `locks` from exactly these immutable repository keys.
+        self.roots
+            .iter()
+            .map(|(target, repository)| (target, repository.as_path(), &self.locks[repository]))
+    }
+
+    fn retirement_blockers(&self) -> Vec<Blocker> {
+        self.locked_targets().map(|(target, _, _)| {
+            managed_target_blocker(
+                target.scope.as_str(),
+                Path::new(&target.witness.destination),
+                format!("managed root ordinal {} cannot be retired safely: physical identity is not protected at the move/delete boundary", target.ordinal),
+            )
+        }).collect()
     }
 }
 
