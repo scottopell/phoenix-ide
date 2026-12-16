@@ -6064,13 +6064,19 @@ async fn cancel_conversation_inner(
     state: AppState,
     id: String,
 ) -> Result<Json<CancelResponse>, AppError> {
-    require_enabled_named_transcript(&state, &id).await?;
+    let named = require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
         .await
         .map_err(map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
+    if named && state.db.has_pending_continuation_opening(&id).await? {
+        return Err(AppError::Conflict(Box::new(ConflictErrorResponse::new(
+            "The named continuation opening must finish before cancelling. Retry the opening if needed.",
+            "continuation_opening_pending",
+        ))));
+    }
     require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     // Provisioning cancellation is DB-owned because no conversation runtime
     // owns that lifecycle yet.

@@ -537,3 +537,6 @@ THE SYSTEM SHALL follow its durable acceptance to the current placement and repo
 
 WHEN cancelling a queued named Coordinator message by transcript ID
 THE SYSTEM SHALL return HTTP 409 `stale_head` to the authenticated owner if that transcript has been superseded, even if the name is disabled. It SHALL NOT silently cancel on a different transcript or report success on the old one.
+
+WHILE a named successor has a reserved opening that has not materialized
+THE SYSTEM SHALL refuse conversation cancellation with HTTP 409 `continuation_opening_pending`, leaving the opening retryable and carried steering queued.
