@@ -7577,9 +7577,51 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
         assert!(destination.is_dir());
-        let link_targets: Vec<_> = (0..2)
-            .map(|ordinal| std::fs::read_link(destination.join(format!("root-{ordinal}"))).unwrap())
-            .collect();
+        use std::os::unix::fs::MetadataExt;
+
+        let directory_identity =
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
+        let link_snapshot = |ordinal| {
+            let path = destination.join(format!("root-{ordinal}"));
+            let metadata = std::fs::symlink_metadata(&path).unwrap();
+            assert!(metadata.file_type().is_symlink());
+            let birth = metadata
+                .created()
+                .unwrap()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap();
+            #[cfg(target_os = "linux")]
+            let device = format!(
+                "{}:{}",
+                libc::major(metadata.dev()),
+                libc::minor(metadata.dev())
+            );
+            #[cfg(not(target_os = "linux"))]
+            let device = metadata.dev().to_string();
+            (
+                std::fs::read_link(path).unwrap(),
+                device,
+                metadata.ino().to_string(),
+                format!("{}:{:09}", birth.as_secs(), birth.subsec_nanos()),
+            )
+        };
+        let links: Vec<_> = (0..2).map(link_snapshot).collect();
+        let receipts: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+            "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth FROM project_workspace_composition_link_receipts WHERE request_id = ?1 ORDER BY ordinal",
+        )
+        .bind(request)
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(receipts.len(), links.len());
+        for (ordinal, (receipt, (target, device, file, birth))) in
+            receipts.iter().zip(&links).enumerate()
+        {
+            assert_eq!(receipt.0, i64::try_from(ordinal).unwrap());
+            assert_eq!(receipt.1, format!("root-{ordinal}"));
+            assert_eq!(Path::new(&receipt.2), target);
+            assert_eq!((&receipt.3, &receipt.4, &receipt.5), (device, file, birth));
+        }
         let shared_identity =
             crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap();
         assert_eq!(
@@ -7616,13 +7658,14 @@ mod product_creation_delivery_replay_tests {
             destination.is_dir(),
             "nonempty composition must be retained"
         );
-        for (ordinal, target) in link_targets.iter().enumerate() {
-            assert_eq!(
-                std::fs::read_link(destination.join(format!("root-{ordinal}"))).unwrap(),
-                *target
-            );
+        assert_eq!(
+            crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap(),
+            directory_identity
+        );
+        for (ordinal, original) in links.iter().enumerate() {
+            assert_eq!(&link_snapshot(ordinal), original);
         }
-        assert_eq!(link_targets[1], std::fs::canonicalize(second).unwrap());
+        assert_eq!(links[1].0, std::fs::canonicalize(second).unwrap());
         assert_eq!(
             crate::db::project_root_capture::DirectoryIdentity::observe(second).unwrap(),
             shared_identity

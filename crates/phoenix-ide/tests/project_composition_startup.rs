@@ -712,14 +712,14 @@ async fn production_startup_replays_persisted_legacy_composition_authority() {
         Path::new(&legacy_workspace).is_dir(),
         "startup worker must install/replay the legacy composed workspace"
     );
-    let receipts: Vec<(i64, String, String, String, String)> = sqlx::query_as(
-        "SELECT ordinal, entry_path, target_path, link_file, link_birth FROM project_workspace_composition_link_receipts WHERE request_id = 'startup-legacy-request' ORDER BY ordinal",
+    let receipts: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth FROM project_workspace_composition_link_receipts WHERE request_id = 'startup-legacy-request' ORDER BY ordinal",
     )
     .fetch_all(&pool)
     .await
     .unwrap();
     assert_eq!(receipts.len(), 2);
-    for (ordinal, (stored_ordinal, entry, target, link_file, link_birth)) in
+    for (ordinal, (stored_ordinal, entry, target, link_device, link_file, link_birth)) in
         receipts.iter().enumerate()
     {
         use std::os::unix::fs::MetadataExt;
@@ -738,6 +738,15 @@ async fn production_startup_replays_persisted_legacy_composition_authority() {
         assert_eq!(*entry, expected_entry);
         assert_eq!(Path::new(target), expected_target);
         assert_eq!(std::fs::read_link(&root_link).unwrap(), expected_target);
+        #[cfg(target_os = "linux")]
+        let device = format!(
+            "{}:{}",
+            libc::major(metadata.dev()),
+            libc::minor(metadata.dev())
+        );
+        #[cfg(not(target_os = "linux"))]
+        let device = metadata.dev().to_string();
+        assert_eq!(*link_device, device);
         assert_eq!(*link_file, metadata.ino().to_string());
         let birth = metadata
             .created()
