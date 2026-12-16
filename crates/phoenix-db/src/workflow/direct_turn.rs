@@ -363,7 +363,7 @@ async fn require_named_direct_input_tx(
             .bind(&submitted.message_id)
             .bind(&submitted.text)
             .bind(&submitted.user_agent)
-            .fetch_one(connection)
+            .fetch_one(&mut *connection)
             .await?;
             if !reserved {
                 return Err(DbError::NamedCoordinatorInputRejected);
