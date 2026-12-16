@@ -657,6 +657,59 @@ async fn production_startup_drains_persisted_project_jobs_without_v2_parent() {
     let _ = server.stop();
 }
 
+async fn assert_legacy_link_receipts(
+    pool: &sqlx::SqlitePool,
+    home: &IsolatedHome,
+    legacy_workspace: &str,
+) {
+    let receipts: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
+        "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth FROM project_workspace_composition_link_receipts WHERE request_id = 'startup-legacy-request' ORDER BY ordinal",
+    )
+    .fetch_all(pool)
+    .await
+    .unwrap();
+    assert_eq!(receipts.len(), 2);
+    for (ordinal, (stored_ordinal, entry, target, link_device, link_file, link_birth)) in
+        receipts.iter().enumerate()
+    {
+        use std::os::unix::fs::MetadataExt;
+
+        let expected_entry = format!("root-{ordinal}");
+        let expected_target = std::fs::canonicalize(
+            home.temp
+                .path()
+                .join(["legacy-left", "legacy-right"][ordinal]),
+        )
+        .unwrap();
+        let root_link = Path::new(legacy_workspace).join(&expected_entry);
+        let metadata = std::fs::symlink_metadata(&root_link).unwrap();
+        assert!(metadata.file_type().is_symlink());
+        assert_eq!(*stored_ordinal, i64::try_from(ordinal).unwrap());
+        assert_eq!(*entry, expected_entry);
+        assert_eq!(Path::new(target), expected_target);
+        assert_eq!(std::fs::read_link(&root_link).unwrap(), expected_target);
+        #[cfg(target_os = "linux")]
+        let device = format!(
+            "{}:{}",
+            libc::major(metadata.dev()),
+            libc::minor(metadata.dev())
+        );
+        #[cfg(not(target_os = "linux"))]
+        let device = metadata.dev().to_string();
+        assert_eq!(*link_device, device);
+        assert_eq!(*link_file, metadata.ino().to_string());
+        let birth = metadata
+            .created()
+            .unwrap()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        assert_eq!(
+            *link_birth,
+            format!("{}:{:09}", birth.as_secs(), birth.subsec_nanos())
+        );
+    }
+}
+
 #[tokio::test]
 async fn production_startup_replays_persisted_legacy_composition_authority() {
     let home = IsolatedHome::new();
@@ -712,52 +765,7 @@ async fn production_startup_replays_persisted_legacy_composition_authority() {
         Path::new(&legacy_workspace).is_dir(),
         "startup worker must install/replay the legacy composed workspace"
     );
-    let receipts: Vec<(i64, String, String, String, String, String)> = sqlx::query_as(
-        "SELECT ordinal, entry_path, target_path, link_device, link_file, link_birth FROM project_workspace_composition_link_receipts WHERE request_id = 'startup-legacy-request' ORDER BY ordinal",
-    )
-    .fetch_all(&pool)
-    .await
-    .unwrap();
-    assert_eq!(receipts.len(), 2);
-    for (ordinal, (stored_ordinal, entry, target, link_device, link_file, link_birth)) in
-        receipts.iter().enumerate()
-    {
-        use std::os::unix::fs::MetadataExt;
-
-        let expected_entry = format!("root-{ordinal}");
-        let expected_target = std::fs::canonicalize(
-            home.temp
-                .path()
-                .join(["legacy-left", "legacy-right"][ordinal]),
-        )
-        .unwrap();
-        let root_link = Path::new(&legacy_workspace).join(&expected_entry);
-        let metadata = std::fs::symlink_metadata(&root_link).unwrap();
-        assert!(metadata.file_type().is_symlink());
-        assert_eq!(*stored_ordinal, i64::try_from(ordinal).unwrap());
-        assert_eq!(*entry, expected_entry);
-        assert_eq!(Path::new(target), expected_target);
-        assert_eq!(std::fs::read_link(&root_link).unwrap(), expected_target);
-        #[cfg(target_os = "linux")]
-        let device = format!(
-            "{}:{}",
-            libc::major(metadata.dev()),
-            libc::minor(metadata.dev())
-        );
-        #[cfg(not(target_os = "linux"))]
-        let device = metadata.dev().to_string();
-        assert_eq!(*link_device, device);
-        assert_eq!(*link_file, metadata.ino().to_string());
-        let birth = metadata
-            .created()
-            .unwrap()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap();
-        assert_eq!(
-            *link_birth,
-            format!("{}:{:09}", birth.as_secs(), birth.subsec_nanos())
-        );
-    }
+    assert_legacy_link_receipts(&pool, &home, &legacy_workspace).await;
     assert_eq!(
         std::fs::read(refused_parent.join("unowned.txt")).unwrap(),
         b"preserve",

@@ -7147,18 +7147,12 @@ mod product_creation_tests {
             ProjectManagedRetirementLookup::Inconsistent
         );
         for ordinal in [0_i64, 2] {
-            let repository = if ordinal == 0 {
-                "/resolved/repo"
-            } else {
-                "/resolved/repo-two"
-            };
-            sqlx::query("UPDATE product_creation_project_roots SET exact_checkout_oid = ?1, logical_base = 'main', freshness = 'fresh' WHERE request_id = 'binding-request' AND ordinal = ?2")
-                .bind("a".repeat(40)).bind(ordinal).execute(db.pool()).await.unwrap();
             let id = format!("binding-request:project-root:{ordinal}");
-            sqlx::query("INSERT INTO product_creation_resource_reservations(id, request_id, generation, repository_identity, resource_identity, status, ownership_token, created_at_unix_micros, updated_at_unix_micros) VALUES (?1, 'binding-request', 1, ?2, ?3, 'present', 'witness', 1, 1)")
-                .bind(&id).bind(repository).bind(format!("/managed/{ordinal}")).execute(db.pool()).await.unwrap();
-            sqlx::query("INSERT INTO product_creation_project_realized_roots(reservation_id, identity_device, identity_file, identity_birth) VALUES (?1, '1', '2', '3')")
+            let updated = sqlx::query("UPDATE product_creation_resource_reservations SET status = 'present' WHERE id = ?1 AND status = 'reserved'")
                 .bind(&id).execute(db.pool()).await.unwrap();
+            assert_eq!(updated.rows_affected(), 1);
+            sqlx::query("INSERT INTO product_creation_project_realized_roots(reservation_id, identity_device, identity_file, identity_birth) VALUES (?1, '1', ?2, '3')")
+                .bind(&id).bind((ordinal + 2).to_string()).execute(db.pool()).await.unwrap();
         }
         let ProjectManagedRetirementLookup::Complete(targets) =
             retirement_lookup(db, product, scope).await
@@ -7177,7 +7171,7 @@ mod product_creation_tests {
             retirement_lookup(db, product, scope).await,
             ProjectManagedRetirementLookup::Inconsistent
         );
-        sqlx::query("INSERT INTO product_creation_project_realized_roots (reservation_id, identity_device, identity_file, identity_birth) VALUES ('binding-request:project-root:2', '1', '2', '3')").execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO product_creation_project_realized_roots (reservation_id, identity_device, identity_file, identity_birth) VALUES ('binding-request:project-root:2', '1', '4', '3')").execute(db.pool()).await.unwrap();
         sqlx::query("DROP TRIGGER project_managed_roots_immutable_delete")
             .execute(db.pool())
             .await

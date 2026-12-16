@@ -7541,6 +7541,8 @@ mod product_creation_delivery_replay_tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn deletion_reconciles_realized_project_composition_without_touching_shared_roots() {
+        use std::os::unix::fs::MetadataExt;
+
         let state = InternalProjectAcceptanceState::setup().await;
         let InternalProjectAcceptanceState {
             db,
@@ -7577,8 +7579,6 @@ mod product_creation_delivery_replay_tests {
             .await
             .unwrap();
         assert!(destination.is_dir());
-        use std::os::unix::fs::MetadataExt;
-
         let directory_identity =
             crate::db::project_root_capture::DirectoryIdentity::observe(&destination).unwrap();
         let link_snapshot = |ordinal| {
