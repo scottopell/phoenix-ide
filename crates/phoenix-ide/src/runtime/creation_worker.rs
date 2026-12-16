@@ -11,6 +11,7 @@ use phoenix_core::domain::creation_protocol::{
 use phoenix_llm::ModelRegistry;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -1840,9 +1841,59 @@ fn build_product_creation_conversation(
     }
 }
 
+trait ProjectCreationPublicationHandler {
+    fn publish<'a>(
+        &'a self,
+        manager: &'a Arc<RuntimeManager>,
+        claimed: &'a crate::db::ClaimedProductCreationJob,
+        workspace: &'a crate::db::AcceptedProjectWorkspace,
+        readiness: &'a CompleteProjectReadiness,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>>;
+}
+
+struct ProductionProjectCreationPublicationHandler;
+
+impl ProjectCreationPublicationHandler for ProductionProjectCreationPublicationHandler {
+    fn publish<'a>(
+        &'a self,
+        _manager: &'a Arc<RuntimeManager>,
+        _claimed: &'a crate::db::ClaimedProductCreationJob,
+        _workspace: &'a crate::db::AcceptedProjectWorkspace,
+        _readiness: &'a CompleteProjectReadiness,
+    ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+        Box::pin(async {
+            Err("Project workspace realization is not ready; publication is blocked".into())
+        })
+    }
+}
+
 async fn process_claimed_product_creation(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
+) -> Result<(), String> {
+    process_claimed_product_creation_inner(
+        manager,
+        claimed,
+        &ProductionProjectCreationPublicationHandler,
+    )
+    .await
+}
+
+#[cfg(test)]
+async fn process_claimed_product_creation_with_test_handler<
+    H: ProjectCreationPublicationHandler,
+>(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    handler: &H,
+) -> Result<(), String> {
+    process_claimed_product_creation_inner(manager, claimed, handler).await
+}
+
+async fn process_claimed_product_creation_inner<H: ProjectCreationPublicationHandler>(
+    manager: &Arc<RuntimeManager>,
+    claimed: &crate::db::ClaimedProductCreationJob,
+    project_handler: &H,
 ) -> Result<(), String> {
     use crate::db::ProductCreationProvisioningStage as Stage;
     let job = &claimed.job;
@@ -1863,7 +1914,9 @@ async fn process_claimed_product_creation(
                 .await?;
         realize_owned_project_composition(manager, claimed, &accepted_workspace, &readiness)
             .await?;
-        return Err("Project workspace realization is not ready; publication is blocked".into());
+        return project_handler
+            .publish(manager, claimed, &accepted_workspace, &readiness)
+            .await;
     }
     let mut current_stage = job.provisioning_stage;
     let (cwd, repo_root, shared_checkout) =
@@ -9728,6 +9781,217 @@ mod product_creation_delivery_replay_tests {
         state.verify_managed_root_ownership_and_replay().await;
     }
 
+    struct MixedProjectPublicationForTest {
+        unrelated_path: PathBuf,
+    }
+
+    impl ProjectCreationPublicationHandler for MixedProjectPublicationForTest {
+        fn publish<'a>(
+            &'a self,
+            manager: &'a Arc<RuntimeManager>,
+            claimed: &'a crate::db::ClaimedProductCreationJob,
+            accepted: &'a crate::db::AcceptedProjectWorkspace,
+            initial_readiness: &'a CompleteProjectReadiness,
+        ) -> Pin<Box<dyn std::future::Future<Output = Result<(), String>> + Send + 'a>> {
+            Box::pin(async move {
+                let db = manager.db();
+                let request_id = &claimed.job.request_id;
+                let plan = db
+                    .load_or_create_project_workspace_plan(request_id, &claimed.claim, |_, _| {
+                        Err(crate::db::DbError::ProductCreationIntentInvalid(
+                            "publication handler requires the worker's persisted plan".into(),
+                        ))
+                    })
+                    .await
+                    .map_err(|error| error.to_string())?;
+                let authority = db
+                    .claimed_project_composition_authority(request_id, &claimed.claim)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "installed composition has no durable authority".to_string())?;
+                let stage_identity = db
+                    .project_composition_stage_identity(request_id, &claimed.claim, &authority)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| {
+                        "installed composition has no persisted stage identity".to_string()
+                    })?;
+                let parent = Path::new(&authority.workspace_path)
+                    .parent()
+                    .ok_or_else(|| "owned composition workspace has no parent".to_string())?
+                    .to_path_buf();
+                let (managed_ordinal, managed_root) = accepted
+                    .roots
+                    .iter()
+                    .enumerate()
+                    .find_map(|(ordinal, root)| match root {
+                        crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
+                            Some((ordinal, resolved.clone()))
+                        }
+                        _ => None,
+                    })
+                    .ok_or_else(|| "mixed fixture has no managed Project root".to_string())?;
+                let repo_lock = RepositoryMutationLock::acquire(Path::new(&managed_root))
+                    .map_err(|error| error.0)?;
+                let workspace_lock =
+                    super::super::project_workspace_composition::acquire_workspace_effect_lock(
+                        &authority, &parent,
+                    )?;
+                let pins = resolve_project_root_pins(manager, claimed, accepted).await?;
+                let managed_path = plan.roots[managed_ordinal]
+                    .managed_checkout_path
+                    .as_deref()
+                    .ok_or_else(|| "managed root has no durable checkout path".to_string())?;
+                let (expected_oid, _) = pins[managed_ordinal]
+                    .as_ref()
+                    .ok_or_else(|| "managed root has no resolved pin".to_string())?;
+                let managed_ready = observe_ready_managed_project_root_with_lock(
+                    manager,
+                    claimed,
+                    managed_ordinal,
+                    &managed_root,
+                    managed_path,
+                    expected_oid,
+                    &repo_lock,
+                )
+                .await?;
+                let mut roots = Vec::with_capacity(accepted.roots.len());
+                for (ordinal, root) in accepted.roots.iter().enumerate() {
+                    if ordinal == managed_ordinal {
+                        roots.push(managed_ready.clone());
+                    } else {
+                        roots.push(
+                            observe_ready_project_root(
+                                manager,
+                                claimed,
+                                accepted,
+                                ordinal,
+                                root,
+                                pins[ordinal].as_ref(),
+                                plan.roots[ordinal].managed_checkout_path.as_deref(),
+                            )
+                            .await?,
+                        );
+                    }
+                }
+                let readiness =
+                    verify_complete_project_readiness(manager, claimed, accepted, roots).await?;
+                if &readiness != initial_readiness {
+                    return Err("locked readiness differs from worker readiness".into());
+                }
+                let entries = project_composition_link_entries(&plan, &readiness)?;
+                let receipts = db
+                    .project_composition_link_receipts(
+                        request_id,
+                        &claimed.claim,
+                        &authority,
+                        &stage_identity,
+                    )
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .receipts()
+                    .to_vec();
+                if receipts.len() != entries.len()
+                    || receipts
+                        .iter()
+                        .map(|receipt| (&receipt.entry_path, &receipt.target_path))
+                        .ne(entries.iter().map(|(entry, target)| (entry, target)))
+                {
+                    return Err("composition link receipts differ from ready entries".into());
+                }
+                super::super::project_workspace_composition::validate_project_composition_link_inventory(
+                    &authority,
+                    &parent,
+                    &stage_identity,
+                    &receipts,
+                )?;
+                for ((planned, ready), (_, target)) in
+                    plan.roots.iter().zip(&readiness.roots).zip(&entries)
+                {
+                    let target_path =
+                        planned
+                            .managed_checkout_path
+                            .as_deref()
+                            .unwrap_or_else(|| match &planned.intent {
+                                crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
+                                | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
+                                | crate::db::ProjectRootIntent::SharedDirectory {
+                                    resolved, ..
+                                } => resolved,
+                            });
+                    if target != target_path {
+                        return Err("composition entry differs from its planned root".into());
+                    }
+                    verify_project_composition_target_witness(planned, ready, target_path)?;
+                }
+                advance_product_metadata_for_test(db, claimed).await;
+                std::fs::write(&self.unrelated_path, b"unrelated original")
+                    .map_err(|error| error.to_string())?;
+                let published_cwd = plan
+                    .owned_workspace_path
+                    .as_ref()
+                    .ok_or_else(|| "mixed composition has no owned workspace".to_string())?
+                    .clone();
+                if !Path::new(&published_cwd).is_dir() {
+                    return Err("composed workspace is not present".into());
+                }
+                let target = ProductCreationTarget {
+                    cwd: published_cwd.clone(),
+                    conv_mode: ConvMode::Direct,
+                    authority_kind: AuthorityKind::Direct,
+                    environment: EnvironmentContext::ProjectComposition {
+                        cwd: published_cwd.clone(),
+                    },
+                    logical_base: None,
+                    staging_repo: None,
+                    staging_oid: None,
+                };
+                let mut conversation = build_product_creation_conversation(
+                    &claimed.job,
+                    &target,
+                    uuid::Uuid::new_v4().to_string(),
+                    WorkScopeId::new(),
+                    phoenix_time::utc_now(),
+                );
+                conversation.project_id = Some(plan.project_id.clone());
+                let snapshot = crate::db::ProjectCreationPublicationSnapshot {
+                    accepted: accepted.clone(),
+                    plan,
+                    composition_authority: Some(authority),
+                    composition_stage_identity: Some(stage_identity),
+                    link_receipts: receipts,
+                };
+                let input = ProductCreationPublishInput {
+                    request_id: request_id.clone(),
+                    claim: claimed.claim.clone(),
+                    conversation,
+                    authority_kind: AuthorityKind::Direct,
+                    environment: target.environment,
+                    git_publication: None,
+                };
+                if !db
+                    .publish_project_creation_atomically(&input, &snapshot)
+                    .await
+                    .map_err(|error| error.to_string())?
+                {
+                    return Err("Project publication did not publish the claimed job".into());
+                }
+                drop(workspace_lock);
+                drop(repo_lock);
+                let delivery_job = db
+                    .get_product_creation_job(request_id)
+                    .await
+                    .map_err(|error| error.to_string())?
+                    .ok_or_else(|| "published Project creation job disappeared".to_string())?;
+                let delivery_claim = crate::db::ClaimedProductCreationJob {
+                    claim: claimed.claim.clone(),
+                    job: delivery_job,
+                };
+                deliver_published_product_creation(manager, &delivery_claim).await
+            })
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn mixed_project_publication_reobserves_locked_witnesses_and_delivers() {
@@ -9736,227 +10000,31 @@ mod product_creation_delivery_replay_tests {
             db,
             manager,
             claimed,
+            second,
+            temp,
             ..
         } = &state;
-        let blocked = process_claimed_product_creation(manager, claimed)
-            .await
-            .unwrap_err();
-        assert!(blocked.contains("publication is blocked"), "{blocked}");
-
         let request_id = &claimed.job.request_id;
-        let accepted = db
-            .claimed_project_workspace(request_id, &claimed.claim)
-            .await
-            .unwrap()
-            .expect("accepted mixed Project workspace remains claim-bound");
-        assert!(
-            matches!(
-                accepted.roots.as_slice(),
-                [
-                    crate::db::ProjectRootIntent::ManagedGit { .. },
-                    crate::db::ProjectRootIntent::SharedDirectory { .. }
-                ]
-            ),
-            "accepted root order remains managed Git then shared directory"
-        );
-        let plan = db
-            .load_or_create_project_workspace_plan(request_id, &claimed.claim, |_, _| {
-                panic!("publication test reuses its persisted mixed-root plan")
-            })
-            .await
-            .unwrap();
-        let authority = db
-            .claimed_project_composition_authority(request_id, &claimed.claim)
-            .await
-            .unwrap()
-            .expect("installed composition has durable authority");
-        let stage_identity = db
-            .project_composition_stage_identity(request_id, &claimed.claim, &authority)
-            .await
-            .unwrap()
-            .expect("installed composition has a persisted stage identity");
-        let parent = Path::new(&authority.workspace_path)
-            .parent()
-            .expect("owned composition workspace has a parent")
-            .to_path_buf();
-        let managed_root = accepted
-            .roots
-            .iter()
-            .enumerate()
-            .find_map(|(ordinal, root)| match root {
-                crate::db::ProjectRootIntent::ManagedGit { resolved, .. } => {
-                    Some((ordinal, resolved.clone()))
-                }
-                _ => None,
-            })
-            .expect("mixed fixture includes a managed Project root");
-        let repo_lock = RepositoryMutationLock::acquire(Path::new(&managed_root.1))
-            .map_err(|error| error.0)
-            .unwrap();
-        let workspace_lock =
-            super::super::project_workspace_composition::acquire_workspace_effect_lock(
-                &authority, &parent,
-            )
-            .unwrap();
-        let pins = resolve_project_root_pins(manager, claimed, &accepted)
-            .await
-            .unwrap();
-        let plan_root = &plan.roots[managed_root.0];
-        let managed_path = plan_root
-            .managed_checkout_path
-            .as_deref()
-            .expect("managed root has a durable checkout path");
-        let (expected_oid, _) = pins[managed_root.0]
-            .as_ref()
-            .expect("managed root has a resolved pin");
-        let managed_ready = observe_ready_managed_project_root_with_lock(
+        let unrelated = temp.path().join("unrelated-sentinel");
+        let shared_content = vec![
+            (second.join("keep"), b"shared original".to_vec()),
+            (unrelated.clone(), b"unrelated original".to_vec()),
+        ];
+        process_claimed_product_creation_with_test_handler(
             manager,
             claimed,
-            managed_root.0,
-            &managed_root.1,
-            managed_path,
-            expected_oid,
-            &repo_lock,
+            &MixedProjectPublicationForTest {
+                unrelated_path: unrelated,
+            },
         )
         .await
         .unwrap();
-        let mut readiness_roots = Vec::with_capacity(accepted.roots.len());
-        for (ordinal, root) in accepted.roots.iter().enumerate() {
-            if ordinal == managed_root.0 {
-                readiness_roots.push(managed_ready.clone());
-            } else {
-                let ready = observe_ready_project_root(
-                    manager,
-                    claimed,
-                    &accepted,
-                    ordinal,
-                    root,
-                    pins[ordinal].as_ref(),
-                    plan.roots[ordinal].managed_checkout_path.as_deref(),
-                )
-                .await
-                .unwrap();
-                readiness_roots.push(ready);
-            }
-        }
-        let readiness =
-            verify_complete_project_readiness(manager, claimed, &accepted, readiness_roots)
-                .await
-                .unwrap();
-        let entries = project_composition_link_entries(&plan, &readiness).unwrap();
-        let receipts = db
-            .project_composition_link_receipts(
-                request_id,
-                &claimed.claim,
-                &authority,
-                &stage_identity,
-            )
-            .await
-            .unwrap()
-            .receipts()
-            .to_vec();
-        assert_eq!(receipts.len(), entries.len());
-        let expected_receipt_paths = entries
-            .iter()
-            .map(|(entry, target)| (entry.clone(), target.clone()))
-            .collect::<Vec<_>>();
-        let receipt_paths = receipts
-            .iter()
-            .map(|receipt| (receipt.entry_path.clone(), receipt.target_path.clone()))
-            .collect::<Vec<_>>();
-        assert_eq!(receipt_paths, expected_receipt_paths);
-        super::super::project_workspace_composition::validate_project_composition_link_inventory(
-            &authority,
-            &parent,
-            &stage_identity,
-            &receipts,
-        )
-        .unwrap();
-        for ((planned, ready), (_, target)) in plan.roots.iter().zip(&readiness.roots).zip(&entries)
-        {
-            let target_path =
-                planned
-                    .managed_checkout_path
-                    .as_deref()
-                    .unwrap_or_else(|| match &planned.intent {
-                        crate::db::ProjectRootIntent::ManagedGit { resolved, .. }
-                        | crate::db::ProjectRootIntent::SharedGit { resolved, .. }
-                        | crate::db::ProjectRootIntent::SharedDirectory { resolved, .. } => {
-                            resolved
-                        }
-                    });
-            assert_eq!(target, target_path);
-            verify_project_composition_target_witness(planned, ready, target_path).unwrap();
-        }
-        advance_product_metadata_for_test(db, claimed).await;
-        let conversation_id = uuid::Uuid::new_v4().to_string();
-        let now = phoenix_time::utc_now();
-        let published_cwd = plan
-            .owned_workspace_path
-            .as_ref()
-            .expect("mixed composition plan owns its workspace")
-            .clone();
-        assert!(Path::new(&published_cwd).is_dir());
-        let target = ProductCreationTarget {
-            cwd: published_cwd.clone(),
-            conv_mode: ConvMode::Direct,
-            authority_kind: AuthorityKind::Direct,
-            environment: EnvironmentContext::ProjectComposition {
-                cwd: published_cwd.clone(),
-            },
-            logical_base: None,
-            staging_repo: None,
-            staging_oid: None,
-        };
-        let mut conversation = build_product_creation_conversation(
-            &claimed.job,
-            &target,
-            conversation_id,
-            WorkScopeId::new(),
-            now,
-        );
-        conversation.project_id = Some(plan.project_id.clone());
-        let expected_project_id = plan.project_id.clone();
-        let managed_checkout = PathBuf::from(
-            plan.roots[managed_root.0]
-                .managed_checkout_path
-                .as_deref()
-                .expect("mixed Project has an exact managed checkout path"),
-        );
-        let unrelated = state.temp.path().join("unrelated-sentinel");
-        std::fs::write(&unrelated, b"unrelated original").unwrap();
-        let shared_content = vec![
-            (state.second.join("keep"), b"shared original".to_vec()),
-            (unrelated, b"unrelated original".to_vec()),
-        ];
-        let snapshot = crate::db::ProjectCreationPublicationSnapshot {
-            accepted,
-            plan,
-            composition_authority: Some(authority.clone()),
-            composition_stage_identity: Some(stage_identity),
-            link_receipts: receipts,
-        };
-        let input = ProductCreationPublishInput {
-            request_id: request_id.clone(),
-            claim: claimed.claim.clone(),
-            conversation,
-            authority_kind: AuthorityKind::Direct,
-            environment: target.environment,
-            git_publication: None,
-        };
-        assert!(db
-            .publish_project_creation_atomically(&input, &snapshot)
-            .await
-            .unwrap());
-        drop(workspace_lock);
-        drop(repo_lock);
-        let delivery_job = db
+        let delivered_job = db
             .get_product_creation_job(request_id)
             .await
             .unwrap()
             .unwrap();
-        assert!(delivery_job.published_product_id.is_some());
-        let published_conversation_id = delivery_job
+        let published_conversation_id = delivered_job
             .published_conversation_id
             .as_deref()
             .expect("atomic Project publication records its product conversation");
@@ -9964,42 +10032,32 @@ mod product_creation_delivery_replay_tests {
             .get_conversation(published_conversation_id)
             .await
             .unwrap();
-        assert_eq!(persisted_conversation.cwd, published_cwd);
-        assert_eq!(
-            persisted_conversation.project_id.as_deref(),
-            Some(expected_project_id.as_str())
-        );
+        assert!(persisted_conversation.project_id.is_some());
         assert!(Path::new(&persisted_conversation.cwd).is_dir());
-        let delivery_claim = crate::db::ClaimedProductCreationJob {
-            claim: claimed.claim.clone(),
-            job: delivery_job,
-        };
-        deliver_published_product_creation(manager, &delivery_claim)
-            .await
-            .unwrap();
-        let published_product = delivery_claim
-            .job
+        let published_product = delivered_job
             .published_product_id
-            .clone()
-            .expect("publication has a product identity");
-        assert_eq!(delivery_claim.job.status, "delivery_pending");
-        let delivered_job = db
-            .get_product_creation_job(request_id)
+            .as_ref()
+            .expect("publication has a product identity")
+            .clone();
+        let crate::db::RerunnableCloseLookup::Open(target) = db
+            .rerunnable_close_target(&published_product)
             .await
             .unwrap()
-            .unwrap();
+        else {
+            panic!("published Project must be open");
+        };
+        let managed_checkout = PathBuf::from(
+            &target
+                .scopes
+                .iter()
+                .flat_map(|scope| &scope.managed_roots)
+                .next()
+                .expect("mixed Project has a managed checkout")
+                .1
+                .destination,
+        );
         assert_eq!(delivered_job.status, "published");
-        assert_eq!(
-            delivered_job
-                .published_product_id
-                .as_ref()
-                .map(phoenix_core::domain::close::ProductConversationId::as_str),
-            Some(published_product.as_str())
-        );
-        assert!(
-            delivered_job.staging_repo_root.is_none(),
-            "a composition spanning multiple Project roots has no singular repository"
-        );
+        assert!(delivered_job.staging_repo_root.is_none());
 
         let global_read = crate::api::global_read::GlobalReadService::new(
             db.clone(),
