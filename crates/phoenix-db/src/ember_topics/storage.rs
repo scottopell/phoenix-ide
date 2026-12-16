@@ -515,11 +515,7 @@ async fn prepare_quantum(
         blocked_after: capture.blocked,
         gaps: capture.gaps,
     };
-    if capture
-        .fragments
-        .iter()
-        .all(|f| f.kind == SourceKind::Assistant)
-    {
+    if capture.fragments.is_empty() {
         if binding.end != binding.start {
             advance(tx, &binding, capture.blocked).await?;
             return Ok(Step::Progress);

@@ -537,3 +537,52 @@ async fn replay_grouped_baseline_and_separate_recap_against_the_same_endorsement
         3
     );
 }
+
+#[tokio::test]
+async fn budget_or_route_deferral_keeps_context_for_a_reply_on_the_next_page() {
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = db
+        .get_or_create_coordinator(None, LlmLanguage::default())
+        .await
+        .unwrap()
+        .id;
+    db.ember_topic_set_mode(Mode::On).await.unwrap();
+    db.add_message_with_seq_and_origin(
+        "three-suggestions",
+        &ember,
+        1,
+        &MessageContent::Agent(vec![phoenix_core::domain::llm_types::ContentBlock::Text {
+            text: format!("{} {} {}", LEADS[0].1, LEADS[1].1, LEADS[2].1),
+        }]),
+        None,
+        None,
+        &InputOrigin::SystemGenerated,
+    )
+    .await
+    .unwrap();
+    tools(&db, &ember, 1, 35).await;
+    user(
+        &db,
+        &ember,
+        "endorsement",
+        110,
+        "Those three questions were useful.",
+    )
+    .await;
+    assert!(matches!(
+        db.ember_topic_prepare(0, false).await.unwrap(),
+        Step::Idle
+    ));
+    let Step::Ready(batch) = db.ember_topic_prepare(1, true).await.unwrap() else {
+        panic!("history was lost during the deferral")
+    };
+    assert_eq!(
+        batch
+            .batch
+            .fragments
+            .iter()
+            .map(|f| f.message_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["three-suggestions", "endorsement"]
+    );
+}
