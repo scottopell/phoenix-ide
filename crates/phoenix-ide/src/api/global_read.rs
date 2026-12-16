@@ -1813,19 +1813,10 @@ async fn render_bounded_conversation_header(
     let stable = ordinary_product_citation(&service.db, conv)
         .await
         .map_err(|error| BoundedReadError::Read(format!("read failed: {error}")))?;
-    let stable_header = stable.as_ref().map_or_else(
-        || {
-            if matches!(link, ConversationEvidenceLink::Named) {
-                format!("Coordinator history: {}\n", link.conversation(conv))
-            } else {
-                String::new()
-            }
-        },
-        |(id, slug, _)| {
-            let route = crate::api::product_conversations::product_route(slug.as_deref(), id);
-            format!("Conversation @conv:{id}\nconversation link: {route}\n")
-        },
-    );
+    let stable_header = stable.as_ref().map_or_else(String::new, |(id, slug, _)| {
+        let route = crate::api::product_conversations::product_route(slug.as_deref(), id);
+        format!("Conversation @conv:{id}\nconversation link: {route}\n")
+    });
     let title = stable.as_ref().map_or_else(
         || {
             conv.title
