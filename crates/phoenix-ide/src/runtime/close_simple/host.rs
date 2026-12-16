@@ -554,6 +554,19 @@ struct FreshManagedRetirementWitness {
 
 impl ValidatedManagedPlan {
     fn acquire(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
+        let plan = Self::acquire_locks(targets)?;
+        plan.validate_originals()?;
+        Ok(plan)
+    }
+
+    #[cfg(test)]
+    fn acquire_moved_state(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
+        let plan = Self::acquire_locks(targets)?;
+        plan.validate_moved_state()?;
+        Ok(plan)
+    }
+
+    fn acquire_locks(targets: Vec<ManagedCloseTarget>) -> Result<Self, Blocker> {
         // Bind each root before acquiring locks; drifting to *another* repository
         // in this same plan must fail just like drifting to an unlocked repository.
         let mut roots = Vec::with_capacity(targets.len());
@@ -569,7 +582,7 @@ impl ValidatedManagedPlan {
             locks.insert(repository.clone(), lock);
         }
         let plan = Self { roots, locks };
-        for (target, repository, lock) in plan.locked_targets() {
+        for (target, repository, _) in plan.locked_targets() {
             if target.canonical_repository()? != repository {
                 return Err(managed_target_blocker(
                     target.scope.as_str(),
@@ -580,6 +593,12 @@ impl ValidatedManagedPlan {
                     ),
                 ));
             }
+        }
+        Ok(plan)
+    }
+
+    fn validate_originals(&self) -> Result<(), Blocker> {
+        for (target, _, lock) in self.locked_targets() {
             validate_project_managed_retirement_target(lock, &target.witness).map_err(|error| {
                 managed_target_blocker(
                     target.scope.as_str(),
@@ -591,7 +610,59 @@ impl ValidatedManagedPlan {
                 )
             })?;
         }
-        Ok(plan)
+        Ok(())
+    }
+
+    #[cfg(test)]
+    fn validate_moved_state(&self) -> Result<(), Blocker> {
+        let fail = |target: &ManagedCloseTarget, detail: String| {
+            managed_target_blocker(
+                target.scope.as_str(),
+                Path::new(&target.witness.destination),
+                format!("managed root ordinal {} moved-state check failed: {detail}", target.ordinal),
+            )
+        };
+        if self.roots.len() != 1 {
+            let (target, _) = self.roots.first().ok_or_else(|| Blocker {
+                scope: String::new(),
+                kind: BlockerKind::InspectionIncomplete,
+                item: "managed checkout".into(),
+                detail: Some("expected exactly one reobserved moved checkout".into()),
+            })?;
+            return Err(fail(target, "expected exactly one reobserved moved checkout".into()));
+        }
+        for (target, _, _) in self.locked_targets() {
+            let original = Path::new(&target.witness.destination);
+            let worktree = worktree_target(target.scope.as_str(), original)
+                .map_err(|b| fail(target, format!("{b:?}")))?;
+            if super::path_exists(original).map_err(|e| fail(target, e.to_string()))? {
+                return Err(fail(target, "original checkout is still present".into()));
+            }
+            let moved = &worktree.retirement;
+            let identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(moved)
+                .map_err(|e| fail(target, e.to_string()))?;
+            if identity != target.witness.identity {
+                return Err(fail(target, "moved checkout identity differs from durable witness".into()));
+            }
+            let registration = target.witness.registration.as_ref()
+                .ok_or_else(|| fail(target, "durable registration witness is missing".into()))?;
+            let admin = worktree.admin_dir.as_ref()
+                .ok_or_else(|| fail(target, "Git administrative directory is missing".into()))?;
+            let admin_identity = phoenix_db::project_root_capture::DirectoryIdentity::observe(admin)
+                .map_err(|e| fail(target, e.to_string()))?;
+            if &admin_identity != registration.identity() {
+                return Err(fail(target, "administrative directory identity differs from durable pair".into()));
+            }
+            let (_, backlink) = phoenix_core::git::read_worktree_registration_file(&admin.join("gitdir"))
+                .map_err(|e| fail(target, e.to_string()))?;
+            let backlink = std::str::from_utf8(&backlink)
+                .map_err(|e| fail(target, e.to_string()))?
+                .trim_end_matches(['\r', '\n']);
+            if Path::new(backlink) != original.join(".git") {
+                return Err(fail(target, "administrative backlink differs from durable checkout pair".into()));
+            }
+        }
+        Ok(())
     }
 
     fn locked_targets(

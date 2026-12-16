@@ -1207,12 +1207,18 @@ mod fresh_effect {
                 witness,
             }
         }
-        fn plan(&self) -> Result<ValidatedManagedPlan, Blocker> {
-            ValidatedManagedPlan::acquire(vec![ManagedCloseTarget {
+        fn targets(&self) -> Vec<ManagedCloseTarget> {
+            vec![ManagedCloseTarget {
                 scope: self.scope.clone(),
                 ordinal: 7,
                 witness: self.witness.clone(),
-            }])
+            }]
+        }
+        fn plan(&self) -> Result<ValidatedManagedPlan, Blocker> {
+            ValidatedManagedPlan::acquire(self.targets())
+        }
+        fn moved_plan(&self) -> Result<ValidatedManagedPlan, Blocker> {
+            ValidatedManagedPlan::acquire_moved_state(self.targets())
         }
     }
 
@@ -1241,6 +1247,34 @@ mod fresh_effect {
             "fresh inspection must refuse the interrupted path"
         );
         assert!(case.guard.is_dir() && case.admin.is_dir());
+        assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
+    }
+
+    #[test]
+    fn moved_state_reacquires_locks_and_requires_original_admin_identity() {
+        let case = Case::new(0);
+        {
+            let first_attempt = case.plan().unwrap();
+            let failure = fixture_retirement::interrupt_after_checked_rename(
+                &first_attempt,
+                case.temp.path(),
+                &IdleFixture::default(),
+            ).unwrap_err();
+            assert!(failure.effect_possible);
+        }
+        assert!(!case.checkout.exists());
+        assert!(case.guard.is_dir());
+        let moved_attempt = case.moved_plan().expect("exact moved checkout/admin pair is reobserved");
+        drop(moved_attempt);
+
+        let displaced = case.admin.with_file_name("admin-displaced");
+        std::fs::rename(&case.admin, &displaced).unwrap();
+        std::fs::create_dir(&case.admin).unwrap();
+        let replacement_attempt = case.moved_plan();
+        assert!(replacement_attempt.is_err(), "replacement admin identity must refuse before effects");
+        assert!(case.guard.is_dir());
+        assert!(case.admin.is_dir());
+        assert!(displaced.is_dir());
         assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
     }
 
