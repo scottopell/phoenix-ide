@@ -87,11 +87,13 @@ fn managed_plan_retains_shared_repository_lock_through_refusal() {
             Path::new(&blocker.item),
             root.join(format!("checkout-{ordinal}"))
         );
-        assert!(blocker
-            .detail
-            .as_ref()
-            .unwrap()
-            .contains(&format!("ordinal {ordinal} cannot be retired safely")));
+        assert!(
+            blocker
+                .detail
+                .as_ref()
+                .unwrap()
+                .contains(&format!("ordinal {ordinal} cannot be retired safely"))
+        );
     }
     let contender = std::fs::OpenOptions::new()
         .read(true)
@@ -671,11 +673,13 @@ fn missing_worktree_in_non_git_subdir_of_ancestor_repo_fails_closed() {
     let worktree = sub.join(".phoenix/worktrees/wt");
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
-    assert!(blocker
-        .detail
-        .as_deref()
-        .unwrap_or_default()
-        .contains("not a Git repository root"));
+    assert!(
+        blocker
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not a Git repository root")
+    );
 }
 
 #[test]
@@ -705,11 +709,13 @@ fn missing_worktree_outside_phoenix_layout_fails_closed() {
     let worktree = tmp.path().join("gone/custom/path/wt");
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
-    assert!(blocker
-        .detail
-        .as_deref()
-        .unwrap_or_default()
-        .contains("not under a Phoenix worktree layout"));
+    assert!(
+        blocker
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not under a Phoenix worktree layout")
+    );
 }
 
 #[cfg(unix)]
@@ -810,11 +816,13 @@ fn existing_worktree_without_dot_git_fails_closed() {
     std::fs::remove_file(worktree.join(".git")).unwrap();
     let blocker = worktree_target("scope", &worktree).unwrap_err();
     assert_eq!(blocker.kind, BlockerKind::InspectionIncomplete);
-    assert!(blocker
-        .detail
-        .as_deref()
-        .unwrap_or_default()
-        .contains("not a linked worktree"));
+    assert!(
+        blocker
+            .detail
+            .as_deref()
+            .unwrap_or_default()
+            .contains("not a linked worktree")
+    );
 }
 
 #[test]
@@ -970,14 +978,15 @@ async fn own_agent_closes_its_conversation_through_the_self_close_tool() {
         None,
         phoenix_core::work_scope::WorkScopeId::parse("self-close-test").unwrap(),
     );
-    assert!(tool
-        .run(
+    assert!(
+        tool.run(
             serde_json::json!({"product_conversation_id": "other"}),
             context.clone()
         )
         .await
         .output()
-        .contains("invalid_input"));
+        .contains("invalid_input")
+    );
     let output = tool.run(serde_json::json!({}), context).await;
     let value: serde_json::Value = serde_json::from_str(output.output()).unwrap();
     assert_eq!(value["status"], "closed");
@@ -1209,6 +1218,7 @@ mod fresh_effect {
             );
         }
         assert_eq!(std::fs::read(case.shared.join("keep")).unwrap(), b"shared");
+        assert!(!case.temp.path().join(".managed-close-intent").exists());
         assert!(case.admin.with_file_name("other").join("HEAD").is_file());
         assert!(case.plan().is_err(), "absence cannot yield another receipt");
     }
@@ -1230,6 +1240,7 @@ mod fresh_effect {
         assert!(failure.error.to_string().contains("fixture tree too deep"));
         assert!(case.guard.is_dir());
         assert!(!case.checkout.exists());
+        assert!(!case.temp.path().join(".managed-close-intent").exists());
         assert_eq!(
             crate::db::project_root_capture::DirectoryIdentity::observe(&case.admin).unwrap(),
             registration
@@ -1243,25 +1254,28 @@ mod fresh_effect {
     }
 
     #[test]
-    fn partial_intent_record_is_unknown_and_never_overwritten() {
+    fn arbitrary_preexisting_close_intent_is_ignored_and_preserved() {
         let case = Case::new(1);
-        let partial_record = case.temp.path().join(".managed-close-intent");
-        std::fs::write(&partial_record, b"partial intent").unwrap();
-        let before = std::fs::read(&partial_record).unwrap();
+        let intent = case.temp.path().join(".managed-close-intent");
+        let contents = b"arbitrary stale data; not a retirement authority";
+        std::fs::write(&intent, contents).unwrap();
 
-        let failure = match fixture_retirement::retire_fresh(
+        let receipt = fixture_retirement::retire_fresh(
             &case.plan().unwrap(),
             case.temp.path(),
             &IdleFixture::default(),
-        ) {
-            Err(failure) => failure,
-            Ok(_) => panic!("existing intent record must prevent retirement"),
-        };
+        )
+        .unwrap();
 
-        assert!(failure.effect_possible);
-        assert_eq!(std::fs::read(&partial_record).unwrap(), before);
-        assert!(case.checkout.exists());
-        assert!(case.admin.join("gitdir").is_file());
+        assert_eq!(
+            (receipt.scope, receipt.ordinal, receipt.witness),
+            (case.scope.clone(), 7, case.witness.clone())
+        );
+        assert_eq!(std::fs::read(&intent).unwrap(), contents);
+        assert!(
+            case.plan().is_err(),
+            "the marker cannot authorize another receipt"
+        );
     }
 
     #[test]

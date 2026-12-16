@@ -11,15 +11,15 @@ use super::{
 use crate::runtime::{close_simple, exclusive_rename};
 use nix::{
     errno::Errno,
-    fcntl::{openat, AtFlags, OFlag},
-    sys::stat::{fstat, fstatat, FileStat, Mode, SFlag},
-    unistd::{unlinkat, UnlinkatFlags},
+    fcntl::{AtFlags, OFlag, openat},
+    sys::stat::{FileStat, Mode, SFlag, fstat, fstatat},
+    unistd::{UnlinkatFlags, unlinkat},
 };
-use phoenix_db::{project_root_capture::DirectoryIdentity, ManagedRootRetirementReceipt};
+use phoenix_db::{ManagedRootRetirementReceipt, project_root_capture::DirectoryIdentity};
 use std::{
     ffi::{CStr, CString, OsStr, OsString},
     fs::File,
-    io::{self, Read, Write},
+    io::{self, Read},
     os::{
         fd::{AsRawFd, IntoRawFd},
         unix::{
@@ -273,37 +273,10 @@ fn listing(repository: &Path, original: &Path, guard: &Path, expected: usize) ->
     )
 }
 
-// Create exactly once outside both trees. A preexisting or partial record is
-// a refusal, not a way to reconstruct deletion authority on a later attempt.
-fn record(
-    fixture: &Fixture,
-    w: &FreshManagedRetirementWitness,
-    checkout: &Slot<'_>,
-    admin: &Slot<'_>,
-) -> io::Result<()> {
-    let data = serde_json::json!({
-        "scope": w.scope.as_str(), "ordinal": w.ordinal,
-        "repository": w.root.repository, "original": w.root.destination,
-        "oid": w.root.oid, "token": w.root.token, "identity": w.root.identity,
-        "checkout_parent": identity(&checkout.parent)?, "guard": w.guard,
-        "admin": w.admin, "admin_parent": identity(&admin.parent)?,
-        "admin_identity": w.admin_identity, "backlink": w.backlink,
-    });
-    let mut file = File::from(openat(
-        &fixture.dir,
-        ".managed-close-intent",
-        OFlag::O_WRONLY | OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-        Mode::S_IRUSR | Mode::S_IWUSR,
-    )?);
-    file.write_all(&serde_json::to_vec(&data)?)?;
-    file.sync_all()?;
-    fixture.dir.sync_all()
-}
-
 #[derive(Debug)]
 pub(super) struct RetirementFailure {
     pub error: io::Error,
-    /// The durable intent record may have been partially written or an effect may have begun.
+    /// True only after the first checkout mutation has been attempted.
     pub effect_possible: bool,
 }
 
@@ -389,14 +362,12 @@ fn retire_fresh_inner(
     let gitfile = exact_file(&root, ".git", gitdir_line.as_bytes())?;
     check_admin(&registration, &w)?;
     absent(&checkout.parent, guard)?;
-    // Creation can leave a partial record, so any failure from this point is unknown.
-    *effect_possible = true;
-    record(&fixture, &w, &checkout, &admin)?;
     let from = CString::new(checkout.leaf.as_bytes())?;
     let to = CString::new(guard.as_bytes())?;
     let parent_fd = checkout.parent.as_raw_fd();
     same(fstat(&root)?, named(&checkout.parent, checkout.leaf)?)?;
     // SAFETY: retained parent, single live sibling names. No clobber fallback.
+    *effect_possible = true;
     if unsafe {
         exclusive_rename::renameat_exclusive(parent_fd, from.as_ptr(), parent_fd, to.as_ptr())
     } != 0
