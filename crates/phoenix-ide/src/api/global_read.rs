@@ -4095,6 +4095,7 @@ mod tests {
     async fn named_coordinator_successor_created_after_search_is_planned_does_not_leak() {
         use crate::db::{
             ContinueOutcome, ConvState, MessageContent, NewContinuationDispatchIntent,
+            RetrievalRequest, RetrievalScope,
         };
         let db = crate::db::Database::open_in_memory().await.unwrap();
         let product = db
