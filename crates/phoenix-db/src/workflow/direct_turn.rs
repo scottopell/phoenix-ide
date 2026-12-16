@@ -338,15 +338,11 @@ async fn require_named_direct_input_tx(
         (InputOrigin::UserApi, SubmittedDirectTurnExpansionPolicy::LiteralText)
             if delivery.llm_text.is_none() =>
         {
-            crate::named_coordinators::require_unused_named_chat_id_tx(
+            crate::named_coordinators::require_named_owner_chat_id_tx(
                 connection,
                 &submitted.message_id,
-                None,
             )
             .await?;
-            if submitted.message_id.contains(':') {
-                return Err(DbError::NamedCoordinatorInputRejected);
-            }
             crate::named_coordinators::require_unused_named_chat_id_tx(
                 connection,
                 &qualified_id,

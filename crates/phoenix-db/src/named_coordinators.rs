@@ -249,6 +249,17 @@ async fn named_coordinator_admission_on<'e>(
     .await?)
 }
 
+pub(crate) async fn require_named_owner_chat_id_tx(
+    connection: &mut SqliteConnection,
+    message_id: &str,
+) -> DbResult<()> {
+    require_unused_named_chat_id_tx(connection, message_id, None).await?;
+    if message_id.contains(':') {
+        return Err(DbError::NamedCoordinatorInputRejected);
+    }
+    Ok(())
+}
+
 /// Run under the same write transaction as admission, after checking exact replay.
 pub(crate) async fn require_unused_named_chat_id_tx(
     connection: &mut SqliteConnection,
@@ -402,6 +413,12 @@ mod tests {
             db.append_steering_entry(&head, &steer("existing-message"), "fixture")
                 .await,
             Err(DbError::MessageConflict(_))
+        ));
+        let qualified = crate::workflow::qualify_direct_message_id(&ember.id, "another-input");
+        assert!(matches!(
+            db.append_steering_entry(&head, &steer(&qualified), "fixture")
+                .await,
+            Err(DbError::NamedCoordinatorInputRejected)
         ));
         assert!(db.get_steering_queue(&head).await.unwrap().is_empty());
     }

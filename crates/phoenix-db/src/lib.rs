@@ -8181,8 +8181,7 @@ impl Database {
             {
                 return Err(DbError::NamedCoordinatorInputRejected);
             }
-            named_coordinators::require_unused_named_chat_id_tx(tx, &entry.message_id, None)
-                .await?;
+            named_coordinators::require_named_owner_chat_id_tx(tx, &entry.message_id).await?;
             crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
         }
 

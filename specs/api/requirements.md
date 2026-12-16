@@ -516,6 +516,7 @@ THE SYSTEM SHALL omit named Coordinator conversation rows and identity-bearing c
 
 WHEN an authenticated owner on an instance with owner authentication configured sends fresh input to a named Coordinator through `POST /api/conversations/{transcript_row_id}/chat`
 THE SYSTEM SHALL require the name to be enabled and accept only explicit `literal_text` with no attachments, with `UserApi` provenance derived by Phoenix
+AND SHALL refuse transcript-qualified message IDs (with a colon) in both direct and steering admission
 AND SHALL NOT take sender identity, Coordinator identity or tool permissions from the body, or expose generated continuation openings as user input
 AND SHALL commit either direct or steering acceptance only on the exact current writable transcript under the continuation fence, never redirect the send to another row
 AND SHALL refuse a superseded row without a write (HTTP 409 `stale_head`) or an unopened successor with the existing HTTP 409 `continuation_opening_pending`.
