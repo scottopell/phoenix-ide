@@ -9917,6 +9917,18 @@ mod product_creation_delivery_replay_tests {
         );
         conversation.project_id = Some(plan.project_id.clone());
         let expected_project_id = plan.project_id.clone();
+        let managed_checkout = PathBuf::from(
+            plan.roots[managed_root.0]
+                .managed_checkout_path
+                .as_deref()
+                .expect("mixed Project has an exact managed checkout path"),
+        );
+        let unrelated = state.temp.path().join("unrelated-sentinel");
+        std::fs::write(&unrelated, b"unrelated original").unwrap();
+        let shared_content = vec![
+            (state.second.join("keep"), b"shared original".to_vec()),
+            (unrelated, b"unrelated original".to_vec()),
+        ];
         let snapshot = crate::db::ProjectCreationPublicationSnapshot {
             accepted,
             plan,
@@ -10002,6 +10014,58 @@ mod product_creation_delivery_replay_tests {
             "global read includes the published user message, not merely its title: {read}"
         );
         let shutdown_manager = manager.clone();
+        let close_manager = manager.clone();
+        let close_request_id = request_id.clone();
+        let git_file = std::fs::read_to_string(managed_checkout.join(".git"))
+            .expect("managed checkout has Git registration");
+        let git_dir = Path::new(
+            git_file
+                .strip_prefix("gitdir: ")
+                .expect("linked checkout .git file names its administrative directory")
+                .trim(),
+        );
+        let admin_dir = if git_dir.is_absolute() {
+            git_dir.to_path_buf()
+        } else {
+            managed_checkout.join(git_dir)
+        };
+        assert!(
+            admin_dir.is_dir(),
+            "managed checkout is Git-registered before Close"
+        );
+        let close_result = close_manager
+            .close_product_conversation("mixed-project-close-test", &published_product)
+            .await
+            .expect("run the real guarded Close path against the published Project");
+        assert_eq!(
+            close_result,
+            crate::runtime::close_simple::CloseResult::Closed {
+                deleted_worktrees: 1
+            }
+        );
+        assert!(!managed_checkout.exists(), "Close retires the managed checkout");
+        assert!(
+            !admin_dir.exists(),
+            "Close retires its Git worktree registration"
+        );
+        for (path, expected) in shared_content {
+            assert_eq!(
+                std::fs::read(path).expect("Close preserves shared and unrelated content"),
+                expected
+            );
+        }
+        assert_eq!(
+            close_manager
+                .db()
+                .get_product_creation_job(&close_request_id)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            "published",
+            "Project publication remains registered after Close"
+        );
+        drop(close_manager);
         drop(state);
         stop_test_creation_worker(shutdown_manager).await;
     }
