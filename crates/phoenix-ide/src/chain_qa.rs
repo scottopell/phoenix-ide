@@ -235,6 +235,9 @@ impl ChainQa {
         root_id: &str,
         question: &str,
     ) -> Result<PreparedInvocation, ChainQaError> {
+        if self.db.is_coordinator_conversation(root_id).await? {
+            return Err(ChainQaError::NotAChainRoot(root_id.to_owned()));
+        }
         // Validate: root_id must self-resolve under chain_root_of (i.e. have
         // no predecessor) AND have ≥ 2 forward members (REQ-CHN-002:
         // single-member conversations are not chains).

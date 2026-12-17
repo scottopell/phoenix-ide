@@ -270,6 +270,16 @@ impl LlmServiceImpl {
 
 #[async_trait]
 impl LlmService for LlmServiceImpl {
+    fn max_input_tokens(&self) -> Option<usize> {
+        use phoenix_core::builtin_models::BuiltinModelId;
+        (self.uses_official_openai_responses()
+            && matches!(
+                self.spec.builtin_model(),
+                Some(BuiltinModelId::Gpt62Astra | BuiltinModelId::Gpt63Astra)
+            ))
+        .then_some(922_000)
+    }
+
     fn tool_discovery_mode(&self) -> phoenix_core::domain::tool_discovery::ToolDiscoveryMode {
         use phoenix_core::domain::tool_discovery::ToolDiscoveryMode;
         match self.spec.backend.api_format() {
@@ -396,7 +406,7 @@ impl LlmService for LlmServiceImpl {
             ApiFormat::Anthropic if self.anthropic_base_url.is_none() => R::AnthropicDirect,
             ApiFormat::Anthropic => R::AnthropicCompatible,
             ApiFormat::OpenAIResponses if self.use_codex_backend => R::CodexAuth,
-            ApiFormat::OpenAIResponses if self.openai_responses_base_url.is_none() => {
+            ApiFormat::OpenAIResponses if self.uses_official_openai_responses() => {
                 R::OpenAiResponsesDirect
             }
             ApiFormat::OpenAIResponses => R::OpenAiResponsesCompatible,

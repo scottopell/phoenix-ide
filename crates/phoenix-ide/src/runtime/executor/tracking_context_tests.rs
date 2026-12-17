@@ -22,7 +22,7 @@ async fn runtime(
         16_384,
         Some("anthropic".into()),
     );
-    context.is_coordinator = true;
+    context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
     let (tx, rx) = mpsc::channel(16);
     let max = sqlx::query_scalar::<_, i64>(
         "SELECT COALESCE(MAX(sequence_id),0) FROM messages WHERE conversation_id=?1",
@@ -625,7 +625,7 @@ mod live {
                 2048,
                 Some("anthropic".into()),
             );
-            context.is_coordinator = true;
+            context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
             let conversation = self.db.get_conversation(source).await.unwrap();
             context.effort = conversation.effort;
             assert_eq!(
@@ -1387,7 +1387,7 @@ async fn tracking_observation_reservation_blocks_concurrent_input_sequence_alloc
         16_384,
         Some("anthropic".into()),
     );
-    context.is_coordinator = true;
+    context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
     let (tx, rx) = mpsc::channel(8);
     let broadcaster = SseBroadcaster::new(32, 0);
     let mut received = broadcaster.subscribe();
@@ -1474,7 +1474,7 @@ async fn tracking_observation_cancelled_before_classification_closes_local_autho
         16_384,
         Some("anthropic".into()),
     );
-    context.is_coordinator = true;
+    context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
     let (tx, rx) = mpsc::channel(8);
     let mut runtime = ConversationRuntime::new(
         context,

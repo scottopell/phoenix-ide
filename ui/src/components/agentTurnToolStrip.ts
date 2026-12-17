@@ -13,6 +13,8 @@ import type { BashToolProgress } from '../generated/sse';
 import { safePrefix } from '../utils/textBounds';
 import { bashResultLineTexts } from './bashResultLines';
 import { bashOperation } from './toolInputDisplay';
+import { isCoordinatorManagementTool, summarizeCoordinatorToolInput, summarizeCoordinatorToolResult } from './coordinatorToolSummary';
+import { summarizeTrackingBlock, trackingStripInfo, trackingTitleHintsFor, type TrackingStripInfo } from './trackingToolSummary';
 
 export interface ToolStripItem {
   svgArtifact?: SvgArtifact | null;
@@ -40,6 +42,8 @@ export interface ToolStripItem {
   hasResult: boolean;
   /** Whether the paired result reported an error. */
   isError: boolean;
+  /** `tracking` calls: plain-language facts used for tone and grouping. */
+  tracking?: TrackingStripInfo | undefined;
 }
 
 const SUMMARY_LIMIT = 96;
@@ -95,6 +99,10 @@ function summarizeBrowserInput(name: string, input: Record<string, unknown>): st
 
 function summarizeToolInput(name: string, input: Record<string, unknown>, display?: string): string {
   if (display) return truncate(display.replace(/^\$\s*/, ''));
+  if (isCoordinatorManagementTool(name)) {
+    const coordinatorSummary = summarizeCoordinatorToolInput(name, input);
+    if (coordinatorSummary) return truncate(coordinatorSummary);
+  }
   switch (name) {
     case 'search': {
       const pattern = stringInput(input, 'pattern');
@@ -302,9 +310,17 @@ function summarizeBashCompactCard(
   };
 }
 
-function summarizeToolResult(name: string, result: Message | undefined): string | null {
+function summarizeToolResult(
+  name: string,
+  result: Message | undefined,
+  input: Record<string, unknown>,
+  isError: boolean,
+): string | null {
   if (!result) return null;
   const text = resultText(result);
+  if (isCoordinatorManagementTool(name)) {
+    return summarizeCoordinatorToolResult(name, input, text, { isError, displayData: result.display_data });
+  }
   switch (name) {
     case 'search': return summarizeSearchResult(text);
     case 'keyword_search': return summarizeKeywordSearchResult(text);
@@ -337,9 +353,11 @@ export function deriveToolStripItems(
   toolResultsByUseId: ReadonlyMap<string, Message>,
   liveBashProgress: Readonly<Record<string, { progress: BashToolProgress }>> = {},
   activity?: ToolActivity,
+  trackingTitleHints?: ReadonlyMap<string, string>,
 ): ToolStripItem[] {
   const blocks = Array.isArray(message.content) ? (message.content as ContentBlock[]) : [];
   const items: ToolStripItem[] = [];
+  const titleHints = trackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResultsByUseId }]);
   for (const block of blocks) {
     if (block.type !== 'tool_use') continue;
     const name = block.name || 'tool';
@@ -353,13 +371,14 @@ export function deriveToolStripItems(
     const bashCompact = name === 'bash'
       ? summarizeBashCompactCard(input, result, liveBashProgress[toolId]?.progress, block.display)
       : { commandIdentity: null, finalStatus: null, outputTail: null };
+    const trackingSummary = name === 'tracking' ? summarizeTrackingBlock(block, result, titleHints) : null;
     items.push({
       svgArtifact: svgArtifactFromResult(name, result),
       ownerMessage: message,
       name,
       toolId,
-      inputSummary: summarizeToolInput(name, input, block.display),
-      resultSummary: summarizeToolResult(name, result),
+      inputSummary: trackingSummary ? truncate(trackingSummary.line, 160) : summarizeToolInput(name, input, block.display),
+      resultSummary: summarizeToolResult(name, result, input, isError),
       commandIdentity: bashCompact.commandIdentity,
       finalStatus: bashCompact.finalStatus,
       startedAtMs: toolStartedAt(message, toolId, activity) ?? null,
@@ -367,6 +386,7 @@ export function deriveToolStripItems(
       isSubAgent: name === 'spawn_agents',
       hasResult: result !== undefined,
       isError,
+      ...(trackingSummary ? { tracking: trackingStripInfo(trackingSummary) } : {}),
     });
   }
   return items;

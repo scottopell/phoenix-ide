@@ -45,7 +45,7 @@ final class MarkdownAddNoteTests: XCTestCase {
         _ root: some View, _ addNote: ((MarkdownSelection) -> Void)?, marks: [MarkdownAnnotationMark] = []
     ) throws -> [MarkdownTextView] {
         let view = root
-            .environment(\.markdownAddNote, addNote)
+            .environment(\.markdownNotes, addNote.map { add in { if case .add(let selection) = $0 { add(selection) } } })
             .environment(\.markdownAnnotationMarks, marks)
             .environment(TranscriptRowState())
             .frame(width: 360)
@@ -99,6 +99,37 @@ final class MarkdownAddNoteTests: XCTestCase {
         let view = try XCTUnwrap(views.first)
         let menu = view.delegate?.textView?(view, editMenuForTextIn: NSRange(location: 6, length: 5), suggestedActions: [])
         XCTAssertEqual((menu?.children.first as? UIAction)?.title, "Add note")
+    }
+
+    /// REQ-IOS-025: a selection is reported for the dock to follow, and its clearing too.
+    func testASelectionIsReportedAndItsClearing() throws {
+        let content = JSONValue.array([.object(["type": .string("text"), "text": .string("Hello **world**.")])])
+        var requests: [MarkdownNoteRequest] = []
+        let root = AgentMessageView(messageID: "m-1", content: content)
+            .environment(\.markdownNotes, { requests.append($0) })
+            .environment(TranscriptRowState())
+            .frame(width: 360)
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let window = UIWindow(windowScene: scene)
+        window.frame = CGRect(x: 0, y: 0, width: 390, height: 600)
+        window.rootViewController = UIHostingController(rootView: root)
+        window.isHidden = false
+        self.window = window
+        RunLoop.main.run(until: Date().addingTimeInterval(0.5))
+        func all(_ view: UIView) -> [UIView] { [view] + view.subviews.flatMap { all($0) } }
+        let view = try XCTUnwrap(all(window).compactMap { $0 as? MarkdownTextView }.first)
+        view.selectedRange = NSRange(location: 6, length: 5)
+        view.delegate?.textViewDidChangeSelection?(view)
+        guard case .follow(let selection) = requests.last else { return XCTFail("\(requests)") }
+        XCTAssertEqual(selection.text, "world")
+        XCTAssertEqual(selection.range, NSRange(location: 6, length: 5))
+        // A tap elsewhere clears the selection by taking first responder away.
+        view.resigned()
+        XCTAssertEqual(requests.last, .cleared(messageID: "m-1", blockIndex: 0))
+        let count = requests.count
+        view.selectedRange = NSRange(location: 3, length: 0)
+        view.delegate?.textViewDidChangeSelection?(view)
+        XCTAssertEqual(requests.count, count, "an empty selection the reader did not make is not reported")
     }
 
     func testNothingIsOfferedWhereNotesAreNot() throws {

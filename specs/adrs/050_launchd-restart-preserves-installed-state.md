@@ -1,6 +1,6 @@
 # ADR-050: launchd restart preserves installed state through an independent helper
 
-- **Status:** Accepted
+- **Status:** Accepted; the helper's location is superseded by ADR-379
 - **Date:** 2026-09-13
 - **Affects:** REQ-LDD-014 through REQ-LDD-016; `RestartTransaction`
 

@@ -1,0 +1,55 @@
+name: Release helper qualification
+
+on:
+  workflow_call:
+    inputs:
+      source:
+        description: Exact source commit SHA
+        required: true
+        type: string
+      platforms:
+        description: JSON array of runner labels (ubuntu-latest and/or macos-15)
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  qualify:
+    name: release helper qualification (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: ${{ fromJSON(inputs.platforms) }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.source }}
+          fetch-depth: 1
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@v7
+      - name: Materialize and qualify candidate release helper
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE_COMMIT: ${{ inputs.source }}
+        run: >-
+          uv run --no-project --managed-python --python 3.13.1 python -B -Werror::ResourceWarning
+          tests/integration/qualify_release_helper.py
+          --commit "$SOURCE_COMMIT"
+          --output release-helper-qualification.json
+      - name: Upload qualification receipt
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-helper-qualification-${{ matrix.os }}-${{ github.run_attempt }}
+          path: release-helper-qualification.json
+          if-no-files-found: error
+      - name: Retain failed qualification receipt when available
+        if: failure()
+        uses: actions/upload-artifact@v6
+        with:
+          name: release-helper-qualification-${{ matrix.os }}-${{ github.run_attempt }}-failure
+          path: release-helper-qualification.json
+          if-no-files-found: ignore

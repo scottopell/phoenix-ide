@@ -77,6 +77,8 @@ final class ConversationSession {
     /// result message (which carries only `tool_use_id`) find its native
     /// renderer. Rebuilt on message changes, not per render.
     private(set) var toolUseIndex: [String: ToolUseRef] = [:]
+    /// How the transcript's structured questions were settled, rebuilt with the tool index.
+    private(set) var questionSettlements = QuestionSettlements.none
 
     private var lastSequenceId: Int64 = 0
     private(set) var streamingRequestId: String?
@@ -469,19 +471,31 @@ final class ConversationSession {
     /// accepted, or the dock holds note text.
     @discardableResult
     func startNote(on selection: MarkdownSelection) -> Bool {
-        guard acceptsChatMessage,
-              let message = messages.first(where: { $0.message_id == selection.messageID }),
-              message.message_type == "agent"
-        else { return false }
-        let anchor = DraftTextAnchor(
-            message_id: message.message_id, sequence_id: message.sequence_id,
-            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
-            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
+        guard let anchor = noteAnchor(selection) else { return false }
         guard draft.startNote(at: anchor) else {
             lastErrorToast = "Add the open note to your message, or discard it, before starting another."
             return false
         }
         return true
+    }
+
+    /// The dock follows a selection in a finalized agent message while its note is blank
+    /// (REQ-IOS-025). Says nothing when it does not.
+    @discardableResult
+    func followSelection(_ selection: MarkdownSelection) -> Bool {
+        guard let anchor = noteAnchor(selection) else { return false }
+        return draft.followSelection(at: anchor)
+    }
+
+    private func noteAnchor(_ selection: MarkdownSelection) -> DraftTextAnchor? {
+        guard acceptsChatMessage,
+              let message = messages.first(where: { $0.message_id == selection.messageID }),
+              message.message_type == "agent"
+        else { return nil }
+        return DraftTextAnchor(
+            message_id: message.message_id, sequence_id: message.sequence_id,
+            block_index: Int(selection.blockIndex), utf16_start: selection.range.location,
+            utf16_end: NSMaxRange(selection.range), quotation: selection.text)
     }
 
     /// Opens the disclosures around an annotation's passage, so that a jump to it
@@ -531,15 +545,23 @@ final class ConversationSession {
     /// either in the draft or in the queue, never in both or neither. False when
     /// the send was refused; the contents are then back in the draft.
     func sendDraft() async -> Bool {
-        guard !isHardDeleted, ClientOperation.chat.policy == .outboxed, acceptsChatMessage else { return false }
+        guard let localId = takeDraftForSend() else { return false }
+        return await sendTaken(localId: localId)
+    }
+
+    /// The first half of a send, run when Send is tapped: checks the send can go and
+    /// moves the draft into a submission at once, so the composer is empty before any
+    /// wait. Nil when nothing was taken.
+    func takeDraftForSend() -> String? {
+        guard !isHardDeleted, ClientOperation.chat.policy == .outboxed, acceptsChatMessage else { return nil }
         let draft = self.draft
-        guard draft.submission == nil else { return false }
+        guard draft.submission == nil else { return nil }
         guard !draft.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || !draft.images.isEmpty
             || !draft.annotations.isEmpty
-        else { return false }
+        else { return nil }
         guard outbox.isReadable else {
             lastErrorToast = "Queued messages here can't be read, so this can't be sent. Your draft is kept."
-            return false
+            return nil
         }
         // Returned images may have joined ones staged since: all are kept, and the
         // send waits until enough are removed.
@@ -547,14 +569,23 @@ final class ConversationSession {
               ImageProcessing.encodedSize(of: draft.images) <= ImageProcessing.maxTotalEncodedBytes
         else {
             lastErrorToast = "Too many images to send at once. Remove some and try again."
-            return false
+            return nil
         }
         let localId = UUID().uuidString.lowercased()
+        guard draft.takeSubmission(localId: localId) else { return nil }
+        return localId
+    }
+
+    /// The rest of a send `takeDraftForSend` started: the submission is written, then
+    /// queued. A failed write, or a row that no longer takes messages, returns the
+    /// words to the draft.
+    func sendTaken(localId: String) async -> Bool {
+        let draft = self.draft
         // One handoff at a time per row: no delivery trigger moves this submission
         // while its send is recording it.
         let sent = await draft.handoff.run { [self] () -> Bool in
-            guard draft.submission == nil else { return false }
-            guard await draft.recordSubmission(localId: localId) == .recorded else {
+            guard draft.submission?.local_id == localId else { return false }
+            guard await draft.recordTakenSubmission(localId: localId) == .recorded else {
                 lastErrorToast = "Your draft could not be saved before sending. Free storage and try again."
                 return false
             }
@@ -944,6 +975,12 @@ final class ConversationSession {
         return id
     }
 
+    /// The transcript this one continued in, once it has.
+    var successorConversationId: String? {
+        if case .handedOff(let successor?) = typedState { return successor }
+        return conversation?.continued_in_conv_id
+    }
+
     /// The generated continuation summary in this transcript, which a Continue names.
     var continuationSummaryMessageID: String? {
         messages.last { $0.message_type == "continuation" }?.message_id
@@ -1207,6 +1244,9 @@ final class ConversationSession {
             if message.message_type == "agent" {
                 endStreaming(as: message.message_id)
                 rebuildToolUseIndex()
+            } else {
+                // An answer, a dismissal or a refusal settles a question.
+                rebuildQuestionSettlements()
             }
             // Snapshot before outbox prune — see the init branch.
             persistSnapshot(authoritative: true, reconcileOutboxOnSuccess: true)
@@ -1249,7 +1289,7 @@ final class ConversationSession {
                 transcriptGeneration = updatedGeneration
                 conversation?.transcript_generation = updatedGeneration
             }
-            if messages[idx].message_type == "agent" { rebuildToolUseIndex() }
+            if messages[idx].message_type == "agent" { rebuildToolUseIndex() } else { rebuildQuestionSettlements() }
             persistSnapshot(authoritative: true)
 
         case .stateChange(let seq, let state, let mode, let stateUpdatedAt):
@@ -1420,6 +1460,7 @@ final class ConversationSession {
         subAgentActivity = [:]
         pendingMessagePatches.removeAll()
         toolUseIndex = [:]
+        questionSettlements = .none
         actionAttempt = nil
         connection = .idle
         snapshotPersistenceEnabled = false
@@ -1643,6 +1684,12 @@ final class ConversationSession {
 
     private func rebuildToolUseIndex() {
         toolUseIndex = Self.toolUseIndex(messages)
+        rebuildQuestionSettlements()
+    }
+
+    private func rebuildQuestionSettlements() {
+        let settlements = QuestionSettlements(messages)
+        if questionSettlements != settlements { questionSettlements = settlements }
     }
 
     /// Each tool call of `messages`' agent messages, by its id: what draws its result.

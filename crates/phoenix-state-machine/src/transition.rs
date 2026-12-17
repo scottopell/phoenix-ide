@@ -3406,7 +3406,7 @@ pub fn transition_parent(
                 dd
             };
             // REQ-WL-002f: self-close must be the only tool call in its response.
-            let self_close_mixed = !context.is_coordinator
+            let self_close_mixed = context.is_ordinary_parent()
                 && tool_calls.len() > 1
                 && tool_calls.iter().any(|t| match &t.input {
                     ToolInput::Unknown { name, .. } | ToolInput::Malformed { name, .. } => {
@@ -3459,7 +3459,7 @@ pub fn transition_parent(
             // two cases dispatch differently but share the same pre-checks
             // (mode, "must be the only tool") because they are both the LLM
             // calling propose_task — only the payload differs.
-            let propose_task_call = (!context.is_coordinator)
+            let propose_task_call = (context.is_ordinary_parent())
                 .then(|| {
                     tool_calls.iter().find_map(|t| match &t.input {
                         ToolInput::ProposeTask(input) => Some((t, ProposeTaskCall::Typed(input))),
@@ -3668,27 +3668,33 @@ pub fn transition_parent(
             // a malformed payload surfaces the serde error to the LLM so it
             // can re-emit. The latter is the structural backstop for the
             // Malformed variant added in task 13018.
-            if let Some((tool, call)) = tool_calls.iter().find_map(|t| match &t.input {
-                ToolInput::AskUserQuestion(input) => Some((t, AskUserQuestionCall::Typed(input))),
-                ToolInput::Malformed { name, error, .. } if name == "ask_user_question" => {
-                    Some((t, AskUserQuestionCall::Malformed(error.as_str())))
-                }
-                ToolInput::Bash(_)
-                | ToolInput::Think(_)
-                | ToolInput::Patch(_)
-                | ToolInput::KeywordSearch(_)
-                | ToolInput::ReadImage(_)
-                | ToolInput::PresentSvg(_)
-                | ToolInput::CoordinatorPresentSvg(_)
-                | ToolInput::SpawnAgents(_)
-                | ToolInput::ContinueSubagent(_)
-                | ToolInput::SubmitResult(_)
-                | ToolInput::SubmitPartial(_)
-                | ToolInput::SubmitError(_)
-                | ToolInput::ProposeTask(_)
-                | ToolInput::Unknown { .. }
-                | ToolInput::Malformed { .. } => None,
-            }) {
+            if let Some((tool, call)) = tool_calls
+                .iter()
+                .filter(|_| !context.is_named_coordinator())
+                .find_map(|t| match &t.input {
+                    ToolInput::AskUserQuestion(input) => {
+                        Some((t, AskUserQuestionCall::Typed(input)))
+                    }
+                    ToolInput::Malformed { name, error, .. } if name == "ask_user_question" => {
+                        Some((t, AskUserQuestionCall::Malformed(error.as_str())))
+                    }
+                    ToolInput::Bash(_)
+                    | ToolInput::Think(_)
+                    | ToolInput::Patch(_)
+                    | ToolInput::KeywordSearch(_)
+                    | ToolInput::ReadImage(_)
+                    | ToolInput::PresentSvg(_)
+                    | ToolInput::CoordinatorPresentSvg(_)
+                    | ToolInput::SpawnAgents(_)
+                    | ToolInput::ContinueSubagent(_)
+                    | ToolInput::SubmitResult(_)
+                    | ToolInput::SubmitPartial(_)
+                    | ToolInput::SubmitError(_)
+                    | ToolInput::ProposeTask(_)
+                    | ToolInput::Unknown { .. }
+                    | ToolInput::Malformed { .. } => None,
+                })
+            {
                 if tool_calls.len() > 1 {
                     let msg = "ask_user_question must be the only tool in response".to_string();
                     let display_data = make_display_data(&content);
@@ -9450,7 +9456,7 @@ mod tests {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
         let result = handle_context_exhaustion(
@@ -9825,7 +9831,7 @@ mod tests {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         }
     }
 
@@ -10176,7 +10182,7 @@ mod tests {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
         let result = transition(
@@ -10409,7 +10415,7 @@ mod tests {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
         // attempt == MAX_RETRY_ATTEMPTS (3), retryable error → retries exhausted
@@ -10479,7 +10485,7 @@ mod tests {
             tasks_dir_name: taskmd_core::constants::DEFAULT_TASKS_DIR_NAME.to_string(),
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
         };
 
         // Non-retryable error at attempt 1 → immediate failure
@@ -10556,7 +10562,7 @@ mod tests {
             resource_authority: phoenix_core::work_scope::ResourceAuthority::Restricted,
             llm_language: phoenix_core::llm_language::LlmLanguage::default(),
             persona: None,
-            is_coordinator: false,
+            profile: phoenix_core::domain::sm_state::RuntimeProfile::Ordinary,
             work_scope_worktree: None,
         };
 
@@ -10873,6 +10879,39 @@ mod tests {
     }
 
     #[test]
+    fn named_coordinator_cannot_open_a_question_panel_before_tool_admission() {
+        use phoenix_core::domain::llm_types::{ContentBlock, Usage};
+
+        let context = ConvContext::named_coordinator(
+            "named",
+            "mock",
+            40_000,
+            1_000,
+            None,
+            "Use approved tools only.".into(),
+        );
+        let tool = make_ask_user_question_tool_call("unsolicited-question");
+        let result = transition(
+            &ConvState::LlmRequesting { attempt: 1 },
+            &context,
+            Event::LlmResponse {
+                content: vec![ContentBlock::tool_use(
+                    &tool.id,
+                    "ask_user_question",
+                    tool.input.to_value(),
+                )],
+                tool_calls: vec![tool],
+                end_turn: false,
+                usage: Usage::default(),
+                request_id: "named-round".into(),
+            },
+        )
+        .unwrap();
+        // Keep the call in normal preparation, where missing admission produces EUNAVAIL.
+        assert!(matches!(result.new_state, ConvState::ToolExecuting { .. }));
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)] // Exercise successive question identities and stale responses together.
     fn question_request_identity_is_fresh_and_rejects_stale_actions() {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
@@ -11132,7 +11171,7 @@ mod tests {
         use phoenix_core::domain::llm_types::{ContentBlock, Usage};
 
         let mut ctx = test_context();
-        ctx.is_coordinator = true;
+        ctx.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
         let calls = vec![
             ToolCall::new(
                 "tool-close-1",

@@ -66,7 +66,7 @@ async fn pending_native_spawn() -> (Arc<RuntimeManager>, TestRuntime, SubAgentSp
         16_384,
         Some("openai_responses".into()),
     );
-    context.is_coordinator = true;
+    context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
     context.execution_environment = ConversationExecutionEnvironment::NoFilesystem;
     context.resource_scope = phoenix_core::work_scope::ResourceScopeKey::Coordinator;
     let (event_tx, event_rx) = mpsc::channel(32);
@@ -1382,7 +1382,7 @@ async fn check_child_continuation(ending: ContinuationTestEnding, handoffs: u32)
         16_384,
         Some("anthropic".into()),
     );
-    context.is_coordinator = true;
+    context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
     let (event_tx, event_rx) = mpsc::channel(32);
     let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
     let (cancel_tx, _) = mpsc::channel(1);

@@ -17,15 +17,70 @@ const MAX_SCHEMA_BYTES: usize = 32 * 1024;
 pub struct ExtensionRuntime {
     snapshot: ExtensionSnapshot,
     manager: Arc<McpClientManager>,
+    named: crate::named_coordinators::NamedCoordinators,
 }
 
 impl ExtensionRuntime {
-    #[must_use]
-    pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
+    fn from_snapshot(
+        snapshot: ExtensionSnapshot,
+        named: crate::named_coordinators::NamedCoordinators,
+    ) -> Arc<Self> {
         Arc::new(Self {
             snapshot,
             manager: Arc::new(McpClientManager::new()),
+            named,
         })
+    }
+
+    pub(crate) async fn for_provisioned_coordinators(
+        db: &phoenix_db::Database,
+        mut snapshot: ExtensionSnapshot,
+        named: crate::named_coordinators::NamedCoordinators,
+    ) -> phoenix_db::DbResult<Arc<Self>> {
+        let ember = db
+            .coordinator_product_id_by_name(phoenix_db::named_coordinators::EMBER_COORDINATOR_NAME)
+            .await?;
+        let enabled_named = named.bound_products(db).await?;
+        snapshot.restrict_to_provisioned_coordinators(ember.as_ref(), &enabled_named);
+        Ok(Self::from_snapshot(snapshot, named))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_named_instructions_for_test(
+        named: crate::named_coordinators::NamedCoordinators,
+    ) -> Arc<Self> {
+        Self::from_snapshot(ExtensionSnapshot::empty(), named)
+    }
+
+    pub(crate) fn named_instructions(&self, name: &str) -> Option<Arc<str>> {
+        self.named.instructions(name)
+    }
+
+    #[must_use]
+    pub fn new(snapshot: ExtensionSnapshot) -> Arc<Self> {
+        Self::from_snapshot(
+            snapshot,
+            crate::named_coordinators::NamedCoordinators::default(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(super) async fn shutdown_for_test(&self) {
+        self.manager.shutdown().await;
+    }
+
+    /// With named execution enabled, complete the initial connection attempt before turn recovery.
+    pub(crate) async fn prepare_named_recovery(&self) -> bool {
+        if self.named.is_empty() {
+            return false;
+        }
+        for line in self
+            .connect_and_report_with_initial_wait(Some(std::time::Duration::from_secs(5)))
+            .await
+        {
+            tracing::warn!("Coordinator extensions: {line}");
+        }
+        true
     }
 
     /// Connect the activated servers, wait (bounded) for them to settle, and
@@ -39,12 +94,24 @@ impl ExtensionRuntime {
     /// Connect and settle; returns one sanitized line per server that is not
     /// ready, so an operator can see why an activated server has no tools.
     pub async fn connect_and_report(&self) -> Vec<String> {
+        self.connect_and_report_with_initial_wait(None).await
+    }
+
+    async fn connect_and_report_with_initial_wait(
+        &self,
+        initial_wait: Option<std::time::Duration>,
+    ) -> Vec<String> {
         let configs = self.snapshot.activated_server_configs();
         if configs.is_empty() {
             return Vec::new();
         }
         self.manager.reload_with_configs(configs).await;
-        self.manager.wait_for_servers_settled().await;
+        let settling = self.manager.wait_for_servers_settled();
+        if let Some(initial_wait) = initial_wait {
+            let _ = phoenix_time::timer::timeout(initial_wait, settling).await;
+        } else {
+            settling.await;
+        }
         let mut lines: Vec<String> = self
             .manager
             .status()

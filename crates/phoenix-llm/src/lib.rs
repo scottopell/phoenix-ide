@@ -52,6 +52,8 @@ mod mock;
 mod model_config;
 mod models;
 mod openai;
+#[cfg(feature = "test-support")]
+pub use openai::render_responses_request_for_test;
 mod process_group;
 #[cfg(test)]
 mod proptests;
@@ -216,6 +218,12 @@ pub trait LlmService: Send + Sync {
     fn tool_discovery_mode(&self) -> phoenix_core::domain::tool_discovery::ToolDiscoveryMode {
         phoenix_core::domain::tool_discovery::ToolDiscoveryMode::Eager
     }
+
+    /// Verified input-token ceiling independent of the requested output budget.
+    fn max_input_tokens(&self) -> Option<usize> {
+        None
+    }
+
     /// Complete provider-rendered input occupancy, without a generation attempt.
     async fn count_input(
         &self,
@@ -657,6 +665,10 @@ impl LlmService for LoggingService {
 
     fn uses_official_anthropic(&self) -> bool {
         self.inner.uses_official_anthropic()
+    }
+
+    fn max_input_tokens(&self) -> Option<usize> {
+        self.inner.max_input_tokens()
     }
 
     fn continuation_request_limits(&self) -> ContinuationRequestLimits {

@@ -313,6 +313,84 @@ fn authority_event(
     )
 }
 
+async fn require_named_direct_input_tx(
+    connection: &mut sqlx::SqliteConnection,
+    input: &AcceptAuthoritativeTurn,
+    payload: &PreparedDirectTurnPayload,
+) -> DbResult<()> {
+    use phoenix_core::domain::db_schema::InputOrigin;
+    use phoenix_core::domain::sm_event::SubmittedDirectTurnExpansionPolicy;
+    let submitted = &payload.submitted;
+    let delivery = &payload.delivery;
+    if !submitted.images.is_empty()
+        || !submitted.files.is_empty()
+        || submitted.skill_invocation.is_some()
+        || !delivery.images.is_empty()
+        || !delivery.files.is_empty()
+        || delivery.skill_invocation.is_some()
+        || delivery.text != submitted.text
+        || input.disposition != AcceptedDisposition::Runtime
+    {
+        return Err(DbError::NamedCoordinatorInputRejected);
+    }
+    let qualified_id = qualify_direct_message_id(&input.conversation().0, &submitted.message_id);
+    match (&submitted.origin, submitted.expansion_policy) {
+        (InputOrigin::UserApi, SubmittedDirectTurnExpansionPolicy::LiteralText)
+            if delivery.llm_text.is_none() =>
+        {
+            crate::named_coordinators::require_named_owner_chat_id_tx(
+                connection,
+                &submitted.message_id,
+            )
+            .await?;
+            crate::named_coordinators::require_unused_named_chat_id_tx(
+                connection,
+                &qualified_id,
+                None,
+            )
+            .await?;
+            crate::product_conversation_read::require_no_pending_named_opening_tx(
+                connection,
+                &input.conversation().0,
+            )
+            .await
+        }
+        (
+            InputOrigin::SystemGenerated,
+            SubmittedDirectTurnExpansionPolicy::GeneratedPredecessorContext,
+        ) => {
+            let reserved: bool = sqlx::query_scalar(
+                "SELECT EXISTS (SELECT 1 FROM continuation_dispatch_intents
+                 WHERE successor_conversation_id = ?1 AND message_id = ?2
+                   AND handoff = ?3 AND user_agent IS ?4
+                   AND opening_authority = 'generated_predecessor_context')",
+            )
+            .bind(&input.conversation().0)
+            .bind(&submitted.message_id)
+            .bind(&submitted.text)
+            .bind(&submitted.user_agent)
+            .fetch_one(&mut *connection)
+            .await?;
+            if !reserved {
+                return Err(DbError::NamedCoordinatorInputRejected);
+            }
+            crate::named_coordinators::require_unused_named_chat_id_tx(
+                connection,
+                &submitted.message_id,
+                Some(&input.conversation().0),
+            )
+            .await?;
+            crate::named_coordinators::require_unused_named_chat_id_tx(
+                connection,
+                &qualified_id,
+                Some(&input.conversation().0),
+            )
+            .await
+        }
+        _ => Err(DbError::NamedCoordinatorInputRejected),
+    }
+}
+
 impl WorkflowRepository {
     pub async fn accept_authoritative_turn(
         &self,
@@ -444,15 +522,23 @@ impl WorkflowRepository {
             return Err(error);
         }
 
-        let submitted_message_id =
-            PreparedDirectTurnPayload::from_exact_bytes(input.prepared.payload())
-                .map_err(|_| {
-                    conflict(TurnConflict::CorruptAggregate(
-                        "prepared payload decode failed",
-                    ))
-                })?
-                .message_id()
-                .to_string();
+        let prepared_payload = PreparedDirectTurnPayload::from_exact_bytes(
+            input.prepared.payload(),
+        )
+        .map_err(|_| {
+            conflict(TurnConflict::CorruptAggregate(
+                "prepared payload decode failed",
+            ))
+        })?;
+        let submitted_message_id = prepared_payload.message_id();
+        if crate::named_coordinators::fence_named_coordinator_admission_tx(
+            &mut tx.tx,
+            &input.conversation().0,
+        )
+        .await?
+        {
+            require_named_direct_input_tx(&mut tx.tx, input, &prepared_payload).await?;
+        }
         let legacy_message_exists = sqlx::query_scalar::<_, i64>(
             "SELECT EXISTS(
                  SELECT 1 FROM messages
@@ -460,7 +546,7 @@ impl WorkflowRepository {
              )",
         )
         .bind(&input.conversation().0)
-        .bind(&submitted_message_id)
+        .bind(submitted_message_id)
         .fetch_one(&mut *tx.tx)
         .await?
             != 0;
@@ -492,9 +578,6 @@ impl WorkflowRepository {
         let workflow_id = super::next_global_workflow_id_tx(tx).await?;
         insert_direct_turn_workflow_tx(tx, workflow_id, turn_id, input).await?;
         let disposition = disposition_sql(input.disposition);
-        let prepared_payload =
-            PreparedDirectTurnPayload::from_exact_bytes(input.prepared.payload())
-                .map_err(|error| DbError::Serialization(error.to_string()))?;
         sqlx::query(
             "INSERT INTO durable_turns (
                 turn_id, conversation_id, client_turn_key, prepared_fingerprint,
@@ -3144,11 +3227,18 @@ async fn insert_direct_turn_workflow_tx(
     }
 }
 
+pub(crate) fn qualify_direct_message_id(transcript_id: &str, submitted_id: &str) -> String {
+    format!("{transcript_id}:{submitted_id}")
+}
+
 fn canonical_message_id_for_turn(
     turn: &DurableTurn,
     prepared: &PreparedDirectTurnPayload,
 ) -> CanonicalMessageId {
-    CanonicalMessageId(format!("{}:{}", turn.conversation.0, prepared.message_id()))
+    CanonicalMessageId(qualify_direct_message_id(
+        &turn.conversation.0,
+        prepared.message_id(),
+    ))
 }
 
 async fn persist_terminal_obligation_tx(

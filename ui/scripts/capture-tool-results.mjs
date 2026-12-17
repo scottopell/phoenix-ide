@@ -83,7 +83,7 @@ async function captureMobileExpandedSpacing({ page, id, outDir, viewport }) {
   if (baseline && viewport.hasTouch ? contentGap < 44 : contentGap < 0 || contentGap > 16) {
     throw new Error(`expanded content exceeds its 14px message inset (2px tolerance): ${contentGap}px`);
   }
-  if (!evidence.inputText?.includes('@conv:fixture-review') || !evidence.inputText.includes('message_id')) {
+  if (!evidence.inputText?.includes('@conv:fixture-review') || !evidence.inputText.includes('Please review the expanded mobile tool activity')) {
     throw new Error(`expanded send input is missing expected structured fields: ${JSON.stringify(evidence.inputText)}`);
   }
   if (!evidence.resultText?.includes('Delivered') || !evidence.resultText.includes('8f53edc3-0711-46d8-8f3b-004201a2f410')) {

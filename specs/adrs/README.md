@@ -53,6 +53,9 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 
 | ADR | Title | Status | Affects |
 | --- | --- | --- | --- |
+| [381](381_named-coordinators-use-owner-chat-and-product-bound-tools.md) | Named Coordinators use owner chat and product-bound tools | Accepted | REQ-NCO-001–004, REQ-API-001/004/030/036/037, REQ-AUTH-001/004/005, REQ-BED-020/021, REQ-CEXT-003/006/008/009, REQ-GR-006/012/016–018, REQ-FED-005, REQ-MCP-014 |
+| [379](379_native-launchd-restart-command-in-the-installed-executable.md) | Restart the launchd production service from a native command of the installed executable | Accepted; supersedes the helper location in ADR-050 | REQ-LDD-004, REQ-LDD-014 through REQ-LDD-016, REQ-LDD-036; `RestartTransaction` |
+| [378](378_qualify-astra-lineage-for-parallel-work.md) | Qualify the GPT Astra lineage for parallel Work | Accepted; partially supersedes ADR-060 and ADR-365 | REQ-LLM-003, REQ-SA-001, REQ-PROJ-008 |
 | [373](373_coordinators-review-task-proposals-through-guarded-inspect-and-decide-actions.md) | Coordinators review task proposals through guarded inspect and decide actions | Accepted; supersedes 287 | REQ-TAT-001–007, REQ-BW-001–005, REQ-FED-031 |
 | [293](293_native-close-requires-positive-external-writer-evidence.md) | Require positive external writer evidence to block admitted native physical Close on a process | Accepted | REQ-WL-002e |
 | [294](294_defer-browser-tools-with-a-discoverable-names-hint.md) | Defer browser tools, and name deferred tools where the model cannot see them | Accepted | REQ-LLM-004n, REQ-LLM-004o, REQ-AUQ-008 |
@@ -218,7 +221,7 @@ Allowing gaps does not approve an ID allocation, decision, or publication.
 | [047](047_global-coordinator-unsandboxed-bash.md) | Global Coordinator uses explicitly targeted unsandboxed Bash | Accepted | REQ-BASH-012/013, REQ-GR-007; singleton Coordinator, explicit active WorkScope target |
 | [048](048_absolute-llm-provider-attempt-deadline.md) | LLM provider attempts use one absolute service deadline | Accepted | REQ-LLM-011–013; request liveness, timeout metrics, durable retry/terminalization |
 | [049](049_compaction-protects-accepted-handoffs-and-coordinator-context.md) | Compaction protects accepted handoffs and Coordinator context | Accepted | REQ-BED-020, REQ-GR-011, REQ-GR-013 |
-| [050](050_launchd-restart-preserves-installed-state.md) | launchd restart preserves installed state through an independent helper | Accepted | REQ-LDD-014 through REQ-LDD-016; `RestartTransaction` |
+| [050](050_launchd-restart-preserves-installed-state.md) | launchd restart preserves installed state through an independent helper | Accepted; helper location superseded by ADR-379 | REQ-LDD-014 through REQ-LDD-016; `RestartTransaction` |
 | [051](051_predecessor-recall-is-bound-to-the-executing-transcript.md) | Predecessor recall is bound to the executing transcript | Accepted | REQ-RET-009, REQ-GR-007 |
 | [052](052_workers-and-tiers-resolve-usable-model-routes.md) | Workers and tiers resolve usable model routes | Accepted | REQ-AG-001–012, REQ-SA-007, REQ-SA-011 |
 | [053](053_invalid-continuation-intents-retire-without-fabricated-identity.md) | Invalid continuation intents retire without fabricated identity | Accepted | REQ-BED-021, REQ-COMP-001, REQ-COMP-002 |
@@ -396,7 +399,7 @@ Consult the relevant ADRs before starting work of each kind.
 | Specifying request-bound creation identity, immutable creation pins, atomic creation publication, or staging cleanup ownership | 043 for the private staging boundary, then 044, 007, and 031 |
 | Specifying multi-PR branch observation, active PR targeting, or bash terminal-edge reconciliation | 008 |
 | Specifying native process resource sampling, Work Scope health, or resource-observation freshness | 009 |
-| Specifying native macOS self-deployment, activation, rollback, or installed-state-preserving restart | 050, then 010 |
+| Specifying native macOS self-deployment, activation, rollback, or installed-state-preserving restart | 379 for where restart runs, then 050 and 010 |
 | Specifying protected prepared artifacts or paired launchd ProductConversation database recovery | 076, 077, within 034; then 050 and 017 |
 | Qualifying prepared current-schema admission from exact migration 123 or the exact migration-128 target | 114 partially supersedes the prepared-source restriction in 105; retain the exact target from 105 and the activation/recovery boundaries from 102, then 034 |
 | Qualifying protected exact migration-114 to exact migration-128 published-release activation with separate controller pinning | 115 partially supersedes the protected-source restriction in 102/105; retain 105's exact target, 102's lifecycle, and 114's prepared admissions, then 034 |
@@ -559,7 +562,7 @@ A model's catalog entry, the access plans that reach it, and the routing order b
 
 The instance-owned Coordinator home supplies one bounded live workflow playbook, independent of saved Authority and historical files: [363](363_coordinator-home-playbook-is-live-workflow-guidance.md), implementing REQ-GR-017.
 
-Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and exact GPT-6.2 Sol is the only parallel Work parent after a live overlapping-Work probe: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md), implementing REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
+Built-in model identifiers are typed, twelve superseded built-ins retire to explicit replacements, and GPT-6.2 Sol qualifies individually for parallel Work: [365](365_prune-superseded-built-ins-and-qualify-gpt-62-sol.md). Built-in Astra parents qualify by lineage under [378](378_qualify-astra-lineage-for-parallel-work.md). Both address REQ-LLM-003, REQ-SA-001, and REQ-PROJ-008.
 
 Federated watches forward question and task-approval wait entry only on subscriptions created with the `terminal_and_waits_v2` event profile, while terminal-fact v1 endpoints and shapes stay unchanged for mixed-version peers: [366](366_federated-watch-wait-events-use-a-negotiated-event-profile.md), implementing REQ-FED-009, REQ-FED-029, and REQ-FED-030.
 
@@ -582,3 +585,9 @@ The native Phoenix user config can define MCP servers with the same fields as th
 A conversation created in a Git checkout works in a Phoenix-managed worktree by default; an explicit per-request `workspace` of `use_this_checkout` instead works in the selected checkout, which Phoenix does not own, with the choice frozen in the durable creation intent and sent to saved peers only when chosen: [376](376_sharing-a-checkout-is-a-per-request-workspace-choice.md), affecting REQ-PROJ-001, REQ-PROJ-002, REQ-PROJ-029, REQ-CCR-001, REQ-CCR-013, REQ-FED-022, REQ-FED-024, and REQ-WL-002b.
 
 Global Coordinator extensions come only from operator-owned system and user roots behind a trusted-path check, stay inert until a same-scope activation names them for the Coordinator's product conversation id, and are gated by one effective policy for both advertisement and dispatch: [377](377_coordinator-extensions-are-operator-activated-and-source-bound.md), implementing REQ-CEXT-001–008 and affecting REQ-MCP-001/014 and REQ-SK-006/008.
+
+macOS production restart is a command of the installed `phoenix_ide` executable whose independent one-shot helper runs that same executable, with machine-readable restart, status and inspection output and no dependency on a checkout, Python or `uv`: [379](379_native-launchd-restart-command-in-the-installed-executable.md), superseding the helper location in ADR-050 and implementing REQ-LDD-014 through REQ-LDD-016 and REQ-LDD-036.
+
+The Coordinator's decision tool puts feedback only in a closed request-changes branch and decodes valid earlier calls to the same guarded action: [380](380_close-the-model-facing-task-proposal-decision-shape.md), extending ADR-373 and affecting REQ-TAT-003.
+
+Ember’s opt-in recap uses a separate disposable topic index, exact cited evidence and durable source-bound feedback without changing chat or tracking: [382](382_ember-recap-is-a-separate-opt-in-index.md), implementing REQ-ETR-001–006.

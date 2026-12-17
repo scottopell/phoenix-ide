@@ -1,5 +1,8 @@
 //! The only component that knows the connected Slack tool names and text format.
+mod envelope;
+
 use super::{Config, QueryKind};
+use envelope::{parse_parent, Tail};
 use phoenix_db::{SlackRequestKind, SlackSource};
 use phoenix_tools::mcp::{McpClientManager, McpConnState, McpConnectionBinding, McpOneShotError};
 use serde_json::{json, Value};
@@ -404,12 +407,20 @@ impl Slack {
         {
             return Err("Exact source read is incomplete".into());
         }
-        let (author, rendered) = thread_source(field(&exact, "messages")?, &hit.ts)?;
-        let raw = rendered
-            .trim_end()
-            .strip_suffix("\n\nNo thread messsages")
-            .ok_or("Exact source read did not isolate one message")?;
-        let raw = hit.text_layout.decode(raw)?;
+        let exact_parent = parse_parent(
+            field(&exact, "messages")?,
+            hit.text_layout,
+            &hit.channel,
+            &hit.ts,
+        )
+        .map_err(|e| e.report("exact"))?;
+        exact_parent.isolated().map_err(|e| e.report("exact"))?;
+        let raw = exact_parent
+            .entry
+            .decoded_body()
+            .map_err(|e| e.report("exact"))?;
+        let author = exact_parent.entry.author;
+        let is_root = hit.root == hit.ts;
         if inbox && author != c.owner {
             return Ok(None);
         }
@@ -430,13 +441,13 @@ impl Slack {
         }
         let owner_prefix = author == c.owner && strip_trigger(&raw, &c.trigger_emoji).is_some();
         let Some((reactions, reaction_read_verified)) = self
-            .source_reactions(c, hit, &raw, owner_prefix || saved || inbox)
+            .source_reactions(c, hit, &raw, owner_prefix || saved || inbox, is_root)
             .await?
         else {
             return Ok(None);
         };
-        let body = reactions.message_body(&raw)?;
-        let prefix = strip_trigger(&body, &c.trigger_emoji);
+        let footers = reactions.split_footers(&raw, is_root)?;
+        let prefix = strip_trigger(&footers.peeled, &c.trigger_emoji);
         if !saved
             && !inbox
             && (author != c.owner || prefix.is_none())
@@ -454,9 +465,16 @@ impl Slack {
             return Ok(None);
         };
         let thread = field(&v, "messages")?;
-        thread_source(thread, &hit.root)?;
-        if hit.root != hit.ts {
-            verify_thread_reply(&v, hit, &author, &body, &reactions)?;
+        let root_parent = parse_parent(thread, hit.text_layout, &hit.channel, &hit.root)
+            .map_err(|e| e.report("context"))?;
+        let reply_total = match root_parent.tail {
+            Tail::Replies(replies) => Some(replies.total),
+            Tail::NoReplies => None,
+        };
+        let body = footers.into_body(reply_total);
+        let prefix = strip_trigger(&body, &c.trigger_emoji);
+        if !is_root {
+            verify_thread_reply(&v, &root_parent, hit, &author, &body, &reactions)?;
         }
         let kind = if !saved && author == c.owner {
             SlackRequestKind::Explicit
@@ -508,14 +526,11 @@ impl Slack {
         hit: &Hit,
         raw: &str,
         owner_prefix: bool,
+        is_root: bool,
     ) -> Result<Option<(ReactionEvidence, bool)>, String> {
         // Only a possible connector footer needs independent reaction metadata.
         // Literal owner text shaped like that footer must remain distinguishable.
-        let needs_reactions = !owner_prefix
-            || raw
-                .lines()
-                .last()
-                .is_some_and(|line| line.starts_with("Reactions: "));
+        let needs_reactions = !owner_prefix || has_reaction_footer_candidate(raw, is_root);
         let reactions = if needs_reactions {
             let Some(r) = self
                 .source_read(
@@ -605,6 +620,7 @@ fn source_bounds(ts: &str) -> Result<(String, String), String> {
 
 fn verify_thread_reply(
     value: &Value,
+    parent: &envelope::Parent<'_>,
     hit: &Hit,
     author: &str,
     body: &str,
@@ -613,13 +629,11 @@ fn verify_thread_reply(
     if field(value, "pagination_info")?.trim() != "There are no more messages in this thread." {
         return Err("Source thread membership is incomplete".into());
     }
-    let (_, reply) = field(value, "messages")?
-        .rsplit_once("\n=== THREAD REPLIES (1 total) ===\n\n--- Reply 1 of 1 ---\n")
-        .ok_or("Source is not verified in the claimed root thread")?;
-    let (reply_author, reply_body) =
-        thread_source(&format!("=== THREAD PARENT MESSAGE ===\n{reply}"), &hit.ts)?;
-    let reply_body = hit.text_layout.decode(reply_body.trim_end())?;
-    if reply_author != author || reactions.message_body(&reply_body)?.trim() != body.trim() {
+    let reply = parent.sole_reply(&hit.ts).map_err(|e| e.report("reply"))?;
+    let reply_body = reply.decoded_body().map_err(|e| e.report("reply"))?;
+    if reply.author != author
+        || reactions.split_footers(&reply_body, false)?.whole.trim() != body.trim()
+    {
         return Err("Thread reply differs from the exact source".into());
     }
     Ok(())
@@ -873,6 +887,7 @@ fn parse_search_hits(results: &str, c: &Config) -> Result<Vec<Hit>, String> {
             .find_map(|l| l.strip_prefix("Permalink: "))
             .ok_or("Missing permalink")?;
         let url = url_line
+            .trim_end()
             .split("](")
             .nth(1)
             .and_then(|s| s.strip_suffix(')'))
@@ -930,34 +945,6 @@ fn validate_ts(ts: &str) -> Result<(), String> {
     }
     Ok(())
 }
-fn thread_source(thread: &str, ts: &str) -> Result<(String, String), String> {
-    let part = thread
-        .strip_prefix("=== THREAD PARENT MESSAGE ===\n")
-        .ok_or("Unrecognized exact-message envelope")?;
-    let mut lines = part.splitn(4, '\n');
-    let from = lines
-        .next()
-        .and_then(|l| l.strip_prefix("From: "))
-        .ok_or("Missing exact author")?;
-    let _time = lines
-        .next()
-        .filter(|l| l.starts_with("Time: "))
-        .ok_or("Missing source time")?;
-    if lines.next() != Some(format!("Message TS: {ts}").as_str()) {
-        return Err("Exact source identity mismatch".into());
-    }
-    let author = from
-        .rsplit('(')
-        .next()
-        .and_then(|s| s.strip_suffix(')'))
-        .filter(|s| {
-            (s.starts_with('U') || s.starts_with('W') || s.starts_with('B'))
-                && s.chars().all(|c| c.is_ascii_alphanumeric())
-        })
-        .ok_or("Message does not have a verifiable Slack author")?;
-    Ok((author.into(), lines.next().unwrap_or("").into()))
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OwnerReaction {
     Present,
@@ -1039,14 +1026,42 @@ impl ReactionEvidence {
             owner_reactions,
         })
     }
-    fn message_body(&self, rendered: &str) -> Result<String, String> {
+    /// Peels connector footers from the end of a rendered body, in either order.
+    /// `Reactions:` is a footer only when independent evidence says the message
+    /// has reactions; `Thread:` is a footer candidate only on a root message and
+    /// stays unverified until the caller corroborates it with the replies header.
+    fn split_footers(&self, rendered: &str, is_root: bool) -> Result<Footers, String> {
         let rendered = rendered.trim_end();
-        if self.counts.is_empty() {
-            return Ok(rendered.into());
+        let lines: Vec<&str> = rendered.split('\n').collect();
+        let mut cut = lines.len();
+        let (mut thread, mut reaction_line) = (None, None);
+        while lines.len() - cut < 2 {
+            let Some(line) = cut.checked_sub(1).map(|index| lines[index]) else {
+                break;
+            };
+            if thread.is_none() && is_root && envelope::thread_summary_count(line).is_some() {
+                thread = envelope::thread_summary_count(line);
+            } else if reaction_line.is_none()
+                && !self.counts.is_empty()
+                && line.starts_with("Reactions: ")
+            {
+                reaction_line = Some(cut - 1);
+            } else {
+                break;
+            }
+            cut -= 1;
         }
-        let (body, line) = rendered.rsplit_once('\n').unwrap_or(("", rendered));
-        let line = line
-            .strip_prefix("Reactions: ")
+        let join = |kept: &[&str]| kept.join("\n").trim_end().to_owned();
+        if self.counts.is_empty() {
+            return Ok(Footers {
+                whole: join(&lines),
+                peeled: join(&lines[..cut]),
+                thread,
+            });
+        }
+        let line = reaction_line
+            .map(|index| lines[index])
+            .and_then(|line| line.strip_prefix("Reactions: "))
             .ok_or("Source reaction metadata changed; retry verification")?;
         let counts = line
             .split(", ")
@@ -1066,12 +1081,55 @@ impl ReactionEvidence {
         if counts != self.counts {
             return Err("Source reaction metadata changed; retry verification".into());
         }
-        Ok(body.trim_end().into())
+        let without_reactions: Vec<&str> = lines
+            .iter()
+            .enumerate()
+            .filter_map(|(index, line)| (Some(index) != reaction_line).then_some(*line))
+            .collect();
+        Ok(Footers {
+            whole: join(&without_reactions),
+            peeled: join(&lines[..cut]),
+            thread,
+        })
     }
+}
+/// A rendered body with the connector's reaction footer removed (`whole`) and
+/// with its thread-summary footer candidate removed as well (`peeled`).
+struct Footers {
+    whole: String,
+    peeled: String,
+    thread: Option<u64>,
+}
+impl Footers {
+    /// The thread-summary line is connector metadata only when the root read
+    /// reports the same number of replies; otherwise it is owner text.
+    fn into_body(self, root_reply_total: Option<u64>) -> String {
+        match self.thread {
+            Some(count) if root_reply_total != Some(count) => self.whole,
+            _ => self.peeled,
+        }
+    }
+}
+fn has_reaction_footer_candidate(raw: &str, is_root: bool) -> bool {
+    let mut lines = raw.lines().rev();
+    let last = lines.next();
+    let candidate = if is_root && last.is_some_and(|l| envelope::thread_summary_count(l).is_some())
+    {
+        lines.next()
+    } else {
+        last
+    };
+    candidate.is_some_and(|line| line.starts_with("Reactions: "))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn thread_source(text: &str, ts: &str) -> Result<(String, String), String> {
+        let parent =
+            parse_parent(text, TextLayout::Plain, "C123", ts).map_err(|e| e.to_string())?;
+        let body = parent.entry.decoded_body().map_err(|e| e.to_string())?;
+        Ok((parent.entry.author, body))
+    }
     #[test]
     fn submission_note_is_separate_from_forwarded_context() {
         // REQ-SG-020. Generalized connector envelope from the read-only probe.
@@ -1229,16 +1287,17 @@ mod tests {
         let empty =
             ReactionEvidence::parse("No reactions found on this message.", "UOWNER").unwrap();
         let owner = "🔥 preserve\nReactions: rollout (1)\n*Sent using* <@UAPP|Agent>";
-        assert_eq!(empty.message_body(owner).unwrap(), owner);
+        assert_eq!(empty.split_footers(owner, false).unwrap().peeled, owner);
         let evidence = ReactionEvidence::parse("Reactions on message:\n\n:eyes: × 1 — Other (UOTHER)\n:fire: × 2 — Owner (UOWNER), Other (UOTHER)", "UOWNER").unwrap();
         assert_eq!(
             evidence
-                .message_body(&format!("{owner}\nReactions: fire (2), eyes (1)"))
-                .unwrap(),
+                .split_footers(&format!("{owner}\nReactions: fire (2), eyes (1)"), false)
+                .unwrap()
+                .peeled,
             owner
         );
         assert!(evidence
-            .message_body(&format!("{owner}\nReactions: fire (1), eyes (1)"))
+            .split_footers(&format!("{owner}\nReactions: fire (1), eyes (1)"), false)
             .is_err());
     }
 
@@ -2093,27 +2152,36 @@ mod tests {
         assert!(parse_page(&json!({"results":v["results"]}), &config()).is_err());
     }
     #[test]
+    fn search_header_lines_tolerate_trailing_spaces() {
+        let v = json!({"results":"### Result 1 of 1 \nChannel: #test (ID: C123) \nMessage_ts: 123.456 \nPermalink: [link](https://example.slack.com/archives/C123/p123456) \nText: ask","pagination_info":"End of results "});
+        let p = parse_page(&v, &config()).unwrap();
+        assert_eq!(
+            (p.hits[0].channel.as_str(), p.hits[0].ts.as_str()),
+            ("C123", "123.456")
+        );
+    }
+    #[test]
     fn rejects_another_workspace() {
         let v = json!({"results":"### Result 1\nChannel: #test (ID: C123)\nMessage_ts: 123.456\nPermalink: [link](https://wrong.slack.com/archives/C123/p123456)\nText: ask","pagination_info":"End of results"});
         assert!(parse_page(&v, &config()).is_err());
     }
     #[test]
     fn quoted_author_is_not_metadata() {
-        let t="=== THREAD PARENT MESSAGE ===\nFrom: Somebody (UOTHER)\nTime: fixture\nMessage TS: 123.456\n\nFrom: Owner (UOWNER)\nMessage TS: 999.000";
+        let t="=== THREAD PARENT MESSAGE ===\nFrom: Somebody (UOTHER)\nTime: fixture\nMessage TS: 123.456\n\nFrom: Owner (UOWNER)\nMessage TS: 999.000\n\nNo thread messsages";
         assert_eq!(thread_source(t, "123.456").unwrap().0, "UOTHER");
         assert!(thread_source(t, "999.000").is_err());
     }
     #[test]
     fn thread_source_accepts_enterprise_user_and_bot_author_ids() {
         for author in ["UOWNER", "WOWNER", "WOTHER", "BAPP"] {
-            let text = format!("=== THREAD PARENT MESSAGE ===\nFrom: Name ({author})\nTime: fixture\nMessage TS: 123.456\nFull body");
+            let text = format!("=== THREAD PARENT MESSAGE ===\nFrom: Name ({author})\nTime: fixture\nMessage TS: 123.456\nFull body\n\nNo thread messsages\n");
             assert_eq!(
                 thread_source(&text, "123.456").unwrap(),
                 (author.to_string(), "Full body".to_string())
             );
         }
         for author in ["TTEAM", "WFORGED) extra", "W WITH SPACE"] {
-            let text = format!("=== THREAD PARENT MESSAGE ===\nFrom: Name ({author})\nTime: fixture\nMessage TS: 123.456\nFull body");
+            let text = format!("=== THREAD PARENT MESSAGE ===\nFrom: Name ({author})\nTime: fixture\nMessage TS: 123.456\nFull body\n\nNo thread messsages\n");
             assert!(thread_source(&text, "123.456").is_err());
         }
     }

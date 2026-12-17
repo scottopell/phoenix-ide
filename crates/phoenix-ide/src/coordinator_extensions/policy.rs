@@ -215,6 +215,26 @@ impl ExtensionSnapshot {
             .collect()
     }
 
+    pub(super) fn restrict_to_provisioned_coordinators(
+        &mut self,
+        ember: Option<&ProductConversationId>,
+        enabled_named: &BTreeSet<ProductConversationId>,
+    ) {
+        self.identities.retain(|id, activation| {
+            if ember == Some(id) {
+                return true;
+            }
+            if !enabled_named.contains(id) {
+                return false;
+            }
+            activation.skills.clear();
+            activation
+                .servers
+                .retain(|_, tools| tools.as_ref().is_some_and(|tools| !tools.is_empty()));
+            !activation.servers.is_empty()
+        });
+    }
+
     /// The effective policy for `identity`, or `None` when nothing is activated for it.
     #[must_use]
     pub fn policy_for(

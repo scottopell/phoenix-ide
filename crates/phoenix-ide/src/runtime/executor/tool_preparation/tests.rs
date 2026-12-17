@@ -67,6 +67,53 @@ fn bash(id: &str, command: &str) -> ToolCall {
     )
 }
 
+#[tokio::test]
+async fn named_preparation_rejects_retained_native_admission() {
+    for name in [
+        "bash",
+        "ask_user_question",
+        "propose_task",
+        "spawn_agents",
+        "continue_subagent",
+        "create_goal",
+        "enable_auto_continuation",
+        "tool_search",
+    ] {
+        let call = ToolCall::new(
+            "retained",
+            ToolInput::from_name_and_value(name, serde_json::json!({})),
+        );
+        let mut runtime = runtime_for(call.clone()).await;
+        runtime.context = ConvContext::named_coordinator(
+            "conv-tool-gen",
+            "mock",
+            40_000,
+            1_000,
+            None,
+            "Use only mock MCP.".into(),
+        );
+        selected(&mut runtime, "named-retained", &call);
+        runtime.begin_tool_preparation(&call).unwrap();
+        let pending = runtime
+            .serial_dispatch_mut()
+            .preparation
+            .as_mut()
+            .unwrap()
+            .observe()
+            .await;
+        let result = runtime.accept_tool_preparation(pending).unwrap();
+        let Some(Event::ToolComplete { result, .. }) = result else {
+            panic!("retained {name} did not yield an unavailable result");
+        };
+        assert!(matches!(
+            result.outcome,
+            phoenix_core::domain::db_schema::ToolOutcome::Error { output, .. }
+                if output.starts_with("EUNAVAIL:")
+        ));
+        assert!(runtime.tool_executor.recorded_executions().is_empty());
+    }
+}
+
 async fn cancellation_while_read_held(mut runtime: TestRuntime, (entered, release): ReadGate) {
     let active_turn = runtime.active_direct_turn.as_deref().cloned();
     let executor = Arc::clone(&runtime.tool_executor);

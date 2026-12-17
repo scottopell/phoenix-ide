@@ -30,7 +30,10 @@ impl Database {
              ) OR EXISTS (
                 SELECT 1 FROM coordinator_work_scope owner
                 JOIN conversations c ON c.work_scope_id = owner.work_scope_id
-                WHERE c.runtime_role <> 'coordinator'
+                WHERE c.runtime_role <> 'coordinator' OR NOT EXISTS (
+                    SELECT 1 FROM coordinator_identities identity
+                    WHERE identity.name = 'ember' AND identity.product_conversation_id = c.product_conversation_id
+                )
              )",
         ).fetch_one(&mut **tx).await?;
         if inconsistent {
@@ -131,8 +134,16 @@ impl Database {
         tx: &mut Transaction<'_, Sqlite>,
         scope_id: &WorkScopeId,
     ) -> DbResult<()> {
-        crate::list_write::query("UPDATE conversations SET work_scope_id = ?1 WHERE runtime_role = 'coordinator' AND work_scope_id IS NOT ?1")
-            .bind(scope_id.as_str()).execute(&mut **tx).await?;
+        crate::list_write::query(
+            "UPDATE conversations SET work_scope_id = ?1
+             WHERE runtime_role = 'coordinator' AND work_scope_id IS NOT ?1
+               AND product_conversation_id = (
+                   SELECT product_conversation_id FROM coordinator_identities WHERE name = 'ember'
+               )",
+        )
+        .bind(scope_id.as_str())
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 

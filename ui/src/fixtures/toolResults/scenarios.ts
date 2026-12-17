@@ -1,5 +1,6 @@
 import type { AutomaticContinuationView } from '../../generated/AutomaticContinuationView';
 import type { Message, SubAgentResult, ToolResultContent } from '../../api';
+import { coordinatorFixtureMessages, coordinatorManagementCalls } from './coordinatorManagement';
 import type { ToolResultsFixtureData, ToolResultsScenario } from './types';
 
 const CONVERSATION_ID = 'fixture-tool-results';
@@ -572,6 +573,8 @@ const mobileSpacingMessages: Message[] = [
   agentMessage(8, [{ type: 'text', text: 'The review message was sent and its automatic-continuation preference was read.' }]),
 ];
 
+const coordinatorManagementMessages: Message[] = coordinatorFixtureMessages(Object.values(coordinatorManagementCalls), CONVERSATION_ID);
+
 export const toolResultsScenarios = [
   { id: 'shell-full', title: 'Shell — full', description: 'Transcript shell with lifecycle states, browser action summaries, and fallback rendering in full density.', density: 'full', family: 'shell' },
   { id: 'shell-compact', title: 'Shell — compact', description: 'The same transcript shell rendered with compact density.', density: 'compact', family: 'shell' },
@@ -587,6 +590,8 @@ export const toolResultsScenarios = [
   { id: 'grid-compact', title: 'Consecutive tool calls — compact grid', description: 'Consecutive one-tool agent messages share a responsive compact grid while bash spans the row.', density: 'compact', family: 'grid' },
   { id: 'subagents-full', title: 'Sub-agent summary — full', description: 'Persistent spawn_agents summary block in full density.', density: 'full', family: 'subagents' },
   { id: 'subagents-compact', title: 'Sub-agent summary — compact', description: 'Persistent spawn_agents summary block in compact density.', density: 'compact', family: 'subagents' },
+  { id: 'coordinator-management-full', title: 'Conversation management — full', description: 'Local and federated inspect/decide/send/answer/watch/create/rename/continue results in full density.', density: 'full', family: 'coordinator-management' },
+  { id: 'coordinator-management-compact', title: 'Conversation management — compact', description: 'The same conversation-management calls as compact summaries.', density: 'compact', family: 'coordinator-management' },
   { id: 'mobile-spacing-compact', title: 'Mobile expanded tool spacing', description: 'A realistic send_conversation_message, paired result, and automatic continuation for mobile expanded-detail geometry.', density: 'compact', family: 'mobile-spacing', theme: 'light' },
 ] as const satisfies readonly ToolResultsScenario[];
 
@@ -606,6 +611,7 @@ const messagesByFamily = {
   profiling: profilingMessages,
   grid: gridMessages,
   subagents: subagentMessages,
+  'coordinator-management': coordinatorManagementMessages,
   'mobile-spacing': mobileSpacingMessages,
 } as const satisfies Record<ToolResultsScenario['family'], Message[]>;
 

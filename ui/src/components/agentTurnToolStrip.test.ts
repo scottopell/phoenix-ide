@@ -2,7 +2,12 @@ import { bashLaunchOutcomes, bashLaunchReleaseUnknown } from '../testFixtures/ba
 import { describe, expect, it } from 'vitest';
 import type { Message } from '../api';
 import { deriveToolStripItems } from './agentTurnToolStrip';
+import { groupTrackingLookups } from './trackingToolSummary';
+import {
+  agentWith, coverage as coveragePayload, ITEM_ID, readDetail, receipt, resultMessage, REVISION_CONFLICT, trackingInput,
+} from '../testFixtures/trackingTool';
 import { isSignificantText, SIGNIFICANCE_THRESHOLD } from '../hooks/useDensity';
+import { coordinatorManagementCalls, type CoordinatorFixtureCall } from '../fixtures/toolResults/coordinatorManagement';
 
 function agentMessage(content: unknown): Message {
   return {
@@ -232,4 +237,124 @@ it.each(bashLaunchOutcomes)('keeps compact launch uncertainty visible for $statu
     expect(item?.finalStatus).toContain('do not automatically retry');
     expect(item?.finalStatus).not.toContain('exit ');
   }
+});
+
+describe('Coordinator conversation-management compact summaries', () => {
+  function itemFor(call: CoordinatorFixtureCall, withResult = true) {
+    const msg = agentMessage([{ type: 'tool_use', id: call.id, name: call.name, input: call.input }]);
+    const result = { ...toolResult(call.id, { isError: call.isError ?? false, content: call.result }), display_data: call.displayData } as Message;
+    return deriveToolStripItems(msg, withResult ? new Map([[call.id, result]]) : new Map())[0]!;
+  }
+
+  it('summarizes inspect and decide results instead of leading with an instance UUID', () => {
+    const inspect = itemFor(coordinatorManagementCalls.inspectPendingRemote);
+    expect(inspect.resultSummary).toBe('Fix login redirect · P1 · pending · tasks/01234-p1-ready--fix-login-redirect.md · on peer 3f2a9c1b');
+    expect(inspect.inputSummary).toBe('Inspect plan · conversation 7c1d0e52 · on peer 3f2a9c1b');
+    expect(inspect.inputSummary).not.toContain('3f2a9c1b-5d4e');
+    const decide = itemFor(coordinatorManagementCalls.decideStale);
+    expect(decide.resultSummary).toBe('Approve · Stale · conversation 7c1d0e52');
+  });
+
+  it('summarizes a federated send receipt', () => {
+    const item = itemFor(coordinatorManagementCalls.sendRemoteQueued);
+    expect(item.resultSummary).toMatch(/^Queued → conversation 7c1d0e52 · on staging-box · "Please rebase/);
+  });
+
+  it('uses the request-derived summary while the call is in flight', () => {
+    const item = itemFor(coordinatorManagementCalls.createAccepted, false);
+    expect(item.hasResult).toBe(false);
+    expect(item.resultSummary).toBeNull();
+    expect(item.inputSummary).toBe('Create · /home/dev/projects/phoenix-ide · Use this checkout');
+  });
+
+  it('falls back to the request summary for error and unrecognized results', () => {
+    const failed = itemFor(coordinatorManagementCalls.sendRemoteError);
+    expect(failed.isError).toBe(true);
+    expect(failed.resultSummary).toBeNull();
+    expect(failed.inputSummary).toMatch(/^→ @conv:7c1d0e52 · on staging-box/);
+    const cleared = itemFor({ ...coordinatorManagementCalls.listRemote, result: '' });
+    expect(cleared.resultSummary).toBeNull();
+    expect(cleared.inputSummary).toBe('List watches · on staging-box');
+  });
+
+  it('covers every conversation-management tool without a raw JSON summary', () => {
+    for (const call of Object.values(coordinatorManagementCalls)) {
+      const item = itemFor(call);
+      expect(`${item.resultSummary ?? item.inputSummary}`, call.id).not.toMatch(/^[{["]/);
+      expect(`${item.resultSummary ?? item.inputSummary}`, call.id).not.toContain('3f2a9c1b-5d4e');
+    }
+  });
+});
+
+describe('deriveToolStripItems — tracking', () => {
+  const useBlock = (id: string, request: Record<string, unknown>) => ({ type: 'tool_use', id, name: 'tracking', input: trackingInput(request) });
+
+  it('keeps a queued remote send separate between tracking lookups in the same turn', () => {
+    const send = coordinatorManagementCalls.sendRemoteQueued;
+    const msg = agentMessage([
+      useBlock('read', { op: 'read', id: ITEM_ID }),
+      useBlock('coverage', { op: 'coverage' }),
+      { type: 'tool_use', id: send.id, name: send.name, input: send.input },
+      useBlock('again', { op: 'read', id: ITEM_ID }),
+    ]);
+    const items = deriveToolStripItems(msg, new Map([
+      ['read', resultMessage('read', readDetail())],
+      ['coverage', resultMessage('coverage', coveragePayload())],
+      [send.id, toolResult(send.id, { content: send.result })],
+      ['again', resultMessage('again', readDetail())],
+    ]));
+    const entries = groupTrackingLookups(items, (item) => item.toolId);
+    expect(entries.map((entry) => entry.kind)).toEqual(['group', 'item', 'item']);
+    expect(items[2]?.resultSummary).toMatch(/^Queued → conversation 7c1d0e52 · on staging-box/);
+    expect(items[3]?.inputSummary).toContain('Ship the tracking card');
+  });
+
+  it('summarizes in plain language with result-derived titles and no bare uuid', () => {
+    const msg = agentWith('m-track', [
+      useBlock('t-read', { op: 'read', id: ITEM_ID, after_evidence_ordinal: 0 }),
+      useBlock('t-retire', { op: 'retire', id: ITEM_ID, expected_revision: 4, disposition: 'resolved', reason: 'done' }),
+      useBlock('t-cov', { op: 'coverage' }),
+    ]);
+    const results = new Map([
+      ['t-read', resultMessage('t-read', readDetail())],
+      ['t-retire', resultMessage('t-retire', receipt())],
+      ['t-cov', resultMessage('t-cov', coveragePayload())],
+    ]);
+    const items = deriveToolStripItems(msg, results);
+    expect(items.map((i) => i.name)).toEqual(['tracking', 'tracking', 'tracking']);
+    expect(items.map((i) => i.inputSummary)).toEqual([
+      'Read tracking item · Ship the tracking card · rev 4',
+      // title borrowed from the sibling read in the same message
+      'Retired tracking item · Ship the tracking card · resolved · applied',
+      'Checked tracking coverage · no blockers · all covered',
+    ]);
+    for (const item of items) expect(item.inputSummary).not.toContain(ITEM_ID);
+    expect(items.every((i) => !i.isError && i.hasResult)).toBe(true);
+    expect(items.map((i) => i.tracking?.groupable)).toEqual([true, false, true]);
+  });
+
+  it('uses caller-supplied title hints (group scope) and the short-id fallback', () => {
+    const msg = agentWith('m-retire', [useBlock('t1', { op: 'reopen', id: ITEM_ID, expected_revision: 4, evidence: [] })]);
+    const results = new Map([['t1', resultMessage('t1', receipt())]]);
+    expect(deriveToolStripItems(msg, results)[0]?.inputSummary).toBe('Reopened tracking item · item 3f9a1c2e · applied');
+    const hinted = deriveToolStripItems(msg, results, {}, undefined, new Map([[ITEM_ID, 'Earlier read title']]));
+    expect(hinted[0]?.inputSummary).toBe('Reopened tracking item · Earlier read title · applied');
+  });
+
+  it('keeps conflicts as errors with a human summary', () => {
+    const msg = agentWith('m-conflict', [useBlock('t1', { op: 'update', id: ITEM_ID, expected_revision: 3, kind: 'bookmark', title: 'Title', note: '', resumption: '', reviewed_evidence_ordinal: 0, references: [] })]);
+    const [item] = deriveToolStripItems(msg, new Map([['t1', resultMessage('t1', REVISION_CONFLICT, { isError: true })]]));
+    expect(item?.isError).toBe(true);
+    expect(item?.inputSummary).toBe('Update failed · Title · Revision conflict — reread needed');
+    expect(item?.tracking?.groupable).toBe(false);
+  });
+
+  it('does not touch other tools and survives a missing result', () => {
+    const msg = agentWith('m-mixed', [{ type: 'tool_use', id: 'k', name: 'read_file', input: { path: 'a.md' } }, useBlock('t1', { op: 'read', id: ITEM_ID })]);
+    const [other, tracking] = deriveToolStripItems(msg, new Map());
+    expect(other?.tracking).toBeUndefined();
+    expect(other?.inputSummary).toBe('a.md');
+    expect(tracking?.hasResult).toBe(false);
+    expect(tracking?.inputSummary).toBe('Reading tracking item · item 3f9a1c2e');
+  });
 });

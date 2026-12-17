@@ -4,6 +4,7 @@ import { api, type ActiveCoordinatorWatch, type LiveCoordinatorBashHandle } from
 import { AutomaticContinuationControl } from '../components/AutomaticContinuationControl';
 import { CoordinatorLanguageControl } from '../components/CoordinatorLanguageControl';
 import { CoordinatorQuestionDock } from '../components/CoordinatorQuestionDock';
+import { EmberRecapPanel } from '../components/EmberRecapPanel';
 import { COORDINATOR_QUICK_ACTION } from './coordinatorBriefing';
 import './CoordinatorPage.css';
 import { useConversationViewJourney } from '../hooks/useConversationViewJourney';
@@ -297,6 +298,7 @@ export function CoordinatorPage({ fixtureData }: { fixtureData?: CoordinatorPage
 
 
 
+      {!fixtureData && !error && resolvedCoordinatorId !== null && sourceSelector.kind === 'absent' && <EmberRecapPanel />}
       {!fixtureData && <CoordinatorQuestionDock />}
       <section className="coordinator-conversation" aria-label="Ember conversation" hidden={!!error || resolvedSourceSelectionKey !== sourceSelectionKey}>
         {resolvedCoordinatorId !== null ? fixtureData?.conversation ?? (

@@ -442,6 +442,10 @@ final class ComposerDraft {
     var annotations: [DraftAnnotation] { stored.annotations.sorted { $0.number < $1.number } }
     var unfinishedNote: DraftUnfinishedNote? { stored.unfinished_note }
 
+    /// Whether the unfinished note follows the reader's selection: a selection opened
+    /// it, and neither Add note nor a tap on its field has kept it since. Not stored.
+    @ObservationIgnored private(set) var noteFollowsSelection = false
+
     /// Starts a note on a passage. Refused while the dock holds note text, which is
     /// added or discarded first.
     @discardableResult
@@ -452,8 +456,35 @@ final class ComposerDraft {
         {
             return false
         }
-        change { $0.unfinished_note = DraftUnfinishedNote(anchor: anchor, note: "") }
+        noteFollowsSelection = false
+        if stored.unfinished_note?.anchor != anchor {
+            change { $0.unfinished_note = DraftUnfinishedNote(anchor: anchor, note: "") }
+        }
         return true
+    }
+
+    /// A selection opens a note on its passage, and moves a blank one with the handles.
+    /// A note that holds text stays as it is.
+    @discardableResult
+    func followSelection(at anchor: DraftTextAnchor) -> Bool {
+        guard startNote(at: anchor) else { return false }
+        noteFollowsSelection = true
+        return true
+    }
+
+    /// The note stays when its selection goes away: the reader chose to write it.
+    func keepNote() {
+        noteFollowsSelection = false
+    }
+
+    /// The selection in a block went away: a blank note that still follows a selection
+    /// there closes.
+    func selectionCleared(messageID: String, blockIndex: Int) {
+        guard noteFollowsSelection, let unfinished = stored.unfinished_note,
+              unfinished.anchor.message_id == messageID, unfinished.anchor.block_index == blockIndex,
+              unfinished.note.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        else { return }
+        discardUnfinishedNote()
     }
 
     func editUnfinishedNote(_ note: String) {
@@ -462,6 +493,7 @@ final class ComposerDraft {
     }
 
     func discardUnfinishedNote() {
+        noteFollowsSelection = false
         change { $0.unfinished_note = nil }
     }
 
@@ -515,10 +547,12 @@ final class ComposerDraft {
     }
 
     /// Moves the draft's text, images and annotations into a submission under
-    /// `localId`, with one save of the whole draft. A stood-in draft records in
-    /// memory at once. A failed save returns the contents to the draft.
-    func recordSubmission(localId: String) async -> RecordResult {
-        guard stored.submission == nil else { return .failed }
+    /// `localId`, at once and without a save: the composer is empty as soon as this
+    /// returns. `recordTakenSubmission` then writes it. False when a submission is
+    /// already held.
+    @discardableResult
+    func takeSubmission(localId: String) -> Bool {
+        guard stored.submission == nil else { return false }
         pendingSave?.cancel()
         pendingSave = nil
         var next = stored
@@ -530,10 +564,24 @@ final class ComposerDraft {
         next.annotations = []
         stored = next
         submissionStage = .recording
+        return true
+    }
+
+    /// Writes the submission `takeSubmission` took under `localId`, with one save of
+    /// the whole draft. A stood-in draft records in memory at once. A failed save
+    /// returns the contents to the draft.
+    func recordTakenSubmission(localId: String) async -> RecordResult {
+        guard stored.submission?.local_id == localId, submissionStage == .recording else { return .failed }
         if durability == .standIn { return .recorded }
         if await write() { return .recorded }
         returnSubmission()
         return .failed
+    }
+
+    /// `takeSubmission`, then `recordTakenSubmission`.
+    func recordSubmission(localId: String) async -> RecordResult {
+        guard takeSubmission(localId: localId) else { return .failed }
+        return await recordTakenSubmission(localId: localId)
     }
 
     /// Puts a submission's contents back in front of what the draft holds now.

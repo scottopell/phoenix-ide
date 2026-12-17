@@ -595,7 +595,7 @@ struct MarkdownSummaryRow: View {
     let metrics: MarkdownMetrics
 
     @Environment(\.markdownMessageID) private var messageID
-    @Environment(\.markdownAddNote) private var addNote
+    @Environment(\.markdownNotes) private var notes
     @Environment(\.markdownAnnotationMarks) private var marks
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
@@ -639,8 +639,8 @@ struct MarkdownSummaryRow: View {
             .accessibilityValue(open ? "Expanded" : "Collapsed")
             .accessibilityIdentifier("markdown.disclosure")
             .accessibilityActions {
-                if textHidden, let addNote, let whole = MarkdownSelection.whole(text, messageID: messageID) {
-                    Button("Add note") { addNote(whole) }
+                if textHidden, let notes, let whole = MarkdownSelection.whole(text, messageID: messageID) {
+                    Button("Add note") { notes(.add(whole)) }
                 }
             }
             // The button speaks the summary, links or not, and so all its notes.

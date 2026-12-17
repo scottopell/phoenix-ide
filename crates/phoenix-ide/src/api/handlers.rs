@@ -85,6 +85,9 @@ async fn trajectory_export_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = require_configured_owner_for_transcript(&state, &id).await {
+        return error.into_response();
+    }
     match crate::analytics::trajectory_export(&state.db, &id).await {
         Ok(payload) => Json(payload).into_response(),
         Err(e) => {
@@ -138,6 +141,7 @@ pub(crate) fn create_router_with_inventory(
         // Static assets (embedded or filesystem fallback)
         .merge(crate::api::product_conversations::automatic_continuation_routes())
         .merge(super::goal_commands::routes())
+        .merge(super::ember_recap::routes())
         .merge(exact_reads::routes())
         .route("/assets/{*path}", get(serve_static))
         // Preview: serves files from absolute paths so relative references work
@@ -1092,12 +1096,21 @@ async fn enrich_conversation_with_seed(
     include_cached_pr: bool,
 ) -> Result<crate::runtime::EnrichedConversation, AppError> {
     let mut enriched = enrich_conversation_with_runtime(state, conv);
+    let named = named_coordinator_name(state, conv).await?.is_some();
+    if named {
+        enriched.work_scope_key =
+            crate::work_scope::ResourceScopeKey::Unattached(conv.id.clone()).stable_key();
+        enriched.terminal_uses_tmux = false;
+    }
     enriched.access_plan = state
         .runtime
         .db()
         .get_conversation_access_plan(&conv.id)
         .await
         .map_err(|e| AppError::Internal(e.to_string()))?;
+    if named {
+        return Ok(enriched);
+    }
     if include_cached_pr {
         enriched.cached_pr = cached_pr_summary_for_conversation(state, conv).await?;
     }
@@ -3996,6 +4009,7 @@ async fn get_conversation(
     Path(id): Path<String>,
     Query(query): Query<GetConversationQuery>,
 ) -> Result<Json<ConversationWithMessagesResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let db = state.runtime.db();
     let after_sequence = query.after_sequence;
     let stable = stable_transcript_read(db, &id, |db, id, _attempt| {
@@ -4397,6 +4411,7 @@ async fn reconcile_accepted_messages(
     Json(req): Json<ReconcileAcceptedMessagesRequest>,
 ) -> Result<Json<ReconcileAcceptedMessagesResponse>, AppError> {
     const MAX_MESSAGE_IDS: usize = 100;
+    require_configured_owner_for_transcript(&state, &id).await?;
     if req.message_ids.is_empty() || req.message_ids.len() > MAX_MESSAGE_IDS {
         return Err(AppError::BadRequest(format!(
             "message_ids must contain between 1 and {MAX_MESSAGE_IDS} entries"
@@ -4416,24 +4431,8 @@ async fn reconcile_accepted_messages(
 
     let mut entries = Vec::with_capacity(req.message_ids.len());
     for message_id in req.message_ids {
-        let disposition = match state.db.get_message_by_id(&message_id).await {
-            Ok(message) if message.conversation_id == id => AcceptedMessageDisposition::Persisted {
-                message: Box::new(
-                    EventPresentations::load(&state.db, [&message])
-                        .await
-                        .enrich(&message),
-                ),
-            },
-            Err(crate::db::DbError::MessageNotFound(_))
-                if queued_ids.contains(message_id.as_str()) =>
-            {
-                AcceptedMessageDisposition::SteeringQueued
-            }
-            Ok(_) | Err(crate::db::DbError::MessageNotFound(_)) => {
-                AcceptedMessageDisposition::Absent
-            }
-            Err(error) => return Err(AppError::Internal(error.to_string())),
-        };
+        let disposition =
+            reconcile_transcript_message(&state.db, &id, &message_id, &queued_ids).await?;
         entries.push(AcceptedMessageReconciliation {
             message_id,
             disposition,
@@ -4452,11 +4451,61 @@ async fn reconcile_accepted_messages(
     }))
 }
 
+async fn reconcile_transcript_message(
+    db: &crate::db::Database,
+    transcript: &str,
+    message_id: &str,
+    queued_ids: &std::collections::HashSet<&str>,
+) -> Result<AcceptedMessageDisposition, AppError> {
+    use phoenix_db::named_coordinators::NamedCoordinatorSteeringReplay;
+    let moved_steering = match db
+        .named_coordinator_steering_replay(transcript, message_id)
+        .await?
+    {
+        Some(NamedCoordinatorSteeringReplay::Pending { .. }) => {
+            return Ok(AcceptedMessageDisposition::SteeringQueued)
+        }
+        Some(NamedCoordinatorSteeringReplay::Persisted { .. }) => true,
+        Some(NamedCoordinatorSteeringReplay::AcceptedOnDifferentTranscript) => {
+            return Ok(AcceptedMessageDisposition::Absent);
+        }
+        _ => false,
+    };
+    let canonical_id = if moved_steering {
+        None
+    } else {
+        db.named_direct_canonical_message_id(transcript, message_id)
+            .await?
+    };
+    match db
+        .get_message_by_id(canonical_id.as_deref().unwrap_or(message_id))
+        .await
+    {
+        Ok(message) if moved_steering || message.conversation_id == transcript => {
+            Ok(AcceptedMessageDisposition::Persisted {
+                message: Box::new(
+                    EventPresentations::load(db, [&message])
+                        .await
+                        .enrich(&message),
+                ),
+            })
+        }
+        Err(crate::db::DbError::MessageNotFound(_)) if queued_ids.contains(message_id) => {
+            Ok(AcceptedMessageDisposition::SteeringQueued)
+        }
+        Ok(_) | Err(crate::db::DbError::MessageNotFound(_)) => {
+            Ok(AcceptedMessageDisposition::Absent)
+        }
+        Err(error) => Err(AppError::Internal(error.to_string())),
+    }
+}
+
 async fn get_conversation_messages_latest(
     State(state): State<AppState>,
     Path(id): Path<String>,
     Query(query): Query<LatestMessagesQuery>,
 ) -> Result<Json<ConversationMessageSliceResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let db = state.runtime.db();
     db.get_conversation(&id).await?;
     let limit = validate_message_history_limit("limit", query.limit, 100)?;
@@ -4486,6 +4535,7 @@ async fn get_conversation_messages(
     Path(id): Path<String>,
     Query(query): Query<MessageHistoryQuery>,
 ) -> Result<Json<ConversationMessageSliceResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let db = state.runtime.db();
     db.get_conversation(&id).await?;
     let limit = validate_message_history_limit("limit", query.limit, 100)?;
@@ -4550,6 +4600,7 @@ async fn get_conversation_message_range(
     Path(id): Path<String>,
     Query(query): Query<MessageRangeQuery>,
 ) -> Result<Json<ConversationMessageRangeResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     if query.start_message_sequence <= 0 || query.end_message_sequence <= 0 {
         return Err(AppError::BadRequest(
             "start_message_sequence and end_message_sequence must be greater than 0".to_string(),
@@ -4599,6 +4650,7 @@ async fn get_conversation_messages_around(
     Path((id, sequence)): Path<(String, i64)>,
     Query(query): Query<AroundMessagesQuery>,
 ) -> Result<Json<ConversationMessagesAroundResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let before = validate_message_history_limit("before", query.before, 50)?;
     let after = validate_message_history_limit("after", query.after, 50)?;
     let db = state.runtime.db();
@@ -4632,6 +4684,7 @@ async fn get_conversation_slug(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let conversation = state.runtime.db().get_conversation(&id).await?;
 
     Ok(Json(serde_json::json!({ "slug": conversation.slug })))
@@ -4642,6 +4695,7 @@ async fn get_conversation_route(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ConversationRouteResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let conversation = state
         .runtime
         .db()
@@ -5014,6 +5068,15 @@ async fn inspect_bash_handle(
         .db()
         .get_conversation(&query.conversation_id)
         .await?;
+    if named_coordinator_name(&state, &conversation)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Named Coordinators cannot inspect Bash handles".into(),
+        ));
+    }
+
     let resolved =
         crate::resource_authority::resolve_resource_authority(state.runtime.db(), &conversation)
             .await
@@ -5077,12 +5140,91 @@ async fn append_delegated_authority(
     Ok(())
 }
 
+async fn named_coordinator_name(
+    state: &AppState,
+    conversation: &crate::db::Conversation,
+) -> Result<Option<String>, AppError> {
+    if conversation.runtime_role != crate::work_scope::RuntimeRole::Coordinator {
+        return Ok(None);
+    }
+    Ok(
+        match state
+            .db
+            .coordinator_identity(&conversation.product_conversation_id)
+            .await?
+        {
+            phoenix_db::named_coordinators::CoordinatorIdentity::Ember => None,
+            phoenix_db::named_coordinators::CoordinatorIdentity::Named { name } => Some(name),
+        },
+    )
+}
+
+pub(super) async fn require_configured_owner_for_transcript(
+    state: &AppState,
+    transcript_id: &str,
+) -> Result<(), AppError> {
+    if state.password.is_none() && state.db.is_coordinator_conversation(transcript_id).await? {
+        let conversation = state.db.get_conversation(transcript_id).await?;
+        if named_coordinator_name(state, &conversation)
+            .await?
+            .is_some()
+        {
+            super::product_conversations::require_configured_coordinator_auth(state)?;
+        }
+    }
+    Ok(())
+}
+
+async fn require_enabled_named_transcript(state: &AppState, id: &str) -> Result<bool, AppError> {
+    if !state.db.is_coordinator_conversation(id).await? {
+        return Ok(false);
+    }
+    let conversation = state.db.get_conversation(id).await?;
+    let Some(name) = named_coordinator_name(state, &conversation).await? else {
+        return Ok(false);
+    };
+    super::product_conversations::require_configured_coordinator_auth(state)?;
+    if !state.named_coordinator_enabled(&name) {
+        return Err(AppError::NotFound(id.into()));
+    }
+    Ok(true)
+}
+
+pub(crate) fn named_opening_pending_conflict() -> AppError {
+    AppError::Conflict(Box::new(ConflictErrorResponse::new(
+        "The named continuation opening is still pending. Retry the opening if needed.",
+        "continuation_opening_pending",
+    )))
+}
+
 async fn get_system_prompt(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SystemPromptResponse>, AppError> {
     let conversation = state.runtime.db().get_conversation(&id).await?;
+    if named_coordinator_name(&state, &conversation)
+        .await?
+        .is_some()
+    {
+        super::product_conversations::require_configured_coordinator_auth(&state)?;
+        let system_prompt = state
+            .runtime
+            .named_coordinator_system_prompt(&conversation)
+            .await
+            .map_err(AppError::Forbidden)?
+            .ok_or_else(|| AppError::Internal("Named Coordinator prompt is unavailable".into()))?;
+        return Ok(Json(SystemPromptResponse { system_prompt }));
+    }
 
+    let system_prompt = legacy_system_prompt(&state, &conversation).await?;
+    Ok(Json(SystemPromptResponse { system_prompt }))
+}
+
+async fn legacy_system_prompt(
+    state: &AppState,
+    conversation: &crate::db::Conversation,
+) -> Result<String, AppError> {
+    let id = &conversation.id;
     let is_coordinator = conversation.runtime_role == crate::work_scope::RuntimeRole::Coordinator;
     // Reflect the real prompt for named sub-agents: a sub-agent (one with a
     // parent) gets the sub-agent suffix, and its persona replaces the base
@@ -5093,7 +5235,7 @@ async fn get_system_prompt(
         state
             .runtime
             .db()
-            .get_sub_agent_persona(&id)
+            .get_sub_agent_persona(id)
             .await
             .ok()
             .flatten()
@@ -5104,7 +5246,7 @@ async fn get_system_prompt(
     // Explore guidance) so the inspected prompt matches what the model sees.
     let mode_context = crate::runtime::conv_mode_to_context(&conversation.conv_mode);
     let resource_authority =
-        crate::resource_authority::resolve_resource_authority(state.runtime.db(), &conversation)
+        crate::resource_authority::resolve_resource_authority(state.runtime.db(), conversation)
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?;
     let has_approved_explore_authority = resource_authority.authority
@@ -5116,7 +5258,7 @@ async fn get_system_prompt(
         && state
             .runtime
             .db()
-            .get_approved_task_objective(&id)
+            .get_approved_task_objective(id)
             .await
             .map_err(|error| AppError::Internal(error.to_string()))?
             .is_some();
@@ -5180,12 +5322,12 @@ async fn get_system_prompt(
             explore_bash,
         );
         if !is_sub_agent {
-            append_delegated_authority(&state, &conversation.id, &mut prompt).await?;
+            append_delegated_authority(state, id, &mut prompt).await?;
         }
         prompt
     };
 
-    Ok(Json(SystemPromptResponse { system_prompt }))
+    Ok(system_prompt)
 }
 
 #[cfg(test)]
@@ -5436,6 +5578,7 @@ async fn stream_conversation(
     Path(id): Path<String>,
     Query(query): Query<StreamConversationQuery>,
 ) -> Result<impl IntoResponse, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let init_trace = SseInitTrace::new();
     if let Some(open_id) = query.open_id {
         init_trace.record_open_id(open_id);
@@ -5714,7 +5857,15 @@ async fn upload_conversation_attachments(
     Path(id): Path<String>,
     multipart: Multipart,
 ) -> Result<Json<AttachmentUploadResponse>, AppError> {
-    state.runtime.db().get_conversation(&id).await?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
+    if named_coordinator_name(&state, &conversation)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Named Coordinators do not accept attachments".into(),
+        ));
+    }
     let (_metadata, files) = read_multipart_attachments(&id, multipart).await?;
     if files.is_empty() {
         return Err(AppError::BadRequest(
@@ -5729,6 +5880,7 @@ async fn send_chat(
     Path(id): Path<String>,
     Json(req): Json<ChatRequest>,
 ) -> Result<Json<ChatResponse>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -5974,11 +6126,19 @@ async fn cancel_conversation_inner(
         .await
         .map_err(map_admission_db_error)?;
     let _admission_guard = admission.lock().await;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
+    if let Some(name) = named_coordinator_name(&state, &conversation).await? {
+        super::product_conversations::require_configured_coordinator_auth(&state)?;
+        if state.db.has_pending_continuation_opening(&id).await? {
+            return Err(named_opening_pending_conflict());
+        }
+        if !state.named_coordinator_enabled(&name) {
+            return Err(AppError::NotFound(id));
+        }
+    }
     require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
     // Provisioning cancellation is DB-owned because no conversation runtime
     // owns that lifecycle yet.
-    let conversation = state.runtime.db().get_conversation(&id).await?;
-
     if matches!(conversation.state, ConvState::Provisioning { .. }) {
         let mut admitted = state.runtime.acquire_local_authority_pass().map_err(|()| {
             AppError::Internal(
@@ -6243,12 +6403,17 @@ async fn upgrade_conversation_model(
     Path(id): Path<String>,
     Json(req): Json<UpgradeModelRequest>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    let named = require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
         .await
         .map_err(map_admission_db_error)?;
     let _admission = admission.lock().await;
+
+    if named && state.db.has_pending_continuation_opening(&id).await? {
+        return Err(named_opening_pending_conflict());
+    }
 
     // Validate conversation exists and is in a state that allows model change
     let conv = state.runtime.db().get_conversation(&id).await?;
@@ -6370,7 +6535,16 @@ async fn upgrade_conversation_model(
             capacity_replan_request.as_ref(),
         )
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
+        .map_err(|error| match error {
+            DbError::NamedCoordinatorStaleHead => {
+                AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                    "Resolve the current Coordinator transcript before changing its model",
+                    "stale_head",
+                )))
+            }
+            DbError::NamedCoordinatorOpeningPending => named_opening_pending_conflict(),
+            other => AppError::Internal(other.to_string()),
+        })?;
 
     // Evict the active runtime so it gets recreated with the new model
     state
@@ -6447,6 +6621,7 @@ async fn list_continuation_handoff_candidates(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Vec<crate::db::ContinuationHandoffCandidate>>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     state.db.get_conversation(&id).await?;
     state
         .db
@@ -6461,6 +6636,18 @@ async fn review_continuation_handoff(
     Path(id): Path<String>,
     Json(req): Json<crate::api::types::HandoffReviewRequest>,
 ) -> Result<Json<crate::runtime::HandoffReviewResponse>, AppError> {
+    if require_enabled_named_transcript(&state, &id).await?
+        && (req.shorten
+            || !matches!(
+                req.source,
+                crate::api::ContinueHandoffSource::Summary { .. }
+            ))
+    {
+        return Err(AppError::BadRequest(
+            "Named Coordinators can only review an exact generated summary without shortening"
+                .into(),
+        ));
+    }
     let parent = state.db.get_conversation(&id).await?;
     let _product_admission = state
         .runtime
@@ -6537,6 +6724,7 @@ async fn trigger_continuation(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    let named = require_enabled_named_transcript(&state, &id).await?;
     let parent = state.db.get_conversation(&id).await?;
     let _product_admission = state
         .runtime
@@ -6548,6 +6736,9 @@ async fn trigger_continuation(
         .await
         .map_err(map_admission_db_error)?;
     let _admission = admission.lock().await;
+    if named && state.db.has_pending_continuation_opening(&id).await? {
+        return Err(named_opening_pending_conflict());
+    }
     require_ordinary_mutation_admission(&state, &id, "continuation retry").await?;
     let effective_state = match state.runtime.effective_conversation_state(&id).await {
         Some(runtime_state) => runtime_state,
@@ -6585,6 +6776,19 @@ mod continuation_operation_id_tests {
     }
 }
 
+fn map_steering_cancel_error(error: DbError) -> AppError {
+    match error {
+        DbError::NamedCoordinatorStaleHead => {
+            AppError::Conflict(Box::new(ConflictErrorResponse::new(
+                "Resolve the current Coordinator transcript before cancelling",
+                "stale_head",
+            )))
+        }
+        DbError::NamedCoordinatorOpeningPending => named_opening_pending_conflict(),
+        other => AppError::Internal(other.to_string()),
+    }
+}
+
 /// Cancel a specific queued steering message (task 01001).
 ///
 /// Removes the entry with the given `message_id` from the conversation's
@@ -6595,8 +6799,22 @@ async fn cancel_steering_message(
     State(state): State<AppState>,
     Path((id, message_id)): Path<(String, String)>,
 ) -> Result<Json<SuccessResponse>, AppError> {
-    // 404 if the conversation does not exist; the removal itself is idempotent.
-    state.runtime.db().get_conversation(&id).await?;
+    let conversation = state.runtime.db().get_conversation(&id).await?;
+    if let Some(name) = named_coordinator_name(&state, &conversation).await? {
+        super::product_conversations::require_configured_coordinator_auth(&state)?;
+        if !state
+            .db
+            .is_current_named_coordinator_transcript(&conversation.product_conversation_id, &id)
+            .await?
+        {
+            return Err(map_steering_cancel_error(
+                DbError::NamedCoordinatorStaleHead,
+            ));
+        }
+        if !state.named_coordinator_enabled(&name) {
+            return Err(AppError::NotFound(id));
+        }
+    }
 
     // Serialize removal and publication with queue admission. This preserves
     // one durable mutation order and prevents a cancel event from overtaking
@@ -6612,7 +6830,7 @@ async fn cancel_steering_message(
             .db()
             .remove_steering_entry(&id, &message_id)
             .await
-            .map_err(|e| AppError::Internal(e.to_string()))?;
+            .map_err(map_steering_cancel_error)?;
 
         if removed {
             let broadcaster = state.runtime.conversation_broadcaster(&id).await;
@@ -6655,6 +6873,11 @@ async fn continue_conversation(
     Path(id): Path<String>,
     Json(req): Json<ContinueConversationRequest>,
 ) -> Result<Json<ContinueConversationResponse>, AppError> {
+    if require_enabled_named_transcript(&state, &id).await?
+        && state.db.has_pending_continuation_opening(&id).await?
+    {
+        return Err(named_opening_pending_conflict());
+    }
     crate::continuation_service::ContinuationApplicationService::new(state.runtime)
         .continue_manual(&id, req)
         .await
@@ -6664,6 +6887,7 @@ async fn retry_continuation_opening(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ContinueConversationResponse>, AppError> {
+    require_enabled_named_transcript(&state, &id).await?;
     crate::continuation_service::ContinuationApplicationService::new(state.runtime)
         .retry_pending_opening(&id)
         .await
@@ -6756,6 +6980,7 @@ async fn respond_to_question(
     Path(id): Path<String>,
     Json(req): Json<RespondToQuestionPayload>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    require_enabled_named_transcript(&state, &id).await?;
     crate::send_chat_service::SendChatApplicationService::new(
         state.db.clone(),
         state.runtime.clone(),
@@ -6771,6 +6996,7 @@ async fn dismiss_question(
     Path(id): Path<String>,
     payload: Option<Json<DismissQuestionPayload>>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -6822,6 +7048,7 @@ async fn dismiss_error(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<SuccessResponse>, AppError> {
+    require_enabled_named_transcript(&state, &id).await?;
     let admission = state
         .runtime
         .mutation_admission(&id)
@@ -7248,6 +7475,8 @@ async fn get_by_slug_route(
 ) -> Result<Json<ConversationRouteResponse>, AppError> {
     let conversation = state.runtime.db().get_conversation_by_slug(&slug).await?;
 
+    require_configured_owner_for_transcript(&state, &conversation.id).await?;
+
     Ok(Json(ConversationRouteResponse {
         id: conversation.id,
         slug: conversation.slug,
@@ -7263,6 +7492,8 @@ async fn get_by_slug(
         Err(DbError::ConversationNotFound(_)) => state.runtime.db().get_conversation(&slug).await?,
         Err(error) => return Err(error.into()),
     };
+
+    require_configured_owner_for_transcript(&state, &conversation.id).await?;
 
     let stable =
         stable_transcript_read(state.runtime.db(), &conversation.id, |db, id, _attempt| {
@@ -8376,6 +8607,7 @@ async fn get_conversation_usage_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ConversationUsage>, AppError> {
+    require_configured_owner_for_transcript(&state, &id).await?;
     let usage = state
         .db
         .get_conversation_usage(&id)
@@ -8942,6 +9174,14 @@ async fn create_or_redirect_share(
     Path(slug): Path<String>,
 ) -> Result<Redirect, AppError> {
     let conversation = state.runtime.db().get_conversation_by_slug(&slug).await?;
+    if named_coordinator_name(&state, &conversation)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Forbidden(
+            "Named Coordinator history cannot be shared".into(),
+        ));
+    }
 
     let token = state
         .db
@@ -10405,7 +10645,7 @@ pub(crate) mod hard_delete_cascade_tests {
         state
     }
 
-    fn make_test_state_with_db_and_llm(
+    pub(crate) fn make_test_state_with_db_and_llm(
         db: Database,
         llm: Arc<dyn phoenix_llm::LlmService>,
     ) -> AppState {

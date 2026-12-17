@@ -12,7 +12,11 @@ On first launch Phoenix.app presents an inline local-first setup view in the mai
 
 Connects to a configured canonical HTTP(S) origin (default `http://localhost:8031`). Phoenix.app verifies the public `GET /api/version` identity, loads Phoenix's ordinary login flow in WKWebView, and verifies authenticated `GET /api/deployment` through that same WebKit cookie session. HTTP attached origins are accepted only for localhost or loopback hosts; remote attached deployments must use HTTPS.
 
-Any authenticated Phoenix deployment (`launchd_managed`, `systemd_managed`, `bare_supervisor_managed`, `development`, etc.) is accepted as ready and its reported ownership is displayed in Connection Status. Attached mode has no controls for the server process, database, LLM credentials, logs, or backend updates.
+Any authenticated Phoenix deployment (`launchd_managed`, `systemd_managed`, `bare_supervisor_managed`, `development`, etc.) is accepted as ready and its reported ownership is displayed in Connection Status. Managed mode is read-only unless the authenticated connection matches the signed-in Mac user’s running `com.phoenix-ide.server` LaunchAgent. Phoenix.app checks the exact loopback origin, local access, launchd ownership, build identity, and socket activation. A remote connection, a different local server, or an installed server without the native `launchd` commands does not get local controls.
+
+**Settings → Managed deployment** shows the LaunchAgent’s reported `config.toml` path and lets you edit the whole file. **Save** rejects static API keys and validates the edited file with the installed server before replacing it atomically with owner-only file permissions. It does not restart the server. Keep credentials in credential helpers or in the server’s environment, not in the file.
+
+**Restart local server** is separate. The app tracks the native launchd transaction while the connection drops. It reconnects after launchd commits and shows **Ready** only after verifying the new server PID, the same build, and the authenticated local connection. A rejected, failed, or unconfirmed restart is not a rollback. Phoenix.app does not update the Managed server or manage its database or logs.
 
 ### Bundled Phoenix
 

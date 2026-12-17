@@ -164,8 +164,9 @@ processing.
 
 The commit must be the head of `main`, also when the second job starts, so a merge in
 between means dispatching again. It needs a passing iOS CI run for the same iOS
-sources. If the gate says there is none, the newest one failed or was cancelled:
-re-run it.
+sources. In **Apple Main**, both simulator jobs must pass for the same inputs. If
+validation failed or did not finish, rerun the affected Apple Main run. A PR's
+`ci:ios` result doesn't qualify a TestFlight upload.
 
 ### Replacing a development install
 
@@ -208,8 +209,9 @@ xcodebuild test -project PhoenixMobile.xcodeproj -scheme PhoenixMobile \
 ```
 
 CI runs that unit-test scheme plus a separate no-server fixture UI scheme on a
-macOS runner for any change under `ios/` (`.github/workflows/ios.yml`) — the
-Linux-based `./dev.py check` lanes cannot cover Swift.
+macOS runner. Main runs them for iOS input changes; PRs request them with `ci:ios`.
+The Linux-based `./dev.py check` lanes cannot cover Swift. See
+[Apple checks in GitHub Actions](../docs/apple-ci.md).
 
 The DEBUG-only fixture harness launches deterministic transcript/state screens
 without creating `AppModel`, starting sessions, touching persistence, or

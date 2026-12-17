@@ -157,7 +157,27 @@ async fn continue_with_operation(
     let _mutation_admission = admission.lock().await;
     let parent = service.runtime.db().get_conversation(id).await?;
     let req = match operation {
-        ManualContinuationOperation::Selected(req) => req,
+        ManualContinuationOperation::Selected(req) => {
+            if parent.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator
+                && !matches!(
+                    req.source,
+                    crate::api::ContinueHandoffSource::Summary { .. }
+                )
+                && matches!(
+                    service
+                        .runtime
+                        .db()
+                        .coordinator_identity(&parent.product_conversation_id)
+                        .await?,
+                    phoenix_db::named_coordinators::CoordinatorIdentity::Named { .. },
+                )
+            {
+                return Err(AppError::BadRequest(
+                    "Named Coordinators require an exact generated predecessor summary".into(),
+                ));
+            }
+            req
+        }
         ManualContinuationOperation::RetryPending => {
             let lifecycle = service
                 .runtime
@@ -413,6 +433,10 @@ async fn continue_with_operation(
         .await
         .map_err(|e| match e {
             DbError::ConversationNotFound(msg) => AppError::NotFound(msg),
+            DbError::NamedCoordinatorOpeningPending => crate::api::handlers::named_opening_pending_conflict(),
+            DbError::MessageConflict(_) => AppError::Conflict(Box::new(
+                ConflictErrorResponse::new("Message ID was already used or reserved", "idempotency_conflict"),
+            )),
             DbError::ContinuationPrecondition(msg) => AppError::Conflict(Box::new(
                 ConflictErrorResponse::new(msg, "continuation_not_allowed"),
             )),
@@ -433,12 +457,13 @@ async fn continue_with_operation(
             | DbError::ProductCreationIntentInvalid(_)
             | DbError::ConversationAlreadyExists(_)
             | DbError::MessageNotFound(_)
-            | DbError::MessageConflict(_)
             | DbError::SlugExists(_)
             | DbError::TranscriptSnapshotChanged
             | DbError::Serialization(_)
             | DbError::CloseFoundationConflict(_)
             | DbError::SteeringQueueFull
+            | DbError::NamedCoordinatorStaleHead
+            | DbError::NamedCoordinatorInputRejected
             | DbError::ProductCreationClaimLost
             | DbError::ProductCreationRequestConflict
             | DbError::CloseFoundationPrecondition(_)

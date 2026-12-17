@@ -72,7 +72,7 @@ backend is FTS5/BM25 (lexical), chosen because the bundled SQLite ships
 FTS5 with bounded query-side Porter suffix handling — no embedding provider and no
 network on the query path. The trait is the seam: a vector backend (embeddings +
 similarity) or a hybrid backend (rank-fused lexical + vector) drops in
-behind it without changing any caller. Scope is an enum (`Conversations(set)` / `Global` / `GlobalExcluding(set)`) and the typed request also selects visibility, result grouping, and lexical match mode. Scope and top-level-conversation eligibility are applied as query predicates; hidden messages are represented by empty indexed text. Best-per-conversation grouping is applied in SQL before the final limit, so the requested bound is honored after indexed eligibility and grouping rules.
+behind it without changing any caller. The typed request selects scope, visibility, result grouping, and lexical match mode. General Coordinator recall uses `GlobalExcludingCoordinators`, which checks the persisted role in the search query instead of capturing transcript IDs in advance. Scope and top-level-conversation eligibility are applied as query predicates; hidden messages are represented by empty indexed text. Best-per-conversation grouping is applied in SQL before the final limit, so the requested bound is honored after indexed eligibility and grouping rules.
 
 Chain Q&A consumes this primitive as a **read-only agent loop**, not a
 one-shot bundle: the agent is given a search tool (this primitive, scoped

@@ -139,6 +139,7 @@ const fn builtin_pricing(model: BuiltinModelId) -> Option<ModelPricing> {
         | BuiltinModelId::GoogleGemini4Carbon
         | BuiltinModelId::GoogleGemini4Argon
         | BuiltinModelId::GoogleGemini38Flash
+        | BuiltinModelId::Gpt63Astra
         | BuiltinModelId::Gpt62Astra
         | BuiltinModelId::Gpt62Sol
         | BuiltinModelId::Gpt61Terra
@@ -851,7 +852,11 @@ pub async fn usage_overview(State(state): State<AppState>) -> impl IntoResponse 
             return (StatusCode::INTERNAL_SERVER_ERROR, "usage query failed").into_response();
         }
     };
-    let conv_rows = match state.db.usage_by_conversation().await {
+    let conv_rows = match state
+        .db
+        .usage_by_conversation(state.password.is_some())
+        .await
+    {
         Ok(r) => r,
         Err(e) => {
             tracing::error!(error = %e, "usage_by_conversation failed");
@@ -1029,6 +1034,7 @@ pub async fn usage_overview(State(state): State<AppState>) -> impl IntoResponse 
         .usage_capacity_diagnostics(
             None,
             &(phoenix_time::utc_now() - Duration::days(30)).to_rfc3339(),
+            state.password.is_some(),
         )
         .await
     {
@@ -1064,6 +1070,10 @@ pub async fn usage_conversation_detail(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(error) = super::handlers::require_configured_owner_for_transcript(&state, &id).await
+    {
+        return error.into_response();
+    }
     let turns_projection =
         match crate::analytics::project_usage_turns_for_root(&state.db, &id).await {
             Ok(t) => t,
@@ -1111,7 +1121,11 @@ pub async fn usage_conversation_detail(
         .collect();
     totals.finish_cost();
 
-    let capacity = match state.db.usage_capacity_diagnostics(Some(&id), "").await {
+    let capacity = match state
+        .db
+        .usage_capacity_diagnostics(Some(&id), "", state.password.is_some())
+        .await
+    {
         Ok(rows) => capacity_diagnostics(rows),
         Err(error) => {
             tracing::error!(%error, "failed to load capacity diagnostics");
@@ -1292,9 +1306,11 @@ mod tests {
 
     #[test]
     fn gpt_6_astra_pricing_is_unknown_without_route_tier_and_long_context_data() {
-        let cost = calculate_turn_cost("gpt-6-astra", 1_000_000, 1_000_000, 100_000, 100_000);
-        assert!(!cost.pricing_known);
-        assert_eq!(cost.total_usd, None);
+        for model in ["gpt-6-astra", BuiltinModelId::Gpt63Astra.as_str()] {
+            let cost = calculate_turn_cost(model, 1_000_000, 1_000_000, 100_000, 100_000);
+            assert!(!cost.pricing_known, "{model}");
+            assert_eq!(cost.total_usd, None, "{model}");
+        }
     }
 
     #[test]

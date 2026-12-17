@@ -17,7 +17,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 HELPER = ROOT / "scripts/launchd_deploy_helper.py"
-RESTART_HELPER = ROOT / "scripts/launchd_restart_helper.py"
 LIVE_LABEL = "com.phoenix-ide.server"
 LIVE_PORT = 8031
 LIVE_HOME = Path.home() / ".phoenix-ide"
@@ -382,7 +381,15 @@ def run_scenario(root, domain, *, failure=None, first_install=False):
         subprocess.run(["launchctl", "bootout", f"{domain}/{target_label}"], capture_output=True)
 
 
-def run_restart_scenario(root, domain):
+def restart_helper_binary():
+    """The built `phoenix_ide` that runs the one-shot restart helper."""
+    configured = os.environ.get("PHOENIX_IDE_BIN")
+    if not configured or not Path(configured).is_file():
+        raise SystemExit("PHOENIX_IDE_BIN must name the built phoenix_ide executable")
+    return Path(configured).resolve()
+
+
+def run_restart_scenario(root, domain, *, expect_recovery_artifacts=True):
     suffix = uuid.uuid4().hex
     target_label = f"test.phoenix-ide.restart-target.{suffix}"
     helper_label = f"test.phoenix-ide.restart-helper.{suffix}"
@@ -410,7 +417,7 @@ def run_restart_scenario(root, domain):
     }
     recovery_artifacts = [*root.rglob("previous-phoenix-ide"), *root.rglob("*.proof.json"),
                           *root.rglob("database-backup-*.sqlite")]
-    if not any(path.name == "previous-phoenix-ide" for path in recovery_artifacts):
+    if expect_recovery_artifacts and not any(path.name == "previous-phoenix-ide" for path in recovery_artifacts):
         raise RuntimeError("restart fixture is missing retained deployment recovery artifacts")
     for path in recovery_artifacts:
         original_hashes[path] = digest(path)
@@ -420,9 +427,7 @@ def run_restart_scenario(root, domain):
     active = root / f"restart-active-{suffix}"
     active.write_text(suffix + "\n")
     manifest_path = root / f"restart-manifest-{suffix}.json"
-    helper = root / f"restart-helper-{suffix}.py"
-    helper.write_bytes(RESTART_HELPER.read_bytes())
-    helper.chmod(0o500)
+    helper = restart_helper_binary()
     helper_plist = root / f"restart-helper-{suffix}.plist"
     handoff = root / f"restart-handoff-{suffix}"
     initiator = root / f"restart-initiator-{suffix}.py"
@@ -433,7 +438,7 @@ def run_restart_scenario(root, domain):
         wait_identity(url, runtime, time.monotonic() + 10)
         previous_pid = launchd_pid(domain, target_label)
         manifest = {
-            "manifest_version": 2,
+            "manifest_version": 3,
             "transaction_id": suffix,
             "expected": identity,
             "previous_pid": previous_pid,
@@ -454,6 +459,7 @@ def run_restart_scenario(root, domain):
             "lock_path": str(root / f"restart-lock-{suffix}"),
             "claim_lock_path": str(root / f"restart-claim-lock-{suffix}"),
             "created_at": "2026-01-01T00:00:00+00:00",
+            "shutdown_timeout_secs": 30,
             "transition_timeout_secs": 30,
             "health_timeout_secs": 10,
         }
@@ -461,7 +467,7 @@ def run_restart_scenario(root, domain):
         helper_plist.write_bytes(plistlib.dumps({
             "Label": helper_label,
             "ProgramArguments": [
-                sys.executable, str(helper), "restart",
+                str(helper), "launchd", "restart-helper",
                 "--manifest", str(manifest_path),
                 "--helper-label", helper_label,
                 "--uid", str(os.getuid()),
@@ -504,18 +510,20 @@ def run_restart_scenario(root, domain):
         subprocess.run(["launchctl", "bootout", f"{domain}/{target_label}"], capture_output=True)
 
 
-def main():
+def main(argv=None):
+    restart_only = "--restart-only" in (sys.argv[1:] if argv is None else argv)
     if sys.platform != "darwin":
         print("SKIP: launchd disposable harness requires macOS")
         return 0
     with tempfile.TemporaryDirectory(prefix="phoenix-launchd-harness-") as td:
         root = Path(td)
         domain = f"gui/{os.getuid()}"
-        run_scenario(root, domain)
-        run_scenario(root, domain, first_install=True)
-        run_scenario(root, domain, failure="migration")
-        run_scenario(root, domain, failure="health")
-        run_restart_scenario(root, domain)
+        if not restart_only:
+            run_scenario(root, domain)
+            run_scenario(root, domain, first_install=True)
+            run_scenario(root, domain, failure="migration")
+            run_scenario(root, domain, failure="health")
+        run_restart_scenario(root, domain, expect_recovery_artifacts=not restart_only)
     return 0
 
 

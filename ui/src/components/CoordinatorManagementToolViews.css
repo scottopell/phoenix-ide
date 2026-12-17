@@ -1,0 +1,147 @@
+.cmt-card,
+.cmt-card * {
+  min-width: 0;
+}
+
+.cmt-card {
+  font-size: 0.85rem;
+  overflow-wrap: anywhere;
+}
+
+.cmt-card .coordinator-result-row {
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+}
+
+.cmt-heading {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 8px;
+}
+
+.cmt-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.cmt-badge {
+  padding: 1px 6px;
+  color: var(--text-secondary);
+  font-size: 0.72rem;
+  line-height: 1.5;
+  border: 1px solid var(--border-color);
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.cmt-badge-ok {
+  color: var(--accent-green, var(--text-primary));
+  border-color: currentcolor;
+}
+
+.cmt-badge-warn {
+  color: var(--accent-yellow, var(--text-primary));
+  border-color: currentcolor;
+}
+
+.cmt-badge-bad {
+  color: var(--accent-red);
+  border-color: currentcolor;
+}
+
+.cmt-value {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 2px 8px;
+  min-width: 0;
+}
+
+.cmt-card .cmt-value a {
+  white-space: normal;
+  text-overflow: clip;
+}
+
+.cmt-text {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.cmt-quote {
+  color: var(--text-secondary);
+}
+
+.cmt-host {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+}
+
+.cmt-card code {
+  overflow-wrap: anywhere;
+  word-break: break-all;
+}
+
+.cmt-details > summary {
+  color: var(--text-muted);
+  font-size: 0.78rem;
+  cursor: pointer;
+}
+
+.cmt-pre {
+  max-height: 24rem;
+  margin: 6px 0 0;
+  padding: 8px;
+  overflow: auto;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  font-size: 0.78rem;
+  background: color-mix(in srgb, var(--bg-primary) 60%, transparent);
+  border: 1px solid var(--border-color);
+  border-radius: 4px;
+}
+
+.cmt-ids {
+  display: grid;
+  gap: 4px;
+  margin: 6px 0 0;
+}
+
+.cmt-ids dt {
+  color: var(--text-muted);
+  font-size: 0.72rem;
+}
+
+.cmt-ids dd {
+  margin: 0;
+}
+
+.cmt-qa,
+.cmt-subscriptions {
+  display: grid;
+  gap: 6px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.cmt-qa li {
+  display: grid;
+  gap: 2px;
+  padding-left: 8px;
+  border-left: 2px solid var(--border-color);
+}
+
+.cmt-subscription {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.cmt-subscription .cmt-details {
+  flex-basis: 100%;
+}
+
+.cmt-raw {
+  position: relative;
+}

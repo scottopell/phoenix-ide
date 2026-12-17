@@ -32,7 +32,7 @@ THE SYSTEM SHALL require a matching password for all API endpoints
 AND reject requests without a valid password with HTTP 401
 
 WHERE `PHOENIX_PASSWORD` is not set
-THE SYSTEM SHALL allow all requests without authentication, except federation surfaces governed by REQ-AUTH-010
+THE SYSTEM SHALL allow requests without authentication except federation surfaces governed by REQ-AUTH-010 and the owner-only named Coordinator surfaces governed by REQ-API-036/037.
 
 **Rationale:** Developers in shared workspaces need a simple way to lock
 their instance. When not in a shared environment, auth adds no value and
@@ -97,13 +97,10 @@ each token is valid until its expiry (matching the cookie lifetime).
 
 WHEN an authenticated owner navigates to `/share/c/{slug}` with GET
 THE SYSTEM SHALL look up the conversation by slug
-AND if no share token exists, generate a random unguessable token and persist it
-AND redirect to `/s/{token}`
+AND for a conversation eligible for sharing, return the existing share token or generate and persist a random unguessable token if absent
+AND redirect to `/s/{token}`.
 
-WHEN a share token already exists for that conversation and the owner navigates to that URL with GET
-THE SYSTEM SHALL redirect to `/s/{existing-token}`
-
-THE SYSTEM SHALL NOT issue a share token in response to HEAD.
+THE SYSTEM SHALL NOT issue or return a share token in response to HEAD or for any named Coordinator transcript.
 
 **Rationale:** The owner's workflow is: copy the conversation URL, change
 `/c/` to `/share/c/`, and send the resulting URL to coworkers. The redirect
@@ -114,14 +111,14 @@ publicly.
 
 ### REQ-AUTH-005: Read-Only Share View
 
-WHEN a viewer navigates to `/s/{token}` with a valid share token
+WHEN a viewer navigates to `/s/{token}` with a valid share token for a conversation eligible for sharing
 THE SYSTEM SHALL display the full conversation history, including published visualization previews
 AND SHALL allow read-only expansion, escaped source inspection, and download of those visualizations
 AND stream live updates via SSE (new messages, state changes)
 AND NOT display any input controls, mutation buttons, or settings
 
-WHEN a viewer navigates to `/s/{token}` with an invalid or revoked token
-THE SYSTEM SHALL return HTTP 404
+WHEN a viewer navigates to `/s/{token}` with an invalid or revoked token, or with a token for a named Coordinator transcript
+THE SYSTEM SHALL return HTTP 404 without exposing history or live updates.
 
 **Rationale:** Viewers get full context (all messages from the start) plus
 live updates, making the share link useful for pair programming and demos.

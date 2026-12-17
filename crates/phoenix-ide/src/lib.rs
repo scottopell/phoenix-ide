@@ -27,9 +27,11 @@ mod coordinator_wait_coverage;
 mod coordinator_watch_delivery;
 mod discovery;
 pub mod drive_turn;
+mod ember_topics;
 pub(crate) mod git_ops;
 mod mcp_oauth_store;
 mod message_expander;
+mod named_coordinators;
 mod pool_flight_record;
 mod reminder_delivery;
 mod reminder_service;
@@ -945,9 +947,17 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Operator extensions exist before any runtime can be materialized,
     // including startup continuation recovery inside `AppState::new`.
     startup.enter("coordinator_extensions");
-    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::new(
-        coordinator_extensions::ExtensionSnapshot::load_production(),
-    );
+    let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
+    named.provision(&db, &llm_registry).await?;
+    let coordinator_extensions =
+        coordinator_extensions::ExtensionRuntime::for_provisioned_coordinators(
+            &db,
+            coordinator_extensions::ExtensionSnapshot::load_production(),
+            named,
+        )
+        .await?;
+
+    let started_extensions = coordinator_extensions.prepare_named_recovery().await;
 
     // Create application state
     let state = AppState::new(
@@ -964,7 +974,9 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         &mut startup,
     )
     .await?;
-    tokio::spawn(async move { coordinator_extensions.connect().await });
+    if !started_extensions {
+        tokio::spawn(async move { coordinator_extensions.connect().await });
+    }
 
     startup.enter("start_background_services");
     if let Some(recorder) = resource_recorder {

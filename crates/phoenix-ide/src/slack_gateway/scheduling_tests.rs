@@ -346,6 +346,87 @@ async fn live_submission_page_limit_verifies_hits_and_restarts_at_the_head() {
 }
 
 #[tokio::test]
+async fn persisted_submission_cursor_recovers_when_the_envelope_parses_again() {
+    let state = crate::api::handlers::hard_delete_cascade_tests::make_test_state().await;
+    let c = Config {
+        inbox_channel: Some("CINBOX".into()),
+        ..config()
+    };
+    let db = &state.db;
+    seed_retained_submission_cursor(db, &c).await;
+    let inbox = || db.slack_channel_inbox(&c.workspace, &c.owner, "CINBOX");
+    let ts = format!("{}.000001", phoenix_time::utc_now().timestamp());
+    let stuck_page = detailed_search_hit(
+        "CINBOX",
+        &ts,
+        "",
+        "For the next page of results use cursor `later-position`\n",
+    );
+    let drifted = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let still_drifted = drifted.clone();
+    let fixture: Arc<slack::FixtureCall> = Arc::new(move |tool, args| match tool {
+        "slack_search_public_and_private" => {
+            let filters = args["filters"].as_str().unwrap();
+            if !filters.starts_with("in:<#CINBOX>") {
+                return Ok(
+                    json!({"results":"No results found","pagination_info":"End of results"}),
+                );
+            }
+            match args["cursor"].as_str() {
+                Some("capped-position") => Ok(stuck_page.clone()),
+                None | Some("later-position") => {
+                    Ok(json!({"results":"No results found","pagination_info":"End of results"}))
+                }
+                other => panic!("Unexpected cursor {other:?}"),
+            }
+        }
+        "slack_read_thread" => {
+            let message_ts = args["message_ts"].as_str().unwrap();
+            let channel = if still_drifted.load(Ordering::Relaxed) {
+                "COTHER"
+            } else {
+                "CINBOX"
+            };
+            Ok(json!({
+                "messages": format!("Channel: #example-channel ({channel})  \n\n=== THREAD PARENT MESSAGE ===\nFrom: Example User <user@example.com> (UOWNER)  \nTime: 2026-12-11 13:31:21 EST\nMessage TS: {message_ts}\n> Investigate\n\nNo thread messages  \n"),
+                "pagination_info": "There are no more messages in this thread.\n",
+            }))
+        }
+        _ => panic!("Unexpected discovery call: {tool}"),
+    });
+    let pass = || async {
+        let mut slack = slack::Slack::new(state.mcp_manager.clone(), &c);
+        slack.fixture = Some(fixture.clone());
+        driver::discover_ordered(&state, &c, &slack, QueryKind::Inbox)
+            .await
+            .unwrap();
+    };
+
+    pass().await;
+    let progress = inbox().await.unwrap().unwrap();
+    assert_eq!(progress.cursor.as_deref(), Some("capped-position"));
+    assert!(progress.last_error.unwrap().contains("channel_mismatch"));
+    assert!(db
+        .slack_requests(&c.workspace, &c.owner)
+        .await
+        .unwrap()
+        .is_empty());
+
+    drifted.store(false, Ordering::Relaxed);
+    for _ in 0..2 {
+        pass().await;
+    }
+    let progress = inbox().await.unwrap().unwrap();
+    assert!(progress.cursor.is_none());
+    assert!(progress.last_error.is_none());
+    assert!(!progress.scan_in_progress);
+    let requests = db.slack_requests(&c.workspace, &c.owner).await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].source.message_ts, ts);
+    assert_eq!(requests[0].source.instruction, "Investigate");
+}
+
+#[tokio::test]
 async fn live_submission_limit_survives_an_unverifiable_hit() {
     let c = Config {
         inbox_channel: Some("CINBOX".into()),

@@ -94,6 +94,9 @@ struct FixtureScenario: Identifiable {
         case notes
         case patch
         case readFile = "read-file"
+        case questions
+        case browser
+        case profile
         case search
         case coordinator
         case planning
@@ -147,6 +150,9 @@ struct FixtureScenario: Identifiable {
         .errorScenario,
         .patchScenario,
         .readFileScenario,
+        .questionsScenario,
+        .browserScenario,
+        .profileScenario,
         .searchScenario,
         .coordinatorScenario,
         .planningScenario,
@@ -726,6 +732,7 @@ struct FixtureConversationScreen: View {
             toolIndex: screen.toolIndex,
             streamingText: screen.streamingText,
             outboxSession: nil)
+            .environment(\.questionSettlements, QuestionSettlements(screen.messages))
             .frame(height: 320)
             .accessibilityIdentifier(
                 screen.messages.isEmpty && screen.streamingText.isEmpty

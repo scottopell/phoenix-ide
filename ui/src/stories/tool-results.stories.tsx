@@ -52,3 +52,9 @@ SubagentsCompact.storyName = 'subagents-compact';
 
 export const MobileExpandedSpacing = storyFor('mobile-spacing-compact');
 MobileExpandedSpacing.storyName = 'mobile-spacing-compact';
+
+export const CoordinatorManagementFull = storyFor('coordinator-management-full');
+CoordinatorManagementFull.storyName = 'coordinator-management-full';
+
+export const CoordinatorManagementCompact = storyFor('coordinator-management-compact');
+CoordinatorManagementCompact.storyName = 'coordinator-management-compact';

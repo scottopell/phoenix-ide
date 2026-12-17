@@ -676,6 +676,7 @@ variant Parent : Conversation {
     row_accepts_user_messages:
         if product_conversation.kind = coordinator:
             is_latest_row
+            and (not named_coordinator(product_conversation) or named_head_accepts_input(this))
             and parent_status != context_exhausted
             and parent_status != handed_off
         else:
@@ -2530,6 +2531,7 @@ rule IgnoreStaleOrDuplicateContinuationResult {
 
 rule UserStartsManualContinuationConversation {
     when: UserStartsManualContinuationConversation(conversation, new_conv, handoff_text, first_message_id)
+    requires: not named_coordinator(conversation.product_conversation)
     requires: conversation.parent_status = context_exhausted
         or (conversation.core_status = recoverable_continuation_failure and continuation_capacity_conflict(conversation))
     requires: successor_handoff_fits(conversation, handoff_text)
@@ -2729,6 +2731,7 @@ rule ProductConversationOpenProjectionKeepsHandedOffRowsInsideOpen {
 rule CoordinatorProjectionStaysChatOnly {
     when: ProductConversationProjectionRequested(product_conversation)
     requires: product_conversation.kind = coordinator
+    requires: not named_coordinator(product_conversation)
     ensures: TranscriptProjectionWritable(product_conversation)
     ensures: CloseControlHidden(product_conversation)
     ensures: DeleteControlHidden(product_conversation)
@@ -2741,12 +2744,13 @@ rule CoordinatorProjectionStaysChatOnly {
 
 rule ProductConversationListProjectsOncePerRoot {
     when: ProductConversationListProjectionRequested(product_conversation)
+    requires: not named_coordinator(product_conversation)
     ensures: ProductConversationListedOnce(product_conversation)
     ensures: ProductConversationListUsesRootTitle(product_conversation)
     ensures: ProductConversationListOrdersByLatestActivity(product_conversation)
 
     @guidance
-        -- Ordinary and Coordinator product conversations both list once per durable
+        -- Ordinary products and Ember both list once per durable
         -- aggregate, but only ordinary rows participate in the Open/History lifecycle
         -- facets and actions.
 }
@@ -3937,6 +3941,11 @@ rule ModeChangeNotification {
 
 ------------------------------------------------------------
 -- Helpers (pure predicates referenced by rules)
+-- named_coordinator(product_conversation: ProductConversation) -> Boolean
+--   True for a Coordinator whose persisted binding is not Ember.
+-- named_head_accepts_input(conversation: Parent) -> Boolean
+--   True only for an enabled named Coordinator head after its opening,
+--   subject to the ordinary direct or steering input gates (REQ-API-037).
 ------------------------------------------------------------
 
 --   admitted_sub_agent_count(conversation: Conversation) -> Integer
@@ -5131,7 +5140,8 @@ surface UserConversation {
                  and not exists CloseObligation{product_conversation: conversation.product_conversation}
                      where phase != completed
         UserStartsManualContinuationConversation(conversation, new_conv, handoff_text, first_message_id)
-            when (conversation.parent_status = context_exhausted
+            when not named_coordinator(conversation.product_conversation)
+                 and (conversation.parent_status = context_exhausted
                 or (conversation.core_status = recoverable_continuation_failure and continuation_capacity_conflict(conversation)))
                  and conversation.continued_in_conv_id = absent
                  and (

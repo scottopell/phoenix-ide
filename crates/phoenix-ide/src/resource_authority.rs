@@ -4,6 +4,21 @@ use crate::work_scope::{
     WorkScopeLifecycle,
 };
 
+use phoenix_db::named_coordinators::CoordinatorIdentity;
+
+pub(crate) async fn coordinator_identity_for_runtime(
+    db: &Database,
+    conversation: &Conversation,
+) -> Result<Option<CoordinatorIdentity>, DbError> {
+    if conversation.runtime_role == RuntimeRole::Coordinator {
+        return db
+            .coordinator_identity(&conversation.product_conversation_id)
+            .await
+            .map(Some);
+    }
+    Ok(None)
+}
+
 pub(crate) struct ResolvedResourceAuthority {
     pub(crate) scope: ResourceScopeKey,
     pub(crate) authority: ResourceAuthority,
@@ -69,6 +84,14 @@ pub(crate) async fn resolve_resource_authority(
     db: &Database,
     conversation: &Conversation,
 ) -> Result<ResolvedResourceAuthority, DbError> {
+    if matches!(
+        coordinator_identity_for_runtime(db, conversation).await?,
+        Some(CoordinatorIdentity::Named { .. }),
+    ) {
+        return Err(DbError::CoordinatorWorkScope(
+            "Named Coordinators have no resource authority".into(),
+        ));
+    }
     let (scope, authority, lifecycle, environment) =
         if let Some(work_scope_id) = &conversation.attached_work_scope_id {
             let (authority, lifecycle, environment) = db

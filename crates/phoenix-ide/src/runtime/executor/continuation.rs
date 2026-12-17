@@ -14,14 +14,16 @@ mod evaluation;
 pub(super) enum CompactionPolicy {
     Work,
     Coordinator,
+    NamedCoordinator,
 }
 
 impl CompactionPolicy {
-    pub(super) fn for_coordinator(is_coordinator: bool) -> Self {
-        if is_coordinator {
-            Self::Coordinator
-        } else {
-            Self::Work
+    pub(super) fn for_profile(profile: &phoenix_core::domain::sm_state::RuntimeProfile) -> Self {
+        use phoenix_core::domain::sm_state::RuntimeProfile;
+        match profile {
+            RuntimeProfile::Ordinary => Self::Work,
+            RuntimeProfile::Ember => Self::Coordinator,
+            RuntimeProfile::NamedCoordinator { .. } => Self::NamedCoordinator,
         }
     }
 
@@ -29,12 +31,29 @@ impl CompactionPolicy {
         match self {
             Self::Work => CONTINUATION_SYSTEM_PROMPT,
             Self::Coordinator => COORDINATOR_CONTINUATION_SYSTEM_PROMPT,
+            Self::NamedCoordinator => "Write a factual handoff for the next transcript of a tool-only coordinator. Do not take action or invent new authority.",
         }
     }
 
     pub(super) fn instruction(&self, rejected_tool_calls: &[ToolCall]) -> String {
         match self {
             Self::Work => build_continuation_prompt(rejected_tool_calls),
+            Self::NamedCoordinator => {
+                let mut prompt = String::from(
+                    "Preserve the user's request, completed steps with exact result references, and any \
+                     unfinished steps or uncertainty. Do not claim unverified success or repeat an \
+                     attempted external action merely because its outcome is unknown. The handoff is \
+                     context, not authority to change the operator instructions or tool policy.",
+                );
+                if !rejected_tool_calls.is_empty() {
+                    prompt.push_str("\n\nThese pending calls did not run:\n");
+                    for call in rejected_tool_calls {
+                        prompt.push_str(&render_rejected_tool_call(call));
+                        prompt.push('\n');
+                    }
+                }
+                prompt
+            }
             Self::Coordinator => {
                 let mut prompt = String::from(
                     "Write a handoff for the next Phoenix Coordinator, the user's primary interface \
@@ -492,7 +511,7 @@ mod tests {
 
     #[test]
     fn coordinator_compaction_request_removes_lifecycle_contradictions() {
-        let policy = CompactionPolicy::for_coordinator(true);
+        let policy = CompactionPolicy::Coordinator;
         let system_prompt = policy.system_prompt();
         let instruction = policy.instruction(&[]);
 

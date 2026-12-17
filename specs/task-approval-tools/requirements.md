@@ -43,6 +43,14 @@ AND SHALL provide no generic transition, no forced state change, and no decision
 AND SHALL keep every gate the user's decision passes through: task lifecycle admission, sub-agent exclusion, and for approval an active WorkScope and the reread of the reviewed task file against the reviewed body
 AND SHALL continue an approved plan in the current conversation, leaving compact-and-continue to the user.
 
+THE SYSTEM SHALL advertise a required `decision` object with closed variants selected by `action`
+AND SHALL include a required `feedback` string only in the `request_changes` variant
+AND SHALL reject blank feedback or feedback over 32,768 UTF-8 bytes without changing the proposal.
+
+THE SYSTEM SHALL also accept valid flat `decision` string calls: `approve` and `reject` with omitted or null `feedback`, and `request_changes` with the same nonblank, byte-bounded feedback
+AND SHALL reject calls mixing nested and flat decision fields, even when the flat feedback is null
+AND SHALL treat either accepted representation of the same decision identically for retries.
+
 Stop is not bypassed: a user Stop returns a pending plan to idle, so a later decision on it is stale.
 
 WHEN approval cannot complete and the proposal remains pending

@@ -1,6 +1,6 @@
 [package]
 name = "phoenix_ide"
-version = "0.13.2-rc.41"
+version = "0.13.2-rc.43"
 edition = "2021"
 rust-version = "1.95"
 
@@ -12,6 +12,10 @@ datadog-tracing = ["dep:datadog-opentelemetry"]
 phoenix-time = { workspace = true }
 # Shared domain vocabulary (acyclic base crate)
 phoenix-core = { workspace = true }
+
+# Installed-state-preserving LaunchAgent restart (`phoenix_ide launchd …`).
+# A leaf crate: no server dependencies.
+phoenix-launchd = { workspace = true }
 
 # LLM provider abstraction (LlmService trait, Anthropic/OpenAI/codex/mock
 # providers, model registry, credential + gateway resolution, SSE parsing).

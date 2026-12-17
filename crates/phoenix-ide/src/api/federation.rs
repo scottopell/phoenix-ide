@@ -7033,6 +7033,91 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn enrolled_peer_typed_reads_cannot_open_disabled_named_coordinator_history() {
+        use tower::ServiceExt as _;
+
+        let state =
+            crate::api::handlers::hard_delete_cascade_tests::make_federated_test_state().await;
+        let product = state
+            .db
+            .provision_named_coordinator(
+                "helper",
+                "mock",
+                crate::llm_language::LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let transcript_id = state
+            .db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let text = "Synthetic proposal evidence";
+        state
+            .db
+            .add_message(
+                "fixture-evidence",
+                &transcript_id,
+                &crate::db::MessageContent::user(text),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!state.named_coordinator_enabled("helper"));
+        let caller = InstanceId::new();
+        let bearer = format!("phx_peer_{}", "b".repeat(43));
+        state
+            .db
+            .replace_federation_enrollment(
+                caller,
+                &"caller".parse().unwrap(),
+                &FederationCredentialVerifier::from_bearer(bearer.as_bytes()),
+            )
+            .await
+            .unwrap();
+        let destination = state.db.instance_id().await.unwrap();
+        let app = crate::api::handlers::create_router(state);
+        let stable = RemoteConversationTarget::ProductConversation {
+            product_conversation_id: product.to_string(),
+        };
+        let exact = RemoteConversationTarget::ExactTranscript {
+            transcript_id: transcript_id.clone(),
+            message_id: None,
+        };
+        let message = RemoteConversationTarget::ExactTranscript {
+            transcript_id,
+            message_id: Some("fixture-evidence".into()),
+        };
+        for target in [stable.clone(), exact.clone(), message] {
+            let request = axum::http::Request::post("/api/federation/peer/resolve-reference")
+                .header("authorization", format!("Bearer {bearer}"))
+                .header("content-type", "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&RemoteResolveReferenceRequest {
+                        destination_instance_id: destination,
+                        target,
+                    })
+                    .unwrap(),
+                ))
+                .unwrap();
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        }
+        for target in [stable, exact] {
+            let response = peer_read_conversation(&app, &bearer, destination, target, 0).await;
+            assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+            let bytes = axum::body::to_bytes(response.into_body(), MAX_REMOTE_RESPONSE_BYTES)
+                .await
+                .unwrap();
+            assert!(!String::from_utf8_lossy(&bytes).contains(text));
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
     #[tokio::test]
     async fn peer_routes_enforce_auth_destination_and_stable_exact_semantics() {

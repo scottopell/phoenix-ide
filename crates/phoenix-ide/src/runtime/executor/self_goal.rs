@@ -75,9 +75,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         };
         let storage = self.storage.clone();
         async move {
-            let result = if context.is_coordinator || context.is_sub_agent {
-                ToolResult::error(tool.id.clone(), "ordinary_role_required".into()).into()
-            } else {
+            let result = if context.is_ordinary_parent() {
                 let input = tool.input.to_value();
                 match SelfGoalOperation::parse(tool.name(), input) {
                     Err(error) => {
@@ -107,6 +105,8 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                         }
                     }
                 }
+            } else {
+                ToolResult::error(tool.id.clone(), "ordinary_role_required".into()).into()
             };
             Ok(Some(match result {
                 ToolRoundResult::Finalized(result) => Event::ToolComplete {

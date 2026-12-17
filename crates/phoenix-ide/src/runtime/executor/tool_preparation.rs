@@ -299,6 +299,14 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
         let storage = self.storage.clone();
         let executor = self.tool_executor.clone();
         let surface = self.preparation_surface(&selection);
+        if selection.context.is_named_coordinator() {
+            let origin = Arc::clone(&selection);
+            return ToolPreparation::reading(selection, failure_boundary, async move {
+                prepare_ordinary_selected_tool(storage, origin, surface)
+                    .await
+                    .map(Into::into)
+            });
+        }
         let catalog = super::super::agent_execution::SpawnCatalog::resolve(
             &self.agent_config,
             self.llm_registry.available_execution_routes(),
@@ -512,7 +520,7 @@ async fn prepare_selected_tool<S: Storage, T: ToolExecutor>(
             .iter()
             .any(|definition| definition.name == "spawn_agents");
         let definition =
-            catalog.tool_definition(&context.model_id, builtin_model, context.is_coordinator);
+            catalog.tool_definition(&context.model_id, builtin_model, context.is_ember());
         return Ok(if advertised && definition.input_schema == schema {
             PreparedTool::Native(catalog)
         } else {
@@ -553,6 +561,17 @@ async fn prepare_selected_policy<S: Storage>(
     surface: LlmToolSurface,
 ) -> Result<SelectedToolPolicy, String> {
     let tool = &origin.tool;
+    if origin.context.is_named_coordinator()
+        && !tool
+            .name()
+            .split_once("__")
+            .is_some_and(|(server, tool)| !server.is_empty() && !tool.is_empty())
+    {
+        return Ok(SelectedToolPolicy::Result(unavailable(
+            tool,
+            "named Coordinators can only call admitted MCP tools",
+        )));
+    }
     let policy = admitted_read(
         storage.tool_preparation_admission(),
         storage.load_tool_admission_policy(&origin.context.conversation_id),
@@ -600,17 +619,21 @@ async fn prepare_ordinary_call<S: Storage>(
 ) -> Result<PreparedOrdinaryTool, String> {
     let tool = &origin.tool;
     let context = &origin.context;
-    let legacy_tmux_conversation_id = match &context.resource_scope {
-        phoenix_core::work_scope::ResourceScopeKey::Work(scope_id) => {
-            admitted_read(
-                storage.tool_preparation_admission(),
-                storage.get_work_scope_legacy_conversation_id(scope_id),
-            )
-            .await?
+    let legacy_tmux_conversation_id = if context.is_named_coordinator() {
+        None
+    } else {
+        match &context.resource_scope {
+            phoenix_core::work_scope::ResourceScopeKey::Work(scope_id) => {
+                admitted_read(
+                    storage.tool_preparation_admission(),
+                    storage.get_work_scope_legacy_conversation_id(scope_id),
+                )
+                .await?
+            }
+            phoenix_core::work_scope::ResourceScopeKey::Unattached(id) => Some(id.clone()),
+            phoenix_core::work_scope::ResourceScopeKey::Coordinator
+            | phoenix_core::work_scope::ResourceScopeKey::GlobalTerminal => None,
         }
-        phoenix_core::work_scope::ResourceScopeKey::Unattached(id) => Some(id.clone()),
-        phoenix_core::work_scope::ResourceScopeKey::Coordinator
-        | phoenix_core::work_scope::ResourceScopeKey::GlobalTerminal => None,
     };
     Ok(
         match DenyGate::check(tool.name().to_owned(), tool.input.to_value()) {

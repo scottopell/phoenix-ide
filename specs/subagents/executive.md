@@ -11,11 +11,10 @@ sub-agent. Mode enforcement rejects Work sub-agent requests from parents without
 process-wide sandbox support gates only whether Explore parents and spawned
 Explore sub-agents receive sandboxed bash. Without sandbox support, delegation
 still works with read/browser/submit tools and no bash. Work, Branch, and Direct
-parents can spawn either. The normative target qualifies the parent's resolved
-model by exact identifier: only GPT-6.2 Sol may admit parallel Work children
-(live probe recorded in `specs/llm/executive.md`); every other built-in,
-retired, or unlisted model remains sequential. Child execution choices do not
-change that decision. Admitted Work children intentionally share the parent's
+parents can spawn either. Built-in Astra parents and GPT-6.2 Sol can admit
+parallel Work children. Other parents use sequential Work admission. Child
+execution choices are independent of the parent's qualification.
+Admitted Work children intentionally share the parent's
 exact `WorkScope` as trusted collaborators. When the parent owns a worktree (Work
 or Branch mode), a Work sub-agent's effective cwd — including any `task.cwd`
 override — must stay inside that worktree; a Work sub-agent spawned

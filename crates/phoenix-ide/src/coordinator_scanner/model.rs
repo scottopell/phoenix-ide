@@ -16,10 +16,10 @@ pub(super) use phoenix_db::coordinator_scanner::{
     SCAN_MAX_OUTPUT_TOKENS as MAX_OUTPUT_TOKENS, SCAN_MODEL as MODEL,
 };
 pub(super) const EFFORT: ModelEffort = ModelEffort::Low;
-pub(super) const TIMEOUT: Duration =
+pub(crate) const TIMEOUT: Duration =
     Duration::from_secs(phoenix_db::coordinator_scanner::SCAN_TIMEOUT_SECONDS);
 
-pub(super) fn eligible_service(registry: &ModelRegistry) -> Option<Arc<dyn LlmService>> {
+pub(crate) fn eligible_service(registry: &ModelRegistry) -> Option<Arc<dyn LlmService>> {
     if !registry.is_builtin_model(MODEL) {
         return None;
     }
@@ -73,13 +73,21 @@ pub(super) fn endpoint_hash(service: &dyn LlmService) -> [u8; 32] {
     Sha256::digest(service.continuation_route_key().as_bytes()).into()
 }
 
-pub(super) struct BoundedRequest {
+pub(crate) struct BoundedRequest {
     request: LlmRequest,
     content_bytes: usize,
 }
 
 impl BoundedRequest {
     pub(super) fn new(system: &str, input: &impl Serialize) -> Result<Self, String> {
+        Self::for_cache_key(system, input, "coordinator-scanner-v1")
+    }
+
+    pub(crate) fn for_cache_key(
+        system: &str,
+        input: &impl Serialize,
+        key: &str,
+    ) -> Result<Self, String> {
         let input = serde_json::to_string(input)
             .map_err(|error| format!("scanner input serialization failed: {error}"))?;
         let content_bytes = system.len().saturating_add(input.len());
@@ -103,22 +111,22 @@ impl BoundedRequest {
                 effective_effort: EffectiveEffort::explicit(EFFORT),
                 service_tier: EffectiveServiceTier::Standard,
                 telemetry: None,
-                cache_key: PromptCacheKey::stable("coordinator-scanner-v1"),
+                cache_key: PromptCacheKey::stable(key),
             },
             content_bytes,
         })
     }
 
-    pub(super) fn request(&self) -> &LlmRequest {
+    pub(crate) fn request(&self) -> &LlmRequest {
         &self.request
     }
 
-    pub(super) fn content_bytes(&self) -> usize {
+    pub(crate) fn content_bytes(&self) -> usize {
         self.content_bytes
     }
 }
 
-pub(super) fn complete_text(response: &LlmResponse) -> Result<String, &'static str> {
+pub(crate) fn complete_text(response: &LlmResponse) -> Result<String, &'static str> {
     if !response.end_turn {
         return Err("scanner output is incomplete or truncated");
     }

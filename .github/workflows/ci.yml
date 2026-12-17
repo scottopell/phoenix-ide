@@ -18,38 +18,19 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # Only main and manual runs always qualify; a pull request does when it changes an input.
+  # Release consumes these jobs from the exact push run, never the main Apple queue.
   qualify-release-helper:
-    name: release helper qualification (${{ matrix.os }})
     needs: plan_check
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.plan_check.outputs.release_helper == 'true') }}
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 15
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-15]
-    env:
-      GH_TOKEN: ${{ github.token }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-          fetch-depth: 1
-      - uses: astral-sh/setup-uv@v7
-      - name: Materialize and qualify candidate release helper
-        run: >-
-          uv run --no-project --managed-python --python 3.13.1 python -B -Werror::ResourceWarning
-          tests/integration/qualify_release_helper.py
-          --commit "${{ github.event.pull_request.head.sha || github.sha }}"
-          --output release-helper-qualification.json
-      - name: Upload qualification receipt
-        if: always()
-        uses: actions/upload-artifact@v6
-        with:
-          name: release-helper-qualification-${{ matrix.os }}
-          path: release-helper-qualification.json
-          if-no-files-found: warn
+    if: >-
+      ${{ !cancelled() && (github.event_name == 'workflow_dispatch'
+        || (github.event_name == 'push' && needs.plan_check.outputs.release_push == 'true')
+        || (github.event_name == 'pull_request' && needs.plan_check.outputs.release_helper == 'true')) }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/release-helper.yml
+    with:
+      source: ${{ github.event.pull_request.head.sha || github.sha }}
+      platforms: ${{ github.event_name == 'pull_request' && '["ubuntu-latest"]' || '["ubuntu-latest","macos-15"]' }}
 
   check-worker-budget:
     name: check early source (exact source)
@@ -88,10 +69,10 @@ jobs:
       ui: ${{ steps.plan.outputs.ui }}
       fast: ${{ steps.plan.outputs.fast }}
       active_lanes: ${{ steps.plan.outputs.active_lanes }}
-      release_helper: ${{ steps.release_helper.outputs.changed }}
-    env:
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      check_all: ${{ steps.plan.outputs.check_all }}
+      check_base: ${{ steps.plan.outputs.check_base }}
+      release_helper: ${{ steps.release_helper.outputs.helper }}
+      release_push: ${{ steps.release_push.outputs.changed }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -100,25 +81,62 @@ jobs:
         uses: astral-sh/setup-uv@v7
       - name: Compute check plan
         id: plan
+        env:
+          BASE_BRANCH: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
         run: |
-          ./dev.py check-plan --format github-env > check-plan.env
-          cat check-plan.env
-          cat check-plan.env >> "$GITHUB_OUTPUT"
+          mode=full
+          base=
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if [[ "$(git rev-parse --verify HEAD)" != "$GITHUB_SHA" ]]; then
+              echo 'Checkout HEAD is not the tested PR merge commit' >&2
+              exit 1
+            fi
+            if [[ -z "$BASE_BRANCH" || -z "$EVENT_BASE" ]]; then
+              echo 'Missing pull request base context; running all Linux lanes.'
+            elif [[ "$BASE_BRANCH" == main ]]; then
+              mode=$(python3 scripts/plan_version_bump_pr.py "$EVENT_BASE" "$GITHUB_SHA")
+              base="$EVENT_BASE"
+            else
+              mode=paths
+              base=origin/main
+            fi
+          fi
+          check_all=1
+          args=()
+          case "$mode" in
+            full) base= ;;
+            paths) check_all= ;;
+            version-only) base=; args+=(--lanes task) ;;
+            *) echo "Unknown CI plan: $mode" >&2; exit 1 ;;
+          esac
+          plan_file=$(mktemp)
+          trap 'rm -f "$plan_file"' EXIT
+          PHOENIX_CHECK_ALL="$check_all" PHOENIX_CHECK_BASE="$base" \
+            ./dev.py check-plan --format github-env "${args[@]}" > "$plan_file"
+          cat "$plan_file"
+          {
+            cat "$plan_file"
+            printf 'check_all=%s\ncheck_base=%s\n' "$check_all" "$base"
+          } >> "$GITHUB_OUTPUT"
       - name: Compute release helper qualification
         id: release_helper
         if: github.event_name == 'pull_request'
         env:
-          BASE_REF: ${{ github.base_ref }}
+          EVENT_BASE: ${{ github.event.pull_request.base.sha }}
+          EVENT_MERGE: ${{ github.sha }}
+        run: python3 scripts/apple_ci_impact.py "$EVENT_BASE" "$EVENT_MERGE" --github-output >> "$GITHUB_OUTPUT"
+      - name: Detect exact release version push
+        id: release_push
+        if: github.event_name == 'push'
+        env:
+          BEFORE: ${{ github.event.before }}
         run: |
-          # A diff that cannot be computed counts as a change.
-          if git diff --quiet "origin/$BASE_REF...HEAD" -- \
-            .github/workflows/ci.yml \
-            dev.py \
-            scripts/launchd_deploy_helper.py \
-            tests/devpy/test_simple_launchd_helper.py \
-            tests/integration/qualify_release_helper.py
-          then echo changed=false >> "$GITHUB_OUTPUT"
-          else echo changed=true >> "$GITHUB_OUTPUT"
+          # A comparison error must not skip qualification or drop the Linux checks.
+          if version=$(python3 scripts/release_version.py push-version "$BEFORE" "$GITHUB_SHA") && [[ -z "$version" ]]; then
+            echo changed=false >> "$GITHUB_OUTPUT"
+          else
+            echo changed=true >> "$GITHUB_OUTPUT"
           fi
 
   check-rust-build:
@@ -139,8 +157,8 @@ jobs:
       CARGO_TERM_COLOR: always
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IDLE_TIMEOUT: "0"
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -352,8 +370,8 @@ jobs:
       PHOENIX_DEV_TRACE_ENDPOINT: "off"
       RUST_EVIDENCE_DIR: ${{ github.workspace }}/target/ci-rust-evidence/${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.phase }}-${{ strategy.job-index }}
       CARGO_TERM_COLOR: always
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
       PHOENIX_CHECK_CARGO_TEST_TIMEOUT_SECS: "1800"
       PHOENIX_TEST_CHROME_SHIM_EXECUTABLE: ${{ github.workspace }}/target/debug/phoenix_ide
       PHOENIX_BASH_LAUNCH_TEST_EXE: ${{ github.workspace }}/target/debug/phoenix_ide
@@ -495,8 +513,8 @@ jobs:
       CARGO_TERM_COLOR: always
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IDLE_TIMEOUT: "0"
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -547,8 +565,8 @@ jobs:
       CARGO_TERM_COLOR: always
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IDLE_TIMEOUT: "0"
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -942,8 +960,8 @@ jobs:
       CARGO_TERM_COLOR: always
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IDLE_TIMEOUT: "0"
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1000,8 +1018,8 @@ jobs:
       CARGO_TERM_COLOR: always
       SCCACHE_GHA_ENABLED: "true"
       SCCACHE_IDLE_TIMEOUT: "0"
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -1140,13 +1158,17 @@ jobs:
   check-fast:
     name: check (task validation)
     needs: [plan_check, check-worker-budget]
-    if: ${{ needs.plan_check.outputs.fast == 'true' }}
+    if: ${{ !cancelled() && needs.plan_check.result == 'success' && needs.plan_check.outputs.fast == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     env:
-      PHOENIX_CHECK_ALL: ${{ (github.event_name == 'push' || github.event_name == 'workflow_dispatch') && '1' || '' }}
-      PHOENIX_CHECK_BASE: ${{ github.event_name == 'pull_request' && 'origin/main' || '' }}
+      PHOENIX_CHECK_ALL: ${{ needs.plan_check.outputs.check_all }}
+      PHOENIX_CHECK_BASE: ${{ needs.plan_check.outputs.check_base }}
     steps:
+      - name: Require early source checks
+        env:
+          EARLY_SOURCE: ${{ needs.check-worker-budget.result }}
+        run: test "$EARLY_SOURCE" = success
       - uses: actions/checkout@v6
         with:
           fetch-depth: 0
@@ -1185,16 +1207,15 @@ jobs:
             gh issue create --repo "$REPO" --title "$title" --body "$body"
           fi
 
-  # Separate from the CI issue, which would otherwise wait for a macOS runner.
   report-release-helper:
-    needs: qualify-release-helper
-    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    needs: [plan_check, qualify-release-helper]
+    if: ${{ always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && needs.plan_check.outputs.release_push == 'true' }}
     permissions:
       contents: read
       issues: write
     uses: ./.github/workflows/main-failure-issue.yml
     with:
-      title: Release helper qualification failing on main
+      title: Exact-source release helper qualification failing on main
       result: ${{ needs.qualify-release-helper.result }}
 
   close-main-failure:
