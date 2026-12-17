@@ -3621,7 +3621,7 @@ fn terminal_commit_timestamp() -> Timestamp {
 }
 
 impl crate::Database {
-    /// Read the phase and its materialized runtime turn from one SQLite snapshot.
+    /// Read the phase and its materialized runtime turn from one `SQLite` snapshot.
     pub async fn get_conversation_with_active_runtime_turn(
         &self,
         conversation_id: &str,
