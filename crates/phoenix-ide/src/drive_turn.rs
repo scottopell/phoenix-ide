@@ -355,7 +355,7 @@ pub(crate) async fn cancel_timed_out_turn(
     manager: &Arc<RuntimeManager>,
     db: &Database,
     conversation_id: &str,
-    state_rx: &mut tokio::sync::watch::Receiver<ConvState>,
+    state_rx: &mut tokio::sync::watch::Receiver<crate::runtime::LiveConversationState>,
 ) -> Result<(), DriveTurnError> {
     state_rx.borrow_and_update();
     manager
@@ -436,10 +436,10 @@ fn turn_has_persisted_input(messages: &[Message]) -> bool {
 async fn wait_for_stable_turn(
     db: &Database,
     conversation_id: &str,
-    state_rx: &mut tokio::sync::watch::Receiver<ConvState>,
+    state_rx: &mut tokio::sync::watch::Receiver<crate::runtime::LiveConversationState>,
 ) -> Result<StableOutcome, DriveTurnError> {
     loop {
-        let state = state_rx.borrow().clone();
+        let state = state_rx.borrow().phase.clone();
         if let Some(outcome) = stable_outcome(&state) {
             let conversation = db
                 .get_conversation(conversation_id)
@@ -467,14 +467,14 @@ async fn wait_for_stable_turn(
 async fn wait_for_post_cancel_stable_state(
     db: &Database,
     conversation_id: &str,
-    state_rx: &mut tokio::sync::watch::Receiver<ConvState>,
+    state_rx: &mut tokio::sync::watch::Receiver<crate::runtime::LiveConversationState>,
 ) -> Result<StableOutcome, DriveTurnError> {
     state_rx
         .changed()
         .await
         .map_err(|_| DriveTurnError::Runtime("runtime state channel closed".into()))?;
     loop {
-        let state = state_rx.borrow().clone();
+        let state = state_rx.borrow().phase.clone();
         if let Some(outcome) = stable_outcome(&state) {
             let conversation = db
                 .get_conversation(conversation_id)
@@ -654,7 +654,9 @@ mod tests {
         )
         .await
         .unwrap();
-        let (tx, mut rx) = tokio::sync::watch::channel(ConvState::Idle);
+        let (tx, mut rx) = tokio::sync::watch::channel(
+            crate::runtime::LiveConversationState::without_stop(ConvState::Idle),
+        );
         rx.borrow_and_update();
         let waiter_db = db.clone();
         let waiter = tokio::spawn(async move {
@@ -663,7 +665,10 @@ mod tests {
 
         tokio::task::yield_now().await;
         assert!(!waiter.is_finished());
-        tx.send(ConvState::Terminal).unwrap();
+        tx.send(crate::runtime::LiveConversationState::without_stop(
+            ConvState::Terminal,
+        ))
+        .unwrap();
         phoenix_time::timer::sleep(Duration::from_millis(20)).await;
         assert!(!waiter.is_finished());
         db.update_conversation_state(conversation_id, &ConvState::Terminal)

@@ -3219,7 +3219,10 @@ where
     /// The paired `watch::Receiver` lives in `ConversationHandle` so HTTP
     /// handlers can read live runtime state without holding the `runtimes` lock.
     /// `None` in tests that do not exercise the live-state authority path.
+    #[cfg(test)]
     state_watcher: Option<watch::Sender<ConvState>>,
+    live_state_watcher: Option<watch::Sender<super::LiveConversationState>>,
+    resident_stop: Option<uuid::Uuid>,
     /// Trace span covering the active agent turn: opened lazily at the first
     /// LLM dispatch, closed when the conversation next settles out of the
     /// "working" presentation mode (`settle_turn_span`). The spawned
@@ -3262,6 +3265,43 @@ fn overload_startup_action(
             attempt: retry.attempt,
         },
         ServerOverloadPhase::InFlight => OverloadStartupAction::Dispatch,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ResidentExecution<'a> {
+    Ordinary,
+    Continuation(&'a str),
+}
+
+fn resident_execution(state: &ConvState) -> Option<ResidentExecution<'_>> {
+    if let Some(operation) = continuation_execution_operation(state) {
+        Some(ResidentExecution::Continuation(operation))
+    } else if state.allows_user_cancel() {
+        Some(ResidentExecution::Ordinary)
+    } else {
+        None
+    }
+}
+
+fn continuation_execution_operation(state: &ConvState) -> Option<&str> {
+    use phoenix_core::domain::sm_state::{RecoveryResumeTarget, ServerOverloadTarget};
+    let retry = match state {
+        ConvState::AwaitingContinuation { request }
+        | ConvState::AwaitingRecovery {
+            resume: RecoveryResumeTarget::ContinuationSummary { request },
+            ..
+        } => return Some(&request.operation_id),
+        ConvState::ServerOverloadRetrying { retry }
+        | ConvState::AwaitingRecovery {
+            resume: RecoveryResumeTarget::ServerOverloadRetry { retry },
+            ..
+        } => retry,
+        _ => return None,
+    };
+    match &retry.target {
+        ServerOverloadTarget::Continuation { operation_id, .. } => Some(operation_id),
+        ServerOverloadTarget::Ordinary => None,
     }
 }
 
@@ -3320,6 +3360,7 @@ where
         let clearable_names = Arc::new(tool_executor.clearable_tool_names());
         let fatal_local_authority_fence = crate::runtime::FatalLocalAuthorityFence::new();
 
+        let resident_stop = resident_execution(&state).map(|_| uuid::Uuid::new_v4());
         Self {
             context,
             state,
@@ -3421,7 +3462,10 @@ where
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
             spawn_parent_parallel_work_qualified: None,
+            #[cfg(test)]
             state_watcher: None,
+            live_state_watcher: None,
+            resident_stop,
         }
     }
 
@@ -3450,8 +3494,17 @@ where
     /// Attach a watch sender so the runtime publishes its current `ConvState`
     /// on every transition. The paired receiver lives in `ConversationHandle`
     /// and lets HTTP handlers read live state without consulting the DB.
+    #[cfg(test)]
     pub fn with_state_watcher(mut self, tx: watch::Sender<ConvState>) -> Self {
         self.state_watcher = Some(tx);
+        self
+    }
+
+    pub(crate) fn with_live_state_watcher(
+        mut self,
+        tx: watch::Sender<super::LiveConversationState>,
+    ) -> Self {
+        self.live_state_watcher = Some(tx);
         self
     }
 
@@ -3490,33 +3543,55 @@ where
         publish: bool,
     ) -> Result<(), String> {
         let _owner = self.live_state_owner()?;
+        let next_execution = resident_execution(&state);
+        if next_execution != resident_execution(&self.state) || self.resident_stop.is_none() {
+            self.resident_stop = next_execution.map(|_| uuid::Uuid::new_v4());
+        }
         self.state = state;
         self.state_updated_at = state_updated_at;
         if publish {
-            if let Some(tx) = &self.state_watcher {
-                let _ = tx.send(self.state.clone());
-            }
+            self.publish_live_state_admitted();
         }
         Ok(())
     }
 
+    fn runtime_stop_occurrence(&self) -> Option<super::traits::RuntimeStopOccurrence> {
+        use super::traits::RuntimeStopOccurrence;
+        if !self.state.allows_user_cancel() {
+            return None;
+        }
+        if let Some(turn) = self.active_direct_turn.as_deref() {
+            return Some(RuntimeStopOccurrence::Direct(turn.clone()));
+        }
+        self.resident_stop.map(RuntimeStopOccurrence::Resident)
+    }
+
+    pub(super) fn live_conversation_state(&self) -> super::LiveConversationState {
+        super::LiveConversationState {
+            phase: self.state.clone(),
+            updated_at: self.state_updated_at,
+            stop: self.runtime_stop_occurrence(),
+        }
+    }
+
     fn direct_state_event(&self, sequence_id: i64) -> SseEvent {
+        let live = self.live_conversation_state();
         SseEvent::StateChange {
             sequence_id,
-            state: self.state.clone(),
-            direct_stop: self
-                .active_direct_turn
-                .as_deref()
-                .filter(|_| self.state.allows_user_cancel())
-                .cloned(),
-            presentation_mode: self.state.presentation_mode().to_string(),
+            presentation_mode: live.phase.presentation_mode().to_string(),
+            state: live.phase,
+            runtime_stop: live.stop,
             state_updated_at: self.state_updated_at,
         }
     }
 
     fn publish_live_state_admitted(&self) {
+        if let Some(tx) = &self.live_state_watcher {
+            tx.send_replace(self.live_conversation_state());
+        }
+        #[cfg(test)]
         if let Some(tx) = &self.state_watcher {
-            let _ = tx.send(self.state.clone());
+            tx.send_replace(self.state.clone());
         }
     }
 
@@ -4077,6 +4152,15 @@ where
 
         let mut queued_acknowledged_request: Option<AcknowledgedRuntimeRequest> = None;
         let mut queued_event: Option<Event> = None;
+
+        if matches!(
+            self.runtime_stop_occurrence(),
+            Some(super::traits::RuntimeStopOccurrence::Resident(_))
+        ) {
+            let _ = self
+                .broadcast_tx
+                .send_seq(|seq| self.direct_state_event(seq));
+        }
 
         // Process events and outcomes in a loop - no recursion
         // Input sources:
@@ -7773,6 +7857,7 @@ where
                 }
                 crate::state_machine::event::CancelCause::UserRequested
                 | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+                | crate::state_machine::event::CancelCause::OwnerRuntimeStop { .. }
                 | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                     phoenix_db::SubAgentTerminalCause::Cancelled
                 }
@@ -8000,6 +8085,7 @@ where
             crate::state_machine::event::CancelCause::Timeout => SubAgentTerminalCause::TimedOut,
             crate::state_machine::event::CancelCause::UserRequested
             | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+            | crate::state_machine::event::CancelCause::OwnerRuntimeStop { .. }
             | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                 SubAgentTerminalCause::Cancelled
             }
@@ -8635,6 +8721,10 @@ where
     }
 
     fn stale_owner_stop(&self, cause: &crate::state_machine::event::CancelCause) -> bool {
+        if let crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence } = *cause {
+            return self.runtime_stop_occurrence()
+                != Some(super::traits::RuntimeStopOccurrence::Resident(occurrence));
+        }
         let crate::state_machine::event::CancelCause::OwnerStop {
             turn_id,
             generation,
@@ -8696,6 +8786,7 @@ where
                     }
                     CancelCause::UserRequested
                     | CancelCause::Timeout
+                    | CancelCause::OwnerRuntimeStop { .. }
                     | CancelCause::OwnerStop { .. }
                     | CancelCause::RuntimeToolCycleCap => None,
                 };
@@ -9000,6 +9091,7 @@ where
                         self.state = proposed.state;
                         self.state_updated_at = proposed.updated_at;
                         self.active_direct_turn = Some(Box::new(active));
+                        self.resident_stop = None;
                         self.direct_turn_cancellation_initiated = None;
                         self.reset_turn_guidance();
                         self.publish_live_state_admitted();
@@ -10202,7 +10294,7 @@ where
                 let _ = self.broadcast_tx.send_seq(|seq| SseEvent::StateChange {
                     sequence_id: seq,
                     state: ConvState::ContextExhausted { summary },
-                    direct_stop: None,
+                    runtime_stop: None,
                     presentation_mode: "needs_action".to_string(),
                     state_updated_at: self.state_updated_at,
                 });
@@ -10259,6 +10351,12 @@ where
                 return Err(error);
             }
         };
+        if matches!(post_commit, SteeringDrainPostCommit::StartLlmAndNotifyState) {
+            if self.active_direct_turn.is_none() {
+                self.resident_stop = Some(uuid::Uuid::new_v4());
+            }
+            self.publish_live_state_admitted();
+        }
         if statuses.len() != committed_messages.len() {
             tracing::error!(
                 conversation_id = %self.context.conversation_id,
@@ -10320,7 +10418,6 @@ where
                     .broadcast_tx
                     .admitted_publication(admitted)
                     .event(|sequence_id| self.direct_state_event(sequence_id));
-                self.publish_live_state_admitted();
                 tracing::debug!(
                     conversation_id = %self.context.conversation_id,
                     "Dispatching LLM request after steering drain"
@@ -10430,16 +10527,14 @@ where
                 .await?;
             self.state = state.clone();
             self.state_updated_at = state_updated_at;
-            if let Some(tx) = &self.state_watcher {
-                tx.send_replace(state.clone());
-            }
+            self.publish_live_state_admitted();
             let _ = self
                 .broadcast_tx
                 .send_seq(|sequence_id| SseEvent::StateChange {
                     sequence_id,
                     state,
                     presentation_mode: "normal".to_string(),
-                    direct_stop: None,
+                    runtime_stop: None,
                     state_updated_at,
                 });
             return Ok(());
@@ -31138,6 +31233,37 @@ mod steer_drain_detector_tests {
     }
 
     #[tokio::test]
+    async fn matching_stop_cancels_an_ordinary_steering_launch() {
+        let conversation_id = "conv-steering-launch-exact-stop";
+        let (mut rt, storage) = build_runtime_with_state_and_queue(
+            conversation_id,
+            ConvState::Idle,
+            vec![mk_entry("fresh-turn", "fresh turn")],
+        );
+        rt = rt.with_steering_projection_gate(Arc::new(tokio::sync::Mutex::new(())));
+        rt.process_event(Event::SteeringQueueChanged).await.unwrap();
+        let Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(occurrence)) =
+            rt.runtime_stop_occurrence()
+        else {
+            panic!("steering launch did not publish a resident Stop");
+        };
+        assert_eq!(
+            rt.process_acknowledged_event(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence },
+            })
+            .await
+            .unwrap(),
+            AcknowledgedEventOutcome::Settled,
+        );
+        assert_eq!(
+            storage.get_current_state(conversation_id),
+            Some(ConvState::Idle)
+        );
+        assert!(rt.runtime_stop_occurrence().is_none());
+    }
+
+    #[tokio::test]
     async fn turn_end_drain_dispatches_latest_literal_once_and_settles_idle() {
         let conversation_id = "conv-steering-literal-settlement";
         let literal = "/literal @missing.rs\n[[scenario:plain_text]] [[ttft:0]]\nπ unchanged";
@@ -31170,6 +31296,12 @@ mod steer_drain_detector_tests {
         .expect("first request starts");
 
         storage.set_steering_queue(conversation_id, vec![entry.clone()]);
+        let Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(first_stop)) =
+            rt.runtime_stop_occurrence()
+        else {
+            panic!("the first legacy request must be stoppable");
+        };
+
         rt.process_event(Event::SteeringQueueChanged)
             .await
             .expect("durable queue notification while first request is in flight");
@@ -31187,6 +31319,23 @@ mod steer_drain_detector_tests {
         assert_eq!(
             rt.parent_tool_cycle_count, 1,
             "drain resets the cycle budget"
+        );
+        let Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(second_stop)) =
+            rt.runtime_stop_occurrence()
+        else {
+            panic!("the drained steering turn must be stoppable");
+        };
+        assert_ne!(first_stop, second_stop);
+        assert_eq!(
+            rt.process_acknowledged_event(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop {
+                    occurrence: first_stop,
+                },
+            })
+            .await
+            .unwrap(),
+            AcknowledgedEventOutcome::StopOccurrenceRetired,
         );
         let materialized = storage.get_all_messages(conversation_id);
         let delivered: Vec<_> = materialized
@@ -34917,6 +35066,82 @@ mod retry_timer_epoch_tests {
             continuation_request_identity("conversation-a", "normal-operation"),
             "normal-operation"
         );
+    }
+
+    #[tokio::test]
+    async fn retired_continuation_stop_cannot_cancel_a_readmitted_operation() {
+        use crate::runtime::traits::RuntimeStopOccurrence;
+        use phoenix_core::domain::sm_state::{
+            ContinuationSummaryRequest, ServerOverloadPhase, ServerOverloadRetry,
+            ServerOverloadTarget,
+        };
+
+        let mut rt = runtime_requesting();
+        let now = phoenix_time::utc_now();
+        let operation_id = "same-continuation-operation".to_owned();
+        let request_phase = |attempt| ConvState::AwaitingContinuation {
+            request: ContinuationSummaryRequest {
+                operation_id: operation_id.clone(),
+                rejected_tool_calls: vec![],
+                attempt,
+            },
+        };
+        let retry_phase = |attempt, phase| ConvState::ServerOverloadRetrying {
+            retry: ServerOverloadRetry {
+                target: ServerOverloadTarget::Continuation {
+                    operation_id: operation_id.clone(),
+                    rejected_tool_calls: vec![],
+                },
+                phase,
+                attempt,
+                started_at: now,
+                deadline_at: now + chrono::Duration::seconds(120),
+                logical_request_id: operation_id.clone(),
+                model_id: "test-model".into(),
+            },
+        };
+        let occurrence = |rt: &TestRuntime| match rt.runtime_stop_occurrence() {
+            Some(RuntimeStopOccurrence::Resident(id)) => id,
+            other => panic!("expected an exact continuation Stop, got {other:?}"),
+        };
+        let stop = |occurrence| Event::UserCancel {
+            reason: None,
+            cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence },
+        };
+
+        rt.install_live_state(request_phase(1), now, false).unwrap();
+        rt.install_live_state(
+            retry_phase(2, ServerOverloadPhase::Waiting { retry_at: now }),
+            now,
+            false,
+        )
+        .unwrap();
+        let first = occurrence(&rt);
+        rt.install_live_state(retry_phase(2, ServerOverloadPhase::InFlight), now, false)
+            .unwrap();
+        assert_eq!(occurrence(&rt), first);
+
+        // Install the same operation after it leaves execution and is manually readmitted.
+        rt.install_live_state(ConvState::Idle, now, false).unwrap();
+        rt.install_live_state(request_phase(3), now, false).unwrap();
+        let successor_state = retry_phase(4, ServerOverloadPhase::Waiting { retry_at: now });
+        rt.install_live_state(successor_state.clone(), now, false)
+            .unwrap();
+        let successor = occurrence(&rt);
+        assert_ne!(first, successor);
+        assert_eq!(
+            rt.process_acknowledged_event(stop(first)).await.unwrap(),
+            AcknowledgedEventOutcome::StopOccurrenceRetired,
+        );
+        assert_eq!(rt.state, successor_state);
+        assert_eq!(
+            rt.process_acknowledged_event(stop(successor))
+                .await
+                .unwrap(),
+            AcknowledgedEventOutcome::Settled,
+        );
+        assert_eq!(rt.state, ConvState::Idle);
+        assert!(rt.runtime_stop_occurrence().is_none());
     }
 
     #[tokio::test]

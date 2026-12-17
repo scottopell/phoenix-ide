@@ -618,7 +618,7 @@ impl DirectTurnDispatcher for ProductionDirectTurnDispatcher {
     async fn dispatch(&self, conversation_id: &str, event: Event) -> Result<(), String> {
         let handle = self.addressed.resolve(conversation_id).await?;
         if !matches!(
-            *handle.state_rx.borrow(),
+            handle.state_rx.borrow().phase,
             phoenix_core::domain::sm_state::ConvState::Idle
                 | phoenix_core::domain::sm_state::ConvState::Error { .. }
         ) {

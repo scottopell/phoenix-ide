@@ -12465,6 +12465,7 @@ impl Database {
                 let (cause, error_kind, error) = match cancellation {
                     Some(
                         CancelCause::UserRequested
+                        | CancelCause::OwnerRuntimeStop { .. }
                         | CancelCause::OwnerStop { .. }
                         | CancelCause::RuntimeToolCycleCap,
                     ) => (
@@ -13460,6 +13461,9 @@ impl Database {
                         }
                         phoenix_core::domain::sm_event::CancelCause::UserRequested
                         | phoenix_core::domain::sm_event::CancelCause::RuntimeToolCycleCap
+                        | phoenix_core::domain::sm_event::CancelCause::OwnerRuntimeStop {
+                            ..
+                        }
                         | phoenix_core::domain::sm_event::CancelCause::OwnerStop { .. } => {
                             ConvState::Idle
                         }

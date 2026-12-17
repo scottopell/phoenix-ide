@@ -868,6 +868,9 @@ pub enum CancelCause {
         generation: u64,
         authenticated: bool,
     },
+    OwnerRuntimeStop {
+        occurrence: uuid::Uuid,
+    },
     RuntimeToolCycleCap,
 }
 
@@ -875,7 +878,9 @@ impl CancelCause {
     #[must_use]
     pub const fn behavior(self) -> Self {
         match self {
-            Self::OwnerStop { .. } | Self::RuntimeToolCycleCap => Self::UserRequested,
+            Self::OwnerStop { .. } | Self::OwnerRuntimeStop { .. } | Self::RuntimeToolCycleCap => {
+                Self::UserRequested
+            }
             cause @ (Self::UserRequested | Self::Timeout) => cause,
         }
     }

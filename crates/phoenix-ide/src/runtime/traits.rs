@@ -25,6 +25,21 @@ impl ActiveDirectTurn {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RuntimeStopOccurrence {
+    Direct(ActiveDirectTurn),
+    Resident(uuid::Uuid),
+}
+
+impl RuntimeStopOccurrence {
+    pub(crate) fn wire_value(&self) -> String {
+        match self {
+            Self::Direct(turn) => turn.stop_occurrence(),
+            Self::Resident(id) => format!("runtime:{id}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadedActiveDirectTurn {
     Unmaterialized {
         active: ActiveDirectTurn,

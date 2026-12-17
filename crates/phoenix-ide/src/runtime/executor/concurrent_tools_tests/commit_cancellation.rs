@@ -37,6 +37,7 @@ async fn register_actor(
         .with_acknowledged_event_receiver(acknowledged_event_rx)
         .with_fatal_local_authority_fence(manager.fatal_local_authority_fence.clone());
     let (state_tx, state_rx) = watch::channel(runtime.state.clone());
+    let (live_tx, live_rx) = watch::channel(runtime.live_conversation_state());
     let handle = ConversationHandle {
         sub_agent_run: None,
         event_tx,
@@ -45,7 +46,7 @@ async fn register_actor(
         turn_trigger: runtime.turn_trigger_slot(),
         broadcast_tx: runtime.broadcast_tx.clone(),
         identity: Arc::new(()),
-        state_rx: state_rx.clone(),
+        state_rx: live_rx,
         startup_llm_recovery_ack: Arc::new(tokio::sync::Mutex::new(None)),
     };
     manager
@@ -53,7 +54,12 @@ async fn register_actor(
         .write()
         .await
         .insert("ordinary-batch".into(), handle.clone());
-    let actor = tokio::spawn(runtime.with_state_watcher(state_tx).run());
+    let actor = tokio::spawn(
+        runtime
+            .with_state_watcher(state_tx)
+            .with_live_state_watcher(live_tx)
+            .run(),
+    );
     (manager, handle, actor, state_rx)
 }
 
@@ -184,9 +190,18 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
         RuntimeExitDisposition::CoordinatedShutdown
     );
     manager.runtimes.write().await.remove("ordinary-batch");
-    assert!(interrupted_before_write_receipt, "actual Cancel must signal every running sibling within 100ms while its owning commit remains held");
-    assert!(!acknowledged_before_receipt, "resource interruption cannot acknowledge semantic cancellation before write classification");
-    assert!(retired_before_write_receipt, "uncooperative tasks must retire at the original cutoff while the issued write remains held");
+    assert!(
+        interrupted_before_write_receipt,
+        "actual Cancel must signal every running sibling within 100ms while its owning commit remains held"
+    );
+    assert!(
+        !acknowledged_before_receipt,
+        "resource interruption cannot acknowledge semantic cancellation before write classification"
+    );
+    assert!(
+        retired_before_write_receipt,
+        "uncooperative tasks must retire at the original cutoff while the issued write remains held"
+    );
     assert!(!launched_while_held);
     assert_eq!(requests_while_held, 0);
     assert!(
@@ -402,7 +417,7 @@ async fn stale_exact_stop_during_successor_commit_leaves_successor_running() {
     .await
     .expect("a stale Stop must be acknowledged while the successor write is held")
     .unwrap();
-    assert_eq!(receipt, AcknowledgedEventOutcome::Settled);
+    assert_eq!(receipt, AcknowledgedEventOutcome::StopOccurrenceRetired);
     assert!(manager
         .runtimes
         .read()
@@ -660,7 +675,10 @@ async fn rejected_cancel_retains_original_resource_cutoff_without_retry() {
         signalled,
         "a rejected cancel still interrupts every admitted resource immediately"
     );
-    assert!(retired_without_retry, "the original resource cutoff must survive a known cancellation rejection without requiring another request");
+    assert!(
+        retired_without_retry,
+        "the original resource cutoff must survive a known cancellation rejection without requiring another request"
+    );
     assert!(
         no_semantic_success,
         "resource retirement cannot fabricate a successful rejected cancellation"

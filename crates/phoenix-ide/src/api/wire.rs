@@ -585,7 +585,7 @@ fn add_stop_occurrence(state: &mut serde_json::Value, occurrence: Option<&str>) 
 fn owner_stop_occurrence(
     audience: StopOccurrenceAudience,
     state: &crate::db::ConvState,
-    direct: Option<&crate::runtime::traits::ActiveDirectTurn>,
+    runtime_stop: Option<&crate::runtime::traits::RuntimeStopOccurrence>,
 ) -> Option<String> {
     if !matches!(audience, StopOccurrenceAudience::Owner) {
         return None;
@@ -593,7 +593,7 @@ fn owner_stop_occurrence(
     if let crate::db::ConvState::Provisioning { job_id, .. } = state {
         Some(format!("creation:{job_id}"))
     } else {
-        direct.map(crate::runtime::traits::ActiveDirectTurn::stop_occurrence)
+        runtime_stop.map(crate::runtime::traits::RuntimeStopOccurrence::wire_value)
     }
 }
 
@@ -632,7 +632,7 @@ impl SseWireEvent {
             SseEvent::Init {
                 sequence_id,
                 conversation,
-                direct_stop,
+                runtime_stop,
                 transcript,
                 steering_messages,
                 agent_working,
@@ -655,7 +655,7 @@ impl SseWireEvent {
                         stop_occurrence: owner_stop_occurrence(
                             stop_audience,
                             &conversation.inner.0.state,
-                            direct_stop.as_ref(),
+                            runtime_stop.as_ref(),
                         ),
                         inner: *conversation,
                     }),
@@ -720,11 +720,12 @@ impl SseWireEvent {
                 sequence_id,
                 state,
                 presentation_mode,
-                direct_stop,
+                runtime_stop,
                 state_updated_at,
             } => {
                 let error = state.error_kind().map(ErrorPresentation::from_kind);
-                let occurrence = owner_stop_occurrence(stop_audience, &state, direct_stop.as_ref());
+                let occurrence =
+                    owner_stop_occurrence(stop_audience, &state, runtime_stop.as_ref());
                 let mut state = crate::runtime::public_conversation_state(&state);
                 add_stop_occurrence(&mut state, occurrence.as_deref());
                 SseWireEvent::StateChange {

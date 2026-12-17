@@ -934,24 +934,28 @@ describe('conversationReducer', () => {
         type: 'sse_init',
         payload: makeInitPayload({
           phase: parseConversationState(requesting('20:1')),
-          lastAppliedEventSeq: 6,
+          lastAppliedEventSeq: 8,
           pendingAnchorSequenceId: 5,
           pendingEvents: [
-            stateChangeEntry(5, requesting('19:2')),
-            stateChangeEntry(6, requesting('20:1')),
+            stateChangeEntry(6, requesting('19:2')),
+            tokenEntry(7, 'stale streaming text'),
+            { type: 'agent_done', sequence_id: 8 },
           ],
         }),
       });
       expect(reconnected.phase).toEqual({
         type: 'llm_requesting', attempt: 1, stopOccurrence: '20:1',
       });
+      expect(reconnected.lastAppliedEventSeq).toBe(8);
+      expect(reconnected.phaseLastAppliedEventSeq).toBe(8);
+      expect(reconnected.streamingBuffer).toBeNull();
       const next = dispatch(reconnected, {
-        type: 'sse_state_change', sequenceId: 7, stateUpdatedAt: 0,
+        type: 'sse_state_change', sequenceId: 9, stateUpdatedAt: 0,
         phase: parseConversationState(requesting()),
       });
       expect(next.phase).toEqual({ type: 'llm_requesting', attempt: 1 });
       const stale = dispatch(next, {
-        type: 'sse_state_change', sequenceId: 6, stateUpdatedAt: 0,
+        type: 'sse_state_change', sequenceId: 8, stateUpdatedAt: 0,
         phase: parseConversationState(requesting('20:1')),
       });
       expect(stale.phase).toBe(next.phase);

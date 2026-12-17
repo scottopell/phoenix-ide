@@ -388,7 +388,7 @@ mod tests {
             SseEvent::Init {
                 sequence_id,
                 conversation,
-                direct_stop: _,
+                runtime_stop: _,
                 transcript,
                 steering_messages,
                 agent_working,
@@ -482,7 +482,7 @@ mod tests {
                 sequence_id,
                 state,
                 presentation_mode,
-                direct_stop: _,
+                runtime_stop: _,
                 state_updated_at,
             } => {
                 let mut obj = json!({
@@ -835,7 +835,7 @@ mod tests {
         let init = SseEvent::Init {
             sequence_id: 1,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(messages),
             opening: None,
@@ -947,7 +947,7 @@ mod tests {
                 sequence_id: 1,
                 state,
                 presentation_mode: "idle".into(),
-                direct_stop: None,
+                runtime_stop: None,
                 state_updated_at: ts(),
             };
             let wire = typed_sse_event_to_value(&event);
@@ -962,7 +962,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 42,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(vec![
                 fixture_user_message(),
@@ -1020,7 +1020,7 @@ mod tests {
                 sequence_id: 44,
                 state: ConvState::LlmRequesting { attempt: 1 },
                 presentation_mode: "working".to_string(),
-                direct_stop: None,
+                runtime_stop: None,
                 state_updated_at: ts(),
             },
             SseEvent::Message {
@@ -1032,7 +1032,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 45,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(vec![fixture_user_message()]),
             steering_messages: Vec::new(),
@@ -1082,7 +1082,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 99,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(vec![fixture_user_message()]),
             steering_messages: Vec::new(),
@@ -1252,7 +1252,7 @@ mod tests {
             sequence_id: 13,
             state: ConvState::Idle,
             presentation_mode: "idle".to_string(),
-            direct_stop: None,
+            runtime_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1268,7 +1268,7 @@ mod tests {
             sequence_id: 13,
             state,
             presentation_mode: "error".to_string(),
-            direct_stop: None,
+            runtime_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1288,7 +1288,7 @@ mod tests {
                 resets_at: None,
             },
             presentation_mode: "error".to_string(),
-            direct_stop: None,
+            runtime_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1304,7 +1304,7 @@ mod tests {
             sequence_id: 14,
             state: ConvState::LlmRequesting { attempt: 1 },
             presentation_mode: "working".to_string(),
-            direct_stop: None,
+            runtime_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1438,7 +1438,7 @@ mod tests {
             opening: None,
             sequence_id: 7,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: Vec::new(),
@@ -1740,7 +1740,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 24,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: vec![fixture_steer_entry("durable-steer")],
@@ -1816,7 +1816,7 @@ mod tests {
             sequence_id: seq,
             state: ConvState::LlmRequesting { attempt: 1 },
             presentation_mode: "working".to_string(),
-            direct_stop: None,
+            runtime_stop: None,
             state_updated_at: ts(),
         });
         let _ = broadcaster.send_seq(|seq| SseEvent::Token {
@@ -1845,7 +1845,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: init_seq,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: Vec::new(),
@@ -1948,7 +1948,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: init_seq,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: Vec::new(),
@@ -1986,7 +1986,7 @@ mod tests {
             opening: Some(super::super::types::ContinuationOpeningView::None),
             sequence_id: 24,
             conversation: Box::new(fixture_enriched_conversation()),
-            direct_stop: None,
+            runtime_stop: None,
             transcript_generation: 2,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: vec![],
@@ -2022,7 +2022,9 @@ mod tests {
             sequence_id: 22,
             presentation_mode: state.presentation_mode().to_owned(),
             state: state.clone(),
-            direct_stop: Some(earlier),
+            runtime_stop: Some(crate::runtime::traits::RuntimeStopOccurrence::Direct(
+                earlier,
+            )),
             state_updated_at: ts(),
         };
         let mut init = update_test_init(vec![event.clone()]);
@@ -2073,7 +2075,7 @@ mod tests {
             sequence_id: 22,
             presentation_mode: state.presentation_mode().to_owned(),
             state: state.clone(),
-            direct_stop: None,
+            runtime_stop: None,
             state_updated_at: ts(),
         };
         let mut init = update_test_init(vec![event]);

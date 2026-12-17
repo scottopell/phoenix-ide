@@ -116,6 +116,12 @@ WHEN an owner submits Stop with a direct-turn occurrence precondition
 THE SYSTEM SHALL carry that same turn identity and generation from admission through cancellation custody
 AND SHALL acknowledge a retired or unavailable occurrence as a no-op without interrupting successor work or selecting another target.
 
+WHEN an owner submits Stop with a resident execution occurrence precondition
+THE SYSTEM SHALL compare it with the resident execution before applying cancellation effects
+AND SHALL acknowledge a retired or unavailable occurrence as a no-op without starting recovery or selecting another target.
+
+An ordinary steering launch and a fresh continuation retry admission establish new resident occurrences. Automatic retries within the same execution retain its occurrence. Replacing the runtime does not transfer a resident occurrence to the replacement.
+
 WHEN an owner submits Stop with a provisioning occurrence precondition
 THE SYSTEM SHALL cancel only the matching cancellable creation job
 AND SHALL acknowledge a retired or unavailable job as a no-op without interrupting successor work or selecting another target.
@@ -127,9 +133,15 @@ THE SYSTEM SHALL reject the request without treating it as legacy Stop.
 
 Exact Stop uses `application/vnd.phoenix.exact-stop+json` with a JSON `expected_occurrence` string. The occurrence is an opaque precondition, not proof of authorization. The legacy request does not use that media type and retains transcript-targeted Stop semantics. A Stop acknowledgement is not proof of terminal settlement.
 
-WHEN an owner transcript stream emits a cancellable phase for a materialized direct turn or a provisioning job
-THE SYSTEM SHALL include the opaque `stop_occurrence` in that phase's state object in the init or state-change event
+WHEN an owner transcript stream emits a cancellable phase for a materialized direct turn, resident execution, or provisioning job
+THE SYSTEM SHALL include the opaque `stop_occurrence` in that phase's state object in the init or state-change event when the pairing is established
 AND SHALL retain the original pairing when replaying a buffered state change.
+
+WHEN owner init supplies a phase paired with a Stop occurrence after capturing the pending-event frontier
+THE SYSTEM SHALL retain that pair while folding the captured events, without skipping their sequence consumption or unrelated effects.
+
+WHEN the browser submits Stop from a rendered conversation phase
+THE SYSTEM SHALL use the occurrence presented with that phase, without falling back to a transcript-targeted request when the occurrence is absent or retired.
 
 Shared and peer reads do not expose the Stop occurrence.
 

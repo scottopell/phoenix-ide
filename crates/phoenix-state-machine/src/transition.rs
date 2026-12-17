@@ -1904,6 +1904,7 @@ fn map_teardown_outcome(outcome: SubAgentOutcome, cause: CancelCause) -> SubAgen
         // Failure { Cancelled }).
         CancelCause::UserRequested
         | CancelCause::RuntimeToolCycleCap
+        | CancelCause::OwnerRuntimeStop { .. }
         | CancelCause::OwnerStop { .. } => outcome,
     }
 }
@@ -2075,6 +2076,7 @@ fn handle_core_sub_agents(
                 }
                 CancelCause::UserRequested
                 | CancelCause::RuntimeToolCycleCap
+                | CancelCause::OwnerRuntimeStop { .. }
                 | CancelCause::OwnerStop { .. } => CoreTransitionResult::new(CoreState::Idle)
                     .with_effect(Effect::PersistSubAgentResults {
                         results: new_results,
@@ -4261,6 +4263,7 @@ pub fn transition_sub_agent(
                 ),
                 CancelCause::UserRequested
                 | CancelCause::RuntimeToolCycleCap
+                | CancelCause::OwnerRuntimeStop { .. }
                 | CancelCause::OwnerStop { .. } => {
                     let error = "Cancelled by parent".to_string();
                     (

@@ -2414,9 +2414,11 @@ export const api = {
     return resp.json();
   },
 
-  async cancelConversation(convId: string): Promise<{ ok: boolean; no_op?: boolean }> {
-    const resp = await fetch(`/api/conversations/${convId}/cancel`, {
+  async cancelConversation(convId: string, expectedOccurrence: string): Promise<{ ok: boolean; no_op?: boolean }> {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(convId)}/cancel`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/vnd.phoenix.exact-stop+json' },
+      body: JSON.stringify({ expected_occurrence: expectedOccurrence }),
     });
     if (!resp.ok) throw new Error('Failed to cancel');
     return resp.json();

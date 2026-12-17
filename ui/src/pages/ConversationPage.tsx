@@ -1488,9 +1488,14 @@ function ConversationPageContent({
   const handleCancel = useCallback(async () => {
     if (readOnly || isArchived || !conversationId || !canCancelConversationState(atom.phase)) return;
     if (isCancellingState(atom.phase)) return;
+    const occurrence = atom.phase.stopOccurrence;
+    if (!occurrence) {
+      showInfo('Stop is unavailable until the current operation is confirmed');
+      return;
+    }
 
     try {
-      const response = await api.cancelConversation(conversationId);
+      const response = await api.cancelConversation(conversationId, occurrence);
       if (!response.ok) throw new Error('Stop was not accepted');
       if (response.no_op) showInfo('Stop did not cancel a turn');
       else setStopHistoryRefresh((revision) => revision + 1);

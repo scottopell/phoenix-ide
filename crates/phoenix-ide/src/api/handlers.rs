@@ -2197,7 +2197,7 @@ async fn validate_submitted_attachments_at_roots(
             Err(error) => {
                 return Err(AppError::Internal(format!(
                     "Cannot read attachment directory: {error}"
-                )))
+                )));
             }
         }
     }
@@ -4517,7 +4517,7 @@ async fn reconcile_transcript_message(
         .await?
     {
         Some(NamedCoordinatorSteeringReplay::Pending { .. }) => {
-            return Ok(AcceptedMessageDisposition::SteeringQueued)
+            return Ok(AcceptedMessageDisposition::SteeringQueued);
         }
         Some(NamedCoordinatorSteeringReplay::Persisted { .. }) => true,
         Some(NamedCoordinatorSteeringReplay::AcceptedOnDifferentTranscript) => {
@@ -5733,6 +5733,7 @@ async fn stream_conversation(
         cursor_replay_served,
     ) = snapshot_pending_for_stream(&broadcast_tx, &query);
 
+    let live_before_read = state.runtime.live_conversation_state(&id).await;
     let transcript_started = phoenix_time::Instant::now();
     let db = state.runtime.db();
     let stable = stable_transcript_read(db, &id, |db, id, attempt| {
@@ -5815,6 +5816,27 @@ async fn stream_conversation(
         None
     };
 
+    use crate::runtime::traits::{ActiveDirectTurn, RuntimeStopOccurrence};
+    let runtime_stop = if let Some((turn_id, generation)) = direct_stop {
+        Some(RuntimeStopOccurrence::Direct(ActiveDirectTurn {
+            turn_id,
+            generation,
+        }))
+    } else {
+        let live_after_read = state.runtime.live_conversation_state(&id).await;
+        match (live_before_read, live_after_read) {
+            (Some(before), Some(after))
+                if before == after
+                    && before.phase == conversation.state
+                    && before.updated_at == conversation.state_updated_at =>
+            {
+                before
+                    .stop
+                    .filter(|stop| matches!(stop, RuntimeStopOccurrence::Resident(_)))
+            }
+            _ => None,
+        }
+    };
     let mut init_conversation = enrich_conversation_with_seed(&state, &conversation, false).await?;
     let pr_cache_started = phoenix_time::Instant::now();
     init_conversation.cached_pr = cached_pr_summary_for_conversation(&state, &conversation).await?;
@@ -5874,12 +5896,7 @@ async fn stream_conversation(
         opening: Some(opening.into()),
         sequence_id: init_seq,
         conversation: Box::new(init_conversation),
-        direct_stop: direct_stop.map(|(turn_id, generation)| {
-            crate::runtime::traits::ActiveDirectTurn {
-                turn_id,
-                generation,
-            }
-        }),
+        runtime_stop,
         transcript_generation: conversation.transcript_generation,
         transcript,
         steering_messages,
@@ -6124,6 +6141,7 @@ const EXACT_STOP_CONTENT_TYPE: &str = "application/vnd.phoenix.exact-stop+json";
 enum StopOccurrence {
     Direct(crate::runtime::traits::ActiveDirectTurn),
     Creation(String),
+    Resident(uuid::Uuid),
 }
 
 fn parse_stop_occurrence(body: &[u8]) -> Result<StopOccurrence, AppError> {
@@ -6135,6 +6153,13 @@ fn parse_stop_occurrence(body: &[u8]) -> Result<StopOccurrence, AppError> {
             return Err(invalid());
         }
         return Ok(StopOccurrence::Creation(job_id.to_owned()));
+    }
+    if let Some(value) = request.expected_occurrence.strip_prefix("runtime:") {
+        let id = uuid::Uuid::parse_str(value).map_err(|_| invalid())?;
+        if id.to_string() != value {
+            return Err(invalid());
+        }
+        return Ok(StopOccurrence::Resident(id));
     }
     let (turn_id, generation) = request
         .expected_occurrence
@@ -6292,10 +6317,31 @@ async fn cancel_conversation_inner(
             no_op: !applied,
         }));
     }
+    if let Some(StopOccurrence::Resident(occurrence)) = expected {
+        let applied = state
+            .runtime
+            .stop_observed_runtime(&id, CancelCause::OwnerRuntimeStop { occurrence })
+            .await
+            .map_err(AppError::Internal)?;
+        record_cancel_outcome(
+            &id,
+            &conversation.state,
+            if applied {
+                "runtime_cancel_requested"
+            } else {
+                "no_op"
+            },
+            if applied { "observed" } else { "mismatched" },
+        );
+        return Ok(Json(CancelResponse {
+            ok: true,
+            no_op: !applied,
+        }));
+    }
     let creation_job = match expected {
         Some(StopOccurrence::Creation(job_id)) => Some(job_id),
         None => None,
-        Some(StopOccurrence::Direct(_)) => unreachable!(),
+        Some(StopOccurrence::Direct(_) | StopOccurrence::Resident(_)) => unreachable!(),
     };
     if let Some(expected_job) = &creation_job {
         if !matches!(&conversation.state, ConvState::Provisioning { job_id, .. } if job_id == expected_job)
@@ -6696,7 +6742,7 @@ async fn upgrade_conversation_model(
                     return Err(AppError::Internal(
                         "Continuation replan did not produce its required request owner"
                             .to_string(),
-                    ))
+                    ));
                 }
             }
         }
@@ -9572,7 +9618,7 @@ async fn shared_sse_stream(
         opening: Some(opening.into()),
         sequence_id: init_seq,
         conversation: Box::new(enrich_conversation_with_seed(&state, &conversation, false).await?),
-        direct_stop: None,
+        runtime_stop: None,
         transcript_generation: conversation.transcript_generation,
         transcript,
         // Pending steering input is not part of the published transcript.
@@ -13515,7 +13561,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .is_none());
         let after = state.runtime.get_or_create(&coordinator.id).await.unwrap();
         assert!(!before.event_tx.same_channel(&after.event_tx));
-        assert_eq!(*after.state_rx.borrow(), ConvState::Idle);
+        assert_eq!(after.state_rx.borrow().phase, ConvState::Idle);
         assert!(state
             .db
             .get_messages(&coordinator.id)
@@ -14657,7 +14703,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 drop(
                     phoenix_time::timer::timeout(
                         timeout,
-                        live_state.wait_for(|state| matches!(state, ConvState::Idle)),
+                        live_state.wait_for(|state| matches!(state.phase, ConvState::Idle)),
                     )
                     .await
                     .unwrap()
@@ -14682,7 +14728,10 @@ pub(crate) mod hard_delete_cascade_tests {
                     u64::try_from(event.source_generation).unwrap(),
                     turn.generation
                 );
-                let sql = format!("SELECT cancellation_source FROM coordinator_watch_events WHERE event_id = '{}'", event.event_id);
+                let sql = format!(
+                    "SELECT cancellation_source FROM coordinator_watch_events WHERE event_id = '{}'",
+                    event.event_id
+                );
                 let result = db.coordinator_query(&sql).await.unwrap();
                 assert_eq!(
                     serde_json::to_value(result.rows).unwrap(),
@@ -15047,7 +15096,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .get_or_create(conversation_id)
             .await
             .expect("materialize idle runtime");
-        assert!(matches!(*handle.state_rx.borrow(), ConvState::Idle));
+        assert!(matches!(handle.state_rx.borrow().phase, ConvState::Idle));
         state
             .db
             .update_conversation_state(conversation_id, &ConvState::LlmRequesting { attempt: 0 })
@@ -15061,7 +15110,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
         assert!(response.ok);
         assert!(response.no_op);
-        assert!(matches!(*handle.state_rx.borrow(), ConvState::Idle));
+        assert!(matches!(handle.state_rx.borrow().phase, ConvState::Idle));
     }
 
     #[tokio::test]
@@ -15193,7 +15242,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .expect("runtime acknowledges steering notification")
             .expect("steering notification defers cleanly");
-        assert!(matches!(*handle.state_rx.borrow(), ConvState::Idle));
+        assert!(matches!(handle.state_rx.borrow().phase, ConvState::Idle));
         assert_eq!(
             state
                 .db
