@@ -11,6 +11,7 @@ import {
 import type { Conversation, Message } from '../api';
 import type { SubAgentActivityData } from '../sseSchemas';
 import { derivePendingMessages, type QueuedMessage } from '../hooks/useMessageQueue';
+import { parseConversationState } from '../utils';
 
 it('clears invocation progress when a new assistant round reuses the tool ID', () => {
   const initial = createInitialAtom();
@@ -918,6 +919,42 @@ describe('conversationReducer', () => {
 
       expect(next.phase.type).toBe('tool_executing');
       expect(next.lastAppliedEventSeq).toBe(7);
+    });
+
+    it('keeps the direct Stop occurrence with the accepted reconnect phase', () => {
+      const requesting = (occurrence?: string) => ({
+        type: 'llm_requesting', attempt: 1, direct_stop_occurrence: occurrence,
+      });
+      const before = dispatch(createInitialAtom(), {
+        type: 'sse_init',
+        payload: makeInitPayload({ phase: parseConversationState(requesting('19:2')) }),
+      });
+      expect(before.phase.directStopOccurrence).toBe('19:2');
+      const reconnected = dispatch(before, {
+        type: 'sse_init',
+        payload: makeInitPayload({
+          phase: parseConversationState(requesting('20:1')),
+          lastAppliedEventSeq: 6,
+          pendingAnchorSequenceId: 5,
+          pendingEvents: [
+            stateChangeEntry(5, requesting('19:2')),
+            stateChangeEntry(6, requesting('20:1')),
+          ],
+        }),
+      });
+      expect(reconnected.phase).toEqual({
+        type: 'llm_requesting', attempt: 1, directStopOccurrence: '20:1',
+      });
+      const next = dispatch(reconnected, {
+        type: 'sse_state_change', sequenceId: 7, stateUpdatedAt: 0,
+        phase: parseConversationState(requesting()),
+      });
+      expect(next.phase).toEqual({ type: 'llm_requesting', attempt: 1 });
+      const stale = dispatch(next, {
+        type: 'sse_state_change', sequenceId: 6, stateUpdatedAt: 0,
+        phase: parseConversationState(requesting('20:1')),
+      });
+      expect(stale.phase).toBe(next.phase);
     });
 
     it('reconnect buffers a pending eager Message when an earlier event is missing', () => {
