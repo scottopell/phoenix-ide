@@ -2036,12 +2036,12 @@ mod tests {
             *direct_stop = Some(current);
         }
         for (carrier, expected) in [
-            (event, vec![("/state/direct_stop_occurrence", "19:2")]),
+            (event, vec![("/state/stop_occurrence", "19:2")]),
             (
                 init,
                 vec![
-                    ("/conversation/state/direct_stop_occurrence", "20:1"),
-                    ("/pending_events/0/state/direct_stop_occurrence", "19:2"),
+                    ("/conversation/state/stop_occurrence", "20:1"),
+                    ("/pending_events/0/state/stop_occurrence", "19:2"),
                 ],
             ),
         ] {
@@ -2057,6 +2057,42 @@ mod tests {
                 );
                 assert!(shared.pointer(path).is_none());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn owner_provisioning_phase_carries_the_job_occurrence() {
+        use phoenix_core::domain::db_schema::ConversationCreationPhase;
+
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let state = crate::db::ConvState::Provisioning {
+            job_id: "d44c8a40-d5d0-4d18-8a20-57f15254c50d".into(),
+            phase: ConversationCreationPhase::Accepted,
+        };
+        let event = SseEvent::StateChange {
+            sequence_id: 22,
+            presentation_mode: state.presentation_mode().to_owned(),
+            state: state.clone(),
+            direct_stop: None,
+            state_updated_at: ts(),
+        };
+        let mut init = update_test_init(vec![event]);
+        if let SseEvent::Init { conversation, .. } = &mut init {
+            conversation.inner.0.state = state;
+        }
+        let owner = project_sse_wire(&db, SseStreamAudience::Authenticated, init.clone()).await;
+        let shared = project_sse_wire(&db, SseStreamAudience::SharedTranscript, init).await;
+        let owner = serde_json::to_value(owner).unwrap();
+        let shared = serde_json::to_value(shared).unwrap();
+        for path in [
+            "/conversation/state/stop_occurrence",
+            "/pending_events/0/state/stop_occurrence",
+        ] {
+            assert_eq!(
+                owner.pointer(path).and_then(Value::as_str),
+                Some("creation:d44c8a40-d5d0-4d18-8a20-57f15254c50d"),
+            );
+            assert!(shared.pointer(path).is_none());
         }
     }
 

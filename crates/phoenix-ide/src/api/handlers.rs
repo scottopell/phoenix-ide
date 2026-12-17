@@ -6115,17 +6115,27 @@ fn record_cancel_outcome(
 
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BoundDirectStop {
+struct BoundStopRequest {
     expected_occurrence: String,
 }
 
 const EXACT_STOP_CONTENT_TYPE: &str = "application/vnd.phoenix.exact-stop+json";
 
-fn parse_stop_occurrence(
-    body: &[u8],
-) -> Result<crate::runtime::traits::ActiveDirectTurn, AppError> {
+enum StopOccurrence {
+    Direct(crate::runtime::traits::ActiveDirectTurn),
+    Creation(String),
+}
+
+fn parse_stop_occurrence(body: &[u8]) -> Result<StopOccurrence, AppError> {
     let invalid = || AppError::BadRequest("Invalid Stop occurrence".into());
-    let request: BoundDirectStop = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let request: BoundStopRequest = serde_json::from_slice(body).map_err(|_| invalid())?;
+    if let Some(job_id) = request.expected_occurrence.strip_prefix("creation:") {
+        let id = uuid::Uuid::parse_str(job_id).map_err(|_| invalid())?;
+        if id.to_string() != job_id {
+            return Err(invalid());
+        }
+        return Ok(StopOccurrence::Creation(job_id.to_owned()));
+    }
     let (turn_id, generation) = request
         .expected_occurrence
         .split_once(':')
@@ -6135,10 +6145,12 @@ fn parse_stop_occurrence(
     if turn_id == 0 || request.expected_occurrence != format!("{turn_id}:{generation}") {
         return Err(invalid());
     }
-    Ok(crate::runtime::traits::ActiveDirectTurn {
-        turn_id: phoenix_workflow::TurnAuthorityId(turn_id),
-        generation,
-    })
+    Ok(StopOccurrence::Direct(
+        crate::runtime::traits::ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(turn_id),
+            generation,
+        },
+    ))
 }
 
 fn cancel_conversation_route(
@@ -6186,7 +6198,7 @@ async fn cancel_conversation_boxed_body(
     State(state): State<AppState>,
     Path(id): Path<String>,
     ingress: Option<super::auth::OwnerIngress>,
-    expected: Option<crate::runtime::traits::ActiveDirectTurn>,
+    expected: Option<StopOccurrence>,
 ) -> Result<Json<CancelResponse>, AppError> {
     let span = crate::logging::conversation_cancel_span(&id);
     let result = cancel_conversation_inner(state, id, ingress, expected)
@@ -6221,7 +6233,7 @@ async fn cancel_conversation_inner(
     state: AppState,
     id: String,
     ingress: Option<super::auth::OwnerIngress>,
-    expected: Option<crate::runtime::traits::ActiveDirectTurn>,
+    expected: Option<StopOccurrence>,
 ) -> Result<Json<CancelResponse>, AppError> {
     use super::auth::OwnerIngress;
     use crate::state_machine::event::CancelCause;
@@ -6244,8 +6256,10 @@ async fn cancel_conversation_inner(
         }
     }
     require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
-    if let Some(expected) = expected {
-        let proof = ingress.ok_or_else(|| AppError::Forbidden("Owner Stop required".into()))?;
+    if expected.is_some() && ingress.is_none() {
+        return Err(AppError::Forbidden("Owner Stop required".into()));
+    }
+    if let Some(StopOccurrence::Direct(expected)) = expected {
         let matched = load_active_direct_turn_authority(&state, &id)
             .await?
             .as_ref()
@@ -6256,7 +6270,7 @@ async fn cancel_conversation_inner(
                 .stop_observed_direct_turn(
                     &id,
                     expected,
-                    matches!(proof, OwnerIngress::CredentialVerified),
+                    matches!(ingress, Some(OwnerIngress::CredentialVerified)),
                 )
                 .await
                 .map_err(AppError::Internal)?
@@ -6278,8 +6292,21 @@ async fn cancel_conversation_inner(
             no_op: !applied,
         }));
     }
-    // Provisioning cancellation is DB-owned because no conversation runtime
-    // owns that lifecycle yet.
+    let creation_job = match expected {
+        Some(StopOccurrence::Creation(job_id)) => Some(job_id),
+        None => None,
+        Some(StopOccurrence::Direct(_)) => unreachable!(),
+    };
+    if let Some(expected_job) = &creation_job {
+        if !matches!(&conversation.state, ConvState::Provisioning { job_id, .. } if job_id == expected_job)
+        {
+            record_cancel_outcome(&id, &conversation.state, "no_op", "mismatched");
+            return Ok(Json(CancelResponse {
+                ok: true,
+                no_op: true,
+            }));
+        }
+    }
     if matches!(conversation.state, ConvState::Provisioning { .. }) {
         let mut admitted = state.runtime.acquire_local_authority_pass().map_err(|()| {
             AppError::Internal(
@@ -6287,12 +6314,25 @@ async fn cancel_conversation_inner(
                     .to_string(),
             )
         })?;
-        state
-            .runtime
-            .db()
-            .cancel_conversation_creation(&id, phoenix_time::utc_now())
-            .await
-            .map_err(|error| AppError::Internal(error.to_string()))?;
+        let db = state.runtime.db();
+        let now = phoenix_time::utc_now();
+        if let Some(job_id) = creation_job {
+            if !db
+                .cancel_observed_conversation_creation(&id, &job_id, now)
+                .await
+                .map_err(|error| AppError::Internal(error.to_string()))?
+            {
+                record_cancel_outcome(&id, &conversation.state, "no_op", "mismatched");
+                return Ok(Json(CancelResponse {
+                    ok: true,
+                    no_op: true,
+                }));
+            }
+        } else {
+            db.cancel_conversation_creation(&id, now)
+                .await
+                .map_err(|error| AppError::Internal(error.to_string()))?;
+        }
         let cancelled = state
             .runtime
             .db()
@@ -14801,7 +14841,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .expect("owner stream init");
             assert_eq!(frames[0].0, "init");
-            frames[0].1["conversation"]["state"]["direct_stop_occurrence"]
+            frames[0].1["conversation"]["state"]["stop_occurrence"]
                 .as_str()
                 .expect("cancellable owner phase carries the occurrence")
                 .to_owned()

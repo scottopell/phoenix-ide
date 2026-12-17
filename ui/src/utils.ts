@@ -315,10 +315,10 @@ export function parseConversationState(raw: unknown): ConversationState {
   }
   const obj = raw as Record<string, unknown>;
   const phase = parseConversationPhase(obj);
-  const occurrence = obj['direct_stop_occurrence'];
+  const occurrence = obj['stop_occurrence'];
   return typeof occurrence === 'string' && occurrence.length > 0
-    && phase.type !== 'provisioning' && canCancelConversationState(phase)
-    ? { ...phase, directStopOccurrence: occurrence }
+    && canCancelConversationState(phase)
+    ? { ...phase, stopOccurrence: occurrence }
     : phase;
 }
 

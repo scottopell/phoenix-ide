@@ -617,7 +617,7 @@ export type ToolRoundState = {
   completed_results?: (FinalizedToolRoundResult | { pending_self_goal: unknown } | { pending_goal_report: unknown })[] | undefined;
 };
 
-export type ConversationState = ConversationPhase & { directStopOccurrence?: string };
+export type ConversationState = ConversationPhase & { stopOccurrence?: string };
 
 type ConversationPhase =
   | { type: 'idle' }

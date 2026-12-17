@@ -923,13 +923,13 @@ describe('conversationReducer', () => {
 
     it('keeps the direct Stop occurrence with the accepted reconnect phase', () => {
       const requesting = (occurrence?: string) => ({
-        type: 'llm_requesting', attempt: 1, direct_stop_occurrence: occurrence,
+        type: 'llm_requesting', attempt: 1, stop_occurrence: occurrence,
       });
       const before = dispatch(createInitialAtom(), {
         type: 'sse_init',
         payload: makeInitPayload({ phase: parseConversationState(requesting('19:2')) }),
       });
-      expect(before.phase.directStopOccurrence).toBe('19:2');
+      expect(before.phase.stopOccurrence).toBe('19:2');
       const reconnected = dispatch(before, {
         type: 'sse_init',
         payload: makeInitPayload({
@@ -943,7 +943,7 @@ describe('conversationReducer', () => {
         }),
       });
       expect(reconnected.phase).toEqual({
-        type: 'llm_requesting', attempt: 1, directStopOccurrence: '20:1',
+        type: 'llm_requesting', attempt: 1, stopOccurrence: '20:1',
       });
       const next = dispatch(reconnected, {
         type: 'sse_state_change', sequenceId: 7, stateUpdatedAt: 0,

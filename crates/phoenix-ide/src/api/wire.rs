@@ -562,7 +562,7 @@ impl SseWireEvent {
 #[derive(Debug, Clone)]
 pub struct InitConversation {
     inner: EnrichedConversation,
-    direct_stop: Option<crate::runtime::traits::ActiveDirectTurn>,
+    stop_occurrence: Option<String>,
 }
 
 impl Serialize for InitConversation {
@@ -570,21 +570,29 @@ impl Serialize for InitConversation {
         let mut conversation =
             serde_json::to_value(&self.inner).map_err(serde::ser::Error::custom)?;
         if let Some(state) = conversation.get_mut("state") {
-            add_direct_stop_occurrence(state, self.direct_stop.as_ref());
+            add_stop_occurrence(state, self.stop_occurrence.as_deref());
         }
         conversation.serialize(serializer)
     }
 }
 
-fn add_direct_stop_occurrence(
-    state: &mut serde_json::Value,
-    target: Option<&crate::runtime::traits::ActiveDirectTurn>,
-) {
-    if let (Some(target), Some(fields)) = (target, state.as_object_mut()) {
-        fields.insert(
-            "direct_stop_occurrence".into(),
-            target.stop_occurrence().into(),
-        );
+fn add_stop_occurrence(state: &mut serde_json::Value, occurrence: Option<&str>) {
+    if let (Some(occurrence), Some(fields)) = (occurrence, state.as_object_mut()) {
+        fields.insert("stop_occurrence".into(), occurrence.into());
+    }
+}
+
+fn owner_stop_occurrence(
+    audience: StopOccurrenceAudience,
+    state: &crate::db::ConvState,
+    direct: Option<&crate::runtime::traits::ActiveDirectTurn>,
+) -> Option<String> {
+    if !matches!(audience, StopOccurrenceAudience::Owner) {
+        return None;
+    }
+    match state {
+        crate::db::ConvState::Provisioning { job_id, .. } => Some(format!("creation:{job_id}")),
+        _ => direct.map(crate::runtime::traits::ActiveDirectTurn::stop_occurrence),
     }
 }
 
@@ -643,11 +651,12 @@ impl SseWireEvent {
                 SseWireEvent::Init {
                     sequence_id,
                     conversation: Box::new(InitConversation {
+                        stop_occurrence: owner_stop_occurrence(
+                            stop_audience,
+                            &conversation.inner.0.state,
+                            direct_stop.as_ref(),
+                        ),
                         inner: *conversation,
-                        direct_stop: match stop_audience {
-                            StopOccurrenceAudience::Owner => direct_stop,
-                            StopOccurrenceAudience::Redacted => None,
-                        },
                     }),
                     messages: messages
                         .iter()
@@ -714,10 +723,9 @@ impl SseWireEvent {
                 state_updated_at,
             } => {
                 let error = state.error_kind().map(ErrorPresentation::from_kind);
+                let occurrence = owner_stop_occurrence(stop_audience, &state, direct_stop.as_ref());
                 let mut state = crate::runtime::public_conversation_state(&state);
-                if matches!(stop_audience, StopOccurrenceAudience::Owner) {
-                    add_direct_stop_occurrence(&mut state, direct_stop.as_ref());
-                }
+                add_stop_occurrence(&mut state, occurrence.as_deref());
                 SseWireEvent::StateChange {
                     sequence_id,
                     state,

@@ -6147,19 +6147,50 @@ impl Database {
         conversation_id: &str,
         now: DateTime<Utc>,
     ) -> DbResult<()> {
+        if !self.cancel_creation_job(conversation_id, None, now).await? {
+            return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
+        }
+        Ok(())
+    }
+
+    /// Cancel the job identified by the rendered provisioning phase, if it is still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] if the transaction fails.
+    pub async fn cancel_observed_conversation_creation(
+        &self,
+        conversation_id: &str,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> DbResult<bool> {
+        self.cancel_creation_job(conversation_id, Some(job_id), now)
+            .await
+    }
+
+    async fn cancel_creation_job(
+        &self,
+        conversation_id: &str,
+        expected_job_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> DbResult<bool> {
         let now = now.to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_settlement_write().await?;
         let job: Option<(String, i64)> = sqlx::query_as(
             "SELECT id, generation FROM conversation_creation_jobs
              WHERE conversation_id = ?1
-               AND status IN ('accepted', 'claimed', 'retry_scheduled')",
+               AND status IN ('accepted', 'claimed', 'retry_scheduled')
+               AND (?2 IS NULL OR (id = ?2 AND EXISTS (
+                   SELECT 1 FROM conversations c WHERE c.id = ?1 AND c.state_kind = 'provisioning'
+               )))",
         )
         .bind(conversation_id)
+        .bind(expected_job_id)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((job_id, generation)) = job else {
             tx.rollback().await?;
-            return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
+            return Ok(false);
         };
         let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
@@ -6215,7 +6246,7 @@ impl Database {
         )
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Revoke provisioning authority and hide a deletion tombstone.
@@ -18572,9 +18603,31 @@ mod tests {
         .await
         .unwrap();
 
-        db.cancel_conversation_creation("conv-cancel", now)
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
             .await
-            .unwrap();
+            .unwrap());
+        db.update_conversation_state(
+            "conv-cancel",
+            &ConvState::Provisioning {
+                job_id: "job-cancel".into(),
+                phase: ConversationCreationPhase::Provisioning,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "different-job", now)
+            .await
+            .unwrap());
+        assert!(db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
+            .await
+            .unwrap());
         assert_eq!(
             db.fail_conversation_creation_job(
                 "job-cancel",

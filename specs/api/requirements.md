@@ -110,19 +110,25 @@ AND return acknowledgment
 
 **Rationale:** Users interact with the agent via messages and can interrupt operations. Direct delivery, steering admission, and refusal are distinct outcomes.
 
-**REQ-API-004a: Occurrence-bound direct-turn cancellation**
+**REQ-API-004a: Occurrence-bound cancellation**
 
 WHEN an owner submits Stop with a direct-turn occurrence precondition
 THE SYSTEM SHALL carry that same turn identity and generation from admission through cancellation custody
 AND SHALL acknowledge a retired or unavailable occurrence as a no-op without interrupting successor work or selecting another target.
+
+WHEN an owner submits Stop with a provisioning occurrence precondition
+THE SYSTEM SHALL cancel only the matching cancellable creation job
+AND SHALL acknowledge a retired or unavailable job as a no-op without interrupting successor work or selecting another target.
+
+Worker claims and scheduled retries do not change the provisioning occurrence.
 
 WHEN an exact Stop request has a missing or invalid precondition
 THE SYSTEM SHALL reject the request without treating it as legacy Stop.
 
 Exact Stop uses `application/vnd.phoenix.exact-stop+json` with a JSON `expected_occurrence` string. The occurrence is an opaque precondition, not proof of authorization. The legacy request does not use that media type and retains transcript-targeted Stop semantics. A Stop acknowledgement is not proof of terminal settlement.
 
-WHEN an owner transcript stream emits a cancellable phase for a materialized direct turn
-THE SYSTEM SHALL include the opaque `direct_stop_occurrence` in that phase's state object in the init or state-change event
+WHEN an owner transcript stream emits a cancellable phase for a materialized direct turn or a provisioning job
+THE SYSTEM SHALL include the opaque `stop_occurrence` in that phase's state object in the init or state-change event
 AND SHALL retain the original pairing when replaying a buffered state change.
 
 Shared and peer reads do not expose the Stop occurrence.
