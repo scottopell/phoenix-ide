@@ -119,7 +119,7 @@ final class PhoenixMobileFixtureUITests: XCTestCase {
             for _ in 0..<6 where !unread.exists { app.swipeUp() }
             XCTAssertEqual(
                 unread.label,
-                "Idle, Unread with a merged pull request, New activity, PR 12345, merged")
+                "Idle, Unread conversation, New activity")
             for _ in 0..<6 where !row.isHittable { app.swipeDown() }
             attachScreenshot(named: "fixture-list-\(name)")
             // A capture that ignored the appearance would prove nothing.

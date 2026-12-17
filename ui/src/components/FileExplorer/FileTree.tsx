@@ -20,7 +20,6 @@ import {
 import { computeAncestors, isUnderRoot } from './computeAncestors';
 import { useFocusScopeCommands } from '../../hooks/useFocusScope';
 import type { FileViewerKind } from '../../generated/FileViewerKind';
-import type { ConversationGitStatusResponse, GitChangedPath, GitFileStatus } from '../../api';
 import './FileTree.css';
 
 /** Custom drag type for file-tree → composer drag-and-drop. The InputArea
@@ -38,7 +37,6 @@ export interface FileItem {
   /** Server's verdict on how the viewer treats this entry — the single source
    *  of openability, shared with quick-open and @-mention. */
   viewer: FileViewerKind;
-  is_gitignored: boolean;
 }
 
 const EMPTY_FILE_ITEMS: FileItem[] = [];
@@ -56,74 +54,10 @@ type TreeRowView = {
   label: string;
   disabled: boolean;
   active: boolean;
-  dimmed: boolean;
-  gitStatuses: Array<{ label: string; status: Exclude<GitDecoration['statuses'][number], null> }>;
-  gitChangedDescendants: number;
 };
 
 function treeRowIndentPx(depth: number): number {
   return TREE_ROW_BASE_INDENT_PX + depth * TREE_ROW_DEPTH_STEP_PX;
-}
-
-type GitDecorationStatus = GitFileStatus | 'untracked' | 'unmerged';
-type GitDecoration = { statuses: GitDecorationStatus[]; descendants: number };
-
-function gitStatusLabel(status: GitDecorationStatus): string | null {
-  switch (status) {
-    case 'modified': return 'M';
-    case 'added': return 'A';
-    case 'deleted': return 'D';
-    case 'renamed': return 'R';
-    case 'copied': return 'C';
-    case 'type_changed': return 'T';
-    case 'untracked': return 'U';
-    case 'unmerged': return '!';
-    default: return null;
-  }
-}
-
-function changedPathStatus(entry: GitChangedPath): GitDecorationStatus {
-  if (entry.kind === 'untracked') return 'untracked';
-  if (entry.kind === 'unmerged') return 'unmerged';
-  if (entry.kind === 'renamed') return entry.worktree_status !== 'unmodified' ? entry.worktree_status : 'renamed';
-  if (entry.kind === 'copied') return entry.worktree_status !== 'unmodified' ? entry.worktree_status : 'copied';
-  return entry.worktree_status !== 'unmodified' ? entry.worktree_status : entry.index_status;
-}
-
-function gitDecorations(canonicalRootPath: string | null, status: ConversationGitStatusResponse | null | undefined): Map<string, GitDecoration> {
-  const result = new Map<string, GitDecoration>();
-  if (status?.kind !== 'snapshot' || !canonicalRootPath) return result;
-  const root = canonicalRootPath.replace(/\/$/, '');
-  function ancestors(path: string): string[] {
-    const segments = path.split('/');
-    return segments.slice(1).map((_, index) => (
-      `${root}/${segments.slice(0, index + 1).join('/')}`
-    ));
-  }
-
-  for (const entry of status.changed_paths) {
-    const path = `${root}/${entry.path}`;
-    const current = result.get(path);
-    const statusValue = changedPathStatus(entry);
-    result.set(path, {
-      statuses: current?.statuses.includes(statusValue)
-        ? current.statuses
-        : [...(current?.statuses ?? []), statusValue],
-      descendants: current?.descendants ?? 0,
-    });
-    const dirtyAncestors = new Set(ancestors(entry.path));
-    if (entry.kind === 'renamed' && entry.previous_path !== entry.path) {
-      for (const ancestor of ancestors(entry.previous_path)) dirtyAncestors.add(ancestor);
-    }
-    for (const ancestor of dirtyAncestors) {
-      const decoration = result.get(ancestor);
-      result.set(ancestor, {
-        statuses: decoration?.statuses ?? [],
-        descendants: (decoration?.descendants ?? 0) + 1,
-      });
-    }
-  }
-  return result;
 }
 
 function buildTreeRowView(
@@ -132,7 +66,6 @@ function buildTreeRowView(
   isExpanded: boolean,
   isLoadingChildren: boolean,
   isActive: boolean,
-  decoration?: GitDecoration,
 ): TreeRowView {
   const adornment: TreeRowAdornment = item.is_directory
     ? isLoadingChildren
@@ -150,12 +83,6 @@ function buildTreeRowView(
     label: item.name,
     disabled: !item.is_directory && item.viewer.kind === 'opaque',
     active: isActive,
-    dimmed: item.is_gitignored,
-    gitStatuses: (decoration?.statuses ?? []).flatMap(status => {
-      const label = gitStatusLabel(status);
-      return label ? [{ label, status }] : [];
-    }),
-    gitChangedDescendants: decoration?.descendants ?? 0,
   };
 }
 
@@ -182,8 +109,6 @@ interface FileTreeProps {
   activeFile?: string | null | undefined;
   conversationId?: string | undefined;
   refreshKey?: number;
-  gitStatus?: ConversationGitStatusResponse | null | undefined;
-  onRefreshTick?: (() => void) | undefined;
 }
 
 function extensionColor(name: string): string | undefined {
@@ -304,7 +229,6 @@ interface FileTreeItemProps {
   expandedPaths: Set<string>;
   loadingPaths: Set<string>;
   activeFile: string | null | undefined;
-  decorations: Map<string, GitDecoration>;
   onItemClick: (item: FileItem) => void;
 }
 
@@ -320,15 +244,13 @@ const FileTreeItem = memo(function FileTreeItem({
   expandedPaths,
   loadingPaths,
   activeFile,
-  decorations,
   onItemClick,
 }: FileTreeItemProps) {
-  const row = buildTreeRowView(item, depth, isExpanded, isLoadingChildren, isActive, decorations.get(item.path));
+  const row = buildTreeRowView(item, depth, isExpanded, isLoadingChildren, isActive);
   const className = [
     'ft-item',
     row.disabled && 'ft-item--disabled',
     row.active && 'ft-item--active',
-    row.dimmed && 'ft-item--dimmed',
   ].filter(Boolean).join(' ');
 
   const handleDragStart = useCallback((e: React.DragEvent) => {
@@ -364,25 +286,6 @@ const FileTreeItem = memo(function FileTreeItem({
           {renderAdornment(row.adornment, item.name)}
         </span>
         <span className={`ft-name ${item.is_directory ? 'ft-name--folder' : ''}`}>{row.label}</span>
-        {row.gitChangedDescendants > 0 && (
-          <span
-            className="ft-aggregate"
-            aria-label={`${row.gitChangedDescendants} changed descendant${row.gitChangedDescendants === 1 ? '' : 's'}`}
-            title={`${row.gitChangedDescendants} changed descendant${row.gitChangedDescendants === 1 ? '' : 's'}`}
-          >
-            {row.gitChangedDescendants}
-          </span>
-        )}
-        {row.gitStatuses.map(({ label, status }) => (
-          <span
-            key={status}
-            className={`ft-git-status ft-git-status--${status.replace('_', '-')}`}
-            aria-label={`Git status ${status.replace('_', ' ')}`}
-            title={`Git status ${status.replace('_', ' ')}`}
-          >
-            {label}
-          </span>
-        ))}
       </div>
       {item.is_directory && isExpanded && (
         <div
@@ -419,7 +322,6 @@ const FileTreeItem = memo(function FileTreeItem({
                   expandedPaths={expandedPaths}
                   loadingPaths={loadingPaths}
                   activeFile={activeFile}
-                  decorations={decorations}
                   onItemClick={onItemClick}
                 />
               );
@@ -440,7 +342,6 @@ function areFileTreeItemPropsEqual(prev: FileTreeItemProps, next: FileTreeItemPr
     prev.isLoadingChildren !== next.isLoadingChildren ||
     prev.isActive !== next.isActive ||
     prev.visibleChildren !== next.visibleChildren ||
-    prev.decorations !== next.decorations ||
     prev.onItemClick !== next.onItemClick
   ) {
     return false;
@@ -475,7 +376,7 @@ function hasVisibleSubtreeStateChange(
   return false;
 }
 
-export function FileTree({ rootPath, onFileSelect, activeFile, conversationId, refreshKey, gitStatus, onRefreshTick }: FileTreeProps) {
+export function FileTree({ rootPath, onFileSelect, activeFile, conversationId, refreshKey }: FileTreeProps) {
   const [items, setItems] = useState<FileItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
@@ -782,11 +683,9 @@ export function FileTree({ rootPath, onFileSelect, activeFile, conversationId, r
   }, [rootPath, items, childItems, expandedPaths, loadChildren]);
 
   const refreshVisibleTreeRef = useRef(refreshVisibleTree);
-  const onRefreshTickRef = useRef(onRefreshTick);
   useEffect(() => {
     refreshVisibleTreeRef.current = refreshVisibleTree;
-    onRefreshTickRef.current = onRefreshTick;
-  }, [refreshVisibleTree, onRefreshTick]);
+  }, [refreshVisibleTree]);
 
   useEffect(() => {
     let cancelled = false;
@@ -796,7 +695,6 @@ export function FileTree({ rootPath, onFileSelect, activeFile, conversationId, r
       timer = setTimeout(async () => {
         if (cancelled) return;
         await refreshVisibleTreeRef.current();
-        if (!cancelled && document.visibilityState === 'visible') onRefreshTickRef.current?.();
         if (!cancelled) scheduleRefresh();
       }, 10000 + jitter);
     }
@@ -872,11 +770,6 @@ export function FileTree({ rootPath, onFileSelect, activeFile, conversationId, r
   const dirLabel = useMemo(() => computeDirLabel(rootPath), [rootPath]);
 
 
-  const canonicalRootPath = items[0]?.path
-    ? items[0].path.slice(0, Math.max(0, items[0].path.length - items[0].name.length)).replace(/\/$/, '')
-    : null;
-  const decorations = useMemo(() => gitDecorations(canonicalRootPath, gitStatus), [canonicalRootPath, gitStatus]);
-
   if (loading) {
     return (
       <div className="ft-status">
@@ -933,7 +826,6 @@ export function FileTree({ rootPath, onFileSelect, activeFile, conversationId, r
             expandedPaths={expandedPaths}
             loadingPaths={loadingPaths}
             activeFile={activeFile}
-            decorations={decorations}
             onItemClick={handleItemClick}
           />
         );

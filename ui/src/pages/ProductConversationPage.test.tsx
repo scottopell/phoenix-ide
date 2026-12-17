@@ -2383,17 +2383,8 @@ describe('ProductConversationPage', () => {
     expect(screen.queryByRole('link', { name: 'source conversation' })).not.toBeInTheDocument();
   });
 
-  it('keeps Work collapsed until opened, then shows typed work and PR health in Open and History', async () => {
+  it('keeps Work collapsed until opened and preserves task/workspace details without Git UI', async () => {
     const { api } = await import('../api');
-    vi.mocked(api.getPrStatus).mockResolvedValue({
-      found: true,
-      number: 248,
-      display_state: 'open',
-      check_state: 'passing',
-      feedback_freshness: { state: 'new', count: 3 },
-      work_change: { kind: 'clean' },
-      refresh: { state: 'fresh', stale: false, last_attempted_at: '2026-01-01T00:00:00Z' },
-    });
     vi.mocked(api.getProductConversationHistorySnapshot)
       .mockResolvedValueOnce(makeSnapshot())
       .mockResolvedValueOnce(makeSnapshot({ ordinary_lifecycle: 'history', writable_transcript_row_id: null }));
@@ -2404,12 +2395,11 @@ describe('ProductConversationPage', () => {
     expect(work).not.toHaveAttribute('open');
     fireEvent.click(screen.getByText('Work'));
     expect(work).toHaveAttribute('open');
-    expect(screen.getByTitle('feature/test → main')).toBeInTheDocument();
+    expect(screen.queryByTitle('feature/test → main')).not.toBeInTheDocument();
     expect(screen.getByText('/tmp/worktree')).toBeInTheDocument();
     expect(screen.getByText('40012')).toBeInTheDocument();
     expect(screen.getByTitle('Product foundation')).toBeInTheDocument();
-    expect(await screen.findByText('#248 checks ✓')).toBeInTheDocument();
-    expect(screen.getByText('3 new')).toBeInTheDocument();
+    expect(api.getPrStatus).not.toHaveBeenCalled();
 
     unmount();
     renderPage();

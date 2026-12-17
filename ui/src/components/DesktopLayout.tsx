@@ -330,7 +330,6 @@ export function DesktopLayout({ children }: DesktopLayoutProps) {
             workScopeKey={activeWorkScopeKey}
             liveWorkScope={activeLiveWorkScope}
             executionCapable={executionCapable}
-            canOpenWorkspaceDiff={activeConversation?.conv_mode_label === 'Work' || activeConversation?.conv_mode_label === 'Branch' || activeConversation?.conv_mode_label === 'Approved Task'}
           />
         )}
         {isDesktop && activeSlug && (

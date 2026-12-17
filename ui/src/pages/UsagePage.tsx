@@ -398,7 +398,6 @@ function AnalyticsExportPreview({ id }: { id: string }) {
         <>
           <div className="usage-export__summary">
             <div><span>Session</span><strong>{payload.session.session_id}</strong></div>
-            <div><span>Branch</span><strong>{payload.session.branch ?? 'none'}</strong></div>
             <div><span>Task</span><strong>{payload.session.task_title ?? payload.session.task_id ?? 'none'}</strong></div>
             <div><span>Turns</span><strong>{payload.session.turns.length}</strong></div>
             <div><span>Tool calls</span><strong>{payload.session.tool_calls.length}</strong></div>

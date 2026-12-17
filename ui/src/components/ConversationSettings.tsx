@@ -28,7 +28,6 @@ interface ConversationSettingsProps {
   setShowAllModels: (v: boolean) => void;
   error?: string | null;
   recentPaths?: readonly string[];
-  rootFreshness?: 'fresh' | 'stale_cached' | 'unresolved' | null;
   /** The choice is offered only for a directory known to be a Git checkout. */
   isGitDir?: boolean | null;
   workspace?: ProductCreationWorkspace;
@@ -53,7 +52,6 @@ export function ConversationSettings({
   setShowAllModels,
   error,
   recentPaths = [],
-  rootFreshness = null,
   isGitDir = null,
   workspace = 'managed_worktree',
   setWorkspace,
@@ -68,9 +66,6 @@ export function ConversationSettings({
     <>
       <LlmStatusBanner models={models} selectedPlan={selectedAccessPlan ?? defaultAccessPlan(model)} />
       {error && <div className="new-conv-error">{error}</div>}
-      {rootFreshness === 'stale_cached' && (
-        <div className="new-conversation-status">Using cached default branch while the remote is unavailable.</div>
-      )}
       <SettingsFields
         cwd={cwd}
         setCwd={setCwd}

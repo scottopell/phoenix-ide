@@ -760,15 +760,4 @@ final class ConversationCreationTests: XCTestCase {
         XCTAssertEqual(json, ["request_id": "r-1", "cwd": "/repo", "objective": "Do it", "model": "m"])
     }
 
-    func testTheForecastSaysWhatWillHappen() {
-        XCTAssertEqual(
-            NewConversationView.CwdStatus.valid(isGit: true).forecast,
-            "Plan first, own worktree. Starts from the default branch on origin (or local main), without changes that are not pushed there.")
-        XCTAssertEqual(
-            NewConversationView.CwdStatus.valid(isGit: false).forecast,
-            "Direct in this folder. The agent can change files here at once.")
-        for status in [NewConversationView.CwdStatus.unknown, .checking, .invalid("no")] {
-            XCTAssertNil(status.forecast)
-        }
-    }
 }

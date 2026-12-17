@@ -551,7 +551,6 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             setShowAllModels={conv.setShowAllModels}
             error={conv.error}
             recentPaths={conv.recentManagementRootSuggestions.map((suggestion) => suggestion.path)}
-            rootFreshness={null}
             languages={languages}
             selectedLanguage={conv.selectedLlmLanguage}
             setSelectedLanguage={conv.setSelectedLlmLanguage}
@@ -643,7 +642,6 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
             setShowAllModels={conv.setShowAllModels}
             error={conv.error}
             recentPaths={conv.recentManagementRootSuggestions.map((suggestion) => suggestion.path)}
-            rootFreshness={null}
             languages={languages}
             selectedLanguage={conv.selectedLlmLanguage}
             setSelectedLanguage={conv.setSelectedLlmLanguage}

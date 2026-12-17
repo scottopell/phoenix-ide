@@ -1,17 +1,9 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect } from 'react';
 import { MemoryRouter } from 'react-router-dom';
 import { StateBar } from '../../components/StateBar';
 import { WorkControlBar } from '../../components/WorkActions';
 import { ViewerSlotProvider } from '../../contexts/ViewerSlotContext';
-import type { ConversationPrStatusHandle } from '../../hooks/useConversationPrStatus';
-import {
-  mobileMultiPrActiveSelection,
-  mobileMultiPrActiveStatus,
-  mobileMultiPrAssociatedPrs,
-  mobileMultiPrConversation,
-  mobileMultiPrSelection,
-  mobileMultiPrStatus,
-} from '../mobileMultiPrConversation/scenarios';
+import { mobileMultiPrConversation } from '../mobileMultiPrConversation/scenarios';
 import '../../index.css';
 import './renderFixture.css';
 
@@ -20,13 +12,6 @@ export type DesktopMultiPrScenario = 'collapsed-two-open' | 'expanded-active-fee
 function settleFixture(scenario: DesktopMultiPrScenario): () => void {
   let observer: MutationObserver | null = null;
   const settle = () => {
-    if (scenario === 'expanded-active-feedback') {
-      const activeChip = document.querySelector<HTMLButtonElement>('.desktop-pr-dock .mobile-pr-chip--active');
-      if (activeChip?.getAttribute('aria-expanded') !== 'true') {
-        activeChip?.click();
-        return;
-      }
-    }
     if (!document.querySelector('[data-testid="desktop-work-controls"]')) return;
     document.documentElement.dataset['desktopMultiPrConversationFixtureReady'] = scenario;
     const fixture = document.querySelector<HTMLElement>('[data-desktop-multi-pr-conversation-fixture]');
@@ -40,19 +25,6 @@ function settleFixture(scenario: DesktopMultiPrScenario): () => void {
 }
 
 export function DesktopMultiPrConversationFixture({ scenario }: { scenario: DesktopMultiPrScenario }) {
-  const ambiguous = scenario === 'ambiguous-two-open';
-  const handle = useMemo<ConversationPrStatusHandle>(() => ({
-    state: { status: 'ready', prStatus: ambiguous ? mobileMultiPrStatus : mobileMultiPrActiveStatus },
-    refresh: async () => ambiguous ? mobileMultiPrStatus : mobileMultiPrActiveStatus,
-    refreshForSafety: async () => ambiguous ? mobileMultiPrStatus : mobileMultiPrActiveStatus,
-    refreshAfterMutation: async () => ambiguous ? mobileMultiPrStatus : mobileMultiPrActiveStatus,
-    activeSelection: ambiguous ? mobileMultiPrSelection : mobileMultiPrActiveSelection,
-    activePrSummary: ambiguous ? null : mobileMultiPrAssociatedPrs[1]!,
-    ambiguous,
-    pinActivePr: async () => undefined,
-    resumeInference: async () => undefined,
-  }), [ambiguous]);
-
   useEffect(() => {
     const previousTheme = document.documentElement.dataset['theme'];
     delete document.documentElement.dataset['desktopMultiPrConversationFixtureReady'];
@@ -77,12 +49,11 @@ export function DesktopMultiPrConversationFixture({ scenario }: { scenario: Desk
           nextRetryIn={null}
           contextWindowUsed={48_000}
           modelContextWindow={200_000}
-          prStatusHandle={handle}
         />
         <section className="desktop-multi-pr-conversation-transcript" aria-label="Conversation transcript">
           <div>
             <strong>Assistant</strong>
-            <p>The multi-PR association is implemented. Select a pull request below to inspect its next actions.</p>
+            <p>Workspace review is complete. You can continue here or close the conversation.</p>
           </div>
         </section>
         <ViewerSlotProvider browserSessionActive={false}>
@@ -91,8 +62,6 @@ export function DesktopMultiPrConversationFixture({ scenario }: { scenario: Desk
             convModeLabel="Work"
             phaseType="idle"
             continuedInConvId={null}
-            onSendMessage={async () => undefined}
-            prStatusHandle={handle}
           />
         </ViewerSlotProvider>
         <section className="desktop-multi-pr-conversation-input" aria-label="Message input preview">

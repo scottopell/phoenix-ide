@@ -452,8 +452,7 @@ struct ConversationListView: View {
                         ConversationRow(
                             conversation: conversation,
                             isCoordinator: isCoordinator,
-                            readState: model.listStore.readState(forAggregateId: conversation.aggregateIdentity),
-                            cachedPr: model.listStore.cachedPr(forAggregateId: conversation.aggregateIdentity))
+                            readState: model.listStore.readState(forAggregateId: conversation.aggregateIdentity))
                     }
                     .accessibilityIdentifier("conversationList.row.\(conversation.aggregateIdentity)")
                     .contextMenu {
@@ -544,7 +543,6 @@ struct ConversationRow: View {
     let conversation: Conversation
     var isCoordinator = false
     var readState: ProductConversationReadState = .read
-    var cachedPr: ProductConversationPr?
 
     private var shownReadState: ProductConversationReadState {
         conversation.canBeUnread ? readState : .read
@@ -552,22 +550,10 @@ struct ConversationRow: View {
 
     var displayTitle: String { isCoordinator ? "Ember" : conversation.displayTitle }
 
-    /// One line: state, title, unread, PR. Only when the PR badge cannot fit
-    /// beside the title does it move to a second line.
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 6) {
-                leading
-                if let cachedPr { PrBadge(pr: cachedPr).fixedSize() }
-                Spacer(minLength: 0)
-            }
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    leading
-                    Spacer(minLength: 0)
-                }
-                if let cachedPr { PrBadge(pr: cachedPr) }
-            }
+        HStack(spacing: 6) {
+            leading
+            Spacer(minLength: 0)
         }
         .padding(.vertical, 2)
         .accessibilityElement(children: .ignore)
@@ -581,21 +567,18 @@ struct ConversationRow: View {
                 requiresAction: conversation.requires_action ?? false,
                 stateType: conversation.stateType),
             title: displayTitle,
-            unread: shownReadState.unreadReason,
-            pr: cachedPr)
+            unread: shownReadState.unreadReason)
     }
 
     static func accessibilityLabel(
         state: ConversationListState,
         title: String,
-        unread: ProductConversationUnreadReason?,
-        pr: ProductConversationPr?
+        unread: ProductConversationUnreadReason?
     ) -> String {
         [
             state.words,
             title,
             unread.map(UnreadDot.label(for:)),
-            pr.map(PrBadge.accessibilityLabel(for:)),
         ].compactMap { $0 }.joined(separator: ", ")
     }
 
@@ -613,59 +596,10 @@ struct ConversationRow: View {
             .font(shownReadState == .read ? .body : .body.weight(.semibold))
             .lineLimit(1)
             .truncationMode(.tail)
-            // Ideal width is what ViewThatFits measures: a title may truncate
-            // down to this before the PR badge is pushed to a second line.
             .frame(idealWidth: 96, alignment: .leading)
         if let reason = shownReadState.unreadReason {
             UnreadDot(reason: reason)
         }
-    }
-}
-
-/// Compact cached-PR badge: number plus state for non-open PRs.
-struct PrBadge: View {
-    let pr: ProductConversationPr
-
-    static func label(for pr: ProductConversationPr) -> String {
-        switch pr.display_state {
-        case .open: "#\(pr.number)"
-        case .draft: "#\(pr.number) draft"
-        case .merged: "#\(pr.number) merged"
-        case .closed: "#\(pr.number) closed"
-        }
-    }
-
-    static func accessibilityLabel(for pr: ProductConversationPr) -> String {
-        var parts = ["PR \(pr.number)"]
-        if pr.display_state != .open { parts.append(pr.display_state.rawValue) }
-        switch pr.feedback_status {
-        case .open: break
-        case .inProgress: parts.append("feedback in progress")
-        case .approved: parts.append("feedback approved")
-        }
-        return parts.joined(separator: ", ")
-    }
-
-    private var tint: Color {
-        switch pr.display_state {
-        case .open: .secondary
-        case .draft: .orange
-        case .merged: .purple
-        case .closed: .red
-        }
-    }
-
-    var body: some View {
-        Text(Self.label(for: pr))
-            .font(.caption2.monospacedDigit().weight(.semibold))
-            .lineLimit(1)
-            .minimumScaleFactor(0.5)
-            .padding(.horizontal, 6)
-            .padding(.vertical, 2)
-            .foregroundStyle(tint)
-            .background(tint.opacity(0.15), in: Capsule())
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Self.accessibilityLabel(for: pr))
     }
 }
 

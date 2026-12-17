@@ -11,7 +11,6 @@ function stubFilesSimple(path: string, files: { name: string; is_directory: bool
     size: 1024,
     modified_time: 1000,
     viewer: { kind: f.viewer ?? 'text' },
-    is_gitignored: false,
   }));
   return vi.fn().mockResolvedValue({ ok: true, json: () => Promise.resolve({ items }) });
 }

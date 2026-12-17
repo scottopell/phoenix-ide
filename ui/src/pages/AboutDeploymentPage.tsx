@@ -1320,8 +1320,6 @@ export function AboutDeploymentPage() {
                                       <td className="deploy-table__label">↳ {diskSizeLabel(wt.size)}</td>
                                       <td className="deploy-table__path">
                                         <code>{wt.path}</code>
-                                        {wt.repository && <div className="settings-section__hint">repo: {wt.repository}</div>}
-                                        {wt.branch_name && <div className="settings-section__hint">branch: {wt.branch_name}</div>}
                                       </td>
                                       <td className="deploy-table__size">
                                         {disposition.kind === 'live'

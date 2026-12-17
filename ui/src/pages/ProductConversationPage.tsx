@@ -1056,7 +1056,6 @@ function ProductConversationPageInner({ productId, globalShell, journey: inherit
   const showAggregateMessagePane = isWideDesktop && aggregateMessageSlot?.presentation === 'pane';
   const showEmbeddedSplitPane = isWideDesktop && (
     (viewerSlot.slot.kind === 'prose' && viewerSlot.slot.presentation !== 'fullscreen')
-    || (viewerSlot.slot.kind === 'diff' && viewerSlot.slot.presentation === 'pane')
     || viewerSlot.slot.kind === 'browser'
     || viewerSlot.slot.kind === 'inspect'
   );

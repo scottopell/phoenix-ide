@@ -1,8 +1,7 @@
 import { Fragment, memo, useState, useEffect, useRef, useMemo, useCallback, useLayoutEffect, useId } from 'react';
 import type { ReactNode } from 'react';
 import { useNavigate } from 'react-router-dom';
-import type { CachedPrSummary, ProductConversationListRow } from '../api';
-import { prReviewState } from './prReviewState';
+import type { ProductConversationListRow } from '../api';
 import { useKeyboardNav } from '../hooks';
 import { useFocusScope } from '../hooks/useFocusScope';
 import {
@@ -73,81 +72,6 @@ function readMonitoredExpanded(): boolean {
   }
 }
 
-function sidebarFeedbackStatusSuffix(pr: CachedPrSummary): string {
-  const reviewState = prReviewState(pr.feedback_status);
-  return reviewState ? ` ${reviewState.symbol}` : '';
-}
-
-function sidebarFeedbackStatusText(pr: CachedPrSummary): string | null {
-  const reviewState = prReviewState(pr.feedback_status);
-  return reviewState?.label.replace('feedback ', '') ?? null;
-}
-
-function sidebarPrBadgeLabel(pr: CachedPrSummary): string {
-  const n = `#${pr.number}`;
-  const suffix = sidebarFeedbackStatusSuffix(pr);
-  if (pr.display_state === 'draft') return `${n} draft${suffix}`;
-  if (pr.display_state === 'merged') return `${n} merged${suffix}`;
-  if (pr.display_state === 'closed') return `${n} closed${suffix}`;
-  return `${n}${suffix}`;
-}
-
-function sidebarPrBadgeClass(pr: CachedPrSummary): string {
-  const statusClass = pr.feedback_status === 'approved'
-    ? ' sidebar-pr-badge--feedback-approved'
-    : pr.feedback_status === 'in_progress'
-      ? ' sidebar-pr-badge--feedback-in-progress'
-      : '';
-  if (pr.display_state === 'merged') return `pr-badge pr-badge--merged sidebar-pr-badge${statusClass}`;
-  if (pr.display_state === 'closed') return `pr-badge pr-badge--failing sidebar-pr-badge${statusClass}`;
-  if (pr.display_state === 'draft') return `pr-badge pr-badge--pending sidebar-pr-badge${statusClass}`;
-  return `pr-badge pr-badge--unknown sidebar-pr-badge${statusClass}`;
-}
-
-function sidebarPrTooltip(pr: CachedPrSummary): string {
-  const parts = [`PR #${pr.number}${pr.title ? ` — ${pr.title}` : ''}`];
-  if (pr.head || pr.base) parts.push(`${pr.head || '?'} → ${pr.base || '?'}`);
-  const feedbackStatus = sidebarFeedbackStatusText(pr);
-  if (feedbackStatus) parts.push(`Feedback status: ${feedbackStatus}`);
-  return parts.join('\n');
-}
-
-function sidebarPrAriaLabel(pr: CachedPrSummary): string {
-  const parts = [`PR ${pr.number}`];
-  if (pr.display_state !== 'open') parts.push(pr.display_state);
-  const feedbackStatus = sidebarFeedbackStatusText(pr);
-  if (feedbackStatus) parts.push(`feedback ${feedbackStatus}`);
-  return parts.join(', ');
-}
-
-function PrBadge({ pr, interactive = true }: { pr: CachedPrSummary; interactive?: boolean }) {
-  if (!interactive) {
-    return (
-      <span
-        className={sidebarPrBadgeClass(pr)}
-        title={sidebarPrTooltip(pr)}
-        aria-label={sidebarPrAriaLabel(pr)}
-      >
-        {sidebarPrBadgeLabel(pr)}
-      </span>
-    );
-  }
-  return (
-    <a
-      className={sidebarPrBadgeClass(pr)}
-      href={pr.url}
-      target="_blank"
-      rel="noreferrer"
-      title={sidebarPrTooltip(pr)}
-      onClick={(e) => e.stopPropagation()}
-      aria-label={sidebarPrAriaLabel(pr)}
-    >
-      {sidebarPrBadgeLabel(pr)}
-    </a>
-  );
-}
-
-
 const ProductConversationListRowView = memo(function ProductConversationListRowView({
   row,
   isActive,
@@ -159,11 +83,9 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
   onToggleMenu,
   onCloseMenu,
   menuRef,
-  isMobileList = false,
   inMonitoredGroup = false,
   now,
 }: {
-  isMobileList?: boolean;
   inMonitoredGroup?: boolean;
   /** List clock; re-renders the row when a question Ember holds returns to the user. */
   now: number;
@@ -236,11 +158,6 @@ const ProductConversationListRowView = memo(function ProductConversationListRowV
           />
         )}
       </button>
-      {row.cached_pr && (
-        <span className="product-conversation-list-row__prs">
-          <PrBadge pr={row.cached_pr} interactive={!isMobileList} />
-        </span>
-      )}
       {!closed && (
       <div ref={menuRef} className="conv-item-menu-container product-conversation-actions">
           <button type="button" className="conv-item-menu-btn conv-action-btn"
@@ -494,7 +411,6 @@ export function ConversationList({
       key={row.product_conversation_id}
       row={row}
       now={questionClock}
-      isMobileList={isMobileList}
       inMonitoredGroup={inMonitoredGroup}
       isMenuOpen={expandedId === row.product_conversation_id}
       onToggleMenu={toggleActions}

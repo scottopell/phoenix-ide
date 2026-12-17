@@ -103,7 +103,7 @@ describe('conversationIdentity', () => {
       slug: '123e4567-e89b-12d3-a456-426614174000',
       task_title: null,
       branch_name: 'scott/readable-branch',
-    }))).toBe('scott/readable-branch');
+    }))).not.toBe('scott/readable-branch');
   });
 
   it('rejects generated prefixed UUID slugs but honors renamed slugs before task titles', () => {
@@ -201,14 +201,13 @@ describe('conversationIdentity', () => {
       title: 'Readable task title',
       projectLabel: 'Phoenix IDE',
       taskTitle: 'Readable task title',
-      branch: { active: 'task-78001-redesign-state-bar', base: 'main' },
       path: { full: '/Users/scott/projects/phoenix-ide', summary: '…/projects/phoenix-ide' },
       mode: {
         key: 'work',
         label: 'Work',
-        title: 'Work mode: task branch',
-        detail: 'Task branch',
-        desktopDetail: 'task branch',
+        title: 'Work mode: managed workspace',
+        detail: 'Managed workspace',
+        desktopDetail: 'managed workspace',
       },
       modelLabel: 'claude-sonnet-5-5',
     });

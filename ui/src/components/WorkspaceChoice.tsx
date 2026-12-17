@@ -40,7 +40,7 @@ export function WorkspaceChoice({ workspace, setWorkspace, disabled = false }: W
         <span>
           <span className="workspace-choice__label">{USE_THIS_CHECKOUT_LABEL}</span>
           <span className="settings-section__hint">
-            Works in this directory on its current branch with its existing changes. Phoenix creates no worktree and never removes or resets your files.
+            Works in this directory with its existing changes. Phoenix creates no worktree and never removes or resets your files.
           </span>
           <span className="settings-section__hint settings-section__hint--warning" role="note">
             {SHARED_CHECKOUT_WARNING}

@@ -2,7 +2,6 @@ import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vite
 import { render, screen, waitFor, fireEvent, within, act } from '@testing-library/react';
 import type { ComponentProps } from 'react';
 import { MemoryRouter, useLocation } from 'react-router-dom';
-import type { ConversationPrStatusHandle } from '../hooks/useConversationPrStatus';
 import { StateBar } from './StateBar';
 import type { Reminder } from '../generated/Reminder';
 import type { ReminderOverview } from '../generated/ReminderOverview';
@@ -10,7 +9,7 @@ import { formatReminderWakeTime } from '../reminders/reminderTime';
 import { useGlobalKeyboardShortcuts } from '../hooks/useKeyboardNav';
 import { FocusScopeProvider } from '../hooks/useFocusScope';
 import { claimTopmostEscape } from '../hooks/topmostEscape';
-import { api, type AssociatedPrStatusEnvelope, type Conversation, type ConversationState, type ModelInfo, type PrStatusResponse } from '../api';
+import { api, type Conversation, type ConversationState, type ModelInfo } from '../api';
 
 vi.mock('../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api')>();
@@ -18,8 +17,6 @@ vi.mock('../api', async (importOriginal) => {
     ...actual,
     api: {
       ...actual.api,
-      getPrStatus: vi.fn(),
-      createPrAutoFixContext: vi.fn(),
       getConversationUsage: vi.fn(),
       listReminders: vi.fn(),
       manageReminder: vi.fn(),
@@ -48,12 +45,6 @@ beforeAll(() => {
   beforeEach(() => {
   vi.clearAllMocks();
   setMobileViewport(false);
-  (api.getPrStatus as ReturnType<typeof vi.fn>).mockResolvedValue(mockPrStatus({ found: false }));
-  (api.createPrAutoFixContext as ReturnType<typeof vi.fn>).mockResolvedValue({
-    artifact_path: '.phoenix/pr-context/pr-12.json',
-    pr_number: 12,
-    message: 'Address `.phoenix/pr-context/pr-12.json`',
-  });
   (api.getConversationUsage as ReturnType<typeof vi.fn>).mockResolvedValue({
     own: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
     total: { input_tokens: 0, cache_creation_tokens: 0, cache_read_tokens: 0, output_tokens: 0, turns: 0 },
@@ -90,7 +81,6 @@ function renderStateBar({
   contextWindowUsed = 0,
   modelContextWindow = 200_000,
   continuation,
-  prStatus,
   connectionState = 'connected',
   connectionAttempt = 0,
   phaseStateUpdatedAt,
@@ -111,7 +101,6 @@ function renderStateBar({
   contextWindowUsed?: number;
   modelContextWindow?: number;
   continuation?: ComponentProps<typeof StateBar>['continuation'];
-  prStatus?: PrStatusResponse;
   connectionState?: ComponentProps<typeof StateBar>['connectionState'];
   connectionAttempt?: number;
   phaseStateUpdatedAt?: number | null;
@@ -159,9 +148,6 @@ function renderStateBar({
   }
   if (reminders !== undefined) {
     props.reminders = reminders;
-  }
-  if (prStatus) {
-    props.prStatusHandle = makePrStatusHandle(prStatus, prStatus.selection ?? null);
   }
   if (phaseStateUpdatedAt !== undefined) {
     props.phaseStateUpdatedAt = phaseStateUpdatedAt;
@@ -576,533 +562,6 @@ const pickerModels: ModelInfo[] = [
   { id: 'claude-opus-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true, effort_capabilities: { support: 'unknown' } },
 ];
 
-function makeSelection(overrides: Partial<AssociatedPrStatusEnvelope> = {}): AssociatedPrStatusEnvelope {
-  return {
-    associated_prs: [
-      {
-        repo_owner: 'o',
-        repo_name: 'r',
-        pr_number: 12,
-        title: 'Fix CI',
-        url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-        state: 'OPEN',
-        draft: false,
-        display_state: 'open',
-        base: 'main',
-        head: 'task-123-pr-status',
-        feedback_status: 'open',
-      },
-    ],
-    active_pr: {
-      pr: { repo_owner: 'o', repo_name: 'r', pr_number: 12 },
-      provenance: 'inferred',
-    },
-    ...overrides,
-  };
-}
-
-function makePrStatusHandle(prStatus: PrStatusResponse, selection: ReturnType<typeof makeSelection> | null = makeSelection()) {
-  return {
-    state: { status: 'ready' as const, prStatus: selection ? { ...prStatus, selection } : prStatus },
-    refresh: vi.fn().mockResolvedValue(undefined),
-    refreshForSafety: vi.fn().mockResolvedValue(undefined),
-  refreshAfterMutation: vi.fn().mockResolvedValue(undefined),
-    activeSelection: selection,
-    activePrSummary: selection?.active_pr
-      ? selection.associated_prs.find((pr) => pr.repo_owner === selection.active_pr?.pr.repo_owner
-        && pr.repo_name === selection.active_pr?.pr.repo_name
-        && pr.pr_number === selection.active_pr?.pr.pr_number) ?? null
-      : null,
-    ambiguous: !!selection && !selection.active_pr && selection.associated_prs.filter((pr) => pr.display_state === 'open' || pr.display_state === 'draft').length > 1,
-    pinActivePr: vi.fn().mockResolvedValue(undefined),
-    resumeInference: vi.fn().mockResolvedValue(undefined),
-  };
-}
-
-function mockPrStatus(status: Partial<PrStatusResponse>): PrStatusResponse {
-  return {
-    found: false,
-    refresh: {
-      state: 'not_found',
-      last_attempted_at: '2026-01-01T00:00:00Z',
-      last_refreshed_at: '2026-01-01T00:00:00Z',
-      stale: false,
-    },
-    work_change: { kind: 'clean' },
-    ...status,
-  };
-}
-
-describe('StateBar PR badge', () => {
-  it.each([
-    [{ display_state: 'merged', check_state: 'passing' }, /#12 merged/i, 'pr-badge--merged'],
-    [{ display_state: 'open', check_state: 'passing' }, /#12 checks ✓/i, 'pr-badge--passing'],
-    [{ display_state: 'open', check_state: 'pending' }, /#12 checks \.\.\./i, 'pr-badge--pending'],
-    [{ display_state: 'draft', check_state: 'pending' }, /#12 draft/i, 'pr-badge--pending'],
-    [{ display_state: 'open', check_state: 'failing' }, /#12 checks ✗/i, 'pr-badge--failing'],
-    [{ display_state: 'closed', check_state: 'unknown' }, /#12 closed/i, 'pr-badge--failing'],
-    [{ display_state: 'open', check_state: 'unknown' }, /^#12$/i, 'pr-badge--unknown'],
-  ] as const)('renders %s as %s', async (state, label, className) => {
-    renderStateBar({ prStatus: mockPrStatus({
-      found: true,
-      number: 12,
-      title: 'Add PR tracking',
-      url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-      state: state.display_state.toUpperCase(),
-      draft: state.display_state === 'draft',
-      base: 'main',
-      head: 'task-123-pr-status',
-      display_state: state.display_state,
-      check_state: state.check_state,
-    }) });
-
-    const badge = await screen.findByRole('link', { name: /#12.*Add PR tracking/i });
-    expect(badge).toHaveTextContent(label);
-    expect(badge).toHaveClass('pr-badge', className);
-    expect(badge).toHaveAttribute('href', 'https://github.com/scottopell/phoenix-ide/pull/12');
-    expect(badge).toHaveAttribute('target', '_blank');
-    expect(badge).toHaveAttribute('rel', 'noreferrer');
-    expect(badge.getAttribute('title')).toContain('Add PR tracking');
-  });
-
-  it('renders no badge when gh finds no PR', async () => {
-    renderStateBar({ prStatus: mockPrStatus({ found: false }) });
-
-    expect(screen.queryByText(/^#\d+/)).not.toBeInTheDocument();
-  });
-
-  it('renders a compact gh authentication hint when status is unavailable', async () => {
-    renderStateBar({ prStatus: mockPrStatus({ found: false, unavailable_reason: 'not_authenticated' }) });
-
-    expect(screen.getByText('gh auth')).toBeInTheDocument();
-    expect(screen.queryByRole('link', { name: /^#\d+/ })).not.toBeInTheDocument();
-  });
-
-  it('does not fetch PR status itself for conversations without a branch', async () => {
-    renderStateBar({ conversation: makeConversation({ branch_name: null, base_branch: null }) });
-
-    await waitFor(() => expect(screen.getAllByText('track-pr-status')).not.toHaveLength(0));
-    expect(api.getPrStatus).not.toHaveBeenCalled();
-  });
-
-  it('renders PR status as a direct PR link instead of an inline popover trigger', async () => {
-    renderStateBar({ prStatus: mockPrStatus({
-      found: true,
-      number: 12,
-      title: 'Fix CI',
-      url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-      state: 'OPEN',
-      draft: false,
-      base: 'main',
-      head: 'task-123-pr-status',
-      display_state: 'open',
-      check_state: 'failing',
-      check_summary: {
-        passing: 1,
-        pending: 0,
-        failing: 1,
-        skipped: 0,
-        unknown: 0,
-        failing_names: ['test'],
-        pending_names: [],
-      },
-      feedback_summary: { total: 2, unresolved: 2, feedback_status: 'open', items: [], coverage: [] },
-    }) });
-
-    const badge = await screen.findByRole('link', { name: /#12 checks ✗/i });
-    expect(badge).toHaveClass('pr-badge', 'pr-badge--failing');
-    expect(badge).toHaveAttribute('href', 'https://github.com/scottopell/phoenix-ide/pull/12');
-    expect(badge).toHaveAttribute('target', '_blank');
-    expect(badge).toHaveAttribute('rel', 'noreferrer');
-    expect(badge.getAttribute('title')).toContain('Fix CI');
-    expect(screen.queryByRole('dialog', { name: /PR CI monitoring/i })).not.toBeInTheDocument();
-    expect(screen.queryByRole('button', { name: /Auto-fix CI & address comments/i })).not.toBeInTheDocument();
-    expect(api.createPrAutoFixContext).not.toHaveBeenCalled();
-  });
-  it('shows pinned selector choice and can resume automatic inference', async () => {
-    const selection = makeSelection({ active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 12 }, provenance: 'pinned' } });
-    const handle = makePrStatusHandle(mockPrStatus({ found: true, number: 12, url: 'https://github.com/scottopell/phoenix-ide/pull/12', display_state: 'open' }), selection);
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(screen.getByTestId('active-pr-pinned-indicator')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    fireEvent.click(screen.getByTestId('active-pr-resume-inference'));
-    await waitFor(() => expect(handle.resumeInference).toHaveBeenCalled());
-  });
-
-  it('marks only the fully matching repo/number row as active', async () => {
-    const selection = makeSelection({
-      associated_prs: [
-        { repo_owner: 'o', repo_name: 'r', pr_number: 12, title: 'Main repo PR', url: 'https://github.com/scottopell/phoenix-ide/pull/12', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'a', feedback_status: 'open' },
-        { repo_owner: 'fork', repo_name: 'r', pr_number: 12, title: 'Fork PR', url: 'https://github.com/fork/r/pull/12', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'b', feedback_status: 'open' },
-      ],
-      active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 12 }, provenance: 'pinned' },
-    });
-    const handle = makePrStatusHandle(mockPrStatus({ found: true, number: 12, url: 'https://github.com/scottopell/phoenix-ide/pull/12', display_state: 'open' }), selection);
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    const dialog = screen.getByRole('dialog', { name: /choose active pull request/i });
-    expect(dialog.parentElement).toBe(document.body);
-    expect(screen.getByText('Main repo PR').closest('[role="option"]')).toHaveAttribute('aria-selected', 'true');
-    expect(screen.getByText('Fork PR').closest('[role="option"]')).toHaveAttribute('aria-selected', 'false');
-    expect(screen.getAllByText('Active')).toHaveLength(1);
-  });
-
-  it('shows ambiguity explicitly and does not render an unrelated PR badge', async () => {
-    const selection = makeSelection({
-      associated_prs: [
-        { repo_owner: 'o', repo_name: 'r', pr_number: 12, title: 'Fix CI', url: 'https://github.com/scottopell/phoenix-ide/pull/12', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'a', feedback_status: 'open' },
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Stacked follow-up', url: 'https://github.com/scottopell/phoenix-ide/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'develop', head: 'b', feedback_status: 'open' },
-      ],
-    });
-    delete selection.active_pr;
-    const handle = makePrStatusHandle(mockPrStatus({ found: false }), selection);
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(screen.queryByRole('link', { name: /^#12/i })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    expect(screen.getByRole('dialog', { name: /choose active pull request/i })).toHaveTextContent('Multiple actionable PRs');
-    expect(screen.getByText('b → develop · o/r')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('active-pr-choice-34'));
-    await waitFor(() => expect(handle.pinActivePr).toHaveBeenCalledWith({ repo_owner: 'o', repo_name: 'r', pr_number: 34 }));
-  });
-
-  it('supports keyboard navigation, selection, escape, and focus restoration', async () => {
-    const selection = makeSelection({
-      associated_prs: [
-        { repo_owner: 'o', repo_name: 'r', pr_number: 12, title: 'Fix CI', url: 'https://github.com/scottopell/phoenix-ide/pull/12', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'task-123-pr-status', feedback_status: 'open' },
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Stacked follow-up', url: 'https://github.com/scottopell/phoenix-ide/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'task-123-pr-status', head: 'task-123-follow-up', feedback_status: 'open' },
-      ],
-      latest_observed_branch: { branch_name: 'task-123-follow-up', repository_identity: 'o/r' },
-    });
-    delete selection.active_pr;
-    const handle = makePrStatusHandle(mockPrStatus({ found: false }), selection);
-    render(
-      <MemoryRouter>
-        <button type="button">Before</button>
-        <StateBar
-          conversation={makeConversation({ conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    const trigger = screen.getByTestId('active-pr-selector-trigger');
-    fireEvent.click(trigger);
-    expect(screen.getByTestId('active-pr-choice-12')).toHaveFocus();
-    expect(screen.getByTestId('active-pr-choice-12')).toHaveAttribute('tabindex', '0');
-    expect(screen.getByTestId('active-pr-choice-34')).toHaveAttribute('tabindex', '-1');
-    fireEvent.keyDown(screen.getByTestId('active-pr-choice-12'), { key: 'ArrowDown' });
-    expect(screen.getByTestId('active-pr-choice-34')).toHaveFocus();
-    expect(screen.getByTestId('active-pr-choice-12')).toHaveAttribute('tabindex', '-1');
-    expect(screen.getByTestId('active-pr-choice-34')).toHaveAttribute('tabindex', '0');
-    fireEvent.keyDown(screen.getByTestId('active-pr-choice-34'), { key: 'Home' });
-    expect(screen.getByTestId('active-pr-choice-12')).toHaveFocus();
-    fireEvent.keyDown(screen.getByTestId('active-pr-choice-12'), { key: 'End' });
-    expect(screen.getByTestId('active-pr-choice-34')).toHaveFocus();
-    fireEvent.keyDown(screen.getByTestId('active-pr-choice-34'), { key: 'Escape' });
-    await waitFor(() => expect(trigger).toHaveFocus());
-
-    fireEvent.click(trigger);
-    expect(screen.getByTestId('active-pr-choice-12')).toHaveFocus();
-    expect(screen.getByRole('dialog', { name: /choose active pull request/i })).toHaveTextContent('Multiple actionable PRs');
-    fireEvent.keyDown(screen.getByTestId('active-pr-choice-12'), { key: 'ArrowDown' });
-    fireEvent.click(screen.getByTestId('active-pr-choice-34'));
-    await waitFor(() => expect(handle.pinActivePr).toHaveBeenCalledWith({ repo_owner: 'o', repo_name: 'r', pr_number: 34 }));
-    await waitFor(() => expect(trigger).toHaveFocus());
-  });
-
-  it('clamps the roving PR focus when actionable choices shrink', async () => {
-    const firstSelection = makeSelection({
-      associated_prs: [
-        { repo_owner: 'o', repo_name: 'r', pr_number: 12, title: 'Fix CI', url: 'https://github.com/o/r/pull/12', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'a', feedback_status: 'open' },
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Follow-up', url: 'https://github.com/o/r/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'main', head: 'b', feedback_status: 'open' },
-      ],
-    });
-    delete firstSelection.active_pr;
-    const firstHandle = makePrStatusHandle(mockPrStatus({ found: false }), firstSelection);
-    const renderSelector = (handle: ConversationPrStatusHandle) => (
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>
-    );
-    const { rerender } = render(renderSelector(firstHandle));
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    fireEvent.keyDown(screen.getByTestId('active-pr-choice-12'), { key: 'End' });
-    expect(screen.getByTestId('active-pr-choice-34')).toHaveAttribute('tabindex', '0');
-
-    const shrunkSelection = makeSelection({ associated_prs: [firstSelection.associated_prs[0]!] });
-    delete shrunkSelection.active_pr;
-    rerender(renderSelector(makePrStatusHandle(mockPrStatus({ found: false }), shrunkSelection)));
-
-    await waitFor(() => expect(screen.getByTestId('active-pr-choice-12')).toHaveAttribute('tabindex', '0'));
-    expect(screen.getByTestId('active-pr-choice-12')).toHaveAttribute('data-selection-dialog-autofocus');
-  });
-
-  it('does not carry active-PR dialog or pending mutation state across conversations', async () => {
-    let resolveFirstPin!: () => void;
-    const firstSelection = makeSelection();
-    const firstHandle = {
-      ...makePrStatusHandle(mockPrStatus({ found: true, number: 12, display_state: 'open' }), firstSelection),
-      pinActivePr: vi.fn(() => new Promise<void>((resolve) => { resolveFirstPin = resolve; })),
-    };
-    const secondSelection = makeSelection({
-      associated_prs: [{
-        ...makeSelection().associated_prs[0]!,
-        pr_number: 34,
-        title: 'Conversation B PR',
-        url: 'https://github.com/o/r/pull/34',
-      }],
-      active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 34 }, provenance: 'pinned' },
-    });
-    const secondHandle = makePrStatusHandle(mockPrStatus({ found: true, number: 34, display_state: 'open' }), secondSelection);
-    const renderSelector = (conversationId: string, handle: ConversationPrStatusHandle) => (
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ id: conversationId, conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>
-    );
-    const { rerender } = render(renderSelector('conversation-a', firstHandle));
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    fireEvent.click(screen.getByTestId('active-pr-choice-12'));
-    expect(screen.getByRole('status')).toHaveTextContent('Saving active PR…');
-
-    rerender(renderSelector('conversation-b', secondHandle));
-
-    expect(screen.queryByRole('dialog', { name: /choose active pull request/i })).not.toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    expect(screen.getByTestId('active-pr-choice-34')).toBeEnabled();
-
-    resolveFirstPin();
-    await waitFor(() => expect(screen.getByRole('dialog', { name: /choose active pull request/i })).toBeInTheDocument());
-    expect(screen.getByTestId('active-pr-choice-34')).toBeEnabled();
-  });
-
-  it('shows pending and visible error state for selector mutations and mobile-safe auto summary', async () => {
-    const selection = makeSelection({
-      latest_observed_branch: { branch_name: 'task-123-pr-status', repository_identity: 'o/r' },
-      active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 12 }, provenance: 'pinned' },
-    });
-    const pinActivePr = vi.fn().mockRejectedValue(new Error('Pin failed'));
-    const resumeInference = vi.fn().mockImplementation(() => new Promise<void>(() => {}));
-    const handle = { ...makePrStatusHandle(mockPrStatus({ found: true, number: 12, url: 'https://github.com/scottopell/phoenix-ide/pull/12', display_state: 'open' }), selection), pinActivePr, resumeInference };
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ conv_mode_label: 'Direct' })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    fireEvent.click(screen.getByTestId('active-pr-selector-trigger'));
-    expect(screen.getByText('Auto follows the latest observed branch: task-123-pr-status · o/r.')).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId('active-pr-choice-12'));
-    expect(await screen.findByRole('alert')).toHaveTextContent('Pin failed');
-    fireEvent.click(screen.getByTestId('active-pr-resume-inference'));
-    expect(screen.getByRole('status')).toHaveTextContent('Saving active PR…');
-  });
-
-  it('defers desktop multi-PR selection to Work Actions only while its rail is available', () => {
-    const selection = makeSelection({
-      associated_prs: [
-        ...makeSelection().associated_prs,
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Follow-up', url: 'https://github.com/o/r/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'task-123-pr-status', head: 'follow-up', feedback_status: 'open' },
-      ],
-    });
-    const handle = makePrStatusHandle(mockPrStatus({ found: true, number: 12, display_state: 'open' }), selection);
-    const props = {
-      conversation: makeConversation(),
-      connectionState: 'connected' as const,
-      connectionAttempt: 0,
-      nextRetryIn: null,
-      contextWindowUsed: 0,
-      modelContextWindow: 200_000,
-      prStatusHandle: handle,
-    };
-    const { rerender } = render(
-      <MemoryRouter>
-        <StateBar {...props} convState={{ type: 'idle' }} />
-      </MemoryRouter>,
-    );
-
-    expect(screen.queryByTestId('active-pr-selector-trigger')).not.toBeInTheDocument();
-
-    rerender(
-      <MemoryRouter>
-        <StateBar
-          {...props}
-          convState={{
-            type: 'recoverable_continuation_failure',
-            message: 'Selected model is at capacity',
-            error_kind: 'server_overloaded',
-            operation_id: 'continuation-operation-1',
-            attempt: 1,
-          }}
-        />
-      </MemoryRouter>,
-    );
-    expect(screen.queryByTestId('active-pr-selector-trigger')).not.toBeInTheDocument();
-
-    rerender(
-      <MemoryRouter>
-        <StateBar {...props} convState={{ type: 'llm_requesting', attempt: 1 }} />
-      </MemoryRouter>,
-    );
-    expect(screen.getByTestId('active-pr-selector-trigger')).toBeInTheDocument();
-  });
-
-  it('keeps the selector when Work Actions is unavailable for an archived conversation', () => {
-    const selection = makeSelection({
-      associated_prs: [
-        ...makeSelection().associated_prs,
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Follow-up', url: 'https://github.com/o/r/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'task-123-pr-status', head: 'follow-up', feedback_status: 'open' },
-      ],
-    });
-    const handle = makePrStatusHandle(mockPrStatus({ found: true, number: 12, display_state: 'open' }), selection);
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation({ archived: true })}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          workActionsAvailable={false}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(screen.getByTestId('active-pr-selector-trigger')).toBeInTheDocument();
-  });
-
-  it('keeps the selector when an explicit active PR is missing from associated summaries', () => {
-    const selection = makeSelection({
-      associated_prs: [
-        ...makeSelection().associated_prs,
-        { repo_owner: 'o', repo_name: 'r', pr_number: 34, title: 'Follow-up', url: 'https://github.com/o/r/pull/34', state: 'OPEN', draft: false, display_state: 'open', base: 'task-123-pr-status', head: 'follow-up', feedback_status: 'open' },
-      ],
-      active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 99 }, provenance: 'pinned' },
-    });
-    const handle = makePrStatusHandle(mockPrStatus({ found: false }), selection);
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation()}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(handle.activePrSummary).toBeNull();
-    expect(screen.getByTestId('active-pr-selector-trigger')).toBeInTheDocument();
-  });
-
-  it('keeps the selector when a terminal active PR cannot be represented by the desktop rail', () => {
-    const openPr = makeSelection().associated_prs[0]!;
-    const terminalPr = { ...openPr, pr_number: 34, title: 'Merged PR', display_state: 'merged' as const, state: 'CLOSED', url: 'https://github.com/o/r/pull/34' };
-    const selection = makeSelection({
-      associated_prs: [openPr, terminalPr],
-      active_pr: { pr: { repo_owner: 'o', repo_name: 'r', pr_number: 34 }, provenance: 'pinned' },
-    });
-    const handle = makePrStatusHandle(mockPrStatus({ found: true, number: 34, display_state: 'merged' }), selection);
-    render(
-      <MemoryRouter>
-        <StateBar
-          conversation={makeConversation()}
-          convState={{ type: 'idle' }}
-          connectionState="connected"
-          connectionAttempt={0}
-          nextRetryIn={null}
-          contextWindowUsed={0}
-          modelContextWindow={200_000}
-          prStatusHandle={handle}
-        />
-      </MemoryRouter>,
-    );
-
-    expect(screen.getByTestId('active-pr-selector-trigger')).toBeInTheDocument();
-  });
-});
-
 describe('StateBar model picker enablement (task 02713)', () => {
   const models: ModelInfo[] = [
     { id: 'claude-sonnet-5-5', provider: 'anthropic', description: '', context_window: 1_000_000, recommended: true },
@@ -1316,15 +775,9 @@ describe('StateBar status line priorities', () => {
   });
   afterEach(() => { vi.mocked(Date.now).mockRestore(); });
 
-  it('puts state, context, next wake and PR identity on the desktop primary lines, model behind details', async () => {
-    renderStateBar({
-      ...working,
-      prStatus: mockPrStatus({
-        found: true, number: 12, title: 'Fix CI', url: 'https://github.com/o/r/pull/12',
-        state: 'OPEN', display_state: 'open', check_state: 'passing',
-        selection: makeSelection(),
-      }),
-    });
+  it('puts state, context, and next wake on the desktop primary lines, model behind details', async () => {
+    renderStateBar(working);
+    const left = document.querySelector<HTMLElement>('#state-bar-left')!;
     const right = document.querySelector<HTMLElement>('#state-bar-right')!;
     const wakeItem = await within(right).findByRole('button', { name: /next wake/ });
     const state = right.querySelector('#state-text')!;
@@ -1333,10 +786,6 @@ describe('StateBar status line priorities', () => {
     expect(state.querySelector('.state-text__elapsed')).toHaveTextContent(/^12s$/);
     expect(state.compareDocumentPosition(context) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(context.compareDocumentPosition(wakeItem) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-
-    const left = document.querySelector<HTMLElement>('#state-bar-left')!;
-    expect(within(left).getByRole('link', { name: /#12 checks ✓/ })).toBeVisible();
-    expect(left.querySelector('.active-pr-selector-trigger')).toBeVisible();
 
     expect(modelControl()).toBeNull();
     fireEvent.click(toggle());
@@ -2023,54 +1472,17 @@ describe('StateBar working-phase indicators', () => {
 });
 
 describe('StateBar desktop identity layout', () => {
-  it('shows human conversation and project identity with explicit branch labels and PR authority', async () => {
-    renderStateBar({
-      prStatus: mockPrStatus({
-        found: true,
-        number: 12,
-        title: 'Desktop identity redesign',
-        url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-        state: 'OPEN',
-        draft: false,
-        base: 'main',
-        head: 'task-123-pr-status',
-        display_state: 'open',
-        check_state: 'passing',
-      }),
-    });
-
+  it('shows human conversation and workspace identity without Git metadata', () => {
+    renderStateBar();
     expect(screen.getByText('Track PR status')).toBeInTheDocument();
     expect(screen.getByText('Work')).toBeInTheDocument();
-    expect(screen.queryByText('phoenix-ide')).not.toBeInTheDocument();
-    expect(screen.getByText('Task branch')).toBeInTheDocument();
-    expect(screen.getAllByText('Branch')).toHaveLength(1);
-    expect(screen.getByText('task-123-pr-status')).toBeInTheDocument();
-    expect(screen.getByText('from')).toBeInTheDocument();
-    expect(screen.getByText('main')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /#12 checks ✓/i })).toBeInTheDocument();
-    expect(screen.getAllByText('track-pr-status')).not.toHaveLength(0);
+    expect(screen.getByText('repo')).toBeInTheDocument();
+    expect(screen.queryByText('task-123-pr-status')).not.toBeInTheDocument();
+    expect(screen.queryByText('main')).not.toBeInTheDocument();
+    expect(document.querySelector('.statebar-pr-slot, .active-pr-selector, .pr-badge')).toBeNull();
+    expect(screen.queryByText('Branch')).not.toBeInTheDocument();
   });
 
-  it('normalizes mode and model casing for desktop branch conversations', () => {
-    renderStateBar({
-      conversation: makeConversation({
-        slug: 'feature-followup',
-        task_title: 'Tidy follow-up',
-        conv_mode_label: 'bRaNcH',
-        model: 'Claude-Sonnet-5',
-        branch_name: 'feature/existing-branch',
-        base_branch: 'develop',
-        cwd: '/Users/scott/projects/phoenix-ide',
-      }),
-    });
-
-    expect(screen.getAllByText('Branch')).toHaveLength(2);
-    expect(screen.getByText('Existing branch')).toBeInTheDocument();
-    fireEvent.click(screen.getByRole('button', { name: 'Details' }));
-    expect(screen.getByText('Claude-Sonnet-5')).toBeInTheDocument();
-    expect(screen.getByText('feature/existing-branch')).toBeInTheDocument();
-    expect(screen.getByText('develop')).toBeInTheDocument();
-  });
   it('prefers worktree_path for desktop project tooltip metadata', () => {
     renderStateBar({
       conversation: makeConversation({
@@ -2143,61 +1555,18 @@ describe('StateBar mobile layout', () => {
     expect(navigator.clipboard.writeText).toHaveBeenCalledWith('/repo/.phoenix/worktrees/worktree-1');
   });
 
-  it('renders work task, branch, PR, context, cwd copy, model, and file action without base branch', () => {
+  it('renders task, context, workspace, model, and file action on mobile without Git metadata', () => {
     const onOpenFiles = vi.fn();
-    renderStateBar({
-      onOpenFiles,
-      contextWindowUsed: 170_000,
-      modelContextWindow: 200_000,
-      prStatus: mockPrStatus({
-        found: true,
-        number: 12,
-        title: 'Mobile StateBar',
-        url: 'https://github.com/scottopell/phoenix-ide/pull/12',
-        state: 'OPEN',
-        draft: false,
-        base: 'main',
-        head: 'task-56004-redesign-mobile-state-bar',
-        display_state: 'open',
-        check_state: 'passing',
-      }),
-    });
-
-    fireEvent.click(screen.getByRole('button', { name: /browse project files/i }));
-    expect(onOpenFiles).toHaveBeenCalledTimes(1);
-    expect(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!).toHaveAttribute('aria-expanded', 'false');
-
+    renderStateBar({ onOpenFiles, contextWindowUsed: 170_000, modelContextWindow: 200_000 });
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-
-    expect(screen.getByText('Work')).toBeInTheDocument();
-    expect(screen.getByText(/Task branch/i)).toBeInTheDocument();
     expect(screen.getByText('Track PR status')).toBeInTheDocument();
-    expect(screen.getByText('task-123-pr-status')).toBeInTheDocument();
-    expect(screen.getByRole('link', { name: /#12 checks ✓/i })).toBeInTheDocument();
+    expect(screen.queryByText('task-123-pr-status')).not.toBeInTheDocument();
+    expect(screen.queryByText('main')).not.toBeInTheDocument();
+    expect(document.querySelector('.statebar-pr-slot, .active-pr-selector, .pr-badge')).toBeNull();
+    expect(screen.queryByText('Branch')).not.toBeInTheDocument();
     expect(screen.getByText('170k / 200k')).toBeInTheDocument();
     expect(screen.getByText('claude-sonnet-5-5')).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /copy full working directory/i })).toBeInTheDocument();
-    expect(screen.queryByText('main')).not.toBeInTheDocument();
-  });
-
-  it('renders branch mode branch identity without task title or base branch', () => {
-    renderStateBar({
-      conversation: makeConversation({
-        conv_mode_label: 'Branch',
-        task_title: null,
-        branch_name: 'feature/existing-branch',
-        base_branch: 'develop',
-        cwd: '/repo/product',
-      }),
-    });
-
-    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-
-    expect(screen.getByTitle(/Branch mode/i)).toHaveTextContent('Branch');
-    expect(screen.getByText(/Existing branch/i)).toBeInTheDocument();
-    expect(screen.getByText('feature/existing-branch')).toBeInTheDocument();
-    expect(screen.queryByText('Track PR status')).not.toBeInTheDocument();
-    expect(screen.queryByText('develop')).not.toBeInTheDocument();
   });
 
   it('reproduces unapproved Product without the former false Full access label', () => {
@@ -2237,7 +1606,7 @@ describe('StateBar mobile layout', () => {
     fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
     expect(screen.getByText('Design · approval-scoped')).toBeVisible();
     rerender(<StateBar {...props} conversation={makeConversation({ conv_mode_label: 'Work', runtime_role: 'user' })} />);
-    expect(screen.getByTitle('Work mode: task branch')).toHaveTextContent('Work');
+    expect(screen.getByTitle('Work mode: managed workspace')).toHaveTextContent('Work');
     expect(screen.queryByText('Design · approval-scoped')).not.toBeInTheDocument();
     rerender(<StateBar {...props} conversation={makeConversation({ conv_mode_label: 'Explore', runtime_role: 'user', task_title: 'Approved objective', work_scope_id: 'scope-with-approved-authority' })} />);
     expect(screen.getByText('Approval-scoped access')).toBeVisible();
@@ -2282,54 +1651,6 @@ describe('StateBar mobile layout', () => {
     });
 
     expect(container.querySelector('.statebar-line2')).toBeNull();
-  });
-
-  it('keeps active-PR selection in StateBar when the terminal active PR cannot be represented by the rail', () => {
-    const selection = makeSelection({
-      active_pr: {
-        pr: { repo_owner: 'o', repo_name: 'r', pr_number: 12 },
-        provenance: 'pinned',
-      },
-      associated_prs: [
-        {
-          ...makeSelection().associated_prs[0]!,
-          state: 'MERGED',
-          display_state: 'merged',
-        },
-        {
-          ...makeSelection().associated_prs[0]!,
-          pr_number: 13,
-          title: 'Still open',
-          url: 'https://github.com/o/r/pull/13',
-          head: 'task-124',
-        },
-      ],
-    });
-    renderStateBar({
-      prStatus: mockPrStatus({ found: true, number: 12, display_state: 'merged', selection }),
-    });
-
-    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-    expect(screen.getByTestId('active-pr-selector-trigger')).toBeInTheDocument();
-  });
-
-  it('keeps active-PR selection in StateBar while the mobile PR rail is hidden', () => {
-    const selection = makeSelection();
-    delete selection.active_pr;
-    selection.associated_prs.push({
-      ...selection.associated_prs[0]!,
-      pr_number: 13,
-      title: 'Second open PR',
-      url: 'https://github.com/o/r/pull/13',
-      head: 'task-124',
-    });
-    renderStateBar({
-      convState: { type: 'awaiting_llm' },
-      prStatus: mockPrStatus({ found: false, selection }),
-    });
-
-    fireEvent.click(screen.getAllByRole('button', { name: /expand status bar/i }).at(-1)!);
-    expect(screen.getByTestId('active-pr-selector-trigger')).toBeInTheDocument();
   });
 
   it('keeps model picker enablement and file button keyboard behavior on mobile', () => {

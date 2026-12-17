@@ -362,14 +362,12 @@ struct FixtureListRow: Identifiable {
     var id: String
     var conversation: Conversation
     var readState: ProductConversationReadState = .read
-    var cachedPr: ProductConversationPr?
 
     static let all: [FixtureListRow] = {
         func row(
             _ id: String, _ title: String, mode: String?, state: String? = nil,
             requiresAction: Bool = false,
-            readState: ProductConversationReadState = .read,
-            pr: ProductConversationPr? = nil
+            readState: ProductConversationReadState = .read
         ) -> FixtureListRow {
             FixtureListRow(
                 id: id,
@@ -381,12 +379,8 @@ struct FixtureListRow: Identifiable {
                     product_close_action: nil, project_name: nil, conv_mode_label: nil,
                     presentation_mode: mode, requires_action: requiresAction,
                     transcript_generation: nil, runtime_role: nil),
-                readState: readState,
-                cachedPr: pr)
+                readState: readState)
         }
-        let pr = ProductConversationPr(
-            number: 12345, title: "Fixture", url: "https://example.invalid/pr",
-            display_state: .merged, base: "main", head: "fixture", feedback_status: .open)
         return [
             row("working", "Refactor the scheduler", mode: "working"),
             row("needs-you", "Approve the migration plan", mode: "needs_action", requiresAction: true),
@@ -396,8 +390,8 @@ struct FixtureListRow: Identifiable {
             row("unknown", "A state from a newer server", mode: "hibernating"),
             row("exhausted", "Context full, not continued", mode: "needs_action", state: "context_exhausted"),
             row("exhausted-done", "Context full, continued", mode: "done", state: "context_exhausted"),
-            row("unread", "Unread with a merged pull request", mode: "idle",
-                readState: .unread(.newActivity), pr: pr),
+            row("unread", "Unread conversation", mode: "idle",
+                readState: .unread(.newActivity)),
         ]
     }()
 }
@@ -418,8 +412,7 @@ struct FixtureListScreen: View {
         ForEach(FixtureListRow.all) { row in
             ConversationRow(
                 conversation: row.conversation,
-                readState: row.readState,
-                cachedPr: row.cachedPr)
+                readState: row.readState)
                 .accessibilityIdentifier("\(prefix).\(row.id)")
         }
     }

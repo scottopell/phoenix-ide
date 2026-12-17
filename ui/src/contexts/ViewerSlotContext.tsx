@@ -16,8 +16,6 @@ import { clearLastViewer, getLastViewer, setLastViewer } from '../storage/lastVi
  * coordinating effects in ConversationPage with one type.
  *
  *   ?viewer=prose&file=<abs>&root=<abs>   → prose
- *   ?viewer=diff&presentation=<mode>      → diff   (payload fetched on mount,
- *                                                    keyed by conversation id)
  *   ?viewer=browser                       → browser
  *   (no ?viewer=)                          → none
  *
@@ -28,7 +26,6 @@ import { clearLastViewer, getLastViewer, setLastViewer } from '../storage/lastVi
  */
 
 export type ViewerPresentation = 'fullscreen' | 'pane';
-export type DiffPresentation = ViewerPresentation;
 
 export interface ProseFile {
   path: string;
@@ -36,12 +33,10 @@ export interface ProseFile {
   focus?: ViewerFocus | undefined;
 }
 
-export type DiffTarget = 'workspace' | 'active_pr';
 
 export type ViewerSlot =
   | { kind: 'none' }
   | { kind: 'prose'; presentation: ViewerPresentation; file: ProseFile; patchContext: PatchContext | null }
-  | { kind: 'diff'; presentation: DiffPresentation; target: DiffTarget }
   | { kind: 'browser' }
   | { kind: 'inspect'; handleId: string }
   | { kind: 'message'; presentation: ViewerPresentation; sequenceId: number; messageId?: string | undefined; occurrenceToken?: string | undefined };
@@ -51,8 +46,6 @@ export type ViewerSlot =
  *  re-render when the open viewer or the session flag changes. */
 export interface ViewerSlotCommands {
   openProse: (path: string, rootDir: string, options?: OpenFileOptions) => void;
-  openDiff: (presentation: DiffPresentation, target?: DiffTarget) => void;
-  openDiffFullscreen: (target?: DiffTarget) => void;
   openBrowser: () => void;
   /** Open the process inspector on a single bash handle by opaque id. */
   openInspect: (handleId: string) => void;
@@ -72,7 +65,7 @@ export interface ViewerSlotValue extends ViewerSlotCommands {
 
 // Three contexts, not one, so a consumer subscribes only to the slice it reads:
 // commands (stable), the slot union, and the browser-session flag are
-// independent. A button that only calls `openDiffFullscreen` no longer
+// independent. A button that only calls `openProse` no longer
 // re-renders when the open viewer or the session flag changes.
 const ViewerSlotCommandsContext = createContext<ViewerSlotCommands | null>(null);
 const ViewerSlotDataContext = createContext<ViewerSlot | null>(null);
@@ -88,8 +81,8 @@ interface ViewerUrlReplacement {
 }
 
 const VIEWER_PARAM = 'viewer';
-const DIFF_PRESENTATION_PARAM = 'presentation';
-const DIFF_TARGET_PARAM = 'target';
+const PRESENTATION_PARAM = 'presentation';
+const REMOVED_DIFF_TARGET_PARAM = 'target';
 const FILE_PARAM = 'file';
 const ROOT_PARAM = 'root';
 const LINE_PARAM = 'line';
@@ -102,8 +95,8 @@ const MESSAGE_PARAM = 'message';
  *  kind can never linger and produce a malformed cross-kind URL. */
 const SLOT_PARAMS = [
   VIEWER_PARAM,
-  DIFF_PRESENTATION_PARAM,
-  DIFF_TARGET_PARAM,
+  PRESENTATION_PARAM,
+  REMOVED_DIFF_TARGET_PARAM,
   FILE_PARAM,
   ROOT_PARAM,
   LINE_PARAM,
@@ -135,9 +128,8 @@ function deriveSlot(
   patchContext: PatchContext | null,
 ): DerivedSlot {
   const viewer = searchParams.get(VIEWER_PARAM);
-  const presentationParam = searchParams.get(DIFF_PRESENTATION_PARAM);
+  const presentationParam = searchParams.get(PRESENTATION_PARAM);
   const presentation: ViewerPresentation = presentationParam === 'fullscreen' ? 'fullscreen' : 'pane';
-  const target = searchParams.get(DIFF_TARGET_PARAM);
   const file = searchParams.get(FILE_PARAM);
   const root = searchParams.get(ROOT_PARAM);
 
@@ -160,15 +152,6 @@ function deriveSlot(
         slot: { kind: 'prose', presentation, file: { path: file, rootDir: root, focus }, patchContext },
         malformed: false,
       };
-    }
-    case 'diff': {
-      if (presentationParam !== 'fullscreen' && presentationParam !== 'pane') {
-        return { slot: { kind: 'none' }, malformed: true };
-      }
-      if (target !== null && target !== 'workspace' && target !== 'active_pr') {
-        return { slot: { kind: 'none' }, malformed: true };
-      }
-      return { slot: { kind: 'diff', presentation, target: target ?? 'workspace' }, malformed: false };
     }
     case 'browser':
       return { slot: { kind: 'browser' }, malformed: false };
@@ -294,7 +277,7 @@ export function ViewerSlotProvider({
       writeUrl((next) => {
         clearSlotParams(next);
         next.set(VIEWER_PARAM, 'prose');
-        next.set(DIFF_PRESENTATION_PARAM, 'pane');
+        next.set(PRESENTATION_PARAM, 'pane');
         next.set(FILE_PARAM, path);
         next.set(ROOT_PARAM, rootDir);
         const lineNumber = options?.kind === 'line' ? validFocusLine(options.lineNumber) : undefined;
@@ -311,18 +294,6 @@ export function ViewerSlotProvider({
     },
     [setPatchContext, writeUrl],
   );
-
-  const openDiff = useCallback((presentation: DiffPresentation, target: DiffTarget = 'workspace') => {
-    setPatchContext(null);
-    writeUrl((next) => {
-      clearSlotParams(next);
-      next.set(VIEWER_PARAM, 'diff');
-      next.set(DIFF_PRESENTATION_PARAM, presentation);
-      next.set(DIFF_TARGET_PARAM, target);
-    });
-  }, [setPatchContext, writeUrl]);
-
-  const openDiffFullscreen = useCallback((target: DiffTarget = 'workspace') => openDiff('fullscreen', target), [openDiff]);
 
   const openBrowser = useCallback(() => {
     setPatchContext(null);
@@ -348,7 +319,7 @@ export function ViewerSlotProvider({
     writeUrl((next) => {
       clearSlotParams(next);
       next.set(VIEWER_PARAM, 'message');
-      next.set(DIFF_PRESENTATION_PARAM, presentation);
+      next.set(PRESENTATION_PARAM, presentation);
       next.set(MESSAGE_PARAM, String(validSequenceId));
       if (messageId) next.set('message_id', messageId);
       if (occurrenceToken) next.set('occurrence', occurrenceToken);
@@ -357,7 +328,7 @@ export function ViewerSlotProvider({
 
   const setPresentation = useCallback((nextPresentation: ViewerPresentation) => {
     if (slot.kind !== 'prose' && slot.kind !== 'message') return;
-    writeUrl((next) => next.set(DIFF_PRESENTATION_PARAM, nextPresentation));
+    writeUrl((next) => next.set(PRESENTATION_PARAM, nextPresentation));
   }, [slot.kind, writeUrl]);
 
   // Clear the URL to the empty slot. `clearStorage` distinguishes closes that
@@ -422,8 +393,8 @@ export function ViewerSlotProvider({
       searchParams.has(VIEWER_PARAM)
       || searchParams.has(FILE_PARAM)
       || searchParams.has(ROOT_PARAM)
-      || searchParams.has(DIFF_PRESENTATION_PARAM)
-      || searchParams.has(DIFF_TARGET_PARAM)
+      || searchParams.has(PRESENTATION_PARAM)
+      || searchParams.has(REMOVED_DIFF_TARGET_PARAM)
       || searchParams.has(MESSAGE_PARAM)
       || searchParams.has('review')
     ) {
@@ -472,7 +443,7 @@ export function ViewerSlotProvider({
   }, [scopeKey, slot.kind]);
 
   // REQ-VS-008 / REQ-VS-009: browser-session edges. Rising edge auto-opens the
-  // browser viewer only when the slot is empty (never steals prose/diff);
+  // browser viewer only when the slot is empty (never steals another viewer);
   // falling edge auto-closes only when the browser viewer is showing and
   // invalidates its ephemeral snapshot so a dead viewer cannot be restored.
   //
@@ -542,8 +513,8 @@ export function ViewerSlotProvider({
   ]);
 
   const commands = useMemo<ViewerSlotCommands>(
-    () => ({ openProse, openDiff, openDiffFullscreen, openBrowser, openInspect, openMessage, setPresentation, close }),
-    [openProse, openDiff, openDiffFullscreen, openBrowser, openInspect, openMessage, setPresentation, close],
+    () => ({ openProse, openBrowser, openInspect, openMessage, setPresentation, close }),
+    [openProse, openBrowser, openInspect, openMessage, setPresentation, close],
   );
 
   return (

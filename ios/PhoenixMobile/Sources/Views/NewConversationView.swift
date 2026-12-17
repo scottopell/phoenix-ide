@@ -48,21 +48,8 @@ struct NewConversationView: View {
     enum CwdStatus: Equatable {
         case unknown
         case checking
-        case valid(isGit: Bool)
+        case valid
         case invalid(String)
-
-        /// What the server will do with a chat there. A forecast: it decides when it
-        /// creates the chat.
-        var forecast: String? {
-            switch self {
-            case .valid(isGit: true):
-                "Plan first, own worktree. Starts from the default branch on origin (or local main), without changes that are not pushed there."
-            case .valid(isGit: false):
-                "Direct in this folder. The agent can change files here at once."
-            case .unknown, .checking, .invalid:
-                nil
-            }
-        }
     }
 
     /// The directories to offer, in the server's order: each once, without blanks or the
@@ -95,12 +82,6 @@ struct NewConversationView: View {
                             .font(.body.monospaced())
                             .disabled(isPending)
                             .accessibilityIdentifier("newConversation.cwd")
-                    }
-                    if let forecast = cwdStatus.forecast {
-                        Text(forecast)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .accessibilityIdentifier("newConversation.forecast")
                     }
                     if case .invalid(let reason) = cwdStatus {
                         Text(reason)
@@ -291,9 +272,8 @@ struct NewConversationView: View {
             Image(systemName: "questionmark.circle").foregroundStyle(.secondary)
         case .checking:
             ProgressView().controlSize(.small)
-        case .valid(let isGit):
-            Image(systemName: isGit ? "checkmark.seal.fill" : "checkmark.circle.fill")
-                .foregroundStyle(.green)
+        case .valid:
+            Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
         case .invalid:
             Image(systemName: "xmark.circle.fill").foregroundStyle(.red)
         }
@@ -315,7 +295,7 @@ struct NewConversationView: View {
                 let result = try await api.validateCwd(path: trimmed)
                 guard !Task.isCancelled else { return }
                 cwdStatus = result.valid
-                    ? .valid(isGit: result.is_git ?? false)
+                    ? .valid
                     : .invalid(result.error ?? "Not a usable directory")
             } catch {
                 guard !Task.isCancelled else { return }

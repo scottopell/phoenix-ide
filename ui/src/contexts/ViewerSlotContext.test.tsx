@@ -201,18 +201,13 @@ describe('ViewerSlot — reader navigation identity', () => {
 });
 
 describe('ViewerSlot — open/close transitions', () => {
-  it('opens prose, diff, and browser, and closes back to none', () => {
+  it('opens prose and browser, and closes back to none', () => {
     const h = renderSlot();
     expect(h.get().slot.kind).toBe('none');
 
     act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
     expect(h.get().slot.kind).toBe('prose');
     expect(h.search()).toContain('viewer=prose');
-
-    act(() => { h.get().openDiff('pane'); });
-    expect(h.get().slot).toEqual({ kind: 'diff', presentation: 'pane', target: 'workspace' });
-    expect(h.search()).toContain('viewer=diff');
-    expect(h.search()).toContain('presentation=pane');
 
     act(() => { h.get().openBrowser(); });
     expect(h.get().slot.kind).toBe('browser');
@@ -290,22 +285,21 @@ describe('ViewerSlot — inspect kind (REQ-PINSP-007)', () => {
 });
 
 describe('ViewerSlot — structural single-slot mutex', () => {
-  it('opening diff while prose is open removes the file/root params', () => {
+  it('opening browser while prose is open removes the file/root params', () => {
     const h = renderSlot();
     act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
     expect(h.search()).toContain('file=');
 
-    act(() => { h.get().openDiffFullscreen(); });
-    expect(h.get().slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'workspace' });
-    expect(h.search()).toContain('viewer=diff');
-    expect(h.search()).toContain('presentation=fullscreen');
+    act(() => { h.get().openBrowser(); });
+    expect(h.get().slot).toEqual({ kind: 'browser' });
+    expect(h.search()).toContain('viewer=browser');
     expect(h.search()).not.toContain('file=');
     expect(h.search()).not.toContain('root=');
   });
 
-  it('opening prose while diff is open sets the file/root params', () => {
+  it('opening prose while browser is open sets the file/root params', () => {
     const h = renderSlot();
-    act(() => { h.get().openDiff('pane'); });
+    act(() => { h.get().openBrowser(); });
     act(() => { h.get().openProse('/repo/b.ts', '/repo'); });
     expect(h.get().slot.kind).toBe('prose');
     expect(h.search()).toContain('viewer=prose');
@@ -344,37 +338,18 @@ describe('ViewerSlot — malformed URL normalization (REQ-VS-012)', () => {
     expect(h.search()).not.toContain('viewer=');
   });
 
-  it('parses fullscreen diff URLs and normalizes missing diff presentation to none', async () => {
-    const fullscreen = renderSlot('/c/conv-A?viewer=diff&presentation=fullscreen');
-    expect(fullscreen.get().slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'workspace' });
-
-    const malformed = renderSlot('/c/conv-A?viewer=diff');
-    expect(malformed.get().slot.kind).toBe('none');
-    await waitFor(() => {
-      expect(malformed.search()).not.toContain('viewer=');
-      expect(malformed.search()).not.toContain('presentation=');
-    });
-  });
-
-  it('parses active PR diff URLs and writes diff target explicitly', () => {
-    const activePr = renderSlot('/c/conv-A?viewer=diff&presentation=fullscreen&target=active_pr');
-    expect(activePr.get().slot).toEqual({ kind: 'diff', presentation: 'fullscreen', target: 'active_pr' });
-
-    const h = renderSlot();
-    act(() => { h.get().openDiffFullscreen('active_pr'); });
-    expect(h.search()).toContain('target=active_pr');
+  it.each(['workspace', 'active_pr'])('clears legacy %s diff links without touching unrelated URL state', (target) => {
+    const h = renderSlot(`/c/conv-A?viewer=diff&presentation=fullscreen&target=${target}&source_transcript=row-1`);
+    expect(h.get().slot.kind).toBe('none');
+    expect(h.search()).toBe('?source_transcript=row-1');
   });
 
   it('writes canonical pane presentation for prose and clears it for browser', () => {
     const h = renderSlot();
-    act(() => { h.get().openDiffFullscreen(); });
-    expect(h.search()).toContain('presentation=fullscreen');
-
     act(() => { h.get().openProse('/repo/a.ts', '/repo'); });
     expect(h.search()).toContain('viewer=prose');
     expect(h.search()).toContain('presentation=pane');
 
-    act(() => { h.get().openDiffFullscreen(); });
     act(() => { h.get().openBrowser(); });
     expect(h.search()).toContain('viewer=browser');
     expect(h.search()).not.toContain('presentation=');
