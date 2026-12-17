@@ -391,6 +391,13 @@ async fn require_named_direct_input_tx(
     }
 }
 
+pub struct SettledDirectTurnCancellation {
+    pub transcript_id: String,
+    pub turn_id: TurnAuthorityId,
+    pub settled_generation: u64,
+    pub source: Option<phoenix_workflow::CancellationSource>,
+}
+
 impl WorkflowRepository {
     pub async fn accept_authoritative_turn(
         &self,
@@ -654,6 +661,38 @@ impl WorkflowRepository {
         .fetch_one(&self.pool)
         .await?
             != 0)
+    }
+
+    pub async fn last_direct_turn_cancellation(
+        &self,
+        transcript_id: &str,
+    ) -> DbResult<Option<SettledDirectTurnCancellation>> {
+        let row = sqlx::query_as::<_, (String, i64, i64, Option<String>)>(
+            "SELECT t.conversation_id, t.turn_id, t.generation, t.cancellation_source
+             FROM conversations requested
+             JOIN conversations member ON member.product_conversation_id = requested.product_conversation_id
+             JOIN durable_turns t ON t.conversation_id = member.id
+             WHERE requested.id = ?1 AND t.terminal_kind = 'Cancelled'
+             ORDER BY t.turn_id DESC LIMIT 1",
+        )
+        .bind(transcript_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        row.map(|(transcript_id, turn_id, generation, source)| {
+            Ok(SettledDirectTurnCancellation {
+                transcript_id,
+                turn_id: TurnAuthorityId(to_u64(turn_id, "turn_id")?),
+                settled_generation: to_u64(generation, "generation")?,
+                source: source
+                    .map(|code| {
+                        phoenix_workflow::CancellationSource::from_code(&code).ok_or_else(|| {
+                            DbError::Serialization(format!("invalid cancellation source: {code}"))
+                        })
+                    })
+                    .transpose()?,
+            })
+        })
+        .transpose()
     }
 
     pub async fn load_owning_authoritative_turn(

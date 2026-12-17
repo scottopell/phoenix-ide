@@ -25,6 +25,7 @@ vi.mock('../api', async () => {
     api: {
       ...actual.api,
       getConversation: vi.fn(),
+      getLastDirectTurnCancellation: vi.fn<typeof actual.api.getLastDirectTurnCancellation>(async () => null),
       getConversationBySlug: vi.fn(),
       getConversationRoute: vi.fn(),
       getConversationRouteBySlug: vi.fn(),
@@ -485,6 +486,24 @@ describe('live work-scope load admission in DesktopLayout', () => {
     act(() => { archived.store.dispatch(slug, { type: 'sse_work_scope_update', sequenceId: 1, inventory: inventory(scopeKey) }); });
     await screen.findByText('keep this history visible');
     expect(loadRequests(fetchMock)).toHaveLength(0);
+  });
+});
+
+describe('ConversationPage cancellation history', () => {
+  it.each([true, false])('loads only on the owner view with controls enabled: %s', async (enabled) => {
+    if (enabled) {
+      vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({
+        transcript_id: conversationId, turn_id: '87', settled_generation: '2', kind: 'explicit_stop',
+      });
+    }
+    renderPage(makeConversation(), slug, '', '/c', false, [historyMessage], enabled);
+    await screen.findByText('keep this history visible');
+    if (enabled) {
+      expect(await screen.findByText(/turn 87: Stopped by an explicit Stop/)).toBeInTheDocument();
+    } else {
+      expect(api.getLastDirectTurnCancellation).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
+    }
   });
 });
 

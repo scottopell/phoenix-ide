@@ -17592,6 +17592,75 @@ pub(crate) mod tests {
         .is_err());
     }
 
+    #[tokio::test]
+    async fn cancellation_sources_upgrade_a_populated_application_database() {
+        use phoenix_workflow::CancellationSource;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("cancellation-upgrade.db");
+        let path = path.to_str().unwrap();
+        let db = crate::Database::open_prefix_for_test(path, 208)
+            .await
+            .unwrap();
+        db.create_conversation("legacy", "legacy", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        sqlx::raw_sql(
+            "INSERT INTO workflows (workflow_id,profile_kind,profile_version,
+                 runtime_acceptance_enabled,external_acceptance_enabled,version,generation,
+                 status,snapshot_codec_family,snapshot_codec_version,snapshot_payload,created_at,updated_at)
+             VALUES (1,'direct_turn',1,0,1,1,0,'Active','direct_turn.snapshot',1,X'01',1,1),
+                    (2,'direct_turn',1,0,1,1,0,'Active','direct_turn.snapshot',1,X'01',1,1);
+             INSERT INTO durable_turns (turn_id,workflow_id,conversation_id,client_turn_key,
+                 prepared_fingerprint,prepared_payload,disposition,generation,terminal_kind,owns_conversation,origin_kind)
+             VALUES (1,1,'legacy','legacy-cancelled','saved',X'01','Runtime',1,'Cancelled',0,'user_api'),
+                    (2,2,'legacy','legacy-completed','saved',X'01','Runtime',1,'Completed',0,'user_api');",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(run_through_for_test(db.pool(), 209).await.unwrap(), 1);
+        drop(db);
+        let db = crate::Database::open(path).await.unwrap();
+        assert_eq!(run_through_for_test(db.pool(), 209).await.unwrap(), 0);
+        let repo = db.workflow_repository();
+        let legacy = repo
+            .last_direct_turn_cancellation("legacy")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(legacy.turn_id.0, 1);
+        assert_eq!(legacy.source, None);
+        let write = "UPDATE durable_turns SET cancellation_source = ?1 WHERE turn_id = ?2";
+        assert!(sqlx::query(write)
+            .bind("unsupported")
+            .bind(1_i64)
+            .execute(db.pool())
+            .await
+            .is_err());
+        let source = CancellationSource::OwnerAuthenticatedStop;
+        assert!(sqlx::query(write)
+            .bind(source.code())
+            .bind(2_i64)
+            .execute(db.pool())
+            .await
+            .is_err());
+        sqlx::query(write)
+            .bind(source.code())
+            .bind(1_i64)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            repo.last_direct_turn_cancellation("legacy")
+                .await
+                .unwrap()
+                .unwrap()
+                .source,
+            Some(source)
+        );
+    }
+
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
         (209, "direct_turn_cancellation_sources"),
         (208, "ember_topic_shadow_recap"),

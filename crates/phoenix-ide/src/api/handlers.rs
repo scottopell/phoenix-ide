@@ -256,6 +256,10 @@ pub(crate) fn create_router_with_inventory(
         .route("/api/conversations/{id}/slug", get(get_conversation_slug))
         .route("/api/conversations/{id}/route", get(get_conversation_route))
         .route(
+            "/api/conversations/{id}/last-direct-turn-cancellation",
+            get(get_last_direct_turn_cancellation),
+        )
+        .route(
             "/api/conversations/{id}/messages/latest",
             get(get_conversation_messages_latest),
         )
@@ -4003,6 +4007,56 @@ const MAX_EXACT_MESSAGE_RANGE_SPAN: i64 = 10_000;
 const DEFAULT_MESSAGE_HISTORY_LIMIT: i64 = 50;
 const MAX_MESSAGE_HISTORY_LIMIT: i64 = 500;
 const MAX_RENDER_UNIT_ALIGNED_RESPONSE_MESSAGES: usize = 2_048;
+
+#[derive(Serialize)]
+#[serde(rename_all = "snake_case")]
+enum DirectTurnCancellationKind {
+    ExplicitStop,
+    RuntimeInterruption,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct DirectTurnCancellationReceipt {
+    transcript_id: String,
+    turn_id: String,
+    settled_generation: String,
+    kind: DirectTurnCancellationKind,
+}
+
+async fn get_last_direct_turn_cancellation(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::Extension(_owner): axum::Extension<super::auth::OwnerAuthenticated>,
+) -> Result<impl IntoResponse, AppError> {
+    use phoenix_workflow::CancellationSource;
+
+    require_configured_owner_for_transcript(&state, &id).await?;
+    let receipt = state
+        .db
+        .workflow_repository()
+        .last_direct_turn_cancellation(&id)
+        .await?
+        .map(|settled| DirectTurnCancellationReceipt {
+            transcript_id: settled.transcript_id,
+            turn_id: settled.turn_id.0.to_string(),
+            settled_generation: settled.settled_generation.to_string(),
+            kind: match settled.source {
+                Some(
+                    CancellationSource::OwnerAuthenticatedStop
+                    | CancellationSource::OwnerChannelStop,
+                ) => DirectTurnCancellationKind::ExplicitStop,
+                Some(CancellationSource::RuntimeToolCycleCap) => {
+                    DirectTurnCancellationKind::RuntimeInterruption
+                }
+                None => DirectTurnCancellationKind::Unknown,
+            },
+        });
+    Ok((
+        [(axum::http::header::CACHE_CONTROL, "no-store")],
+        Json(receipt),
+    ))
+}
 
 async fn get_conversation(
     State(state): State<AppState>,
@@ -14226,6 +14280,249 @@ pub(crate) mod hard_delete_cascade_tests {
             assert!(matches!(settled.lifecycle, TurnLifecycle::Terminal {
                 terminal: TurnTerminal::CancelledWithSource { source: actual }, ..
             } if actual == source));
+        }
+    }
+
+    struct PendingStopTestLlm(tokio::sync::Notify);
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::LlmService for PendingStopTestLlm {
+        async fn complete(
+            &self,
+            _request: &phoenix_llm::LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            self.0.notify_one();
+            std::future::pending().await
+        }
+
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn model_id(&self) -> &str {
+            "claude-sonnet-5-5"
+        }
+    }
+
+    async fn stop_receipt_request(
+        app: &Router,
+        id: &str,
+        authenticated: bool,
+    ) -> (StatusCode, serde_json::Value) {
+        use tower::ServiceExt as _;
+
+        let mut request = axum::http::Request::builder().uri(format!(
+            "/api/conversations/{id}/last-direct-turn-cancellation"
+        ));
+        if authenticated {
+            request = request.header("authorization", "Bearer test-password");
+        }
+        let response = app
+            .clone()
+            .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let status = response.status();
+        if status == StatusCode::OK {
+            assert_eq!(
+                response.headers()[axum::http::header::CACHE_CONTROL],
+                "no-store"
+            );
+        }
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        (status, serde_json::from_slice(&body).unwrap())
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // The assertions follow the same admitted occurrence end to end.
+    async fn materialized_cancellation_receipt_follows_exact_settlement() {
+        use phoenix_workflow::{CancellationSource, ConversationAuthority, Materialization};
+        use tower::ServiceExt as _;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("stopped.db");
+        let path = path.to_str().unwrap();
+        let db = Database::open_migrated_for_test(path).await.unwrap();
+        let llm = Arc::new(PendingStopTestLlm(tokio::sync::Notify::new()));
+        let mut state = make_test_state_with_db_and_llm(db.clone(), llm.clone());
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse("test-password".into())
+                .unwrap(),
+        );
+        state.runtime.start_sub_agent_handler().await;
+        let app = create_router(state.clone());
+        let repo = db.workflow_repository();
+        let timeout = std::time::Duration::from_secs(60);
+
+        for (id, cause, expected_kind) in [
+            ("explicit", None, "explicit_stop"),
+            (
+                "cap",
+                Some(CancelCause::RuntimeToolCycleCap),
+                "runtime_interruption",
+            ),
+            ("timeout", Some(CancelCause::Timeout), "unknown"),
+        ] {
+            let conv = db
+                .create_conversation(id, id, "/tmp", true, None, None)
+                .await
+                .unwrap();
+            db.watch_product_conversation(&conv.product_conversation_id)
+                .await
+                .unwrap();
+            let mut updates = state.runtime.subscribe(id).await.unwrap();
+            let mut live_state = state.runtime.subscribe_state(id).await.unwrap();
+            let reply = send_chat(
+                State(state.clone()),
+                Path(id.into()),
+                Json(ChatRequest {
+                    text: "hold the request open".into(),
+                    expansion_policy: ChatExpansionPolicy::ExpandReferences,
+                    message_id: uuid::Uuid::new_v4().to_string(),
+                    images: vec![],
+                    files: vec![],
+                    user_agent: None,
+                }),
+            )
+            .await
+            .unwrap();
+            assert!(reply.0.queued);
+            phoenix_time::timer::timeout(timeout, llm.0.notified())
+                .await
+                .expect("provider must be reached before Stop");
+            let turn = repo
+                .load_active_runtime_turn(&ConversationAuthority(id.into()))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(!matches!(
+                turn.materialization,
+                Materialization::Unmaterialized
+            ));
+            assert_eq!(
+                stop_receipt_request(&app, id, true).await,
+                (StatusCode::OK, serde_json::Value::Null)
+            );
+
+            let stop = |authenticated| {
+                let mut request =
+                    axum::http::Request::post(format!("/api/conversations/{id}/cancel"));
+                if authenticated {
+                    request = request.header("authorization", "Bearer test-password");
+                }
+                app.clone()
+                    .oneshot(request.body(axum::body::Body::empty()).unwrap())
+            };
+            if let Some(cause) = cause {
+                state
+                    .runtime
+                    .send_event(
+                        id,
+                        Event::UserCancel {
+                            reason: None,
+                            cause,
+                        },
+                    )
+                    .await
+                    .unwrap();
+            } else {
+                assert_eq!(
+                    stop(false).await.unwrap().status(),
+                    StatusCode::UNAUTHORIZED
+                );
+                assert!(stop_receipt_request(&app, id, true).await.1.is_null());
+                assert_eq!(stop(true).await.unwrap().status(), StatusCode::OK);
+            }
+            phoenix_time::timer::timeout(timeout, async {
+                loop {
+                    if matches!(updates.recv().await.unwrap(), SseEvent::AgentDone { .. }) {
+                        break;
+                    }
+                }
+            })
+            .await
+            .expect("the settled cancellation must publish AgentDone");
+
+            let (status, receipt) = stop_receipt_request(&app, id, true).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(
+                receipt,
+                serde_json::json!({
+                    "kind": expected_kind,
+                    "transcript_id": id,
+                    "turn_id": turn.id.0.to_string(),
+                    "settled_generation": (turn.generation + 1).to_string(),
+                })
+            );
+            assert_eq!(
+                stop_receipt_request(&app, id, false).await.0,
+                StatusCode::UNAUTHORIZED
+            );
+
+            if cause.is_none() {
+                phoenix_time::timer::timeout(
+                    timeout,
+                    live_state.wait_for(|state| matches!(state, ConvState::Idle)),
+                )
+                .await
+                .unwrap()
+                .unwrap();
+                let late = stop(true).await.unwrap();
+                assert_eq!(late.status(), StatusCode::OK);
+                let body = axum::body::to_bytes(late.into_body(), usize::MAX)
+                    .await
+                    .unwrap();
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&body).unwrap()["no_op"],
+                    true
+                );
+                let events = db.pending_coordinator_watch_events(10).await.unwrap();
+                let [event] = events.as_slice() else {
+                    panic!("expected one terminal watch event")
+                };
+                assert_eq!(event.source_occurrence_id, turn.id.0.to_string());
+                assert_eq!(event.source_transcript_id, id);
+                assert_eq!(
+                    u64::try_from(event.source_generation).unwrap(),
+                    turn.generation
+                );
+                let sql = format!("SELECT cancellation_source FROM coordinator_watch_events WHERE event_id = '{}'", event.event_id);
+                let result = db.coordinator_query(&sql).await.unwrap();
+                assert_eq!(
+                    serde_json::to_value(result.rows).unwrap(),
+                    serde_json::json!([[{
+                        "type": "text", "value": CancellationSource::OwnerAuthenticatedStop.code(),
+                    }]])
+                );
+                assert!(db
+                    .coordinator_query_for(&sql, phoenix_db::CoordinatorQueryAudience::Peer)
+                    .await
+                    .is_err());
+                assert_eq!(stop_receipt_request(&app, id, true).await.1, receipt);
+
+                db.update_conversation_state(
+                    id,
+                    &ConvState::ContextExhausted {
+                        summary: "continue".into(),
+                    },
+                )
+                .await
+                .unwrap();
+                let crate::db::ContinueOutcome::Created(successor) =
+                    db.continue_conversation(id).await.unwrap()
+                else {
+                    panic!("expected persisted continuation");
+                };
+                let reopened = Database::open(path).await.unwrap();
+                let mut reopened = make_test_state_with_db(reopened);
+                reopened.password.clone_from(&state.password);
+                let reopened_app = create_router(reopened);
+                assert_eq!(
+                    stop_receipt_request(&reopened_app, &successor.id, true)
+                        .await
+                        .1,
+                    receipt
+                );
+            }
         }
     }
 

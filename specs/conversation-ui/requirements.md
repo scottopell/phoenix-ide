@@ -325,6 +325,13 @@ THE SYSTEM SHALL show "Stopping..." state
 AND disable further stop attempts
 AND keep the Steer action available when the cancellation state accepts steering messages
 
+**REQ-CONV-008a: Exact-turn Stop evidence**
+
+WHERE the conversation is shown with local owner controls
+THE SYSTEM SHALL distinguish a settled direct turn stopped by the explicit Stop action from one interrupted by the runtime or cancelled for an unknown reason.
+
+The history indicator identifies the newest retained cancelled direct turn by turn ID within the product conversation, including predecessor transcripts. It is not acknowledgement of the latest Stop request. A request, late or stale Stop, or unsourced cancellation SHALL NOT be presented as confirmation that the owner stopped a turn. Shared and peer views SHALL NOT receive the owner receipt.
+
 **Rationale:** Users need escape hatch for runaway operations or mistakes.
 
 ---

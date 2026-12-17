@@ -70,6 +70,7 @@ import {
 import { ConversationReturnBreadcrumb } from '../components/ConversationReturnBreadcrumb';
 import { RenderProfiler } from '../dev/renderProfiler';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { DirectTurnCancellationStatus } from '../components/DirectTurnCancellationStatus';
 import { WorkControlBar } from '../components/WorkActions';
 import { ContextExhaustedHandoff } from '../components/ContextExhaustedHandoff';
 import {
@@ -1488,11 +1489,13 @@ function ConversationPageContent({
     if (isCancellingState(atom.phase)) return;
 
     try {
-      await api.cancelConversation(conversationId);
+      const response = await api.cancelConversation(conversationId);
+      if (!response.ok) throw new Error('Stop was not accepted');
+      if (response.no_op) showInfo('Stop did not cancel a turn');
     } catch (err) {
-      console.error('Failed to cancel:', err);
+      showError(err instanceof Error ? err.message : 'Unable to request Stop');
     }
-  }, [conversationId, atom.phase, readOnly, isArchived]);
+  }, [conversationId, atom.phase, readOnly, isArchived, showInfo, showError]);
 
   const handleCancelSteering = useCallback(async (localId: string) => {
     if (readOnly || !conversationId) return;
@@ -2289,6 +2292,14 @@ function ConversationPageContent({
             Dismiss
           </button>
         </div>
+      )}
+      {showTranscript && !readOnly && conversationId && (
+        <DirectTurnCancellationStatus
+          key={conversationId}
+          conversationId={conversationId}
+          phaseSequence={atom.phaseLastAppliedEventSeq}
+          connected={isConnected}
+        />
       )}
       {convStateForChildren.type === 'provisioning' && (
         <div className="terminal-banner">
