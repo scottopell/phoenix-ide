@@ -5632,6 +5632,8 @@ async fn stream_conversation(
     Path(id): Path<String>,
     Query(query): Query<StreamConversationQuery>,
 ) -> Result<impl IntoResponse, AppError> {
+    use crate::runtime::traits::{ActiveDirectTurn, RuntimeStopOccurrence};
+
     require_configured_owner_for_transcript(&state, &id).await?;
     let init_trace = SseInitTrace::new();
     if let Some(open_id) = query.open_id {
@@ -5816,7 +5818,6 @@ async fn stream_conversation(
         None
     };
 
-    use crate::runtime::traits::{ActiveDirectTurn, RuntimeStopOccurrence};
     let runtime_stop = if let Some((turn_id, generation)) = direct_stop {
         Some(RuntimeStopOccurrence::Direct(ActiveDirectTurn {
             turn_id,
