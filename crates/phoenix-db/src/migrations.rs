@@ -1095,6 +1095,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "ember_topic_shadow_recap",
         sql: include_str!("ember_topics/schema.sql"),
     },
+    Migration {
+        version: 209,
+        name: "mcp_oauth_grant_lineage",
+        sql: include_str!("migrations/mcp_oauth_grant_lineage.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17589,6 +17594,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (209, "mcp_oauth_grant_lineage"),
         (208, "ember_topic_shadow_recap"),
         (207, "named_coordinators"),
         (206, "product_creation_workspace"),
@@ -23594,8 +23600,8 @@ pub(crate) mod tests {
     async fn migration_022_creates_mcp_oauth_tables() {
         let pool = test_pool().await;
         setup_conversations_table(&pool).await;
-
-        run_pending_migrations(&pool).await.unwrap();
+        let end = MIGRATIONS.partition_point(|migration| migration.version <= 22);
+        run_migration_list(&pool, &MIGRATIONS[..end]).await.unwrap();
 
         let reg_columns: Vec<String> = sqlx::query("PRAGMA table_info(mcp_oauth_registrations)")
             .fetch_all(&pool)
@@ -23656,6 +23662,111 @@ pub(crate) mod tests {
             dup.is_err(),
             "second token row for one server must violate the primary key"
         );
+    }
+
+    #[tokio::test]
+    async fn migration_209_assigns_durable_ids_to_legacy_oauth_grants() {
+        use crate::{Database, McpOAuthRegistrationRow, McpOAuthTokenWrite};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy-oauth.db");
+        let path = path.to_str().unwrap();
+        let prior = Database::open_prefix_for_test(path, 208).await.unwrap();
+        let registration = prior
+            .retain_mcp_oauth_loopback_registration(&McpOAuthRegistrationRow {
+                auth_server: "https://auth.example".into(),
+                client_id: "legacy-client".into(),
+                client_secret: None,
+                token_endpoint_auth_method: "none".into(),
+                redirect_uri: Some("http://127.0.0.1:49173/callback".into()),
+            })
+            .await
+            .unwrap();
+        let tokens = [
+            McpOAuthTokenWrite {
+                server_name: "legacy-shared".into(),
+                resource_uri: "https://mcp.example/shared?tenant=demo".into(),
+                scopes: "calendar.read events.read".into(),
+                access_token: "legacy-access".into(),
+                refresh_token: Some("legacy-refresh".into()),
+                expires_at: 1_900_000_000,
+                loopback_registration_id: None,
+            },
+            McpOAuthTokenWrite {
+                server_name: "legacy-loopback".into(),
+                resource_uri: "https://mcp.example/bound".into(),
+                scopes: "notes.read".into(),
+                access_token: "legacy-loopback-access".into(),
+                refresh_token: None,
+                expires_at: 1_900_000_001,
+                loopback_registration_id: Some(registration.id),
+            },
+        ];
+        for token in &tokens {
+            sqlx::query(
+                "INSERT INTO mcp_oauth_tokens
+                    (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
+                     loopback_registration_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(&token.server_name)
+            .bind(&token.resource_uri)
+            .bind(&token.scopes)
+            .bind(&token.access_token)
+            .bind(&token.refresh_token)
+            .bind(token.expires_at)
+            .bind(token.loopback_registration_id)
+            .execute(prior.pool())
+            .await
+            .unwrap();
+        }
+        prior
+            .record_mcp_oauth_removal("legacy-loopback")
+            .await
+            .unwrap();
+        prior
+            .record_mcp_oauth_removal("already-missing")
+            .await
+            .unwrap();
+        prior.pool().close().await;
+
+        let mut original_ids = None;
+        for _ in 0..2 {
+            let db = Database::open(path).await.unwrap();
+            run_pending_migrations(db.pool()).await.unwrap();
+            let mut ids = Vec::new();
+            for token in &tokens {
+                let row = db
+                    .get_mcp_oauth_token(&token.server_name)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(row.token == *token);
+                ids.push(row.grant_id);
+            }
+            assert_ne!(ids[0], ids[1]);
+            if let Some(original_ids) = &original_ids {
+                assert_eq!(&ids, original_ids);
+            } else {
+                original_ids = Some(ids);
+            }
+            assert_eq!(
+                db.get_mcp_oauth_loopback_registration_by_id(registration.id)
+                    .await
+                    .unwrap(),
+                registration
+            );
+            assert_eq!(
+                db.pending_mcp_oauth_removals().await.unwrap(),
+                ["already-missing", "legacy-loopback"]
+            );
+            assert!(sqlx::query("PRAGMA foreign_key_check(mcp_oauth_tokens)")
+                .fetch_optional(db.pool())
+                .await
+                .unwrap()
+                .is_none());
+            db.pool().close().await;
+        }
     }
 
     #[tokio::test]

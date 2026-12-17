@@ -5,6 +5,10 @@ edition = "2021"
 rust-version = "1.95"
 description = "MCP (Model Context Protocol) client engine for Phoenix IDE: the JSON-RPC protocol layer, stdio and Streamable HTTP transports, OAuth (DCR, PKCE), and the multi-server client manager. Transport-agnostic and Tool-trait-free — the thin `Tool` wrapper lives in phoenix-tools."
 
+[features]
+# Explicit private trust root for synthetic TLS fixtures in test dependencies.
+broker-test-support = []
+
 [lib]
 path = "src/lib.rs"
 
@@ -52,6 +56,8 @@ phoenix-time = { workspace = true, features = ["test-support"] }
 proptest = { workspace = true }
 tempfile = { workspace = true }
 futures = { workspace = true }
+rcgen = { workspace = true, features = ["pem", "aws_lc_rs"] }
+tokio-rustls = { workspace = true, features = ["aws_lc_rs", "tls12"] }
 # test-util enables tokio::time::{pause, advance} for the deterministic
 # timer/ordering tests in the protocol and lifecycle suites.
 tokio = { workspace = true, features = ["full", "test-util"] }

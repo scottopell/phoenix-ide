@@ -448,6 +448,21 @@ AND, when a tool call returns HTTP 403 `insufficient_scope` with a
 previously granted scopes and the newly challenged scope, then retry, rather
 than surfacing a permanent tool failure.
 
+Each saved authorization grant SHALL carry a distinct, opaque, non-secret
+`grant_id`. A successful authorization-code exchange SHALL replace the saved
+slot with a new ID even when the resource and scopes are unchanged. A successful
+refresh SHALL keep the grant's ID, including when either token rotates. Writes
+of refreshed credentials SHALL be conditional on that predecessor grant still
+occupying the slot; late refresh results SHALL NOT restore a deleted row or
+overwrite a replacement. A retained refresh response SHALL carry its predecessor
+ID and SHALL be discarded when that grant no longer occupies the slot.
+
+WHEN a forward schema migration adds grant IDs to saved OAuth rows,
+THE SYSTEM SHALL assign a distinct ID to each existing row AND preserve its
+credentials, resource, scopes, expiry, registration binding, and any pending
+removal. A grant ID identifies a saved authorization lineage, not a verified
+upstream account, issuer, or original configuration.
+
 OAuth recovery SHALL stop the old transport's local activity before replacing
 it. Remote session deletion SHALL follow REQ-MCP-005's best-effort contract;
 DELETE failure SHALL NOT retain a cleanup workflow, block replacement, refresh a

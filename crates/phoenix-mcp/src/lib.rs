@@ -10,6 +10,7 @@
 //! [`McpClientManager::call_tool`]; the thin `Tool`-trait wrapper that exposes
 //! them as Phoenix tools lives in the `phoenix-tools` crate. Spec: `specs/mcp/`.
 
+pub mod broker;
 pub mod http;
 pub mod oauth;
 pub mod stdio;
@@ -19,7 +20,10 @@ pub use http::HttpTransport;
 pub use stdio::StdioTransport;
 
 use async_trait::async_trait;
-use oauth::{LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord};
+use oauth::{
+    LoopbackRegistration, McpOAuthGrantId, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord,
+    OAuthTokenWrite,
+};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -102,6 +106,35 @@ impl ConnectionFence {
             ConnectionIo::Superseded(result)
         }
     }
+}
+
+fn initialize_params(protocol_version: &str, capabilities: Value) -> Value {
+    Value::Object(serde_json::Map::from_iter([
+        ("protocolVersion".into(), Value::from(protocol_version)),
+        ("capabilities".into(), capabilities),
+        (
+            "clientInfo".into(),
+            serde_json::json!({"name": "phoenix-ide", "version": env!("CARGO_PKG_VERSION")}),
+        ),
+    ]))
+}
+
+fn initialized_notification() -> Value {
+    serde_json::json!({"jsonrpc": "2.0", "method": "notifications/initialized"})
+}
+
+fn list_tools_params(cursor: Option<&str>) -> Value {
+    match cursor {
+        Some(cursor) => serde_json::json!({"cursor": cursor}),
+        None => serde_json::json!({}),
+    }
+}
+
+fn call_tool_params(name: &str, arguments: Value) -> Value {
+    Value::Object(serde_json::Map::from_iter([
+        ("name".into(), Value::from(name)),
+        ("arguments".into(), arguments),
+    ]))
 }
 
 /// Timeout for a fire-and-forget JSON-RPC notification; notifications never
@@ -833,16 +866,10 @@ impl McpServer {
     /// Returns a `McpRequestError` when the handshake request or response
     /// fails, so callers can dispatch on the transport classification.
     pub async fn initialize(&mut self) -> Result<(), McpRequestError> {
-        let params = serde_json::json!({
-            "protocolVersion": self.transport.requested_protocol_version(),
-            "capabilities": {
-                "tools": { "listChanged": true }
-            },
-            "clientInfo": {
-                "name": "phoenix-ide",
-                "version": env!("CARGO_PKG_VERSION")
-            }
-        });
+        let params = initialize_params(
+            self.transport.requested_protocol_version(),
+            serde_json::json!({"tools": {"listChanged": true}}),
+        );
 
         let _resp = self
             .request("initialize", params, CONNECT_TIMEOUT)
@@ -850,10 +877,7 @@ impl McpServer {
             .map_err(McpRequestError::Transport)?;
 
         // Send the initialized notification (no id, no response expected).
-        let notification = serde_json::json!({
-            "jsonrpc": "2.0",
-            "method": "notifications/initialized"
-        });
+        let notification = initialized_notification();
         self.transport
             .notify(&notification)
             .await
@@ -880,10 +904,7 @@ impl McpServer {
         let mut cursor: Option<String> = None;
 
         for page in 0..MAX_PAGES {
-            let params = match &cursor {
-                Some(c) => serde_json::json!({ "cursor": c }),
-                None => serde_json::json!({}),
-            };
+            let params = list_tools_params(cursor.as_deref());
 
             let resp = self
                 .request("tools/list", params, CONNECT_TIMEOUT)
@@ -1155,10 +1176,7 @@ impl CallContext {
                 )));
             }
         }
-        let params = serde_json::json!({
-            "name": tool_name,
-            "arguments": arguments,
-        });
+        let params = call_tool_params(tool_name, arguments);
 
         let resp = tokio::select! {
             biased;
@@ -1362,6 +1380,12 @@ impl PendingAuthFlow {
     }
 }
 
+#[derive(Clone)]
+struct PendingTokenRefresh {
+    predecessor: McpOAuthGrantId,
+    token: OAuthTokenWrite,
+}
+
 /// Manager-side OAuth state, shared (via `Arc`) with the connect tasks that
 /// outlive a `&self` borrow. Persistence is behind `OAuthStore`; the redirect
 /// base is the server's own externally reachable address, set once the
@@ -1378,7 +1402,7 @@ struct OAuthRuntime {
     #[cfg(test)]
     pending_publications: tokio::sync::watch::Sender<u64>,
     pending: std::sync::Mutex<HashMap<String, PendingAuthFlow>>,
-    unpersisted_refresh_tokens: std::sync::Mutex<HashMap<String, OAuthTokenRecord>>,
+    unpersisted_refresh_tokens: std::sync::Mutex<HashMap<String, PendingTokenRefresh>>,
     /// Loopback callback listeners, keyed by server name. A server whose
     /// pre-registered OAuth app only allows a fixed `http://localhost:<port>/callback`
     /// redirect (it cannot register Phoenix's own callback route) gets a listener
@@ -1426,18 +1450,25 @@ impl OAuthRuntime {
 
     async fn persist_refreshed_token(
         &self,
-        record: OAuthTokenRecord,
+        refresh: PendingTokenRefresh,
     ) -> Result<String, RefreshFailure> {
-        self.store()
-            .upsert_token(&record)
+        let saved = self
+            .store()
+            .refresh_token(refresh.predecessor, &refresh.token)
             .await
             .map_err(|error| RefreshFailure::Transient(error, Duration::ZERO))?;
         self.unpersisted_refresh_tokens
             .lock()
             .unwrap()
-            .remove(&record.server_name);
-        tracing::info!(server = %record.server_name, "Refreshed MCP OAuth access token");
-        Ok(record.access_token)
+            .remove(&refresh.token.server_name);
+        if !saved {
+            return Err(RefreshFailure::Transient(
+                "stored OAuth grant changed before refresh was saved".into(),
+                Duration::ZERO,
+            ));
+        }
+        tracing::info!(server = %refresh.token.server_name, "Refreshed MCP OAuth access token");
+        Ok(refresh.token.access_token)
     }
 
     /// The redirect-unreachable diagnostic, when one applies (REQ-MCP-020).
@@ -1597,15 +1628,21 @@ async fn oauth_refresh(
     www_authenticate: Option<&str>,
     token: &OAuthTokenRecord,
 ) -> Result<String, RefreshFailure> {
-    let unpersisted = oauth_rt
-        .unpersisted_refresh_tokens
-        .lock()
-        .unwrap()
-        .get(name)
-        .cloned();
-    if let Some(record) = unpersisted {
-        return oauth_rt.persist_refreshed_token(record).await;
+    let unpersisted = {
+        let mut pending = oauth_rt.unpersisted_refresh_tokens.lock().unwrap();
+        match pending.get(name) {
+            Some(refresh) if refresh.predecessor == token.grant_id => Some(refresh.clone()),
+            _ => {
+                pending.remove(name);
+                None
+            }
+        }
+    };
+    if let Some(refresh) = unpersisted {
+        return oauth_rt.persist_refreshed_token(refresh).await;
     }
+    let predecessor = token.grant_id;
+    let token = &token.token;
     let Some(refresh_token) = token.refresh_token.clone() else {
         return Err(RefreshFailure::Rejected(
             "stored token has no refresh token".to_string(),
@@ -1667,26 +1704,24 @@ async fn oauth_refresh(
         }
     })?;
 
-    let record = OAuthTokenRecord {
-        server_name: name.to_string(),
-        loopback_registration_id: token.loopback_registration_id,
-        resource: token.resource.clone(),
-        scopes: response
-            .scopes
-            .clone()
-            .unwrap_or_else(|| token.scopes.clone()),
-        access_token: response.access_token.clone(),
-        // A rotating server replaces the refresh token; one that does not
-        // rotate omits it, keeping the existing one (REQ-MCP-012).
-        refresh_token: response.refresh_token.clone().or(Some(refresh_token)),
-        expires_at: response.expires_at,
+    let refresh = PendingTokenRefresh {
+        predecessor,
+        token: OAuthTokenWrite {
+            server_name: name.to_string(),
+            loopback_registration_id: token.loopback_registration_id,
+            resource: token.resource.clone(),
+            scopes: response.scopes.unwrap_or_else(|| token.scopes.clone()),
+            access_token: response.access_token,
+            refresh_token: response.refresh_token.or(Some(refresh_token)),
+            expires_at: response.expires_at,
+        },
     };
     oauth_rt
         .unpersisted_refresh_tokens
         .lock()
         .unwrap()
-        .insert(name.to_string(), record.clone());
-    oauth_rt.persist_refreshed_token(record).await
+        .insert(name.to_string(), refresh.clone());
+    oauth_rt.persist_refreshed_token(refresh).await
 }
 
 /// Resolve the OAuth client identity for an authorization server (REQ-MCP-010):
@@ -2346,9 +2381,9 @@ impl McpClientManager {
             let mut unpersisted = self.oauth.unpersisted_refresh_tokens.lock().unwrap();
             if client_id_changed
                 || configured_scopes_changed
-                || unpersisted.get(name).is_some_and(|record| {
+                || unpersisted.get(name).is_some_and(|refresh| {
                     oauth_resource_url(new_config)
-                        .is_none_or(|url| oauth::canonical_resource(url) != record.resource)
+                        .is_none_or(|url| oauth::canonical_resource(url) != refresh.token.resource)
                 })
             {
                 unpersisted.remove(name);
@@ -2365,7 +2400,7 @@ impl McpClientManager {
             }
         };
         let resource_matches = oauth_resource_url(new_config)
-            .is_some_and(|url| oauth::canonical_resource(url) == token.resource);
+            .is_some_and(|url| oauth::canonical_resource(url) == token.token.resource);
         // The token row records neither its issuer nor its client, so a client
         // identity change is detected from the config delta: a token minted
         // under the old pre-configured client_id must not restore under a new
@@ -2483,7 +2518,7 @@ impl McpClientManager {
             ));
         };
 
-        let record = OAuthTokenRecord {
+        let record = OAuthTokenWrite {
             loopback_registration_id: flow.registration.loopback_id(),
             server_name: name.clone(),
             resource: flow.resource.clone(),
@@ -2498,9 +2533,14 @@ impl McpClientManager {
         let reconnect_owner = resolved.owner;
         self.oauth
             .store()
-            .upsert_token(&record)
+            .replace_token(&record)
             .await
             .map_err(|e| format!("MCP server '{name}': failed to persist OAuth token: {e}"))?;
+        self.oauth
+            .unpersisted_refresh_tokens
+            .lock()
+            .unwrap()
+            .remove(&name);
 
         self.pending_oauth_urls.write().await.remove(&name);
         let old_config = resolved.config;
@@ -2668,7 +2708,7 @@ impl McpClientManager {
             }
         };
         let mut scopes = configured_oauth_scopes(config).to_vec();
-        extend_unique(&mut scopes, token.scopes.iter().map(String::as_str));
+        extend_unique(&mut scopes, token.token.scopes.iter().map(String::as_str));
         if let Some(scope) = www_authenticate
             .and_then(|challenge| oauth::parse_bearer_challenge(challenge).remove("scope"))
         {
@@ -2804,7 +2844,10 @@ impl McpClientManager {
         );
         let www_authenticate = challenge.as_deref();
         if let Ok(Some(token)) = self.oauth.store().token(name).await {
-            extend_unique(&mut prior_scopes, token.scopes.iter().map(String::as_str));
+            extend_unique(
+                &mut prior_scopes,
+                token.token.scopes.iter().map(String::as_str),
+            );
         }
         if let Some(challenge) = www_authenticate {
             if let Some(scope) = oauth::parse_bearer_challenge(challenge).get("scope") {
@@ -2893,7 +2936,7 @@ impl McpClientManager {
         // Prior grants are read BEFORE the token is discarded; persisting
         // scopes on the token makes them available even across a restart.
         let mut prior_scopes = match self.oauth.store().token(name).await {
-            Ok(Some(token)) => token.scopes,
+            Ok(Some(token)) => token.token.scopes,
             Ok(None) => Vec::new(),
             Err(e) => {
                 tracing::warn!(server = %name, "OAuth token lookup failed during step-up: {e}");
@@ -3312,7 +3355,10 @@ impl McpClientManager {
             configured_oauth_scopes(config).iter().map(String::as_str),
         );
         if let Ok(Some(token)) = self.oauth.store().token(name).await {
-            extend_unique(&mut plan.scopes, token.scopes.iter().map(String::as_str));
+            extend_unique(
+                &mut plan.scopes,
+                token.token.scopes.iter().map(String::as_str),
+            );
         }
         if let Some(scope) = plan
             .www_authenticate
@@ -3441,6 +3487,26 @@ impl McpClientManager {
         };
         for nonce in expired {
             self.fail_oauth_authorization(&nonce, "Local OAuth callback window expired after 25 minutes or its listener stopped. Reload MCP to start a new sign-in.").await;
+        }
+    }
+
+    /// Classify one configured server from the current supervisor snapshot, without I/O
+    /// to the server or changing any OAuth state. Used only for operator inspection.
+    pub async fn broker_review_source(&self, name: &str) -> BrokerReviewSource {
+        let Some(handle) = self.servers.read().await.get(name).cloned() else {
+            return BrokerReviewSource::Unknown;
+        };
+        let snapshot = handle.snapshot();
+        if matches!(snapshot.state, SupervisorState::Removed) {
+            return BrokerReviewSource::Unknown;
+        }
+        match snapshot.config {
+            McpServerConfig::Stdio { .. } => BrokerReviewSource::Stdio,
+            McpServerConfig::Http {
+                auth: HttpAuth::Static(_),
+                ..
+            } => BrokerReviewSource::Static,
+            McpServerConfig::Http { url, .. } => BrokerReviewSource::Http(url),
         }
     }
 
@@ -4212,7 +4278,9 @@ impl McpClientManager {
                     .map_err(McpToolCallError::Failed)?;
                 if !challenged.is_empty()
                     && token.as_ref().is_some_and(|token| {
-                        challenged.iter().all(|scope| token.scopes.contains(scope))
+                        challenged
+                            .iter()
+                            .all(|scope| token.token.scopes.contains(scope))
                     })
                 {
                     return Ok(());
@@ -4807,7 +4875,7 @@ impl McpClientManager {
             match oauth_rt.store().token(name).await {
                 Ok(Some(token)) => {
                     let resource = oauth::canonical_resource(url);
-                    if token.resource != resource {
+                    if token.token.resource != resource {
                         // The config was repointed; the token's audience is
                         // the old endpoint and must not be sent to the new
                         // one (REQ-MCP-012).
@@ -4816,7 +4884,7 @@ impl McpClientManager {
                             "Stored OAuth token is bound to a different resource; discarding"
                         );
                         let _ = oauth_rt.delete_token(name).await;
-                    } else if token.is_expired() && token.refresh_token.is_none() {
+                    } else if token.is_expired() && token.token.refresh_token.is_none() {
                         tracing::info!(
                             server = %name,
                             "Stored OAuth token is expired with no refresh token; discarding"
@@ -4827,7 +4895,7 @@ impl McpClientManager {
                         // initialize. An expired-but-refreshable token rides
                         // the 401 → refresh path below, still with no
                         // re-prompt (REQ-MCP-012).
-                        *bearer.write().unwrap() = Some(token.access_token.clone());
+                        *bearer.write().unwrap() = Some(token.token.access_token.clone());
                     }
                 }
                 Ok(None) => {}
@@ -4892,11 +4960,14 @@ impl McpClientManager {
             extend_unique(&mut prior_scopes, plan.scopes.iter().map(String::as_str));
         }
         if let Some(token) = stored {
-            extend_unique(&mut prior_scopes, token.scopes.iter().map(String::as_str));
+            extend_unique(
+                &mut prior_scopes,
+                token.token.scopes.iter().map(String::as_str),
+            );
             if (matches!(action, OAuthHandshakeAction::Refresh)
                 || token.is_expired()
                 || challenge_changed)
-                && token.refresh_token.is_some()
+                && token.token.refresh_token.is_some()
             {
                 match oauth_refresh(&oauth_rt, name, url, www_authenticate.as_deref(), &token).await
                 {
@@ -5501,6 +5572,15 @@ pub enum HttpAuth {
     /// OAuth 2.1 configuration, including an optional pre-configured client
     /// identity and the initial scopes requested from the operator.
     OAuth(OAuthConfig),
+}
+
+/// Current cached transport classification for an operator's grant review.
+/// The endpoint is used only for resource matching; it is not a credential source.
+pub enum BrokerReviewSource {
+    Unknown,
+    Stdio,
+    Static,
+    Http(String),
 }
 
 /// An explicit, config-supplied auth credential (REQ-MCP-008).

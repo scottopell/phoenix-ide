@@ -3011,6 +3011,11 @@ impl RuntimeManager {
             .await;
     }
 
+    pub(crate) fn external_effect_shutdown(&self) -> tokio_util::sync::CancellationToken {
+        self.fatal_local_authority_fence
+            .external_effect_cancellation()
+    }
+
     pub(crate) fn begin_process_shutdown(&self) {
         self.fatal_local_authority_fence
             .close_for_process_shutdown();

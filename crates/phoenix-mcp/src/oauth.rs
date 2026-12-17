@@ -55,10 +55,12 @@ pub struct LoopbackRegistration {
     pub credentials: OAuthRegistrationRecord,
 }
 
-/// A persisted OAuth token for one MCP server, audience-bound to `resource`
-/// (REQ-MCP-012). `expires_at` is unix seconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct OAuthTokenRecord {
+pub use phoenix_core::mcp_oauth_grant::McpOAuthGrantId;
+
+/// OAuth credentials for one MCP server, audience-bound to `resource`.
+/// `expires_at` is Unix seconds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthTokenWrite {
     pub server_name: String,
     pub loopback_registration_id: Option<i64>,
     pub resource: String,
@@ -68,10 +70,16 @@ pub struct OAuthTokenRecord {
     pub expires_at: i64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthTokenRecord {
+    pub grant_id: McpOAuthGrantId,
+    pub token: OAuthTokenWrite,
+}
+
 impl OAuthTokenRecord {
     #[must_use]
     pub fn is_expired(&self) -> bool {
-        now_unix() >= self.expires_at
+        now_unix() >= self.token.expires_at
     }
 }
 
@@ -97,7 +105,12 @@ pub trait OAuthStore: Send + Sync {
         record: &OAuthRegistrationRecord,
     ) -> Result<LoopbackRegistration, String>;
     async fn token(&self, server_name: &str) -> Result<Option<OAuthTokenRecord>, String>;
-    async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String>;
+    async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String>;
+    async fn refresh_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        token: &OAuthTokenWrite,
+    ) -> Result<bool, String>;
     async fn delete_token(&self, server_name: &str) -> Result<(), String>;
     async fn record_removal(&self, server_name: &str) -> Result<(), String>;
     async fn pending_removals(&self) -> Result<Vec<String>, String>;
@@ -178,12 +191,35 @@ impl OAuthStore for MemoryOAuthStore {
         Ok(self.tokens.lock().unwrap().get(server_name).cloned())
     }
 
-    async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String> {
-        self.tokens
-            .lock()
-            .unwrap()
-            .insert(record.server_name.clone(), record.clone());
-        Ok(())
+    async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
+        let grant_id = McpOAuthGrantId::generate();
+        self.tokens.lock().unwrap().insert(
+            token.server_name.clone(),
+            OAuthTokenRecord {
+                grant_id,
+                token: token.clone(),
+            },
+        );
+        Ok(grant_id)
+    }
+
+    async fn refresh_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        token: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        let mut tokens = self.tokens.lock().unwrap();
+        let Some(current) = tokens.get_mut(&token.server_name) else {
+            return Ok(false);
+        };
+        if current.grant_id != predecessor
+            || current.token.resource != token.resource
+            || current.token.loopback_registration_id != token.loopback_registration_id
+        {
+            return Ok(false);
+        }
+        current.token = token.clone();
+        Ok(true)
     }
 
     async fn delete_token(&self, server_name: &str) -> Result<(), String> {

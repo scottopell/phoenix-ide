@@ -5,10 +5,11 @@
 //! the `mcp_oauth_registrations` / `mcp_oauth_tokens` tables.
 
 use crate::db::{
-    Database, McpOAuthLoopbackRegistrationRow, McpOAuthRegistrationRow, McpOAuthTokenRow,
+    Database, McpOAuthGrantId, McpOAuthLoopbackRegistrationRow, McpOAuthRegistrationRow,
+    McpOAuthTokenWrite,
 };
 use crate::tools::mcp::oauth::{
-    LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord,
+    LoopbackRegistration, OAuthRegistrationRecord, OAuthStore, OAuthTokenRecord, OAuthTokenWrite,
 };
 use async_trait::async_trait;
 
@@ -42,6 +43,18 @@ fn registration_row(record: &OAuthRegistrationRecord) -> McpOAuthRegistrationRow
         client_secret: record.client_secret.clone(),
         token_endpoint_auth_method: record.token_endpoint_auth_method.clone(),
         redirect_uri: record.redirect_uri.clone(),
+    }
+}
+
+fn token_write(record: &OAuthTokenWrite) -> McpOAuthTokenWrite {
+    McpOAuthTokenWrite {
+        server_name: record.server_name.clone(),
+        loopback_registration_id: record.loopback_registration_id,
+        resource_uri: record.resource.clone(),
+        scopes: record.scopes.join(" "),
+        access_token: record.access_token.clone(),
+        refresh_token: record.refresh_token.clone(),
+        expires_at: record.expires_at,
     }
 }
 
@@ -110,27 +123,38 @@ impl OAuthStore for DbOAuthStore {
             .await
             .map_err(|e| e.to_string())?;
         Ok(row.map(|row| OAuthTokenRecord {
-            server_name: row.server_name,
-            loopback_registration_id: row.loopback_registration_id,
-            resource: row.resource_uri,
-            scopes: row.scopes.split_whitespace().map(str::to_string).collect(),
-            access_token: row.access_token,
-            refresh_token: row.refresh_token,
-            expires_at: row.expires_at,
+            grant_id: row.grant_id,
+            token: OAuthTokenWrite {
+                server_name: row.token.server_name,
+                loopback_registration_id: row.token.loopback_registration_id,
+                resource: row.token.resource_uri,
+                scopes: row
+                    .token
+                    .scopes
+                    .split_whitespace()
+                    .map(str::to_string)
+                    .collect(),
+                access_token: row.token.access_token,
+                refresh_token: row.token.refresh_token,
+                expires_at: row.token.expires_at,
+            },
         }))
     }
 
-    async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String> {
+    async fn replace_token(&self, record: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
         self.db
-            .upsert_mcp_oauth_token(&McpOAuthTokenRow {
-                server_name: record.server_name.clone(),
-                loopback_registration_id: record.loopback_registration_id,
-                resource_uri: record.resource.clone(),
-                scopes: record.scopes.join(" "),
-                access_token: record.access_token.clone(),
-                refresh_token: record.refresh_token.clone(),
-                expires_at: record.expires_at,
-            })
+            .replace_mcp_oauth_token(&token_write(record))
+            .await
+            .map_err(|e| e.to_string())
+    }
+
+    async fn refresh_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        record: &OAuthTokenWrite,
+    ) -> Result<bool, String> {
+        self.db
+            .refresh_mcp_oauth_token(predecessor, &token_write(record))
             .await
             .map_err(|e| e.to_string())
     }
