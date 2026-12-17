@@ -58,7 +58,7 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
             "fixture-slot".into(),
             McpServerConfig::Http {
                 url: ENDPOINT.into(),
-                headers: Default::default(),
+                headers: std::collections::HashMap::new(),
                 auth: HttpAuth::None,
                 tool_call_timeout: Duration::from_secs(1),
             },

@@ -285,24 +285,15 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
             .into_response(),
         Some("tools/call") if rpc["params"]["name"] == CALENDAR => {
             let args = &rpc["params"]["arguments"];
-            let data = if *args == calendar_args(None) {
-                page(1)
-            } else if *args == calendar_args(Some(CURSOR)) {
-                let late_page = trace.late_page.lock().unwrap().take();
-                if let Some(LatePage { requested, release }) = late_page {
-                    if requested.send(()).is_err()
-                        || !matches!(timeout(Duration::from_secs(8), release).await, Ok(Ok(())))
-                    {
-                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
-                    }
-                }
-                if auth.as_deref() == Some("Bearer replacement") {
-                    json!({"events":[], "next_cursor":null})
-                } else {
-                    page(2)
-                }
-            } else {
-                return StatusCode::BAD_REQUEST.into_response();
+            let data = match fixture_calendar_page(
+                &trace,
+                args,
+                auth.as_deref() == Some("Bearer replacement"),
+            )
+            .await
+            {
+                Ok(data) => data,
+                Err(status) => return status.into_response(),
             };
             Json(result(json!({
                 "structuredContent":data,
@@ -319,6 +310,32 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
             Json(result(json!({"content":[{"type":"text", "text":text}]}))).into_response()
         }
         _ => StatusCode::BAD_REQUEST.into_response(),
+    }
+}
+
+async fn fixture_calendar_page(
+    trace: &Transcript,
+    args: &Value,
+    replacement: bool,
+) -> Result<Value, StatusCode> {
+    if *args == calendar_args(None) {
+        return Ok(page(1));
+    }
+    if *args != calendar_args(Some(CURSOR)) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let late_page = trace.late_page.lock().unwrap().take();
+    if let Some(LatePage { requested, release }) = late_page {
+        if requested.send(()).is_err()
+            || !matches!(timeout(Duration::from_secs(8), release).await, Ok(Ok(())))
+        {
+            return Err(StatusCode::SERVICE_UNAVAILABLE);
+        }
+    }
+    if replacement {
+        Ok(json!({"events":[], "next_cursor":null}))
+    } else {
+        Ok(page(2))
     }
 }
 
