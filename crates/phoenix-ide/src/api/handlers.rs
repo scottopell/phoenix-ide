@@ -14817,7 +14817,6 @@ pub(crate) mod hard_delete_cascade_tests {
     #[tokio::test]
     async fn rendered_stop_reaches_only_its_execution() {
         use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
-        use std::io::Write as _;
 
         if std::env::var("PHOENIX_CHECK_RENDERED_STOP").as_deref() != Ok("1") {
             return;
@@ -14904,6 +14903,12 @@ pub(crate) mod hard_delete_cascade_tests {
             .expect("browser fixture timed out")
             .unwrap()
             .success());
+        assert_rendered_stop_settlement(&db, id).await;
+    }
+
+    async fn assert_rendered_stop_settlement(db: &Database, id: &str) {
+        use std::io::Write as _;
+
         let receipt = db
             .workflow_repository()
             .last_direct_turn_cancellation(id)

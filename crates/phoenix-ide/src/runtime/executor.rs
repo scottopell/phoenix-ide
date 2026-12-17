@@ -24992,7 +24992,7 @@ mod steer_drain_detector_tests {
     fn assert_resident_startup_state(
         event: SseEvent,
         initial: &ConvState,
-        expected_stop: Option<crate::runtime::traits::RuntimeStopOccurrence>,
+        expected_stop: Option<&crate::runtime::traits::RuntimeStopOccurrence>,
     ) {
         let SseEvent::StateChange {
             state,
@@ -25006,7 +25006,7 @@ mod steer_drain_detector_tests {
             runtime_stop,
             Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(_))
         ));
-        assert_eq!(runtime_stop, expected_stop);
+        assert_eq!(runtime_stop.as_ref(), expected_stop);
         assert_eq!(&state, initial);
     }
 
@@ -25100,7 +25100,11 @@ mod steer_drain_detector_tests {
             assert!(fence.is_closed(), "{failure}");
             assert_eq!(*watch_rx.borrow(), initial, "{failure}");
             assert!(llm.recorded_requests().is_empty(), "{failure}");
-            assert_resident_startup_state(broadcasts.try_recv().unwrap(), &initial, startup_stop);
+            assert_resident_startup_state(
+                broadcasts.try_recv().unwrap(),
+                &initial,
+                startup_stop.as_ref(),
+            );
             while let Ok(event) = broadcasts.try_recv() {
                 assert!(
                     !matches!(event, SseEvent::StateChange { .. }),
@@ -25180,7 +25184,11 @@ mod steer_drain_detector_tests {
         assert_eq!(*watch_rx.borrow(), initial);
         assert!(llm.recorded_requests().is_empty());
         assert!(storage.recorded_messages().is_empty());
-        assert_resident_startup_state(broadcasts.try_recv().unwrap(), &initial, startup_stop);
+        assert_resident_startup_state(
+            broadcasts.try_recv().unwrap(),
+            &initial,
+            startup_stop.as_ref(),
+        );
         assert!(broadcasts.try_recv().is_err());
     }
 
