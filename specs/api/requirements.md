@@ -121,6 +121,12 @@ THE SYSTEM SHALL reject the request without treating it as legacy Stop.
 
 Exact Stop uses `application/vnd.phoenix.exact-stop+json` with a JSON `expected_occurrence` string. The occurrence is an opaque precondition, not proof of authorization. The legacy request does not use that media type and retains transcript-targeted Stop semantics. A Stop acknowledgement is not proof of terminal settlement.
 
+WHEN an owner transcript stream emits a cancellable phase for a materialized direct turn
+THE SYSTEM SHALL include the opaque `direct_stop_occurrence` in that phase's state object in the init or state-change event
+AND SHALL retain the original pairing when replaying a buffered state change.
+
+Shared and peer reads do not expose the Stop occurrence.
+
 ---
 
 ### REQ-API-005: Real-time Streaming

@@ -18,6 +18,12 @@ pub struct ActiveDirectTurn {
     pub generation: u64,
 }
 
+impl ActiveDirectTurn {
+    pub(crate) fn stop_occurrence(&self) -> String {
+        format!("{}:{}", self.turn_id.0, self.generation)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LoadedActiveDirectTurn {
     Unmaterialized {

@@ -5747,11 +5747,9 @@ async fn stream_conversation(
                 get_stream_last_sequence_id(db, id).await,
             )
             .await?;
-            let generation = db
-                .get_conversation(id)
-                .await
-                .map_err(|error| AppError::Internal(error.to_string()))?
-                .transcript_generation;
+            let (conversation, direct_stop) =
+                db.get_conversation_with_active_runtime_turn(id).await?;
+            let generation = conversation.transcript_generation;
             let opening = db
                 .read_continuation_opening_at_snapshot(id, generation, value.3)
                 .await
@@ -5761,12 +5759,11 @@ async fn stream_conversation(
                     }
                     error => AppError::Internal(error.to_string()),
                 })?;
-            Ok((value, opening))
+            Ok((value, opening, conversation, direct_stop))
         })
     })
     .await?;
-    let conversation = stable.conversation;
-    let (stream_value, opening) = stable.value;
+    let (stream_value, opening, conversation, direct_stop) = stable.value;
     let (
         last_sequence_id,
         db_message_selection,
@@ -5877,6 +5874,12 @@ async fn stream_conversation(
         opening: Some(opening.into()),
         sequence_id: init_seq,
         conversation: Box::new(init_conversation),
+        direct_stop: direct_stop.map(|(turn_id, generation)| {
+            crate::runtime::traits::ActiveDirectTurn {
+                turn_id,
+                generation,
+            }
+        }),
         transcript_generation: conversation.transcript_generation,
         transcript,
         steering_messages,
@@ -9529,6 +9532,7 @@ async fn shared_sse_stream(
         opening: Some(opening.into()),
         sequence_id: init_seq,
         conversation: Box::new(enrich_conversation_with_seed(&state, &conversation, false).await?),
+        direct_stop: None,
         transcript_generation: conversation.transcript_generation,
         transcript,
         // Pending steering input is not part of the published transcript.
@@ -10580,7 +10584,10 @@ mod conversation_cwd_validation_tests {
     }
 
     /// The SSE frames of a response, as (event, data) pairs, until `count`.
-    async fn sse_frames(response: Response, count: usize) -> Vec<(String, serde_json::Value)> {
+    pub(super) async fn sse_frames(
+        response: Response,
+        count: usize,
+    ) -> Vec<(String, serde_json::Value)> {
         use futures::StreamExt as _;
         let mut body = response.into_body().into_data_stream();
         let mut text = String::new();
@@ -14719,7 +14726,7 @@ pub(crate) mod hard_delete_cascade_tests {
 
     #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
     async fn exercise_delayed_stop(bind_occurrence: bool) {
-        use phoenix_workflow::{ConversationAuthority, DurableTurn, TurnLifecycle, TurnTerminal};
+        use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
         use tower::ServiceExt as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -14775,8 +14782,32 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .unwrap()
             .unwrap();
-        let bound_stop = |turn: &DurableTurn| {
-            serde_json::json!({ "expected_occurrence": format!("{}:{}", turn.id.0, turn.generation) }).to_string()
+        let read_init_stop = async || {
+            let response = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(format!("/api/conversations/{id}/stream"))
+                        .header("authorization", "Bearer test-password")
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let frames = phoenix_time::timer::timeout(
+                bound,
+                super::conversation_cwd_validation_tests::sse_frames(response, 1),
+            )
+            .await
+            .expect("owner stream init");
+            assert_eq!(frames[0].0, "init");
+            frames[0].1["conversation"]["state"]["direct_stop_occurrence"]
+                .as_str()
+                .expect("cancellable owner phase carries the occurrence")
+                .to_owned()
+        };
+        let bound_stop = |occurrence: String| {
+            serde_json::json!({ "expected_occurrence": occurrence }).to_string()
         };
         let stop_request = |body: Option<String>| {
             let request = axum::http::Request::post(format!("/api/conversations/{id}/cancel"))
@@ -14789,7 +14820,13 @@ pub(crate) mod hard_delete_cascade_tests {
             }
             .unwrap()
         };
-        let delayed_stop = stop_request(bind_occurrence.then(|| bound_stop(&a)));
+        let delayed_stop = if bind_occurrence {
+            let occurrence = read_init_stop().await;
+            assert_eq!(occurrence, format!("{}:{}", a.id.0, a.generation));
+            stop_request(Some(bound_stop(occurrence)))
+        } else {
+            stop_request(None)
+        };
 
         llm.finish_first.notify_one();
         phoenix_time::timer::timeout(bound, wait_for_done())
@@ -14846,7 +14883,9 @@ pub(crate) mod hard_delete_cascade_tests {
                 stop_receipt_request(&app, id, true).await,
                 (StatusCode::OK, serde_json::Value::Null)
             );
-            let stop = read_stop(stop_request(Some(bound_stop(&b)))).await;
+            let occurrence = read_init_stop().await;
+            assert_eq!(occurrence, format!("{}:{}", b.id.0, b.generation));
+            let stop = read_stop(stop_request(Some(bound_stop(occurrence)))).await;
             assert_eq!(stop["ok"], true);
             assert_ne!(stop["no_op"], true);
         } else {

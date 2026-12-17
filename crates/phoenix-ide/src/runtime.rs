@@ -1448,28 +1448,10 @@ impl AdmittedPublication<'_> {
                 sequence_id: seq,
                 state,
                 presentation_mode,
+                direct_stop: None,
                 state_updated_at,
             },
             seq,
-            RingOp::Append,
-        )
-    }
-
-    pub(crate) fn reserved_state_change(
-        self,
-        sequence_id: i64,
-        state: ConvState,
-        presentation_mode: String,
-        state_updated_at: DateTime<Utc>,
-    ) -> Result<usize, ()> {
-        self.send(
-            SseEvent::StateChange {
-                sequence_id,
-                state,
-                presentation_mode,
-                state_updated_at,
-            },
-            sequence_id,
             RingOp::Append,
         )
     }
@@ -2246,6 +2228,7 @@ pub enum SseEvent {
         /// `last_sequence_id` — the snapshot is itself an event.
         sequence_id: i64,
         conversation: Box<EnrichedConversation>,
+        direct_stop: Option<traits::ActiveDirectTurn>,
         transcript: InitTranscript,
         /// Durable server-authoritative steering queue at snapshot time.
         steering_messages: Vec<crate::state_machine::event::SteerEntry>,
@@ -2321,6 +2304,7 @@ pub enum SseEvent {
         sequence_id: i64,
         /// Full typed conversation state
         state: ConvState,
+        direct_stop: Option<traits::ActiveDirectTurn>,
         /// Presentation mode for UI display (`idle`/`working`/`needs_action`/`error`/`done`)
         presentation_mode: String,
         /// Server clock at which the conversation entered this state — the
@@ -6253,6 +6237,7 @@ impl RuntimeManager {
                     sequence_id: seq,
                     presentation_mode: projection.state.presentation_mode().to_string(),
                     state: projection.state.clone(),
+                    direct_stop: None,
                     state_updated_at: projection.state_updated_at,
                 });
             }
@@ -6266,6 +6251,7 @@ impl RuntimeManager {
                 sequence_id: seq,
                 presentation_mode: projection.state.presentation_mode().to_string(),
                 state: projection.state.clone(),
+                direct_stop: None,
                 state_updated_at: projection.state_updated_at,
             });
             executor::emit_terminal_lifecycle_event(&broadcaster);
@@ -10495,7 +10481,7 @@ mod scope_liveness_tests {
             )
             .await
             .unwrap();
-        assert_eq!(receipt, AcknowledgedEventOutcome::Settled);
+        assert_eq!(receipt, AcknowledgedEventOutcome::StopOccurrenceRetired);
         let runtimes = manager.runtimes.read().await;
         assert!(Arc::ptr_eq(
             &runtimes.get(conversation_id).unwrap().identity,
@@ -10578,6 +10564,7 @@ mod scope_liveness_tests {
                 sequence_id,
                 presentation_mode: ConvState::Idle.presentation_mode().to_string(),
                 state: ConvState::Idle,
+                direct_stop: None,
                 state_updated_at: phoenix_time::utc_now(),
             })
             .unwrap();
@@ -15057,6 +15044,7 @@ mod scope_liveness_tests {
                 sequence_id: seq,
                 presentation_mode: idle.presentation_mode().to_string(),
                 state: idle.clone(),
+                direct_stop: None,
                 state_updated_at: phoenix_time::utc_now(),
             })
             .expect("shared channel has receiver");

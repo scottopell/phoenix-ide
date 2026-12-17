@@ -3620,6 +3620,41 @@ fn terminal_commit_timestamp() -> Timestamp {
     Timestamp(seconds)
 }
 
+impl crate::Database {
+    /// Read the phase and its materialized runtime turn from one SQLite snapshot.
+    pub async fn get_conversation_with_active_runtime_turn(
+        &self,
+        conversation_id: &str,
+    ) -> DbResult<(crate::Conversation, Option<(TurnAuthorityId, u64)>)> {
+        let mut tx =
+            crate::settlement_acquire::begin_settlement_read(&self.pool, &self.pool_observer)
+                .await?;
+        let conversation = Self::get_conversation_on(&mut *tx, conversation_id).await?;
+        let active = if conversation.state.allows_user_cancel() {
+            sqlx::query_as::<_, (i64, i64)>(
+                "SELECT turn_id, generation FROM durable_turns
+                 WHERE conversation_id = ?1 AND disposition = 'Runtime'
+                   AND terminal_kind IS NULL AND owns_conversation = 1
+                   AND canonical_message_id IS NOT NULL",
+            )
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .map(|(turn, generation)| {
+                Ok::<_, DbError>((
+                    TurnAuthorityId(to_u64(turn, "turn_id")?),
+                    to_u64(generation, "generation")?,
+                ))
+            })
+            .transpose()?
+        } else {
+            None
+        };
+        tx.rollback().await?;
+        Ok((conversation, active))
+    }
+}
+
 async fn load_active_runtime_turn_tx(
     _pool: &sqlx::SqlitePool,
     tx: &mut sqlx::Transaction<'_, sqlx::Sqlite>,

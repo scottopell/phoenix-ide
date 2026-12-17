@@ -342,7 +342,11 @@ async fn project_sse_wire(
             EventPresentations::load_shared(db, event_messages(&event)).await
         }
     };
-    SseWireEvent::with_presentations(event, &presentations)
+    let stop_audience = match audience {
+        SseStreamAudience::Authenticated => super::wire::StopOccurrenceAudience::Owner,
+        SseStreamAudience::SharedTranscript => super::wire::StopOccurrenceAudience::Redacted,
+    };
+    SseWireEvent::project(event, &presentations, stop_audience)
 }
 
 #[cfg(test)]
@@ -384,6 +388,7 @@ mod tests {
             SseEvent::Init {
                 sequence_id,
                 conversation,
+                direct_stop: _,
                 transcript,
                 steering_messages,
                 agent_working,
@@ -477,6 +482,7 @@ mod tests {
                 sequence_id,
                 state,
                 presentation_mode,
+                direct_stop: _,
                 state_updated_at,
             } => {
                 let mut obj = json!({
@@ -829,6 +835,7 @@ mod tests {
         let init = SseEvent::Init {
             sequence_id: 1,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(messages),
             opening: None,
@@ -940,6 +947,7 @@ mod tests {
                 sequence_id: 1,
                 state,
                 presentation_mode: "idle".into(),
+                direct_stop: None,
                 state_updated_at: ts(),
             };
             let wire = typed_sse_event_to_value(&event);
@@ -954,6 +962,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 42,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(vec![
                 fixture_user_message(),
@@ -1011,6 +1020,7 @@ mod tests {
                 sequence_id: 44,
                 state: ConvState::LlmRequesting { attempt: 1 },
                 presentation_mode: "working".to_string(),
+                direct_stop: None,
                 state_updated_at: ts(),
             },
             SseEvent::Message {
@@ -1022,6 +1032,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 45,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(vec![fixture_user_message()]),
             steering_messages: Vec::new(),
@@ -1071,6 +1082,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 99,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(vec![fixture_user_message()]),
             steering_messages: Vec::new(),
@@ -1240,6 +1252,7 @@ mod tests {
             sequence_id: 13,
             state: ConvState::Idle,
             presentation_mode: "idle".to_string(),
+            direct_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1255,6 +1268,7 @@ mod tests {
             sequence_id: 13,
             state,
             presentation_mode: "error".to_string(),
+            direct_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1274,6 +1288,7 @@ mod tests {
                 resets_at: None,
             },
             presentation_mode: "error".to_string(),
+            direct_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1289,6 +1304,7 @@ mod tests {
             sequence_id: 14,
             state: ConvState::LlmRequesting { attempt: 1 },
             presentation_mode: "working".to_string(),
+            direct_stop: None,
             state_updated_at: ts(),
         };
         assert_parity(&event);
@@ -1422,6 +1438,7 @@ mod tests {
             opening: None,
             sequence_id: 7,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: Vec::new(),
@@ -1723,6 +1740,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: 24,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: vec![fixture_steer_entry("durable-steer")],
@@ -1798,6 +1816,7 @@ mod tests {
             sequence_id: seq,
             state: ConvState::LlmRequesting { attempt: 1 },
             presentation_mode: "working".to_string(),
+            direct_stop: None,
             state_updated_at: ts(),
         });
         let _ = broadcaster.send_seq(|seq| SseEvent::Token {
@@ -1826,6 +1845,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: init_seq,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: Vec::new(),
@@ -1928,6 +1948,7 @@ mod tests {
             opening: Some(crate::api::types::ContinuationOpeningView::None),
             sequence_id: init_seq,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 1,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: Vec::new(),
@@ -1965,6 +1986,7 @@ mod tests {
             opening: Some(super::super::types::ContinuationOpeningView::None),
             sequence_id: 24,
             conversation: Box::new(fixture_enriched_conversation()),
+            direct_stop: None,
             transcript_generation: 2,
             transcript: crate::runtime::InitTranscript::Complete(Vec::new()),
             steering_messages: vec![],
@@ -1978,6 +2000,63 @@ mod tests {
             pending_events,
             pending_truncated: false,
             sub_agent_activity: Vec::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn stop_occurrence_is_owner_only_and_keeps_its_original_phase() {
+        use crate::runtime::traits::ActiveDirectTurn;
+        use phoenix_workflow::TurnAuthorityId;
+
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let earlier = ActiveDirectTurn {
+            turn_id: TurnAuthorityId(19),
+            generation: 2,
+        };
+        let current = ActiveDirectTurn {
+            turn_id: TurnAuthorityId(20),
+            generation: 1,
+        };
+        let state = crate::db::ConvState::LlmRequesting { attempt: 1 };
+        let event = SseEvent::StateChange {
+            sequence_id: 22,
+            presentation_mode: state.presentation_mode().to_owned(),
+            state: state.clone(),
+            direct_stop: Some(earlier),
+            state_updated_at: ts(),
+        };
+        let mut init = update_test_init(vec![event.clone()]);
+        if let SseEvent::Init {
+            conversation,
+            direct_stop,
+            ..
+        } = &mut init
+        {
+            conversation.inner.0.state = state;
+            *direct_stop = Some(current);
+        }
+        for (carrier, expected) in [
+            (event, vec![("/state/direct_stop_occurrence", "19:2")]),
+            (
+                init,
+                vec![
+                    ("/conversation/state/direct_stop_occurrence", "20:1"),
+                    ("/pending_events/0/state/direct_stop_occurrence", "19:2"),
+                ],
+            ),
+        ] {
+            let owner =
+                project_sse_wire(&db, SseStreamAudience::Authenticated, carrier.clone()).await;
+            let shared = project_sse_wire(&db, SseStreamAudience::SharedTranscript, carrier).await;
+            let owner = serde_json::to_value(owner).unwrap();
+            let shared = serde_json::to_value(shared).unwrap();
+            for (path, occurrence) in expected {
+                assert_eq!(
+                    owner.pointer(path).and_then(Value::as_str),
+                    Some(occurrence)
+                );
+                assert!(shared.pointer(path).is_none());
+            }
         }
     }
 

@@ -254,7 +254,7 @@ pub enum SseWireEvent {
         /// `SseWireEvent`'s enum discriminant small (matches the upstream
         /// `SseEvent::Init.conversation: Box<_>` indirection).
         #[ts(type = "unknown")]
-        conversation: Box<EnrichedConversation>,
+        conversation: Box<InitConversation>,
         /// `EnrichedMessage` is exported as its own generated type for
         /// callers that want the Rust-derived shape, but the init payload
         /// carries it as `unknown[]` so the UI's hand-authored `Message`
@@ -559,6 +559,41 @@ impl SseWireEvent {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct InitConversation {
+    inner: EnrichedConversation,
+    direct_stop: Option<crate::runtime::traits::ActiveDirectTurn>,
+}
+
+impl Serialize for InitConversation {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut conversation =
+            serde_json::to_value(&self.inner).map_err(serde::ser::Error::custom)?;
+        if let Some(state) = conversation.get_mut("state") {
+            add_direct_stop_occurrence(state, self.direct_stop.as_ref());
+        }
+        conversation.serialize(serializer)
+    }
+}
+
+fn add_direct_stop_occurrence(
+    state: &mut serde_json::Value,
+    target: Option<&crate::runtime::traits::ActiveDirectTurn>,
+) {
+    if let (Some(target), Some(fields)) = (target, state.as_object_mut()) {
+        fields.insert(
+            "direct_stop_occurrence".into(),
+            target.stop_occurrence().into(),
+        );
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum StopOccurrenceAudience {
+    Owner,
+    Redacted,
+}
+
 impl SseWireEvent {
     /// Observability-only JSON size of the base event with redacted presentations.
     /// Excludes database-backed private presentation data and SSE framing; this is
@@ -571,15 +606,24 @@ impl SseWireEvent {
         serde_json::to_vec(&wire).map(|bytes| bytes.len())
     }
 
-    #[allow(clippy::too_many_lines)]
     pub(crate) fn with_presentations(
         event: SseEvent,
         presentations: &super::event_presentation::EventPresentations,
+    ) -> Self {
+        Self::project(event, presentations, StopOccurrenceAudience::Redacted)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn project(
+        event: SseEvent,
+        presentations: &super::event_presentation::EventPresentations,
+        stop_audience: StopOccurrenceAudience,
     ) -> Self {
         match event {
             SseEvent::Init {
                 sequence_id,
                 conversation,
+                direct_stop,
                 transcript,
                 steering_messages,
                 agent_working,
@@ -598,7 +642,13 @@ impl SseWireEvent {
                 let (messages, transcript_coverage) = transcript.into_parts();
                 SseWireEvent::Init {
                     sequence_id,
-                    conversation,
+                    conversation: Box::new(InitConversation {
+                        inner: *conversation,
+                        direct_stop: match stop_audience {
+                            StopOccurrenceAudience::Owner => direct_stop,
+                            StopOccurrenceAudience::Redacted => None,
+                        },
+                    }),
                     messages: messages
                         .iter()
                         .map(|message| presentations.enrich(message))
@@ -618,7 +668,7 @@ impl SseWireEvent {
                     pending_anchor_sequence_id,
                     pending_events: pending_events
                         .into_iter()
-                        .map(|event| Self::with_presentations(event, presentations))
+                        .map(|event| Self::project(event, presentations, stop_audience))
                         .collect(),
                     pending_truncated,
                     opening,
@@ -660,12 +710,17 @@ impl SseWireEvent {
                 sequence_id,
                 state,
                 presentation_mode,
+                direct_stop,
                 state_updated_at,
             } => {
                 let error = state.error_kind().map(ErrorPresentation::from_kind);
+                let mut state = crate::runtime::public_conversation_state(&state);
+                if matches!(stop_audience, StopOccurrenceAudience::Owner) {
+                    add_direct_stop_occurrence(&mut state, direct_stop.as_ref());
+                }
                 SseWireEvent::StateChange {
                     sequence_id,
-                    state: crate::runtime::public_conversation_state(&state),
+                    state,
                     presentation_mode,
                     state_updated_at,
                     error,

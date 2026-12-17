@@ -3500,6 +3500,20 @@ where
         Ok(())
     }
 
+    fn direct_state_event(&self, sequence_id: i64) -> SseEvent {
+        SseEvent::StateChange {
+            sequence_id,
+            state: self.state.clone(),
+            direct_stop: self
+                .active_direct_turn
+                .as_deref()
+                .filter(|_| self.state.allows_user_cancel())
+                .cloned(),
+            presentation_mode: self.state.presentation_mode().to_string(),
+            state_updated_at: self.state_updated_at,
+        }
+    }
+
     fn publish_live_state_admitted(&self) {
         if let Some(tx) = &self.state_watcher {
             let _ = tx.send(self.state.clone());
@@ -6131,11 +6145,9 @@ where
                                             let _ = self
                                                 .broadcast_tx
                                                 .admitted_publication(admitted)
-                                                .state_change(
-                                                    self.state.clone(),
-                                                    self.state.presentation_mode().to_string(),
-                                                    self.state_updated_at,
-                                                );
+                                                .event(|sequence_id| {
+                                                    self.direct_state_event(sequence_id)
+                                                });
                                         }
                                         result
                                     }
@@ -6169,11 +6181,7 @@ where
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
-                                        .state_change(
-                                            self.state.clone(),
-                                            self.state.presentation_mode().to_string(),
-                                            self.state_updated_at,
-                                        );
+                                        .event(|sequence_id| self.direct_state_event(sequence_id));
                                 }
                                 result
                             }
@@ -6194,11 +6202,7 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .state_change(
-                                    self.state.clone(),
-                                    self.state.presentation_mode().to_string(),
-                                    self.state_updated_at,
-                                );
+                                .event(|sequence_id| self.direct_state_event(sequence_id));
                             Ok(None)
                         }
                         ClassifiedEffect::Control(ControlEffect::NotifyAgentDone) => {
@@ -6808,11 +6812,7 @@ where
             let _ = self
                 .broadcast_tx
                 .admitted_publication(admitted)
-                .state_change(
-                    self.state.clone(),
-                    self.state.presentation_mode().to_string(),
-                    self.state_updated_at,
-                );
+                .event(|sequence_id| self.direct_state_event(sequence_id));
         }
         Ok(None)
     }
@@ -7234,12 +7234,7 @@ where
         self.settle_turn_span();
         let _ = self
             .broadcast_tx
-            .send_seq(|sequence_id| SseEvent::StateChange {
-                sequence_id,
-                state: self.state.clone(),
-                state_updated_at: self.state_updated_at,
-                presentation_mode: self.state.presentation_mode().to_string(),
-            });
+            .send_seq(|sequence_id| self.direct_state_event(sequence_id));
         true
     }
 
@@ -9240,11 +9235,7 @@ where
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
-                                        .state_change(
-                                            self.state.clone(),
-                                            self.state.presentation_mode().to_string(),
-                                            self.state_updated_at,
-                                        );
+                                        .event(|sequence_id| self.direct_state_event(sequence_id));
                                 }
                                 if matches!(
                                     &self.state,
@@ -9294,11 +9285,7 @@ where
                                 let _ = self
                                     .broadcast_tx
                                     .admitted_publication(admitted)
-                                    .state_change(
-                                        self.state.clone(),
-                                        self.state.presentation_mode().to_string(),
-                                        self.state_updated_at,
-                                    );
+                                    .event(|sequence_id| self.direct_state_event(sequence_id));
                                 return Ok(None);
                             }
                         }
@@ -9319,11 +9306,7 @@ where
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .state_change(
-                                self.state.clone(),
-                                self.state.presentation_mode().to_string(),
-                                self.state_updated_at,
-                            );
+                            .event(|sequence_id| self.direct_state_event(sequence_id));
                         return Ok(None);
                     }
                 };
@@ -9350,11 +9333,8 @@ where
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .reserved_event(sequence_id, |sequence_id| SseEvent::StateChange {
-                                sequence_id,
-                                state: self.state.clone(),
-                                presentation_mode: self.state.presentation_mode().to_string(),
-                                state_updated_at: self.state_updated_at,
+                            .reserved_event(sequence_id, |sequence_id| {
+                                self.direct_state_event(sequence_id)
                             });
                         drop(reserved_range);
                     }
@@ -9610,11 +9590,8 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .reserved_event(seq, |sequence_id| SseEvent::StateChange {
-                                    sequence_id,
-                                    state: self.state.clone(),
-                                    presentation_mode: self.state.presentation_mode().to_string(),
-                                    state_updated_at: self.state_updated_at,
+                                .reserved_event(seq, |sequence_id| {
+                                    self.direct_state_event(sequence_id)
                                 });
                             drop(reserved_range);
                             return Ok(None);
@@ -9631,11 +9608,7 @@ where
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .state_change(
-                                self.state.clone(),
-                                self.state.presentation_mode().to_string(),
-                                self.state_updated_at,
-                            );
+                            .event(|sequence_id| self.direct_state_event(sequence_id));
                         self.active_direct_turn = None;
                         self.pending_direct_turn_terminal = None;
                         self.direct_turn_cancellation_initiated = None;
@@ -9673,21 +9646,14 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .state_change(
-                                    self.state.clone(),
-                                    self.state.presentation_mode().to_string(),
-                                    self.state_updated_at,
-                                );
+                                .event(|sequence_id| self.direct_state_event(sequence_id));
                             return Ok(None);
                         }
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .reserved_event(seq, |sequence_id| SseEvent::StateChange {
-                                sequence_id,
-                                state: self.state.clone(),
-                                presentation_mode: self.state.presentation_mode().to_string(),
-                                state_updated_at: self.state_updated_at,
+                            .reserved_event(seq, |sequence_id| {
+                                self.direct_state_event(sequence_id)
                             });
                         drop(reserved_range);
                     }
@@ -10202,10 +10168,7 @@ where
                 Ok(None)
             }
             ControlEffect::NotifyStateChange => {
-                let state = self.state.clone();
-                let state_name = state.variant_name();
-                let presentation_mode = state.presentation_mode().to_string();
-                let state_updated_at = self.state_updated_at;
+                let state_name = self.state.variant_name();
                 let receiver_count_before = self.broadcast_tx.receiver_count();
                 let conv_id = self.context.conversation_id.clone();
                 let send_result = self.broadcast_tx.send_seq(|seq| {
@@ -10216,12 +10179,7 @@ where
                         receiver_count = receiver_count_before,
                         "broadcasting conversation state_change"
                     );
-                    SseEvent::StateChange {
-                        sequence_id: seq,
-                        state,
-                        presentation_mode,
-                        state_updated_at,
-                    }
+                    self.direct_state_event(seq)
                 });
                 if let Ok(receiver_count) = send_result {
                     tracing::debug!(
@@ -10244,6 +10202,7 @@ where
                 let _ = self.broadcast_tx.send_seq(|seq| SseEvent::StateChange {
                     sequence_id: seq,
                     state: ConvState::ContextExhausted { summary },
+                    direct_stop: None,
                     presentation_mode: "needs_action".to_string(),
                     state_updated_at: self.state_updated_at,
                 });
@@ -10336,12 +10295,9 @@ where
                     let _ = self
                         .broadcast_tx
                         .admitted_publication(admitted)
-                        .reserved_state_change(
-                            message.sequence_id,
-                            self.state.clone(),
-                            self.state.presentation_mode().to_string(),
-                            self.state_updated_at,
-                        );
+                        .reserved_event(message.sequence_id, |sequence_id| {
+                            self.direct_state_event(sequence_id)
+                        });
                 }
             }
         }
@@ -10363,11 +10319,7 @@ where
                 let _ = self
                     .broadcast_tx
                     .admitted_publication(admitted)
-                    .state_change(
-                        self.state.clone(),
-                        self.state.presentation_mode().to_string(),
-                        self.state_updated_at,
-                    );
+                    .event(|sequence_id| self.direct_state_event(sequence_id));
                 self.publish_live_state_admitted();
                 tracing::debug!(
                     conversation_id = %self.context.conversation_id,
@@ -10487,6 +10439,7 @@ where
                     sequence_id,
                     state,
                     presentation_mode: "normal".to_string(),
+                    direct_stop: None,
                     state_updated_at,
                 });
             return Ok(());
@@ -10862,12 +10815,9 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .reserved_state_change(
-                                    sequence_id,
-                                    self.state.clone(),
-                                    self.state.presentation_mode().to_string(),
-                                    self.state_updated_at,
-                                );
+                                .reserved_event(sequence_id, |sequence_id| {
+                                    self.direct_state_event(sequence_id)
+                                });
                         }
                     }
                     self.tracking_observation_pending = false;
