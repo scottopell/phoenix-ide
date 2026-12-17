@@ -26,6 +26,7 @@ vi.mock('../api', async () => {
       ...actual.api,
       getConversation: vi.fn(),
       getLastDirectTurnCancellation: vi.fn<typeof actual.api.getLastDirectTurnCancellation>(async () => null),
+      cancelConversation: vi.fn<typeof actual.api.cancelConversation>(),
       getConversationBySlug: vi.fn(),
       getConversationRoute: vi.fn(),
       getConversationRouteBySlug: vi.fn(),
@@ -490,6 +491,21 @@ describe('live work-scope load admission in DesktopLayout', () => {
 });
 
 describe('ConversationPage cancellation history', () => {
+  it('rereads settled history after Stop without waiting for a phase event', async () => {
+    vi.mocked(api.cancelConversation).mockImplementationOnce(async () => {
+      vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({
+        transcript_id: conversationId, turn_id: '88', settled_generation: '2', kind: 'explicit_stop',
+      });
+      return { ok: true };
+    });
+    renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1 } }));
+    const stop = await screen.findByRole('button', { name: 'Stop', exact: true });
+    expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
+    fireEvent.click(stop);
+    expect(await screen.findByText(/turn 88: Stopped by an explicit Stop/)).toBeInTheDocument();
+    expect(api.cancelConversation).toHaveBeenCalledWith(conversationId);
+  });
+
   it.each([true, false])('loads only on the owner view with controls enabled: %s', async (enabled) => {
     if (enabled) {
       vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({

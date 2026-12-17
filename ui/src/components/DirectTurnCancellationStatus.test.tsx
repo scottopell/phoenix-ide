@@ -20,14 +20,14 @@ it('reads the settled occurrence after terminal SSE progress and keeps it labell
     .mockResolvedValueOnce({
       transcript_id: 'current', turn_id: '43', settled_generation: '2', kind: 'unknown',
     });
-  const view = render(<DirectTurnCancellationStatus conversationId="current" phaseSequence={1} connected />);
+  const view = render(<DirectTurnCancellationStatus conversationId="current" phaseSequence={1} stopHistoryRefresh={0} connected />);
   await waitFor(() => expect(getReceipt).toHaveBeenCalledTimes(1));
   expect(screen.queryByRole('status')).toBeNull();
 
-  view.rerender(<DirectTurnCancellationStatus conversationId="current" phaseSequence={2} connected />);
+  view.rerender(<DirectTurnCancellationStatus conversationId="current" phaseSequence={2} stopHistoryRefresh={0} connected />);
   await screen.findByText('Cancellation history · turn 41: Stopped by an explicit Stop');
-  view.rerender(<DirectTurnCancellationStatus conversationId="current" phaseSequence={3} connected />);
+  view.rerender(<DirectTurnCancellationStatus conversationId="current" phaseSequence={3} stopHistoryRefresh={0} connected />);
   await screen.findByText('Cancellation history · turn 42: Interrupted by the runtime');
-  view.rerender(<DirectTurnCancellationStatus conversationId="current" phaseSequence={4} connected />);
+  view.rerender(<DirectTurnCancellationStatus conversationId="current" phaseSequence={4} stopHistoryRefresh={0} connected />);
   await screen.findByText('Cancellation history · turn 43: Cancelled · cause unknown');
 });

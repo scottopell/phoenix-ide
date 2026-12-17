@@ -8,10 +8,11 @@ const description: Record<DirectTurnCancellationReceipt['kind'], string> = {
 };
 
 export function DirectTurnCancellationStatus({
-  conversationId, phaseSequence, connected,
+  conversationId, phaseSequence, stopHistoryRefresh, connected,
 }: {
   conversationId: string;
   phaseSequence: number;
+  stopHistoryRefresh: number;
   connected: boolean;
 }) {
   const [receipt, setReceipt] = useState<DirectTurnCancellationReceipt | null>(null);
@@ -23,7 +24,7 @@ export function DirectTurnCancellationStatus({
       if (!controller.signal.aborted) setReceipt(null);
     });
     return () => controller.abort();
-  }, [conversationId, phaseSequence, connected]);
+  }, [conversationId, phaseSequence, stopHistoryRefresh, connected]);
 
   if (!receipt) return null;
   return (

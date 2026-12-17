@@ -420,6 +420,7 @@ function ConversationPageContent({
   // Page-level state — not conversation data
   const [error, setError] = useState<string | null>(null);
   const [discardingCreation, setDiscardingCreation] = useState(false);
+  const [stopHistoryRefresh, setStopHistoryRefresh] = useState(0);
   // Bumped by every user send or dismissal; see ErrorBanner `userActionSeq`.
   const userActionSeqRef = useRef(0);
   const historyGenerationRef = useRef(0);
@@ -1492,6 +1493,7 @@ function ConversationPageContent({
       const response = await api.cancelConversation(conversationId);
       if (!response.ok) throw new Error('Stop was not accepted');
       if (response.no_op) showInfo('Stop did not cancel a turn');
+      else setStopHistoryRefresh((revision) => revision + 1);
     } catch (err) {
       showError(err instanceof Error ? err.message : 'Unable to request Stop');
     }
@@ -2298,6 +2300,7 @@ function ConversationPageContent({
           key={conversationId}
           conversationId={conversationId}
           phaseSequence={atom.phaseLastAppliedEventSeq}
+          stopHistoryRefresh={stopHistoryRefresh}
           connected={isConnected}
         />
       )}
