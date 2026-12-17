@@ -2005,7 +2005,7 @@ mod tests {
 
     #[tokio::test]
     async fn stop_occurrence_is_owner_only_and_keeps_its_original_phase() {
-        use crate::runtime::traits::ActiveDirectTurn;
+        use crate::runtime::traits::{ActiveDirectTurn, RuntimeStopOccurrence};
         use phoenix_workflow::TurnAuthorityId;
 
         let db = crate::db::Database::open_in_memory().await.unwrap();
@@ -2022,20 +2022,18 @@ mod tests {
             sequence_id: 22,
             presentation_mode: state.presentation_mode().to_owned(),
             state: state.clone(),
-            runtime_stop: Some(crate::runtime::traits::RuntimeStopOccurrence::Direct(
-                earlier,
-            )),
+            runtime_stop: Some(RuntimeStopOccurrence::Direct(earlier)),
             state_updated_at: ts(),
         };
         let mut init = update_test_init(vec![event.clone()]);
         if let SseEvent::Init {
             conversation,
-            direct_stop,
+            runtime_stop,
             ..
         } = &mut init
         {
             conversation.inner.0.state = state;
-            *direct_stop = Some(current);
+            *runtime_stop = Some(RuntimeStopOccurrence::Direct(current));
         }
         for (carrier, expected) in [
             (event, vec![("/state/stop_occurrence", "19:2")]),

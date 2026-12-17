@@ -107,7 +107,7 @@ interface InputAreaProps {
    * display the error inline without clearing the draft.
    */
   onSend: (text: string, images: ImageData[], files: FileAttachment[]) => Promise<void> | void;
-  onCancel?: () => void;
+  onCancel?: (() => void) | undefined;
   onRetry: (localId: string) => void;
   onDismissError?: (localId: string) => void;
   readOnly?: boolean;
