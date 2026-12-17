@@ -14814,6 +14814,78 @@ pub(crate) mod hard_delete_cascade_tests {
         exercise_delayed_stop(true).await;
     }
 
+    #[tokio::test]
+    async fn rendered_stop_reaches_only_its_execution_after_reconnect() {
+        let Some(chromium) = std::env::var_os("PHOENIX_CHROME_EXECUTABLE") else {
+            eprintln!(
+                "browser fixture requires PHOENIX_CHROME_EXECUTABLE (set in hosted Rust lanes)"
+            );
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let db =
+            Database::open_migrated_for_test(dir.path().join("browser-stop.db").to_str().unwrap())
+                .await
+                .unwrap();
+        let llm = Arc::new(SuccessorStopTestLlm::default());
+        let mut state = make_test_state_with_db_and_llm(db.clone(), llm.clone());
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse("test-password".into())
+                .unwrap(),
+        );
+        let id = "rendered-exact-stop";
+        db.create_conversation(id, id, dir.path().to_str().unwrap(), true, None, None)
+            .await
+            .unwrap();
+        state.runtime.start_sub_agent_handler().await;
+        state.runtime.start_direct_turn_worker().await.unwrap();
+        let app = create_router(state).route(
+            "/api/__test/release-first-stop-turn",
+            axum::routing::post(move || async move {
+                llm.finish_first.notify_one();
+                StatusCode::NO_CONTENT
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+        let result = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(150),
+            tokio::process::Command::new("node")
+                .current_dir(ui)
+                .arg("scripts/check-exact-stop.mjs")
+                .arg(address.port().to_string())
+                .arg(id)
+                .arg(chromium)
+                .kill_on_drop(true)
+                .status(),
+        )
+        .await;
+        server.abort();
+        assert!(result
+            .expect("browser fixture timed out")
+            .unwrap()
+            .success());
+        let receipt = db
+            .workflow_repository()
+            .last_direct_turn_cancellation(id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            receipt.source,
+            Some(phoenix_workflow::CancellationSource::OwnerAuthenticatedStop)
+        );
+    }
+
     #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
     async fn exercise_delayed_stop(bind_occurrence: bool) {
         use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
