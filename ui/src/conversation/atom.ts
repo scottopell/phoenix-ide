@@ -313,7 +313,7 @@ export type SSEAction =
       error?: ErrorPresentation;
       epoch?: number;
     }
-  | { type: 'sse_agent_done'; sequenceId: number; preserveInitPhase?: true; epoch?: number }
+  | { type: 'sse_agent_done'; sequenceId: number; epoch?: number }
   | { type: 'sse_token'; sequenceId: number; delta: string; requestId: string; epoch?: number }
   | {
       // REQ-WPV-007: first-byte marker for the LLM request identified by
@@ -883,10 +883,8 @@ function applyWireActionBody(atom: ConversationAtom, action: SSEAction): Convers
     case 'sse_agent_done':
       return {
         ...atom,
-        ...(action.preserveInitPhase ? {} : {
-          phase: { type: 'idle' },
-          phaseLastAppliedEventSeq: action.sequenceId,
-        }),
+        phase: { type: 'idle' },
+        phaseLastAppliedEventSeq: action.sequenceId,
         streamingBuffer: null,
         firstByteRequestId: null,
         turnRetryContext: null,
@@ -1120,7 +1118,7 @@ function isStaleEpoch(atom: ConversationAtom, action: SSEAction): boolean {
  * `init` itself is excluded from the ring by construction
  * (`sse_wire.allium`); we don't recurse into a nested `sse_init`.
  */
-function applyPendingEvent(atom: ConversationAtom, entry: unknown, preserveInitPhase: boolean): ConversationAtom {
+function applyPendingEvent(atom: ConversationAtom, entry: unknown): ConversationAtom {
   if (!entry || typeof entry !== 'object') {
     if (import.meta.env.DEV) {
       console.warn('[sse] dropping malformed pending entry (not an object)', { entry });
@@ -1152,9 +1150,6 @@ function applyPendingEvent(atom: ConversationAtom, entry: unknown, preserveInitP
           console.warn('[sse] dropping malformed pending state_change entry', { issues: res.issues });
         }
         return atom;
-      }
-      if (preserveInitPhase) {
-        return conversationReducer(atom, { type: 'sse_sequence_consumed', sequenceId: res.output.sequence_id });
       }
       return conversationReducer(atom, {
         type: 'sse_state_change',
@@ -1220,7 +1215,6 @@ function applyPendingEvent(atom: ConversationAtom, entry: unknown, preserveInitP
       return conversationReducer(atom, {
         type: 'sse_agent_done',
         sequenceId: res.output.sequence_id,
-        ...(preserveInitPhase && { preserveInitPhase: true }),
       });
     }
     case 'llm_first_byte': {
@@ -1557,10 +1551,21 @@ export function conversationReducer(
           pendingCount: p.pendingEvents.length,
         });
       }
-      // The owner Stop pair in init is read after the server captures pending events.
-      const preserveInitPhase = p.phase.stopOccurrence !== undefined;
+      // Init's owner phase/Stop pair is sampled after the pending frontier.
+      // Fold the older phase events for their cleanup effects, then retain the
+      // sampled pair rather than exposing a replayed occurrence as current.
+      const initPhase = next;
       for (const entry of p.pendingEvents) {
-        next = applyPendingEvent(next, entry, preserveInitPhase);
+        next = applyPendingEvent(next, entry);
+      }
+      if (initPhase.phase.stopOccurrence !== undefined) {
+        next = {
+          ...next,
+          phase: initPhase.phase,
+          phaseLastAppliedEventSeq: initPhase.phaseLastAppliedEventSeq,
+          phaseStateUpdatedAt: initPhase.phaseStateUpdatedAt,
+          toolExecutingStartedAt: initPhase.toolExecutingStartedAt,
+        };
       }
 
       // Phase 3 — safety belt. Cover the cases where pendingEvents was

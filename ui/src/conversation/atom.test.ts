@@ -961,6 +961,25 @@ describe('conversationReducer', () => {
       expect(stale.phase).toBe(next.phase);
     });
 
+    it('runs pending phase cleanup without replacing the accepted Stop occurrence', () => {
+      const phase = { type: 'llm_requesting', attempt: 1, stopOccurrence: '20:1' } as const;
+      const next = dispatch(createInitialAtom(), {
+        type: 'sse_init',
+        payload: makeInitPayload({
+          phase,
+          lastAppliedEventSeq: 7,
+          pendingAnchorSequenceId: 5,
+          pendingEvents: [
+            { type: 'llm_first_byte', sequence_id: 6, request_id: 'old-request' },
+            stateChangeEntry(7, { type: 'llm_requesting', attempt: 1, stop_occurrence: '19:2' }),
+          ],
+        }),
+      });
+      expect(next.phase).toEqual(phase);
+      expect(next.lastAppliedEventSeq).toBe(7);
+      expect(next.firstByteRequestId).toBeNull();
+    });
+
     it('reconnect buffers a pending eager Message when an earlier event is missing', () => {
       const existing = makeMessage(3, 'user');
       const atom: ConversationAtom = {

@@ -506,7 +506,7 @@ describe('ConversationPage cancellation history', () => {
     expect(api.cancelConversation).toHaveBeenCalledWith(conversationId, '88:2');
   });
 
-  it('keeps a delayed rendered Stop bound to its original turn', async () => {
+  it('keeps the sent Stop bound and does not refresh history on a stale reply', async () => {
     const { api: actualApi } = await vi.importActual<typeof import('../api')>('../api');
     vi.mocked(api.cancelConversation)
       .mockImplementationOnce(actualApi.cancelConversation)
@@ -552,7 +552,7 @@ describe('ConversationPage cancellation history', () => {
 
   it('does not send a legacy Stop when the phase has no occurrence', async () => {
     renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1 } }));
-    fireEvent.click(await screen.findByRole('button', { name: /^Stop$/ }));
+    expect(await screen.findByRole('button', { name: /^Stop$/ })).toBeDisabled();
     expect(api.cancelConversation).not.toHaveBeenCalled();
   });
 

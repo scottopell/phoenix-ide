@@ -3542,17 +3542,58 @@ where
         state_updated_at: DateTime<Utc>,
         publish: bool,
     ) -> Result<(), String> {
-        let _owner = self.live_state_owner()?;
         let next_execution = resident_execution(&state);
-        if next_execution != resident_execution(&self.state) || self.resident_stop.is_none() {
-            self.resident_stop = next_execution.map(|_| uuid::Uuid::new_v4());
-        }
+        let stop = if next_execution == resident_execution(&self.state) {
+            self.resident_stop
+        } else {
+            None
+        };
+        let stop = next_execution.map(|_| stop.unwrap_or_else(uuid::Uuid::new_v4));
+        self.install_live_state_with_stop(state, state_updated_at, stop, publish)
+    }
+
+    fn install_live_state_with_stop(
+        &mut self,
+        state: ConvState,
+        state_updated_at: DateTime<Utc>,
+        resident_stop: Option<uuid::Uuid>,
+        publish: bool,
+    ) -> Result<(), String> {
+        let _owner = self.live_state_owner()?;
         self.state = state;
         self.state_updated_at = state_updated_at;
+        self.resident_stop = resident_stop;
         if publish {
             self.publish_live_state_admitted();
         }
         Ok(())
+    }
+
+    fn reconcile_live_state(
+        &mut self,
+        state: ConvState,
+        state_updated_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        use super::traits::RuntimeStopOccurrence;
+        let published_stop = self.live_state_watcher.as_ref().and_then(|watcher| {
+            let live = watcher.borrow();
+            if live.phase == state && live.updated_at == state_updated_at {
+                if let Some(RuntimeStopOccurrence::Resident(stop)) = &live.stop {
+                    return Some(*stop);
+                }
+            }
+            None
+        });
+        let stop = resident_execution(&state).map(|_| {
+            published_stop
+                .or_else(|| {
+                    (self.state == state && self.state_updated_at == state_updated_at)
+                        .then_some(self.resident_stop)
+                        .flatten()
+                })
+                .unwrap_or_else(uuid::Uuid::new_v4)
+        });
+        self.install_live_state_with_stop(state, state_updated_at, stop, true)
     }
 
     fn runtime_stop_occurrence(&self) -> Option<super::traits::RuntimeStopOccurrence> {
@@ -5763,6 +5804,7 @@ where
         // threads this same value into the DB write, so the persisted row and
         // the SSE value match exactly.
         let old_state_updated_at = self.state_updated_at;
+        let old_resident_stop = self.resident_stop;
         let old_deadline = self.deadline;
         let is_direct_turn_adoption = result
             .effects
@@ -5975,9 +6017,10 @@ where
             match Box::pin(self.prepare_steering_drain(&old_state, is_error_dismissal)).await {
                 Ok(drain) => drain,
                 Err(error) => {
-                    self.install_live_state(
+                    self.install_live_state_with_stop(
                         old_state,
                         old_state_updated_at,
+                        old_resident_stop,
                         !authority.requires_committed_state(),
                     )?;
                     self.deadline = old_deadline;
@@ -6005,7 +6048,13 @@ where
                 drain_event,
                 projection_guard,
                 clears_pending_trusted_after_commit,
-                (&old_state, old_state_updated_at, old_deadline, authority),
+                (
+                    &old_state,
+                    old_state_updated_at,
+                    old_resident_stop,
+                    old_deadline,
+                    authority,
+                ),
                 &mut generated_events,
             ))
             .await?;
@@ -6340,7 +6389,12 @@ where
                             && self.recovery_disposition
                                 == RuntimeRecoveryDisposition::RecreateFromDatabase =>
                     {
-                        self.install_live_state(old_state, old_state_updated_at, false)?;
+                        self.install_live_state_with_stop(
+                            old_state,
+                            old_state_updated_at,
+                            old_resident_stop,
+                            false,
+                        )?;
                         return Err(error);
                     }
                     Err(error)
@@ -6356,15 +6410,17 @@ where
                         if terminal_direct_turn_transition {
                             self.state = old_state.clone();
                             self.state_updated_at = old_state_updated_at;
+                            self.resident_stop = old_resident_stop;
                             if authority.requires_committed_state() {
                                 self.deadline = old_deadline;
                             } else {
                                 self.manage_deadline(&failed_state);
                             }
                         } else {
-                            self.install_live_state(
+                            self.install_live_state_with_stop(
                                 old_state.clone(),
                                 old_state_updated_at,
+                                old_resident_stop,
                                 !authority.requires_committed_state(),
                             )?;
                             if authority.requires_committed_state() {
@@ -6444,7 +6500,12 @@ where
                     == CreationSettlementDisposition::StaleAuthority
                 {
                     let failed_state = self.state.clone();
-                    self.install_live_state(old_state.clone(), old_state_updated_at, false)?;
+                    self.install_live_state_with_stop(
+                        old_state.clone(),
+                        old_state_updated_at,
+                        old_resident_stop,
+                        false,
+                    )?;
                     self.manage_deadline(&failed_state);
                     return Ok(generated_events);
                 }
@@ -6458,7 +6519,12 @@ where
         }
 
         if self.direct_turn_materialization_aborted {
-            self.install_live_state(old_state, old_state_updated_at, true)?;
+            self.install_live_state_with_stop(
+                old_state,
+                old_state_updated_at,
+                old_resident_stop,
+                true,
+            )?;
             if let Some((drain_event, projection_guard)) =
                 Box::pin(self.prepare_steering_drain(&self.state.clone(), false)).await?
             {
@@ -6518,12 +6584,14 @@ where
         rollback_state: (
             &ConvState,
             DateTime<Utc>,
+            Option<uuid::Uuid>,
             Option<phoenix_time::timer::Instant>,
             TransitionAuthority,
         ),
         generated_events: &mut Vec<Event>,
     ) -> Result<(), String> {
-        let (old_state, old_state_updated_at, old_deadline, authority) = rollback_state;
+        let (old_state, old_state_updated_at, old_resident_stop, old_deadline, authority) =
+            rollback_state;
         let mut deferred_request_llm: Option<Effect> = None;
         let drained_entries = match &drain_event {
             Event::SteerDrainedUserMessages { entries } => entries.clone(),
@@ -6598,9 +6666,10 @@ where
                 }
                 Err(error) => {
                     let failed_state = self.state.clone();
-                    self.install_live_state(
+                    self.install_live_state_with_stop(
                         old_state.clone(),
                         old_state_updated_at,
+                        old_resident_stop,
                         !authority.requires_committed_state(),
                     )?;
                     if authority.requires_committed_state() {
@@ -9310,8 +9379,10 @@ where
                                     .storage
                                     .get_state_snapshot(&self.context.conversation_id)
                                     .await?;
-                                self.state = persisted.state;
-                                self.state_updated_at = persisted.state_updated_at;
+                                self.reconcile_live_state(
+                                    persisted.state,
+                                    persisted.state_updated_at,
+                                )?;
                                 if matches!(
                                     &self.state,
                                     ConvState::RecoverableContinuationFailure { failure }
@@ -9362,8 +9433,7 @@ where
                                 .storage
                                 .get_state_snapshot(&self.context.conversation_id)
                                 .await?;
-                            self.state = persisted.state;
-                            self.state_updated_at = persisted.state_updated_at;
+                            self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
                             if matches!(
                                 &self.state,
                                 ConvState::AwaitingContinuation { request: persisted_request }
@@ -9416,8 +9486,7 @@ where
                             .storage
                             .get_state_snapshot(&self.context.conversation_id)
                             .await?;
-                        self.state = persisted.state;
-                        self.state_updated_at = persisted.state_updated_at;
+                        self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
                         if outcome == crate::db::ContinuationCommitOutcome::Stale {
                             self.continuation_effect_disposition =
                                 ContinuationEffectDisposition::AbortRemaining;
@@ -9723,8 +9792,7 @@ where
                             .storage
                             .get_state_snapshot(&self.context.conversation_id)
                             .await?;
-                        self.state = persisted.state;
-                        self.state_updated_at = persisted.state_updated_at;
+                        self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
                         if continuation_outcome == crate::db::ContinuationCommitOutcome::Duplicate {
                             if used_direct_turn_settlement {
                                 self.settle_turn_span();
@@ -30013,6 +30081,8 @@ mod steer_drain_detector_tests {
         let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
         rt = rt.with_spawn_channels(spawn_tx, cancel_tx);
         storage.set_fail_state_update(true);
+        let stop = rt.runtime_stop_occurrence();
+        assert!(stop.is_some());
 
         let result = rt
             .process_event(Event::UserCancel {
@@ -30025,6 +30095,7 @@ mod steer_drain_detector_tests {
             result.is_err(),
             "failed persistence must reject cancellation"
         );
+        assert_eq!(rt.runtime_stop_occurrence(), stop);
         assert_eq!(
             rt.state, awaiting,
             "live state rolls back to durable authority"

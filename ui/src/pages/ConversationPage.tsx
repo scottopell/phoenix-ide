@@ -2520,7 +2520,7 @@ function ConversationPageContent({
           focusRequest={deliverableFocusRequest}
           quickAction={composerQuickAction}
           onSend={handleSend}
-          onCancel={handleCancel}
+          onCancel={atom.phase.stopOccurrence ? handleCancel : undefined}
           onRetry={handleRetry}
           onDismissError={dismiss}
         />
@@ -2608,7 +2608,7 @@ function ConversationPageContent({
             focusRequest={deliverableFocusRequest}
             quickAction={composerQuickAction}
             onSend={handleSend}
-            onCancel={handleCancel}
+            onCancel={atom.phase.stopOccurrence ? handleCancel : undefined}
             onRetry={handleRetry}
           onDismissError={dismiss}
           readOnly={composerReadOnly}
@@ -2666,7 +2666,7 @@ function ConversationPageContent({
           focusRequest={deliverableFocusRequest}
           quickAction={composerQuickAction}
           onSend={handleSend}
-          onCancel={handleCancel}
+          onCancel={atom.phase.stopOccurrence ? handleCancel : undefined}
           onRetry={handleRetry}
           onDismissError={dismiss}
           readOnly={composerReadOnly}
