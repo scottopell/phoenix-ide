@@ -31335,6 +31335,7 @@ mod steer_drain_detector_tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Assert both occurrences across one steering drain.
     async fn turn_end_drain_dispatches_latest_literal_once_and_settles_idle() {
         let conversation_id = "conv-steering-literal-settlement";
         let literal = "/literal @missing.rs\n[[scenario:plain_text]] [[ttft:0]]\nπ unchanged";

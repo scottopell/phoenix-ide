@@ -107,6 +107,7 @@ async fn enqueue_cancel(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep the held write and actor shutdown in one fixture.
 async fn cancellation_interrupts_held_sibling_commit(route: Route) {
     let mut content = calls(10, "stubborn-command");
     content[1] = ContentBlock::tool_use(
