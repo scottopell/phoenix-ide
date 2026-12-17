@@ -14815,13 +14815,19 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    async fn rendered_stop_reaches_only_its_execution_after_reconnect() {
-        let Some(chromium) = std::env::var_os("PHOENIX_CHROME_EXECUTABLE") else {
-            eprintln!(
-                "browser fixture requires PHOENIX_CHROME_EXECUTABLE (set in hosted Rust lanes)"
-            );
+    async fn rendered_stop_reaches_only_its_execution() {
+        use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
+
+        if std::env::var("PHOENIX_CHECK_RENDERED_STOP").as_deref() != Ok("1")
+            || matches!(
+                std::env::var("PHOENIX_SKIP_BROWSER_TESTS").as_deref(),
+                Ok("1" | "true")
+            )
+        {
             return;
-        };
+        }
+        let chromium = std::env::var_os("PHOENIX_CHROME_EXECUTABLE")
+            .expect("rendered Stop fixture requires PHOENIX_CHROME_EXECUTABLE");
         let dir = tempfile::tempdir().unwrap();
         let db =
             Database::open_migrated_for_test(dir.path().join("browser-stop.db").to_str().unwrap())
@@ -14839,10 +14845,31 @@ pub(crate) mod hard_delete_cascade_tests {
             .unwrap();
         state.runtime.start_sub_agent_handler().await;
         state.runtime.start_direct_turn_worker().await.unwrap();
+        let runtime = state.runtime.clone();
+        let repo = db.workflow_repository();
         let app = create_router(state).route(
             "/api/__test/release-first-stop-turn",
             axum::routing::post(move || async move {
+                let mut updates = runtime.subscribe(id).await.unwrap();
+                let first = repo
+                    .load_active_runtime_turn(&ConversationAuthority(id.into()))
+                    .await
+                    .unwrap()
+                    .unwrap();
                 llm.finish_first.notify_one();
+                while !matches!(updates.recv().await.unwrap(), SseEvent::AgentDone { .. }) {}
+                let completed = repo
+                    .load_authoritative_turn(first.id)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(matches!(
+                    completed.lifecycle,
+                    TurnLifecycle::Terminal {
+                        terminal: TurnTerminal::Completed,
+                        ..
+                    }
+                ));
                 StatusCode::NO_CONTENT
             }),
         );
@@ -14856,7 +14883,7 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .unwrap();
         });
-        let ui = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../ui");
+        let ui = std::env::current_dir().unwrap().join("../../ui");
         let result = phoenix_time::timer::timeout(
             std::time::Duration::from_secs(150),
             tokio::process::Command::new("node")

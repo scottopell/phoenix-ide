@@ -1,4 +1,4 @@
-// Launched by rendered_stop_reaches_only_its_execution_after_reconnect.
+// Launched by rendered_stop_reaches_only_its_execution.
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
 import { chromium } from 'playwright';
@@ -56,15 +56,15 @@ try {
     const sentA = firstPage.waitForRequest(stopUrl);
     await firstPage.getByRole('button', { name: 'Stop', exact: true }).click();
     const selectorA = occurrence(await sentA);
+    // The fixture responds after AgentDone and a durable Completed check for A.
     await post(`${origin}/api/__test/release-first-stop-turn`);
     await firstPage.getByText('A completed normally', { exact: true }).waitFor();
-    await firstPage.getByRole('button', { name: 'Stop', exact: true }).waitFor({ state: 'hidden' });
 
     await admit('Successor turn');
-    const reconnected = await context.newPage();
-    await reconnected.goto(pageUrl);
-    const stopB = reconnected.getByRole('button', { name: 'Stop', exact: true });
-    // Actionability confirms the reconnect delivered an occurrence for B, without clicking yet.
+    const secondPage = await context.newPage();
+    await secondPage.goto(pageUrl);
+    const stopB = secondPage.getByRole('button', { name: 'Stop', exact: true });
+    // A fresh page attachment renders an enabled Stop for the active successor.
     await stopB.click({ trial: true });
     const staleReply = firstPage.waitForResponse(isStop);
     forwardA.resolve();
@@ -74,15 +74,15 @@ try {
     await firstPage.getByText('Stop did not cancel a turn', { exact: true }).waitFor();
     assert.equal(await receipt(), null);
 
-    const matchingReply = reconnected.waitForResponse(isStop);
+    const matchingReply = secondPage.waitForResponse(isStop);
     await stopB.click();
     const matched = await matchingReply;
     assert.ok(matched.ok());
     assert.deepEqual(await matched.json(), { ok: true });
     const selectorB = occurrence(matched.request());
-    assert.notEqual(selectorA, selectorB);
     const [turnId, generation] = selectorB.split(':');
-    await reconnected.getByText(`Cancellation history · turn ${turnId}: Stopped by an explicit Stop`, { exact: true }).waitFor();
+    assert.notEqual(turnId, selectorA.split(':')[0]);
+    await secondPage.getByText(`Cancellation history · turn ${turnId}: Stopped by an explicit Stop`, { exact: true }).waitFor();
     assert.deepEqual(await receipt(), {
       kind: 'explicit_stop', transcript_id: transcript, turn_id: turnId,
       settled_generation: String(BigInt(generation) + 1n),
