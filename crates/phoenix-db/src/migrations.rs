@@ -17618,10 +17618,12 @@ pub(crate) mod tests {
         .execute(db.pool())
         .await
         .unwrap();
-        assert_eq!(run_through_for_test(db.pool(), 209).await.unwrap(), 1);
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_through_for_test(db.pool(), 209).await.unwrap(), 0);
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        drop(db);
+        let db = crate::Database::open(path).await.unwrap();
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
         let repo = db.workflow_repository();
         let legacy = repo
             .last_direct_turn_cancellation("legacy")
