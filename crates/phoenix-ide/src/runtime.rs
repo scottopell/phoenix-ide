@@ -7943,9 +7943,18 @@ impl RuntimeManager {
         handle: &ConversationHandle,
         event: Event,
     ) -> Result<AcknowledgedEventOutcome, String> {
+        use crate::state_machine::event::CancelCause;
+
+        let bound_stop = matches!(
+            event,
+            Event::UserCancel {
+                cause: CancelCause::OwnerStop { .. } | CancelCause::OwnerRuntimeStop { .. },
+                ..
+            }
+        );
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let (retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
-        handle
+        let delivery = handle
             .acknowledged_event_tx
             .send(AcknowledgedRuntimeRequest::Event(Box::new(
                 AcknowledgedEventRequest {
@@ -7954,8 +7963,14 @@ impl RuntimeManager {
                     retirement: retirement_rx,
                 },
             )))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        if let Err(error) = delivery {
+            return if bound_stop {
+                Ok(AcknowledgedEventOutcome::StopOccurrenceRetired)
+            } else {
+                Err(error.to_string())
+            };
+        }
         let outcome = ack_rx
             .await
             .map_err(|_| "runtime stopped before event settled".to_string())??;
