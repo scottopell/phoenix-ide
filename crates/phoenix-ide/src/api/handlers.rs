@@ -14818,14 +14818,16 @@ pub(crate) mod hard_delete_cascade_tests {
     async fn rendered_stop_reaches_only_its_execution() {
         use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
 
-        if std::env::var("PHOENIX_CHECK_RENDERED_STOP").as_deref() != Ok("1")
-            || matches!(
-                std::env::var("PHOENIX_SKIP_BROWSER_TESTS").as_deref(),
-                Ok("1" | "true")
-            )
-        {
+        if std::env::var("PHOENIX_CHECK_RENDERED_STOP").as_deref() != Ok("1") {
             return;
         }
+        assert!(
+            !matches!(
+                std::env::var("PHOENIX_SKIP_BROWSER_TESTS").as_deref(),
+                Ok("1" | "true")
+            ),
+            "explicitly enabled rendered Stop fixture cannot skip Chromium"
+        );
         let chromium = std::env::var_os("PHOENIX_CHROME_EXECUTABLE")
             .expect("rendered Stop fixture requires PHOENIX_CHROME_EXECUTABLE");
         let dir = tempfile::tempdir().unwrap();
@@ -14911,6 +14913,7 @@ pub(crate) mod hard_delete_cascade_tests {
             receipt.source,
             Some(phoenix_workflow::CancellationSource::OwnerAuthenticatedStop)
         );
+        eprintln!("rendered Stop verified: stale request was a no-op and matching owner Stop settled durably");
     }
 
     #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
