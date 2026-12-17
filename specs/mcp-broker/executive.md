@@ -14,8 +14,9 @@ semantics. This recipe does not qualify any live provider.
 
 ## Status and Remaining Gates
 
-This status is based on source inspection, not a completed verification run. The code paths below
-identify where to check each requirement; they are not a claim that the tests passed.
+The broker defaults to off. The code paths below identify where each requirement is implemented.
+Use the pull request's exact-head check results for verification evidence. The Python/Unix/TLS
+fixture is a separate local run because it requires a four-second wall-clock budget.
 
 | Requirement | Source to inspect |
 | --- | --- |

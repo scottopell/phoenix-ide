@@ -38,7 +38,7 @@ impl Running {
 }
 
 impl Host {
-    pub(crate) fn start(db: Database, shutdown: CancellationToken) -> Self {
+    pub(crate) fn start(db: Database, shutdown: &CancellationToken) -> Self {
         let stop = shutdown.child_token();
         let running = start_listener(db, stop.clone());
         Self { stop, running }

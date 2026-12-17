@@ -722,11 +722,11 @@ fn python_calendar(socket: &Path, key: &Path) -> tokio::process::Child {
         .expect("run the disposable calendar example with python3 (3.10+)")
 }
 
-fn assert_python_report(output: Output, code: i32, expected: Value) {
+fn assert_python_report(output: &Output, code: i32, expected: &Value) {
     assert_eq!(output.status.code(), Some(code), "{output:?}");
     assert!(output.stderr.is_empty(), "{output:?}");
     assert_eq!(
-        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        &serde_json::from_slice::<Value>(&output.stdout).unwrap(),
         expected
     );
 }
@@ -756,9 +756,9 @@ async fn unix_python_calendar_completes_or_stops_before_late_final_page() {
     .expect("Python complete traversal did not exit")
     .unwrap();
     assert_python_report(
-        output,
+        &output,
         0,
-        json!({
+        &json!({
             "status":"complete", "window":window, "events":[event(1), event(2)],
         }),
     );
@@ -789,9 +789,9 @@ async fn unix_python_calendar_completes_or_stops_before_late_final_page() {
         "Python exited after {elapsed:?}"
     );
     assert_python_report(
-        output,
+        &output,
         1,
-        json!({
+        &json!({
             "status":"incomplete", "window":window, "page":2, "reason":"deadline_exceeded",
         }),
     );

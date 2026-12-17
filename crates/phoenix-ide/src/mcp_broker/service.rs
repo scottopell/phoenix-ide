@@ -109,6 +109,7 @@ impl From<Dispatch> for DispatchWire {
     }
 }
 
+#[derive(Clone, Copy)]
 struct Failure(Code, Dispatch);
 
 impl Failure {

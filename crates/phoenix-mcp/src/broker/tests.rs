@@ -601,14 +601,17 @@ async fn deadline_after_call_reaches_upstream_is_unknown() {
     {
         let call = session.call("calendar", Map::new());
         tokio::pin!(call);
+        let observed = phoenix_time::timer::timeout(Duration::from_secs(5), async {
+            while fixture
+                .methods()
+                .last()
+                .is_none_or(|method| method != "tools/call")
+            {
+                fixture.posted.notified().await;
+            }
+        });
         tokio::select! {
-            observed = timer::timeout(Duration::from_secs(5), async {
-                while fixture.methods().last().is_none_or(|method| method != "tools/call") {
-                    timer::timeout(Duration::from_secs(5), fixture.posted.notified())
-                        .await
-                        .expect("fixture did not post a request");
-                }
-            }) => observed.expect("fixture did not observe tools/call before the event timeout"),
+            result = observed => result.expect("fixture did not observe tools/call before the event timeout"),
             _ = &mut call => panic!("call completed before the server observed it"),
         }
         timer::pause();

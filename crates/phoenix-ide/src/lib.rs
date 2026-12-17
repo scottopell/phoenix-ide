@@ -1060,7 +1060,7 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut broker = mcp_broker::Host::start(
         state.db.clone(),
-        runtime_for_fatal.external_effect_shutdown(),
+        &runtime_for_fatal.external_effect_shutdown(),
     );
     let app = create_router(state).layer(cors).layer(compression);
 
