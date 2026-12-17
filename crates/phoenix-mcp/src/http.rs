@@ -1050,6 +1050,10 @@ impl SseFramer {
         }
     }
 
+    pub(crate) fn has_unterminated_data(&self) -> bool {
+        self.splitter.buffered_len() != 0 || !self.fields.data_lines.is_empty()
+    }
+
     pub(crate) fn invalid_utf8(&self) -> bool {
         self.fields.invalid_utf8
     }

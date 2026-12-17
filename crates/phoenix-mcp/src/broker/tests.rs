@@ -3,7 +3,7 @@ use serde_json::json;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
-use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
 use tokio::sync::Notify;
 use tokio::task::JoinHandle;
@@ -18,6 +18,7 @@ struct Script {
     body: String,
     disconnect: bool,
     omit_length: bool,
+    chunk_break: Option<usize>,
     delay: Duration,
 }
 
@@ -29,6 +30,7 @@ impl Script {
             body: String::new(),
             disconnect: false,
             omit_length: false,
+            chunk_break: None,
             delay: Duration::ZERO,
         }
     }
@@ -51,6 +53,14 @@ impl Script {
             write!(body, "data: {event}\n\n").unwrap();
         }
         Self::body("text/event-stream", body)
+    }
+
+    fn sse_split(first: &Value, second: &Value) -> Self {
+        let first = format!("data: {first}\n\n");
+        Self {
+            chunk_break: Some(first.len()),
+            ..Self::body("text/event-stream", format!("{first}data: {second}\n\n"))
+        }
     }
 
     fn init(session: &'static str) -> Self {
@@ -149,18 +159,7 @@ impl Fixture {
                 if reply.disconnect {
                     continue;
                 }
-                timer::sleep(reply.delay).await;
-                let mut head =
-                    format!("HTTP/1.1 {} Fixture\r\nConnection: close\r\n", reply.status);
-                if !reply.omit_length {
-                    write!(head, "Content-Length: {}\r\n", reply.body.len()).unwrap();
-                }
-                for (key, value) in reply.headers {
-                    write!(head, "{key}: {value}\r\n").unwrap();
-                }
-                head.push_str("\r\n");
-                let _ = io.write_all(head.as_bytes()).await;
-                let _ = io.write_all(reply.body.as_bytes()).await;
+                let _ = write_reply(&mut io, reply).await;
                 let _ = io.shutdown().await;
             }
         });
@@ -191,6 +190,32 @@ impl Fixture {
                 }
             })
             .collect()
+    }
+}
+
+async fn write_reply(io: &mut (impl AsyncWrite + Unpin), reply: Script) -> std::io::Result<()> {
+    timer::sleep(reply.delay).await;
+    let mut head = format!("HTTP/1.1 {} Fixture\r\nConnection: close\r\n", reply.status);
+    if reply.chunk_break.is_some() {
+        head.push_str("Transfer-Encoding: chunked\r\n");
+    } else if !reply.omit_length {
+        write!(head, "Content-Length: {}\r\n", reply.body.len()).unwrap();
+    }
+    for (key, value) in reply.headers {
+        write!(head, "{key}: {value}\r\n").unwrap();
+    }
+    head.push_str("\r\n");
+    io.write_all(head.as_bytes()).await?;
+    if let Some(at) = reply.chunk_break {
+        let (first, second) = reply.body.split_at(at);
+        for chunk in [first, second] {
+            io.write_all(format!("{:x}\r\n{chunk}\r\n", chunk.len()).as_bytes())
+                .await?;
+            io.flush().await?;
+        }
+        io.write_all(b"0\r\n\r\n").await
+    } else {
+        io.write_all(reply.body.as_bytes()).await
     }
 }
 
@@ -394,8 +419,23 @@ async fn sse_catalog_refuses_incomplete_changed_and_duplicate_replies() {
             ReadErrorKind::StaleCatalog,
         ),
         (
-            Script::sse(&[reply.clone(), changed]),
+            Script::sse(&[reply.clone(), changed.clone()]),
             ReadErrorKind::StaleCatalog,
+        ),
+        (
+            Script::sse_split(&reply, &changed),
+            ReadErrorKind::StaleCatalog,
+        ),
+        (
+            Script::sse_split(&reply, &rpc_error(2)),
+            ReadErrorKind::InvalidCatalog,
+        ),
+        (
+            Script::body(
+                "text/event-stream",
+                format!("data: {reply}\n\ndata: {changed}\n"),
+            ),
+            ReadErrorKind::Transport,
         ),
         (
             Script::sse(&[reply.clone(), rpc_error(2)]),
@@ -440,6 +480,14 @@ async fn sse_call_refuses_incomplete_and_duplicate_replies_with_dispatch_evidenc
         (Script::sse(&[reply.clone(), rpc_error(3)]), duplicate),
         (Script::sse(&[rpc_error(3), reply.clone()]), duplicate),
         (Script::sse(&[reply.clone(), reply.clone()]), duplicate),
+        (Script::sse_split(&reply, &rpc_error(3)), duplicate),
+        (
+            Script::body(
+                "text/event-stream",
+                format!("data: {reply}\n\ndata: {reply}\n"),
+            ),
+            ReadError::sent(ReadErrorKind::Transport),
+        ),
         (
             Script::body("text/event-stream", format!("data: {reply}")),
             no_reply,

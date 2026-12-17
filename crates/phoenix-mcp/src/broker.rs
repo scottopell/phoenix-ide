@@ -496,74 +496,83 @@ async fn read_reply(response: Response, id: u64, limit: usize) -> Result<Reply, 
     let mut bytes = 0;
     let mut stream = response.bytes_stream();
     let mut json = Vec::new();
-    let mut catalog_changed = false;
+    let mut decoded = ReplyDecoder::default();
     let mut framer = is_sse.then(|| SseFramer::with_limits(limit, limit));
     while let Some(chunk) = stream.next().with_subscriber(NoSubscriber::default()).await {
-        let chunk = chunk.map_err(|_| unavailable)?;
+        let chunk = chunk.map_err(|_| decoded.error(ReadErrorKind::Transport))?;
         bytes += chunk.len();
         if bytes > limit {
-            return Err(too_large);
+            return Err(decoded.error(ReadErrorKind::TooLarge));
         }
         if let Some(framer) = framer.as_mut() {
-            let events = framer.push(&chunk).map_err(|_| too_large)?;
-            if framer.invalid_utf8() {
-                return Err(ReadError::unknown(ReadErrorKind::InvalidResult));
+            let events = framer
+                .push(&chunk)
+                .map_err(|_| decoded.error(ReadErrorKind::TooLarge))?;
+            for event in events {
+                decoded.push(id, event.as_bytes())?;
             }
-            if let Some(result) = decode_batch(
-                events.iter().map(String::as_bytes),
-                id,
-                &mut catalog_changed,
-            )? {
-                return Ok(Reply {
-                    result,
-                    bytes,
-                    catalog_changed,
-                });
+            if framer.invalid_utf8() {
+                decoded.failure.get_or_insert(ReadErrorKind::InvalidResult);
             }
         } else {
             json.extend_from_slice(&chunk);
         }
     }
-    if framer.is_some() {
-        // EOF is not an SSE event delimiter.
-        return Err(unavailable);
+    if let Some(framer) = framer {
+        if framer.has_unterminated_data() {
+            return Err(decoded.error(ReadErrorKind::Transport));
+        }
+    } else {
+        decoded.push(id, &json)?;
     }
-    let result = decode_batch([json.as_slice()], id, &mut catalog_changed)?.ok_or(unavailable)?;
-    Ok(Reply {
-        result,
-        bytes,
-        catalog_changed,
-    })
+    decoded.finish(bytes)
 }
 
-fn decode_batch<'a>(
-    messages: impl IntoIterator<Item = &'a [u8]>,
-    id: u64,
-    catalog_changed: &mut bool,
-) -> Result<Option<Value>, ReadError> {
-    let mut reply = None;
-    let mut failure = None;
-    for message in messages {
-        match decode_message(message, id, catalog_changed) {
-            Ok(Some(correlated)) => {
-                if reply.replace(correlated).is_some() {
+#[derive(Default)]
+struct ReplyDecoder {
+    reply: Option<CorrelatedReply>,
+    failure: Option<ReadErrorKind>,
+    catalog_changed: bool,
+}
+
+impl ReplyDecoder {
+    fn push(&mut self, id: u64, message: &[u8]) -> Result<(), ReadError> {
+        match decode_message(message, id, &mut self.catalog_changed) {
+            Ok(Some(reply)) => {
+                if self.reply.replace(reply).is_some() {
                     return Err(ReadError::sent(ReadErrorKind::InvalidResult));
                 }
             }
             Ok(None) => {}
             Err(kind) => {
-                failure.get_or_insert(kind);
+                self.failure.get_or_insert(kind);
             }
         }
+        Ok(())
     }
-    if let Some(kind) = failure {
-        return Err(if reply.is_some() {
+
+    fn error(&self, kind: ReadErrorKind) -> ReadError {
+        if self.reply.is_some() {
             ReadError::sent(kind)
         } else {
             ReadError::unknown(kind)
-        });
+        }
     }
-    reply.transpose().map_err(ReadError::sent)
+
+    fn finish(self, bytes: usize) -> Result<Reply, ReadError> {
+        if let Some(kind) = self.failure {
+            return Err(self.error(kind));
+        }
+        let result = self
+            .reply
+            .ok_or(ReadError::unknown(ReadErrorKind::Transport))?
+            .map_err(ReadError::sent)?;
+        Ok(Reply {
+            result,
+            bytes,
+            catalog_changed: self.catalog_changed,
+        })
+    }
 }
 
 // A correlated error reply still confirms dispatch. A framing/protocol error alone does not.

@@ -119,9 +119,10 @@ retries, or OAuth recovery. It SHALL NOT use a refresh token, OAuth registration
 authorization server, callback or login flow. Stdio, legacy HTTP+SSE and static/no-auth HTTP are not
 alternate broker transports.
 
-THE SYSTEM SHALL bound session time, frame size, and catalog size and pagination. It SHALL refuse a
-malformed, duplicate, incomplete, or detectably changing catalog rather than authorize a call from
-it. It MAY send one bounded best-effort session `DELETE` only with the still-eligible exact session
+THE SYSTEM SHALL bound session time, frame size, and catalog size and pagination. For an SSE POST
+reply, it SHALL validate the entire HTTP response body within those limits before accepting the
+correlated result. It SHALL refuse a malformed, duplicate, incomplete, or detectably changing
+catalog rather than authorize a call from it. It MAY send one bounded best-effort session `DELETE` only with the still-eligible exact session
 bearer. Cleanup SHALL NOT require sign-in or retries.
 
 ### REQ-MCPB-006: Discover and Call with Pinned Revisions
