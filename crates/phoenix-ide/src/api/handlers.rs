@@ -14325,7 +14325,12 @@ pub(crate) mod hard_delete_cascade_tests {
             if call != 0 {
                 return std::future::pending().await;
             }
-            self.finish_first.notified().await;
+            phoenix_time::timer::timeout(
+                std::time::Duration::from_secs(60),
+                self.finish_first.notified(),
+            )
+            .await
+            .expect("test must release A before it can finish");
             Ok(phoenix_llm::LlmResponse {
                 provider_replay: None,
                 content: vec![phoenix_llm::ContentBlock::Text {
