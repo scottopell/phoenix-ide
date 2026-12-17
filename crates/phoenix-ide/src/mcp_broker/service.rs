@@ -1,24 +1,25 @@
 use super::{
     check_metadata,
+    grants::SavedGrants,
     local::MAX_REPLY_BYTES,
     policy::{AuthorizedGrant, Denial, Policy},
     Eligibility,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine as _};
-use phoenix_db::{Database, McpBrokerAccessGrant, McpBrokerGrantState};
+use phoenix_db::{McpBrokerAccessGrant, McpBrokerGrantState};
 use phoenix_mcp::broker::{Dispatch, ReadError, ReadErrorKind, ReadSession, Tool};
 use phoenix_time::timer::{timeout_at, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use std::time::Duration;
+use std::{sync::Mutex, time::Duration};
 
 #[cfg(test)]
 mod tests;
 
 pub(super) struct Service {
     policy: Policy,
-    db: Database,
+    grants: SavedGrants,
     #[cfg(test)]
     fixture_root: Option<Vec<u8>>,
 }
@@ -139,10 +140,10 @@ struct Selection {
 }
 
 impl Service {
-    pub(super) fn new(policy: Policy, db: Database) -> Self {
+    pub(super) fn new(policy: Policy, grants: SavedGrants) -> Self {
         Self {
             policy,
-            db,
+            grants,
             #[cfg(test)]
             fixture_root: None,
         }
@@ -151,7 +152,7 @@ impl Service {
     pub(super) async fn handle(&self, frame: Vec<u8>, deadline: Instant) -> Vec<u8> {
         let start = Instant::now();
         let deadline = deadline - Duration::from_millis(25);
-        let dispatch = std::sync::atomic::AtomicU8::new(0);
+        let dispatch = Mutex::new(Dispatch::NotSent);
         let result = match timeout_at(deadline, self.run(frame, &dispatch, deadline)).await {
             Ok(result) => result,
             Err(_) => Err(Failure(Code::DeadlineExceeded, dispatch_state(&dispatch))),
@@ -173,7 +174,7 @@ impl Service {
     async fn run(
         &self,
         frame: Vec<u8>,
-        dispatch: &std::sync::atomic::AtomicU8,
+        dispatch: &Mutex<Dispatch>,
         deadline: Instant,
     ) -> Result<Reply, Failure> {
         let request =
@@ -260,7 +261,7 @@ impl Service {
         grant: &McpBrokerAccessGrant,
         source_revision: String,
         call: Option<Selection>,
-        dispatch: &std::sync::atomic::AtomicU8,
+        dispatch: &Mutex<Dispatch>,
     ) -> Result<Reply, Failure> {
         let catalog = session.catalog().await?;
         let Some(call) = call else {
@@ -290,19 +291,12 @@ impl Service {
             .ok_or_else(|| Failure::before(Code::StaleCapability))?;
         self.check_bearer(approved, grant).await?;
         // A cancelled future has no more evidence until the transport classifies it.
-        dispatch.store(1, std::sync::atomic::Ordering::Relaxed);
+        *dispatch.lock().expect("dispatch evidence lock") = Dispatch::Unknown;
         let result = session.call(&tool.name, call.arguments).await;
         let evidence = result
             .as_ref()
             .map_or_else(|error| error.dispatch, |_| Dispatch::Sent);
-        dispatch.store(
-            match evidence {
-                Dispatch::NotSent => 0,
-                Dispatch::Unknown => 1,
-                Dispatch::Sent => 2,
-            },
-            std::sync::atomic::Ordering::Relaxed,
-        );
+        *dispatch.lock().expect("dispatch evidence lock") = evidence;
         Ok(Reply::Result {
             v: 1,
             ok: true,
@@ -327,8 +321,8 @@ impl Service {
         approved: &AuthorizedGrant<'_>,
     ) -> Result<McpBrokerAccessGrant, Failure> {
         let state = self
-            .db
-            .mcp_broker_grant(approved.slot)
+            .grants
+            .lookup(approved.slot)
             .await
             .map_err(|_| Failure::before(Code::Unavailable))?;
         let grant = match state {
@@ -400,10 +394,6 @@ fn error_reply(error: Failure) -> Reply {
     }
 }
 
-fn dispatch_state(dispatch: &std::sync::atomic::AtomicU8) -> Dispatch {
-    match dispatch.load(std::sync::atomic::Ordering::Relaxed) {
-        0 => Dispatch::NotSent,
-        2 => Dispatch::Sent,
-        _ => Dispatch::Unknown,
-    }
+fn dispatch_state(dispatch: &Mutex<Dispatch>) -> Dispatch {
+    *dispatch.lock().expect("dispatch evidence lock")
 }

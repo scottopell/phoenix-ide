@@ -63,7 +63,12 @@ pub(crate) fn with_session_headers(
 }
 
 pub(crate) fn json_rpc_request(id: u64, method: &str, params: Value) -> Value {
-    serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+    Value::Object(serde_json::Map::from_iter([
+        ("jsonrpc".into(), Value::from("2.0")),
+        ("id".into(), Value::from(id)),
+        ("method".into(), Value::from(method)),
+        ("params".into(), params),
+    ]))
 }
 
 pub(crate) enum ReplyMatch {
@@ -1100,7 +1105,7 @@ impl SseFramer {
     /// # Errors
     /// The cap error if the framer already failed or the final line overflows
     /// the event cap.
-    pub(crate) fn finish(&mut self) -> Result<Option<String>, SseLimitExceeded> {
+    fn finish(&mut self) -> Result<Option<String>, SseLimitExceeded> {
         if let Some(error) = self.failed {
             return Err(error);
         }

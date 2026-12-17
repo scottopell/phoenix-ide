@@ -4380,7 +4380,7 @@ impl Database {
     }
 
     /// Get the saved access bearer and its metadata, without refresh or client credentials.
-    /// Disable and removal checks use the same SQLite snapshot as the bearer.
+    /// Disable and removal checks use the same `SQLite` snapshot as the bearer.
     ///
     /// # Errors
     ///

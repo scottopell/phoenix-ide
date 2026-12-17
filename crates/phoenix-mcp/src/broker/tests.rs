@@ -42,10 +42,15 @@ impl Script {
     }
 
     fn json(id: u64, result: Value) -> Self {
-        Self::body(
-            "application/json",
-            json!({"jsonrpc":"2.0","id": id,"result": result}).to_string(),
-        )
+        Self::body("application/json", rpc_result(id, result).to_string())
+    }
+
+    fn sse(events: &[Value]) -> Self {
+        let mut body = String::new();
+        for event in events {
+            write!(body, "data: {event}\n\n").unwrap();
+        }
+        Self::body("text/event-stream", body)
     }
 
     fn init(session: &'static str) -> Self {
@@ -189,6 +194,18 @@ impl Fixture {
     }
 }
 
+fn rpc_result(id: u64, result: Value) -> Value {
+    Value::Object(Map::from_iter([
+        ("jsonrpc".into(), Value::from("2.0")),
+        ("id".into(), Value::from(id)),
+        ("result".into(), result),
+    ]))
+}
+
+fn rpc_error(id: u64) -> Value {
+    json!({"jsonrpc":"2.0","id":id,"error":{"code":-32001,"message":"fixture error"}})
+}
+
 fn definition(name: &str) -> Value {
     json!({"name": name, "inputSchema": {"type": "object", "properties": {"limit": {"type": "integer"}}}})
 }
@@ -286,7 +303,10 @@ async fn tls_posts_share_catalog_session_then_retire_once() {
             "tools/call"
         ]
     );
-    let seen = fixture.seen.lock().unwrap();
+    assert_catalog_session_headers(&fixture.seen.lock().unwrap());
+}
+
+fn assert_catalog_session_headers(seen: &[Seen]) {
     for (i, request) in seen.iter().enumerate() {
         let verb = if i == 5 { "DELETE" } else { "POST" };
         assert_eq!(request.line, format!("{verb} {PATH} HTTP/1.1"));
@@ -317,18 +337,9 @@ async fn tls_posts_share_catalog_session_then_retire_once() {
 }
 
 #[tokio::test]
-async fn catalog_change_duplicates_and_cursor_cycle_never_admit_call() {
-    let updates = Script::body(
-        "text/event-stream",
-        format!(
-            "data: {}\n\ndata: {}\n\n",
-            json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"}),
-            json!({"jsonrpc":"2.0","id":2,"result":{"tools":[definition("calendar")]}}),
-        ),
-    );
+async fn catalog_duplicates_and_cursor_cycle_never_admit_call() {
     let malformed = Script::body("application/json", r#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"calendar","inputSchema":{"type":"object","type":"object"}}]}}"#.to_owned());
     for (pages, kind) in [
-        (vec![updates], ReadErrorKind::StaleCatalog),
         (vec![malformed], ReadErrorKind::InvalidCatalog),
         (
             vec![Script::json(
@@ -374,6 +385,151 @@ async fn catalog_change_duplicates_and_cursor_cycle_never_admit_call() {
 }
 
 #[tokio::test]
+async fn sse_catalog_refuses_incomplete_changed_and_duplicate_replies() {
+    let reply = rpc_result(2, json!({"tools":[definition("calendar")]}));
+    let changed = json!({"jsonrpc":"2.0","method":"notifications/tools/list_changed"});
+    for (script, kind) in [
+        (
+            Script::sse(&[changed.clone(), reply.clone()]),
+            ReadErrorKind::StaleCatalog,
+        ),
+        (
+            Script::sse(&[reply.clone(), changed]),
+            ReadErrorKind::StaleCatalog,
+        ),
+        (
+            Script::sse(&[reply.clone(), rpc_error(2)]),
+            ReadErrorKind::InvalidCatalog,
+        ),
+        (
+            Script::sse(&[rpc_error(2), reply.clone()]),
+            ReadErrorKind::InvalidCatalog,
+        ),
+        (
+            Script::body("text/event-stream", format!("data: {reply}")),
+            ReadErrorKind::Transport,
+        ),
+        (
+            Script::body("text/event-stream", format!("data: {reply}\n")),
+            ReadErrorKind::Transport,
+        ),
+    ] {
+        let fixture = Fixture::run([Script::init("session-a"), Script::status(202), script]).await;
+        let mut session = fixture.open().await.unwrap();
+        assert_eq!(
+            session.catalog().await.err(),
+            Some(ReadError::not_sent(kind))
+        );
+        assert_eq!(
+            session.call("calendar", Map::new()).await,
+            Err(ReadError::not_sent(ReadErrorKind::StaleCatalog))
+        );
+        assert_eq!(
+            fixture.methods(),
+            ["initialize", "notifications/initialized", "tools/list"]
+        );
+    }
+}
+
+#[tokio::test]
+async fn sse_call_refuses_incomplete_and_duplicate_replies_with_dispatch_evidence() {
+    let reply = rpc_result(3, json!({"structuredContent":{"value":42}}));
+    let duplicate = ReadError::sent(ReadErrorKind::InvalidResult);
+    let no_reply = ReadError::unknown(ReadErrorKind::Transport);
+    for (script, expected) in [
+        (Script::sse(&[reply.clone(), rpc_error(3)]), duplicate),
+        (Script::sse(&[rpc_error(3), reply.clone()]), duplicate),
+        (Script::sse(&[reply.clone(), reply.clone()]), duplicate),
+        (
+            Script::body("text/event-stream", format!("data: {reply}")),
+            no_reply,
+        ),
+        (
+            Script::body("text/event-stream", format!("data: {reply}\n")),
+            no_reply,
+        ),
+    ] {
+        assert_call_failure(script, expected).await;
+    }
+}
+
+async fn assert_call_failure(script: Script, expected: ReadError) {
+    let fixture = Fixture::run(standard_call(script)).await;
+    let mut session = fixture.open().await.unwrap();
+    session.catalog().await.unwrap();
+    let error = session.call("calendar", Map::new()).await.unwrap_err();
+    assert_eq!(error, expected);
+    assert!(!format!("{error:?}").contains("private"));
+    assert_eq!(
+        fixture.methods(),
+        [
+            "initialize",
+            "notifications/initialized",
+            "tools/list",
+            "tools/call"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn forbidden_attributes_scope_errors_to_each_actual_bearer_challenge() {
+    for (challenges, kind) in [
+        (
+            vec![
+                "Bearer error=invalid_token",
+                "bEaReR error=insufficient_scope, scope=fixture",
+            ],
+            ReadErrorKind::AuthRequired,
+        ),
+        (
+            vec![r#"Bearer error = "insufficient_scope", Bearer error=invalid_token"#],
+            ReadErrorKind::AuthRequired,
+        ),
+        (
+            vec![
+                r#"Bearer error=invalid_token, BEARER realm="one, two", ERROR="insufficient_scope""#,
+            ],
+            ReadErrorKind::AuthRequired,
+        ),
+        (
+            vec![
+                r#"Basic realm="quoted \"comma, Bearer error=insufficient_scope", Bearer error=invalid_token"#,
+            ],
+            ReadErrorKind::Forbidden,
+        ),
+        (
+            vec![
+                r#"Bearer realm="one, error=insufficient_scope", Digest realm=two, error=insufficient_scope"#,
+            ],
+            ReadErrorKind::Forbidden,
+        ),
+        (
+            vec![
+                r#"Bearer realm="fixture", error="insufficient\_scope", Basic realm=two, error=invalid_token"#,
+            ],
+            ReadErrorKind::AuthRequired,
+        ),
+        (
+            vec![r#"Bearer error="insufficient_scope"not-a-delimiter"#],
+            ReadErrorKind::Forbidden,
+        ),
+    ] {
+        let headers = challenges
+            .into_iter()
+            .map(|value| ("WWW-Authenticate", value))
+            .collect();
+        assert_call_failure(
+            Script {
+                headers,
+                ..Script::status(403)
+            },
+            ReadError::sent(kind),
+        )
+        .await;
+    }
+}
+
+#[tokio::test]
 async fn failures_keep_dispatch_evidence_without_retry_or_diagnostics() {
     for (script, expected) in [
         (Script { headers: vec![("Location", "/other")], ..Script::status(307) }, ReadError::unknown(ReadErrorKind::Transport)),
@@ -390,13 +546,7 @@ async fn failures_keep_dispatch_evidence_without_retry_or_diagnostics() {
         (Script::json(3, json!({"content":[{"type":"text","text":"{\"object\":1,\"object\":2}"}]})), ReadError::sent(ReadErrorKind::InvalidResult)),
         (Script::body("text/event-stream", "data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\",\"id\":3}\n\n".to_owned()), ReadError::unknown(ReadErrorKind::Transport)),
     ] {
-        let fixture = Fixture::run(standard_call(script)).await;
-        let mut session = fixture.open().await.unwrap();
-        session.catalog().await.unwrap();
-        let error = session.call("calendar", Map::new()).await.unwrap_err();
-        assert_eq!(error, expected);
-        assert!(!format!("{error:?}").contains("private"));
-        assert_eq!(fixture.methods(), ["initialize", "notifications/initialized", "tools/list", "tools/call"]);
+        assert_call_failure(script, expected).await;
     }
 }
 
@@ -452,11 +602,13 @@ async fn deadline_after_call_reaches_upstream_is_unknown() {
         let call = session.call("calendar", Map::new());
         tokio::pin!(call);
         tokio::select! {
-            () = async {
+            observed = timer::timeout(Duration::from_secs(5), async {
                 while fixture.methods().last().is_none_or(|method| method != "tools/call") {
-                    fixture.posted.notified().await;
+                    timer::timeout(Duration::from_secs(5), fixture.posted.notified())
+                        .await
+                        .expect("fixture did not post a request");
                 }
-            } => {}
+            }) => observed.expect("fixture did not observe tools/call before the event timeout"),
             _ = &mut call => panic!("call completed before the server observed it"),
         }
         timer::pause();

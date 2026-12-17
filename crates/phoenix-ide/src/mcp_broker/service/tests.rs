@@ -13,14 +13,16 @@ use hyper_util::{
     service::TowerToHyperService,
 };
 use phoenix_db::{Database, McpOAuthGrantId, McpOAuthTokenWrite};
-use phoenix_time::timer::{timeout, Duration};
+use phoenix_time::timer::{timeout, Duration, Instant};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     fmt::Write as _,
     fs,
-    os::unix::fs::PermissionsExt as _,
-    path::PathBuf,
+    io::Write as _,
+    os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _},
+    path::{Path, PathBuf},
+    process::{Output, Stdio},
     sync::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
@@ -29,6 +31,8 @@ use std::{
 use tokio::{
     io::{AsyncReadExt as _, AsyncWriteExt as _},
     net::{TcpListener, UnixStream},
+    process::Command,
+    sync::{mpsc, oneshot},
     task::{JoinHandle, JoinSet},
 };
 use tokio_rustls::TlsAcceptor;
@@ -39,7 +43,11 @@ const CALENDAR: &str = "list_events";
 const OTHER: &str = "lookup_station";
 const WRITE: &str = "create_event";
 const SLOT: &str = "fixture-saved-grant";
-const PATH: &str = "/fixture/mcp?resource=inventory";
+const SERVER: &str = "demo-calendar";
+const PATH: &str = "/fixture/mcp?resource=demo";
+const SCOPES: &str = "calendar.read";
+const START: &str = "2030-01-01T00:00:00Z";
+const END: &str = "2030-01-02T00:00:00Z";
 const CURSOR: &str = "fixture-calendar-page-2";
 const PROTOCOL: &str = "2025-06-18";
 
@@ -52,10 +60,16 @@ struct RequestSeen {
     rpc: Value,
 }
 
+struct LatePage {
+    requested: oneshot::Sender<()>,
+    release: oneshot::Receiver<()>,
+}
+
 #[derive(Default)]
 struct Transcript {
     requests: Mutex<Vec<RequestSeen>>,
     sessions: AtomicUsize,
+    late_page: Mutex<Option<LatePage>>,
 }
 
 struct Upstream {
@@ -128,6 +142,22 @@ impl Upstream {
         assert!(
             self.take_requests().is_empty(),
             "unexpected upstream traffic"
+        );
+    }
+
+    fn assert_calendar_traversal(&self) {
+        let calls = self
+            .take_requests()
+            .into_iter()
+            .filter(|req| req.rpc["method"] == "tools/call")
+            .map(|req| req.rpc["params"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            calls,
+            [
+                json!({"name":CALENDAR, "arguments":calendar_args(None)}),
+                json!({"name":CALENDAR, "arguments":calendar_args(Some(CURSOR))}),
+            ],
         );
     }
 
@@ -207,22 +237,26 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
     if !at_endpoint {
         return StatusCode::NOT_FOUND.into_response();
     }
+    match auth.as_deref() {
+        Some("Bearer initial" | "Bearer rotated" | "Bearer replacement") => {}
+        Some("Bearer rejected") => {
+            let host = header("host").unwrap();
+            return (
+                StatusCode::UNAUTHORIZED,
+                [(
+                    header::WWW_AUTHENTICATE,
+                    format!("Bearer resource_metadata=\"https://{host}/oauth/protected-resource\""),
+                )],
+            )
+                .into_response();
+        }
+        _ => return StatusCode::UNAUTHORIZED.into_response(),
+    }
     if parts.method == Method::DELETE {
         return StatusCode::NO_CONTENT.into_response();
     }
     if parts.method != Method::POST {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
-    }
-    if auth.as_deref() == Some("Bearer rejected") {
-        let host = header("host").unwrap();
-        return (
-            StatusCode::UNAUTHORIZED,
-            [(
-                header::WWW_AUTHENTICATE,
-                format!("Bearer resource_metadata=\"https://{host}/oauth/protected-resource\""),
-            )],
-        )
-            .into_response();
     }
     let result = |value| json!({"jsonrpc":"2.0", "id":rpc["id"], "result":value});
     match rpc["method"].as_str() {
@@ -240,29 +274,35 @@ async fn serve_fixture(State(trace): State<Arc<Transcript>>, req: Request) -> Re
         }
         Some("notifications/initialized") => StatusCode::ACCEPTED.into_response(),
         Some("tools/list") if rpc["params"].get("cursor").is_none() => Json(result(json!({
-            "tools":[tool(OTHER, "station"), tool(WRITE, "description")],
+            "tools":[tool(OTHER), tool(WRITE)],
             "nextCursor":"fixture-tools-page-2",
         })))
         .into_response(),
         Some("tools/list") if rpc["params"]["cursor"] == "fixture-tools-page-2" => (
             [(header::CONTENT_TYPE, "text/event-stream")],
-            format!(
-                "data: {}\n\n",
-                result(json!({"tools":[tool(CALENDAR, "calendar_id")]}))
-            ),
+            format!("data: {}\n\n", result(json!({"tools":[tool(CALENDAR)]}))),
         )
             .into_response(),
         Some("tools/call") if rpc["params"]["name"] == CALENDAR => {
-            let data = match (
-                rpc["params"]["arguments"]["cursor"].as_str(),
-                auth.as_deref(),
-            ) {
-                (None, _) => page(1),
-                (Some(CURSOR), Some("Bearer replacement")) => {
-                    json!({"events":[], "next_cursor":null})
+            let args = &rpc["params"]["arguments"];
+            let data = if *args == calendar_args(None) {
+                page(1)
+            } else if *args == calendar_args(Some(CURSOR)) {
+                let late_page = trace.late_page.lock().unwrap().take();
+                if let Some(LatePage { requested, release }) = late_page {
+                    if requested.send(()).is_err()
+                        || !matches!(timeout(Duration::from_secs(8), release).await, Ok(Ok(())))
+                    {
+                        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
                 }
-                (Some(CURSOR), _) => page(2),
-                _ => return StatusCode::BAD_REQUEST.into_response(),
+                if auth.as_deref() == Some("Bearer replacement") {
+                    json!({"events":[], "next_cursor":null})
+                } else {
+                    page(2)
+                }
+            } else {
+                return StatusCode::BAD_REQUEST.into_response();
             };
             Json(result(json!({
                 "structuredContent":data,
@@ -290,26 +330,55 @@ fn hex(bytes: &[u8]) -> String {
     encoded
 }
 
-fn tool(name: &str, field: &str) -> Value {
+fn tool(name: &str) -> Value {
+    let (properties, required) = match name {
+        CALENDAR => (
+            json!({
+                "calendar_id":{"type":"string"},
+                "start":{"type":"string", "format":"date-time"},
+                "end":{"type":"string", "format":"date-time"},
+                "page_size":{"type":"integer", "const":25},
+                "cursor":{"type":"string"},
+            }),
+            json!(["calendar_id", "start", "end", "page_size"]),
+        ),
+        OTHER => (
+            json!({"station":{"type":"string"}, "format":{"type":"string"}}),
+            json!(["station"]),
+        ),
+        WRITE => (
+            json!({"description":{"type":"string"}}),
+            json!(["description"]),
+        ),
+        _ => unreachable!("unknown fixture tool"),
+    };
     json!({
         "name":name,
-        "inputSchema":{"type":"object", "properties":{(field):{"type":"string"}}},
+        "inputSchema":{
+            "type":"object", "properties":properties, "required":required,
+            "additionalProperties":false,
+        },
         "annotations":{"readOnlyHint":true},
+    })
+}
+
+fn event(number: u8) -> Value {
+    json!({
+        "id":format!("evt-{number}"),
+        "start":format!("2030-01-01T0{number}:00:00Z"),
+        "end":format!("2030-01-01T0{number}:30:00Z"),
     })
 }
 
 fn page(number: u8) -> Value {
     json!({
-        "events":[{"id":format!("evt-{number}"), "start":format!("2030-01-01T0{number}:00:00Z")}],
+        "events":[event(number)],
         "next_cursor":if number == 1 { Some(CURSOR) } else { None },
     })
 }
 
 fn calendar_args(cursor: Option<&str>) -> Value {
-    let mut args = json!({
-        "calendar_id":"demo", "page_size":1,
-        "start":"2030-01-01T00:00:00Z", "end":"2030-01-02T00:00:00Z",
-    });
+    let mut args = json!({"calendar_id":"demo", "page_size":25, "start":START, "end":END});
     if let Some(cursor) = cursor {
         args["cursor"] = json!(cursor);
     }
@@ -337,6 +406,14 @@ impl Fixture {
     }
 
     fn start_socket(&self, grant: McpOAuthGrantId) -> Socket {
+        self.start_socket_with_replies(grant, None)
+    }
+
+    fn start_socket_with_replies(
+        &self,
+        grant: McpOAuthGrantId,
+        replies: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    ) -> Socket {
         let verifier = hex(&Sha256::digest(KEY_BYTES));
         let socket = self.socket_path.to_str().unwrap();
         let endpoint = &self.upstream.endpoint;
@@ -345,13 +422,13 @@ impl Fixture {
 version = 1
 enabled = true
 socket_path = "{socket}"
-[servers.inventory]
+[servers.{SERVER}]
 endpoint = "{endpoint}"
 slot = "{SLOT}"
-scopes = ["inventory.read"]
+scopes = ["{SCOPES}"]
 [clients.fixture]
 token_sha256 = "{verifier}"
-[clients.fixture.grants.inventory]
+[clients.fixture.grants.{SERVER}]
 grant_id = "{grant}"
 tools = ["{CALENDAR}", "{OTHER}"]
 "#
@@ -360,14 +437,22 @@ tools = ["{CALENDAR}", "{OTHER}"]
         .unwrap();
         let anchor = self.anchor.path().canonicalize().unwrap();
         let listener = Listener::bind_for_tests(policy.socket_path(), &anchor).unwrap();
-        let mut service = Service::new(policy, self.db.clone());
+        let mut service = Service::new(policy, super::SavedGrants::new(self.db.clone()));
         service.fixture_root = Some(self.upstream.root.clone());
         let stop = CancellationToken::new();
         let listener_stop = stop.clone();
         let task = tokio::spawn(async move {
             listener
                 .serve(listener_stop, |frame, deadline| {
-                    service.handle(frame, deadline)
+                    let service = &service;
+                    let replies = replies.as_ref();
+                    async move {
+                        let reply = service.handle(frame, deadline).await;
+                        if let Some(replies) = replies {
+                            let _ = replies.send(reply.clone());
+                        }
+                        reply
+                    }
                 })
                 .await
                 .unwrap();
@@ -379,7 +464,7 @@ tools = ["{CALENDAR}", "{OTHER}"]
         McpOAuthTokenWrite {
             server_name: SLOT.into(),
             resource_uri: self.upstream.endpoint.clone(),
-            scopes: "inventory.read".into(),
+            scopes: SCOPES.into(),
             access_token: bearer.into(),
             refresh_token: Some(format!("synthetic-refresh-{bearer}")),
             expires_at: phoenix_time::utc_now().timestamp() + 3_600,
@@ -405,7 +490,7 @@ tools = ["{CALENDAR}", "{OTHER}"]
     async fn request(&self, mut request: Value) -> Value {
         request["v"] = json!(1);
         request["token"] = json!(hex(&KEY_BYTES));
-        request["server"] = json!("inventory");
+        request["server"] = json!(SERVER);
         timeout(Duration::from_secs(12), async {
             let mut stream = UnixStream::connect(&self.socket_path).await.unwrap();
             stream
@@ -465,7 +550,10 @@ struct Socket {
 impl Socket {
     async fn close(mut self) {
         self.stop.cancel();
-        (&mut self.task).await.unwrap();
+        timeout(Duration::from_secs(2), &mut self.task)
+            .await
+            .expect("fixture socket did not stop")
+            .unwrap();
     }
 }
 
@@ -494,9 +582,9 @@ async fn unix_calendar_pages_survive_same_grant_refresh_without_exposing_writes(
     let discovery = fixture.discover_with("initial").await;
     let tools = discovery["tools"].as_array().unwrap();
     assert_eq!(tools.len(), 2);
-    for (name, field) in [(CALENDAR, "calendar_id"), (OTHER, "station")] {
+    for name in [CALENDAR, OTHER] {
         let entry = tools.iter().find(|t| t["name"] == name).unwrap();
-        assert_eq!(entry["input_schema"], tool(name, field)["inputSchema"]);
+        assert_eq!(entry["input_schema"], tool(name)["inputSchema"]);
         assert!(entry["schema_revision"].is_string());
     }
 
@@ -590,22 +678,139 @@ async fn unix_generic_read_accepts_json_text_but_not_prose_or_oauth_recovery() {
         "sent",
     );
 
-    fixture.refresh(grant, "rejected").await;
-    assert_error(
-        &fixture.call(&discovery, OTHER, &args).await,
-        "reauth_required",
-        "not_sent",
-    );
-    let requests = fixture.upstream.take_requests();
-    let [attempt] = requests.as_slice() else {
-        panic!(
-            "expected only the rejected initialize, got {} requests",
-            requests.len()
+    for bearer in ["rejected", "not-on-allowlist"] {
+        fixture.refresh(grant, bearer).await;
+        assert_error(
+            &fixture.call(&discovery, OTHER, &args).await,
+            "reauth_required",
+            "not_sent",
         );
-    };
-    assert_eq!(attempt.verb, Method::POST);
-    assert_eq!(attempt.uri, PATH);
-    assert_eq!(attempt.auth.as_deref(), Some("Bearer rejected"));
-    assert_eq!(attempt.rpc["method"], "initialize");
+        let requests = fixture.upstream.take_requests();
+        let [attempt] = requests.as_slice() else {
+            panic!(
+                "expected only the rejected initialize, got {} requests",
+                requests.len()
+            );
+        };
+        assert_eq!(attempt.verb, Method::POST);
+        assert_eq!(attempt.uri, PATH);
+        assert_eq!(attempt.auth, Some(format!("Bearer {bearer}")));
+        assert_eq!(attempt.rpc["method"], "initialize");
+    }
+    socket.close().await;
+}
+
+fn python_calendar(socket: &Path, key: &Path) -> tokio::process::Child {
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../scripts/examples/mcp_broker_inventory.py");
+    Command::new("python3")
+        .env_clear()
+        .env(
+            "PATH",
+            std::env::var_os("PATH").unwrap_or_else(|| "/usr/bin:/bin".into()),
+        )
+        .args(["-I", "-B"])
+        .arg(script)
+        .arg(socket)
+        .args([START, END, "--key-file"])
+        .arg(key)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .expect("run the disposable calendar example with python3 (3.10+)")
+}
+
+fn assert_python_report(output: Output, code: i32, expected: Value) {
+    assert_eq!(output.status.code(), Some(code), "{output:?}");
+    assert!(output.stderr.is_empty(), "{output:?}");
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        expected
+    );
+}
+
+#[tokio::test]
+#[ignore = "manual qualification: needs python3 (3.10+) and a four-second wall-clock deadline"]
+async fn unix_python_calendar_completes_or_stops_before_late_final_page() {
+    let fixture = Fixture::new().await;
+    let grant = fixture.replace("initial").await;
+    let key = fixture.anchor.path().join("client.key");
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&key)
+        .unwrap();
+    writeln!(file, "{}", hex(&KEY_BYTES)).unwrap();
+    drop(file);
+
+    let socket = fixture.start_socket(grant);
+    let window = json!({"start":START, "end":END});
+    let output = timeout(
+        Duration::from_secs(6),
+        python_calendar(&fixture.socket_path, &key).wait_with_output(),
+    )
+    .await
+    .expect("Python complete traversal did not exit")
+    .unwrap();
+    assert_python_report(
+        output,
+        0,
+        json!({
+            "status":"complete", "window":window, "events":[event(1), event(2)],
+        }),
+    );
+    fixture.upstream.assert_calendar_traversal();
+    socket.close().await;
+
+    let (replies, mut replies_rx) = mpsc::unbounded_channel();
+    let socket = fixture.start_socket_with_replies(grant, Some(replies));
+    let (requested, requested_rx) = oneshot::channel();
+    let (release, release_rx) = oneshot::channel();
+    *fixture.upstream.transcript.late_page.lock().unwrap() = Some(LatePage {
+        requested,
+        release: release_rx,
+    });
+
+    // Hold the terminal page until Python has exited; no timed guess about when it got there.
+    let started = Instant::now();
+    let child = python_calendar(&fixture.socket_path, &key);
+    let output = timeout(Duration::from_secs(6), async {
+        requested_rx.await.expect("upstream did not receive page 2");
+        child.wait_with_output().await.unwrap()
+    })
+    .await
+    .expect("Python did not request page 2 and exit near its four-second deadline");
+    let elapsed = started.elapsed();
+    assert!(
+        (Duration::from_secs(4)..Duration::from_secs(6)).contains(&elapsed),
+        "Python exited after {elapsed:?}"
+    );
+    assert_python_report(
+        output,
+        1,
+        json!({
+            "status":"incomplete", "window":window, "page":2, "reason":"deadline_exceeded",
+        }),
+    );
+
+    // The broker still has time to accept the valid page even though its client has gone.
+    release
+        .send(())
+        .expect("upstream stopped waiting for page 2");
+    let terminal = timeout(Duration::from_secs(2), async {
+        let discovery: Value = serde_json::from_slice(&replies_rx.recv().await.unwrap()).unwrap();
+        assert_eq!(discovery["ok"], true);
+        let first = serde_json::from_slice(&replies_rx.recv().await.unwrap()).unwrap();
+        assert_data(&first, &page(1));
+        serde_json::from_slice(&replies_rx.recv().await.unwrap()).unwrap()
+    })
+    .await
+    .expect("broker did not receive the released page before its deadline");
+    assert_data(&terminal, &page(2));
+    assert!(started.elapsed() < Duration::from_secs(10));
+    fixture.upstream.assert_calendar_traversal();
     socket.close().await;
 }

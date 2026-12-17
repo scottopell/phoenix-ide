@@ -109,14 +109,14 @@ impl ConnectionFence {
 }
 
 fn initialize_params(protocol_version: &str, capabilities: Value) -> Value {
-    serde_json::json!({
-        "protocolVersion": protocol_version,
-        "capabilities": capabilities,
-        "clientInfo": {
-            "name": "phoenix-ide",
-            "version": env!("CARGO_PKG_VERSION")
-        }
-    })
+    Value::Object(serde_json::Map::from_iter([
+        ("protocolVersion".into(), Value::from(protocol_version)),
+        ("capabilities".into(), capabilities),
+        (
+            "clientInfo".into(),
+            serde_json::json!({"name": "phoenix-ide", "version": env!("CARGO_PKG_VERSION")}),
+        ),
+    ]))
 }
 
 fn initialized_notification() -> Value {
@@ -131,7 +131,10 @@ fn list_tools_params(cursor: Option<&str>) -> Value {
 }
 
 fn call_tool_params(name: &str, arguments: Value) -> Value {
-    serde_json::json!({"name": name, "arguments": arguments})
+    Value::Object(serde_json::Map::from_iter([
+        ("name".into(), Value::from(name)),
+        ("arguments".into(), arguments),
+    ]))
 }
 
 /// Timeout for a fire-and-forget JSON-RPC notification; notifications never

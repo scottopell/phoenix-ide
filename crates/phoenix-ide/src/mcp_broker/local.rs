@@ -15,6 +15,7 @@ use std::{
         fs::{FileTypeExt as _, MetadataExt as _, OpenOptionsExt as _, PermissionsExt as _},
     },
     path::{Component, Path, PathBuf},
+    sync::Arc,
     time::Duration,
 };
 use tokio::{
@@ -30,7 +31,7 @@ const REQUEST_TIME: Duration = Duration::from_secs(10);
 
 pub(crate) struct Listener {
     listener: UnixListener,
-    _ownership: SocketOwnership,
+    ownership: Arc<SocketOwnership>,
 }
 
 impl Listener {
@@ -79,8 +80,13 @@ impl Listener {
         ownership.lock.write_all(&identity.0)?;
         Ok(Self {
             listener,
-            _ownership: ownership,
+            ownership: Arc::new(ownership),
         })
+    }
+
+    pub(super) fn unlink_on_stop(&self) -> impl FnOnce() + Send + use<> {
+        let ownership = self.ownership.clone();
+        move || ownership.unlink()
     }
 
     pub(crate) async fn serve<H, Fut>(self, cancel: CancellationToken, handler: H) -> io::Result<()>
@@ -264,11 +270,27 @@ struct SocketOwnership {
     lock: File,
 }
 
+impl SocketOwnership {
+    fn unlink(&self) {
+        if matches_socket(&self.path, self.socket) {
+            if let Err(error) = fs::remove_file(&self.path) {
+                if error.kind() != io::ErrorKind::NotFound {
+                    tracing::warn!(kind = ?error.kind(), "local MCP broker socket cleanup failed");
+                }
+            }
+        }
+    }
+}
+
+impl Drop for Listener {
+    fn drop(&mut self) {
+        self.ownership.unlink();
+    }
+}
+
 impl Drop for SocketOwnership {
     fn drop(&mut self) {
-        if matches_socket(&self.path, self.socket) {
-            let _ = fs::remove_file(&self.path);
-        }
+        self.unlink();
     }
 }
 
@@ -459,7 +481,7 @@ mod tests {
         let task = tokio::spawn(exchange_until(server, deadline, &|_, _| async {
             panic!("partial frame reached the handler")
         }));
-        tokio::time::advance(REQUEST_TIME).await;
+        phoenix_time::timer::advance(REQUEST_TIME).await;
         task.await.unwrap();
         match client.read(&mut [0]).await {
             Ok(read) => assert_eq!(read, 0),
@@ -483,11 +505,11 @@ mod tests {
             })
             .await;
         });
-        tokio::time::advance(Duration::from_secs(9)).await;
+        phoenix_time::timer::advance(Duration::from_secs(9)).await;
         client.write_all(b"request\n").await.unwrap();
         began.wait().await;
         assert!(!task.is_finished());
-        tokio::time::advance(Duration::from_secs(1)).await;
+        phoenix_time::timer::advance(Duration::from_secs(1)).await;
         let mut reply = Vec::new();
         client.read_to_end(&mut reply).await.unwrap();
         assert!(reply.is_empty());

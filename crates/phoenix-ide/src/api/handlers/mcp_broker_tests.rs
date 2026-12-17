@@ -131,3 +131,24 @@ async fn broker_grant_inspection_is_exact_local_owner_status_not_consumer_author
     );
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn broker_grant_inspection_refuses_plain_non_loopback_listener_even_with_owner_auth() {
+    let mut state = make_test_state().await;
+    state.password = Some(OwnerPassword::parse(OWNER.into()).unwrap());
+    let setup = std::sync::Arc::make_mut(&mut state.deployment);
+    setup.bind_address = "0.0.0.0:8031".parse().unwrap();
+    setup.tls.enabled = false;
+    let app = create_router(state);
+    assert_eq!(
+        request(&app, ROUTE, Some(OWNER), Some(LOOPBACK), false)
+            .await
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+    assert!(
+        body(request(&app, "/api/mcp/status", Some(OWNER), Some(LOOPBACK), false).await)
+            .await
+            .is_array()
+    );
+}

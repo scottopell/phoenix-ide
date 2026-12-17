@@ -3,6 +3,7 @@
 //! caller selects an approved tool from this session's catalog and checks the
 //! exact bearer again before allowing a call or a cleanup request.
 
+mod auth;
 mod json;
 #[cfg(test)]
 mod tests;
@@ -438,19 +439,12 @@ impl ReadTransport {
         match response.status() {
             StatusCode::UNAUTHORIZED => Err(ReadError::sent(ReadErrorKind::AuthRequired)),
             StatusCode::FORBIDDEN => {
-                let mut bearer = crate::oauth::select_bearer_challenge(
-                    response
-                        .headers()
-                        .get_all(WWW_AUTHENTICATE)
-                        .iter()
-                        .filter_map(|value| value.to_str().ok()),
-                );
-                if let Some(scheme) = bearer.as_mut().and_then(|value| value.get_mut(..6)) {
-                    scheme.make_ascii_lowercase();
-                }
-                if bearer
-                    .as_deref()
-                    .is_some_and(crate::oauth::is_insufficient_scope_challenge)
+                if response
+                    .headers()
+                    .get_all(WWW_AUTHENTICATE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .any(auth::has_bearer_scope_error)
                 {
                     Err(ReadError::sent(ReadErrorKind::AuthRequired))
                 } else {
@@ -515,45 +509,72 @@ async fn read_reply(response: Response, id: u64, limit: usize) -> Result<Reply, 
             if framer.invalid_utf8() {
                 return Err(ReadError::unknown(ReadErrorKind::InvalidResult));
             }
-            for data in events {
-                if let Some(result) = decode_message(data.as_bytes(), id, &mut catalog_changed)? {
-                    return Ok(Reply {
-                        result,
-                        bytes,
-                        catalog_changed,
-                    });
-                }
+            if let Some(result) = decode_batch(
+                events.iter().map(String::as_bytes),
+                id,
+                &mut catalog_changed,
+            )? {
+                return Ok(Reply {
+                    result,
+                    bytes,
+                    catalog_changed,
+                });
             }
         } else {
             json.extend_from_slice(&chunk);
         }
     }
-    let result = if let Some(mut framer) = framer {
-        let event = framer.finish().map_err(|_| too_large)?;
-        if framer.invalid_utf8() {
-            return Err(ReadError::unknown(ReadErrorKind::InvalidResult));
-        }
-        if let Some(data) = event {
-            decode_message(data.as_bytes(), id, &mut catalog_changed)?
-        } else {
-            None
-        }
-    } else {
-        decode_message(&json, id, &mut catalog_changed)?
-    };
+    if framer.is_some() {
+        // EOF is not an SSE event delimiter.
+        return Err(unavailable);
+    }
+    let result = decode_batch([json.as_slice()], id, &mut catalog_changed)?.ok_or(unavailable)?;
     Ok(Reply {
-        result: result.ok_or(unavailable)?,
+        result,
         bytes,
         catalog_changed,
     })
 }
 
+fn decode_batch<'a>(
+    messages: impl IntoIterator<Item = &'a [u8]>,
+    id: u64,
+    catalog_changed: &mut bool,
+) -> Result<Option<Value>, ReadError> {
+    let mut reply = None;
+    let mut failure = None;
+    for message in messages {
+        match decode_message(message, id, catalog_changed) {
+            Ok(Some(correlated)) => {
+                if reply.replace(correlated).is_some() {
+                    return Err(ReadError::sent(ReadErrorKind::InvalidResult));
+                }
+            }
+            Ok(None) => {}
+            Err(kind) => {
+                failure.get_or_insert(kind);
+            }
+        }
+    }
+    if let Some(kind) = failure {
+        return Err(if reply.is_some() {
+            ReadError::sent(kind)
+        } else {
+            ReadError::unknown(kind)
+        });
+    }
+    reply.transpose().map_err(ReadError::sent)
+}
+
+// A correlated error reply still confirms dispatch. A framing/protocol error alone does not.
+type CorrelatedReply = Result<Value, ReadErrorKind>;
+
 fn decode_message(
     data: &[u8],
     id: u64,
     catalog_changed: &mut bool,
-) -> Result<Option<Value>, ReadError> {
-    let invalid = ReadError::unknown(ReadErrorKind::InvalidResult);
+) -> Result<Option<CorrelatedReply>, ReadErrorKind> {
+    let invalid = ReadErrorKind::InvalidResult;
     let message = json::parse(data).map_err(|_| invalid)?;
     if message.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Err(invalid);
@@ -562,7 +583,7 @@ fn decode_message(
         ReplyMatch::ServerInitiated => {
             if message.get("id").is_some() {
                 // This profile never serves server-initiated requests.
-                return Err(ReadError::unknown(ReadErrorKind::Transport));
+                return Err(ReadErrorKind::Transport);
             }
             *catalog_changed |= message.get("method").and_then(Value::as_str)
                 == Some("notifications/tools/list_changed");
@@ -571,16 +592,17 @@ fn decode_message(
         ReplyMatch::Unrelated => Ok(None),
         ReplyMatch::Correlated => {
             let mut object = into_object(message).ok_or(invalid)?;
-            match (object.remove("result"), object.remove("error")) {
-                (Some(result), None) => Ok(Some(result)),
+            let reply = match (object.remove("result"), object.remove("error")) {
+                (Some(result), None) => Ok(result),
                 (None, Some(error))
                     if error.get("code").and_then(Value::as_i64).is_some()
                         && error.get("message").and_then(Value::as_str).is_some() =>
                 {
-                    Err(ReadError::sent(ReadErrorKind::ToolRejected))
+                    Err(ReadErrorKind::ToolRejected)
                 }
-                _ => Err(ReadError::sent(ReadErrorKind::InvalidResult)),
-            }
+                _ => Err(invalid),
+            };
+            Ok(Some(reply))
         }
     }
 }

@@ -8863,12 +8863,13 @@ async fn mcp_status(
         return Json(state.mcp_manager.status().await).into_response();
     };
     let direct_local = peer.is_some_and(|axum::Extension(axum::extract::ConnectInfo(peer))| {
+        let direct_loopback =
+            peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback();
         !headers
             .keys()
             .any(|name| name == "forwarded" || name.as_str().starts_with("x-forwarded-"))
             && super::local_reveal::client_is_local(peer.ip(), &headers)
-            && (state.password.is_some()
-                || (peer.ip().is_loopback() && state.deployment.bind_address.ip().is_loopback()))
+            && (direct_loopback || (state.deployment.tls.enabled && state.password.is_some()))
     });
     let result = if !direct_local {
         StatusCode::FORBIDDEN.into_response()

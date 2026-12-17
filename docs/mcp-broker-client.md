@@ -5,7 +5,7 @@ The optional broker lets a same-host Linux or macOS program call selected read t
 ## Configure and inspect
 
 1. Use a disposable Phoenix instance and a local synthetic HTTPS MCP fixture. The fixture advertises `list_events`, returns machine-readable pages, and accepts only its seeded fake bearer for a saved `calendar.read` grant. Use the project's test harness; it uses a private fixture CA and a disposable DB. Do not change a machine's trust store, use a live provider, or add a real token.
-2. While Phoenix is running, inspect one exact saved slot through the existing owner `GET /api/mcp/status?broker_grant=fixture-slot`. Connect directly from the same host, use verified TLS and existing owner authentication (or a direct passwordless loopback development instance). Do not forward this mode through a proxy. `{"status":"review_required","reason":"verify_account_and_read_only_scopes","grant_id":"<saved-id>","granted_scopes":["calendar.read"]}` means the grant can be considered, not that Phoenix verified an account or the meaning of its scopes. In a non-fixture setup the operator must know which account owns the saved authorization and review the scopes and the exact tools; if unknown, do not approve. Noncandidate status gives a reason such as `stdio`, `static_auth`, `non_https`, `disabled`, `removal_pending`, `grant_missing`, `grant_expired`, `resource_mismatch`, `scopes_missing`, `unknown_slot` or `unavailable`. Inspection sends no upstream requests.
+2. While Phoenix is running, inspect one exact saved slot through the existing owner `GET /api/mcp/status?broker_grant=fixture-slot`. Connect directly from the same host, use verified TLS and existing owner authentication (or a direct passwordless loopback development instance). Do not forward this mode through a proxy; a loopback proxy that removes all forwarding information cannot prove the origin of a relayed request. `{"status":"review_required","reason":"verify_account_and_read_only_scopes","grant_id":"<saved-id>","granted_scopes":["calendar.read"]}` means the grant can be considered, not that Phoenix verified an account or the meaning of its scopes. In a non-fixture setup the operator must know which account owns the saved authorization and review the scopes and the exact tools; if unknown, do not approve. Noncandidate status gives a reason such as `stdio`, `static_auth`, `non_https`, `disabled`, `removal_pending`, `grant_missing`, `grant_expired`, `resource_mismatch`, `scopes_missing`, `unknown_slot` or `unavailable`. Inspection sends no upstream requests.
 3. In the disposable instance's trusted user Phoenix config root, provide `mcp-broker.toml` as below. The private socket parent must already exist with mode `0700`, owned by the Phoenix user, below a trusted, non-writable-to-others path. Use an absolute canonical path short enough for Unix sockets. Give the test consumer a separate 32-byte random key as 64 lowercase hex chars. `token_sha256` is the SHA-256 of the *decoded bytes*, in lowercase hex. Keep the key out of argv and logs; the config stores only its digest. Restart the disposable instance. Revoke by removing the client grant (or the broker file entirely) and restarting. Do not give the consumer the owner credential.
 
 ```toml
@@ -63,7 +63,9 @@ On a deadline, changed source, bad page or exhausted pagination, report `incompl
 
 From a checkout, run the disposable Unix-socket/TLS fixture tests with
 `cargo test -p phoenix_ide --lib mcp_broker::service::tests`. They create their own
-private socket and seed fake grants through the production grant writers. To see
-how a consumer applies the deadline and validates each page, use the standalone
-[`mcp_broker_inventory.py`](../scripts/examples/mcp_broker_inventory.py) example
-with a fixture socket and a test key file, never with an operator credential.
+private socket and seed fake grants through the production grant writers. Add
+`-- --include-ignored` with Python 3.10+ on `PATH` to run the
+[standalone example](../scripts/examples/mcp_broker_inventory.py) against that
+same fixture. It checks a complete two-page scan and a terminal page the server
+can return within its own deadline but after the client's four seconds. The test
+creates its own private key file and cleans up its socket.

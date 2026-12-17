@@ -100,7 +100,8 @@ THE SYSTEM SHALL use
 grant lineage. Same-grant refresh SHALL preserve approval if the resource, exact scopes and other
 eligibility predicates still match. A replacement SHALL require each intended client's explicit
 reapproval and restart, even if resource and scopes are unchanged. Enabling the saved slot or
-rediscovering its tools SHALL NOT reuse an old approval. The grant ID identifies an OAuth lineage,
+rediscovering its tools SHALL NOT reapprove a replaced grant. Disable blocks use while disabled; to
+revoke approval for the same grant, remove it from broker policy and restart. The grant ID identifies an OAuth lineage,
 not an upstream account; this depends on the provider honoring same-grant refresh semantics.
 
 Immediately before admitting `tools/call`, THE SYSTEM SHALL recheck eligibility and the exact bearer
