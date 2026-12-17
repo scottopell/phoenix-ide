@@ -14522,18 +14522,21 @@ pub(crate) mod hard_delete_cascade_tests {
                 assert_eq!(stop_receipt_request(&app, id, true).await.1, receipt);
 
                 let share_token = db.create_share_token(id).await.unwrap();
-                for (uri, expected) in [
+                for (uri, expected, surface) in [
                     (
                         format!("/api/share/{share_token}/conversation"),
                         StatusCode::OK,
+                        "shared conversation",
                     ),
                     (
                         format!("/api/share/{share_token}/last-direct-turn-cancellation"),
-                        StatusCode::NOT_FOUND,
+                        StatusCode::FORBIDDEN,
+                        "unavailable share receipt",
                     ),
                     (
                         format!("/api/conversations/{id}/last-direct-turn-cancellation"),
                         StatusCode::UNAUTHORIZED,
+                        "owner receipt with a share token",
                     ),
                 ] {
                     let response = app
@@ -14546,7 +14549,7 @@ pub(crate) mod hard_delete_cascade_tests {
                         )
                         .await
                         .unwrap();
-                    assert_eq!(response.status(), expected);
+                    assert_eq!(response.status(), expected, "{surface}");
                 }
 
                 db.update_conversation_state(
