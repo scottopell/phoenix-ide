@@ -117,7 +117,7 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
                 acknowledgement, ..
             } = receipt
             {
-                let _ = acknowledgement.send(Ok(AcknowledgedEventOutcome::Settled));
+                let _ = acknowledgement.send(Ok(AcknowledgedEventOutcome::StopOccurrenceRetired));
             }
             return;
         }

@@ -6110,16 +6110,64 @@ fn record_cancel_outcome(
     );
 }
 
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundDirectStop {
+    expected_occurrence: String,
+}
+
+const EXACT_STOP_CONTENT_TYPE: &str = "application/vnd.phoenix.exact-stop+json";
+
+fn parse_stop_occurrence(
+    body: &[u8],
+) -> Result<crate::runtime::traits::ActiveDirectTurn, AppError> {
+    let invalid = || AppError::BadRequest("Invalid Stop occurrence".into());
+    let request: BoundDirectStop = serde_json::from_slice(body).map_err(|_| invalid())?;
+    let (turn_id, generation) = request
+        .expected_occurrence
+        .split_once(':')
+        .ok_or_else(invalid)?;
+    let turn_id = turn_id.parse::<u64>().map_err(|_| invalid())?;
+    let generation = generation.parse::<u64>().map_err(|_| invalid())?;
+    if turn_id == 0 || request.expected_occurrence != format!("{turn_id}:{generation}") {
+        return Err(invalid());
+    }
+    Ok(crate::runtime::traits::ActiveDirectTurn {
+        turn_id: phoenix_workflow::TurnAuthorityId(turn_id),
+        generation,
+    })
+}
+
 fn cancel_conversation_route(
     state: State<AppState>,
     id: Path<String>,
     ingress: Option<Extension<super::auth::OwnerIngress>>,
+    request: axum::extract::Request,
 ) -> BoxFuture<'static, Result<Json<CancelResponse>, AppError>> {
-    Box::pin(cancel_conversation_boxed_body(
-        state,
-        id,
-        ingress.map(|Extension(proof)| proof),
-    ))
+    Box::pin(async move {
+        let exact_stop = request
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .is_some_and(|header| {
+                header.to_str().is_ok_and(|value| {
+                    value.split(';').next().is_some_and(|media_type| {
+                        media_type
+                            .trim()
+                            .eq_ignore_ascii_case(EXACT_STOP_CONTENT_TYPE)
+                    })
+                })
+            });
+        let expected = if exact_stop {
+            let body = axum::body::to_bytes(request.into_body(), 256)
+                .await
+                .map_err(|_| AppError::BadRequest("Invalid Stop occurrence".into()))?;
+            Some(parse_stop_occurrence(&body)?)
+        } else {
+            None
+        };
+        cancel_conversation_boxed_body(state, id, ingress.map(|Extension(proof)| proof), expected)
+            .await
+    })
 }
 
 #[cfg(test)]
@@ -6127,7 +6175,7 @@ fn cancel_conversation(
     state: State<AppState>,
     id: Path<String>,
 ) -> BoxFuture<'static, Result<Json<CancelResponse>, AppError>> {
-    cancel_conversation_route(state, id, None)
+    Box::pin(cancel_conversation_boxed_body(state, id, None, None))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -6135,9 +6183,10 @@ async fn cancel_conversation_boxed_body(
     State(state): State<AppState>,
     Path(id): Path<String>,
     ingress: Option<super::auth::OwnerIngress>,
+    expected: Option<crate::runtime::traits::ActiveDirectTurn>,
 ) -> Result<Json<CancelResponse>, AppError> {
     let span = crate::logging::conversation_cancel_span(&id);
-    let result = cancel_conversation_inner(state, id, ingress)
+    let result = cancel_conversation_inner(state, id, ingress, expected)
         .instrument(span.clone())
         .await;
     if let Err(error) = &result {
@@ -6169,6 +6218,7 @@ async fn cancel_conversation_inner(
     state: AppState,
     id: String,
     ingress: Option<super::auth::OwnerIngress>,
+    expected: Option<crate::runtime::traits::ActiveDirectTurn>,
 ) -> Result<Json<CancelResponse>, AppError> {
     use super::auth::OwnerIngress;
     use crate::state_machine::event::CancelCause;
@@ -6191,6 +6241,40 @@ async fn cancel_conversation_inner(
         }
     }
     require_ordinary_mutation_admission(&state, &id, "conversation cancellation").await?;
+    if let Some(expected) = expected {
+        let proof = ingress.ok_or_else(|| AppError::Forbidden("Owner Stop required".into()))?;
+        let matched = load_active_direct_turn_authority(&state, &id)
+            .await?
+            .as_ref()
+            == Some(&expected);
+        let applied = if matched {
+            state
+                .runtime
+                .stop_observed_direct_turn(
+                    &id,
+                    expected,
+                    matches!(proof, OwnerIngress::CredentialVerified),
+                )
+                .await
+                .map_err(AppError::Internal)?
+        } else {
+            false
+        };
+        record_cancel_outcome(
+            &id,
+            &conversation.state,
+            if applied {
+                "runtime_cancel_requested"
+            } else {
+                "no_op"
+            },
+            if matched { "observed" } else { "mismatched" },
+        );
+        return Ok(Json(CancelResponse {
+            ok: true,
+            no_op: !applied,
+        }));
+    }
     // Provisioning cancellation is DB-owned because no conversation runtime
     // owns that lifecycle yet.
     if matches!(conversation.state, ConvState::Provisioning { .. }) {
@@ -14624,9 +14708,18 @@ pub(crate) mod hard_delete_cascade_tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
     async fn delayed_transcript_only_stop_targets_the_currently_active_successor() {
-        use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
+        exercise_delayed_stop(false).await;
+    }
+
+    #[tokio::test]
+    async fn delayed_bound_stop_cannot_cancel_the_currently_active_successor() {
+        exercise_delayed_stop(true).await;
+    }
+
+    #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
+    async fn exercise_delayed_stop(bind_occurrence: bool) {
+        use phoenix_workflow::{ConversationAuthority, DurableTurn, TurnLifecycle, TurnTerminal};
         use tower::ServiceExt as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -14682,10 +14775,21 @@ pub(crate) mod hard_delete_cascade_tests {
             .await
             .unwrap()
             .unwrap();
-        let delayed_stop = axum::http::Request::post(format!("/api/conversations/{id}/cancel"))
-            .header("authorization", "Bearer test-password")
-            .body(axum::body::Body::empty())
-            .unwrap();
+        let bound_stop = |turn: &DurableTurn| {
+            serde_json::json!({ "expected_occurrence": format!("{}:{}", turn.id.0, turn.generation) }).to_string()
+        };
+        let stop_request = |body: Option<String>| {
+            let request = axum::http::Request::post(format!("/api/conversations/{id}/cancel"))
+                .header("authorization", "Bearer test-password");
+            match body {
+                Some(body) => request
+                    .header("content-type", super::EXACT_STOP_CONTENT_TYPE)
+                    .body(axum::body::Body::from(body)),
+                None => request.body(axum::body::Body::empty()),
+            }
+            .unwrap()
+        };
+        let delayed_stop = stop_request(bind_occurrence.then(|| bound_stop(&a)));
 
         llm.finish_first.notify_one();
         phoenix_time::timer::timeout(bound, wait_for_done())
@@ -14714,17 +14818,43 @@ pub(crate) mod hard_delete_cascade_tests {
             (StatusCode::OK, serde_json::Value::Null)
         );
 
-        let response = app.clone().oneshot(delayed_stop).await.unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
-            .await
-            .unwrap();
-        let stop: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(stop["ok"], true);
-        assert_ne!(stop["no_op"], true);
+        let read_stop = async |request| {
+            let response = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            serde_json::from_slice::<serde_json::Value>(&body).unwrap()
+        };
+        let delayed = read_stop(delayed_stop).await;
+        assert_eq!(delayed["ok"], true);
+        if bind_occurrence {
+            assert_eq!(delayed["no_op"], true);
+            for invalid in ["", "{}", r#"{"expected_occurrence":"bad"}"#] {
+                let response = app
+                    .clone()
+                    .oneshot(stop_request(Some(invalid.into())))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+            }
+            assert_eq!(
+                repo.load_active_runtime_turn(&authority).await.unwrap(),
+                Some(b.clone())
+            );
+            assert_eq!(
+                stop_receipt_request(&app, id, true).await,
+                (StatusCode::OK, serde_json::Value::Null)
+            );
+            let stop = read_stop(stop_request(Some(bound_stop(&b)))).await;
+            assert_eq!(stop["ok"], true);
+            assert_ne!(stop["no_op"], true);
+        } else {
+            assert_ne!(delayed["no_op"], true);
+        }
         phoenix_time::timer::timeout(bound, wait_for_done())
             .await
-            .expect("the transcript-only Stop was applied to B");
+            .expect("the matching or legacy Stop was applied to B");
         assert_eq!(
             stop_receipt_request(&app, id, true).await,
             (

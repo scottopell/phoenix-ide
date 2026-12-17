@@ -316,6 +316,7 @@ pub(crate) enum SteeringWakeOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AcknowledgedEventOutcome {
     Settled,
+    StopOccurrenceRetired,
     StaleAuthority,
     SteeringWake(SteeringWakeOutcome),
 }
@@ -7862,6 +7863,35 @@ impl RuntimeManager {
             .map(|_| ())
     }
 
+    pub(crate) async fn stop_observed_direct_turn(
+        &self,
+        conversation_id: &str,
+        expected: self::traits::ActiveDirectTurn,
+        authenticated: bool,
+    ) -> Result<bool, String> {
+        let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() else {
+            return Ok(false);
+        };
+        if !handle.state_rx.borrow().allows_user_cancel() {
+            return Ok(false);
+        }
+        let outcome = self
+            .deliver_acknowledged_event(
+                conversation_id,
+                &handle,
+                Event::UserCancel {
+                    reason: None,
+                    cause: crate::state_machine::event::CancelCause::OwnerStop {
+                        turn_id: expected.turn_id.0,
+                        generation: expected.generation,
+                        authenticated,
+                    },
+                },
+            )
+            .await?;
+        Ok(outcome == AcknowledgedEventOutcome::Settled)
+    }
+
     /// Internal command only; no tool registration or HTTP route is installed.
     #[allow(dead_code)]
     async fn send_acknowledged_event(
@@ -7886,6 +7916,16 @@ impl RuntimeManager {
                 .await;
         }
         deposit_turn_trigger(&handle);
+        self.deliver_acknowledged_event(conversation_id, &handle, event)
+            .await
+    }
+
+    async fn deliver_acknowledged_event(
+        &self,
+        conversation_id: &str,
+        handle: &ConversationHandle,
+        event: Event,
+    ) -> Result<AcknowledgedEventOutcome, String> {
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let (retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
         handle

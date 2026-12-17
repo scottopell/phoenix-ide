@@ -110,6 +110,17 @@ AND return acknowledgment
 
 **Rationale:** Users interact with the agent via messages and can interrupt operations. Direct delivery, steering admission, and refusal are distinct outcomes.
 
+**REQ-API-004a: Occurrence-bound direct-turn cancellation**
+
+WHEN an owner submits Stop with a direct-turn occurrence precondition
+THE SYSTEM SHALL carry that same turn identity and generation from admission through cancellation custody
+AND SHALL acknowledge a retired or unavailable occurrence as a no-op without interrupting successor work or selecting another target.
+
+WHEN an exact Stop request has a missing or invalid precondition
+THE SYSTEM SHALL reject the request without treating it as legacy Stop.
+
+Exact Stop uses `application/vnd.phoenix.exact-stop+json` with a JSON `expected_occurrence` string. The occurrence is an opaque precondition, not proof of authorization. The legacy request does not use that media type and retains transcript-targeted Stop semantics. A Stop acknowledgement is not proof of terminal settlement.
+
 ---
 
 ### REQ-API-005: Real-time Streaming

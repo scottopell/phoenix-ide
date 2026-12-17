@@ -4913,6 +4913,9 @@ where
         &mut self,
         event: Event,
     ) -> Result<AcknowledgedEventOutcome, String> {
+        if matches!(&event, Event::UserCancel { cause, .. } if self.stale_owner_stop(cause)) {
+            return Ok(AcknowledgedEventOutcome::StopOccurrenceRetired);
+        }
         if !matches!(&event, Event::SteeringQueueChanged) {
             self.process_event(event).await?;
             return Ok(
@@ -27878,11 +27881,11 @@ mod steer_drain_detector_tests {
         assert!(!runtime.has_pending_cancellation());
         assert_eq!(
             receipt.await.unwrap().unwrap(),
-            AcknowledgedEventOutcome::Settled
+            AcknowledgedEventOutcome::StopOccurrenceRetired
         );
         assert_eq!(
             runtime.process_acknowledged_event(stop(3)).await.unwrap(),
-            AcknowledgedEventOutcome::Settled
+            AcknowledgedEventOutcome::StopOccurrenceRetired
         );
         assert_eq!(runtime.state, requesting);
         runtime
