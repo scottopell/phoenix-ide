@@ -14925,6 +14925,40 @@ pub(crate) mod hard_delete_cascade_tests {
             );
             let occurrence = read_init_stop().await;
             assert_eq!(occurrence, format!("{}:{}", b.id.0, b.generation));
+            let share = db.create_share_token(id).await.unwrap();
+            let shared_stream = app
+                .clone()
+                .oneshot(
+                    axum::http::Request::get(format!("/api/share/{share}/events"))
+                        .body(axum::body::Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(shared_stream.status(), StatusCode::OK);
+            let frames = phoenix_time::timer::timeout(
+                bound,
+                super::conversation_cwd_validation_tests::sse_frames(shared_stream, 1),
+            )
+            .await
+            .expect("shared stream init");
+            assert_eq!(frames[0].0, "init");
+            let shared_state = frames[0].1["conversation"]["state"].as_object().unwrap();
+            assert!(!shared_state.contains_key("stop_occurrence"));
+
+            let mut unauthorized = stop_request(Some(bound_stop(occurrence.clone())));
+            unauthorized.headers_mut().insert(
+                axum::http::header::AUTHORIZATION,
+                format!("Bearer {share}").parse().unwrap(),
+            );
+            assert_eq!(
+                app.clone().oneshot(unauthorized).await.unwrap().status(),
+                StatusCode::UNAUTHORIZED,
+            );
+            assert_eq!(
+                repo.load_active_runtime_turn(&authority).await.unwrap(),
+                Some(b.clone()),
+            );
             let stop = read_stop(stop_request(Some(bound_stop(occurrence)))).await;
             assert_eq!(stop["ok"], true);
             assert_ne!(stop["no_op"], true);
