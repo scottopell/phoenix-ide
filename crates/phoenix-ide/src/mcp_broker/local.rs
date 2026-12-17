@@ -435,42 +435,79 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn one_frame_including_lf_is_bounded_in_both_directions() {
-        async fn run(packet: Vec<u8>, max_reply: usize) -> Vec<u8> {
+    async fn exact_request_limit_accepts_lf_and_reply_limit_counts_lf() {
+        for reply_bytes in [MAX_REPLY_BYTES - 1, MAX_REPLY_BYTES] {
             let (mut client, server) = UnixStream::pair().unwrap();
-            let response = tokio::spawn(async move {
-                exchange_until(
-                    server,
-                    Instant::now() + REQUEST_TIME,
-                    &|frame: Vec<u8>, _| {
-                        assert_eq!(frame.len(), MAX_REQUEST_BYTES - 1);
-                        async move { vec![b'b'; max_reply] }
-                    },
-                )
-                .await;
-            });
-            client.write_all(&packet).await.unwrap();
-            client.shutdown().await.unwrap();
-            let mut received = Vec::new();
-            match client.read_to_end(&mut received).await {
-                Ok(_) => {}
-                Err(error) if error.kind() == io::ErrorKind::ConnectionReset => {}
-                Err(error) => panic!("unexpected read error: {error}"),
+            let mut packet = vec![b'a'; MAX_REQUEST_BYTES - 1];
+            packet.push(b'\n');
+            let calls = std::cell::Cell::new(0);
+            let handler = |frame: Vec<u8>, _| {
+                calls.set(calls.get() + 1);
+                assert_eq!(frame, packet[..MAX_REQUEST_BYTES - 1]);
+                async move { vec![b'b'; reply_bytes] }
+            };
+            let ((), received) = tokio::join!(
+                exchange_until(server, Instant::now() + REQUEST_TIME, &handler),
+                async {
+                    client.write_all(&packet).await.unwrap();
+                    let mut reply = Vec::new();
+                    client.read_to_end(&mut reply).await.unwrap();
+                    reply
+                }
+            );
+            assert_eq!(calls.get(), 1);
+            if reply_bytes < MAX_REPLY_BYTES {
+                let mut expected = vec![b'b'; MAX_REPLY_BYTES - 1];
+                expected.push(b'\n');
+                assert_eq!(received, expected);
+            } else {
+                assert!(received.is_empty());
             }
-            response.await.unwrap();
-            received
+        }
+    }
+
+    #[tokio::test]
+    async fn request_with_no_room_for_lf_closes_without_dispatch() {
+        async fn refused(bytes: usize, send_eof: bool) {
+            let (mut client, server) = UnixStream::pair().unwrap();
+            let handler = |_, _| async { panic!("invalid frame reached the handler") };
+            // Call exchange directly so its outer deadline cannot mask waiting for byte MAX+1.
+            let (result, read) = phoenix_time::timer::timeout(REQUEST_TIME, async {
+                tokio::join!(
+                    exchange(server, Instant::now() + REQUEST_TIME, &handler),
+                    async {
+                        client.write_all(&vec![b'a'; bytes]).await.unwrap();
+                        if send_eof {
+                            client.shutdown().await.unwrap();
+                        }
+                        client.read(&mut [0]).await.unwrap()
+                    }
+                )
+            })
+            .await
+            .expect("invalid frame must close without waiting for another byte or EOF");
+            result.unwrap();
+            assert_eq!(read, 0);
         }
 
-        let mut packet = vec![b'a'; MAX_REQUEST_BYTES - 1];
-        packet.extend_from_slice(b"\nignored\n");
-        let received = run(packet.clone(), MAX_REPLY_BYTES - 1).await;
-        assert_eq!(received.len(), MAX_REPLY_BYTES);
-        assert_eq!(received.last(), Some(&b'\n'));
-        assert!(run(packet, MAX_REPLY_BYTES).await.is_empty());
-        let mut oversized = vec![b'a'; MAX_REQUEST_BYTES];
-        oversized.push(b'\n');
-        assert!(run(oversized, 5).await.is_empty());
-        assert!(run(vec![b'a'; 10], 5).await.is_empty());
+        // After MAX bytes without LF, even a next byte of LF would exceed the cap.
+        // Keep the write side open and assert closure without racing to write that next byte.
+        refused(MAX_REQUEST_BYTES, false).await;
+        refused(10, true).await;
+    }
+
+    #[tokio::test]
+    async fn exchange_dispatches_only_the_first_frame() {
+        let (mut client, server) = UnixStream::pair().unwrap();
+        client.write_all(b"first\nignored\n").await.unwrap();
+        let calls = std::cell::Cell::new(0);
+        exchange_until(server, Instant::now() + REQUEST_TIME, &|frame, _| {
+            assert_eq!(frame, b"first");
+            calls.set(calls.get() + 1);
+            async { Vec::new() }
+        })
+        .await;
+        assert_eq!(calls.get(), 1);
     }
 
     #[tokio::test(start_paused = true)]
