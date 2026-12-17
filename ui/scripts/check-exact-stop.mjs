@@ -23,19 +23,34 @@ try {
   try {
     const context = await browser.newContext({ serviceWorkers: 'block' });
     context.setDefaultTimeout(25_000);
-    const post = async (url, data) => {
-      const response = await context.request.post(url, { data, timeout: 20_000 });
-      assert.ok(response.ok(), `${url}: ${response.status()} ${await response.text()}`);
+    // Use Chromium's same-origin requests, including its fetch metadata and
+    // session cookie, rather than the out-of-page API request client.
+    const setup = await context.newPage();
+    const setupUrl = `${origin}/__test/exact-stop-setup`;
+    await setup.route(setupUrl, (route) => route.fulfill({
+      contentType: 'text/html', body: '<!doctype html><title>Exact Stop fixture</title>',
+    }));
+    await setup.goto(setupUrl);
+    const request = async (url, method, data) => {
+      const { ok, status, body } = await setup.evaluate(async ({ url, method, data }) => {
+        const response = await fetch(url, {
+          method,
+          ...(data === undefined ? {} : {
+            headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data),
+          }),
+          signal: AbortSignal.timeout(20_000),
+        });
+        return { ok: response.ok, status: response.status, body: await response.text() };
+      }, { url, method, data });
+      assert.ok(ok, `${url}: ${status} ${body}`);
+      return body;
     };
+    const post = (url, data) => request(url, 'POST', data);
     await post(`${origin}/api/auth/login`, { password: 'test-password' });
     const admit = (text) => post(`${conversation}/chat`, {
       text, message_id: randomUUID(), expansion_policy: 'literal_text',
     });
-    const receipt = async () => {
-      const response = await context.request.get(receiptUrl);
-      assert.ok(response.ok());
-      return response.json();
-    };
+    const receipt = async () => JSON.parse(await request(receiptUrl, 'GET'));
     const occurrence = (request) => {
       assert.equal(request.method(), 'POST');
       assert.equal(request.headers()['content-type'], 'application/vnd.phoenix.exact-stop+json');

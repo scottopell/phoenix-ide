@@ -14817,6 +14817,7 @@ pub(crate) mod hard_delete_cascade_tests {
     #[tokio::test]
     async fn rendered_stop_reaches_only_its_execution() {
         use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
+        use std::io::Write as _;
 
         if std::env::var("PHOENIX_CHECK_RENDERED_STOP").as_deref() != Ok("1") {
             return;
@@ -14913,7 +14914,12 @@ pub(crate) mod hard_delete_cascade_tests {
             receipt.source,
             Some(phoenix_workflow::CancellationSource::OwnerAuthenticatedStop)
         );
-        eprintln!("rendered Stop verified: stale request was a no-op and matching owner Stop settled durably");
+        // Write past libtest's capture into the hosted per-test evidence log.
+        writeln!(
+            std::io::stderr(),
+            "rendered Stop verified: stale request was a no-op and matching owner Stop settled durably"
+        )
+        .unwrap();
     }
 
     #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
