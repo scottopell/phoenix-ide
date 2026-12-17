@@ -2300,7 +2300,7 @@ function ConversationPageContent({
           </button>
         </div>
       )}
-      {showTranscript && !readOnly && conversationId && (
+      {!readOnly && conversationId && (
         <DirectTurnCancellationStatus
           key={conversationId}
           conversationId={conversationId}

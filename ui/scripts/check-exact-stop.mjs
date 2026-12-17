@@ -78,6 +78,7 @@ try {
     await admit('Successor turn');
     const secondPage = await context.newPage();
     await secondPage.goto(pageUrl);
+    await secondPage.getByTestId('product-conversation-composer').waitFor();
     const stopB = secondPage.getByRole('button', { name: 'Stop', exact: true });
     // A fresh page attachment renders an enabled Stop for the active successor.
     await stopB.click({ trial: true });
@@ -97,11 +98,11 @@ try {
     const selectorB = occurrence(matched.request());
     const [turnId, generation] = selectorB.split(':');
     assert.notEqual(turnId, selectorA.split(':')[0]);
-    await secondPage.getByText(`Cancellation history · turn ${turnId}: Stopped by an explicit Stop`, { exact: true }).waitFor();
     assert.deepEqual(await receipt(), {
       kind: 'explicit_stop', transcript_id: transcript, turn_id: turnId,
       settled_generation: String(BigInt(generation) + 1n),
     });
+    await secondPage.getByText(`Cancellation history · turn ${turnId}: Stopped by an explicit Stop`, { exact: true }).waitFor();
   } finally {
     await browser.close();
   }
