@@ -60,3 +60,10 @@ Errors look like `{"v":1,"ok":false,"code":"approval_required","dispatch":"not_s
 Start one four-second monotonic deadline **before discovery**. Use only time remaining for socket open, I/O and validation on every page. Query fake calendar `demo` by event start in a UTC half-open `[start,end)` window at most 31 days. Use 25 rows per page and at most 10 pages. Omit `arguments.cursor` first; then send each previous `data.next_cursor` with the same query and revisions. Validate order `(start,id)`, bounds, unique event IDs, timestamps and cursor progress. Only a valid page with a literal null `next_cursor` makes the requested window complete (possibly empty).
 
 On a deadline, changed source, bad page or exhausted pagination, report `incomplete` with the window, failing page and reason. Don't wait out the broker's longer timeout, publish partial events as complete, or append a replacement account's page to an old result. A separately managed last complete snapshot, if a consumer has one, is a distinct timestamped result, not proof this acquisition succeeded. This example adds no background service or cache.
+
+From a checkout, run the disposable Unix-socket/TLS fixture tests with
+`cargo test -p phoenix_ide --lib mcp_broker::service::tests`. They create their own
+private socket and seed fake grants through the production grant writers. To see
+how a consumer applies the deadline and validates each page, use the standalone
+[`mcp_broker_inventory.py`](../scripts/examples/mcp_broker_inventory.py) example
+with a fixture socket and a test key file, never with an operator credential.

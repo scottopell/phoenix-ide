@@ -13,6 +13,7 @@ pub mod git;
 pub mod git_repository;
 pub mod llm_language;
 pub mod llm_service;
+pub mod mcp_oauth_grant;
 pub mod platform;
 pub mod process_identity;
 pub mod runtime_env;

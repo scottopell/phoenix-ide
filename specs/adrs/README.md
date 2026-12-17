@@ -591,3 +591,5 @@ macOS production restart is a command of the installed `phoenix_ide` executable 
 The Coordinator's decision tool puts feedback only in a closed request-changes branch and decodes valid earlier calls to the same guarded action: [380](380_close-the-model-facing-task-proposal-decision-shape.md), extending ADR-373 and affecting REQ-TAT-003.
 
 Ember’s opt-in recap uses a separate disposable topic index, exact cited evidence and durable source-bound feedback without changing chat or tracking: [382](382_ember-recap-is-a-separate-opt-in-index.md), implementing REQ-ETR-001–006.
+
+The opt-in local MCP broker pins a saved OAuth grant per client and exposes only approved read tools through a separate Unix socket: [383](383_bind-local-mcp-capabilities-to-saved-grants.md), implementing REQ-MCPB-001–007 and affecting REQ-MCP-012/013.
