@@ -499,7 +499,7 @@ describe('ConversationPage cancellation history', () => {
       return { ok: true };
     });
     renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1 } }));
-    const stop = await screen.findByRole('button', { name: 'Stop', exact: true });
+    const stop = await screen.findByRole('button', { name: /^Stop$/ });
     expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
     fireEvent.click(stop);
     expect(await screen.findByText(/turn 88: Stopped by an explicit Stop/)).toBeInTheDocument();
