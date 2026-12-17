@@ -14335,6 +14335,7 @@ pub(crate) mod hard_delete_cascade_tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // The assertions follow the same admitted occurrence end to end.
     async fn materialized_cancellation_receipt_follows_exact_settlement() {
+        use crate::state_machine::event::CancelCause;
         use phoenix_workflow::{CancellationSource, ConversationAuthority, Materialization};
         use tower::ServiceExt as _;
 
@@ -14459,13 +14460,15 @@ pub(crate) mod hard_delete_cascade_tests {
             );
 
             if cause.is_none() {
-                phoenix_time::timer::timeout(
-                    timeout,
-                    live_state.wait_for(|state| matches!(state, ConvState::Idle)),
-                )
-                .await
-                .unwrap()
-                .unwrap();
+                drop(
+                    phoenix_time::timer::timeout(
+                        timeout,
+                        live_state.wait_for(|state| matches!(state, ConvState::Idle)),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                );
                 let late = stop(true).await.unwrap();
                 assert_eq!(late.status(), StatusCode::OK);
                 let body = axum::body::to_bytes(late.into_body(), usize::MAX)
