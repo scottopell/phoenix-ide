@@ -14267,6 +14267,7 @@ pub(crate) mod hard_delete_cascade_tests {
                 request = request.header("authorization", "Bearer test-password");
             }
             let response = app
+                .clone()
                 .oneshot(request.body(axum::body::Body::empty()).unwrap())
                 .await
                 .unwrap();
@@ -14280,6 +14281,9 @@ pub(crate) mod hard_delete_cascade_tests {
             assert!(matches!(settled.lifecycle, TurnLifecycle::Terminal {
                 terminal: TurnTerminal::CancelledWithSource { source: actual }, ..
             } if actual == source));
+            let (status, receipt) = stop_receipt_request(&app, id, password_protected).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(receipt["kind"], "explicit_stop");
         }
     }
 
@@ -14335,6 +14339,7 @@ pub(crate) mod hard_delete_cascade_tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)] // The assertions follow the same admitted occurrence end to end.
     async fn materialized_cancellation_receipt_follows_exact_settlement() {
+        use crate::api::ChatExpansionPolicy;
         use crate::state_machine::event::CancelCause;
         use phoenix_workflow::{CancellationSource, ConversationAuthority, Materialization};
         use tower::ServiceExt as _;
@@ -14501,6 +14506,34 @@ pub(crate) mod hard_delete_cascade_tests {
                     .await
                     .is_err());
                 assert_eq!(stop_receipt_request(&app, id, true).await.1, receipt);
+
+                let share_token = db.create_share_token(id).await.unwrap();
+                for (uri, expected) in [
+                    (
+                        format!("/api/share/{share_token}/conversation"),
+                        StatusCode::OK,
+                    ),
+                    (
+                        format!("/api/share/{share_token}/last-direct-turn-cancellation"),
+                        StatusCode::NOT_FOUND,
+                    ),
+                    (
+                        format!("/api/conversations/{id}/last-direct-turn-cancellation"),
+                        StatusCode::UNAUTHORIZED,
+                    ),
+                ] {
+                    let response = app
+                        .clone()
+                        .oneshot(
+                            axum::http::Request::get(uri)
+                                .header("authorization", format!("Bearer {share_token}"))
+                                .body(axum::body::Body::empty())
+                                .unwrap(),
+                        )
+                        .await
+                        .unwrap();
+                    assert_eq!(response.status(), expected);
+                }
 
                 db.update_conversation_state(
                     id,
