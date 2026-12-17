@@ -14305,6 +14305,45 @@ pub(crate) mod hard_delete_cascade_tests {
         }
     }
 
+    #[derive(Default)]
+    struct SuccessorStopTestLlm {
+        started: tokio::sync::Notify,
+        finish_first: tokio::sync::Notify,
+        calls: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl phoenix_llm::LlmService for SuccessorStopTestLlm {
+        async fn complete(
+            &self,
+            _request: &phoenix_llm::LlmRequest,
+        ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+            let call = self
+                .calls
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.started.notify_one();
+            if call != 0 {
+                return std::future::pending().await;
+            }
+            self.finish_first.notified().await;
+            Ok(phoenix_llm::LlmResponse {
+                provider_replay: None,
+                content: vec![phoenix_llm::ContentBlock::Text {
+                    text: "A completed normally".into(),
+                }],
+                end_turn: true,
+                usage: phoenix_llm::Usage::default(),
+                usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+                stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+            })
+        }
+
+        #[allow(clippy::unnecessary_literal_bound)]
+        fn model_id(&self) -> &str {
+            "claude-sonnet-5-5"
+        }
+    }
+
     async fn stop_receipt_request(
         app: &Router,
         id: &str,
@@ -14577,6 +14616,126 @@ pub(crate) mod hard_delete_cascade_tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Keep both ordinary admissions and the delayed HTTP Stop in one fixture.
+    async fn delayed_transcript_only_stop_targets_the_currently_active_successor() {
+        use phoenix_workflow::{ConversationAuthority, TurnLifecycle, TurnTerminal};
+        use tower::ServiceExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("successor-stop.db");
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let llm = Arc::new(SuccessorStopTestLlm::default());
+        let mut state = make_test_state_with_db_and_llm(db.clone(), llm.clone());
+        state.password = Some(
+            phoenix_core::domain::instance_identity::OwnerPassword::parse("test-password".into())
+                .unwrap(),
+        );
+        let id = "delayed-stop";
+        db.create_conversation(id, id, "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let mut updates = state.runtime.subscribe(id).await.unwrap();
+        state.runtime.start_sub_agent_handler().await;
+        state.runtime.start_direct_turn_worker().await.unwrap();
+        let app = create_router(state.clone());
+        let repo = db.workflow_repository();
+        let authority = ConversationAuthority(id.into());
+        let bound = std::time::Duration::from_secs(60);
+        let admit = |text: &'static str| {
+            app.clone().oneshot(
+                axum::http::Request::post(format!("/api/conversations/{id}/chat"))
+                    .header("authorization", "Bearer test-password")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::json!({
+                            "text": text,
+                            "message_id": uuid::Uuid::new_v4().to_string(),
+                            "expansion_policy": "literal_text",
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+        };
+        let mut wait_for_done = async || loop {
+            if matches!(updates.recv().await.unwrap(), SseEvent::AgentDone { .. }) {
+                break;
+            }
+        };
+
+        assert_eq!(admit("A").await.unwrap().status(), StatusCode::OK);
+        phoenix_time::timer::timeout(bound, llm.started.notified())
+            .await
+            .expect("A must reach the provider");
+        let a = repo
+            .load_active_runtime_turn(&authority)
+            .await
+            .unwrap()
+            .unwrap();
+        let delayed_stop = axum::http::Request::post(format!("/api/conversations/{id}/cancel"))
+            .header("authorization", "Bearer test-password")
+            .body(axum::body::Body::empty())
+            .unwrap();
+
+        llm.finish_first.notify_one();
+        phoenix_time::timer::timeout(bound, wait_for_done())
+            .await
+            .expect("A must finish before admitting B");
+        let completed = repo.load_authoritative_turn(a.id).await.unwrap().unwrap();
+        assert!(matches!(
+            completed.lifecycle,
+            TurnLifecycle::Terminal {
+                terminal: TurnTerminal::Completed,
+                ..
+            }
+        ));
+        assert_eq!(admit("B").await.unwrap().status(), StatusCode::OK);
+        phoenix_time::timer::timeout(bound, llm.started.notified())
+            .await
+            .expect("B must reach the provider in the same transcript");
+        let b = repo
+            .load_active_runtime_turn(&authority)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_ne!(a.id, b.id);
+        assert_eq!(
+            stop_receipt_request(&app, id, true).await,
+            (StatusCode::OK, serde_json::Value::Null)
+        );
+
+        let response = app.clone().oneshot(delayed_stop).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let stop: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(stop["ok"], true);
+        assert_ne!(stop["no_op"], true);
+        phoenix_time::timer::timeout(bound, wait_for_done())
+            .await
+            .expect("the transcript-only Stop was applied to B");
+        assert_eq!(
+            stop_receipt_request(&app, id, true).await,
+            (
+                StatusCode::OK,
+                serde_json::json!({
+                    "kind": "explicit_stop",
+                    "transcript_id": id,
+                    "turn_id": b.id.0.to_string(),
+                    "settled_generation": (b.generation + 1).to_string(),
+                })
+            ),
+        );
+        assert_eq!(
+            repo.load_authoritative_turn(a.id).await.unwrap().unwrap(),
+            completed
+        );
     }
 
     #[tokio::test]
