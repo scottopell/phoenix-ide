@@ -14418,25 +14418,38 @@ pub(crate) mod hard_delete_cascade_tests {
                 app.clone()
                     .oneshot(request.body(axum::body::Body::empty()).unwrap())
             };
-            if let Some(cause) = cause {
-                state
-                    .runtime
-                    .send_event(
+            match cause {
+                Some(CancelCause::Timeout) => {
+                    crate::drive_turn::cancel_timed_out_turn(
+                        &state.runtime,
+                        &db,
                         id,
-                        Event::UserCancel {
-                            reason: None,
-                            cause,
-                        },
+                        &mut live_state,
                     )
                     .await
                     .unwrap();
-            } else {
-                assert_eq!(
-                    stop(false).await.unwrap().status(),
-                    StatusCode::UNAUTHORIZED
-                );
-                assert!(stop_receipt_request(&app, id, true).await.1.is_null());
-                assert_eq!(stop(true).await.unwrap().status(), StatusCode::OK);
+                }
+                Some(cause) => {
+                    state
+                        .runtime
+                        .send_event(
+                            id,
+                            Event::UserCancel {
+                                reason: None,
+                                cause,
+                            },
+                        )
+                        .await
+                        .unwrap();
+                }
+                None => {
+                    assert_eq!(
+                        stop(false).await.unwrap().status(),
+                        StatusCode::UNAUTHORIZED
+                    );
+                    assert!(stop_receipt_request(&app, id, true).await.1.is_null());
+                    assert_eq!(stop(true).await.unwrap().status(), StatusCode::OK);
+                }
             }
             phoenix_time::timer::timeout(timeout, async {
                 loop {

@@ -24583,6 +24583,49 @@ mod steer_drain_detector_tests {
         }
     }
 
+    #[tokio::test]
+    async fn cycle_cap_settles_the_exact_direct_turn_as_runtime_interruption() {
+        use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal};
+
+        let (mut runtime, storage) = build_runtime_with_state_and_queue(
+            "tool-followup-cap-settlement",
+            ordinary_completion_state(),
+            vec![],
+        );
+        let turn = ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(401),
+            generation: 7,
+        };
+        storage.set_active_direct_turn(Some(turn.clone()));
+        runtime.active_direct_turn = Some(Box::new(turn.clone()));
+        runtime.parent_tool_cycle_cap = 1;
+        runtime.parent_tool_cycle_count = 1;
+        runtime
+            .process_outcome(EffectOutcome::Tool(ToolExecOutcome::Completed(
+                ToolResult::success("tool-1".into(), "done".into()),
+            )))
+            .await
+            .unwrap();
+        runtime
+            .settle_prepared_completions_for_test()
+            .await
+            .unwrap();
+
+        let settlements = storage.recorded_settle_active_direct_turn_calls();
+        let [settlement] = settlements.as_slice() else {
+            panic!("expected exactly one settlement after the real cycle-cap guard");
+        };
+        assert_eq!(settlement.turn, turn);
+        assert_eq!(
+            settlement.terminal,
+            ActiveDirectTurnTerminal::CancelledWithSource {
+                source: phoenix_workflow::CancellationSource::RuntimeToolCycleCap,
+            }
+        );
+        assert!(runtime.llm_client.recorded_requests().is_empty());
+        assert!(matches!(runtime.state, ConvState::Idle));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ordinary_tool_followup_transfers_fresh_direct_turn_terminal_retry() {
         let (mut runtime, storage) = build_runtime_with_state_and_queue(

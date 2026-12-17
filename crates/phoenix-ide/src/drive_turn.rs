@@ -351,7 +351,7 @@ async fn drive_conversation(
     })
 }
 
-async fn cancel_timed_out_turn(
+pub(crate) async fn cancel_timed_out_turn(
     manager: &Arc<RuntimeManager>,
     db: &Database,
     conversation_id: &str,
