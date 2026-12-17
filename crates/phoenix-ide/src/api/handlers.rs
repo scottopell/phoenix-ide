@@ -14357,6 +14357,7 @@ pub(crate) mod hard_delete_cascade_tests {
         state.runtime.start_sub_agent_handler().await;
         let app = create_router(state.clone());
         let repo = db.workflow_repository();
+        state.runtime.start_direct_turn_worker().await.unwrap();
         let timeout = std::time::Duration::from_secs(60);
 
         for (id, cause, expected_kind) in [

@@ -17387,14 +17387,13 @@ pub(crate) mod tests {
                 .await
                 .unwrap();
         }
-        assert_eq!(
-            prior
-                .pending_coordinator_watch_events(10)
-                .await
-                .unwrap()
-                .len(),
-            1
-        );
+        let legacy_events: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM coordinator_watch_events WHERE event_id = 'legacy-watch-event'",
+        )
+        .fetch_one(prior.pool())
+        .await
+        .unwrap();
+        assert_eq!(legacy_events, 1);
         prior.pool().close().await;
 
         let db = crate::Database::open(path).await.unwrap();
