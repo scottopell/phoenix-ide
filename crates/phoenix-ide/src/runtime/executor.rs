@@ -24989,6 +24989,27 @@ mod steer_drain_detector_tests {
         ));
     }
 
+    fn assert_resident_startup_state(
+        event: SseEvent,
+        initial: &ConvState,
+        expected_stop: Option<crate::runtime::traits::RuntimeStopOccurrence>,
+    ) {
+        let SseEvent::StateChange {
+            state,
+            runtime_stop,
+            ..
+        } = event
+        else {
+            panic!("expected resident startup state, got {event:?}");
+        };
+        assert!(matches!(
+            runtime_stop,
+            Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(_))
+        ));
+        assert_eq!(runtime_stop, expected_stop);
+        assert_eq!(&state, initial);
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn ordinary_tool_completion_failure_selects_fatal_caller_disposition() {
@@ -25053,6 +25074,7 @@ mod steer_drain_detector_tests {
             let (watch_tx, watch_rx) = watch::channel(initial.clone());
             runtime = runtime.with_state_watcher(watch_tx);
             let mut broadcasts = runtime.broadcast_tx.subscribe();
+            let startup_stop = runtime.runtime_stop_occurrence();
             let llm = Arc::clone(&runtime.llm_client);
             runtime
                 .tool_outcome_tx
@@ -25078,6 +25100,7 @@ mod steer_drain_detector_tests {
             assert!(fence.is_closed(), "{failure}");
             assert_eq!(*watch_rx.borrow(), initial, "{failure}");
             assert!(llm.recorded_requests().is_empty(), "{failure}");
+            assert_resident_startup_state(broadcasts.try_recv().unwrap(), &initial, startup_stop);
             while let Ok(event) = broadcasts.try_recv() {
                 assert!(
                     !matches!(event, SseEvent::StateChange { .. }),
@@ -25145,6 +25168,7 @@ mod steer_drain_detector_tests {
         runtime = runtime.with_state_watcher(watch_tx);
         let mut broadcasts = runtime.broadcast_tx.subscribe();
         let (event_tx, event_rx) = mpsc::channel(1);
+        let startup_stop = runtime.runtime_stop_occurrence();
         runtime.event_rx = event_rx;
         event_tx.send(event).await.unwrap();
 
@@ -25156,6 +25180,7 @@ mod steer_drain_detector_tests {
         assert_eq!(*watch_rx.borrow(), initial);
         assert!(llm.recorded_requests().is_empty());
         assert!(storage.recorded_messages().is_empty());
+        assert_resident_startup_state(broadcasts.try_recv().unwrap(), &initial, startup_stop);
         assert!(broadcasts.try_recv().is_err());
     }
 
