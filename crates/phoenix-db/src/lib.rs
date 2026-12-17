@@ -6176,13 +6176,29 @@ impl Database {
     ) -> DbResult<bool> {
         let now = now.to_rfc3339();
         let mut tx = self.begin_settlement_write().await?;
+        if let Some(expected) = expected_job_id {
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM conversations WHERE id = ?1 AND state_kind = 'provisioning'",
+            )
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let phase = state
+                .as_deref()
+                .map(serde_json::from_str::<ConvState>)
+                .transpose()
+                .map_err(|error| DbError::Serialization(error.to_string()))?;
+            if !matches!(phase, Some(ConvState::Provisioning { job_id, .. }) if job_id == expected)
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         let job: Option<(String, i64)> = sqlx::query_as(
             "SELECT id, generation FROM conversation_creation_jobs
              WHERE conversation_id = ?1
                AND status IN ('accepted', 'claimed', 'retry_scheduled')
-               AND (?2 IS NULL OR (id = ?2 AND EXISTS (
-                   SELECT 1 FROM conversations c WHERE c.id = ?1 AND c.state_kind = 'provisioning'
-               )))",
+               AND (?2 IS NULL OR id = ?2)",
         )
         .bind(conversation_id)
         .bind(expected_job_id)
@@ -18603,6 +18619,19 @@ mod tests {
         .await
         .unwrap();
 
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
+            .await
+            .unwrap());
+        db.update_conversation_state(
+            "conv-cancel",
+            &ConvState::Provisioning {
+                job_id: "different-job".into(),
+                phase: ConversationCreationPhase::Provisioning,
+            },
+        )
+        .await
+        .unwrap();
         assert!(!db
             .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
             .await
