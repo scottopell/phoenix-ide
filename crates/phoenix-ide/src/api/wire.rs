@@ -590,9 +590,10 @@ fn owner_stop_occurrence(
     if !matches!(audience, StopOccurrenceAudience::Owner) {
         return None;
     }
-    match state {
-        crate::db::ConvState::Provisioning { job_id, .. } => Some(format!("creation:{job_id}")),
-        _ => direct.map(crate::runtime::traits::ActiveDirectTurn::stop_occurrence),
+    if let crate::db::ConvState::Provisioning { job_id, .. } = state {
+        Some(format!("creation:{job_id}"))
+    } else {
+        direct.map(crate::runtime::traits::ActiveDirectTurn::stop_occurrence)
     }
 }
 
