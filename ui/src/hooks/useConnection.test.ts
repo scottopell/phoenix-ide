@@ -791,6 +791,15 @@ describe('useConnection epoch stamping (task 08683)', () => {
       const initial = FakeEventSource.instances[0]!;
       act(() => initial.emit('init', makeInitPayload('conv-A', 'slug-A')));
       expect(result.current.state).toBe('connected');
+      act(() => initial.emit('state_change', {
+        sequence_id: 42,
+        state: { type: 'llm_requesting', attempt: 1, stop_occurrence: '19:2' },
+        presentation_mode: 'normal',
+        state_updated_at: '2024-01-01T00:00:00Z',
+      }));
+      expect(captured.find((action) => action.type === 'sse_state_change')).toMatchObject({
+        phase: { type: 'llm_requesting', stopOccurrence: '19:2' },
+      });
 
       act(() => initial.emit('error', ''));
       expect(initial.closed).toBe(true);
@@ -804,15 +813,22 @@ describe('useConnection epoch stamping (task 08683)', () => {
       expect(replacement.url).toMatch(/transcript_generation=7/);
       expect(result.current.state).toBe('reconnecting');
 
+      const reconnectInit = makeInitPayload('conv-A', 'slug-A');
       act(() => replacement.emit('init', {
-        ...makeInitPayload('conv-A', 'slug-A'),
+        ...reconnectInit,
+        conversation: {
+          ...reconnectInit.conversation,
+          state: { type: 'llm_requesting', attempt: 1, stop_occurrence: '20:1' },
+        },
         transcript_generation: 7,
         last_sequence_id: 42,
         stream_incarnation: 'replacement-stream',
       }));
       expect(result.current.state).toBe('reconnected');
       expect(onValidatedInit).toHaveBeenCalledTimes(2);
-      expect(captured.filter((action) => action.type === 'sse_init')).toHaveLength(2);
+      const inits = captured.filter((action) => action.type === 'sse_init');
+      expect(inits).toHaveLength(2);
+      expect(inits[1]?.payload.phase).toMatchObject({ type: 'llm_requesting', stopOccurrence: '20:1' });
     } finally {
       vi.useRealTimers();
     }
