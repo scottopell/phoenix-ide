@@ -14818,7 +14818,7 @@ pub(crate) mod hard_delete_cascade_tests {
             (StatusCode::OK, serde_json::Value::Null)
         );
 
-        let read_stop = async |request| {
+        let read_stop = async |request: axum::http::Request<axum::body::Body>| {
             let response = app.clone().oneshot(request).await.unwrap();
             assert_eq!(response.status(), StatusCode::OK);
             let body = axum::body::to_bytes(response.into_body(), usize::MAX)
