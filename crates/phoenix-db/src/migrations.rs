@@ -17651,6 +17651,50 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
+    async fn main_209_populated_database_upgrades_through_project_migrations() {
+        let db = crate::Database::open_in_memory_prefix_for_test(209)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE ember_topic_settings SET mode=1, revision=7 WHERE singleton=1")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        sqlx::query("INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id) VALUES ('synthetic', 'https://example.invalid', 'read', 'synthetic', 42, zeroblob(16))").execute(db.pool()).await.unwrap();
+        run_through_for_test(db.pool(), 219).await.unwrap();
+        let settings: (i64, i64) =
+            sqlx::query_as("SELECT mode, revision FROM ember_topic_settings WHERE singleton=1")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert_eq!(settings, (1, 7));
+        let token: String = sqlx::query_scalar(
+            "SELECT access_token FROM mcp_oauth_tokens WHERE server_name='synthetic'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(token, "synthetic");
+        let names: Vec<String> = sqlx::query_scalar(
+            "SELECT name FROM _migrations WHERE version BETWEEN 207 AND 219 ORDER BY version",
+        )
+        .fetch_all(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(names.len(), 13);
+        assert_eq!(names[0], "named_coordinators");
+        assert_eq!(names[1], "ember_topic_shadow_recap");
+        assert_eq!(names[2], "mcp_oauth_grant_lineage");
+        assert_eq!(names[3], "named_project_blueprints");
+        assert_eq!(names[12], "project_managed_registration_witness");
+        let violations = sqlx::query("PRAGMA foreign_key_check")
+            .fetch_all(db.pool())
+            .await
+            .unwrap();
+        assert!(violations.is_empty());
+        assert_eq!(run_through_for_test(db.pool(), 219).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
     async fn migration_214_adds_durable_project_composition_cleanup_state() {
         let db = crate::Database::open_in_memory_prefix_for_test(213)
             .await

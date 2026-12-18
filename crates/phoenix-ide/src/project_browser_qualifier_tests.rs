@@ -93,6 +93,7 @@ async fn actual_server_private_project_browser() {
         .env("PHOENIX_ENABLE_MOCK_MODEL", "1")
         .env("DEFAULT_MODEL", "mock")
         .env("PHOENIX_TEST_PRIVATE_PROJECTS", "1")
+        .env("PHOENIX_TEST_CREATION_CLAIM_LIMIT_ONE", "1")
         .env("PHOENIX_TEST_LISTENER_RECEIPT", &receipt)
         .current_dir(&app)
         .kill_on_drop(true)
@@ -118,11 +119,16 @@ async fn actual_server_private_project_browser() {
     let mut browser = tokio::process::Command::new("node")
         .arg(app.join("ui/scripts/qualify-private-project-browser.mjs"))
         .env_clear()
-        .env("PATH", path)
+        .env("PATH", &path)
         .env("HOME", &home)
-        .env("PLAYWRIGHT_BROWSERS_PATH", browsers)
+        .env("PLAYWRIGHT_BROWSERS_PATH", &browsers)
         .env("PROJECT_BROWSER_URL", format!("http://{address}"))
         .env("PROJECT_BROWSER_RECEIPT", &browser_receipt)
+        .env(
+            "PROJECT_BROWSER_RESTART_REQUEST",
+            home.join("restart-request"),
+        )
+        .env("PROJECT_BROWSER_RESTART_READY", home.join("restart-ready"))
         .env("PROJECT_GIT_ROOT", &git_root)
         .env("PROJECT_SHARED_ROOT", &shared_root)
         .env("HISTORY_AUTH_HOME", &home)
@@ -130,14 +136,115 @@ async fn actual_server_private_project_browser() {
         .kill_on_drop(true)
         .spawn()
         .unwrap();
+    let restart_request = home.join("restart-request");
+    phoenix_time::timer::timeout(Duration::from_secs(180), async {
+        loop {
+            if restart_request.exists() {
+                break;
+            }
+            assert!(server.try_wait().unwrap().is_none(), "first server exited");
+            assert!(
+                browser.try_wait().unwrap().is_none(),
+                "browser exited before restart"
+            );
+            // test-timing-allow: wait for the browser's atomic restart request.
+            phoenix_time::timer::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("restart request timed out");
+    let pending: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&restart_request).unwrap()).unwrap();
+    let request = pending["requestId"].as_str().unwrap();
+    let product = pending["productConversationId"].as_str().unwrap();
+    {
+        use sqlx::{Connection, Row};
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&database)
+            .read_only(true);
+        let mut conn = sqlx::SqliteConnection::connect_with(&options)
+            .await
+            .unwrap();
+        let row = sqlx::query("SELECT status, claim_worker_id, claim_token, published_product_id, published_conversation_id FROM product_creation_jobs WHERE request_id=?1 AND product_conversation_id=?2")
+            .bind(request).bind(product).fetch_one(&mut conn).await.unwrap();
+        assert_eq!(row.get::<String, _>("status"), "accepted");
+        for column in [
+            "claim_worker_id",
+            "claim_token",
+            "published_product_id",
+            "published_conversation_id",
+        ] {
+            assert!(row.get::<Option<String>, _>(column).is_none());
+        }
+        let bindings: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM project_managed_scope_bindings WHERE request_id=?1",
+        )
+        .bind(request)
+        .fetch_one(&mut conn)
+        .await
+        .unwrap();
+        let products: i64 =
+            sqlx::query_scalar("SELECT COUNT(*) FROM product_conversations WHERE id=?1")
+                .bind(product)
+                .fetch_one(&mut conn)
+                .await
+                .unwrap();
+        assert_eq!((bindings, products), (0, 0));
+    }
+    server.kill().await.expect("stop first server");
+    server.wait().await.expect("reap first server");
+    std::fs::remove_file(&receipt).unwrap();
+    let mut server = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "project_browser_qualifier::private_project_server",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env("PATH", &path)
+        .env("HOME", &home)
+        .env("PHOENIX_DATA_DIR", home.join("data"))
+        .env("PHOENIX_DB_PATH", &database)
+        .env("PHOENIX_DEV", "1")
+        .env("PHOENIX_BIND_ADDR", "127.0.0.1")
+        .env("PHOENIX_PORT", address.port().to_string())
+        .env("PHOENIX_PASSWORD", &password)
+        .env("PHOENIX_ENABLE_MOCK_MODEL", "1")
+        .env("DEFAULT_MODEL", "mock")
+        .env("PHOENIX_TEST_PRIVATE_PROJECTS", "1")
+        .env("PHOENIX_TEST_LISTENER_RECEIPT", &receipt)
+        .current_dir(&app)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    phoenix_time::timer::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&receipt) {
+                assert_eq!(value.parse::<std::net::SocketAddr>().unwrap(), address);
+                break;
+            }
+            assert!(
+                server.try_wait().unwrap().is_none(),
+                "replacement server exited"
+            );
+            // test-timing-allow: wait for the replacement listener receipt.
+            phoenix_time::timer::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("replacement bind timed out");
+    std::fs::write(home.join("restart-ready"), b"ready").unwrap();
     let status = phoenix_time::timer::timeout(Duration::from_secs(300), async {
         tokio::select! {
-            result = server.wait() => panic!("qualification server stopped: {result:?}"),
+            result = server.wait() => panic!("replacement server stopped: {result:?}"),
             result = browser.wait() => result.expect("browser process"),
         }
     })
     .await
     .expect("browser qualification timed out");
+    println!("PRIVATE_PROJECT_PENDING_SERVER_REPLACEMENT_PASSED");
     assert!(status.success(), "browser qualification failed: {status}");
     verify_persisted_workspace(&database, &browser_receipt, &git_root, &shared_root).await;
     println!("PRIVATE_PROJECT_BROWSER_AND_PERSISTENCE_ASSERTIONS_PASSED");

@@ -5,7 +5,7 @@ import { authenticateOwnedContext } from './history-joint-telemetry.mjs';
 
 // The disposable server owner supplies only auth and real input directories.
 // No request routing, storage seeding, or fixtures for Projects or members.
-export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, env = process.env }) {
+export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, replaceAfterAccepted, env = process.env }) {
   const origin = new URL(baseURL);
   assert.ok(gitRoot.startsWith('/') && sharedRoot.startsWith('/') && gitRoot !== sharedRoot,
     'distinct absolute server directories required');
@@ -32,6 +32,16 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     assert.ok(saved.ok(), 'Project save succeeded');
     const { id: projectId } = await saved.json();
     assert.ok(typeof projectId === 'string' && projectId.length > 0, 'server-assigned Project identity');
+    const memberPath = `/api/private-projects/${encodeURIComponent(projectId)}/conversations`;
+    const submissions = [];
+    page.on('request', request => {
+      const url = new URL(request.url());
+      if (url.origin === origin.origin && request.method() === 'POST'
+        && (/^\/api\/private-projects\/[^/]+\/conversations$/.test(url.pathname)
+          || url.pathname === '/api/product-conversations/new')) {
+        submissions.push({ path: url.pathname, body: request.postData() });
+      }
+    });
 
     const projectSelect = scope.getByRole('combobox', { name: 'Project', exact: true });
     const option = projectSelect.locator('option').filter({ hasText: new RegExp(`^${projectName}$`) });
@@ -43,7 +53,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await assertSavedOption();
     await page.reload();
 
-    async function createMember(objective) {
+    async function createMember(objective, replaceServer) {
       await assertSavedOption();
       await projectSelect.selectOption(projectId);
       assert.equal(await projectSelect.inputValue(), projectId, 'selected the persisted Project');
@@ -55,10 +65,23 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       const observations = [];
       let resolveTerminal;
       const terminalStatus = new Promise(resolve => { resolveTerminal = resolve; });
+      let resolveQueued;
+      const queuedStatus = new Promise(resolve => { resolveQueued = resolve; });
       function considerStatus(status) {
-        if (expectedReceipt && status.request_id === expectedReceipt.request_id
-          && status.product_conversation_id === expectedReceipt.product_conversation_id
-          && ['published', 'failed', 'cancelled', 'historical_published'].includes(status.kind)) resolveTerminal(status);
+        if (!expectedReceipt || status.request_id !== expectedReceipt.request_id
+          || status.product_conversation_id !== expectedReceipt.product_conversation_id) return;
+        if (status.kind === 'pending' && status.status === 'accepted') resolveQueued(status);
+        if (['published', 'failed', 'cancelled', 'historical_published'].includes(status.kind)) resolveTerminal(status);
+      }
+      async function waitForStatus(promise, phase) {
+        let timer;
+        try {
+          return await Promise.race([promise, new Promise((_, reject) => {
+            timer = setTimeout(() => reject(new Error(`${phase} status timeout for ${expectedReceipt.request_id}`)), 45000);
+          })]);
+        } finally {
+          clearTimeout(timer);
+        }
       }
       async function observeStatus(response) {
         const url = new URL(response.url());
@@ -72,11 +95,10 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       }
       await page.locator('textarea.new-conv-textarea:visible').fill(objective);
       page.on('response', observeStatus);
-      let timer;
       try {
         const [accepted] = await Promise.all([
           page.waitForResponse(response => new URL(response.url()).origin === origin.origin
-            && new URL(response.url()).pathname === `/api/private-projects/${encodeURIComponent(projectId)}/conversations`
+            && new URL(response.url()).pathname === memberPath
             && response.request().method() === 'POST'),
           page.getByRole('button', { name: 'Send', exact: true }).click(),
         ]);
@@ -85,10 +107,14 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
         assert.ok(receipt.product_conversation_id && receipt.request_id, 'receipt carries both identities');
         expectedReceipt = receipt;
         observations.forEach(considerStatus);
-        const timeout = new Promise((_, reject) => {
-          timer = setTimeout(() => reject(new Error(`creation terminal status timeout for ${receipt.request_id}`)), 45000);
-        });
-        const status = await Promise.race([terminalStatus, timeout]);
+        if (replaceServer) {
+          const before = await waitForStatus(Promise.race([queuedStatus, terminalStatus]), 'before replacement');
+          assert.equal(before.kind, 'pending', 'the original accepted member has not been published');
+          await page.getByText('Queued…', { exact: true }).filter({ visible: true }).waitFor();
+          assert.equal(new URL(page.url()).pathname, '/new', 'the app is still observing the original request');
+          await replaceServer({ requestId: receipt.request_id, productConversationId: receipt.product_conversation_id });
+        }
+        const status = await waitForStatus(terminalStatus, 'creation terminal');
         if (status.kind !== 'published') {
           const detail = String(status.error || '').replaceAll(env.HISTORY_AUTH_HOME, '<isolated-home>');
           throw new Error(`creation ${status.kind} at ${status.provisioning_stage || 'unknown'}: ${detail}`);
@@ -98,13 +124,13 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
         const membership = await inspectPublishedMember(productConversationId, objective);
         const route = new URL(page.url()).pathname;
         assert.ok(route.startsWith('/c/'), 'opened the ordinary published conversation');
+        assert.equal(route, new URL(status.canonical_route, origin).pathname, 'the app opened the published canonical route');
         await page.reload();
         assert.deepEqual(await inspectPublishedMember(productConversationId, objective), membership,
           'reload reads the same member and realized workspace');
         assert.equal(new URL(page.url()).pathname, route, 'reload keeps the ordinary conversation route');
         return { requestId: receipt.request_id, productConversationId, membership };
       } finally {
-        clearTimeout(timer);
         page.off('response', observeStatus);
       }
     }
@@ -151,7 +177,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     const objectiveB = 'Verify Project member B uses its saved workspace.';
     const memberA = await createMember(objectiveA);
     await page.goto('/new');
-    const memberB = await createMember(objectiveB);
+    const memberB = await createMember(objectiveB, replaceAfterAccepted);
     assert.notEqual(memberA.requestId, memberB.requestId, 'two independent creation requests');
     assert.notEqual(memberA.productConversationId, memberB.productConversationId, 'two distinct published products');
     assert.notEqual(memberA.membership.cwd, memberB.membership.cwd, 'members own separate composed workspaces');
@@ -183,6 +209,9 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await memberLink(memberB).click();
     assert.deepEqual(await inspectPublishedMember(memberB.productConversationId, objectiveB), memberB.membership,
       'the second group link reopens B with its original workspace');
+    assert.deepEqual(submissions.map(({ path, body }) => ({ path, requestId: JSON.parse(body)?.request_id })),
+      [memberA, memberB].map(member => ({ path: memberPath, requestId: member.requestId })),
+      'the app submitted A and B exactly once each, with no fallback or replacement request');
     return { projectId, members: [memberA, memberB] };
   } finally {
     await context.close();

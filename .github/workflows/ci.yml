@@ -67,6 +67,8 @@ jobs:
           PHOENIX_RUN_PRIVATE_PROJECT_QUALIFIER=1 timeout --kill-after=10s 600s "$executable" project_browser_qualifier::actual_server_private_project_browser --exact --ignored --nocapture --test-threads=1 2>&1 | tee project-browser-qualifier.log
           grep -q PRIVATE_PROJECT_SHARED_CLAIMED_PUBLISHER_COMMITTED project-browser-qualifier.log
           echo PRIVATE_PROJECT_SHARED_CLAIMED_PUBLISHER_COMMITTED >> project-browser-receipt.txt
+          grep -q PRIVATE_PROJECT_PENDING_SERVER_REPLACEMENT_PASSED project-browser-qualifier.log
+          echo PRIVATE_PROJECT_PENDING_SERVER_REPLACEMENT_PASSED >> project-browser-receipt.txt
           grep -q PRIVATE_PROJECT_DISABLED_INGRESS_NO_EFFECTS_PASSED project-browser-qualifier.log
           echo PRIVATE_PROJECT_DISABLED_INGRESS_NO_EFFECTS_PASSED >> project-browser-receipt.txt
           grep -q PRIVATE_PROJECT_BROWSER_AND_PERSISTENCE_ASSERTIONS_PASSED project-browser-qualifier.log

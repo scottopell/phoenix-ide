@@ -3809,7 +3809,21 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             break;
         }
     }
+    #[cfg(test)]
+    static ISOLATED_CREATION_CLAIMS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+    #[cfg(test)]
+    static ISOLATED_CREATION_CLAIM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     loop {
+        #[cfg(test)]
+        let isolated_guard = ISOLATED_CREATION_CLAIM_LOCK.lock().await;
+        #[cfg(test)]
+        if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1")
+            && std::env::var("PHOENIX_TEST_CREATION_CLAIM_LIMIT_ONE").as_deref() == Ok("1")
+            && ISOLATED_CREATION_CLAIMS.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        {
+            break;
+        }
         let Some(claimed) = manager
             .db()
             .claim_next_product_creation(
@@ -3823,6 +3837,14 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
         else {
             break;
         };
+        #[cfg(test)]
+        if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1")
+            && std::env::var("PHOENIX_TEST_CREATION_CLAIM_LIMIT_ONE").as_deref() == Ok("1")
+        {
+            ISOLATED_CREATION_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+        #[cfg(test)]
+        drop(isolated_guard);
         if let Err(error) = Box::pin(process_product_creation_until_closed(
             manager,
             claimed.clone(),
