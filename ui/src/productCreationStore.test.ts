@@ -90,6 +90,23 @@ describe('product creation recovery records', () => {
 
   afterEach(() => vi.restoreAllMocks());
 
+  it('recovers a Project request by its stable Project ID without a fabricated working directory', async () => {
+    const stored = {
+      version: 3 as const,
+      kind: 'uncertain' as const,
+      request: {
+        request_id: 'request-project',
+        project_id: 'saved-project',
+        objective: 'Create inside the Project',
+        model: 'model-1',
+      },
+    };
+    await storeProductCreationRequest(stored);
+    activateProductCreationRequest('request-project');
+    expect(await readProductCreationRequest('request-project')).toEqual(stored);
+    expect(parsePendingCreationRequest({ ...stored, request: { ...stored.request, cwd: '/legacy' } })).toBeNull();
+  });
+
   it('persists a complete image request outside localStorage', async () => {
     const image = { data: 'a'.repeat(5_500_000), media_type: 'image/png' };
     const stored = {

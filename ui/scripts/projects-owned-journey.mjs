@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { posix } from 'node:path';
 import { authenticateOwnedContext } from './history-joint-telemetry.mjs';
 
 // The disposable server owner supplies only auth and real input directories.
@@ -66,8 +67,13 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       const shared = await readRoot(1);
       assert.equal(git.configured, gitRoot);
       assert.equal(git.kind, 'Managed worktree');
-      assert.ok(git.exposed.startsWith('/') && git.exposed !== gitRoot, 'Git root has a realized managed location');
-      assert.deepEqual(shared, { configured: sharedRoot, exposed: sharedRoot, kind: 'Shared directory' });
+      assert.equal(shared.configured, sharedRoot);
+      assert.equal(shared.kind, 'Shared directory');
+      for (const root of [git, shared]) {
+        assert.equal(posix.dirname(root.exposed), cwd, 'composed exposure is a child of the realized workspace');
+        assert.notEqual(root.exposed, root.configured, 'exposure is distinct from its source folder');
+      }
+      assert.notEqual(git.exposed, shared.exposed, 'ordered roots have distinct exposures');
       assert.equal(new URL(page.url()).origin, origin.origin);
       return { route: new URL(page.url()).pathname, cwd, git, shared };
     }
