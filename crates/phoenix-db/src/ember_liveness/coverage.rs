@@ -116,6 +116,7 @@ static COVERAGE_SQL: LazyLock<String> = LazyLock::new(|| {
               WHERE w.ended_at_us IS NULL AND p.kind = 'ordinary' AND p.ordinary_lifecycle = 'open'
                 AND c.runtime_role = 'user' AND c.archived = 0
                 AND c.parent_conversation_id IS NULL AND c.continued_in_conv_id IS NULL
+                AND NOT EXISTS (SELECT 1 FROM execution_cancel_observations stop WHERE stop.conversation_id = c.id)
                 AND (
                     EXISTS (
                         SELECT 1 FROM durable_turns t
@@ -329,6 +330,21 @@ mod tests {
             blocker(&db, &ember, 20).await,
             Some(LivenessBlocker::WatchedExecution)
         );
+        sqlx::query("INSERT INTO execution_cancel_observations(conversation_id) VALUES (?1)")
+            .bind(&worker.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert_eq!(
+            blocker(&db, &ember, 20).await,
+            None,
+            "Stop committed before phase checkpoint"
+        );
+        sqlx::query("DELETE FROM execution_cancel_observations WHERE conversation_id = ?1")
+            .bind(&worker.id)
+            .execute(db.pool())
+            .await
+            .unwrap();
         for state in [
             "idle",
             "awaiting_task_approval",

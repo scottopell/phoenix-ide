@@ -347,6 +347,28 @@ async fn quiescence_from_a_still_owned_turn_cannot_override_newer_materialized_s
 }
 
 #[tokio::test]
+async fn committed_steering_stop_wins_even_before_the_cancelling_phase_is_saved() {
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = global_ember(&db).await;
+    let entry = steering();
+    db.append_steering_entry(&ember.id, &entry, "steering-stop-fingerprint")
+        .await
+        .unwrap();
+    drain_steering(&db, &ember.id, entry, 1).await;
+    assistant_call(&db, &ember.id, "stopped-call", "wait").await;
+    sqlx::query("INSERT INTO execution_cancel_observations(conversation_id) VALUES (?1)")
+        .bind(&ember.id)
+        .execute(db.pool())
+        .await
+        .unwrap();
+    assert!(matches!(
+        db.get_conversation(&ember.id).await.unwrap().state,
+        ConvState::ToolExecuting { .. }
+    ));
+    assert!(!declare(&db, &ember.id, "stopped-call", Quiescence::Waiting).await);
+}
+
+#[tokio::test]
 async fn exact_quiescence_suppresses_its_work_and_new_input_gets_its_own_allowance() {
     let db = Database::open_in_memory().await.unwrap();
     let ember = global_ember(&db).await;

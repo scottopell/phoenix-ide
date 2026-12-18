@@ -338,7 +338,9 @@ async fn live_work_source_tx(
              UNION ALL SELECT message_id FROM steering_execution_occurrences
                WHERE conversation_id = ?1 AND source_kind IN ('steering','interaction_response')
          ) work JOIN messages m ON m.message_id = work.message_id
-         WHERE m.conversation_id = ?1 AND NOT EXISTS (
+         WHERE m.conversation_id = ?1
+           AND NOT EXISTS (SELECT 1 FROM execution_cancel_observations stop WHERE stop.conversation_id = ?1)
+           AND NOT EXISTS (
              SELECT 1 FROM durable_turns d JOIN direct_turn_terminal_obligations o ON o.turn_id = d.turn_id
              WHERE d.conversation_id = ?1 AND d.owns_conversation = 1 AND o.expected_generation = d.generation
          ) ORDER BY m.sequence_id DESC LIMIT 1",
