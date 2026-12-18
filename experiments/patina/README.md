@@ -16,6 +16,10 @@ Full findings and trial metrics live in [`tasks/09009-p2-done--trial-patina-test
 | `build_sqlite.sh` | Temporarily splices `sqlite_crash.rs` into `phoenix-db`, builds the test binary (`OUT_BIN`, default `$HOME/db_guest`), and restores the tree on exit. |
 | `check_kill_durability.py` | Patina `--check` oracle verifying every `ACK` emitted before SIGKILL is present in `RECOVERED` on boot 2. |
 | `check_disk_integrity.sh` | Patina `--check` oracle that materializes `boot-1` via `patina inspect tree` and runs `sqlite_verify_db_only` cleanly out-of-band (avoiding `fs-short` read false positives inside the faulted guest). |
+| `patch_crash.rs` | `phoenix-tools` crash and disk-fault harnesses for `patch::executor::execute_effects` (SIGKILL, `ext4-ordered` & `posix-strict` power loss, and aggressive `fs-error`/`fs-short`/`fsync-error` atomicity). |
+| `codex_auth_crash.rs` | `phoenix-llm` crash and disk-fault harnesses for `codex-auth.json` atomic writes and token rotation (`posix-strict` power loss and mode `0600` preservation). |
+| `build_file_persistence.sh` | Temporarily splices `patch_crash.rs` and `codex_auth_crash.rs` into `phoenix-tools` and `phoenix-llm`, builds both test binaries (`OUT_TOOLS_BIN`, `OUT_LLM_BIN`), and restores the tree on exit. |
+| `check_file_durability.py` | Patina `--check` oracle verifying every `ACK <version>` emitted before crash/kill is recovered at version `>= ACK` on boot 2. |
 
 ## Pinned Tool Versions (tested on Debian 13 arm64)
 
