@@ -28,6 +28,7 @@ The user must be able to answer:
 6. Was each attempted message delivered, queued as steering, or rejected, and why?
 7. Which current relational facts and timestamps support each status interpretation, and was the raw result truncated?
 8. Which active WorkScope path authorized a Coordinator filesystem inspection?
+9. Why did Phoenix request, defer, or suppress a Global Ember reconciliation, and was the input attributed to Phoenix rather than to the user?
 
 ## Requirements
 
@@ -172,7 +173,7 @@ AND SHALL require complete answers without claiming server-enforced completeness
 AND SHALL direct one POST followed by a fresh read of the original target, treating the question request identity as a freshness guard rather than an idempotency key
 AND SHALL NOT transplant answers to a new identity, automatically replay an uncertain submission, or treat a conflict as success
 
-THE host-bound capabilities SHALL NOT become ambient prompt memory or autonomous background behavior except for explicit Global Coordinator subscriptions governed by REQ-GR-015
+THE host-bound capabilities SHALL NOT become ambient prompt memory or autonomous background behavior. Explicit Global Coordinator subscriptions follow REQ-GR-015; the bounded runtime reconciliation and its declaration tool follow REQ-GR-025–028.
 
 WHEN the singleton Global Coordinator needs user input to proceed
 THE SYSTEM SHALL provide the parent-conversation `ask_user_question` capability
@@ -667,3 +668,38 @@ The source SHALL derive exact source ProductConversation, transcript, assistant 
 Creation SHALL use the existing request UUID as its durable operation identity and preserve the closed local native intent using a directory and model capabilities discovered from the selected destination. The destination owns validation, defaults for omitted optional selections, durable acceptance, and the ProductConversation identity. A successful response means durable request acceptance only. Rename SHALL pin one operation UUID, stable ProductConversation ID, canonical root transcript ID, nonnegative expected naming revision, and title; its destination and immutable retry identity SHALL be preserved. The destination owns canonical naming and route allocation and preserves the local `applied`, `replayed`, `stale`, `conflict`, `not_found`, or `unavailable` result classifications, with identity-closed results.
 
 No generic conversation CRUD, settings mutation, trust/enrollment control, or lifecycle authority is exposed by these capabilities.
+
+
+### REQ-GR-025: Earn One Reconciliation Opportunity After Genuine Work
+
+WHEN existing Global Ember durably settles an exact stretch of work successfully after processing genuine input, THE SYSTEM SHALL make one reconciliation allowance available for that work, unless it was explicitly marked done or waiting under REQ-GR-026. Repeated settlement of the same work SHALL NOT create or restore an allowance. A stretch comprises the genuine input handled by one execution, including any steering handled before its successful settlement; multiple inputs in that execution do not accumulate allowances. Successful settlement, not an Idle state or assistant wording, is the qualifying event.
+
+THE SYSTEM SHALL derive genuine input from trusted admission and execution facts. Ordinary chat and steering, delivered watch notifications and reminders, and actual answers or decisions processed through ordinary input handling can qualify. A generated continuation opening, a reconciliation input, tool activity, retry, or process reconstruction is not itself genuine input. THE SYSTEM SHALL NOT infer allowances from historical transcripts, settlement history without a recorded liveness disposition, or an unused Coordinator's initialization.
+
+THE allowance and any done, wait, Stop or failure disposition SHALL follow Global Ember's stable ProductConversation identity across continuation. The system SHALL use only the authoritative current head for execution; missing Ember, Named Coordinators, ordinary conversations, children, and historical heads SHALL NOT qualify. An exact Stop or unsuccessful terminal settlement SHALL NOT earn or leave launchable reconciliation for the affected work; a stale settlement or Stop SHALL NOT suppress newer work. Pending or interrupted recovery SHALL NOT itself earn an allowance or admit reconciliation. Another genuine input may supersede that work under ordinary admission and earn a new allowance only on successful settlement.
+
+### REQ-GR-026: Let Ember Explicitly End or Wait
+
+WHILE the current Global Ember executes its exact work, THE SYSTEM SHALL expose one local, typed declaration tool with two choices: `done` (nothing more to do) and `wait` (intentionally waiting on the user or an external input). THE SYSTEM SHALL derive the declaration's work and invocation identities from trusted execution context, revalidate them at the write boundary, and reject a call that would apply to newer input or a different execution. No caller-selected target, timer, or free-text statement may stand in for the declaration.
+
+THE declaration SHALL suppress only the reconciliation opportunity, globally for the work it names, until the next genuine input. It SHALL NOT unsubscribe watches, cancel reminders, consume pending inputs, modify an approval or question, change a recorded pause, or grant authority. A normal response, notification or reminder SHALL continue through its existing admission path. THE SYSTEM SHALL NOT infer the declaration from assistant prose.
+
+### REQ-GR-027: Give Ordinary Inputs and Viable Sources Precedence
+
+WHEN an unused reconciliation allowance exists, THE SYSTEM SHALL keep it available rather than spend it while ordinary work or an actionable normal input takes precedence or a viable source can bring Ember its next input. Actionable inputs include existing direct or steering work, eligible pending local watch notifications or staged federated facts with durable source authorization or other deliverable federated notifications, due reminders even before acceptance, a pending answer, and a continuation opening. A scheduled reminder owned by Ember whose deadline has not elapsed is future coverage; a cancelled reminder is not.
+
+THE SYSTEM SHALL count a local watch as viable execution only when its enrolled source's authoritative current execution is owned and runnable under ordinary runtime rules. Enrollment alone, a stale or historical transcript, an Idle projection without accepted work, an execution blocked on input or recovery, and cancelled or failed work do not establish viability. Owned execution waiting on live tools or children, or on an ordinary scheduled retry, can still advance without another input and may qualify. Unknown remote execution is not active coverage; enrollment, cursors and stale peer state do not establish viability. Treat the authenticated staged facts and existing deliverable gap notifications as normal input, not as a proxy for peer execution. Existing federation delivery SHALL remain unchanged.
+
+THE SYSTEM SHALL consider reconciliation after committed successful settlement and committed changes that may remove the last coverage, including source settlement or lifecycle changes, unwatch, reminder cancellation or due promotion. It SHALL reuse existing durable discovery, kicks and startup recovery rather than depend on a single in-memory signal. THE SYSTEM SHALL NOT add a periodic reconciliation job, a peer execution probe or heartbeat, polling, freshness leases, unbounded scans, or an automatic retry loop on lack of progress for this check.
+
+This check SHALL be global, not per workstream. An unrelated viable watch or a saved future Ember reminder may cover an idle workstream; this is not a guarantee to detect stalled dependencies. A watch event that is already owed through normal delivery SHALL NOT be replaced by reconciliation.
+
+### REQ-GR-028: Admit Reconciliation Once, as System Input
+
+WHEN Ember has an unused allowance and no ordinary input or coverage takes precedence, THE SYSTEM SHALL admit reconciliation only if the existing current head and model route can accept direct work, startup recovery is clear, and ordinary admission fences are open. It SHALL NOT run on an outstanding question or task approval, a recorded pause, behind a continuation opening, while disabled or unconfigured, or through any other closed authority or readiness gate. Evaluation SHALL NOT create, continue, reopen, or otherwise resume Ember to make it eligible.
+
+AT the authoritative direct-acceptance boundary, THE SYSTEM SHALL revalidate the stable identity, current head, exact allowance, gates and ordinary input/coverage precedence against authority at commitment. It SHALL consume the allowance in the same transaction that accepts the direct input, never in a separate write, through speculative steering, or at provider dispatch. A failed pre-acceptance attempt SHALL NOT spend the allowance. A committed acceptance SHALL spend it even if acknowledgement is lost, dispatch fails or is retried, or the reconciliation turn stops. Repeat discovery, recovery, continuation, source changes and the reconciliation turn's own completion SHALL NOT spend it again or earn another. Genuine input arriving after acceptance SHALL retain its ordinary admission semantics.
+
+THE SYSTEM SHALL assign the admitted input `SystemGenerated` origin and a server-reserved occurrence identity stable for that Global Ember allowance, distinct from caller-supplied input keys, reminders, watch facts and continuation openings. It SHALL preserve that attribution in the durable record, visible transcript and model-bound content under REQ-GR-014. The fixed system text SHALL ask Ember to reconcile existing obligations with current evidence and existing authority. It SHALL NOT commission work, impersonate a user, invent a source fact, grant approval, or authorize bypassing Stop, pause, gates or delegation limits.
+
+THE SYSTEM SHALL expose typed decision reasons for admission, deferral and suppression. Reasons SHALL distinguish lack of unused allowance, explicit done or waiting, Stop or unsuccessful work, ordinary input owed, viable coverage, and blocked admission or a stale race. Diagnostics SHALL omit message content and SHALL NOT repeatedly report unchanged idle decisions.

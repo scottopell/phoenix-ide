@@ -190,6 +190,9 @@ impl<D: DirectTurnDispatcher + TerminalObligationDispatcher, C: DirectTurnClock>
                 crate::reminder_delivery::deliver_pass(manager, now).await;
             }
             self.subscription_sync.lock().await.sync_pass(manager).await;
+            if let Some(liveness) = manager.ember_liveness.get() {
+                liveness.discover(manager).await;
+            }
         }
     }
 

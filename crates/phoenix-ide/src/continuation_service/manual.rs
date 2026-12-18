@@ -463,6 +463,8 @@ async fn continue_with_operation(
             | DbError::CloseFoundationConflict(_)
             | DbError::SteeringQueueFull
             | DbError::NamedCoordinatorStaleHead
+            | DbError::EmberLivenessBlocked(_)
+            | DbError::EmberLivenessStale
             | DbError::NamedCoordinatorInputRejected
             | DbError::ProductCreationClaimLost
             | DbError::ProductCreationRequestConflict

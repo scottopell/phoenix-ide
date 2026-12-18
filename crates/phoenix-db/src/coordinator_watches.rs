@@ -506,6 +506,18 @@ pub(crate) async fn record_steering_event_with_response_tx(
     reason: Option<&str>,
     response: &EndingResponse,
 ) -> DbResult<()> {
+    use crate::ember_liveness::Settlement;
+    crate::ember_liveness::settle_tx(
+        tx,
+        transcript_id,
+        Some(message_id),
+        match category {
+            "Completed" => Settlement::Completed,
+            "Cancelled" => Settlement::Stopped,
+            _ => Settlement::Failed,
+        },
+    )
+    .await?;
     crate::slack_gateway::record_slack_native_outcome_tx(
         tx,
         transcript_id,

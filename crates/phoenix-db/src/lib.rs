@@ -28,6 +28,7 @@ pub mod coordinator_scanner;
 pub mod coordinator_tracking;
 mod coordinator_watches;
 mod coordinator_work_scope;
+pub mod ember_liveness;
 pub mod ember_topics;
 mod federation_conversation_authority;
 pub mod named_coordinators;
@@ -418,6 +419,10 @@ impl std::error::Error for ProjectSeedIdError {}
 
 #[derive(Error, Debug)]
 pub enum DbError {
+    #[error("Ember liveness allowance or target changed")]
+    EmberLivenessStale,
+    #[error("Ember liveness blocked: {0:?}")]
+    EmberLivenessBlocked(ember_liveness::LivenessBlocker),
     #[error("Invalid reminder request: {0}")]
     ReminderInvalid(String),
     #[error("reminder create identity was already used with different input")]
@@ -724,6 +729,7 @@ pub(crate) async fn commit_continuation_tx(
     }
     crate::list_write::query("UPDATE coordinator_watch_events SET delivery_state = 'suppressed', continuation_state = 'suppressed' WHERE source_transcript_id = ?1 AND delivery_state = 'pending' AND terminal_kind = 'failed' AND terminal_reason = 'continuation summary failed'")
         .bind(conversation_id).execute(&mut **tx).await?;
+    ember_liveness::settle_compacted_work_tx(tx, conversation_id).await?;
     admit_automatic_continuation_tx(
         tx,
         conversation_id,
@@ -8374,6 +8380,9 @@ impl Database {
         entry: &phoenix_core::domain::sm_event::SteerEntry,
         request_fingerprint: &str,
     ) -> DbResult<usize> {
+        if ember_liveness::is_reserved_input_id(&entry.message_id) {
+            return Err(DbError::EmberLivenessStale);
+        }
         let is_named = named_coordinators::fence_named_coordinator_admission_tx(tx, id).await?;
         require_product_conversation_admission_tx(tx, id).await?;
         if is_named {
