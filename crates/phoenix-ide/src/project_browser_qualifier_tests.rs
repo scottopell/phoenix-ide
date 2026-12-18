@@ -647,6 +647,37 @@ async fn verify_persisted_workspace(
                 && std::path::Path::new(&cwd).is_dir(),
             "workspace cwd"
         );
+        let authority = sqlx::query("SELECT plan_fingerprint, ownership_token FROM project_workspace_composition_authorities WHERE request_id=?1 AND product_conversation_id=?2 AND workspace_path=?3")
+            .bind(field("requestId"))
+            .bind(field("productConversationId"))
+            .bind(&cwd)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("persisted composition authority");
+        let marker = std::path::Path::new(&cwd).join(".phoenix-owner");
+        assert!(std::fs::symlink_metadata(&marker)
+            .unwrap()
+            .file_type()
+            .is_file());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&marker).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        assert_eq!(
+            std::fs::read_to_string(marker).unwrap(),
+            format!(
+                "{}\n{}\n{}\n{}\n",
+                field("requestId"),
+                field("productConversationId"),
+                authority.get::<String, _>("plan_fingerprint"),
+                authority.get::<String, _>("ownership_token")
+            ),
+            "composition owner marker matches persisted authority"
+        );
         let mut exposures = Vec::new();
         for (i, row) in rows.iter().enumerate() {
             let expected = if i == 0 {
@@ -751,8 +782,12 @@ async fn verify_persisted_workspace(
             .collect();
         assert_eq!(
             entries,
-            std::collections::BTreeSet::from(["root-0".into(), "root-1".into()]),
-            "composition contains only its two exposures"
+            std::collections::BTreeSet::from([
+                ".phoenix-owner".into(),
+                "root-0".into(),
+                "root-1".into(),
+            ]),
+            "composition contains only its owner marker and two exposures"
         );
     }
     let infrastructure: std::collections::BTreeSet<_> =
