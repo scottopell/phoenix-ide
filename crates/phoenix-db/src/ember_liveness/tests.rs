@@ -226,14 +226,17 @@ async fn earn(db: &Database, transcript: &str) -> LivenessCandidate {
 }
 
 async fn assistant_call(db: &Database, transcript: &str, id: &str, choice: &str) {
-    use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall};
+    use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall, ToolInput};
     let call_id = format!("call-{id}");
     let name = super::QUIESCENCE_TOOL_NAME;
     let input = serde_json::json!({ "disposition": choice });
-    let current_tool: ToolCall = serde_json::from_value(serde_json::json!({
-        "id": call_id, "name": name, "input": input,
-    }))
-    .unwrap();
+    let current_tool = ToolCall::new(
+        call_id.clone(),
+        ToolInput::Unknown {
+            name: name.into(),
+            input: input.clone(),
+        },
+    );
     db.update_conversation_state(
         transcript,
         &ConvState::ToolExecuting {
