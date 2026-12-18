@@ -79,6 +79,7 @@ async fn read(
 }
 
 #[tokio::test]
+#[allow(clippy::too_many_lines)]
 async fn project_blueprint_real_browser() {
     if std::env::var_os("PHOENIX_PROJECT_BROWSER_QUALIFY").is_none() {
         return;
@@ -101,11 +102,30 @@ async fn project_blueprint_real_browser() {
         .success());
     std::fs::write(git.join("keep"), "git-content").unwrap();
     std::fs::write(shared.join("keep"), "shared-content").unwrap();
+    let before = phoenix_core::git::test_command(&[])
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(before.status.success());
     let dbpath = temp.path().join("fixture.db");
     let db = phoenix_db::Database::open_migrated_for_test(dbpath.to_str().unwrap())
         .await
         .unwrap();
     let state = super::hard_delete_cascade_tests::make_federated_test_state_with_db(db.clone());
+    let mut ungated_state = state.clone();
+    ungated_state.password = None;
+    use tower::ServiceExt;
+    let absent = super::create_router(ungated_state)
+        .oneshot(
+            axum::http::Request::builder()
+                .uri("/api/test/projects/capability")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(absent.status(), StatusCode::NOT_FOUND);
     let production = super::create_router(state.clone());
     let test_routes = axum::Router::new()
         .route(
@@ -141,7 +161,7 @@ async fn project_blueprint_real_browser() {
             app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
         )
         .await
-        .unwrap()
+        .unwrap();
     });
     let base = format!("http://{addr}");
     let response = reqwest::get(format!("{base}/api/test/projects/capability"))
@@ -194,5 +214,12 @@ async fn project_blueprint_real_browser() {
         "shared-content"
     );
     assert_eq!(std::fs::read_dir(&shared).unwrap().count(), 1);
+    let after = phoenix_core::git::test_command(&[])
+        .args(["status", "--porcelain=v1", "--untracked-files=all"])
+        .current_dir(&git)
+        .output()
+        .unwrap();
+    assert!(after.status.success());
+    assert_eq!(before.stdout, after.stdout);
     server.abort();
 }
