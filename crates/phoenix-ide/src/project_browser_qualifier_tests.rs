@@ -639,18 +639,6 @@ async fn verify_persisted_workspace(
                     "managed checkout contents"
                 );
                 let git = |dir: &std::path::Path, args: &[&str]| {
-                    for i in 0..identities.len() {
-                        for j in i + 1..identities.len() {
-                            assert_ne!(members[i]["requestId"], members[j]["requestId"]);
-                            assert_ne!(
-                                members[i]["productConversationId"],
-                                members[j]["productConversationId"]
-                            );
-                            assert_ne!(identities[i].0, identities[j].0);
-                            assert_ne!(identities[i].1, identities[j].1);
-                            assert_ne!(identities[i].2, identities[j].2);
-                        }
-                    }
                     let output = phoenix_core::git::command()
                         .current_dir(dir)
                         .args(args)
@@ -692,15 +680,18 @@ async fn verify_persisted_workspace(
             std::path::Path::new(&exposures[0]).canonicalize().unwrap(),
         ));
     }
-    assert_ne!(identities[0].0, identities[1].0, "distinct work scopes");
-    assert_ne!(
-        identities[0].1, identities[1].1,
-        "distinct working directories"
-    );
-    assert_ne!(
-        identities[0].2, identities[1].2,
-        "distinct managed checkouts"
-    );
+    for i in 0..identities.len() {
+        for j in i + 1..identities.len() {
+            assert_ne!(members[i]["requestId"], members[j]["requestId"]);
+            assert_ne!(
+                members[i]["productConversationId"],
+                members[j]["productConversationId"]
+            );
+            assert_ne!(identities[i].0, identities[j].0);
+            assert_ne!(identities[i].1, identities[j].1);
+            assert_ne!(identities[i].2, identities[j].2);
+        }
+    }
     let output = phoenix_core::git::command()
         .current_dir(git_root)
         .args(["worktree", "list", "--porcelain", "-z"])
