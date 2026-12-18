@@ -10403,6 +10403,64 @@ mod product_creation_delivery_replay_tests {
         entries
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn isolated_publisher_rejects_unsupported_persisted_shapes_before_effects() {
+        for state in [
+            InternalProjectAcceptanceState::setup_all_shared().await,
+            InternalProjectAcceptanceState::setup_single_root_without_parent().await,
+        ] {
+            let request = &state.claimed.job.request_id;
+            let before = fixture_tree_snapshot(state.temp.path());
+            let job_before = state
+                .db
+                .get_product_creation_job(request)
+                .await
+                .unwrap()
+                .unwrap();
+            let error = process_claimed_product_creation_with_test_handler(
+                &state.manager,
+                &state.claimed,
+                &IsolatedMixedProjectPublication { sentinel: None },
+            )
+            .await
+            .unwrap_err();
+            assert!(error.contains("one managed Git root and one shared directory"));
+            assert_eq!(fixture_tree_snapshot(state.temp.path()), before);
+            assert!(state
+                .db
+                .get_product_creation_resource_reservations(request)
+                .await
+                .unwrap()
+                .is_empty());
+            for ordinal in 0..2 {
+                assert!(state
+                    .db
+                    .claimed_project_root_pin(request, &state.claimed.claim, ordinal)
+                    .await
+                    .unwrap()
+                    .is_none());
+            }
+            let plans: i64 = sqlx::query_scalar(
+                "SELECT COUNT(*) FROM project_workspace_plans WHERE request_id = ?",
+            )
+            .bind(request)
+            .fetch_one(state.db.pool())
+            .await
+            .unwrap();
+            assert_eq!(plans, 0);
+            let job_after = state
+                .db
+                .get_product_creation_job(request)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(job_after.status, job_before.status);
+            assert!(job_after.published_product_id.is_none());
+            assert!(job_after.published_conversation_id.is_none());
+        }
+    }
+
     #[derive(Clone, Copy)]
     enum MixedCloseCase {
         RefusalControl,
