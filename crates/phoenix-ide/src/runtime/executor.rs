@@ -33796,10 +33796,10 @@ execution = [
             .with_spawn_channels(spawn_tx, cancel_tx);
         rt.llm_registry = helium_registry();
         rt.context.effort = Some(ModelEffort::High);
-        rt.tool_executor = Arc::new(
+        rt.tool_executor = Arc::new(Arc::new(
             MockToolExecutor::new()
                 .with_tool("spawn_agents", crate::tools::ToolOutput::success("")),
-        );
+        ));
         let (_, tools) = rt
             .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
             .await
@@ -33915,10 +33915,10 @@ execution = [
         rt.context.model_id = HELIUM.into();
         rt.context.access_plan = Some(HELIUM_PLAN.into());
         assert!(rt.llm_registry.is_builtin_model(HELIUM));
-        rt.tool_executor = Arc::new(
+        rt.tool_executor = Arc::new(Arc::new(
             MockToolExecutor::new()
                 .with_tool("spawn_agents", crate::tools::ToolOutput::success("")),
-        );
+        ));
         let (_, tools) = rt
             .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
             .await

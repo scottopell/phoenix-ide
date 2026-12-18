@@ -263,7 +263,8 @@ that Phoenix will use. On [Datadog AI Gateway](https://docs.datadoghq.com/ai_gat
 that's `GET /ai/v1/models?category=language`. No Datadog Helium alias or
 availability is confirmed. If Helium is listed, check the gateway's Model
 Catalog and translation contract for Chat Completions support, then verify the
-wire behavior below. Use the listed ID verbatim in place of the placeholder.
+wire behavior below. Use the listed ID verbatim in place of the placeholder;
+if it is a routing rule, confirm it does not fall back to another model.
 For Datadog US1, use the endpoints below with your existing bearer credential
 (scope `ai_gateway_usage`), or retain the `auth` helper and headers of your
 existing plan. Use the base URL for your site if different:
@@ -287,7 +288,9 @@ gateway, set the exact name in `[llm.request_models.openai_chat_completions]` or
 PHOENIX_LLM_REQUEST_MODELS={"openai_chat_completions":{"google/gemini-helium":"<exact Helium ID from your gateway listing>"}}
 ```
 
-A wildcard include or name prefix is not a Helium opt-in. The usual plan and
+A wildcard include or name prefix is not a Helium opt-in. If your config has
+an explicit routing order, include `helium_gateway` for `google/gemini-helium`
+under `routing.models` or in `routing.default`. The usual
 [listing rules](#model-listing) still apply.
 
 The gateway must honor `low`, `medium`, and `high` as top-level
