@@ -164,18 +164,18 @@ async fn member_receipt(
     state: &AppState,
     request_id: &str,
 ) -> Result<serde_json::Value, FixtureError> {
-    let job = state
-        .db
-        .load_product_creation_job(request_id)
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
-        .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
+    let product_id: String = sqlx::query_scalar(
+        "SELECT product_conversation_id FROM product_creation_jobs WHERE request_id = ?1",
+    )
+    .bind(request_id)
+    .fetch_optional(state.db.pool())
+    .await
+    .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
+    .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Member not found"))?;
     let roots: Vec<(String, String)> = sqlx::query_as("SELECT kind, location FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
         .bind(request_id).fetch_all(state.db.pool()).await.map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?;
     let roots: Vec<_> = roots.into_iter().map(|(kind, location)| json!({"kind": if kind == "git_checkout" { "managed_git" } else { "shared_folder" }, "location": location})).collect();
-    Ok(
-        json!({"id": job.product_conversation_id.to_string(), "requestId": request_id, "status": "pending", "roots": roots}),
-    )
+    Ok(json!({"id": product_id, "requestId": request_id, "status": "pending", "roots": roots}))
 }
 
 async fn list_members(
@@ -230,13 +230,13 @@ async fn accept_member(
         .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, e))?
         .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, format!("{e:?}")))?;
         for observation in observations {
-            let kind = match observation.kind {
+            let kind = match observation.configured_kind {
                 ProjectRootKind::GitCheckout => "git_checkout",
                 ProjectRootKind::Directory => "directory",
             };
             roots.push((
                 kind.to_string(),
-                observation.configured_path.to_string_lossy().into_owned(),
+                observation.configured_location,
                 observation.resolved_path.to_string_lossy().into_owned(),
             ));
         }
@@ -450,13 +450,15 @@ async fn project_blueprint_real_browser() {
     );
     let request_id = receipt["requestId"].as_str().unwrap();
     let member_id = receipt["memberId"].as_str().unwrap();
-    let job = db
-        .load_product_creation_job(request_id)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(job.product_conversation_id.to_string(), member_id);
-    assert_eq!(job.status, "accepted");
+    let (product_id, status): (String, String) = sqlx::query_as(
+        "SELECT product_conversation_id, status FROM product_creation_jobs WHERE request_id = ?1",
+    )
+    .bind(request_id)
+    .fetch_one(db.pool())
+    .await
+    .unwrap();
+    assert_eq!(product_id, member_id);
+    assert_eq!(status, "accepted");
     let captured: Vec<(String, String, String)> = sqlx::query_as("SELECT kind, location, resolved_path FROM product_creation_project_roots WHERE request_id = ?1 ORDER BY ordinal")
         .bind(request_id).fetch_all(db.pool()).await.unwrap();
     assert_eq!(captured.len(), 2);

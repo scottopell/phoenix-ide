@@ -1502,6 +1502,7 @@ impl Database {
             return Ok(
                 if owner.as_deref() == Some(project_id)
                     && matches!(&job.intent.origin, ProductCreationOrigin::UserApi)
+                    && job.intent.matches_retry(intent)
                 {
                     ProductCreationAcceptOutcome::Replayed(job)
                 } else {
@@ -1509,7 +1510,9 @@ impl Database {
                 },
             );
         }
-        normalize_product_creation_intent(intent)?;
+        let normalized_intent = normalize_product_creation_intent(intent)?;
+        let intent = &normalized_intent;
+        ensure_no_retained_workflow_terminal_identity_on(&mut tx, request_id).await?;
         if !matches!(&intent.origin, ProductCreationOrigin::UserApi) || roots.is_empty() {
             return Err(DbError::Serialization(
                 "invalid Project creation intent".into(),
