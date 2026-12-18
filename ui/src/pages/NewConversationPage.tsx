@@ -202,6 +202,10 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
       }}
       onSave={saveProject}
       onEdit={editProject}
+      onArchived={id => {
+        setProjects(current => current?.filter(project => project.id !== id) ?? null);
+        setProjectId(current => current === id ? null : current);
+      }}
       disabled={conv.creating || conv.activeCreationRequestId !== null}
     />
   );

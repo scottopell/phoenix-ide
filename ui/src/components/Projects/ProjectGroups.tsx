@@ -48,7 +48,7 @@ export function ProjectGroups({ projects, onArchive, archiveFeedback }: ProjectG
 function ProjectGroupSection({ project, onArchive }: { project: ProjectGroup; onArchive: () => void }) {
   const heading = useId();
   return (
-    <section aria-labelledby={heading}>
+    <section aria-labelledby={heading} data-project-id={project.id}>
       <h3 id={heading}>{project.name}</h3>
       <ul>{project.members.map(member => <li key={member.id}>{member.content}</li>)}</ul>
       <button type="button" className="btn-secondary" onClick={onArchive}>Archive Project</button>

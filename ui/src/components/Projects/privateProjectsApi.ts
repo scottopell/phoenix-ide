@@ -14,6 +14,7 @@ export interface PrivateProject {
 
 export interface PrivateProjectMembership {
   project_id: string;
+  archived: boolean;
   name: string;
   cwd: string;
   roots: (PrivateProjectRoot & { exposure_path: string })[];
@@ -54,6 +55,11 @@ export async function editPrivateProjectBlueprint(projectId: string, roots: Priv
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ roots }),
   }));
+}
+
+export async function archivePrivateProject(projectId: string): Promise<void> {
+  const response = await fetch(`${base}/${encodeURIComponent(projectId)}/archive`, { method: 'POST' });
+  if (!response.ok) await readJson(response);
 }
 
 export async function readPrivateProjectMembership(productId: string, signal: AbortSignal): Promise<PrivateProjectMembership | null> {

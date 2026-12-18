@@ -384,6 +384,13 @@ async fn verify_disabled_ingress(
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
+    let response = client
+        .post(format!("{base}/api/private-projects/{project_id}/archive"))
+        .bearer_auth(password)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     let edit = serde_json::json!({"roots":[{"kind":"git_checkout","location":git_root},{"kind":"directory","location":shared_root}]});
     let response = client
         .put(format!(
@@ -506,6 +513,9 @@ async fn verify_persisted_workspace(
     let evidence: serde_json::Value =
         serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
     let project_id = evidence["projectId"].as_str().expect("project identity");
+    let rejected_request = evidence["rejectedRequestId"]
+        .as_str()
+        .expect("rejected request id");
     let members = evidence["members"].as_array().expect("browser members");
     assert_eq!(members.len(), 3);
     assert_ne!(members[0]["requestId"], members[1]["requestId"]);
@@ -534,6 +544,22 @@ async fn verify_persisted_workspace(
     let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id WHERE p.project_id=?1 AND j.status='published'")
         .bind(project_id).fetch_one(&mut *tx).await.unwrap();
     assert_eq!((blueprint_count, project_count, member_count), (1, 1, 3));
+    let archived: i64 = sqlx::query_scalar("SELECT archived FROM named_projects WHERE id=?1")
+        .bind(project_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        archived, 1,
+        "blueprint archived without removing membership"
+    );
+    let rejected_jobs: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_jobs WHERE request_id=?1")
+            .bind(rejected_request)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(rejected_jobs, 0, "archive-first request cannot be accepted");
     let job_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_projects WHERE project_id=?1")
             .bind(project_id)
@@ -547,6 +573,17 @@ async fn verify_persisted_workspace(
         assert_eq!(
             evidence["membership"]["project_id"].as_str(),
             Some(project_id)
+        );
+        let lifecycle: String = sqlx::query_scalar(
+            "SELECT ordinary_lifecycle FROM product_conversations WHERE id=?1 AND kind='ordinary'",
+        )
+        .bind(product)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert_eq!(
+            lifecycle, "open",
+            "archive must not change member lifecycle"
         );
         let rows = sqlx::query("SELECT b.work_scope_id, s.cwd, w.owned_workspace_path, w.root_count, r.ordinal, r.kind, r.configured_location, r.exact_checkout_oid, pr.exposure_path, pr.managed_checkout_path FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id AND j.product_conversation_id=b.product_conversation_id AND j.published_product_id=b.product_conversation_id JOIN conversations c ON c.id=j.published_conversation_id AND c.product_conversation_id=b.product_conversation_id AND c.work_scope_id=b.work_scope_id JOIN work_scopes s ON s.id=b.work_scope_id AND s.environment_kind='project_composition' JOIN project_workspace_plans w ON w.request_id=b.request_id AND w.project_id=p.project_id JOIN product_creation_project_roots r ON r.request_id=b.request_id JOIN project_workspace_plan_roots pr ON pr.request_id=r.request_id AND pr.ordinal=r.ordinal WHERE b.product_conversation_id=?1 AND b.request_id=?2 AND p.project_id=?3 AND p.git_policy='managed_worktree' AND j.status='published' ORDER BY r.ordinal")
         .bind(field("productConversationId")).bind(field("requestId")).bind(project_id)

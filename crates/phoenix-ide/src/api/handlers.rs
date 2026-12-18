@@ -890,6 +890,10 @@ pub(crate) fn create_router_with_inventory(
                 get(super::private_projects::list).post(super::private_projects::create),
             )
             .route(
+                "/api/private-projects/{project_id}/archive",
+                axum::routing::post(super::private_projects::archive),
+            )
+            .route(
                 "/api/private-projects/{project_id}/blueprint",
                 axum::routing::put(super::private_projects::edit),
             )

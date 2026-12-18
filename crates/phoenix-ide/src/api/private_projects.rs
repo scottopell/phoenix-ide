@@ -118,6 +118,7 @@ pub(super) async fn create_member(
 pub(super) struct Membership {
     project_id: String,
     name: String,
+    archived: bool,
     cwd: String,
     roots: Vec<MembershipRoot>,
 }
@@ -133,7 +134,7 @@ pub(super) async fn membership(
     State(state): State<AppState>,
     RoutePath(product_id): RoutePath<String>,
 ) -> Result<Json<Membership>, AppError> {
-    let rows = sqlx::query("SELECT p.project_id, n.name, s.cwd, w.root_count, r.kind, r.configured_location, pr.exposure_path FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id = b.request_id JOIN named_projects n ON n.id = p.project_id JOIN product_creation_jobs j ON j.request_id = b.request_id AND j.product_conversation_id = b.product_conversation_id AND j.published_product_id = b.product_conversation_id JOIN conversations c ON c.id = j.published_conversation_id AND c.product_conversation_id = b.product_conversation_id AND c.work_scope_id = b.work_scope_id JOIN work_scopes s ON s.id = b.work_scope_id AND s.environment_kind = 'project_composition' JOIN project_workspace_plans w ON w.request_id = b.request_id AND w.project_id = p.project_id AND w.owned_workspace_path = s.cwd JOIN product_creation_project_roots r ON r.request_id = b.request_id JOIN project_workspace_plan_roots pr ON pr.request_id = r.request_id AND pr.ordinal = r.ordinal WHERE b.product_conversation_id = ?1 AND p.git_policy = 'managed_worktree' AND j.status = 'published' ORDER BY r.ordinal")
+    let rows = sqlx::query("SELECT p.project_id, n.name, n.archived, s.cwd, w.root_count, r.kind, r.configured_location, pr.exposure_path FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id = b.request_id JOIN named_projects n ON n.id = p.project_id JOIN product_creation_jobs j ON j.request_id = b.request_id AND j.product_conversation_id = b.product_conversation_id AND j.published_product_id = b.product_conversation_id JOIN conversations c ON c.id = j.published_conversation_id AND c.product_conversation_id = b.product_conversation_id AND c.work_scope_id = b.work_scope_id JOIN work_scopes s ON s.id = b.work_scope_id AND s.environment_kind = 'project_composition' JOIN project_workspace_plans w ON w.request_id = b.request_id AND w.project_id = p.project_id AND w.owned_workspace_path = s.cwd JOIN product_creation_project_roots r ON r.request_id = b.request_id JOIN project_workspace_plan_roots pr ON pr.request_id = r.request_id AND pr.ordinal = r.ordinal WHERE b.product_conversation_id = ?1 AND p.git_policy = 'managed_worktree' AND j.status = 'published' ORDER BY r.ordinal")
         .bind(product_id).fetch_all(state.db.pool()).await.map_err(|e| AppError::Internal(e.to_string()))?;
     let first = rows
         .first()
@@ -161,6 +162,10 @@ pub(super) async fn membership(
     Ok(Json(Membership {
         project_id: get_string(first, "project_id")?,
         name: get_string(first, "name")?,
+        archived: first
+            .try_get::<i64, _>("archived")
+            .map_err(|e| AppError::Internal(e.to_string()))?
+            != 0,
         cwd: get_string(first, "cwd")?,
         roots,
     }))
@@ -318,4 +323,19 @@ pub(super) async fn edit(
         .find(|p| p.id == project_id)
         .map(Json)
         .ok_or_else(|| AppError::NotFound("active Project not found".into()))
+}
+
+pub(super) async fn archive(
+    State(state): State<AppState>,
+    RoutePath(project_id): RoutePath<String>,
+) -> Result<StatusCode, AppError> {
+    if !state
+        .db
+        .archive_project_blueprint(&project_id)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    {
+        return Err(AppError::NotFound("active Project not found".into()));
+    }
+    Ok(StatusCode::NO_CONTENT)
 }

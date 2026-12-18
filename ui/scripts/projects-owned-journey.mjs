@@ -36,9 +36,12 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     const { id: projectId } = await saved.json();
     assert.ok(typeof projectId === 'string' && projectId.length > 0, 'server-assigned Project identity');
     const memberPath = `/api/private-projects/${encodeURIComponent(projectId)}/conversations`;
+    const archivePath = `/api/private-projects/${encodeURIComponent(projectId)}/archive`;
     const submissions = [];
+    let archivePosts = 0;
     context.on('request', request => {
       const url = new URL(request.url());
+      if (url.origin === origin.origin && url.pathname === archivePath && request.method() === 'POST') archivePosts++;
       if (url.origin === origin.origin && request.method() === 'POST'
         && (/^\/api\/private-projects\/[^/]+\/conversations$/.test(url.pathname)
           || url.pathname === '/api/product-conversations/new')) {
@@ -178,9 +181,12 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       }
     }
 
-    async function inspectPublishedMember(productConversationId, objective, expectedSharedRoot) {
+    async function inspectPublishedMember(productConversationId, objective, expectedSharedRoot, archived = false) {
       const membership = page.getByRole('region', { name: 'Project membership' });
-      await membership.getByText(projectName, { exact: true }).waitFor({ timeout: 45000 });
+      const archivedLabel = membership.getByText('(archived Project)', { exact: true });
+      if (archived) await archivedLabel.waitFor({ timeout: 45000 });
+      await membership.getByText(projectName, { exact: !archived }).waitFor({ timeout: 45000 });
+      assert.equal(await archivedLabel.count(), archived ? 1 : 0, 'archive label matches open member context');
       await page.getByText(objective, { exact: true }).first().waitFor();
       assert.equal(await membership.getAttribute('data-project-id'), projectId);
       assert.equal(await membership.getAttribute('data-product-conversation-id'), productConversationId);
@@ -207,6 +213,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       assert.equal(new URL(page.url()).origin, origin.origin);
       return {
         project_id: projectId,
+        archived,
         name: projectName,
         cwd,
         roots: [
@@ -244,11 +251,12 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await page.goto('/new');
     await assertGroupedMembers();
     await page.reload();
-    for (const [index, [member, objective, expectedRoot]] of [
+    const memberCases = [
       [memberA, objectiveA, sharedRoot],
       [memberB, objectiveB, sharedRoot],
       [memberC, objectiveC, futureSharedRoot],
-    ].entries()) {
+    ];
+    for (const [index, [member, objective, expectedRoot]] of memberCases.entries()) {
       if (index !== 0) await page.goto('/new');
       await assertGroupedMembers();
       await memberLink(member).click();
@@ -258,7 +266,93 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     assert.deepEqual(submissions.map(({ path, body }) => ({ path, requestId: JSON.parse(body)?.request_id })),
       members.map(member => ({ path: memberPath, requestId: member.requestId })),
       'the app submitted A, B, and C exactly once each, with no fallback or replacement request');
-    return { projectId, members };
+    await page.goto('/new');
+    await assertGroupedMembers();
+    await assertSavedOption();
+    const dialog = page.getByTitle(`Archive ${projectName}?`, { exact: true });
+    const archiveButton = group.getByRole('button', { name: 'Archive Project', exact: true });
+    await archiveButton.click();
+    await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+    await dialog.waitFor({ state: 'detached' });
+    assert.equal(archivePosts, 0, 'cancelling the confirmation did not archive');
+    await page.reload();
+    await assertSavedOption();
+    await assertGroupedMembers();
+
+    const stale = await context.newPage();
+    let rejectedRequestId;
+    try {
+      stale.setDefaultTimeout(15000);
+      await stale.goto('/new');
+      const staleScope = stale.getByRole('region', { name: 'Project creation' });
+      await staleScope.getByRole('combobox', { name: 'Project', exact: true }).selectOption(projectId);
+      await staleScope.getByRole('button', { name: 'Edit Project blueprint' }).click();
+      await staleScope.getByRole('textbox', { name: 'Root 2 path' }).fill(sharedRoot);
+
+      await archiveButton.click();
+      const [archived] = await Promise.all([
+        page.waitForResponse(response => new URL(response.url()).origin === origin.origin
+          && new URL(response.url()).pathname === archivePath && response.request().method() === 'POST'),
+        dialog.getByRole('button', { name: 'Archive Project', exact: true }).click(),
+      ]);
+      assert.equal(archived.status(), 204, 'confirmed archive succeeded');
+      await option.waitFor({ state: 'detached' });
+      await page.reload();
+      await projectSelect.waitFor({ state: 'visible' });
+      await scope.getByRole('button', { name: 'New Project', exact: true }).waitFor();
+      assert.equal(await option.count(), 0, 'archived Project remains unavailable for new conversations after reload');
+      assert.equal(await group.count(), 0, 'archived Project is absent from active grouping');
+      assert.equal(await page.getByText('(archived Project)', { exact: true }).count(), 0);
+
+      const [edit] = await Promise.all([
+        stale.waitForResponse(response => new URL(response.url()).origin === origin.origin
+          && new URL(response.url()).pathname === `/api/private-projects/${encodeURIComponent(projectId)}/blueprint`
+          && response.request().method() === 'PUT'),
+        staleScope.getByRole('button', { name: 'Save blueprint', exact: true }).click(),
+      ]);
+      assert.equal(edit.status(), 404, 'stale blueprint edit is rejected');
+      await staleScope.getByRole('alert').filter({ hasText: 'active Project not found' }).waitFor();
+      await staleScope.getByRole('button', { name: 'Cancel', exact: true }).click();
+
+      await stale.locator('textarea.new-conv-textarea:visible').fill('Reject new membership in an archived Project.');
+      const [rejected] = await Promise.all([
+        stale.waitForResponse(response => new URL(response.url()).origin === origin.origin
+          && new URL(response.url()).pathname === memberPath && response.request().method() === 'POST'),
+        stale.getByRole('button', { name: 'Send', exact: true }).click(),
+      ]);
+      assert.equal(rejected.status(), 400, 'stale creation is rejected without acceptance');
+      const rejection = await rejected.json();
+      assert.equal(rejection.product_conversation_id, undefined, 'rejection is not a creation receipt');
+      rejectedRequestId = rejected.request().postDataJSON().request_id;
+      assert.ok(rejectedRequestId && !members.some(member => member.requestId === rejectedRequestId));
+      await stale.getByText('Project is missing or archived', { exact: true }).filter({ visible: true }).waitFor();
+      assert.equal(new URL(stale.url()).pathname, '/new');
+    } finally {
+      await stale.close();
+    }
+
+    assert.equal(archivePosts, 1, 'only the confirmed archive reached the server');
+    assert.deepEqual(submissions.map(({ path, body }) => ({ path, requestId: JSON.parse(body)?.request_id })),
+      [...members.map(member => member.requestId), rejectedRequestId].map(requestId => ({ path: memberPath, requestId })),
+      'three original submissions and exactly one separate stale attempt');
+
+    const sidebar = page.locator('.sidebar-list:visible');
+    const openRow = member => sidebar.locator(`li[data-product-conversation-id="${member.productConversationId}"]`);
+    const tabs = page.locator('.sidebar-lifecycle-tabs:visible');
+    await tabs.getByRole('button', { name: /^Open/ }).click();
+    for (const [member, objective, expectedRoot] of memberCases) {
+      await openRow(member).getByRole('button', { name: /^Open conversation/ }).click();
+      const membership = await inspectPublishedMember(member.productConversationId, objective, expectedRoot, true);
+      assert.deepEqual(membership, { ...member.membership, archived: true },
+        'archive leaves the ordinary Open member and realized workspace intact');
+      member.membership = membership;
+    }
+    await page.goto('/new');
+    await tabs.getByRole('button', { name: /^History/ }).click();
+    await tabs.locator('button[aria-pressed="true"]').filter({ hasText: 'History' }).waitFor();
+    for (const member of members) await openRow(member).waitFor({ state: 'detached' });
+    assert.equal(await page.getByText('(archived Project)', { exact: true }).count(), 0, 'no archived header outside member context');
+    return { projectId, members, rejectedRequestId };
   } finally {
     await context.close();
   }

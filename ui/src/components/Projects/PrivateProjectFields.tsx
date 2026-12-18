@@ -1,6 +1,7 @@
-import { useRef, useState } from 'react';
+import { useRef, useState, type ComponentProps } from 'react';
 import { Link } from 'react-router-dom';
-import type { PrivateProject, PrivateProjectRoot } from './privateProjectsApi';
+import { archivePrivateProject, type PrivateProject, type PrivateProjectRoot } from './privateProjectsApi';
+import { ProjectGroups } from './ProjectGroups';
 import { MANAGED_WORKTREE_LABEL } from '../WorkspaceChoice';
 import './ProjectBlueprintEditor.css';
 
@@ -10,11 +11,24 @@ interface PrivateProjectFieldsProps {
   onSelect: (project: PrivateProject | null) => void;
   onSave: (name: string, roots: PrivateProjectRoot[]) => Promise<void>;
   onEdit: (projectId: string, roots: PrivateProjectRoot[]) => Promise<void>;
+  onArchived: (projectId: string) => void;
   disabled: boolean;
 }
 
-export function PrivateProjectFields({ projects, selected, onSelect, onSave, onEdit, disabled }: PrivateProjectFieldsProps) {
+export function PrivateProjectFields({ projects, selected, onSelect, onSave, onEdit, onArchived, disabled }: PrivateProjectFieldsProps) {
   const [form, setForm] = useState<{ kind: 'new' } | { kind: 'edit'; project: PrivateProject } | null>(null);
+  const [archiveFeedback, setArchiveFeedback] = useState<NonNullable<ComponentProps<typeof ProjectGroups>['archiveFeedback']>>();
+  async function archive(projectId: string) {
+    if (archiveFeedback?.kind === 'pending') return;
+    setArchiveFeedback({ projectId, kind: 'pending' });
+    try {
+      await archivePrivateProject(projectId);
+      onArchived(projectId);
+      setArchiveFeedback(undefined);
+    } catch (error) {
+      setArchiveFeedback({ projectId, kind: 'error', message: error instanceof Error ? error.message : 'Unable to archive Project.' });
+    }
+  }
   return (
     <section aria-label="Project creation">
       <label className="settings-field">
@@ -54,20 +68,19 @@ export function PrivateProjectFields({ projects, selected, onSelect, onSave, onE
           )}
         </div>
       )}
-      {projects.filter(project => project.members.length > 0).map(project => (
-        <section key={project.id} aria-label={project.name} data-project-id={project.id}>
-          <h3>{project.name}</h3>
-          <ul>
-            {project.members.map(member => (
-              <li key={member.product_conversation_id}>
-                <Link to={`/c/${encodeURIComponent(member.product_conversation_id)}`}>
-                  {member.title}
-                </Link>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ))}
+      <ProjectGroups
+        projects={projects.map(project => ({
+          id: project.id,
+          name: project.name,
+          archived: false,
+          members: project.members.map(member => ({
+            id: member.product_conversation_id,
+            content: <Link to={`/c/${encodeURIComponent(member.product_conversation_id)}`}>{member.title}</Link>,
+          })),
+        }))}
+        onArchive={projectId => void archive(projectId)}
+        {...(archiveFeedback ? { archiveFeedback } : {})}
+      />
     </section>
   );
 }

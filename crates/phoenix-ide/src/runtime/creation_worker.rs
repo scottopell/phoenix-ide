@@ -10487,6 +10487,41 @@ mod product_creation_delivery_replay_tests {
         }
     }
 
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[tokio::test]
+    async fn accepted_project_publishes_after_blueprint_archive() {
+        let state = InternalProjectAcceptanceState::setup_for_mixed_publication().await;
+        assert!(state
+            .db
+            .archive_project_blueprint("worker-project")
+            .await
+            .unwrap());
+        process_claimed_product_creation_with_test_handler(
+            &state.manager,
+            &state.claimed,
+            &IsolatedMixedProjectPublication { sentinel: None },
+        )
+        .await
+        .unwrap();
+        let job = state
+            .db
+            .get_product_creation_job(&state.claimed.job.request_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(job.published_product_id.is_some());
+        assert!(job.published_conversation_id.is_some());
+        assert!(
+            state
+                .db
+                .get_project_blueprint("worker-project")
+                .await
+                .unwrap()
+                .unwrap()
+                .archived
+        );
+    }
+
     #[derive(Clone, Copy)]
     enum MixedCloseCase {
         RefusalControl,

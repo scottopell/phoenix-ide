@@ -1,4 +1,5 @@
 import { useEffect, useState } from 'react';
+import { ArchivedProjectHeader } from './ProjectGroups';
 import { privateProjectsEnabled, readPrivateProjectMembership, type PrivateProjectMembership } from './privateProjectsApi';
 
 export function PrivateProjectMembershipView({ productConversationId }: { productConversationId: string }) {
@@ -25,7 +26,11 @@ export function PrivateProjectMembershipView({ productConversationId }: { produc
       data-project-id={membership.project_id}
       data-product-conversation-id={productConversationId}
     >
-      <p>Project: <strong>{membership.name}</strong></p>
+      {membership.archived ? (
+        <ArchivedProjectHeader context={{ kind: 'open_member', project: {
+          id: membership.project_id, name: membership.name, archived: membership.archived,
+        } }} />
+      ) : <p>Project: <strong>{membership.name}</strong></p>}
       <p>Workspace: <code data-testid="project-workspace-cwd">{membership.cwd}</code></p>
       <ol aria-label="Workspace roots">
         {membership.roots.map(root => (
