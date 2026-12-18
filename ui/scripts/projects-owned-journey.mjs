@@ -354,7 +354,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     // The qualifier verifies the fixed target independently; the compact tool card may truncate long paths.
     const patchCall = page.getByRole('button', { name: /^patch: .* — expand tool detail$/ });
     const completedPatch = patchCall.and(page.getByRole('button', { name: /\(done\) —/ }));
-    const followUpMessage = page.getByText(followUp, { exact: true });
+    const followUpMessage = page.getByLabel('Conversation transcript').getByText(followUp, { exact: true });
     const goToOpenMember = async ([member, objective, expectedRoot]) => {
       await openRow(member).locator('button.conv-item-main').click();
       assert.deepEqual(await inspectPublishedMember(member.productConversationId, objective, expectedRoot, true), member.membership);
