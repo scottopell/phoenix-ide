@@ -124,21 +124,18 @@ impl Database {
         let mut projects: Vec<ProjectBlueprint> = Vec::new();
         for row in rows {
             let id: String = row.try_get("id")?;
-            if projects.last().is_none_or(|project| project.id != id) {
-                projects.push(ProjectBlueprint {
+            let root = ProjectBlueprintRoot {
+                kind: ProjectRootKind::parse(row.try_get("kind")?)?,
+                location: row.try_get("location")?,
+            };
+            match projects.last_mut() {
+                Some(project) if project.id == id => project.roots.push(root),
+                _ => projects.push(ProjectBlueprint {
                     id,
                     name: row.try_get("name")?,
-                    roots: Vec::new(),
-                });
+                    roots: vec![root],
+                }),
             }
-            projects
-                .last_mut()
-                .expect("project just inserted")
-                .roots
-                .push(ProjectBlueprintRoot {
-                    kind: ProjectRootKind::parse(row.try_get("kind")?)?,
-                    location: row.try_get("location")?,
-                });
         }
         Ok(projects)
     }
