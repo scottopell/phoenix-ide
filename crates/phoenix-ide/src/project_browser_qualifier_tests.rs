@@ -218,6 +218,13 @@ async fn verify_disabled_ingress(
         .unwrap();
     assert_eq!(auth["auth_required"], true);
     assert_eq!(auth["authenticated"], true);
+    let protected = client
+        .get(format!("{base}/api/product-conversations"))
+        .bearer_auth(password)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(protected.status(), reqwest::StatusCode::OK);
     let options = sqlx::sqlite::SqliteConnectOptions::new()
         .filename(&database)
         .read_only(true);
@@ -253,7 +260,7 @@ async fn verify_disabled_ingress(
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+        assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
     let ordinary = serde_json::json!({"request_id":request_id,"cwd":git_root,"objective":"Inspect the project","project_id":project_id});
     let response = client
