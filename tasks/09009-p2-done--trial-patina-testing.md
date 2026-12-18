@@ -90,3 +90,36 @@ The [Patina bridge](https://github.com/JacobHayes/patina/tree/cd6dea012/crates/e
 All three upstream end-to-end tests passed. Seven of eight library tests passed: the live test expects positive coverage for `/bin/true`, which produced zero edges even directly through Patina batch. Replacing that fixture with a tiny compiled program containing a conditional made all eight pass. This was not a Phoenix failure.
 
 A temporary `check_joint` driver (seed 42, 12 generated + 12 targeted evaluations, one binary worker, `--coverage=new --lean-log --env TOOL_YIELDS=4`) selected between the race probe (9) and the existing slow-tool cancellation test (15) by exact test name. All 24 returned ok and coverage was reported. This proves the plumbing, not that guided search beats seed sweeps. Use plain Patina for fixed tests. Use the pinned bridge to vary tool count, completion order and Stop timing together, and require each key cancellation path to be observed before declaring coverage.
+
+## Joint Ephyra + Patina bug hunt: concurrent tool execution & Stop
+
+Built a reusable structured workload generator (`experiments/patina/phoenix_hunt.rs`) and runtime test harness (`experiments/patina/stop.rs`, `experiments/patina/build.sh`) using Jacob Hayes's `ephyra-patina` bridge (`JacobHayes/patina@cd6dea012`, `JacobHayes/ephyra@94d583ec5`) with 4 parallel `patina batch` workers (`--coverage=new --shared-virgin --lean-log`).
+
+### Search space & invariants
+
+Each generated scenario varies 10 dimensions jointly with Patina's scheduling seed (`PatinaEnv`):
+- Batch size 2–12 (crossing the 8-slot concurrency cap and refill), per-slot mix of `FastOk`, `FastFail`, `Slow`, `Stubborn` (ignores cancel token -> 3s forced-retirement backstop), and `Wait` (`op: "wait", wait_seconds: 0` -> 1s wait grace).
+- Commit gates: none, held `state_update`, held `tool_round_persist`, or `fail_gated_state_update_once` (targeting the cancel commit with explicit retry Stop), held 0–4500ms in virtual time (runs in ~40ms wall time under Patina's virtual clock).
+- Stop mode (`Acknowledged`, `Addressed`, `DoubleAck`, `AckPlusAddr`), Stop timing relative to fast completions, `release_slow`, queued `SteerMessage`, early concurrent follow-up `UserMessage`, and per-tool / pre-Stop cooperative yields.
+
+Checked 8 invariants per run: exact `n` tool results in source order with legal per-slot payloads, zero leaked tool tasks after abort unwind, at most one degraded-cancellation notice, queued steering conserved (`in_history + in_queue == 1`), follow-up accepted once with zero stale `Tool`/`Error` messages after it, no phantom LLM request after a cancelled round, no duplicate `tool_use_id` in LLM requests, and clean `CoordinatedShutdown` without latching `FatalLocalAuthorityFence`.
+
+### Findings (2 concrete issues, 0 data-corruption bugs across 2,000 runs)
+
+1. **Parent `CancellingTool + UserCancel` lacks absorption (`transition.rs` / `executor.rs:5077` / `handlers.rs:6271`):**
+   - Found on iteration 1 and shrunk in 15 steps (330ms) to `seed=1, spec=UW,0,0,0,0,2,0,1,0,0` (`patina replay` identical).
+   - Sub-agents absorb `CancellingTool + UserCancel` (`transition.rs:4320`) and parents absorb `Idle + UserCancel` (`executor.rs:5077`), but parents return `Err("Invalid transition: no arm for state=CancellingTool event=UserCancel")`.
+   - Impact is narrow: two HTTP `POST /api/conversations/{id}/cancel` calls serialize on `admission.lock()` (`handlers.rs:6086`), so the second HTTP call normally hits `allows_user_cancel() == false` -> 409 Conflict. Only an internal/non-HTTP `UserCancel` transitioning an uncooperative tool to `CancellingTool` between `handlers.rs:6160` and `handlers.rs:6271` turns `InvalidTransition` into `AppError::Internal` (HTTP 500).
+2. **`fatal_local_authority_exit()` drops pending `CancellationCustody::Pending` without refusing it (`executor.rs:8680-8698`):**
+   - Found on schedule-specific `seed=3167, spec=UOUSSFSSSFF,2,0,3,0,0,0,0,0,0` (`patina replay` identical; `seed=1` passed).
+   - When a sibling tool-outcome write fails (`ordinary_tool_outcome_settlement`) while an acknowledged `UserCancel` is already held in `cancellation_custody`, `prepare_runtime_exit()` jumps to `fatal_local_authority_exit()` without calling `self.cancellation_custody.refuse_pending_during_exit()`, dropping the `oneshot::Sender` (`RecvError`) instead of returning `"runtime processing closed after fatal local authority loss"`.
+   - Impact is minor: `RuntimeManager::send_acknowledged_event` (`runtime.rs:7895`) maps `RecvError` to `"runtime stopped before event settled"`.
+
+### Clean soak results after accounting for the two known behaviors
+
+| Master seed | Evals | Unique scenarios | Unique ELF edges | Targeted improvements | Failures | Wall time |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `1337` | 1,000 | 957 | 63,494 | 81 | 0 | 38.9 s |
+| `9999` | 1,000 | 967 | 63,376 | 79 | 0 | 41.4 s |
+
+Also verified `bash_wait_transition_deadline` (5s `BASH_WAIT_SETTLEMENT_GRACE`) trips cleanly when a state update on a batch containing `Wait` is held for 5200ms (shrunk to `seed=1, spec=UW,0,0,3,5200,0,0,1,0,0`) and stays open at 0–4500ms. Also verified `POST /api/conversations/{id}/cancel` against `Idle` transition races across 290 Patina runs (`executor.rs:5077` absorbed the race cleanly).
