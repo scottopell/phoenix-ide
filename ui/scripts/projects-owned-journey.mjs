@@ -50,6 +50,25 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await managed.waitFor();
     assert.equal(await managed.isChecked(), true, 'managed applies to the Git root by default');
 
+    let expectedReceipt;
+    const observations = [];
+    let resolveTerminal;
+    const terminalStatus = new Promise(resolve => { resolveTerminal = resolve; });
+    function considerStatus(status) {
+      if (expectedReceipt && status.request_id === expectedReceipt.request_id
+        && status.product_conversation_id === expectedReceipt.product_conversation_id
+        && ['published', 'failed', 'cancelled', 'historical_published'].includes(status.kind)) resolveTerminal(status);
+    }
+    page.on('response', async response => {
+      const url = new URL(response.url());
+      if (url.origin !== origin.origin || !url.pathname.startsWith('/api/product-conversations/creation/')
+        || response.request().method() !== 'GET' || !response.ok()) return;
+      try {
+        const status = await response.json();
+        observations.push(status);
+        considerStatus(status);
+      } catch { /* A non-JSON response is not a creation observation. */ }
+    });
     await page.locator('textarea.new-conv-textarea:visible').fill(objective);
     const receiptResponse = page.waitForResponse(response =>
       new URL(response.url()).origin === origin.origin
@@ -60,6 +79,16 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     assert.equal(accepted.status(), 202, 'durable acceptance receipt');
     const receipt = await accepted.json();
     assert.ok(receipt.product_conversation_id && receipt.request_id, 'receipt carries both identities');
+    expectedReceipt = receipt;
+    observations.forEach(considerStatus);
+    const status = await Promise.race([
+      terminalStatus,
+      new Promise((_, reject) => setTimeout(() => reject(new Error('creation terminal status timeout')), 45000).unref()),
+    ]);
+    if (status.kind !== 'published') {
+      const detail = String(status.error || '').replaceAll(env.HOME, '<isolated-home>');
+      throw new Error(`creation ${status.kind} at ${status.provisioning_stage || 'unknown'}: ${detail}`);
+    }
 
     async function inspectPublishedMember() {
       const membership = page.getByRole('region', { name: 'Project membership' });
@@ -95,7 +124,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     assert.notEqual(before.route, '/new', 'opened the ordinary published conversation');
     await page.reload();
     assert.deepEqual(await inspectPublishedMember(), before, 'reload reads the same member and realized workspace');
-    return { projectId, productConversationId: receipt.product_conversation_id, route: before.route };
+    return { projectId, requestId: receipt.request_id, productConversationId: receipt.product_conversation_id, ...before };
   } finally {
     await context.close();
   }

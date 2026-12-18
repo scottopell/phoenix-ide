@@ -873,7 +873,7 @@ pub(crate) fn create_router_with_inventory(
     ));
 
     #[cfg(test)]
-    let router = if std::env::var_os("PHOENIX_TEST_PRIVATE_PROJECTS").is_some() {
+    let router = if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1") {
         router
             .route(
                 "/api/private-projects/capability",

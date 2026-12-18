@@ -84,7 +84,8 @@ jobs:
           executable=$(jq -ers '[.[] | select(.reason == "compiler-artifact" and (.target.kind | index("lib")) and .profile.test == true and .executable != null) | .executable] | unique | if length == 1 then .[0] else error("expected one libtest executable") end' project-browser-build.jsonl)
           sha256sum "$executable" >> project-browser-receipt.txt
           PHOENIX_RUN_PRIVATE_PROJECT_QUALIFIER=1 timeout --kill-after=10s 360s "$executable" project_browser_qualifier::actual_server_private_project_browser --exact --ignored --nocapture --test-threads=1 2>&1 | tee project-browser-qualifier.log
-          grep -q PRIVATE_PROJECT_BROWSER_JOURNEY_PASSED project-browser-qualifier.log
+          grep -q PRIVATE_PROJECT_BROWSER_AND_PERSISTENCE_ASSERTIONS_PASSED project-browser-qualifier.log
+          echo PRIVATE_PROJECT_BROWSER_AND_PERSISTENCE_ASSERTIONS_PASSED >> project-browser-receipt.txt
       - uses: actions/upload-artifact@v6
         if: always()
         with:
@@ -92,7 +93,6 @@ jobs:
           path: |
             project-browser-receipt.txt
             project-browser-build.log
-            project-browser-qualifier.log
           if-no-files-found: warn
 
   check-worker-budget:

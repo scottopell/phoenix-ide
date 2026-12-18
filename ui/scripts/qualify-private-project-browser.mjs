@@ -1,3 +1,4 @@
+import { writeFile } from 'node:fs/promises';
 import { chromium } from 'playwright';
 import { runProjectsOwnedJourney } from './projects-owned-journey.mjs';
 
@@ -13,8 +14,9 @@ for (;;) {
 }
 const browser = await chromium.launch({ headless: true });
 try {
-  await runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, env: process.env });
-  console.log('PRIVATE_PROJECT_BROWSER_JOURNEY_PASSED');
+  const result = await runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, env: process.env });
+  if (!process.env.PROJECT_BROWSER_RECEIPT) throw new Error('missing private receipt path');
+  await writeFile(process.env.PROJECT_BROWSER_RECEIPT, JSON.stringify(result), { mode: 0o600, flag: 'wx' });
 } finally {
   await browser.close();
 }

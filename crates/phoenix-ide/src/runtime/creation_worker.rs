@@ -1927,7 +1927,7 @@ async fn process_claimed_product_creation(
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
     #[cfg(test)]
-    if std::env::var_os("PHOENIX_TEST_PRIVATE_PROJECTS").is_some() {
+    if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1") {
         return process_claimed_product_creation_inner(
             manager,
             claimed,
@@ -10217,13 +10217,12 @@ mod product_creation_delivery_replay_tests {
                         managed_roots.push((planned.ordinal, observed_managed.clone()));
                     }
                 }
-                use phoenix_db::ProductCreationProvisioningStage as Stage;
                 for stage in [
-                    Stage::ResolveRepository,
-                    Stage::ResolveStartingPin,
-                    Stage::MaterializeWorktree,
-                    Stage::FinalizeAttachments,
-                    Stage::CommitMetadata,
+                    phoenix_db::ProductCreationProvisioningStage::ResolveRepository,
+                    phoenix_db::ProductCreationProvisioningStage::ResolveStartingPin,
+                    phoenix_db::ProductCreationProvisioningStage::MaterializeWorktree,
+                    phoenix_db::ProductCreationProvisioningStage::FinalizeAttachments,
+                    phoenix_db::ProductCreationProvisioningStage::CommitMetadata,
                 ] {
                     if !db
                         .advance_product_creation_provisioning_stage(
