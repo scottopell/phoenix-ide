@@ -1,6 +1,6 @@
 [package]
 name = "phoenix_ide"
-version = "0.13.2-rc.41"
+version = "0.13.2-rc.44"
 edition = "2021"
 rust-version = "1.95"
 
@@ -12,6 +12,10 @@ datadog-tracing = ["dep:datadog-opentelemetry"]
 phoenix-time = { workspace = true }
 # Shared domain vocabulary (acyclic base crate)
 phoenix-core = { workspace = true }
+
+# Installed-state-preserving LaunchAgent restart (`phoenix_ide launchd …`).
+# A leaf crate: no server dependencies.
+phoenix-launchd = { workspace = true }
 
 # LLM provider abstraction (LlmService trait, Anthropic/OpenAI/codex/mock
 # providers, model registry, credential + gateway resolution, SSE parsing).
@@ -52,6 +56,7 @@ phoenix-browser = { workspace = true }
 # trait, ToolContext, and ToolRegistry live here. The axum/HTTP glue that
 # drives tools (api::handlers, api::browser_view) stays in phoenix-ide.
 phoenix-tools = { workspace = true }
+phoenix-mcp = { workspace = true }
 
 # SQLite persistence (conversations, messages, steering queues, migrations).
 # Extracted so the persistence layer is a leaf depending only on phoenix-core.
@@ -128,6 +133,7 @@ opentelemetry_sdk = { workspace = true }
 opentelemetry-otlp = { workspace = true, features = ["trace", "http-proto", "reqwest-blocking-client"] }
 base64 = { workspace = true }
 sha2 = { workspace = true }
+subtle = { workspace = true }
 rand = { workspace = true }
 fs2 = { workspace = true }
 # Process management and PTY
@@ -162,6 +168,7 @@ which = { workspace = true }
 ts-rs = { workspace = true, features = ["serde-compat", "chrono-impl"] }
 
 [dev-dependencies]
+phoenix-mcp = { workspace = true, features = ["broker-test-support"] }
 phoenix-time = { workspace = true, features = ["test-support"] }
 # Browser managers in tests use private state, never the real Phoenix home.
 phoenix-browser = { workspace = true, features = ["test-support"] }

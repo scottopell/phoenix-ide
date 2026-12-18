@@ -44,6 +44,8 @@ When the destination admits a remote message, its durable message record and ret
 
 **REQ-FED-005 — Payload-bound message retry**
 
+A remote conversation message SHALL NOT target any Coordinator product or transcript, including a named Coordinator, under [REQ-GR-012](../global-recall/requirements.md).
+
 When a remote conversation message is retried with the same source instance, message identity, target, and content, the destination shall return the prior durable result without creating another message; if the same identity is reused with changed target or content, the destination shall reject the request without mutation.
 
 **REQ-FED-006 — Restart-safe message reconciliation**

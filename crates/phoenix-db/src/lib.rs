@@ -30,7 +30,9 @@ pub mod coordinator_scanner;
 pub mod coordinator_tracking;
 mod coordinator_watches;
 mod coordinator_work_scope;
+pub mod ember_topics;
 mod federation_conversation_authority;
+pub mod named_coordinators;
 pub use federation_conversation_authority::FederationConversationAuthority;
 mod federation_enrollment;
 pub use federation_enrollment::FederationSendAuthority;
@@ -460,6 +462,14 @@ pub enum DbError {
     ProductConversationUnavailable(
         phoenix_core::domain::product_conversation::ProductConversationId,
     ),
+    #[error("named Coordinator transcript is not the current head")]
+    NamedCoordinatorStaleHead,
+    #[error("named Coordinator continuation opening is pending")]
+    NamedCoordinatorOpeningPending,
+    #[error(
+        "named Coordinator input must be owner literal text or its reserved continuation opening"
+    )]
+    NamedCoordinatorInputRejected,
     #[error("federation send authority is no longer active")]
     FederationSendAuthorityInactive,
     #[error("product creation request identity is owned by another acceptance source")]
@@ -748,11 +758,14 @@ async fn admit_automatic_continuation_tx(
              no_progress_attempts, last_error,
              admitted_at_unix_micros, updated_at_unix_micros
          )
-         SELECT conversation.id, conversation.product_conversation_id, ?2, ?3, ?4,
+         SELECT conversation.id, conversation.product_conversation_id, ?2, ?3,
+                CASE WHEN identity.name <> 'ember' THEN ?6 ELSE ?4 END,
                 'generated_predecessor_context', 'admitted', 0, NULL, ?5, ?5
          FROM conversations conversation
          JOIN product_conversations product
            ON product.id = conversation.product_conversation_id
+         LEFT JOIN coordinator_identities identity
+           ON identity.product_conversation_id = product.id
          WHERE conversation.id = ?1
            AND conversation.parent_conversation_id IS NULL
            AND conversation.runtime_role IN ('user', 'coordinator')
@@ -777,6 +790,7 @@ async fn admit_automatic_continuation_tx(
     .bind(operation_id)
     .bind(first_message_id)
     .bind(admitted_at_unix_micros)
+    .bind(uuid::Uuid::new_v4().to_string())
     .execute(&mut **tx)
     .await?;
     Ok(())
@@ -1016,11 +1030,12 @@ impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthLoopbackRegistration
     }
 }
 
-/// One `mcp_oauth_tokens` row: the OAuth token for an MCP server,
-/// audience-bound to `resource_uri` (REQ-MCP-012). `scopes` is the
-/// space-separated granted scope set; `expires_at` is unix seconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpOAuthTokenRow {
+pub use phoenix_core::mcp_oauth_grant::McpOAuthGrantId;
+
+/// OAuth credentials for one MCP server, audience-bound to `resource_uri`.
+/// `scopes` is space-separated; `expires_at` is Unix seconds.
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpOAuthTokenWrite {
     pub server_name: String,
     pub loopback_registration_id: Option<i64>,
     pub resource_uri: String,
@@ -1030,18 +1045,98 @@ pub struct McpOAuthTokenRow {
     pub expires_at: i64,
 }
 
+#[derive(Clone, PartialEq, Eq)]
+pub struct McpOAuthTokenRow {
+    pub grant_id: McpOAuthGrantId,
+    pub token: McpOAuthTokenWrite,
+}
+
+fn decode_mcp_oauth_grant_id(bytes: &[u8]) -> Result<McpOAuthGrantId, sqlx::Error> {
+    let bytes = bytes
+        .try_into()
+        .map_err(|error| sqlx::Error::ColumnDecode {
+            index: "grant_id".to_owned(),
+            source: Box::new(error),
+        })?;
+    Ok(McpOAuthGrantId::from_bytes(bytes))
+}
+
 impl sqlx::FromRow<'_, sqlx::sqlite::SqliteRow> for McpOAuthTokenRow {
     fn from_row(row: &sqlx::sqlite::SqliteRow) -> Result<Self, sqlx::Error> {
         Ok(Self {
-            server_name: row.try_get("server_name")?,
-            loopback_registration_id: row.try_get("loopback_registration_id")?,
-            resource_uri: row.try_get("resource_uri")?,
-            scopes: row.try_get("scopes")?,
-            access_token: row.try_get("access_token")?,
-            refresh_token: row.try_get("refresh_token")?,
-            expires_at: row.try_get("expires_at")?,
+            grant_id: decode_mcp_oauth_grant_id(row.try_get("grant_id")?)?,
+            token: McpOAuthTokenWrite {
+                server_name: row.try_get("server_name")?,
+                loopback_registration_id: row.try_get("loopback_registration_id")?,
+                resource_uri: row.try_get("resource_uri")?,
+                scopes: row.try_get("scopes")?,
+                access_token: row.try_get("access_token")?,
+                refresh_token: row.try_get("refresh_token")?,
+                expires_at: row.try_get("expires_at")?,
+            },
         })
     }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct McpBrokerGrantFields {
+    pub grant_id: McpOAuthGrantId,
+    pub resource_uri: String,
+    pub scopes: Vec<String>,
+    pub expires_at: i64,
+}
+
+pub struct McpBrokerAccessGrant {
+    pub metadata: McpBrokerGrantFields,
+    pub access_token: String,
+}
+
+pub enum McpBrokerGrantState<T> {
+    Available(T),
+    RemovalPending,
+    Disabled,
+    Missing,
+}
+
+pub type McpBrokerGrant = McpBrokerGrantState<McpBrokerAccessGrant>;
+pub type McpBrokerGrantMetadata = McpBrokerGrantState<McpBrokerGrantFields>;
+
+fn decode_mcp_broker_grant<T>(
+    row: &sqlx::sqlite::SqliteRow,
+    available: impl FnOnce(McpBrokerGrantFields) -> Result<T, sqlx::Error>,
+) -> Result<McpBrokerGrantState<T>, sqlx::Error> {
+    if row.try_get::<bool, _>("removal_pending")? {
+        return Ok(McpBrokerGrantState::RemovalPending);
+    }
+    if row.try_get::<bool, _>("disabled")? {
+        return Ok(McpBrokerGrantState::Disabled);
+    }
+    let Some(grant_id) = row.try_get::<Option<&[u8]>, _>("grant_id")? else {
+        return Ok(McpBrokerGrantState::Missing);
+    };
+    let scopes: String = row.try_get("scopes")?;
+    available(McpBrokerGrantFields {
+        grant_id: decode_mcp_oauth_grant_id(grant_id)?,
+        resource_uri: row.try_get("resource_uri")?,
+        scopes: scopes.split_whitespace().map(str::to_owned).collect(),
+        expires_at: row.try_get("expires_at")?,
+    })
+    .map(McpBrokerGrantState::Available)
+}
+
+macro_rules! mcp_broker_grant_projection {
+    ($extra_columns:literal) => {
+        concat!(
+            "WITH state AS (
+                SELECT EXISTS (SELECT 1 FROM mcp_oauth_removals WHERE server_name = ?1) AS removal_pending,
+                       EXISTS (SELECT 1 FROM mcp_disabled_servers WHERE server_name = ?1) AS disabled
+             )
+             SELECT removal_pending, disabled, grant_id, resource_uri, scopes, expires_at",
+            $extra_columns,
+            " FROM state
+              LEFT JOIN mcp_oauth_tokens ON server_name = ?1 AND NOT removal_pending AND NOT disabled",
+        )
+    };
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -4225,24 +4320,34 @@ impl Database {
     ) -> DbResult<Option<McpOAuthTokenRow>> {
         Ok(sqlx::query_as(
             "SELECT server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
-                    loopback_registration_id FROM mcp_oauth_tokens WHERE server_name = ?1",
+                    loopback_registration_id, grant_id FROM mcp_oauth_tokens WHERE server_name = ?1",
         )
         .bind(server_name)
         .fetch_optional(&self.pool)
         .await?)
     }
 
-    /// Insert or replace the OAuth token for an MCP server. The primary key on
-    /// `server_name` keeps at most one token per server.
+    /// Save a completed authorization-code exchange with a fresh grant ID.
     ///
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn upsert_mcp_oauth_token(&self, token: &McpOAuthTokenRow) -> DbResult<()> {
+    pub async fn replace_mcp_oauth_token(
+        &self,
+        token: &McpOAuthTokenWrite,
+    ) -> DbResult<McpOAuthGrantId> {
+        let grant_id = McpOAuthGrantId::generate();
         sqlx::query(
-            "INSERT OR REPLACE INTO mcp_oauth_tokens \
-             (server_name, resource_uri, scopes, access_token, refresh_token, expires_at, loopback_registration_id) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO mcp_oauth_tokens
+             (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
+              loopback_registration_id, grant_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(server_name) DO UPDATE SET
+                 resource_uri = excluded.resource_uri, scopes = excluded.scopes,
+                 access_token = excluded.access_token, refresh_token = excluded.refresh_token,
+                 expires_at = excluded.expires_at,
+                 loopback_registration_id = excluded.loopback_registration_id,
+                 grant_id = excluded.grant_id",
         )
         .bind(&token.server_name)
         .bind(&token.resource_uri)
@@ -4251,9 +4356,72 @@ impl Database {
         .bind(&token.refresh_token)
         .bind(token.expires_at)
         .bind(token.loopback_registration_id)
+        .bind(grant_id.as_bytes().as_slice())
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(grant_id)
+    }
+
+    /// Persist a refresh only if its predecessor still occupies the slot.
+    /// Returns `false` if the grant was removed or replaced.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn refresh_mcp_oauth_token(
+        &self,
+        predecessor: McpOAuthGrantId,
+        token: &McpOAuthTokenWrite,
+    ) -> DbResult<bool> {
+        let changed = sqlx::query(
+            "UPDATE mcp_oauth_tokens
+             SET scopes = ?3, access_token = ?4, refresh_token = ?5, expires_at = ?6
+             WHERE server_name = ?1 AND resource_uri = ?2 AND loopback_registration_id IS ?7
+                 AND grant_id = ?8",
+        )
+        .bind(&token.server_name)
+        .bind(&token.resource_uri)
+        .bind(&token.scopes)
+        .bind(&token.access_token)
+        .bind(&token.refresh_token)
+        .bind(token.expires_at)
+        .bind(token.loopback_registration_id)
+        .bind(predecessor.as_bytes().as_slice())
+        .execute(&self.pool)
+        .await?;
+        Ok(changed.rows_affected() == 1)
+    }
+
+    /// Get the saved access bearer and its metadata, without refresh or client credentials.
+    /// Disable and removal checks use the same `SQLite` snapshot as the bearer.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn mcp_broker_grant(&self, name: &str) -> DbResult<McpBrokerGrant> {
+        let row = sqlx::query(mcp_broker_grant_projection!(", access_token"))
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(decode_mcp_broker_grant(&row, |metadata| {
+            Ok(McpBrokerAccessGrant {
+                metadata,
+                access_token: row.try_get("access_token")?,
+            })
+        })?)
+    }
+
+    /// Inspect the saved grant without reading any credential columns.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`DbError`] if the underlying database operation fails.
+    pub async fn mcp_broker_grant_metadata(&self, name: &str) -> DbResult<McpBrokerGrantMetadata> {
+        let row = sqlx::query(mcp_broker_grant_projection!(""))
+            .bind(name)
+            .fetch_one(&self.pool)
+            .await?;
+        Ok(decode_mcp_broker_grant(&row, Ok)?)
     }
 
     /// Delete the OAuth token for an MCP server (idempotent).
@@ -4370,11 +4538,17 @@ impl Database {
         &self,
         token: &str,
     ) -> DbResult<Option<(String, String)>> {
-        let row: Option<(String, String)> =
-            sqlx::query_as("SELECT conversation_id, token FROM share_tokens WHERE token = ?1")
-                .bind(token)
-                .fetch_optional(&self.pool)
-                .await?;
+        let row: Option<(String, String)> = sqlx::query_as(
+            "SELECT share.conversation_id, share.token FROM share_tokens share
+             WHERE share.token = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM conversations c
+                 JOIN coordinator_identities identity ON identity.product_conversation_id = c.product_conversation_id
+                 WHERE c.id = share.conversation_id AND identity.name <> 'ember'
+             )",
+        )
+        .bind(token)
+        .fetch_optional(&self.pool)
+        .await?;
         Ok(row)
     }
 
@@ -4988,7 +5162,8 @@ impl Database {
              JOIN coordinator_work_scope owner
                ON owner.singleton = 1 AND owner.work_scope_id = head.work_scope_id
              JOIN work_scopes scope ON scope.id = owner.work_scope_id
-             WHERE head.coordinator_head = 1 AND head.runtime_role = 'coordinator'
+             JOIN coordinator_identities identity ON identity.product_conversation_id = head.product_conversation_id
+             WHERE identity.name = 'ember' AND head.coordinator_head = 1 AND head.runtime_role = 'coordinator'
                AND scope.environment_kind = 'coordinator_home' AND scope.authority_kind = 'work'
                AND scope.lifecycle = 'active' AND trim(scope.cwd) <> ''",
         )
@@ -5015,7 +5190,9 @@ impl Database {
                 Self::reconcile_coordinator_work_scope_tx(&mut tx, &owned.work_scope_id).await?;
             }
             if let Some(id) = sqlx::query_scalar(
-                "SELECT id FROM conversations WHERE coordinator_head = 1",
+                "SELECT head.id FROM conversations head
+                 JOIN coordinator_identities identity ON identity.product_conversation_id = head.product_conversation_id
+                 WHERE head.coordinator_head = 1 AND identity.name = 'ember'",
             )
             .fetch_optional(&mut *tx)
             .await?
@@ -5033,6 +5210,12 @@ impl Database {
             )
             .bind(product_conversation_id.as_str())
             .execute(&mut *tx)
+            .await?;
+            Self::insert_coordinator_identity_tx(
+                &mut tx,
+                named_coordinators::EMBER_COORDINATOR_NAME,
+                &product_conversation_id,
+            )
             .await?;
             let now = phoenix_time::utc_now().to_rfc3339();
             let idle = serde_json::to_string(&ConvState::Idle)
@@ -8155,7 +8338,20 @@ impl Database {
         entry: &phoenix_core::domain::sm_event::SteerEntry,
         request_fingerprint: &str,
     ) -> DbResult<usize> {
+        let is_named = named_coordinators::fence_named_coordinator_admission_tx(tx, id).await?;
         require_product_conversation_admission_tx(tx, id).await?;
+        if is_named {
+            if !matches!(entry.origin, InputOrigin::UserApi)
+                || entry.llm_text.is_some()
+                || entry.skill_invocation.is_some()
+                || !entry.images.is_empty()
+                || !entry.files.is_empty()
+            {
+                return Err(DbError::NamedCoordinatorInputRejected);
+            }
+            named_coordinators::require_named_owner_chat_id_tx(tx, &entry.message_id).await?;
+            crate::product_conversation_read::require_no_pending_named_opening_tx(tx, id).await?;
+        }
 
         #[cfg(any(test, feature = "test-support"))]
         if self
@@ -8182,13 +8378,14 @@ impl Database {
 
         sqlx::query(
             "INSERT INTO steering_acceptance_receipts
-                (conversation_id, message_id, request_fingerprint, origin_reminder_id)
-             VALUES (?1, ?2, ?3, ?4)",
+                (conversation_id, message_id, request_fingerprint, origin_reminder_id, named_accepted_transcript_id)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
         )
         .bind(id)
         .bind(&entry.message_id)
         .bind(request_fingerprint)
         .bind(entry.origin.reminder_id())
+        .bind(is_named.then_some(id))
         .execute(&mut **tx)
         .await?;
         insert_steering_entry_tx(tx, id, ordinal, entry).await?;
@@ -8574,7 +8771,10 @@ impl Database {
     /// Returns a database error if the delete transaction cannot be committed.
     pub async fn remove_steering_entry(&self, id: &str, message_id: &str) -> DbResult<bool> {
         let now = phoenix_time::utc_now();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await? {
+            product_conversation_read::require_no_pending_named_opening_tx(&mut tx, id).await?;
+        }
         let removed = sqlx::query(
             "DELETE FROM steering_messages WHERE conversation_id = ?1 AND message_id = ?2",
         )
@@ -8656,6 +8856,9 @@ impl Database {
         let mut tx = self.begin_settlement_write().await?;
         let mut statuses = Vec::with_capacity(messages.len());
         require_product_conversation_admission_tx(&mut tx, id).await?;
+        if named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await? {
+            product_conversation_read::require_no_pending_named_opening_tx(&mut tx, id).await?;
+        }
 
         for message in messages {
             if message.conversation_id != id {
@@ -9645,6 +9848,15 @@ impl Database {
         intent: Option<&NewContinuationDispatchIntent>,
     ) -> DbResult<ContinueOutcome> {
         let parent = Self::get_conversation_on(&mut **tx, parent_id).await?;
+        let coordinator_identity = if parent.runtime_role == RuntimeRole::Coordinator {
+            Some(Self::coordinator_identity_on(&mut **tx, &parent.product_conversation_id).await?)
+        } else {
+            None
+        };
+        let is_ember = matches!(
+            coordinator_identity,
+            Some(named_coordinators::CoordinatorIdentity::Ember)
+        );
 
         let lifecycle = sqlx::query_scalar::<_, Option<String>>(
             "SELECT ordinary_lifecycle FROM product_conversations WHERE id = ?1",
@@ -9669,6 +9881,13 @@ impl Database {
             return Ok(ContinueOutcome::AlreadyContinued(existing));
         }
 
+        if matches!(
+            coordinator_identity,
+            Some(named_coordinators::CoordinatorIdentity::Named { .. })
+        ) {
+            product_conversation_read::require_no_pending_named_opening_tx(tx, parent_id).await?;
+        }
+
         // Gate on context-exhausted state.
         let revised_capacity_handoff = intent.is_some()
             && matches!(&parent.state,
@@ -9688,6 +9907,28 @@ impl Database {
         }
 
         let new_id = uuid::Uuid::new_v4().to_string();
+
+        if let Some(named_coordinators::CoordinatorIdentity::Named { .. }) = coordinator_identity {
+            named_coordinators::fence_named_coordinator_admission_tx(tx, parent_id).await?;
+            let Some(opening) = intent.filter(|opening| {
+                opening.opening_authority
+                    == ContinuationOpeningAuthority::GeneratedPredecessorContext
+            }) else {
+                return Err(DbError::ContinuationPrecondition(
+                    "named Coordinator continuation requires generated predecessor context".into(),
+                ));
+            };
+            let opening_id = opening.message_id.as_str();
+            // Named successors use UUID transcript IDs, so their qualified opening ID has exactly one colon.
+            if opening_id.contains(':') {
+                return Err(DbError::ContinuationPrecondition(
+                    "named Coordinator opening ID must be unqualified (no colon)".into(),
+                ));
+            }
+            named_coordinators::require_unused_named_chat_id_tx(tx, opening_id, None).await?;
+            let persisted_id = workflow::qualify_direct_message_id(&new_id, opening_id);
+            named_coordinators::require_unused_named_chat_id_tx(tx, &persisted_id, None).await?;
+        }
 
         // Sequential slug: walk to chain root, count existing members, then
         // assign `{root_slug}-{N}` where N = member_count + 1 (e.g. root-only
@@ -9765,7 +10006,7 @@ impl Database {
                 "continuation reservation was not admitted".to_string(),
             ));
         }
-        let reserved = if parent.runtime_role == RuntimeRole::Coordinator {
+        let reserved = if is_ember {
             crate::list_write::query(
                 "UPDATE conversations
                  SET continued_in_conv_id = ?1, updated_at = ?2, coordinator_head = 0
@@ -9793,7 +10034,7 @@ impl Database {
             ));
         }
 
-        let continuation_work_scope_id = if parent.runtime_role == RuntimeRole::Coordinator {
+        let continuation_work_scope_id = if is_ember {
             let owned = Self::coordinator_work_scope_tx(tx)
                 .await?
                 .map(|record| record.work_scope_id);
@@ -9814,7 +10055,7 @@ impl Database {
             let title_for_insert = schema::title_from_slug(&candidate_slug);
             let result = crate::list_write::query(
                 "INSERT INTO conversations (id, product_conversation_id, slug, title, coordinator_head, parent_conversation_id, user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived, transcript_generation, model, effort, project_id, desired_base_branch, seed_parent_id, seed_label, continued_in_conv_id, llm_language, cm_kind, cm_task_id, cm_task_title, cm_next_taskmd_id_hint, runtime_role, work_scope_id, sub_agent_cwd_override, service_tier)
-                 VALUES (?1, ?23, ?2, ?3, CASE WHEN ?19 = 'coordinator' THEN 1 ELSE 0 END, NULL, ?18, ?4, ?5, ?6, ?6, ?6, 0, 1, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?19, ?20, ?21, ?22)",
+                 VALUES (?1, ?23, ?2, ?3, ?24, NULL, ?18, ?4, ?5, ?6, ?6, ?6, 0, 1, ?7, ?8, ?9, ?10, ?11, ?12, NULL, ?13, ?14, ?15, ?16, ?17, ?19, ?20, ?21, ?22)",
             )
             .bind(&new_id)
             .bind(&candidate_slug)
@@ -9845,6 +10086,7 @@ impl Database {
             .bind::<Option<&str>>(None)
             .bind(parent.service_tier.as_wire_name())
             .bind(parent.product_conversation_id.as_str())
+            .bind(is_ember)
             .execute(&mut **tx)
             .await;
 
@@ -10934,6 +11176,9 @@ impl Database {
     ) -> DbResult<()> {
         let now = phoenix_time::utc_now();
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        if named_coordinators::fence_named_coordinator_admission_tx(&mut tx, id).await? {
+            product_conversation_read::require_no_pending_named_opening_tx(&mut tx, id).await?;
+        }
         if let Some(request) = continuation_replan {
             let next_state = ConvState::AwaitingContinuation {
                 request: request.clone(),
@@ -15191,7 +15436,10 @@ impl Database {
     /// # Errors
     ///
     /// Returns a [`DbError`] if the underlying database operation fails.
-    pub async fn usage_by_conversation(&self) -> DbResult<Vec<UsageConversationModelRow>> {
+    pub async fn usage_by_conversation(
+        &self,
+        include_named: bool,
+    ) -> DbResult<Vec<UsageConversationModelRow>> {
         let rows = sqlx::query(
             "SELECT tu.root_conversation_id AS rid, tu.model AS model, tu.service_tier AS service_tier, \
              c.slug AS slug, c.title AS title, c.project_id AS project_id, \
@@ -15204,8 +15452,11 @@ impl Database {
              FROM turn_usage tu \
              LEFT JOIN conversations c ON c.id = tu.root_conversation_id \
              LEFT JOIN work_scope_environments e ON e.work_scope_id = c.work_scope_id \
+             WHERE ?1 OR NOT EXISTS (SELECT 1 FROM coordinator_identities identity \
+                 WHERE identity.product_conversation_id = c.product_conversation_id AND identity.name <> 'ember') \
              GROUP BY tu.root_conversation_id, tu.model, tu.service_tier",
         )
+        .bind(include_named)
         .fetch_all(&self.pool)
         .await?;
 
@@ -15865,6 +16116,8 @@ async fn insert_steering_entry_tx(
     ordinal: i64,
     entry: &phoenix_core::domain::sm_event::SteerEntry,
 ) -> DbResult<()> {
+    named_coordinators::require_unreserved_named_opening_id_tx(tx, &entry.message_id, None).await?;
+    named_coordinators::require_unqualified_steering_id_tx(tx, &entry.message_id).await?;
     let (skill_name, skill_body, skill_dir) = match &entry.skill_invocation {
         Some(s) => (
             Some(s.name.as_str()),
@@ -19607,7 +19860,7 @@ mod tests {
         let db = Database::open_migrated_for_test(path.to_str().unwrap())
             .await
             .unwrap();
-        let token = McpOAuthTokenRow {
+        let token = McpOAuthTokenWrite {
             loopback_registration_id: None,
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
@@ -19616,10 +19869,11 @@ mod tests {
             refresh_token: Some("rt-1".into()),
             expires_at: 1_900_000_000,
         };
-        db.upsert_mcp_oauth_token(&token).await.unwrap();
+        db.replace_mcp_oauth_token(&token).await.unwrap();
         db.record_mcp_oauth_removal("remote").await.unwrap();
         db.delete_mcp_oauth_token("remote").await.unwrap();
-        db.upsert_mcp_oauth_token(&token).await.unwrap();
+        let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
+        let row = McpOAuthTokenRow { grant_id, token };
         assert_eq!(
             db.pending_mcp_oauth_removals().await.unwrap(),
             vec!["remote"]
@@ -19634,10 +19888,7 @@ mod tests {
         sqlx::raw_sql("CREATE TRIGGER fail_removal BEFORE DELETE ON mcp_oauth_removals BEGIN SELECT RAISE(ABORT, 'retry'); END;")
             .execute(db.pool()).await.unwrap();
         assert!(db.complete_mcp_oauth_removal("remote").await.is_err());
-        assert_eq!(
-            db.get_mcp_oauth_token("remote").await.unwrap(),
-            Some(token.clone())
-        );
+        assert!(db.get_mcp_oauth_token("remote").await.unwrap().as_ref() == Some(&row));
         assert_eq!(
             db.pending_mcp_oauth_removals().await.unwrap(),
             vec!["remote"]
@@ -19647,7 +19898,7 @@ mod tests {
             .await
             .unwrap();
         db.cancel_mcp_oauth_removal("remote").await.unwrap();
-        assert_eq!(db.get_mcp_oauth_token("remote").await.unwrap(), Some(token));
+        assert!(db.get_mcp_oauth_token("remote").await.unwrap().as_ref() == Some(&row));
         assert!(db.pending_mcp_oauth_removals().await.unwrap().is_empty());
         db.record_mcp_oauth_removal("remote").await.unwrap();
         db.complete_mcp_oauth_removal("remote").await.unwrap();
@@ -19677,7 +19928,7 @@ mod tests {
             .retain_mcp_oauth_loopback_registration(&registration)
             .await
             .unwrap();
-        let token = McpOAuthTokenRow {
+        let token = McpOAuthTokenWrite {
             server_name: "remote".into(),
             resource_uri: "https://mcp.example/mcp".into(),
             scopes: "read".into(),
@@ -19686,7 +19937,7 @@ mod tests {
             expires_at: 1_900_000_000,
             loopback_registration_id: Some(original.id),
         };
-        db.upsert_mcp_oauth_token(&token).await.unwrap();
+        let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
 
         registration.client_id = "concurrent".into();
         let retained = db
@@ -19695,10 +19946,11 @@ mod tests {
             .unwrap();
         assert_eq!(retained, original);
         let persisted = db.get_mcp_oauth_token("remote").await.unwrap().unwrap();
-        assert_eq!(persisted, token);
+        assert_eq!(persisted.grant_id, grant_id);
+        assert!(persisted.token == token);
         assert_eq!(
             db.get_mcp_oauth_loopback_registration_by_id(
-                persisted.loopback_registration_id.unwrap()
+                persisted.token.loopback_registration_id.unwrap()
             )
             .await
             .unwrap(),
@@ -19715,12 +19967,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mcp_oauth_token_roundtrips_and_deletes() {
+    async fn mcp_oauth_grant_lineage_persists_only_for_same_grant_refresh() {
         let db = Database::open_in_memory().await.unwrap();
 
         assert!(db.get_mcp_oauth_token("linear").await.unwrap().is_none());
 
-        let token = McpOAuthTokenRow {
+        let token = McpOAuthTokenWrite {
             loopback_registration_id: None,
             server_name: "linear".to_string(),
             resource_uri: "https://mcp.linear.app/mcp".to_string(),
@@ -19729,29 +19981,172 @@ mod tests {
             refresh_token: Some("rt-1".to_string()),
             expires_at: 1_900_000_000,
         };
-        db.upsert_mcp_oauth_token(&token).await.unwrap();
-        assert_eq!(
-            db.get_mcp_oauth_token("linear").await.unwrap(),
-            Some(token.clone())
-        );
+        let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
+        let saved = db.get_mcp_oauth_token("linear").await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, grant_id);
+        assert!(saved.token == token);
 
-        // Upsert (e.g. a refresh persisting a rotated refresh token) replaces
-        // the row — OneTokenPerServer.
-        let rotated = McpOAuthTokenRow {
+        let rotated = McpOAuthTokenWrite {
             access_token: "at-2".to_string(),
             refresh_token: Some("rt-2".to_string()),
-            ..token
+            expires_at: token.expires_at + 100,
+            ..token.clone()
         };
-        db.upsert_mcp_oauth_token(&rotated).await.unwrap();
-        assert_eq!(
-            db.get_mcp_oauth_token("linear").await.unwrap(),
-            Some(rotated)
-        );
+        assert!(db
+            .refresh_mcp_oauth_token(grant_id, &rotated)
+            .await
+            .unwrap());
+        let saved = db.get_mcp_oauth_token("linear").await.unwrap().unwrap();
+        assert_eq!(saved.grant_id, grant_id);
+        assert!(saved.token == rotated);
+
+        let replacement_id = db.replace_mcp_oauth_token(&token).await.unwrap();
+        assert_ne!(replacement_id, grant_id);
+        assert!(!db
+            .refresh_mcp_oauth_token(grant_id, &rotated)
+            .await
+            .unwrap());
+        let replacement = db.get_mcp_oauth_token("linear").await.unwrap().unwrap();
+        assert_eq!(replacement.grant_id, replacement_id);
+        assert!(replacement.token == token);
 
         db.delete_mcp_oauth_token("linear").await.unwrap();
+        assert!(!db
+            .refresh_mcp_oauth_token(replacement_id, &rotated)
+            .await
+            .unwrap());
         assert!(db.get_mcp_oauth_token("linear").await.unwrap().is_none());
-        // Idempotent.
         db.delete_mcp_oauth_token("linear").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_projections_report_the_exact_slot_and_honor_removal_and_disable() {
+        let db = Database::open_in_memory().await.unwrap();
+        let token = McpOAuthTokenWrite {
+            server_name: "calendar".into(),
+            resource_uri: "https://mcp.example/mcp?tenant=demo".into(),
+            scopes: "calendar.read  events.read".into(),
+            access_token: "synthetic-access".into(),
+            refresh_token: Some("synthetic-refresh".into()),
+            expires_at: 1_900_000_000,
+            loopback_registration_id: None,
+        };
+        let grant_id = db.replace_mcp_oauth_token(&token).await.unwrap();
+        let metadata = McpBrokerGrantFields {
+            grant_id,
+            resource_uri: token.resource_uri,
+            scopes: vec!["calendar.read".into(), "events.read".into()],
+            expires_at: token.expires_at,
+        };
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(saved) if saved == metadata
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(saved)
+                if saved.metadata == metadata && saved.access_token == token.access_token
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("cal").await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("cal").await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+
+        db.disable_mcp_server("calendar").await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::Disabled
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Disabled
+        ));
+
+        db.record_mcp_oauth_removal("calendar").await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::RemovalPending
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::RemovalPending
+        ));
+        db.enable_mcp_server("calendar").await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::RemovalPending
+        ));
+
+        db.complete_mcp_oauth_removal("calendar").await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Missing
+        ));
+    }
+
+    #[tokio::test]
+    async fn mcp_broker_projections_do_not_read_unneeded_credential_columns() {
+        let db = Database::open_in_memory().await.unwrap();
+        let token = McpOAuthTokenWrite {
+            server_name: "calendar".into(),
+            resource_uri: "https://mcp.example/mcp".into(),
+            scopes: "calendar.read".into(),
+            access_token: "synthetic-access".into(),
+            refresh_token: Some("synthetic-refresh".into()),
+            expires_at: 1_900_000_000,
+            loopback_registration_id: None,
+        };
+        db.replace_mcp_oauth_token(&token).await.unwrap();
+        // Reading an excluded credential from a matching row fails the query.
+        sqlx::raw_sql(
+            "ALTER TABLE mcp_oauth_tokens RENAME TO stored_tokens;
+             CREATE VIEW mcp_oauth_tokens AS
+             SELECT server_name, grant_id, resource_uri, scopes, expires_at, access_token,
+                    json_extract('malformed ' || refresh_token, '$') AS refresh_token
+             FROM stored_tokens;",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(saved) if saved.access_token == token.access_token
+        ));
+        sqlx::raw_sql(
+            "DROP VIEW mcp_oauth_tokens;
+             CREATE VIEW mcp_oauth_tokens AS
+             SELECT server_name, grant_id, resource_uri, scopes, expires_at,
+                    json_extract('malformed ' || access_token, '$') AS access_token,
+                    json_extract('malformed ' || refresh_token, '$') AS refresh_token
+             FROM stored_tokens;",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant_metadata("calendar").await.unwrap(),
+            McpBrokerGrantState::Available(_)
+        ));
+        assert!(db.mcp_broker_grant("calendar").await.is_err());
+        db.disable_mcp_server("calendar").await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::Disabled
+        ));
+        db.enable_mcp_server("calendar").await.unwrap();
+        db.record_mcp_oauth_removal("calendar").await.unwrap();
+        assert!(matches!(
+            db.mcp_broker_grant("calendar").await.unwrap(),
+            McpBrokerGrantState::RemovalPending
+        ));
     }
 
     #[tokio::test]
@@ -19953,6 +20348,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn named_coordinator_history_retains_existing_local_and_peer_sql_visibility() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("sql-visibility.sqlite");
+        let db = Database::open_migrated_for_test(path.to_str().unwrap())
+            .await
+            .unwrap();
+        let product = db
+            .provision_named_coordinator("helper", "mock", LlmLanguage::default(), "mock")
+            .await
+            .unwrap();
+        let head = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let text = "Synthetic proposal evidence";
+        db.add_message(
+            "fixture-evidence",
+            &head,
+            &MessageContent::user(text),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        for audience in [
+            CoordinatorQueryAudience::Local,
+            CoordinatorQueryAudience::Peer,
+        ] {
+            let result = db
+                .coordinator_query_for(
+                    "SELECT content FROM messages WHERE message_id = 'fixture-evidence'",
+                    audience,
+                )
+                .await
+                .unwrap();
+            assert!(
+                matches!(result.rows.as_slice(), [row] if matches!(row.as_slice(),
+                [coordinator_query::CoordinatorCell::Text(content)] if content.contains(text)))
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn coordinator_query_denies_existing_credentials_before_returning_values() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("credential-query-policy.sqlite");
@@ -19975,8 +20415,6 @@ mod tests {
              VALUES ('share-id', 'credential-policy-conversation', 'share-secret', datetime('now'));
              INSERT INTO mcp_oauth_registrations (auth_server, client_id, client_secret, token_endpoint_auth_method)
              VALUES ('https://issuer.invalid', 'client-id', 'client-secret', 'client_secret_post');
-             INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, refresh_token, expires_at)
-             VALUES ('server', 'https://resource.invalid', 'read', 'access-secret', 'refresh-secret', 1);
              CREATE VIEW auth_session_view AS SELECT token AS aliased_token, created_at FROM auth_sessions;",
         )
         .execute(db.pool())
@@ -19990,6 +20428,18 @@ mod tests {
                 b"peer-secret",
             ),
         )
+        .await
+        .unwrap();
+
+        db.replace_mcp_oauth_token(&McpOAuthTokenWrite {
+            server_name: "server".into(),
+            resource_uri: "https://resource.invalid".into(),
+            scopes: "read".into(),
+            access_token: "access-secret".into(),
+            refresh_token: Some("refresh-secret".into()),
+            expires_at: 1,
+            loopback_registration_id: None,
+        })
         .await
         .unwrap();
 

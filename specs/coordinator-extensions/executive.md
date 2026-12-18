@@ -33,10 +33,11 @@ separate `external_skill` tool. ADR-377 records the decision.
 | **REQ-CEXT-006:** External Content Is Untrusted And Separate | ✅ Complete | Spoofed markup stays an ordinary result; `skill` tool definition identical with and without extensions. |
 | **REQ-CEXT-007:** Startup Snapshot And Isolated Pool | ✅ Complete | `reload_with_configs` never reads config files; OAuth definitions are dropped. |
 | **REQ-CEXT-008:** Absent Configuration Changes Nothing | ✅ Complete | Definitions and prompt hook identical without a policy; ordinary executors see no extension tools. |
+| **REQ-CEXT-009:** Explicit Tool Allowlist for Named Coordinators | Verified with a mock MCP server | Named lookup and chat exercise product-bound discovery and dispatch; Ember and ordinary work cannot call the mock tool. |
 
-**Progress:** 8 of 8 implemented; not deployed; no live service or credential used.
+The completed rows describe the Ember baseline, not named Coordinator verification.
 
-## Operator Configuration
+## Operator Configuration (Ember Baseline)
 
 Find the Coordinator's product conversation id (the `product_conversation_id`
 of the Coordinator conversation in the API). Create `coordinator-extensions.toml`
@@ -75,8 +76,9 @@ creating files owned by another user.
 ## Scope Boundaries
 
 No reload endpoint, no hot reload, no database storage, no OAuth flow for
-extension servers, no companion skill files, no second named Coordinator and no
-UI. Authority text, not this feature, decides whether Ember should act through a
+extension servers, no companion skill files and no extension UI. For the
+named workflow, see [Named Coordinators](../named-coordinators/executive.md).
+Authority text, not this feature, decides whether Ember should act through a
 state-changing external tool; no code gate enforces that.
 
 The trusted-owner set is root plus the Phoenix user. A process running as the
@@ -89,6 +91,4 @@ advertised. Parse diagnostics keep only the parser's message before its first
 quote or backtick and a line number. The runtime manager receives the extension
 snapshot at construction on the server path; the ordinary-only `drive_turn`
 runtime and test constructors default to an empty one and never serve a
-Coordinator. Extension servers connect shortly after startup; until then a
-recovered Coordinator lists no extension tools, as with a late-connecting MCP
-server, and gains them on a later request.
+Coordinator. With named Coordinators enabled, startup waits at most five seconds for MCP to connect before turn recovery; unfinished connections continue in the background. Without them, the existing Ember-only startup connects extensions in the background. A server that has not connected does not expose tools.

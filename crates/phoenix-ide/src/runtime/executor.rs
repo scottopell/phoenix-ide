@@ -4924,6 +4924,12 @@ where
             ));
         }
 
+        if self.steering_waits_for_named_opening().await? {
+            return Ok(AcknowledgedEventOutcome::SteeringWake(
+                SteeringWakeOutcome::NothingToDrain,
+            ));
+        }
+
         if matches!(self.state, ConvState::Idle) {
             self.process_event(Event::SteeringQueueChanged).await?;
         }
@@ -4989,6 +4995,14 @@ where
             && !matches!(event, Event::Shutdown)
         {
             return Err("runtime processing closed after fatal local authority loss".to_string());
+        }
+        if self.context.is_named_coordinator()
+            && matches!(
+                event,
+                Event::TaskApprovalDecided { .. } | Event::TaskResolved { .. }
+            )
+        {
+            return Err("Named Coordinators have no task or workspace authority".into());
         }
         if let Event::LlmResponse {
             content,
@@ -5279,8 +5293,7 @@ where
             }
             self.classify_active_direct_turn_terminal(&terminal_event, &result.new_state);
             if let Some(run_id) = accepted_sub_agent.as_deref().filter(|run_id| {
-                self.context.is_coordinator
-                    && self.selected_continued_run().as_deref() == Some(*run_id)
+                self.context.is_ember() && self.selected_continued_run().as_deref() == Some(*run_id)
             }) {
                 super::retire_inline_child_bash_controller(&self.bash_handles, run_id).await;
             }
@@ -6704,7 +6717,7 @@ where
             self.record_own_terminal(cause, admitted).await?;
             true
         } else if let Some(run_id) = self.pending_sub_agent_acceptance.clone() {
-            if self.context.is_coordinator {
+            if self.context.is_ember() {
                 super::retire_inline_child_bash_controller(&self.bash_handles, &run_id).await;
             }
             if self
@@ -6941,9 +6954,21 @@ where
         result
     }
 
+    async fn steering_waits_for_named_opening(&self) -> Result<bool, String> {
+        if !self.context.is_named_coordinator() {
+            return Ok(false);
+        }
+        self.storage
+            .has_pending_continuation_opening(&self.context.conversation_id)
+            .await
+    }
+
     async fn prepare_immediate_steering_drain(
         &mut self,
     ) -> Result<Option<(Event, Option<tokio::sync::OwnedMutexGuard<()>>)>, String> {
+        if self.steering_waits_for_named_opening().await? {
+            return Ok(None);
+        }
         if self
             .storage
             .load_active_direct_turn(&self.context.conversation_id)
@@ -8217,7 +8242,7 @@ where
             .iter()
             .map(|task| task.mode.unwrap_or_default())
             .collect();
-        let parent_allows_work = !context.is_coordinator
+        let parent_allows_work = !context.is_ember()
             && context.resource_authority == crate::work_scope::ResourceAuthority::Work;
 
         let mut work_count_in_batch = 0u32;
@@ -8282,7 +8307,7 @@ where
         for (task, &mode) in input.tasks.iter().zip(&resolved_tasks) {
             use phoenix_core::domain::sm_state::ConversationExecutionEnvironment;
             let cwd_override = nonblank(task.cwd.as_deref());
-            let environment = if context.is_coordinator {
+            let environment = if context.is_ember() {
                 if task.cwd.is_some() {
                     return Ok(Some(Event::ToolComplete {
                         tool_use_id: tool_use_id.clone(),
@@ -10710,7 +10735,7 @@ where
                 }));
             }
         }
-        if self.context.is_coordinator && self.tracking_observation_pending {
+        if self.context.is_ember() && self.tracking_observation_pending {
             let (reservation, sequences) = self
                 .broadcast_tx
                 .persisted_message_reservation_authority()
@@ -10860,8 +10885,14 @@ where
         let request_output_tokens = u32::try_from(self.context.output_budget).map_err(|_| {
             "Resolved output budget cannot be represented by provider APIs".to_string()
         })?;
+        let context_window = capacity::planning_context_window(
+            llm_client.as_ref(),
+            self.context.context_window,
+            self.context.output_budget,
+        );
+        let input_limit = context_window.saturating_sub(self.context.output_budget);
         let is_sub_agent = self.context.is_sub_agent;
-        let uses_work_scope_targets = self.context.is_coordinator
+        let uses_work_scope_targets = self.context.is_ember()
             || (is_sub_agent && self.context.execution_environment.working_dir().is_none());
         let request_tool_surface = tool_surface;
 
@@ -10891,9 +10922,7 @@ where
             .await?;
         let callable_tools = request_tool_surface.callable_tools(available_tools.clone());
         let discovery_mode = discovery_mode_for_tools(
-            llm_client
-                .tool_discovery_mode()
-                .map_err(|error| error.to_string())?,
+            self.requested_tool_discovery_mode(llm_client.as_ref())?,
             &callable_tools,
         );
         let mut callable_names = callable_tools
@@ -10969,11 +10998,7 @@ where
                 &responses_replay,
             ));
         let mut counting = CountingBudget::new();
-        let clearing_room = self
-            .context
-            .context_window
-            .saturating_sub(self.context.output_budget)
-            .saturating_sub(trusted_token_reserve);
+        let clearing_room = input_limit.saturating_sub(trusted_token_reserve);
         let reported_pressure = self.storage.get_last_turn_prompt_tokens(&conv_id).await.unwrap_or_else(|error| {
             tracing::warn!(%error, "failed to read last-turn usage; holding proactive clearing watermark");
             None
@@ -11009,16 +11034,14 @@ where
                 llm_client.as_ref(),
                 planning_request,
                 fixed_tokens.saturating_add(estimate_messages_tokens(&frozen_messages)),
-                self.context
-                    .context_window
-                    .saturating_sub(self.context.output_budget),
+                input_limit,
                 proposed_sweep,
             )
             .await;
         let exceeds_capacity = accounting
             .occupancy()
             .saturating_add(self.context.output_budget)
-            > self.context.context_window;
+            > context_window;
         let sweep_pressure = accounting
             .provider
             .map(|count| i64::try_from(count.tokens()).unwrap_or(i64::MAX))
@@ -11085,9 +11108,7 @@ where
                         llm_client.as_ref(),
                         planned_request.clone(),
                         fixed_tokens.saturating_add(estimate_messages_tokens(&frozen_messages)),
-                        self.context
-                            .context_window
-                            .saturating_sub(self.context.output_budget),
+                        input_limit,
                     )
                     .await
                     .with_superseded(previous_accounting);
@@ -11095,13 +11116,13 @@ where
             if accounting
                 .occupancy()
                 .saturating_add(self.context.output_budget)
-                > self.context.context_window
+                > context_window
             {
                 let mut plan = accounting.plan(
                     &telemetry,
                     llm_client.as_ref(),
                     RequestPlanKind::Ordinary,
-                    self.context.context_window,
+                    context_window,
                     initial_local,
                     if clearing_changed {
                         InputReductionAction::Clearing
@@ -11134,7 +11155,7 @@ where
             &telemetry,
             llm_client.as_ref(),
             RequestPlanKind::Ordinary,
-            self.context.context_window,
+            context_window,
             initial_local,
             if clearing_changed {
                 InputReductionAction::Clearing
@@ -11661,7 +11682,7 @@ where
                     self.llm_registry.clone(),
                     self.terminals.clone(),
                     self.tmux_registry.clone(),
-                    if context.is_coordinator {
+                    if context.is_ember() {
                         phoenix_core::work_scope::ResourceScopeKey::Coordinator
                     } else {
                         context.resource_scope.clone()
@@ -12120,7 +12141,7 @@ where
             let child_id = self.pending_sub_agent_acceptance.clone().ok_or_else(|| {
                 "standalone sub-agent summary has no exact parent acceptance owner".to_string()
             })?;
-            if self.context.is_coordinator {
+            if self.context.is_ember() {
                 super::retire_inline_child_bash_controller(&self.bash_handles, &child_id).await;
             }
             match self
@@ -12259,15 +12280,29 @@ where
         self.coordinator_playbook = None;
     }
 
+    fn requested_tool_discovery_mode(
+        &self,
+        client: &dyn LlmClient,
+    ) -> Result<phoenix_core::domain::tool_discovery::ToolDiscoveryMode, String> {
+        if self.context.is_named_coordinator() {
+            return Ok(phoenix_core::domain::tool_discovery::ToolDiscoveryMode::Eager);
+        }
+        client
+            .tool_discovery_mode()
+            .map_err(|error| error.to_string())
+    }
+
     async fn prepare_ordinary_overhead(
         &mut self,
         purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let (mut system, tools) = self.prepare_overhead_without_recall(purpose).await?;
-        if let Some((service, binding)) = &self.previous_transcripts {
-            if let Some(orientation) = service.previous_transcripts_orientation(binding).await {
-                system.push_str("\n\n");
-                system.push_str(&orientation);
+        if self.context.is_ordinary_parent() {
+            if let Some((service, binding)) = &self.previous_transcripts {
+                if let Some(orientation) = service.previous_transcripts_orientation(binding).await {
+                    system.push_str("\n\n");
+                    system.push_str(&orientation);
+                }
             }
         }
         Ok((system, tools))
@@ -12279,6 +12314,15 @@ where
         purpose: OrdinaryRequestPurpose,
     ) -> Result<(String, Vec<phoenix_llm::ToolDefinition>), String> {
         let tool_executor = self.tool_executor.clone();
+        if let phoenix_core::domain::sm_state::RuntimeProfile::NamedCoordinator { instructions } =
+            &self.context.profile
+        {
+            tool_executor.require_current_named_coordinator().await?;
+            let tools = tool_executor
+                .definitions_for_language(self.context.llm_language)
+                .await;
+            return Ok((super::build_named_coordinator_prompt(instructions), tools));
+        }
         let working_dir = self
             .context
             .execution_environment
@@ -12299,14 +12343,11 @@ where
                     .is_some();
         let llm_language = self.context.llm_language;
         let persona = self.context.persona.clone();
-        let is_coordinator = self.context.is_coordinator;
+        let is_coordinator = self.context.is_ember();
         let explore_bash = self.context.explore_bash;
 
         let mut available_tools = tool_executor.definitions_for_language(llm_language).await;
-        self_goal::add_definitions(
-            &mut available_tools,
-            !is_coordinator && !self.context.is_sub_agent,
-        );
+        self_goal::add_definitions(&mut available_tools, self.context.is_ordinary_parent());
         if let Some(tool) = available_tools
             .iter_mut()
             .find(|tool| tool.name == "spawn_agents")
@@ -12394,7 +12435,7 @@ where
                 }
             }
             crate::coordinator_home::append_context(&mut system_prompt, home);
-        } else if !is_sub_agent {
+        } else if self.context.is_ordinary_parent() {
             // REQ-AUTH-007: an owner the Coordinator watches works under the same saved grants.
             if let Some(authority) = self
                 .storage
@@ -12436,10 +12477,12 @@ where
             .await;
         self.ordinary_turn_context = predecessor_turn;
         let (mut system, tools) = result?;
-        if let Some((service, binding)) = &self.previous_transcripts {
-            let orientation = service.successor_transcripts_orientation(binding).await;
-            system.push_str("\n\n");
-            system.push_str(&orientation);
+        if self.context.is_ordinary_parent() {
+            if let Some((service, binding)) = &self.previous_transcripts {
+                let orientation = service.successor_transcripts_orientation(binding).await;
+                system.push_str("\n\n");
+                system.push_str(&orientation);
+            }
         }
         Ok((system, tools))
     }
@@ -12587,9 +12630,7 @@ where
         let (system, tool_availability) = fresh_discovery_overhead(
             system,
             tools,
-            client
-                .tool_discovery_mode()
-                .map_err(|error| error.to_string())?,
+            self.requested_tool_discovery_mode(client.as_ref())?,
         );
         let projection_request = LlmRequest {
             system: vec![SystemContent::cached(&system)],
@@ -12606,7 +12647,11 @@ where
         };
         let mut counting = CountingBudget::new();
         let capacity = SuccessorCapacity {
-            context_window: self.context.context_window,
+            context_window: capacity::planning_context_window(
+                client.as_ref(),
+                self.context.context_window,
+                self.context.output_budget,
+            ),
             ordinary_overhead_tokens: estimate_fixed_request_tokens(&system, &tool_availability)
                 .saturating_add(MESSAGE_OVERHEAD_TOKENS),
             output_tokens: self.context.output_budget,
@@ -12904,7 +12949,11 @@ where
             retry_attempt,
             attempt_capture: phoenix_llm::LlmAttemptCapture::new(),
         };
-        let context_window = self.context.context_window;
+        let context_window = capacity::planning_context_window(
+            llm_client.as_ref(),
+            self.context.context_window,
+            self.context.output_budget,
+        );
         let continuation_limits = llm_client.continuation_request_limits();
         let model_id = self.context.model_id.clone();
         let access_plan = self.context.access_plan.clone();
@@ -12985,9 +13034,7 @@ where
         let (ordinary_system, tool_availability) = fresh_discovery_overhead(
             ordinary_system,
             ordinary_tools,
-            llm_client
-                .tool_discovery_mode()
-                .map_err(|error| error.to_string())?,
+            self.requested_tool_discovery_mode(llm_client.as_ref())?,
         );
         let successor_request = LlmRequest {
             system: vec![SystemContent::cached(&ordinary_system)],
@@ -13075,12 +13122,15 @@ where
                 }));
             }
         };
-        let approved_task_pointer = self
-            .storage
-            .approved_task_for_continuation(&conv_id, &operation_id)
-            .await?
-            .map(|task| approved_task_handoff_pointer(&task));
-        let policy = CompactionPolicy::for_coordinator(self.context.is_coordinator);
+        let approved_task_pointer = if self.context.is_named_coordinator() {
+            None
+        } else {
+            self.storage
+                .approved_task_for_continuation(&conv_id, &operation_id)
+                .await?
+                .map(|task| approved_task_handoff_pointer(&task))
+        };
+        let policy = CompactionPolicy::for_profile(&self.context.profile);
         let mut continuation_prompt = policy.instruction(&rejected_tool_calls);
         continuation_prompt.push_str(&history.selection_notice(&conv_id));
         let input_limit = context_window
@@ -16096,7 +16146,11 @@ mod dispatch_context_budget_tests {
             16_384,
             Some("anthropic".into()),
         );
-        context.is_coordinator = coordinator;
+        context.profile = if coordinator {
+            phoenix_core::domain::sm_state::RuntimeProfile::Ember
+        } else {
+            phoenix_core::domain::sm_state::RuntimeProfile::Ordinary
+        };
         context.is_sub_agent = sub_agent;
         let (event_tx, event_rx) = mpsc::channel(8);
         ConversationRuntime::new(
@@ -17047,7 +17101,7 @@ mod dispatch_context_budget_tests {
             16_384,
             Some("anthropic".into()),
         );
-        context.is_coordinator = true;
+        context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
         let storage = Arc::new(InMemoryStorage::new());
         let llm = Arc::new(MockLlmClient::new("test-model"));
         let (event_tx, event_rx) = mpsc::channel(8);
@@ -18241,7 +18295,11 @@ mod authoritative_user_message_effect_tests {
                 DirectTurnMaterializationEligibility::StaleAuthority,
                 AuthoritativeUserMessageMaterialization::StaleAuthority,
             );
-            rt.context.is_coordinator = coordinator;
+            rt.context.profile = if coordinator {
+                phoenix_core::domain::sm_state::RuntimeProfile::Ember
+            } else {
+                phoenix_core::domain::sm_state::RuntimeProfile::Ordinary
+            };
             // Bounded-handoff retention under a small context: the declared
             // output budget must leave room for the fixed prompt plus the
             // accepted handoff. Reserving the fixture's wide 16_384 budget
@@ -18301,7 +18359,12 @@ mod authoritative_user_message_effect_tests {
             assert_continuation_content_locators(&request.messages, &conv, seed);
             assert_eq!(
                 request.system[0].text,
-                CompactionPolicy::for_coordinator(coordinator).system_prompt()
+                (if coordinator {
+                    CompactionPolicy::Coordinator
+                } else {
+                    CompactionPolicy::Work
+                })
+                .system_prompt()
             );
             if coordinator {
                 assert!(!request.system[0]
@@ -18326,7 +18389,7 @@ mod authoritative_user_message_effect_tests {
             AuthoritativeUserMessageMaterialization::StaleAuthority,
         );
         (rt.event_tx, rt.event_rx) = mpsc::channel(8);
-        rt.context.is_coordinator = true;
+        rt.context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
         rt.context.context_window = 1_000_000;
         rt.context.output_budget = 128_000;
         let conv = rt.context.conversation_id.clone();
@@ -30143,7 +30206,7 @@ mod steer_drain_detector_tests {
                 crate::state_machine::event::CancelCause::UserRequested,
             )
             .await;
-            rt.context.is_coordinator = true;
+            rt.context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
             storage
                 .update_state_and_record_sub_agent_terminal(
                     "silent",
@@ -30642,7 +30705,7 @@ mod steer_drain_detector_tests {
             mk_awaiting_sub_agents(),
             vec![],
         );
-        parent.context.is_coordinator = true;
+        parent.context.profile = phoenix_core::domain::sm_state::RuntimeProfile::Ember;
         assert!(parent
             .process_event(Event::SubAgentResult {
                 agent_id: "unrelated-child".into(),
@@ -33577,36 +33640,38 @@ mod work_subagent_cwd_guard_tests {
 
     #[tokio::test]
     async fn qualified_parent_model_admits_multiple_luna_work_children() {
-        let parent_model = "gpt-6.2-sol";
-        let worktree = TempDir::new().expect("worktree tempdir");
-        let (spawn_tx, spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(2);
-        let (cancel_tx, _cancel_rx) = mpsc::channel(1);
-        let mut rt = runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
-        rt.context.model_id = parent_model.to_string();
+        for parent_model in ["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"] {
+            let worktree = TempDir::new().expect("worktree tempdir");
+            let (spawn_tx, spawn_rx) = mpsc::channel::<SubAgentSpawnRequest>(2);
+            let (cancel_tx, _cancel_rx) = mpsc::channel(1);
+            let mut rt =
+                runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
+            rt.context.model_id = parent_model.to_string();
 
-        let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
-        let result = rt
-            .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
-                tasks: vec![
-                    luna_work_task("first partition"),
-                    luna_work_task("second partition"),
-                ],
-            }))
-            .await
-            .expect("qualified spawn validation");
-        let specs = responder.await.expect("spawn batch responder");
+            let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
+            let result = rt
+                .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
+                    tasks: vec![
+                        luna_work_task("first partition"),
+                        luna_work_task("second partition"),
+                    ],
+                }))
+                .await
+                .expect("qualified spawn validation");
+            let specs = responder.await.expect("spawn batch responder");
 
-        assert!(
-            matches!(
-                result,
-                Some(Event::SpawnAgentsComplete { ref spawned, .. }) if spawned.len() == 2
-            ),
-            "{parent_model}: {result:?}"
-        );
-        assert_eq!(specs.len(), 2);
-        for spec in &specs {
-            assert_eq!(spec.model_id, "gpt-6-luna");
-            assert_eq!(spec.mode, SubAgentMode::Work);
+            assert!(
+                matches!(
+                    result,
+                    Some(Event::SpawnAgentsComplete { ref spawned, .. }) if spawned.len() == 2
+                ),
+                "{parent_model}: {result:?}"
+            );
+            assert_eq!(specs.len(), 2);
+            for spec in &specs {
+                assert_eq!(spec.model_id, "gpt-6-luna");
+                assert_eq!(spec.mode, SubAgentMode::Work);
+            }
         }
     }
 
@@ -33641,8 +33706,10 @@ mod work_subagent_cwd_guard_tests {
             ..Default::default()
         }));
         let unqualified = BuiltinModelId::ALL.iter().filter(|model| {
-            !phoenix_core::subagent_qualification::PARALLEL_WORK_QUALIFIED_MODELS.contains(model)
-                && **model != BuiltinModelId::Mock
+            **model != BuiltinModelId::Mock
+                && !phoenix_core::subagent_qualification::supports_parallel_work_subagents(
+                    model.as_str(),
+                )
         });
         for parent_model in unqualified.map(|model| model.as_str()) {
             let worktree = TempDir::new().expect("worktree tempdir");
@@ -36298,6 +36365,87 @@ mod stale_tool_result_clearing_tests {
 
     fn clearable(names: &[&str]) -> HashSet<String> {
         names.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[tokio::test]
+    async fn ordinary_dispatch_keeps_input_ceiling_when_output_is_capped() {
+        struct AstraCountClient;
+
+        #[async_trait::async_trait]
+        impl LlmClient for AstraCountClient {
+            fn model_id(&self) -> &'static str {
+                "gpt-6.3-astra"
+            }
+
+            fn freeze_for_request(
+                self: Arc<Self>,
+            ) -> Result<Arc<dyn LlmClient>, phoenix_llm::LlmError> {
+                Ok(self)
+            }
+
+            fn max_input_tokens(&self) -> Option<usize> {
+                Some(922_000)
+            }
+
+            async fn count_input(
+                &self,
+                _request: &LlmRequest,
+            ) -> Result<Option<phoenix_llm::ProviderInputCount>, phoenix_llm::LlmError>
+            {
+                Ok(Some(phoenix_llm::ProviderInputCount::OpenAiCompleteInput {
+                    tokens: 950_000,
+                }))
+            }
+
+            async fn complete(
+                &self,
+                _request: &LlmRequest,
+            ) -> Result<phoenix_llm::LlmResponse, phoenix_llm::LlmError> {
+                panic!("planned capacity failure must precede provider generation")
+            }
+        }
+
+        let cwd = tempfile::TempDir::new().unwrap();
+        let storage = Arc::new(InMemoryStorage::new());
+        let conv = "astra-independent-input-limit";
+        add(&storage, conv, MessageContent::user("data".repeat(950_000))).await;
+        let (event_tx, event_rx) = mpsc::channel(8);
+        let mut runtime = ConversationRuntime::new(
+            ConvContext::new(
+                conv,
+                cwd.path().into(),
+                "gpt-6.3-astra",
+                1_050_000,
+                32_000,
+                None,
+            ),
+            ConvState::LlmRequesting { attempt: 1 },
+            storage.clone(),
+            Arc::new(AstraCountClient),
+            Arc::new(crate::runtime::testing::MockToolExecutor::new()),
+            Arc::new(BrowserSessionManager::default()),
+            Arc::new(crate::tools::BashHandleRegistry::new()),
+            Arc::new(crate::tools::TmuxRegistry::new()),
+            Arc::new(ModelRegistry::new_empty()),
+            crate::terminal::ActiveTerminals::new(),
+            event_rx,
+            event_tx,
+            SseBroadcaster::new(16, 0),
+        );
+        let outcome = runtime.execute_effect(Effect::RequestLlm).await.unwrap();
+        assert!(matches!(
+            outcome,
+            Some(Event::LlmError {
+                error_kind: crate::db::ErrorKind::PlannedContextPressure,
+                ..
+            })
+        ));
+        assert!(runtime.llm_task_handle.is_none());
+        let plans = storage.capacity_plans.lock().unwrap();
+        assert_eq!(plans[0].provider_input_tokens, Some(950_000));
+        assert_eq!(plans[0].output_reservation_tokens, 32_000);
+        assert_eq!(plans[0].outcome, RequestPlanOutcome::NeedsCompaction);
+        assert_eq!(runtime.context.context_window, 1_050_000);
     }
 
     #[tokio::test]

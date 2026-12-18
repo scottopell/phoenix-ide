@@ -1,0 +1,60 @@
+name: Apple Main
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Apple suite to validate
+        type: choice
+        required: true
+        options: [macos-app, native-launchd, bash-launch, helper, ios]
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      suites: ${{ steps.select.outputs.suites }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ github.sha }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Select suites from the immutable push or explicit dispatch
+        id: select
+        env:
+          BEFORE: ${{ github.event.before }}
+          SUITE: ${{ inputs.suite }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
+            python3 scripts/apple_ci_main.py select-suite "$SUITE" >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/apple_ci_main.py select "$BEFORE" "$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          fi
+
+  validate:
+    name: ${{ matrix.suite }}
+    needs: plan
+    if: needs.plan.outputs.suites != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: ${{ fromJSON(needs.plan.outputs.suites) }}
+    concurrency:
+      group: apple-main-${{ matrix.suite }}
+      cancel-in-progress: false
+    # Permission ceiling for the called workflow; only its source job can dispatch.
+    permissions:
+      actions: write
+      contents: read
+      issues: write
+    uses: ./.github/workflows/apple-main-suite.yml
+    with:
+      suite: ${{ matrix.suite }}

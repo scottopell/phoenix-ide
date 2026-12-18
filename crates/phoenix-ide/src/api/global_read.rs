@@ -1126,7 +1126,7 @@ impl GlobalReadService {
         }
         let hits = self
             .message_retriever
-            .retrieve(self.search_request(query).await?)
+            .retrieve(Self::search_request(query))
             .await
             .map_err(|e| format!("search failed: {e}"))?;
         Ok(hits)
@@ -1145,34 +1145,12 @@ impl GlobalReadService {
         }
     }
 
-    pub(crate) async fn search_request(&self, query: &str) -> Result<RetrievalRequest, String> {
-        let coordinator_chain = self.coordinator_chain_ids().await?;
-        Ok(RetrievalRequest::natural_language(
+    pub(crate) fn search_request(query: &str) -> RetrievalRequest {
+        RetrievalRequest::natural_language(
             query,
-            RetrievalScope::GlobalExcluding(coordinator_chain),
+            RetrievalScope::GlobalExcludingCoordinators,
             SEARCH_TOP_K,
-        ))
-    }
-
-    async fn coordinator_chain_ids(&self) -> Result<Vec<String>, String> {
-        let Some(coordinator_id) = self
-            .db
-            .coordinator_conversation_id()
-            .await
-            .map_err(|e| format!("failed to resolve Coordinator: {e}"))?
-        else {
-            return Ok(Vec::new());
-        };
-        let root_id = self
-            .db
-            .chain_root_of(&coordinator_id)
-            .await
-            .map_err(|e| format!("failed to resolve Coordinator chain: {e}"))?
-            .unwrap_or(coordinator_id);
-        self.db
-            .chain_members_forward(&root_id)
-            .await
-            .map_err(|e| format!("failed to read Coordinator chain: {e}"))
+        )
     }
 
     pub(crate) async fn read_event_evidence(
@@ -1240,6 +1218,7 @@ impl GlobalReadService {
         ))
     }
 
+    #[cfg(test)]
     pub(crate) async fn read_conversation(
         &self,
         conversation: &str,
@@ -1250,10 +1229,36 @@ impl GlobalReadService {
             .map(LocalReadPage::into_tool_text)
     }
 
+    #[cfg(test)]
     async fn read_conversation_page(
         &self,
         conversation: &str,
         cursor: usize,
+    ) -> Result<LocalReadPage, String> {
+        self.read_conversation_for_audience(conversation, cursor, LocalEvidenceAudience::Fixture)
+            .await
+    }
+
+    pub(crate) async fn read_conversation_for_tool(
+        &self,
+        caller_transcript: &str,
+        conversation: &str,
+        cursor: usize,
+    ) -> Result<String, String> {
+        self.read_conversation_for_audience(
+            conversation,
+            cursor,
+            LocalEvidenceAudience::Tool(caller_transcript),
+        )
+        .await
+        .map(LocalReadPage::into_tool_text)
+    }
+
+    async fn read_conversation_for_audience(
+        &self,
+        conversation: &str,
+        cursor: usize,
+        audience: LocalEvidenceAudience<'_>,
     ) -> Result<LocalReadPage, String> {
         if cursor > MAX_CONVERSATION_READ_CURSOR {
             return Err(format!(
@@ -1275,6 +1280,21 @@ impl GlobalReadService {
             .get_conversation(transcript_id.as_str())
             .await
             .map_err(|e| format!("transcript not found: {e}"))?;
+        if named_coordinator_transcript(&self.db, &conv)
+            .await
+            .map_err(|error| error.to_string())?
+        {
+            match audience {
+                LocalEvidenceAudience::Tool(caller) => {
+                    self.db
+                        .require_current_coordinator_transcript(caller)
+                        .await
+                        .map_err(|error| error.to_string())?;
+                }
+                #[cfg(test)]
+                LocalEvidenceAudience::Fixture => {}
+            }
+        }
         if let Some(message_id) = message_id {
             read_conversation_around_message(&self.db, &conv, message_id, cursor)
                 .await
@@ -1335,6 +1355,12 @@ impl GlobalReadService {
             .get_conversation(transcript_id.as_str())
             .await
             .map_err(|error| BoundedReadError::Read(format!("transcript not found: {error}")))?;
+        if named_coordinator_transcript(&self.db, &conversation)
+            .await
+            .map_err(|error| BoundedReadError::Read(error.to_string()))?
+        {
+            return Err(BoundedReadError::Read("transcript not found".into()));
+        }
         render_bounded_message_page(
             self,
             conversation,
@@ -1395,7 +1421,15 @@ impl GlobalReadService {
         &self,
         reference: &str,
     ) -> Result<ResolveGlobalReferenceResponse, AppError> {
-        resolve_reference_impl(self, reference).await
+        resolve_reference_impl(self, reference, None).await
+    }
+
+    pub(crate) async fn resolve_reference_for_tool(
+        &self,
+        reference: &str,
+        caller_transcript: &str,
+    ) -> Result<ResolveGlobalReferenceResponse, AppError> {
+        resolve_reference_impl(self, reference, Some(caller_transcript)).await
     }
 
     pub(crate) async fn resolve_reference_bounded(
@@ -1406,17 +1440,20 @@ impl GlobalReadService {
         let reference = raw.trim();
         if let Some(rest) = reference.strip_prefix("@transcript:") {
             let (id, fragment) = split_fragment(rest);
+            let conversation = self
+                .db
+                .get_conversation(id)
+                .await
+                .map_err(map_db_not_found)?;
+            if named_coordinator_transcript(&self.db, &conversation).await? {
+                return Err(AppError::NotFound(id.into()));
+            }
             if let Some(fragment) = fragment {
                 let message_id = message_id_fragment(fragment).ok_or_else(|| {
                     AppError::BadRequest(
                         "transcript fragment must be #message-<message_id>".to_string(),
                     )
                 })?;
-                let conversation = self
-                    .db
-                    .get_conversation(id)
-                    .await
-                    .map_err(map_db_not_found)?;
                 return resolve_bounded_message(self, conversation, message_id, content_limit)
                     .await;
             }
@@ -1429,11 +1466,21 @@ pub async fn resolve_reference(
     State(state): State<AppState>,
     Json(req): Json<ResolveGlobalReferenceRequest>,
 ) -> Result<Json<ResolveGlobalReferenceResponse>, AppError> {
-    Ok(Json(
-        GlobalReadService::from_state(&state)
-            .resolve_reference(&req.reference)
-            .await?,
-    ))
+    let service = GlobalReadService::from_state(&state);
+    if state.password.is_none() {
+        if let Some(exact) = req.reference.trim().strip_prefix("@transcript:") {
+            let (id, _) = split_fragment(exact);
+            let conversation = state
+                .db
+                .get_conversation(id)
+                .await
+                .map_err(map_db_not_found)?;
+            if named_coordinator_transcript(&service.db, &conversation).await? {
+                super::product_conversations::require_configured_coordinator_auth(&state)?;
+            }
+        }
+    }
+    Ok(Json(service.resolve_reference(&req.reference).await?))
 }
 
 async fn resolve_conversation_read_target(
@@ -1568,20 +1615,31 @@ async fn read_conversation_page(
     cursor: usize,
     evidence_label: &str,
 ) -> Result<LocalReadPage, DbError> {
-    let header = local_conversation_header(db, conv, evidence_label).await?;
-    render_message_page(db, conv, cursor, header).await
+    let link = exact_evidence_link(db, conv).await?;
+    let header = local_conversation_header(db, conv, evidence_label, link).await?;
+    render_message_page(db, conv, cursor, header, link).await
 }
 
 async fn local_conversation_header(
     db: &crate::db::Database,
     conv: &Conversation,
     evidence_label: &str,
+    link: ConversationEvidenceLink,
 ) -> Result<String, DbError> {
     let stable = ordinary_product_citation(db, conv).await?;
-    let stable_header = stable.as_ref().map_or_else(String::new, |(id, slug, _)| {
-        let route = crate::api::product_conversations::product_route(slug.as_deref(), id);
-        format!("Conversation @conv:{id}\nconversation link: {route}\n")
-    });
+    let stable_header = stable.as_ref().map_or_else(
+        || {
+            if matches!(link, ConversationEvidenceLink::Named) {
+                format!("Coordinator history: {}\n", link.conversation(conv))
+            } else {
+                String::new()
+            }
+        },
+        |(id, slug, _)| {
+            let route = crate::api::product_conversations::product_route(slug.as_deref(), id);
+            format!("Conversation @conv:{id}\nconversation link: {route}\n")
+        },
+    );
     let title = stable.as_ref().map_or_else(
         || {
             conv.title
@@ -1607,7 +1665,8 @@ async fn read_conversation_around_message(
         .get_message_by_id_in_conversation(&conv.id, message_id)
         .await?;
     let mut header = format!("target_message: {message_id}\n");
-    header.push_str(&local_conversation_header(db, conv, "exact evidence").await?);
+    let citation = exact_evidence_link(db, conv).await?;
+    header.push_str(&local_conversation_header(db, conv, "exact evidence", citation).await?);
     let mut window = LocalReadWindow::new(cursor);
     let mut sender_kinds = std::collections::HashMap::new();
     if cursor == MAX_CONVERSATION_READ_CURSOR {
@@ -1615,7 +1674,8 @@ async fn read_conversation_around_message(
     }
     if !message_is_hidden(&target) {
         let line =
-            render_global_message_line_with_cache(db, conv, &target, &mut sender_kinds).await?;
+            render_global_message_line_with_cache(db, conv, &target, citation, &mut sender_kinds)
+                .await?;
         if !window.push(&line) {
             return Ok(window.finish(header));
         }
@@ -1640,8 +1700,14 @@ async fn read_conversation_around_message(
     before.retain(|message| !message_is_hidden(message));
     if !before.is_empty() && window.push("Nearby messages in transcript order:\n") {
         for message in &before {
-            let line =
-                render_global_message_line_with_cache(db, conv, message, &mut sender_kinds).await?;
+            let line = render_global_message_line_with_cache(
+                db,
+                conv,
+                message,
+                citation,
+                &mut sender_kinds,
+            )
+            .await?;
             if !window.push(&line) {
                 break;
             }
@@ -1661,6 +1727,7 @@ async fn render_message_page(
     conv: &Conversation,
     cursor: usize,
     header: String,
+    citation: ConversationEvidenceLink,
 ) -> Result<LocalReadPage, DbError> {
     let mut window = LocalReadWindow::new(cursor);
     if cursor == MAX_CONVERSATION_READ_CURSOR {
@@ -1680,8 +1747,14 @@ async fn render_message_page(
             if message_is_hidden(&message) {
                 continue;
             }
-            let line = render_global_message_line_with_cache(db, conv, &message, &mut sender_kinds)
-                .await?;
+            let line = render_global_message_line_with_cache(
+                db,
+                conv,
+                &message,
+                citation,
+                &mut sender_kinds,
+            )
+            .await?;
             if !window.push(&line) {
                 break 'batches;
             }
@@ -2063,21 +2136,29 @@ async fn render_global_message_line(
     conv: &Conversation,
     message: &crate::db::Message,
 ) -> Result<String, DbError> {
-    render_global_message_line_with_cache(db, conv, message, &mut std::collections::HashMap::new())
-        .await
+    let link = exact_evidence_link(db, conv).await?;
+    render_global_message_line_with_cache(
+        db,
+        conv,
+        message,
+        link,
+        &mut std::collections::HashMap::new(),
+    )
+    .await
 }
 
 async fn render_global_message_line_with_cache(
     db: &crate::db::Database,
     conv: &Conversation,
     message: &crate::db::Message,
+    link: ConversationEvidenceLink,
     sender_kinds: &mut std::collections::HashMap<
         phoenix_core::domain::product_conversation::ProductConversationId,
         Option<phoenix_core::domain::product_conversation::ProductConversationKind>,
     >,
 ) -> Result<String, DbError> {
     let role = attributed_role(message.message_type, &message.origin);
-    let href = conversation_message_href(conv, Some((&message.message_id, message.message_type)));
+    let href = link.message(conv, message);
     let sender = attributed_sender_with_cache(db, &message.origin, sender_kinds).await?;
     Ok(format!(
         "[{}{} · {} · {}]({}) @transcript:{}#message-{}\n{}\n\n",
@@ -2377,30 +2458,39 @@ fn parse_transcript_pins(query: &str) -> Result<Vec<String>, AppError> {
     Ok(pins)
 }
 
+async fn named_coordinator_transcript(
+    db: &crate::db::Database,
+    conv: &Conversation,
+) -> Result<bool, DbError> {
+    if conv.runtime_role != phoenix_core::work_scope::RuntimeRole::Coordinator {
+        return Ok(false);
+    }
+    Ok(matches!(
+        db.coordinator_identity(&conv.product_conversation_id)
+            .await?,
+        phoenix_db::named_coordinators::CoordinatorIdentity::Named { .. }
+    ))
+}
+
 async fn exact_global_domain(
     service: &GlobalReadService,
     conv: &Conversation,
     global: bool,
-) -> Result<bool, AppError> {
-    let coordinator = service
-        .db
-        .product_conversation_kind(&conv.product_conversation_id)
-        .await
-        .map_err(map_db_not_found)?
-        == Some(phoenix_core::domain::product_conversation::ProductConversationKind::Coordinator);
-    if global
-        && (!coordinator
-            || conv.parent_conversation_id.is_some()
-            || conv.runtime_role != phoenix_core::work_scope::RuntimeRole::User)
+) -> Result<ConversationEvidenceLink, AppError> {
+    if conv.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator
+        && conv.parent_conversation_id.is_none()
     {
+        if named_coordinator_transcript(&service.db, conv).await? {
+            return Err(AppError::NotFound(conv.id.clone()));
+        }
+        return Ok(ConversationEvidenceLink::EmberGlobal);
+    }
+    if global {
         return Err(AppError::BadRequest(
-            "Global route requires a Coordinator conversation".into(),
+            "Global route requires an Ember conversation".into(),
         ));
     }
-    let global = coordinator
-        && conv.parent_conversation_id.is_none()
-        && conv.runtime_role == phoenix_core::work_scope::RuntimeRole::User;
-    Ok(global)
+    Ok(ConversationEvidenceLink::Legacy)
 }
 
 async fn resolve_anchored_product_member(
@@ -2488,7 +2578,7 @@ async fn resolve_web_reference(
                     "transcript is not an ordinary conversation member".into(),
                 ));
             }
-            let global = exact_global_domain(service, &conv, global).await?;
+            let link = exact_global_domain(service, &conv, global).await?;
             if let Some(pin) = pins.first() {
                 if conv.id != *pin {
                     return Err(AppError::BadRequest(
@@ -2509,12 +2599,12 @@ async fn resolve_web_reference(
                 }
             }
             if let Some(message_id) = fragment.and_then(message_id_fragment) {
-                return resolve_message(service, conv, &decode_route_value(message_id)?, global)
+                return resolve_message(service, conv, &decode_route_value(message_id)?, link)
                     .await
                     .map(WebReferenceResolution::Exact);
             }
             return Ok(WebReferenceResolution::Exact(
-                resolve_conversation(service, conv, global).await,
+                resolve_conversation(service, conv, link).await,
             ));
         }
     }
@@ -2527,6 +2617,7 @@ async fn resolve_web_reference(
 async fn resolve_reference_impl(
     service: &GlobalReadService,
     raw: &str,
+    tool_caller: Option<&str>,
 ) -> Result<ResolveGlobalReferenceResponse, AppError> {
     let reference = raw.trim();
     let canonical_product = match resolve_web_reference(service, reference).await? {
@@ -2603,10 +2694,17 @@ async fn resolve_reference_impl(
             .get_conversation(id)
             .await
             .map_err(map_db_not_found)?;
-        if let Some(message_id) = message_id {
-            return resolve_message(service, conv, message_id, false).await;
+        let link = exact_evidence_link(&service.db, &conv).await?;
+        if let (ConversationEvidenceLink::Named, Some(caller)) = (link, tool_caller) {
+            service
+                .db
+                .require_current_coordinator_transcript(caller)
+                .await?;
         }
-        return Ok(resolve_conversation(service, conv, false).await);
+        if let Some(message_id) = message_id {
+            return resolve_message(service, conv, message_id, link).await;
+        }
+        return Ok(resolve_conversation(service, conv, link).await);
     }
     if let Some(rest) = reference.strip_prefix("@work:") {
         let (id, _) = split_fragment(rest);
@@ -2659,12 +2757,7 @@ async fn resolve_global_message_target(
     if conversation.parent_conversation_id.is_some() {
         return Err(GlobalMessageTargetError::SubAgentRejected);
     }
-    if service
-        .coordinator_chain_ids()
-        .await
-        .map_err(GlobalMessageTargetError::ResolutionFailed)?
-        .contains(&conversation.id)
-    {
+    if conversation.runtime_role == phoenix_core::work_scope::RuntimeRole::Coordinator {
         return Err(GlobalMessageTargetError::CoordinatorChainRejected);
     }
     Ok(GlobalMessageTarget::ExactTranscript {
@@ -2713,16 +2806,59 @@ async fn load_conversation_by_slug_or_id(
     }
 }
 
+enum LocalEvidenceAudience<'a> {
+    Tool(&'a str),
+    #[cfg(test)]
+    Fixture,
+}
+
+#[derive(Clone, Copy)]
+enum ConversationEvidenceLink {
+    Legacy,
+    EmberGlobal,
+    Named,
+}
+
+impl ConversationEvidenceLink {
+    fn conversation(self, conv: &Conversation) -> String {
+        match self {
+            Self::Legacy => conversation_href(conv),
+            Self::EmberGlobal => format!("/global/{}", conv.id),
+            Self::Named => {
+                super::product_conversations::named_history_url(&conv.product_conversation_id)
+            }
+        }
+    }
+
+    fn message(self, conv: &Conversation, message: &crate::db::Message) -> String {
+        match self {
+            Self::Legacy => conversation_message_href(conv, Some((&message.message_id, message.message_type))),
+            Self::EmberGlobal => format!("/global/{}#message-{}", conv.id, message.message_id),
+            Self::Named => format!(
+                "/api/conversations/{}/messages/range?start_message_sequence={seq}&end_message_sequence={seq}",
+                super::product_conversations::percent_encode_route_segment(&conv.id),
+                seq = message.sequence_id,
+            ),
+        }
+    }
+}
+
+async fn exact_evidence_link(
+    db: &crate::db::Database,
+    conv: &Conversation,
+) -> Result<ConversationEvidenceLink, DbError> {
+    if named_coordinator_transcript(db, conv).await? {
+        return Ok(ConversationEvidenceLink::Named);
+    }
+    Ok(ConversationEvidenceLink::Legacy)
+}
+
 async fn resolve_conversation(
     service: &GlobalReadService,
     conv: Conversation,
-    global_href: bool,
+    link: ConversationEvidenceLink,
 ) -> ResolveGlobalReferenceResponse {
-    let href = Some(if global_href {
-        format!("/global/{}", conv.id)
-    } else {
-        conversation_href(&conv)
-    });
+    let href = Some(link.conversation(&conv));
     let title = conv.title.clone().or(conv.slug.clone());
     ResolveGlobalReferenceResponse {
         kind: ResolvedReferenceKind::Conversation,
@@ -2743,7 +2879,7 @@ async fn resolve_message(
     service: &GlobalReadService,
     conv: Conversation,
     message_id: &str,
-    global_href: bool,
+    link: ConversationEvidenceLink,
 ) -> Result<ResolveGlobalReferenceResponse, AppError> {
     let message = service
         .db
@@ -2766,11 +2902,7 @@ async fn resolve_message(
             "message reference target not found".to_string(),
         ));
     }
-    let href = Some(if global_href {
-        format!("/global/{}#message-{}", conv.id, message.message_id)
-    } else {
-        conversation_message_href(&conv, Some((&message.message_id, message.message_type)))
-    });
+    let href = Some(link.message(&conv, &message));
     let title = conv.title.clone().or(conv.slug.clone());
     let sender = attributed_sender_with_stable(&service.db, &message.origin)
         .await
@@ -2851,6 +2983,9 @@ async fn resolve_chain(
         .get_conversation(root_id)
         .await
         .map_err(map_db_not_found)?;
+    if named_coordinator_transcript(&service.db, &root).await? {
+        return Err(AppError::NotFound(root.id));
+    }
     let members = service
         .db
         .chain_members_forward(root_id)
@@ -2911,6 +3046,9 @@ async fn resolve_work(
         .get_conversation(id)
         .await
         .map_err(map_db_not_found)?;
+    if named_coordinator_transcript(&service.db, &root).await? {
+        return Err(AppError::NotFound(root.id));
+    }
     let chain_root = service
         .db
         .chain_root_of(id)
@@ -2992,6 +3130,9 @@ fn map_db_not_found(e: DbError) -> AppError {
         | DbError::CloseFoundationConflict(_)
         | DbError::ProductConversationUnavailable(_)
         | DbError::SteeringQueueFull
+        | DbError::NamedCoordinatorStaleHead
+        | DbError::NamedCoordinatorOpeningPending
+        | DbError::NamedCoordinatorInputRejected
         | DbError::ProductCreationClaimLost
         | DbError::ProductCreationRequestConflict
         | DbError::CloseFoundationPrecondition(_)
@@ -3849,7 +3990,7 @@ mod tests {
         let service = GlobalReadService::new(db.clone(), Arc::new(db.fts_retriever()));
 
         for reference in ["@conv:   ", "/product-conversations/   ", "bare-id"] {
-            let error = resolve_reference_impl(&service, reference)
+            let error = resolve_reference_impl(&service, reference, None)
                 .await
                 .unwrap_err();
             assert!(
@@ -4078,6 +4219,97 @@ mod tests {
             coordinator.id
         )));
         assert!(!rendered.contains(&format!("@conv:{}", coordinator.product_conversation_id)));
+    }
+
+    #[tokio::test]
+    async fn named_coordinator_successor_created_after_search_is_planned_does_not_leak() {
+        use crate::db::{
+            ContinueOutcome, ConvState, MessageContent, NewContinuationDispatchIntent,
+            RetrievalRequest, RetrievalScope,
+        };
+        let db = crate::db::Database::open_in_memory().await.unwrap();
+        let product = db
+            .provision_named_coordinator(
+                "helper",
+                "mock",
+                crate::llm_language::LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let root = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        let request = GlobalReadService::search_request("fixtureword");
+        db.update_conversation_state(
+            &root,
+            &ConvState::ContextExhausted {
+                summary: "Carry context".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let (ContinueOutcome::Created(next), _) = db
+            .continue_conversation_with_intent(
+                &root,
+                NewContinuationDispatchIntent::generated_predecessor_context(
+                    phoenix_workflow::ClientTurnKey::new(uuid::Uuid::new_v4().to_string()).unwrap(),
+                    "Carry context".into(),
+                ),
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("expected successor");
+        };
+        db.add_message(
+            "named-search-hit",
+            &next.id,
+            &MessageContent::user("fixtureword"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let ordinary = db
+            .create_conversation(
+                "ordinary-recall",
+                "ordinary-recall",
+                "/tmp",
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        db.add_message(
+            "ordinary-search-hit",
+            &ordinary.id,
+            &MessageContent::user("fixtureword"),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let retriever = db.fts_retriever();
+        assert_eq!(
+            retriever
+                .retrieve(RetrievalRequest::natural_language(
+                    "fixtureword",
+                    RetrievalScope::Global,
+                    10
+                ))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let filtered = retriever.retrieve(request).await.unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].conversation_id, ordinary.id);
     }
 
     #[tokio::test]

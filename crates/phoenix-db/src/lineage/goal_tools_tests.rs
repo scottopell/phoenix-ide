@@ -17,11 +17,7 @@ async fn seed_legacy_goal(db: &Database) -> String {
     owner
 }
 
-async fn seed_real_145_receipt(db: &Database, owner: &str) -> String {
-    let coordinator = db
-        .get_or_create_coordinator(None, LlmLanguage::default())
-        .await
-        .unwrap();
+async fn seed_real_145_receipt(db: &Database, owner: &str, coordinator: &crate::Conversation) -> String {
     sqlx::query("INSERT INTO workflows(workflow_id,profile_kind,profile_version,runtime_acceptance_enabled,external_acceptance_enabled,version,generation,status,snapshot_codec_family,snapshot_codec_version,snapshot_payload,created_at,updated_at) VALUES (1,'direct_turn',1,0,1,1,0,'Active','direct_turn.snapshot',1,X'01',1,1)")
         .execute(db.pool()).await.unwrap();
     sqlx::query("INSERT INTO durable_turns(turn_id,workflow_id,conversation_id,client_turn_key,prepared_fingerprint,prepared_payload,disposition,generation,owns_conversation,origin_kind,canonical_message_id,materialized) VALUES (1,1,?,'migration-turn','migration-fingerprint',X'01','Runtime',0,1,'user_api',NULL,0)")
@@ -158,7 +154,8 @@ async fn assert_canonical_goal_tools_prefix_upgrades_reopens_and_remains_idempot
         .unwrap();
     let owner = seed_legacy_goal(&db).await;
     let source = if through >= 145 {
-        Some(seed_real_145_receipt(&db, &owner).await)
+        let ember = crate::migrations::tests::seed_legacy_ember(&db).await;
+        Some(seed_real_145_receipt(&db, &owner, &ember).await)
     } else {
         None
     };
@@ -310,7 +307,8 @@ async fn fresh_goal_tools_database_applies_complete_registry() {
         0
     );
     let owner = seed_legacy_goal(&db).await;
-    seed_real_145_receipt(&db, &owner).await;
+    let ember = db.get_or_create_coordinator(None, LlmLanguage::default()).await.unwrap();
+    seed_real_145_receipt(&db, &owner, &ember).await;
     assert_goal_rows(&db, &owner, true).await;
 }
 
@@ -352,7 +350,8 @@ async fn real_145_provenance_and_tools_retention_survive_upgrade_delete_and_reop
             .unwrap(),
         1
     );
-    seed_real_145_receipt(&db, &owner).await;
+    let ember = crate::migrations::tests::seed_legacy_ember(&db).await;
+    seed_real_145_receipt(&db, &owner, &ember).await;
     crate::migrations::run_pending_migrations(db.pool())
         .await
         .unwrap();

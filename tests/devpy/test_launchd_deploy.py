@@ -866,8 +866,6 @@ class PreparationTests(unittest.TestCase):
                 Path, "read_text", reject_status_read
             ), contextlib.redirect_stdout(output):
                 self.dev._print_launchd_deploy_status()
-                with self.assertRaises(self.dev.ConcurrentLaunchdOperation):
-                    self.dev._claim_launchd_restart("next-restart")
 
             rendered = output.getvalue()
             self.assertIn("Active deploy: actual-owner", rendered)
@@ -884,9 +882,8 @@ class PreparationTests(unittest.TestCase):
         active.symlink_to(active.parent / "missing")
         original = {"transaction_id": "other", "state": "committed"}
         self.dev.LAUNCHD_DEPLOY_STATUS_PATH.write_text(json.dumps(original))
-        for action in (self.dev._claim_launchd_deploy, self.dev._claim_launchd_restart):
-            with self.assertRaises(self.dev.ConcurrentLaunchdOperation):
-                action("new")
+        with self.assertRaises(self.dev.ConcurrentLaunchdOperation):
+            self.dev._claim_launchd_deploy("new")
         self.assertEqual(original, json.loads(self.dev.LAUNCHD_DEPLOY_STATUS_PATH.read_text()))
         with mock.patch.object(self.dev, "detect_prod_env", return_value="launchd"), mock.patch.object(self.dev, "launchd_prod_stop") as stop:
             self.dev.cmd_prod_stop()
@@ -1183,14 +1180,16 @@ class PreparationTests(unittest.TestCase):
         unit = self.dev.generate_systemd_service(self.dev.SystemdConfig(user="phoenix", db_path="/db", install_dir="/opt/phoenix", port=8031), "1.0.0")
         self.assertIn("\nTimeoutStopSec=45\n", unit)
         systemd = load(ROOT / "scripts/systemd_deploy_helper.py", "systemd_helper_stop_window_test")
-        restart = load(ROOT / "scripts/launchd_restart_helper.py", "launchd_restart_stop_window_test")
+        native = (ROOT / "crates/phoenix-launchd/src/prepare.rs").read_text()
+        native_wait = lambda name: float(re.search(rf"pub const {name}: u64 = (\d+);", native).group(1))
         defaults = lambda module: {field.name: field.default for field in module.dataclasses.fields(module.Manifest)}
         for waits in (
             self.dev.LAUNCHD_TRANSITION_TIMEOUT_SECS,
             self.dev.LAUNCHD_RESTART_SHUTDOWN_TIMEOUT_SECS,
             defaults(helper)["transition_timeout_secs"],
             defaults(systemd)["transition_timeout_secs"],
-            defaults(restart)["shutdown_timeout_secs"],
+            native_wait("SHUTDOWN_TIMEOUT_SECS"),
+            native_wait("TRANSITION_TIMEOUT_SECS"),
         ):
             self.assertGreaterEqual(waits, self.dev.SERVICE_STOP_TIMEOUT_SECS + 15)
 
@@ -1289,9 +1288,8 @@ class PreparationTests(unittest.TestCase):
         active.parent.mkdir(parents=True)
         active.write_text("owner\n")
         self.dev.LAUNCHD_DEPLOY_STATUS_PATH.write_text(json.dumps({"transaction_id": "owner", "state": "committed"}))
-        for action in (self.dev._claim_launchd_deploy, self.dev._claim_launchd_restart):
-            with self.assertRaisesRegex(self.dev.ConcurrentLaunchdOperation, "owner"):
-                action("new")
+        with self.assertRaisesRegex(self.dev.ConcurrentLaunchdOperation, "owner"):
+            self.dev._claim_launchd_deploy("new")
         self.assertEqual("owner\n", active.read_text())
 
     def test_unmocked_service_control_is_refused(self):

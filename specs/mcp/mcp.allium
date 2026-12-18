@@ -136,6 +136,7 @@ entity OAuthTokenRemoval {
 -- URL (REQ-MCP-012).
 entity OAuthToken {
     server_name: String
+    grant_id: String
     resource: String
     -- The scope set granted with this token. Persisted so a step-up after a
     -- restart can request the union of prior and challenged scopes (REQ-MCP-012).
@@ -671,14 +672,18 @@ rule OAuthAuthorized {
     requires: callback_state_matches(srv, code)
     requires: redirect_issuer_valid(srv, code)
 
-    ensures: OAuthToken.created(
-        server_name: srv.name,
-        resource: server_resource(srv),
-        scopes: granted_scopes(srv, code),
-        access_token: exchanged_access_token(srv, code),
-        refresh_token: exchanged_refresh_token(srv, code),
-        expires_at: token_expiry(srv, code)
-    )
+    ensures:
+        if exists OAuthToken{server_name: srv.name}:
+            OAuthToken.deleted(server_name: srv.name)
+        OAuthToken.created(
+            server_name: srv.name,
+            grant_id: fresh_grant_id(srv, code),
+            resource: server_resource(srv),
+            scopes: granted_scopes(srv, code),
+            access_token: exchanged_access_token(srv, code),
+            refresh_token: exchanged_refresh_token(srv, code),
+            expires_at: token_expiry(srv, code)
+        )
     ensures: srv.oauth_phase = authorized
     ensures: srv.pending_auth_url = null
     ensures: srv.state = connecting
@@ -686,6 +691,8 @@ rule OAuthAuthorized {
     @guidance
         -- Verify callback nonce and issuer before exchange and persistence.
         -- Scope/resource binding and the recovery epoch fence every completion.
+        -- Atomically replace the saved slot with a fresh grant ID even for the
+        -- same resource and scopes. Discard any retained refresh for the slot.
         -- Bind grants received by a dynamically registered loopback client to
         -- that persisted registration.
         -- Local retirement precedes replacement; remote DELETE cannot block it.
@@ -710,8 +717,9 @@ rule TokenRefreshNeeded {
         -- rotation under the per-server credential mutation fence. An explicit
         -- configuration change invalidates incompatible grants and cancels old
         -- authorization flows; late responses cannot publish old tools/tokens.
-        -- A successful refresh response is retained until persistence succeeds,
-        -- so retrying a store write never repeats the rotating grant exchange.
+        -- Retain a successful response with the grant ID used for the exchange.
+        -- Retry a failed store write without another exchange while that grant
+        -- still occupies the slot; discard the response on supersession.
         -- A grant bound to a loopback registration refreshes using that client
         -- and the current metadata of that client's issuer.
         -- Local quiescence failure and browser-flow failure remain actionable.
@@ -733,19 +741,23 @@ rule FreshOAuthGrantRejected {
         -- browser retries or second grant exchange for this same challenge.
 }
 
--- Refresh succeeded: update the stored token (including a rotated refresh
--- token, if the server issued one), return to authorized.
+-- A refresh keeps its predecessor's identity, even when credentials rotate.
 rule TokenRefreshed {
-    when: OAuthTokenRefreshed(srv)
+    when: OAuthTokenRefreshed(srv, predecessor)
 
     requires: srv.oauth_phase = refreshing
+    requires: exists t in OAuthTokens where t.server_name = srv.name and t.grant_id = predecessor
 
+    ensures: OAuthToken{server_name: srv.name}.scopes = refreshed_scopes(srv)
     ensures: OAuthToken{server_name: srv.name}.access_token = refreshed_access_token(srv)
     ensures: OAuthToken{server_name: srv.name}.refresh_token = refreshed_refresh_token(srv)
     ensures: OAuthToken{server_name: srv.name}.expires_at = refreshed_expiry(srv)
     ensures: srv.oauth_phase = authorized
 
     @guidance
+        -- Combine the predecessor check and write in one operation. This
+        -- operation cannot insert a deleted row or overwrite a replacement.
+        -- A failed predecessor check discards the response, not the saved grant.
         -- Persist rotated credentials and initialize the replacement. Remote
         -- cleanup has no remaining ownership obligation. Transient later failure
         -- resumes connection with that grant rather than exchanging it again.
@@ -767,10 +779,9 @@ rule TokenRefreshFailed {
     ensures: srv.oauth_phase = discovering
 
     @guidance
-        -- Delete the persisted token row before re-prompting. Without this the
-        -- stale token still satisfies the token invariants and a later
-        -- OAuthAuthorized would create a duplicate row for the same server
-        -- (REQ-MCP-012).
+        -- Discard credentials rejected by the upstream before re-prompting
+        -- (REQ-MCP-012). A superseded successful response is not a rejection
+        -- and cannot delete the replacement grant.
         -- Stop old local activity and retire its remote session best effort.
         -- Retain the challenge/scope plan on the server recovery owner while
         -- browser authorization is pending, independently of the old transport.
@@ -1085,13 +1096,17 @@ invariant TokenHasOAuthOwner {
         or exists r in OAuthTokenRemovals where r.server_name = t.server_name
 }
 
--- Exactly one token per server: refresh-failure and step-up discard the old
--- token before OAuthAuthorized re-creates it, so a stale credential can never
--- coexist with or be duplicated by a fresh one (REQ-MCP-012).
+-- A saved slot contains at most one grant (REQ-MCP-012).
 invariant OneTokenPerServer {
     for a in OAuthTokens:
         for b in OAuthTokens:
             a.server_name = b.server_name implies a = b
+}
+
+invariant DistinctGrantIds {
+    for a in OAuthTokens:
+        for b in OAuthTokens:
+            a.grant_id = b.grant_id implies a = b
 }
 
 ------------------------------------------------------------
@@ -1206,6 +1221,15 @@ invariant OneTokenPerServer {
 --   The token endpoint's response to exchanging the authorization code plus
 --   the PKCE verifier.
 --
+-- fresh_grant_id(srv, code): String
+--   An opaque, non-secret identifier that has never identified another
+--   authorization grant. It is not an account identifier. A forward migration
+--   assigns distinct IDs without changing any saved credential, resource,
+--   scope, expiry, registration binding, or pending removal.
+--
+-- refreshed_scopes(srv): List<String>
+--   The scopes supplied by the refresh response, or the predecessor's scopes
+--   when the response omits them.
 -- refreshed_access_token(srv): String
 -- refreshed_refresh_token(srv): String?
 -- refreshed_expiry(srv): Timestamp

@@ -3,13 +3,14 @@
 //! and routing failures, and an older peer without the capability.
 
 use super::*;
-use phoenix_core::domain::db_schema::InputOrigin;
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_core::domain::sm_state::ConvState;
 use phoenix_core::domain::task_approval::{ProposalOccurrence, ReviewedProposal};
 use phoenix_core::task_source::{Priority, TaskSource};
 use phoenix_tools::{Tool, ToolContext};
 use serde_json::{json, Value};
+
+mod decision_contract;
 
 const BODY: &str = "# Plan\n\nShip the thing.\n";
 
@@ -123,19 +124,15 @@ async fn decide(
     product: &ProductConversationId,
     target_transcript: &str,
     guard: &Value,
-    decision: &str,
-    feedback: Option<&str>,
+    action: &str,
     selector: Option<&str>,
 ) -> phoenix_tools::ToolOutput {
     let mut input = json!({
         "product_conversation_id": product,
         "transcript_id": target_transcript,
         "guard": guard,
-        "decision": decision,
+        "decision": {"action": action},
     });
-    if let Some(feedback) = feedback {
-        input["feedback"] = json!(feedback);
-    }
     if let Some(selector) = selector {
         input["instance"] = json!(selector);
     }
@@ -158,189 +155,12 @@ async fn is_pending(instance: &TestInstance, transcript: &str) -> bool {
 }
 
 #[tokio::test]
-#[allow(clippy::too_many_lines)]
-async fn federated_plan_feedback_workflow_current_stale_and_replay() {
-    let a = TestInstance::start().await;
-    let b = TestInstance::start().await;
-    a.connect_to(&b).await;
-    let a_id = a.state.db.instance_id().await.unwrap();
-    let b_id = b.state.db.instance_id().await.unwrap().to_string();
-    let coordinator = coordinator_transcript(&a).await;
-    let product = conversation(&b, "plan-target").await;
-    let first = reviewed("assistant-1", "tool-1");
-    set_pending(&b, "plan-target", first.clone()).await;
-
-    let output = inspect(&a, &coordinator, &product, Some(&b_id)).await;
-    assert!(output.is_success(), "{}", output.output());
-    let inspection = parsed(&output);
-    assert_eq!(inspection["state"], "pending");
-    assert_eq!(inspection["body"], BODY);
-    assert_eq!(inspection["transcript_id"], "plan-target");
-    let first_guard = guard_json(&inspection);
-    assert_eq!(
-        first_guard["occurrence"]["assistant_message_id"],
-        "assistant-1"
-    );
-
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-1",
-        &product,
-        "plan-target",
-        &first_guard,
-        "request_changes",
-        Some("Cover the failure path"),
-        Some(&b_id),
-    )
-    .await;
-    assert!(output.is_success(), "{}", output.output());
-    assert_eq!(parsed(&output)["outcome"], "applied");
-    assert!(!is_pending(&b, "plan-target").await);
-    let messages = b.state.db.get_messages("plan-target").await.unwrap();
-    let feedback = messages
-        .iter()
-        .find(|message| message.message_id.starts_with("task-decision:"))
-        .expect("decision message is persisted on the destination");
-    assert!(matches!(
-        &feedback.origin,
-        InputOrigin::RemoteCoordinator { instance_id, .. } if *instance_id == a_id
-    ));
-
-    // Retrying the exact applied call replays it and changes nothing.
-    let before = b.state.db.get_messages("plan-target").await.unwrap().len();
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-1",
-        &product,
-        "plan-target",
-        &first_guard,
-        "request_changes",
-        Some("Cover the failure path"),
-        Some(&b_id),
-    )
-    .await;
-    assert_eq!(
-        parsed(&output)["outcome"],
-        "replayed",
-        "{}",
-        output.output()
-    );
-    assert_eq!(
-        b.state.db.get_messages("plan-target").await.unwrap().len(),
-        before
-    );
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-1",
-        &product,
-        "plan-target",
-        &first_guard,
-        "request_changes",
-        Some("A different request"),
-        Some(&b_id),
-    )
-    .await;
-    let conflict = parsed(&output);
-    assert_eq!(conflict["outcome"], "conflict", "{conflict}");
-
-    // Another call cannot decide an occurrence that was already decided.
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-other",
-        &product,
-        "plan-target",
-        &first_guard,
-        "reject",
-        None,
-        Some(&b_id),
-    )
-    .await;
-    assert_eq!(
-        parsed(&output)["outcome"],
-        "conflict",
-        "{}",
-        output.output()
-    );
-
-    // The agent proposes again: same body, new occurrence. The old guard is stale.
-    let other = conversation(&b, "plan-again").await;
-    set_pending(&b, "plan-again", first.clone()).await;
-    let inspected = guard_json(&parsed(
-        &inspect(&a, &coordinator, &other, Some(&b_id)).await,
-    ));
-    assert_eq!(
-        inspected["occurrence"]["assistant_message_id"],
-        "assistant-1"
-    );
-    let second = reviewed("assistant-2", "tool-2");
-    assert_eq!(first.body_sha256, second.body_sha256);
-    set_pending(&b, "plan-again", second).await;
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-2",
-        &other,
-        "plan-again",
-        &inspected,
-        "approve",
-        None,
-        Some(&b_id),
-    )
-    .await;
-    let stale = parsed(&output);
-    assert_eq!(stale["outcome"], "stale", "{stale}");
-    assert_eq!(stale["reason"], "proposal_changed");
-    assert_eq!(
-        stale["current"]["occurrence"]["assistant_message_id"],
-        "assistant-2"
-    );
-    assert!(is_pending(&b, "plan-again").await);
-
-    // The current occurrence is decidable.
-    let current = guard_json(&parsed(
-        &inspect(&a, &coordinator, &other, Some(&b_id)).await,
-    ));
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-3",
-        &other,
-        "plan-again",
-        &current,
-        "reject",
-        None,
-        Some(&b_id),
-    )
-    .await;
-    assert_eq!(parsed(&output)["outcome"], "applied", "{}", output.output());
-    assert!(matches!(
-        b.state
-            .db
-            .get_conversation("plan-again")
-            .await
-            .unwrap()
-            .state,
-        ConvState::Idle
-    ));
-    let output = inspect(&a, &coordinator, &other, Some(&b_id)).await;
-    assert_eq!(parsed(&output)["state"], "not_pending");
-
-    b.stop().await;
-    a.stop().await;
-}
-
-#[tokio::test]
 async fn remote_selector_never_runs_the_local_action() {
     let a = TestInstance::start().await;
     let b = TestInstance::start().await;
     a.connect_to(&b).await;
     let coordinator = coordinator_transcript(&a).await;
-    // Both instances hold a pending plan for the same transcript identity, so a
-    // local fallback would visibly decide it.
+    // Only the caller holds this proposal; falling back would decide it.
     let product = conversation(&a, "shared").await;
     set_pending(&a, "shared", reviewed("assistant-1", "tool-1")).await;
     let guard = json!({
@@ -356,7 +176,6 @@ async fn remote_selector_never_runs_the_local_action() {
             "shared",
             &guard,
             "reject",
-            None,
             Some(selector),
         )
         .await;
@@ -375,7 +194,6 @@ async fn remote_selector_never_runs_the_local_action() {
         "shared",
         &guard,
         "reject",
-        None,
         Some(&self_id),
     )
     .await;
@@ -414,7 +232,6 @@ async fn a_peer_without_the_capability_is_reported_and_nothing_runs_locally() {
         "local-plan",
         &guard,
         "approve",
-        None,
         Some(&older_id),
     )
     .await;
@@ -452,7 +269,6 @@ async fn a_revoked_peer_is_refused_and_changes_nothing() {
         "revoked-plan",
         &guard,
         "reject",
-        None,
         Some(&b_id),
     )
     .await;
@@ -465,7 +281,7 @@ async fn a_revoked_peer_is_refused_and_changes_nothing() {
 }
 
 #[tokio::test]
-async fn local_tools_review_decide_and_refuse_non_coordinator_callers() {
+async fn local_tools_refuse_non_coordinator_callers() {
     let a = TestInstance::start().await;
     let coordinator = coordinator_transcript(&a).await;
     let product = conversation(&a, "local-review").await;
@@ -477,8 +293,7 @@ async fn local_tools_review_decide_and_refuse_non_coordinator_callers() {
     let guard = guard_json(&inspection);
 
     // A transcript that is not the current Coordinator cannot decide.
-    let ordinary = conversation(&a, "ordinary-caller").await;
-    drop(ordinary);
+    conversation(&a, "ordinary-caller").await;
     let output = decide(
         &a,
         "ordinary-caller",
@@ -488,52 +303,12 @@ async fn local_tools_review_decide_and_refuse_non_coordinator_callers() {
         &guard,
         "reject",
         None,
-        None,
     )
     .await;
     assert!(!output.is_success(), "{}", output.output());
+    assert!(output.output().contains("only the current Coordinator"));
     assert!(is_pending(&a, "local-review").await);
 
-    // Feedback is required for request_changes and forbidden otherwise.
-    for (decision, feedback) in [("request_changes", None), ("reject", Some("text"))] {
-        let output = decide(
-            &a,
-            &coordinator,
-            "call",
-            &product,
-            "local-review",
-            &guard,
-            decision,
-            feedback,
-            Some("local"),
-        )
-        .await;
-        assert!(!output.is_success(), "{decision}: {}", output.output());
-    }
-    assert!(is_pending(&a, "local-review").await);
-
-    let output = decide(
-        &a,
-        &coordinator,
-        "call-ok",
-        &product,
-        "local-review",
-        &guard,
-        "request_changes",
-        Some("Add rollout notes"),
-        Some("local"),
-    )
-    .await;
-    assert_eq!(parsed(&output)["outcome"], "applied", "{}", output.output());
-    let messages = a.state.db.get_messages("local-review").await.unwrap();
-    let decision_message = messages
-        .iter()
-        .find(|message| message.message_id.starts_with("task-decision:"))
-        .unwrap();
-    assert!(matches!(
-        &decision_message.origin,
-        InputOrigin::InternalConversation { transcript_id, .. } if *transcript_id == coordinator
-    ));
     a.stop().await;
 }
 

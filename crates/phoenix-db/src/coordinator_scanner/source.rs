@@ -20,13 +20,13 @@ pub(super) fn hex(bytes: impl AsRef<[u8]>) -> String {
         })
     }
 }
-pub(super) fn hash(bytes: impl AsRef<[u8]>) -> String {
+pub(crate) fn hash(bytes: impl AsRef<[u8]>) -> String {
     hex(Sha256::digest(bytes.as_ref()))
 }
-pub(super) fn encoded<T: Serialize + ?Sized>(value: &T) -> DbResult<Vec<u8>> {
+pub(crate) fn encoded<T: Serialize + ?Sized>(value: &T) -> DbResult<Vec<u8>> {
     serde_json::to_vec(value).map_err(|e| invalid(e.to_string()))
 }
-pub(super) fn seq(position: &ScanPosition) -> i64 {
+pub(crate) fn seq(position: &ScanPosition) -> i64 {
     match position {
         ScanPosition::Boundary { sequence_id } | ScanPosition::Fragment { sequence_id, .. } => {
             *sequence_id
@@ -171,7 +171,7 @@ pub(super) struct Captured {
     pub end: ScanPosition,
     pub source_digest: String,
 }
-pub(super) struct SourceReadAllowance {
+pub(crate) struct SourceReadAllowance {
     remaining: usize,
 }
 impl SourceReadAllowance {
@@ -199,16 +199,14 @@ pub(super) async fn capture(
 ) -> DbResult<Captured> {
     capture_range(tx, transcript, generation, lane, start, None, allowance).await
 }
-#[allow(clippy::too_many_lines)]
-pub(super) async fn capture_range(
+pub(crate) async fn read_source_page(
     tx: &mut Transaction<'_, Sqlite>,
     transcript: &str,
-    generation: i64,
     lane: ScanLane,
     start: &ScanPosition,
     through: Option<&ScanPosition>,
     allowance: &mut SourceReadAllowance,
-) -> DbResult<Captured> {
+) -> DbResult<Vec<sqlx::sqlite::SqliteRow>> {
     if allowance.remaining() == 0 {
         return Err(invalid("source read allowance exhausted"));
     }
@@ -237,6 +235,20 @@ pub(super) async fn capture_range(
     query.push_bind(i64::try_from(allowance.remaining()).map_err(|e| invalid(e.to_string()))?);
     let rows = query.build().fetch_all(&mut **tx).await?;
     allowance.charge(rows.len())?;
+    Ok(rows)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(super) async fn capture_range(
+    tx: &mut Transaction<'_, Sqlite>,
+    transcript: &str,
+    generation: i64,
+    lane: ScanLane,
+    start: &ScanPosition,
+    through: Option<&ScanPosition>,
+    allowance: &mut SourceReadAllowance,
+) -> DbResult<Captured> {
+    let rows = read_source_page(tx, transcript, lane, start, through, allowance).await?;
     let mut fragments = Vec::new();
     let mut end = start.clone();
     let mut identities = Vec::new();
@@ -259,26 +271,7 @@ pub(super) async fn capture_range(
                 }
             }
             Some(MessageContent::Agent(blocks)) => {
-                let mut parts = Vec::new();
-                for (ordinal, block) in blocks.into_iter().enumerate() {
-                    match block {
-                        ContentBlock::Text { text } => parts.push((ordinal, text)),
-                        other @ (ContentBlock::Image { .. }
-                        | ContentBlock::ToolUse { .. }
-                        | ContentBlock::ToolResult { .. }
-                        | ContentBlock::ServerToolUse { .. }
-                        | ContentBlock::ToolSearchToolResult { .. }
-                        | ContentBlock::WebSearchToolResult { .. }
-                        | ContentBlock::WebFetchToolResult { .. }
-                        | ContentBlock::CodeExecutionToolResult { .. }
-                        | ContentBlock::BashCodeExecutionToolResult { .. }
-                        | ContentBlock::TextEditorCodeExecutionToolResult { .. }
-                        | ContentBlock::McpToolUse { .. }
-                        | ContentBlock::McpToolResult { .. }) => {
-                            tracing::debug!(message_id=%message.message_id,block=?std::mem::discriminant(&other),"scanner excludes non-prose assistant block");
-                        }
-                    }
-                }
+                let parts = assistant_parts(&message.message_id, blocks);
                 (ScanRole::Assistant, false, parts)
             }
             Some(
@@ -443,14 +436,38 @@ fn captured(
         end,
     })
 }
-struct ProseProjection {
-    message_id: String,
-    sequence_id: i64,
-    origin: InputOrigin,
-    created_at_us: i64,
-    content: Option<MessageContent>,
+pub(crate) fn assistant_parts(message_id: &str, blocks: Vec<ContentBlock>) -> Vec<(usize, String)> {
+    let mut parts = Vec::new();
+    for (ordinal, block) in blocks.into_iter().enumerate() {
+        match block {
+            ContentBlock::Text { text } => parts.push((ordinal, text)),
+            other @ (ContentBlock::Image { .. }
+            | ContentBlock::ToolUse { .. }
+            | ContentBlock::ToolResult { .. }
+            | ContentBlock::ServerToolUse { .. }
+            | ContentBlock::ToolSearchToolResult { .. }
+            | ContentBlock::WebSearchToolResult { .. }
+            | ContentBlock::WebFetchToolResult { .. }
+            | ContentBlock::CodeExecutionToolResult { .. }
+            | ContentBlock::BashCodeExecutionToolResult { .. }
+            | ContentBlock::TextEditorCodeExecutionToolResult { .. }
+            | ContentBlock::McpToolUse { .. }
+            | ContentBlock::McpToolResult { .. }) => {
+                tracing::debug!(message_id=%message_id,block=?std::mem::discriminant(&other),"scanner excludes non-prose assistant block");
+            }
+        }
+    }
+    parts
 }
-fn project_source(row: &sqlx::sqlite::SqliteRow) -> DbResult<ProseProjection> {
+
+pub(crate) struct ProseProjection {
+    pub(crate) message_id: String,
+    pub(crate) sequence_id: i64,
+    pub(crate) origin: InputOrigin,
+    created_at_us: i64,
+    pub(crate) content: Option<MessageContent>,
+}
+pub(crate) fn project_source(row: &sqlx::sqlite::SqliteRow) -> DbResult<ProseProjection> {
     let message_id: String = row.try_get("message_id")?;
     let message_type: String = row.try_get("message_type")?;
     if row.try_get::<bool, _>("has_attachments")? {

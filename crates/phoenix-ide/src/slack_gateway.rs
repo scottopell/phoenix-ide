@@ -1,5 +1,7 @@
 //! Slack-owned discovery and delivery; native services own all agent execution.
 mod driver;
+#[cfg(test)]
+mod envelope_tests;
 pub(crate) mod http;
 mod notification;
 pub(crate) mod reply;

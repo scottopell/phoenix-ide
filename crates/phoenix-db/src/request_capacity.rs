@@ -64,6 +64,7 @@ impl Database {
         &self,
         root: Option<&str>,
         since: &str,
+        include_named: bool,
     ) -> DbResult<Vec<CapacityDiagnosticRow>> {
         let rows = sqlx::query("SELECT p.*, u.id AS usage_id, m.outcome AS attempt_outcome,m.provider,m.total_duration_ms,m.dispatch_to_first_generation_event_ms,
           CASE WHEN u.input_total_observed = 1 THEN u.input_tokens + u.cache_creation_tokens + u.cache_read_tokens END AS actual_input_tokens,
@@ -73,8 +74,12 @@ impl Database {
           FROM request_capacity_plans p
           LEFT JOIN llm_request_metrics m ON m.capacity_plan_id=p.plan_id AND m.request_id=p.request_id AND m.retry_attempt=p.retry_attempt
           LEFT JOIN turn_usage u ON u.capacity_plan_id=p.plan_id AND u.request_id=p.request_id AND u.retry_attempt=p.retry_attempt
-          WHERE (? IS NULL OR p.root_conversation_id=?) AND p.created_at >= ? ORDER BY p.created_at DESC,p.request_id DESC,p.retry_attempt DESC,p.plan_id DESC LIMIT 200")
-          .bind(root).bind(root).bind(since).fetch_all(&self.pool).await?;
+          WHERE (? IS NULL OR p.root_conversation_id=?) AND p.created_at >= ?
+            AND (? OR NOT EXISTS (SELECT 1 FROM conversations c JOIN coordinator_identities identity
+                ON identity.product_conversation_id = c.product_conversation_id
+                WHERE c.id = p.root_conversation_id AND identity.name <> 'ember'))
+          ORDER BY p.created_at DESC,p.request_id DESC,p.retry_attempt DESC,p.plan_id DESC LIMIT 200")
+          .bind(root).bind(root).bind(since).bind(include_named).fetch_all(&self.pool).await?;
         let mut result = Vec::with_capacity(rows.len());
         for row in rows {
             let plan_id: String = row.try_get("plan_id")?;
@@ -191,12 +196,68 @@ mod tests {
         db
     }
     #[tokio::test]
+    async fn named_coordinator_usage_rows_require_owner_visibility() {
+        let db = database().await;
+        let product = db
+            .provision_named_coordinator(
+                "helper",
+                "test",
+                phoenix_core::llm_language::LlmLanguage::default(),
+                "mock",
+            )
+            .await
+            .unwrap();
+        let transcript = db
+            .read_coordinator_product_snapshot_by_id(&product, None, 0)
+            .await
+            .unwrap()
+            .aggregate
+            .latest_transcript_row_id;
+        for id in ["capacity", &transcript] {
+            let mut capacity = plan(id, 1);
+            capacity.conversation_id = id.to_owned();
+            capacity.root_conversation_id = id.to_owned();
+            db.insert_request_capacity_plan(&capacity).await.unwrap();
+            db.insert_turn_usage(
+                id,
+                id,
+                "test",
+                EffectiveEffort::NativeUnknown,
+                ServiceTier::Standard,
+                &Usage::default(),
+                None,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        }
+        let rows = db.usage_by_conversation(false).await.unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].root_conversation_id, "capacity");
+        assert_eq!(db.usage_by_conversation(true).await.unwrap().len(), 2);
+        let capacity = db
+            .usage_capacity_diagnostics(None, "", false)
+            .await
+            .unwrap();
+        assert_eq!(capacity.len(), 1);
+        assert_eq!(capacity[0].plan.root_conversation_id, "capacity");
+        assert_eq!(
+            db.usage_capacity_diagnostics(None, "", true)
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+    }
+
+    #[tokio::test]
     async fn capacity_diagnostics_local_refusal_has_no_attempt_or_fabricated_usage() {
         let db = database().await;
         db.insert_request_capacity_plan(&plan("local", 1))
             .await
             .unwrap();
-        let rows = db.usage_capacity_diagnostics(None, "").await.unwrap();
+        let rows = db.usage_capacity_diagnostics(None, "", true).await.unwrap();
         assert_eq!(rows.len(), 1);
         assert!(rows[0].attempt_outcome.is_none());
         assert!(!rows[0].usage_recorded);
@@ -283,7 +344,7 @@ mod tests {
             .await
             .unwrap();
         }
-        let rows = db.usage_capacity_diagnostics(None, "").await.unwrap();
+        let rows = db.usage_capacity_diagnostics(None, "", true).await.unwrap();
         let observed = rows.iter().find(|r| r.plan.retry_attempt == 1).unwrap();
         assert_eq!(observed.actual_input_tokens, Some(100)); // excludes all output, includes cached input
         assert_eq!(observed.actual_output_tokens, Some(900));
@@ -362,7 +423,7 @@ mod tests {
         )
         .await
         .unwrap();
-        let rows = db.usage_capacity_diagnostics(None, "").await.unwrap();
+        let rows = db.usage_capacity_diagnostics(None, "", true).await.unwrap();
         assert_eq!(rows.len(), 2);
         let original = rows
             .iter()

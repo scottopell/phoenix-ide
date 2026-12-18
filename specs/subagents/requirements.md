@@ -248,10 +248,10 @@ THE SYSTEM SHALL preserve unscoped Work delegation in the parent's working direc
 AND SHALL attach the child to the parent's exact durable `WorkScope` identity
 
 WHEN deciding whether multiple Work children may be pending for one parent
-THE SYSTEM SHALL qualify only the parent's actual resolved model identifier
-AND SHALL qualify exactly `gpt-6.2-sol`
-AND SHALL NOT infer qualification from provider, model family, version ordering, reasoning effort, service tier, configuration tier, named worker, child model, or child persona
-AND SHALL treat every other built-in identifier, every retired built-in identifier, every unknown or newly introduced identifier, every custom route, and every otherwise unlisted parent model as unqualified
+THE SYSTEM SHALL qualify a parent whose resolved model is a built-in member of the GPT Astra lineage or the built-in `gpt-6.2-sol`
+AND SHALL recognize Astra lineage through canonical built-in identifiers matching `gpt-*-astra`
+AND SHALL keep other built-ins, retired or unknown identifiers, and custom models unqualified
+AND SHALL make qualification independent of reasoning effort, service tier, configuration tier, named worker, child model, and child persona
 
 WHEN a qualified parent requests a valid bounded batch
 THE SYSTEM SHALL allow multiple Work tasks in that batch and multiple pending Work children across calls

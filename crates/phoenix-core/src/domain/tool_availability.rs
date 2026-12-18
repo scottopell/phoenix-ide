@@ -66,6 +66,21 @@ impl ToolAvailability {
         Self::new(declarations, callable_names).expect("unique tool declarations")
     }
 
+    /// Declare only the current callable tools without provider-side discovery.
+    ///
+    /// # Errors
+    /// Rejects duplicate declared names or callable names without a live declaration.
+    pub fn live_eager(
+        mut live: Vec<ToolDefinition>,
+        callable_names: BTreeSet<String>,
+    ) -> Result<Self, String> {
+        live.retain(|tool| callable_names.contains(&tool.name));
+        for tool in &mut live {
+            tool.defer_loading = false;
+        }
+        Self::new(live, callable_names)
+    }
+
     /// # Errors
     /// Rejects malformed initial definitions, unknown tool changes, or empty anchors.
     pub fn with_anthropic_context(

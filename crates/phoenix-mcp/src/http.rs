@@ -20,7 +20,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::task::JoinHandle;
 
-const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
+pub(crate) const MCP_SESSION_ID: HeaderName = HeaderName::from_static("mcp-session-id");
+pub(crate) const STREAMABLE_HTTP_VERSION: &str = "2025-03-26";
 const MCP_PROTOCOL_VERSION: HeaderName = HeaderName::from_static("mcp-protocol-version");
 const LAST_EVENT_ID: HeaderName = HeaderName::from_static("last-event-id");
 
@@ -29,6 +30,63 @@ const ACCEPT_BOTH: &str = "application/json, text/event-stream";
 
 /// The lone framing the server-initiated GET stream may return (REQ-MCP-006).
 const ACCEPT_EVENT_STREAM: &str = "text/event-stream";
+
+pub(crate) fn streamable_post(
+    client: &reqwest::Client,
+    url: impl reqwest::IntoUrl,
+    timeout: Duration,
+    base_headers: HeaderMap,
+) -> reqwest::RequestBuilder {
+    client
+        .post(url)
+        .timeout(timeout)
+        .headers(base_headers)
+        .header(ACCEPT, ACCEPT_BOTH)
+}
+
+pub(crate) fn with_session_headers(
+    mut builder: reqwest::RequestBuilder,
+    bearer: Option<HeaderValue>,
+    session_id: Option<&str>,
+    protocol_version: Option<&str>,
+) -> reqwest::RequestBuilder {
+    if let Some(bearer) = bearer {
+        builder = builder.header(AUTHORIZATION, bearer);
+    }
+    if let Some(session_id) = session_id {
+        builder = builder.header(MCP_SESSION_ID, session_id);
+    }
+    if let Some(protocol_version) = protocol_version {
+        builder = builder.header(MCP_PROTOCOL_VERSION, protocol_version);
+    }
+    builder
+}
+
+pub(crate) fn json_rpc_request(id: u64, method: &str, params: Value) -> Value {
+    Value::Object(serde_json::Map::from_iter([
+        ("jsonrpc".into(), Value::from("2.0")),
+        ("id".into(), Value::from(id)),
+        ("method".into(), Value::from(method)),
+        ("params".into(), params),
+    ]))
+}
+
+pub(crate) enum ReplyMatch {
+    ServerInitiated,
+    Correlated,
+    Unrelated,
+}
+
+pub(crate) fn match_reply(message: &Value, id: u64) -> ReplyMatch {
+    // A server request's ID space is independent of ours.
+    if message.get("method").is_some() {
+        ReplyMatch::ServerInitiated
+    } else if message.get("id").and_then(Value::as_u64) == Some(id) {
+        ReplyMatch::Correlated
+    } else {
+        ReplyMatch::Unrelated
+    }
+}
 
 /// Streamable HTTP transport for one MCP server.
 pub struct HttpTransport {
@@ -140,21 +198,12 @@ impl HttpTransport {
     /// another request's recovery may have changed meanwhile.
     fn post(&self, timeout: Duration) -> (reqwest::RequestBuilder, Option<String>) {
         let session_id = self.session_id.lock().unwrap().clone();
-        let mut builder = self
-            .client
-            .post(&self.url)
-            .timeout(timeout)
-            .headers(self.base_headers.clone())
-            .header(ACCEPT, ACCEPT_BOTH);
-        if let Some(bearer) = self.bearer_header() {
-            builder = builder.header(AUTHORIZATION, bearer);
-        }
-        if let Some(session_id) = &session_id {
-            builder = builder.header(MCP_SESSION_ID, session_id.as_str());
-        }
-        if let Some(version) = self.protocol_version.lock().unwrap().clone() {
-            builder = builder.header(MCP_PROTOCOL_VERSION, version);
-        }
+        let builder = with_session_headers(
+            streamable_post(&self.client, &self.url, timeout, self.base_headers.clone()),
+            self.bearer_header(),
+            session_id.as_deref(),
+            self.protocol_version.lock().unwrap().as_deref(),
+        );
         (builder, session_id)
     }
 
@@ -220,41 +269,39 @@ impl HttpTransport {
         id: u64,
         sink: &dyn ServerMessageSink,
     ) -> Option<Result<Value, TransportError>> {
-        // A message carrying a `method` is server-initiated (a request or a
-        // notification); responses never carry one. Its id space is
-        // independent of ours -- a server `ping` whose id collides with our
-        // request id is not our reply -- so this check must come before id
-        // correlation.
-        if message.get("method").is_some() {
-            sink.on_message(message);
-            return None;
-        }
-
-        if message.get("id").and_then(Value::as_u64) == Some(id) {
-            if let Some(error) = message.get("error") {
+        match match_reply(&message, id) {
+            ReplyMatch::ServerInitiated => {
+                sink.on_message(message);
+                None
+            }
+            ReplyMatch::Correlated => Some(if let Some(error) = message.get("error") {
                 let text = error
                     .get("message")
-                    .and_then(|v| v.as_str())
+                    .and_then(Value::as_str)
                     .unwrap_or("unknown error")
                     .to_string();
                 let code = error.get("code").and_then(Value::as_i64).unwrap_or(0);
-                return Some(Err(TransportError::Rpc {
+                Err(TransportError::Rpc {
                     code,
                     message: text,
-                }));
+                })
+            } else {
+                message.get("result").cloned().ok_or_else(|| {
+                    TransportError::Protocol(
+                        "response missing both 'result' and 'error'".to_string(),
+                    )
+                })
+            }),
+            ReplyMatch::Unrelated => {
+                tracing::warn!(
+                    server = %self.name,
+                    expected_id = id,
+                    got = ?message.get("id"),
+                    "Mismatched response id, skipping"
+                );
+                None
             }
-            return Some(message.get("result").cloned().ok_or_else(|| {
-                TransportError::Protocol("response missing both 'result' and 'error'".to_string())
-            }));
         }
-
-        tracing::warn!(
-            server = %self.name,
-            expected_id = id,
-            got = ?message.get("id"),
-            "Mismatched response id, skipping"
-        );
-        None
     }
 
     pub(crate) fn classify_request_error(error: reqwest::Error, method: &str) -> TransportError {
@@ -416,12 +463,7 @@ impl HttpTransport {
         sink: &dyn ServerMessageSink,
     ) -> Result<Value, TransportError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
-        let body = serde_json::json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": method,
-            "params": params,
-        });
+        let body = json_rpc_request(id, method, params);
 
         let (builder, sent_session_id) = self.post(timeout);
         let response = builder
@@ -544,7 +586,7 @@ impl McpTransport for HttpTransport {
         // The revision that introduced the Streamable HTTP transport;
         // earlier revisions speak the deprecated HTTP+SSE transport
         // (REQ-MCP-019).
-        "2025-03-26"
+        STREAMABLE_HTTP_VERSION
     }
 
     fn is_alive(&self) -> bool {
@@ -575,21 +617,15 @@ impl McpTransport for HttpTransport {
         self.quiesce().await?;
         let session_id = self.session_id.lock().unwrap().take();
         if let Some(session_id) = session_id {
-            let mut builder = self
-                .client
-                .delete(&self.url)
-                .timeout(Duration::from_secs(5))
-                .headers(self.base_headers.clone())
-                .header(MCP_SESSION_ID, &session_id);
-            // The bearer rides the session DELETE too (REQ-MCP-012).
-            if let Some(bearer) = self.bearer_header() {
-                builder = builder.header(AUTHORIZATION, bearer);
-            }
-            // The negotiated protocol version rides every post-initialize
-            // request, the session DELETE included (REQ-MCP-004).
-            if let Some(version) = self.protocol_version.lock().unwrap().clone() {
-                builder = builder.header(MCP_PROTOCOL_VERSION, version);
-            }
+            let builder = with_session_headers(
+                self.client
+                    .delete(&self.url)
+                    .timeout(Duration::from_secs(5))
+                    .headers(self.base_headers.clone()),
+                self.bearer_header(),
+                Some(&session_id),
+                self.protocol_version.lock().unwrap().as_deref(),
+            );
             // REQ-MCP-005: only local quiescence gates replacement.
             match builder.send().await {
                 Ok(response)
@@ -920,7 +956,7 @@ impl ServerStream {
 /// field sets the reconnection time; the server-initiated GET stream reads both
 /// off the framer to resume and pace reconnects (REQ-MCP-006). The POST reply
 /// path consumes only the data payloads.
-struct SseFramer {
+pub(crate) struct SseFramer {
     splitter: LineSplitter,
     fields: SseFields,
     failed: Option<SseLimitExceeded>,
@@ -936,6 +972,7 @@ const MAX_SSE_EVENT_BYTES: usize = 64 * 1024 * 1024;
 /// Field state of the event being framed, plus the stream-level `id`/`retry`.
 struct SseFields {
     data_lines: Vec<String>,
+    invalid_utf8: bool,
     pending_bytes: usize,
     max_event_bytes: usize,
     last_id: Option<String>,
@@ -946,6 +983,7 @@ impl SseFields {
     /// Apply one complete line; returns the payload if it dispatched an event.
     fn apply(&mut self, line: &[u8]) -> Result<Option<String>, SseLimitExceeded> {
         let line = String::from_utf8_lossy(line);
+        self.invalid_utf8 |= matches!(line, std::borrow::Cow::Owned(_));
         if line.is_empty() {
             // An event with only empty data lines (e.g. a priming event that
             // just carries an `id`) has no JSON-RPC message to deliver.
@@ -997,11 +1035,12 @@ impl SseFramer {
         Self::with_limits(MAX_SSE_LINE_BYTES, MAX_SSE_EVENT_BYTES)
     }
 
-    fn with_limits(max_line_bytes: usize, max_event_bytes: usize) -> Self {
+    pub(crate) fn with_limits(max_line_bytes: usize, max_event_bytes: usize) -> Self {
         Self {
             splitter: LineSplitter::with_limit(max_line_bytes),
             fields: SseFields {
                 data_lines: Vec::new(),
+                invalid_utf8: false,
                 pending_bytes: 0,
                 max_event_bytes,
                 last_id: None,
@@ -1009,6 +1048,14 @@ impl SseFramer {
             },
             failed: None,
         }
+    }
+
+    pub(crate) fn has_unterminated_data(&self) -> bool {
+        self.splitter.buffered_len() != 0 || !self.fields.data_lines.is_empty()
+    }
+
+    pub(crate) fn invalid_utf8(&self) -> bool {
+        self.fields.invalid_utf8
     }
 
     fn last_id(&self) -> Option<&String> {
@@ -1031,7 +1078,7 @@ impl SseFramer {
     /// # Errors
     /// [`SseLimitExceeded`] when a line or event outgrows its cap; every later
     /// call returns the same error.
-    fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, SseLimitExceeded> {
+    pub(crate) fn push(&mut self, chunk: &[u8]) -> Result<Vec<String>, SseLimitExceeded> {
         if let Some(error) = self.failed {
             return Err(error);
         }
@@ -2183,7 +2230,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-live",
                 Some("rt-1"),
@@ -2792,7 +2839,7 @@ mod tests {
                 manager
                     .oauth
                     .store()
-                    .upsert_token(&stored_token(
+                    .replace_token(&stored_token(
                         &server,
                         "expired",
                         Some("refresh"),
@@ -2867,7 +2914,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "expired",
                 Some("refresh"),
@@ -3299,8 +3346,13 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            token.expires_at = 1;
-            manager.oauth.store().upsert_token(&token).await.unwrap();
+            token.token.expires_at = 1;
+            assert!(manager
+                .oauth
+                .store()
+                .refresh_token(token.grant_id, &token.token)
+                .await
+                .unwrap());
             server.push_responses(vec![status_response(status, &[])]);
             let removed = manager.reload_from_configs(vec![]).await;
             assert!(removed.failed.is_empty(), "{:?}", removed.failed);
@@ -3351,6 +3403,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
+                .token
                 .refresh_token
                 .as_deref(),
             Some("rotated")
@@ -3722,7 +3775,9 @@ mod tests {
     // registration + token endpoints, via path routing.
     // -----------------------------------------------------------------------
 
-    use crate::oauth::{self, OAuthRegistrationRecord, OAuthTokenRecord};
+    use crate::oauth::{
+        self, McpOAuthGrantId, OAuthRegistrationRecord, OAuthTokenRecord, OAuthTokenWrite,
+    };
     use base64::Engine as _;
     use sha2::Digest as _;
 
@@ -3820,8 +3875,8 @@ mod tests {
         refresh: Option<&str>,
         scopes: &[&str],
         expires_at: i64,
-    ) -> OAuthTokenRecord {
-        OAuthTokenRecord {
+    ) -> OAuthTokenWrite {
+        OAuthTokenWrite {
             loopback_registration_id: None,
             server_name: "remote".to_string(),
             resource: oauth::canonical_resource(&server.url),
@@ -4046,10 +4101,10 @@ mod tests {
             .await
             .unwrap()
             .expect("token persisted");
-        assert_eq!(token.access_token, "at-1");
-        assert_eq!(token.refresh_token.as_deref(), Some("rt-1"));
-        assert_eq!(token.scopes, vec!["mcp.read"]);
-        assert_eq!(token.resource, oauth::canonical_resource(&server.url));
+        assert_eq!(token.token.access_token, "at-1");
+        assert_eq!(token.token.refresh_token.as_deref(), Some("rt-1"));
+        assert_eq!(token.token.scopes, vec!["mcp.read"]);
+        assert_eq!(token.token.resource, oauth::canonical_resource(&server.url));
         let registration = manager
             .oauth
             .store()
@@ -4261,7 +4316,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-9",
                 Some("rt-9"),
@@ -4289,7 +4344,7 @@ mod tests {
         let manager = Arc::new(McpClientManager::new());
         let mut token = stored_token(&server, "at-9", None, &[], far_future());
         token.resource = "https://elsewhere.example/mcp".to_string();
-        manager.oauth.store().upsert_token(&token).await.unwrap();
+        manager.oauth.store().replace_token(&token).await.unwrap();
 
         connect_http_managed(&manager, &server, HttpAuth::None)
             .await
@@ -4333,7 +4388,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-old",
                 Some("rt-1"),
@@ -4368,8 +4423,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(token.access_token, "at-2");
-        assert_eq!(token.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(token.token.access_token, "at-2");
+        assert_eq!(token.token.refresh_token.as_deref(), Some("rt-2"));
 
         // The post-refresh initialize carried the new bearer.
         let requests = server.requests.lock().unwrap();
@@ -4394,7 +4449,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-1",
                 Some("rt-1"),
@@ -4466,9 +4521,9 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(token.access_token, "at-2");
+        assert_eq!(token.token.access_token, "at-2");
         assert_eq!(
-            token.refresh_token.as_deref(),
+            token.token.refresh_token.as_deref(),
             Some("rt-1"),
             "a non-rotating server keeps the existing refresh token"
         );
@@ -4486,7 +4541,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 server,
                 "at-1",
                 Some("rt-1"),
@@ -4943,7 +4998,7 @@ mod tests {
                     manager
                         .oauth
                         .store()
-                        .upsert_token(&new_token)
+                        .replace_token(&new_token)
                         .await
                         .unwrap();
                 }
@@ -4969,6 +5024,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
+                    .token
                     .access_token,
                 "new-config-token"
             );
@@ -5087,6 +5143,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
+                    .token
                     .access_token,
                 "at-1"
             );
@@ -5134,8 +5191,13 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                token.expires_at = 1;
-                manager.oauth.store().upsert_token(&token).await.unwrap();
+                token.token.expires_at = 1;
+                assert!(manager
+                    .oauth
+                    .store()
+                    .refresh_token(token.grant_id, &token.token)
+                    .await
+                    .unwrap());
             }
             let next_challenge = if case == "changed_scope" {
                 challenge.replace("mcp.read", "mcp.write")
@@ -5190,7 +5252,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-1",
                 Some("rt-dead"),
@@ -5523,8 +5585,15 @@ mod tests {
         async fn token(&self, name: &str) -> Result<Option<OAuthTokenRecord>, String> {
             self.inner.token(name).await
         }
-        async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String> {
-            self.inner.upsert_token(record).await
+        async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
+            self.inner.replace_token(token).await
+        }
+        async fn refresh_token(
+            &self,
+            predecessor: McpOAuthGrantId,
+            token: &OAuthTokenWrite,
+        ) -> Result<bool, String> {
+            self.inner.refresh_token(predecessor, token).await
         }
         async fn delete_token(&self, name: &str) -> Result<(), String> {
             if self.fail_next.swap(false, Ordering::SeqCst) {
@@ -5596,7 +5665,14 @@ mod tests {
             }
             self.inner.token(name).await
         }
-        async fn upsert_token(&self, record: &OAuthTokenRecord) -> Result<(), String> {
+        async fn replace_token(&self, token: &OAuthTokenWrite) -> Result<McpOAuthGrantId, String> {
+            self.inner.replace_token(token).await
+        }
+        async fn refresh_token(
+            &self,
+            predecessor: McpOAuthGrantId,
+            token: &OAuthTokenWrite,
+        ) -> Result<bool, String> {
             if self
                 .failures_remaining
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
@@ -5606,7 +5682,7 @@ mod tests {
             {
                 return Err("injected token persistence failure".into());
             }
-            self.inner.upsert_token(record).await
+            self.inner.refresh_token(predecessor, token).await
         }
         async fn delete_token(&self, name: &str) -> Result<(), String> {
             self.inner.delete_token(name).await
@@ -5653,6 +5729,7 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap()
+                .token
                 .access_token,
             "at-1"
         );
@@ -5681,8 +5758,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(token.access_token, "at-2");
-        assert_eq!(token.refresh_token.as_deref(), Some("rt-2"));
+        assert_eq!(token.token.access_token, "at-2");
+        assert_eq!(token.token.refresh_token.as_deref(), Some("rt-2"));
         assert!(manager
             .oauth
             .unpersisted_refresh_tokens
@@ -5704,6 +5781,74 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn retained_oauth_refresh_cannot_overwrite_a_replacement_grant() {
+        for retry_with_stale_snapshot in [false, true] {
+            let server = TestServer::start(vec![]).await;
+            install_oauth_discovery(&server, false);
+            server.route(
+                "/token",
+                token_response("rotated-at", Some("rotated-rt"), None),
+            );
+            let oauth = crate::OAuthRuntime::default();
+            oauth
+                .store()
+                .upsert_registration(&none_registration(&server.base()))
+                .await
+                .unwrap();
+            let original = stored_token(&server, "old-at", Some("old-rt"), &["read"], far_future());
+            oauth.store().replace_token(&original).await.unwrap();
+            let original = oauth.store().token("remote").await.unwrap().unwrap();
+            let inner = oauth.store();
+            *oauth.store.write().unwrap() = Arc::new(FailingRefreshStore {
+                inner,
+                failures_remaining: std::sync::atomic::AtomicUsize::new(1),
+                fail_lookup: std::sync::atomic::AtomicBool::new(false),
+            });
+            assert!(matches!(
+                crate::oauth_refresh(&oauth, "remote", &server.url, None, &original).await,
+                Err(crate::RefreshFailure::Transient(..))
+            ));
+            assert_eq!(
+                oauth.unpersisted_refresh_tokens.lock().unwrap()["remote"].predecessor,
+                original.grant_id
+            );
+
+            let replacement = OAuthTokenWrite {
+                access_token: "replacement-at".into(),
+                refresh_token: None,
+                ..original.token.clone()
+            };
+            let replacement_id = oauth.store().replace_token(&replacement).await.unwrap();
+            assert_ne!(replacement_id, original.grant_id);
+            let current = oauth.store().token("remote").await.unwrap().unwrap();
+            let outcome = if retry_with_stale_snapshot {
+                crate::oauth_refresh(&oauth, "remote", &server.url, None, &original).await
+            } else {
+                crate::oauth_refresh(&oauth, "remote", &server.url, None, &current).await
+            };
+            if retry_with_stale_snapshot {
+                assert!(matches!(outcome, Err(crate::RefreshFailure::Transient(..))));
+            } else {
+                assert!(matches!(outcome, Err(crate::RefreshFailure::Rejected(_))));
+            }
+            assert!(oauth.unpersisted_refresh_tokens.lock().unwrap().is_empty());
+            let saved = oauth.store().token("remote").await.unwrap().unwrap();
+            assert_eq!(saved.grant_id, replacement_id);
+            assert!(saved.token == replacement);
+            assert_eq!(
+                server
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .filter(|request| request.request_line.starts_with("POST /token "))
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn configuration_invalidates_unpersisted_refresh_even_when_store_lookup_fails() {
         let server = TestServer::start(vec![]).await;
         let manager = McpClientManager::new();
@@ -5713,7 +5858,13 @@ mod tests {
             .unpersisted_refresh_tokens
             .lock()
             .unwrap()
-            .insert("remote".into(), token);
+            .insert(
+                "remote".into(),
+                crate::PendingTokenRefresh {
+                    predecessor: McpOAuthGrantId::generate(),
+                    token,
+                },
+            );
         manager.set_oauth_store(Arc::new(FailingRefreshStore {
             inner: manager.oauth.store(),
             failures_remaining: std::sync::atomic::AtomicUsize::new(0),
@@ -6021,7 +6172,7 @@ mod tests {
             manager
                 .oauth
                 .store()
-                .upsert_token(&stored_token(
+                .replace_token(&stored_token(
                     &server,
                     "at-1",
                     Some("rt-1"),
@@ -6060,6 +6211,7 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap()
+                    .token
                     .refresh_token
                     .as_deref(),
                 Some("rt-2")
@@ -6129,7 +6281,7 @@ mod tests {
                 manager
                     .oauth
                     .store()
-                    .upsert_token(&stored_token(
+                    .replace_token(&stored_token(
                         &server,
                         "at-1",
                         Some("rt-1"),
@@ -6219,7 +6371,7 @@ mod tests {
             manager
                 .oauth
                 .store()
-                .upsert_token(&stored_token(
+                .replace_token(&stored_token(
                     &server,
                     "at-1",
                     Some("rt-1"),
@@ -6247,8 +6399,8 @@ mod tests {
                 .await
                 .unwrap()
                 .unwrap();
-            assert_eq!(token.access_token, "at-2");
-            assert_eq!(token.refresh_token.as_deref(), Some("rt-2"));
+            assert_eq!(token.token.access_token, "at-2");
+            assert_eq!(token.token.refresh_token.as_deref(), Some("rt-2"));
             let deletes: Vec<_> = server
                 .requests
                 .lock()
@@ -6315,7 +6467,7 @@ mod tests {
             manager
                 .oauth
                 .store()
-                .upsert_token(&stored_token(
+                .replace_token(&stored_token(
                     &server,
                     "at-1",
                     Some("rt-1"),
@@ -6472,7 +6624,13 @@ mod tests {
             .contains("cancellation"));
         assert_eq!(durable.pending_removals().await.unwrap(), vec!["remote"]);
         assert_eq!(
-            durable.token("remote").await.unwrap().unwrap().access_token,
+            durable
+                .token("remote")
+                .await
+                .unwrap()
+                .unwrap()
+                .token
+                .access_token,
             "at-1"
         );
         server.push_responses(handshake_responses("sess-2"));
@@ -6489,7 +6647,13 @@ mod tests {
         );
         assert!(durable.pending_removals().await.unwrap().is_empty());
         assert_eq!(
-            durable.token("remote").await.unwrap().unwrap().access_token,
+            durable
+                .token("remote")
+                .await
+                .unwrap()
+                .unwrap()
+                .token
+                .access_token,
             "at-1"
         );
         server.push_responses(vec![delete_ack()]);
@@ -6576,7 +6740,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-1",
                 Some("rt-1"),
@@ -6678,8 +6842,8 @@ mod tests {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(token.access_token, "at-up");
-        assert_eq!(token.scopes, vec!["read", "write"]);
+        assert_eq!(token.token.access_token, "at-up");
+        assert_eq!(token.token.scopes, vec!["read", "write"]);
     }
 
     #[tokio::test]
@@ -6943,12 +7107,13 @@ mod tests {
                     .await
                     .unwrap()
                     .unwrap();
-                assert_eq!(token.loopback_registration_id, Some(cached.id));
+                assert_eq!(token.token.loopback_registration_id, Some(cached.id));
                 crate::oauth_refresh(&manager.oauth, "remote", &server.url, None, &token)
                     .await
                     .unwrap_or_else(|_| panic!("bound token refresh should succeed"));
                 let refreshed = store.token("remote").await.unwrap().unwrap();
-                assert_eq!(refreshed.loopback_registration_id, Some(cached.id));
+                assert_eq!(refreshed.token.loopback_registration_id, Some(cached.id));
+                assert_eq!(refreshed.grant_id, token.grant_id);
                 let requests = server.recorded_for_path("/token");
                 let refresh_form = parse_form(&requests[1].1);
                 assert_eq!(refresh_form["client_id"], client_id);
@@ -7250,7 +7415,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-1",
                 Some("rt-1"),
@@ -7321,7 +7486,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-1",
                 Some("rt-1"),
@@ -7392,7 +7557,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-old",
                 Some("rt-old"),
@@ -7434,7 +7599,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(
+            .replace_token(&stored_token(
                 &server,
                 "at-1",
                 Some("rt-1"),
@@ -7498,7 +7663,7 @@ mod tests {
         manager
             .oauth
             .store()
-            .upsert_token(&stored_token(&server, "at-1", None, &[], far_future()))
+            .replace_token(&stored_token(&server, "at-1", None, &[], far_future()))
             .await
             .unwrap();
         let mcp = connect_http_managed(&manager, &server, HttpAuth::None)

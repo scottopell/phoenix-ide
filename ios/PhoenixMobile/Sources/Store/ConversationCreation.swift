@@ -52,6 +52,7 @@ protocol CreationAPI: Sendable {
     func productCreation(requestId: String) async throws -> CreationStatus
     func cancelProductCreation(requestId: String) async throws
     func deleteProductCreation(requestId: String) async throws
+    func retryProductCreationDelivery(requestId: String) async throws
 }
 
 /// Brings one creation to its end (REQ-IOS-009): the same request is sent until the
@@ -140,6 +141,37 @@ final class ConversationCreation {
 
     var canDiscard: Bool {
         status.map { $0.allows("cancel") || $0.allows("delete") } ?? false
+    }
+
+    /// Whether its contents may be sent again as another request: the server offers that,
+    /// or has not answered for it.
+    var canEditAgain: Bool {
+        status.map { $0.allows("start_over") } ?? true
+    }
+
+    /// The chat was created and its first message was not delivered, and the server can
+    /// deliver it again.
+    var canRetryDelivery: Bool {
+        state.isFailed && status?.allows("retry_delivery") == true
+    }
+
+    /// Asks the server to deliver the first message again, then follows the chat as before.
+    /// Whatever the answer, the request is then asked about: a retry whose answer was lost
+    /// may have been taken, and a refused one says what the server has instead.
+    func retryDelivery(_ api: CreationAPI) async {
+        guard !isDiscarding, !isBusy, let record, isForThisServer, canRetryDelivery else { return }
+        isBusy = true
+        defer { isBusy = false }
+        let note: String?
+        do {
+            try await api.retryProductCreationDelivery(requestId: record.request.request_id)
+            note = nil
+        } catch {
+            note = Self.words(error)
+        }
+        guard isCurrent(record) else { return }
+        pause = 1
+        state = .waiting(note)
     }
 
     /// False when it could not be saved, and so was not sent.
@@ -263,6 +295,11 @@ final class ConversationCreation {
         case "failed" where answer.allows("start_over"), "cancelled":
             state = .failed(answer.error ?? (answer.kind == "cancelled"
                 ? "The chat was discarded." : "The chat could not be created."))
+        case "failed" where answer.allows("retry_delivery"):
+            state = .failed(answer.error ?? "The chat was created, and its first message was not delivered.")
+        case "failed":
+            // Final: the server will not change it, so it is not asked about again.
+            state = .failed(answer.error ?? "The chat could not be created.")
         default:
             state = .waiting(answer.error)
         }

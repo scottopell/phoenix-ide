@@ -1,0 +1,65 @@
+# Local Read-Only MCP Capability Broker — Executive Summary
+
+The broker gives a same-host program two operations—discover and call—on explicitly approved MCP
+read tools. The operator pins the saved OAuth grant per client. A refresh can rotate tokens without
+changing the grant; a fresh authorization requires reapproval even when the endpoint and scopes are
+identical. Neither a model nor a conversation is involved.
+
+Start with the [v1 client and synthetic inventory recipe](../../docs/mcp-broker-client.md). The
+fixture uses a fake calendar, not a Phoenix calendar integration. For grant inspection, send
+`GET /api/mcp/status?broker_grant=<url-encoded-slot>` directly over the existing verified TLS owner
+channel or direct loopback development HTTP; do not proxy it or give the consumer the owner
+credential. `review_required` means mechanically eligible; it does not verify the account or scope
+semantics. This recipe does not qualify any live provider.
+
+## Status and Remaining Gates
+
+The broker defaults to off. The code paths below identify where each requirement is implemented.
+Use the pull request's exact-head check results for verification evidence. The Python/Unix/TLS
+fixture is a separate local run because it requires a four-second wall-clock budget.
+
+| Requirement | Source to inspect |
+| --- | --- |
+| REQ-MCPB-001: Policy | `Policy::load`, `Policy::authorize`; one startup snapshot for discover and call. |
+| REQ-MCPB-002: Local transport and host lifetime | `Listener::bind`, `Listener::serve`, `Host::stop`; the listener admits at most eight connections and closes excess connections without a `busy` reply. |
+| REQ-MCPB-003: Owner inspection | `mcp_status`, `inspect`, `McpClientManager::broker_review_source`, `Database::mcp_broker_grant_metadata`; separate from ordinary status and never reads tokens. |
+| REQ-MCPB-004: Grant binding | `Service::eligible`, `Service::check_bearer`, `Database::mcp_broker_grant`; OAuth exchange/refresh lineage is specified by REQ-MCP-012. |
+| REQ-MCPB-005: Upstream session | `ReadSession::open`, `ReadSession::catalog`, `ReadSession::call`; the adapter caps a frame at 512 KiB and a catalog at 1 MiB, 16 pages and 512 tools. The smaller local reply cap still applies. |
+| REQ-MCPB-006: Discover and call | `Request`, `Service::connected`, `source_revision`, `schema_revision`. |
+| REQ-MCPB-007: Results and failures | `Reply`, `object_result`, `dispatch_state`; no provider-specific output mapping. |
+
+Before delivery, record evidence for:
+
+- **Grant lifecycle and inspection:** synthetic old-database migration preserving grants,
+  registrations, and pending removals; same-grant rotation and late-refresh refusal after
+  replacement/deletion through production persistence paths. Exercise the exact owner route on a
+  running disposable instance with the broker off, including direct peer/auth checks, unchanged
+  ordinary status, no secret output and no upstream I/O.
+- **Complete traversal over real sockets:** synthetic TLS Streamable HTTP through the Unix socket,
+  POST JSON and SSE, structured and JSON-text results, and a second unrelated read tool. Prove the
+  demo completes across a same-grant refresh, never accepts a plausible terminal page from a
+  replacement grant (including after reapproval), and stops at the example's four-second total
+  deadline even when the broker could later return a valid page. Run the disposable
+  inspect/configure/discover/call/revoke sequence without touching real credentials or user
+  configuration.
+- **Refusal and shutdown:** exercise bad keys/peers, policy and catalog refusals, bearer
+  expiry/removal, stale capabilities, redirects, auth rejections, deadlines, size bounds, socket
+  ownership, restart and shutdown. Assert no disallowed dispatch or replay and scan logs for
+  synthetic credential, payload and upstream-diagnostic sentinels. Run the ordinary MCP and
+  Coordinator regressions; distinguish the Linux and macOS checks actually run.
+- **PR gates:** record `./dev.py` validation and required CI on the final head; run Codex on the
+  exact final base/head and repeat review and checks after fixes. Report unavailable gates
+  separately. Delivery stops at an open PR, before merge, deployment or activation.
+
+## Supported Integrations
+
+V1 needs a native HTTPS Streamable HTTP endpoint, an existing resource-bound OAuth grant with exact
+provider-enforced read-only scopes, and reviewed tools that return JSON objects. A server may
+advertise writes; the broker filters by approved tool name, not by inspecting effects. Being
+connected in ordinary Phoenix is not sufficient. Static or no-auth HTTP, stdio and its wrappers,
+mixed/unknown scopes, prose-only results, session-bound application cursors, and required server
+callbacks do not qualify. A consumer should report incomplete coverage instead of switching to owner
+chat, a subprocess, or a different account.
+
+See [requirements](requirements.md) and
+[ADR-383](../adrs/383_bind-local-mcp-capabilities-to-saved-grants.md).

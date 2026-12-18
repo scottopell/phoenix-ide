@@ -1089,51 +1089,66 @@ const MIGRATIONS: &[Migration] = &[
     },
     Migration {
         version: 207,
+        name: "named_coordinators",
+        sql: include_str!("migrations/named_coordinators.sql"),
+    },
+    Migration {
+        version: 208,
+        name: "ember_topic_shadow_recap",
+        sql: include_str!("ember_topics/schema.sql"),
+    },
+    Migration {
+        version: 209,
+        name: "mcp_oauth_grant_lineage",
+        sql: include_str!("migrations/mcp_oauth_grant_lineage.sql"),
+    },
+    Migration {
+        version: 210,
         name: "named_project_blueprints",
         sql: include_str!("migrations/named_project_blueprints.sql"),
     },
     Migration {
-        version: 208,
+        version: 211,
         name: "product_creation_project_capture",
         sql: include_str!("migrations/product_creation_project_capture.sql"),
     },
     Migration {
-        version: 209,
+        version: 212,
         name: "project_workspace_plans",
         sql: include_str!("migrations/project_workspace_plans.sql"),
     },
     Migration {
-        version: 210,
+        version: 213,
         name: "project_workspace_composition_authority",
         sql: include_str!("migrations/project_workspace_composition_authority.sql"),
     },
     Migration {
-        version: 211,
+        version: 214,
         name: "project_workspace_composition_cleanup_intent",
         sql: include_str!("migrations/project_workspace_composition_cleanup_intent.sql"),
     },
     Migration {
-        version: 212,
+        version: 215,
         name: "project_composition_parent_binding",
         sql: include_str!("migrations/project_composition_parent_binding.sql"),
     },
     Migration {
-        version: 213,
+        version: 216,
         name: "project_composition_no_stage_cleanup",
         sql: include_str!("migrations/project_composition_no_stage_cleanup.sql"),
     },
     Migration {
-        version: 214,
+        version: 217,
         name: "project_composition_link_receipts",
         sql: include_str!("migrations/project_composition_link_receipts.sql"),
     },
     Migration {
-        version: 215,
+        version: 218,
         name: "project_composition_work_scope_environment",
         sql: include_str!("migrations/project_composition_work_scope_environment.sql"),
     },
     Migration {
-        version: 216,
+        version: 219,
         name: "project_managed_registration_witness",
         sql: include_str!("migrations/project_managed_registration_witness.sql"),
     },
@@ -13090,7 +13105,7 @@ async fn apply_pending_migration(
         return Ok(());
     }
 
-    if migration.version == 215 {
+    if migration.version == 218 {
         project_composition_environment::run(pool, migration).await?;
         return Ok(());
     }
@@ -14030,7 +14045,7 @@ END;
 ";
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use sqlx::sqlite::SqlitePoolOptions;
 
@@ -14290,10 +14305,7 @@ mod tests {
             .await
             .unwrap();
         let pool = db.pool().clone();
-        let coordinator = db
-            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
-            .await
-            .unwrap();
+        let coordinator = seed_legacy_ember(&db).await;
         let source_product_id = coordinator.product_conversation_id.to_string();
         sqlx::raw_sql(
             "INSERT INTO product_conversations(id,kind,ordinary_lifecycle) VALUES('owner','ordinary','open');
@@ -16451,10 +16463,7 @@ mod tests {
     #[allow(clippy::too_many_lines, clippy::type_complexity)]
     async fn migration_150_preserves_populated_graphs_and_terminal_delivery_rules() {
         let (db, source_product) = migration_150_fixture(false).await;
-        let coordinator = db
-            .get_or_create_coordinator(None, phoenix_core::llm_language::LlmLanguage::default())
-            .await
-            .unwrap();
+        let coordinator = seed_legacy_ember(&db).await;
         sqlx::raw_sql(
             "CREATE TABLE migration_150_identity_refs (
                  identity_id TEXT PRIMARY KEY REFERENCES subscription_delivery_identities(id)
@@ -17355,6 +17364,235 @@ mod tests {
         );
     }
 
+    pub(crate) async fn seed_legacy_ember(db: &crate::Database) -> crate::Conversation {
+        sqlx::raw_sql(
+            "INSERT INTO product_conversations (id, kind, ordinary_lifecycle)
+                 VALUES ('legacy-ember-product', 'coordinator', NULL);
+             INSERT INTO conversations (id, product_conversation_id, slug, title, coordinator_head,
+                 user_initiated, state, state_kind, state_updated_at, created_at, updated_at, archived,
+                 transcript_generation, cm_kind, runtime_role)
+                 VALUES ('legacy-ember-root', 'legacy-ember-product', 'legacy-ember', 'Coordinator', 1,
+                     0, '{\"type\":\"idle\"}', 'idle', '2026-01-01T00:00:00Z',
+                     '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', 0, 1, 'explore', 'coordinator');",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        db.get_conversation("legacy-ember-root").await.unwrap()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn migration_207_named_coordinators_preserves_ember_history_home_authority_and_delivery()
+    {
+        use crate::{named_coordinators::CoordinatorIdentity, ContinueOutcome};
+        use phoenix_core::domain::sm_event::SteerEntry;
+        use phoenix_core::llm_language::LlmLanguage;
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("ember-migration.db");
+        let path = path.to_str().unwrap();
+        let prior = crate::Database::open_prefix_for_test(path, 206)
+            .await
+            .unwrap();
+        let ember = seed_legacy_ember(&prior).await;
+        let worker = prior
+            .create_conversation(
+                "watched-worker",
+                "watched-worker",
+                "/synthetic",
+                true,
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        prior
+            .watch_product_conversation(&worker.product_conversation_id)
+            .await
+            .unwrap();
+        let mut tx = prior.pool().begin_with("BEGIN IMMEDIATE").await.unwrap();
+        sqlx::raw_sql(
+            "PRAGMA defer_foreign_keys = ON;
+             INSERT INTO product_continuation_reservations VALUES
+                 ('legacy-ember-root', 'legacy-ember-leaf', 'legacy-ember-product');
+             UPDATE conversations SET continued_in_conv_id = 'legacy-ember-leaf', coordinator_head = 0
+                 WHERE id = 'legacy-ember-root';
+             INSERT INTO conversations (id, product_conversation_id, slug, coordinator_head,
+                 user_initiated, state, state_kind, state_updated_at, created_at, updated_at, cm_kind, runtime_role)
+                 VALUES ('legacy-ember-leaf', 'legacy-ember-product', 'legacy-ember-2', 1, 0,
+                     '{\"type\":\"idle\"}', 'idle', '2026-01-02T00:00:00Z', '2026-01-02T00:00:00Z',
+                     '2026-01-02T00:00:00Z', 'explore', 'coordinator');
+             DELETE FROM product_continuation_reservations WHERE predecessor_conversation_id = 'legacy-ember-root';
+             INSERT INTO work_scopes (id, authority_kind, environment_kind, cwd, created_at, updated_at)
+                 VALUES ('legacy-ember-home', 'work', 'coordinator_home', '/synthetic/coordinator', '2026-01-02', '2026-01-02');
+             INSERT INTO app_settings (key, value) VALUES ('coordinator_authority', 'Synthetic saved authorization');
+             INSERT INTO coordinator_watch_events (event_id, watch_id, source_occurrence_kind,
+                     source_occurrence_id, source_generation, source_transcript_id, terminal_kind, occurred_at_us)
+                 SELECT 'legacy-watch-event', id, 'direct_turn', 'test-occurrence', 1, 'watched-worker', 'completed', 42
+                 FROM coordinator_watches;",
+        )
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        for (id, transcript) in [
+            ("ember-root-message", ember.id.as_str()),
+            ("ember-leaf-message", "legacy-ember-leaf"),
+        ] {
+            prior
+                .add_message(id, transcript, &crate::MessageContent::user(id), None, None)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            prior
+                .pending_coordinator_watch_events(10)
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        prior.pool().close().await;
+
+        let db = crate::Database::open(path).await.unwrap();
+        assert_eq!(run_through_for_test(db.pool(), 207).await.unwrap(), 1);
+        run_pending_migrations(db.pool()).await.unwrap();
+        assert_eq!(
+            db.coordinator_identity(&ember.product_conversation_id)
+                .await
+                .unwrap(),
+            CoordinatorIdentity::Ember
+        );
+        assert_eq!(
+            db.coordinator_product_id_by_name("ember").await.unwrap(),
+            Some(ember.product_conversation_id.clone())
+        );
+        let home = db
+            .initialize_coordinator_work_scope("/synthetic/coordinator")
+            .await
+            .unwrap();
+        assert_eq!(home.work_scope_id.as_str(), "legacy-ember-home");
+        for (id, transcript) in [
+            ("ember-root-message", ember.id.as_str()),
+            ("ember-leaf-message", "legacy-ember-leaf"),
+        ] {
+            assert_eq!(
+                db.get_conversation(transcript)
+                    .await
+                    .unwrap()
+                    .attached_work_scope_id,
+                Some(home.work_scope_id.clone())
+            );
+            assert_eq!(
+                db.get_message_by_id_in_conversation(transcript, id)
+                    .await
+                    .unwrap()
+                    .message_id,
+                id
+            );
+        }
+        assert_eq!(
+            db.chain_members_forward(&ember.id).await.unwrap(),
+            [ember.id.as_str(), "legacy-ember-leaf"]
+        );
+        assert_eq!(
+            db.read_coordinator_authority("legacy-ember-leaf")
+                .await
+                .unwrap()
+                .as_str(),
+            "Synthetic saved authorization"
+        );
+
+        let lang = LlmLanguage::default();
+        let named = db
+            .provision_named_coordinator("helper", "mock", lang, "mock")
+            .await
+            .unwrap();
+        let named_head: String =
+            sqlx::query_scalar("SELECT id FROM conversations WHERE product_conversation_id = ?1")
+                .bind(named.as_str())
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
+        assert!(db.read_coordinator_authority(&named_head).await.is_err());
+        assert_eq!(
+            db.coordinator_watch_target().await.unwrap().as_deref(),
+            Some("legacy-ember-leaf")
+        );
+        db.update_conversation_state(
+            "legacy-ember-leaf",
+            &crate::ConvState::ContextExhausted {
+                summary: "synthetic handoff".into(),
+            },
+        )
+        .await
+        .unwrap();
+        let ContinueOutcome::Created(ember_next) =
+            db.continue_conversation("legacy-ember-leaf").await.unwrap()
+        else {
+            panic!("expected Ember successor");
+        };
+        assert_eq!(
+            ember_next.product_conversation_id,
+            ember.product_conversation_id
+        );
+        assert_eq!(ember_next.attached_work_scope_id, Some(home.work_scope_id));
+        db.pool().close().await;
+        let db = crate::Database::open(path).await.unwrap();
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
+        assert_eq!(
+            db.coordinator_watch_target().await.unwrap(),
+            Some(ember_next.id.clone())
+        );
+        assert_eq!(
+            db.pending_coordinator_watch_events(10).await.unwrap()[0].event_id,
+            "legacy-watch-event"
+        );
+
+        for wrong_target in [named_head.as_str(), "legacy-ember-leaf"] {
+            assert!(sqlx::query("INSERT INTO steering_messages (message_id, conversation_id, ordinal, text, origin_kind, origin_subscription_event_id)
+                     VALUES ('wrong-target', ?1, 0, 'synthetic update', 'subscription_event', 'legacy-watch-event')")
+                .bind(wrong_target).execute(db.pool()).await.is_err());
+        }
+        assert_eq!(
+            db.pending_coordinator_watch_events(10).await.unwrap().len(),
+            1
+        );
+        let event = SteerEntry {
+            text: "synthetic update".into(),
+            origin: crate::InputOrigin::SubscriptionEvent {
+                event_id: "legacy-watch-event".into(),
+            },
+            llm_text: None,
+            images: vec![],
+            files: vec![],
+            message_id: "legacy-watch-input".into(),
+            user_agent: None,
+            skill_invocation: None,
+        };
+        assert_eq!(
+            db.append_steering_entry(&ember_next.id, &event, "synthetic fingerprint")
+                .await
+                .unwrap(),
+            0
+        );
+        assert!(db
+            .append_steering_entry(&ember_next.id, &event, "synthetic fingerprint")
+            .await
+            .is_err());
+        assert!(db
+            .pending_coordinator_watch_events(10)
+            .await
+            .unwrap()
+            .is_empty());
+        let recipient: String = sqlx::query_scalar("SELECT accepted_transcript_id FROM coordinator_watch_events WHERE event_id = 'legacy-watch-event'")
+            .fetch_one(db.pool()).await.unwrap();
+        assert_eq!(recipient, ember_next.id);
+        assert_eq!(db.steering_queue_depth(&recipient).await.unwrap(), 1);
+        assert_eq!(db.steering_queue_depth(&named_head).await.unwrap(), 0);
+    }
+
     #[tokio::test]
     async fn migration_206_adds_creation_workspace_defaulting_existing_jobs_to_managed() {
         let db = crate::Database::open_in_memory_prefix_for_test(205)
@@ -17413,11 +17651,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn migration_211_adds_durable_project_composition_cleanup_state() {
-        let db = crate::Database::open_in_memory_prefix_for_test(210)
+    async fn migration_214_adds_durable_project_composition_cleanup_state() {
+        let db = crate::Database::open_in_memory_prefix_for_test(213)
             .await
             .unwrap();
-        assert_eq!(run_through_for_test(db.pool(), 211).await.unwrap(), 1);
+        assert_eq!(run_through_for_test(db.pool(), 214).await.unwrap(), 1);
 
         let columns: Vec<(String, Option<String>)> = sqlx::query_as(
             "SELECT name, dflt_value FROM pragma_table_info('project_workspace_composition_stage_claims')",
@@ -17433,16 +17671,19 @@ mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
-        (216, "project_managed_registration_witness"),
-        (215, "project_composition_work_scope_environment"),
-        (214, "project_composition_link_receipts"),
-        (213, "project_composition_no_stage_cleanup"),
-        (212, "project_composition_parent_binding"),
-        (211, "project_workspace_composition_cleanup_intent"),
-        (210, "project_workspace_composition_authority"),
-        (209, "project_workspace_plans"),
-        (208, "product_creation_project_capture"),
-        (207, "named_project_blueprints"),
+        (219, "project_managed_registration_witness"),
+        (218, "project_composition_work_scope_environment"),
+        (217, "project_composition_link_receipts"),
+        (216, "project_composition_no_stage_cleanup"),
+        (215, "project_composition_parent_binding"),
+        (214, "project_workspace_composition_cleanup_intent"),
+        (213, "project_workspace_composition_authority"),
+        (212, "project_workspace_plans"),
+        (211, "product_creation_project_capture"),
+        (210, "named_project_blueprints"),
+        (209, "mcp_oauth_grant_lineage"),
+        (208, "ember_topic_shadow_recap"),
+        (207, "named_coordinators"),
         (206, "product_creation_workspace"),
         (205, "task_proposal_decisions"),
         (204, "mcp_oauth_loopback_registrations"),
@@ -23446,8 +23687,8 @@ mod tests {
     async fn migration_022_creates_mcp_oauth_tables() {
         let pool = test_pool().await;
         setup_conversations_table(&pool).await;
-
-        run_pending_migrations(&pool).await.unwrap();
+        let end = MIGRATIONS.partition_point(|migration| migration.version <= 22);
+        run_migration_list(&pool, &MIGRATIONS[..end]).await.unwrap();
 
         let reg_columns: Vec<String> = sqlx::query("PRAGMA table_info(mcp_oauth_registrations)")
             .fetch_all(&pool)
@@ -23508,6 +23749,111 @@ mod tests {
             dup.is_err(),
             "second token row for one server must violate the primary key"
         );
+    }
+
+    #[tokio::test]
+    async fn migration_209_assigns_durable_ids_to_legacy_oauth_grants() {
+        use crate::{Database, McpOAuthRegistrationRow, McpOAuthTokenWrite};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("legacy-oauth.db");
+        let path = path.to_str().unwrap();
+        let prior = Database::open_prefix_for_test(path, 208).await.unwrap();
+        let registration = prior
+            .retain_mcp_oauth_loopback_registration(&McpOAuthRegistrationRow {
+                auth_server: "https://auth.example".into(),
+                client_id: "legacy-client".into(),
+                client_secret: None,
+                token_endpoint_auth_method: "none".into(),
+                redirect_uri: Some("http://127.0.0.1:49173/callback".into()),
+            })
+            .await
+            .unwrap();
+        let tokens = [
+            McpOAuthTokenWrite {
+                server_name: "legacy-shared".into(),
+                resource_uri: "https://mcp.example/shared?tenant=demo".into(),
+                scopes: "calendar.read events.read".into(),
+                access_token: "legacy-access".into(),
+                refresh_token: Some("legacy-refresh".into()),
+                expires_at: 1_900_000_000,
+                loopback_registration_id: None,
+            },
+            McpOAuthTokenWrite {
+                server_name: "legacy-loopback".into(),
+                resource_uri: "https://mcp.example/bound".into(),
+                scopes: "notes.read".into(),
+                access_token: "legacy-loopback-access".into(),
+                refresh_token: None,
+                expires_at: 1_900_000_001,
+                loopback_registration_id: Some(registration.id),
+            },
+        ];
+        for token in &tokens {
+            sqlx::query(
+                "INSERT INTO mcp_oauth_tokens
+                    (server_name, resource_uri, scopes, access_token, refresh_token, expires_at,
+                     loopback_registration_id)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )
+            .bind(&token.server_name)
+            .bind(&token.resource_uri)
+            .bind(&token.scopes)
+            .bind(&token.access_token)
+            .bind(&token.refresh_token)
+            .bind(token.expires_at)
+            .bind(token.loopback_registration_id)
+            .execute(prior.pool())
+            .await
+            .unwrap();
+        }
+        prior
+            .record_mcp_oauth_removal("legacy-loopback")
+            .await
+            .unwrap();
+        prior
+            .record_mcp_oauth_removal("already-missing")
+            .await
+            .unwrap();
+        prior.pool().close().await;
+
+        let mut original_ids = None;
+        for _ in 0..2 {
+            let db = Database::open(path).await.unwrap();
+            run_pending_migrations(db.pool()).await.unwrap();
+            let mut ids = Vec::new();
+            for token in &tokens {
+                let row = db
+                    .get_mcp_oauth_token(&token.server_name)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                assert!(row.token == *token);
+                ids.push(row.grant_id);
+            }
+            assert_ne!(ids[0], ids[1]);
+            if let Some(original_ids) = &original_ids {
+                assert_eq!(&ids, original_ids);
+            } else {
+                original_ids = Some(ids);
+            }
+            assert_eq!(
+                db.get_mcp_oauth_loopback_registration_by_id(registration.id)
+                    .await
+                    .unwrap(),
+                registration
+            );
+            assert_eq!(
+                db.pending_mcp_oauth_removals().await.unwrap(),
+                ["already-missing", "legacy-loopback"]
+            );
+            assert!(sqlx::query("PRAGMA foreign_key_check(mcp_oauth_tokens)")
+                .fetch_optional(db.pool())
+                .await
+                .unwrap()
+                .is_none());
+            db.pool().close().await;
+        }
     }
 
     #[tokio::test]

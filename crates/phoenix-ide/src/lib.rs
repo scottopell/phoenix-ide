@@ -31,9 +31,12 @@ mod coordinator_wait_coverage;
 mod coordinator_watch_delivery;
 mod discovery;
 pub mod drive_turn;
+mod ember_topics;
 pub(crate) mod git_ops;
+mod mcp_broker;
 mod mcp_oauth_store;
 mod message_expander;
+mod named_coordinators;
 mod pool_flight_record;
 mod reminder_delivery;
 mod reminder_service;
@@ -962,9 +965,17 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
     // Operator extensions exist before any runtime can be materialized,
     // including startup continuation recovery inside `AppState::new`.
     startup.enter("coordinator_extensions");
-    let coordinator_extensions = coordinator_extensions::ExtensionRuntime::new(
-        coordinator_extensions::ExtensionSnapshot::load_production(),
-    );
+    let named = named_coordinators::NamedCoordinators::load_production(auth_enabled);
+    named.provision(&db, &llm_registry).await?;
+    let coordinator_extensions =
+        coordinator_extensions::ExtensionRuntime::for_provisioned_coordinators(
+            &db,
+            coordinator_extensions::ExtensionSnapshot::load_production(),
+            named,
+        )
+        .await?;
+
+    let started_extensions = coordinator_extensions.prepare_named_recovery().await;
 
     // Create application state
     let state = AppState::new(
@@ -981,7 +992,9 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         &mut startup,
     )
     .await?;
-    tokio::spawn(async move { coordinator_extensions.connect().await });
+    if !started_extensions {
+        tokio::spawn(async move { coordinator_extensions.connect().await });
+    }
 
     startup.enter("start_background_services");
     if let Some(recorder) = resource_recorder {
@@ -1062,128 +1075,144 @@ pub async fn run_server() -> Result<(), Box<dyn std::error::Error>> {
         .browser_sessions()
         .start_reclaiming_abandoned_launches();
 
+    let mut broker = mcp_broker::Host::start(
+        state.db.clone(),
+        &runtime_for_fatal.external_effect_shutdown(),
+    );
     let app = create_router(state).layer(cors).layer(compression);
 
     startup.finish();
 
-    // The listener was bound earlier so the deployment report could record the
-    // real bind address (see above).
-    if let Some(loaded_tls) = loaded_tls {
-        tracing::info!(
-            mode = loaded_tls.mode,
-            cert = %loaded_tls.cert_path.display(),
-            key = %loaded_tls.key_path.display(),
-            ca = loaded_tls.ca_cert_path.as_ref().map(|p| p.display().to_string()),
-            "TLS enabled"
-        );
-        if let Err(error) = tls::serve_https(
-            listener,
-            app,
-            loaded_tls.server,
-            socket_activated,
-            fatal_local_authority_rx,
-            &runtime_for_fatal,
-            &bash_handles_for_shutdown,
-        )
-        .await
-        {
-            if let Some(deadline) = runtime_for_fatal.fatal_local_authority_deadline() {
-                tracing_handles.shutdown_tracer_until(deadline);
-            } else {
-                tracing_handles.shutdown_tracer();
-            }
-            return Err(error);
-        }
-    } else {
-        let stop_signals = hot_restart::stop_signals();
-        tracing::info!(
-            addr = %listener.local_addr()?,
-            socket_activated,
-            "Phoenix IDE server listening"
-        );
-
-        // Run the server with graceful shutdown on signals. The graceful
-        // drain is bounded by `tls::bounded_post_shutdown_drain` — same
-        // deadline as the HTTPS path, single source of truth. The bound
-        // must start when the shutdown signal fires, not at startup — so
-        // the server runs as a task, the signal is awaited separately,
-        // and `drain_tx` forks that signal into axum's own
-        // graceful-shutdown hook.
-        let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
-        let mut server = tokio::spawn(
-            // `into_make_service_with_connect_info` injects the real peer
-            // `SocketAddr` into each request's extensions so handlers like
-            // `auth_login` can key the login throttle on the unspoofable peer
-            // IP (the TLS path injects the same extension in `serve_https`).
-            axum::serve(
+    let serving_result: Result<(), Box<dyn std::error::Error>> = async {
+        // The listener was bound earlier so the deployment report could record the
+        // real bind address (see above).
+        if let Some(loaded_tls) = loaded_tls {
+            tracing::info!(
+                mode = loaded_tls.mode,
+                cert = %loaded_tls.cert_path.display(),
+                key = %loaded_tls.key_path.display(),
+                ca = loaded_tls.ca_cert_path.as_ref().map(|p| p.display().to_string()),
+                "TLS enabled"
+            );
+            if let Err(error) = tls::serve_https(
                 listener,
-                app.into_make_service_with_connect_info::<SocketAddr>(),
+                app,
+                loaded_tls.server,
+                socket_activated,
+                fatal_local_authority_rx,
+                &runtime_for_fatal,
+                &bash_handles_for_shutdown,
             )
-            .with_graceful_shutdown(async move {
-                let _ = drain_rx.await;
-            })
-            .into_future(),
-        );
-        let server_abort = server.abort_handle();
+            .await
+            {
+                if let Some(deadline) = runtime_for_fatal.fatal_local_authority_deadline() {
+                    tracing_handles.shutdown_tracer_until(deadline);
+                } else {
+                    tracing_handles.shutdown_tracer();
+                }
+                return Err(error);
+            }
+        } else {
+            let stop_signals = hot_restart::stop_signals();
+            tracing::info!(
+                addr = %listener.local_addr()?,
+                socket_activated,
+                "Phoenix IDE server listening"
+            );
 
-        tokio::select! {
-            // The server task ends on its own only via a fatal accept error.
-            joined = &mut server => joined??,
-            () = stop_signals.received() => {
-                runtime_for_fatal.begin_process_shutdown();
-                let _ = drain_tx.send(());
-                let deadline = runtime_for_fatal
-                    .fatal_local_authority_deadline()
-                    .expect("process shutdown deadline must be set before HTTP drain");
-                let shutdown = tls::bounded_post_shutdown_drain_until(
-                    deadline,
-                    tls::drain_concurrently(runtime_for_fatal.drain_process_shutdown(), &mut server),
-                    "HTTP",
-                );
-                tokio::pin!(shutdown);
-                tokio::select! {
-                    result = &mut shutdown => match result {
-                        Some(joined) => joined??,
-                        None => server_abort.abort(),
-                    },
-                    boundary = tls::wait_for_fatal_local_authority(&mut fatal_local_authority_rx) => {
-                        tracing::error!(?boundary, "fatal local SQLite authority loss during HTTP drain");
-                        let fatal_tail = async {
-                            runtime_for_fatal.fence_fatal_local_authority().await;
-                            crate::tools::bash::shutdown_kill_tree_until(deadline, &bash_handles_for_shutdown).await;
-                        };
-                        let _ = tls::bounded_post_shutdown_drain_until(
-                            deadline,
-                            fatal_tail,
-                            "HTTP fatal authority during drain",
-                        ).await;
-                        tracing_handles.shutdown_tracer_until(deadline);
-                        return Err(FatalLocalAuthorityExit.into());
+            // Run the server with graceful shutdown on signals. The graceful
+            // drain is bounded by `tls::bounded_post_shutdown_drain` — same
+            // deadline as the HTTPS path, single source of truth. The bound
+            // must start when the shutdown signal fires, not at startup — so
+            // the server runs as a task, the signal is awaited separately,
+            // and `drain_tx` forks that signal into axum's own
+            // graceful-shutdown hook.
+            let (drain_tx, drain_rx) = tokio::sync::oneshot::channel::<()>();
+            let mut server = tokio::spawn(
+                // `into_make_service_with_connect_info` injects the real peer
+                // `SocketAddr` into each request's extensions so handlers like
+                // `auth_login` can key the login throttle on the unspoofable peer
+                // IP (the TLS path injects the same extension in `serve_https`).
+                axum::serve(
+                    listener,
+                    app.into_make_service_with_connect_info::<SocketAddr>(),
+                )
+                .with_graceful_shutdown(async move {
+                    let _ = drain_rx.await;
+                })
+                .into_future(),
+            );
+            let server_abort = server.abort_handle();
+
+            tokio::select! {
+                // The server task ends on its own only via a fatal accept error.
+                joined = &mut server => joined??,
+                () = stop_signals.received() => {
+                    runtime_for_fatal.begin_process_shutdown();
+                    let _ = drain_tx.send(());
+                    let deadline = runtime_for_fatal
+                        .fatal_local_authority_deadline()
+                        .expect("process shutdown deadline must be set before HTTP drain");
+                    let shutdown = tls::bounded_post_shutdown_drain_until(
+                        deadline,
+                        tls::drain_concurrently(runtime_for_fatal.drain_process_shutdown(), &mut server),
+                        "HTTP",
+                    );
+                    tokio::pin!(shutdown);
+                    tokio::select! {
+                        result = &mut shutdown => match result {
+                            Some(joined) => joined??,
+                            None => server_abort.abort(),
+                        },
+                        boundary = tls::wait_for_fatal_local_authority(&mut fatal_local_authority_rx) => {
+                            tracing::error!(?boundary, "fatal local SQLite authority loss during HTTP drain");
+                            let fatal_tail = async {
+                                runtime_for_fatal.fence_fatal_local_authority().await;
+                                crate::tools::bash::shutdown_kill_tree_until(deadline, &bash_handles_for_shutdown).await;
+                            };
+                            let _ = tls::bounded_post_shutdown_drain_until(
+                                deadline,
+                                fatal_tail,
+                                "HTTP fatal authority during drain",
+                            ).await;
+                            tracing_handles.shutdown_tracer_until(deadline);
+                            return Err(FatalLocalAuthorityExit.into());
+                        }
                     }
                 }
-            }
-            boundary = tls::wait_for_fatal_local_authority(&mut fatal_local_authority_rx) => {
-                tracing::error!(?boundary, "fatal local SQLite authority loss; stopping without database cleanup");
-                let _ = drain_tx.send(());
-                let deadline = runtime_for_fatal
-                    .fatal_local_authority_deadline()
-                    .expect("fatal authority deadline must be set before HTTP drain");
-                let fatal_tail = async {
-                    let _ = tls::drain_concurrently(
-                        runtime_for_fatal.fence_fatal_local_authority(),
-                        &mut server,
-                    )
-                    .await;
-                    crate::tools::bash::shutdown_kill_tree_until(deadline, &bash_handles_for_shutdown).await;
-                };
-                if tls::bounded_post_shutdown_drain_until(deadline, fatal_tail, "HTTP fatal authority").await.is_none() {
-                    server_abort.abort();
+                boundary = tls::wait_for_fatal_local_authority(&mut fatal_local_authority_rx) => {
+                    tracing::error!(?boundary, "fatal local SQLite authority loss; stopping without database cleanup");
+                    let _ = drain_tx.send(());
+                    let deadline = runtime_for_fatal
+                        .fatal_local_authority_deadline()
+                        .expect("fatal authority deadline must be set before HTTP drain");
+                    let fatal_tail = async {
+                        let _ = tls::drain_concurrently(
+                            runtime_for_fatal.fence_fatal_local_authority(),
+                            &mut server,
+                        )
+                        .await;
+                        crate::tools::bash::shutdown_kill_tree_until(deadline, &bash_handles_for_shutdown).await;
+                    };
+                    if tls::bounded_post_shutdown_drain_until(deadline, fatal_tail, "HTTP fatal authority").await.is_none() {
+                        server_abort.abort();
+                    }
+                    tracing_handles.shutdown_tracer_until(deadline);
+                    return Err(FatalLocalAuthorityExit.into());
                 }
-                tracing_handles.shutdown_tracer_until(deadline);
-                return Err(FatalLocalAuthorityExit.into());
             }
         }
-    }
+
+        Ok(())
+    }.await;
+    let broker_deadline = runtime_for_fatal
+        .fatal_local_authority_deadline()
+        .unwrap_or_else(|| phoenix_time::timer::Instant::now() + std::time::Duration::from_secs(1));
+    let _ =
+        tls::bounded_post_shutdown_drain_until(broker_deadline, broker.stop(), "local MCP broker")
+            .await;
+    drop(broker);
+    serving_result?;
 
     // Flush in-flight Datadog spans to the agent before we kill child
     // processes and exit. Bounded by a 1s timeout inside shutdown_tracer.

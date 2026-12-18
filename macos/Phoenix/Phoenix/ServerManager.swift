@@ -759,15 +759,43 @@ final class ServerManager: ObservableObject {
     private var logPublicationOperation: UUID?
     private var launchedBundledInstance: LaunchedBundledInstance?
     private let keychain: any PackagedSidecarSecretProvider
+    private let managedCLI: ManagedLaunchdCLI
 
-    init(keychain: any PackagedSidecarSecretProvider = KeychainStore()) {
+    struct ManagedEditor {
+        let id = UUID()
+        let operation: ConnectionOperationToken
+        let agent: VerifiedLocalLaunchAgent
+        let document: ManagedConfigDocument
+    }
+
+    @Published private(set) var managedEditor: ManagedEditor?
+    @Published private(set) var managedReadOnlyReason: String?
+    @Published private(set) var managedFeedback: String?
+    @Published private(set) var managedRestartProgress: ManagedRestart.Progress?
+    @Published private(set) var managedBusy = false
+    @Published private(set) var managedPendingConfig: URL?
+    var fetchManagedDeployment: (@MainActor (PhoenixOrigin, ConnectionOperationToken) async throws -> DeploymentInfo)?
+    private var managedEditorRequest = UUID()
+    private var managedReconnectOrigin: PhoenixOrigin?
+    private var managedReconnectDeployment: (VersionInfo, DeploymentInfo)?
+
+    init(
+        keychain: any PackagedSidecarSecretProvider = KeychainStore(),
+        managedCLI: ManagedLaunchdCLI = ManagedLaunchdCLI()
+    ) {
         self.keychain = keychain
+        self.managedCLI = managedCLI
         ConfigurationStore.removeLegacyPlaintextSecret()
     }
 
     var currentOperationToken: ConnectionOperationToken { ConnectionOperationToken(id: operationAuthority.id) }
 
     func connect() {
+        guard !managedBusy else { return }
+        connectSelected()
+    }
+
+    private func connectSelected(forcedMode: ServerMode? = nil) {
         guard !terminationInProgress else { return }
         resetBrowserOwnedStateForOperationTransition()
         bundledReconnectQueue.cancel()
@@ -777,7 +805,7 @@ final class ServerManager: ObservableObject {
         let operation = operationAuthority.replace()
         logPublicationOperation = nil
         do {
-            let selected = try ConfigurationStore.load()
+            let selected = try forcedMode ?? ConfigurationStore.load()
             mode = selected
             webOrigin = selected.origin
             switch selected {
@@ -795,6 +823,7 @@ final class ServerManager: ObservableObject {
     }
 
     func reconnect() {
+        guard !managedBusy else { return }
         do {
             let candidate = try ConfigurationStore.load()
             let request = ServerReconnectRequest.evaluate(
@@ -821,7 +850,7 @@ final class ServerManager: ObservableObject {
     }
 
     func reconnect(_ request: ServerReconnectRequest) throws {
-        guard request.requiresReconnect else { return }
+        guard !managedBusy, request.requiresReconnect else { return }
         switch mode {
         case .bundled?:
             transitionFromBundled(to: request)
@@ -851,6 +880,7 @@ final class ServerManager: ObservableObject {
         guard let selected = mode else { return }
         guard let version = currentVersion else { return }
         if deployment.build.version != version.version || deployment.build.gitSHA != version.gitSHA {
+            managedReconnectDeployment = nil
             state = .unavailable(FailureState(
                 version: version,
                 message: "Phoenix restarted while its deployment was being verified. Reconnect to verify the new build."
@@ -860,16 +890,22 @@ final class ServerManager: ObservableObject {
         let nextState: ConnectionState
         if let violation = deploymentViolation(deployment, for: selected, version: version) {
             nextState = .failed(FailureState(version: version, message: violation))
+        } else if let reconnectOrigin = managedReconnectOrigin {
+            guard selected.origin == reconnectOrigin, let operation, operation == currentOperationToken else { return }
+            managedReconnectDeployment = (version, deployment)
+            return
         } else {
             nextState = .ready(version, deployment)
         }
         guard operation.map({ $0.id == operationAuthority.id }) ?? true else { return }
+        managedReconnectDeployment = nil
         state = nextState
     }
 
     func deploymentRequiresAuthentication(operation: ConnectionOperationToken? = nil) {
         guard operation.map({ $0.id == operationAuthority.id }) ?? true else { return }
         guard let version = currentVersion else { return }
+        managedReconnectDeployment = nil
         let nextState = ConnectionState.authenticationRequired(version)
         guard operation.map({ $0.id == operationAuthority.id }) ?? true else { return }
         state = nextState
@@ -878,6 +914,7 @@ final class ServerManager: ObservableObject {
     func deploymentVerificationFailed(_ message: String, operation: ConnectionOperationToken? = nil) {
         guard operation.map({ $0.id == operationAuthority.id }) ?? true else { return }
         guard state.canDisplayWebView else { return }
+        managedReconnectDeployment = nil
         let nextState = ConnectionState.unavailable(FailureState(version: currentVersion, message: message))
         guard operation.map({ $0.id == operationAuthority.id }) ?? true else { return }
         state = nextState
@@ -960,6 +997,9 @@ final class ServerManager: ObservableObject {
     }
 
     private func resetBrowserOwnedStateForOperationTransition() {
+        managedEditor = nil
+        managedReadOnlyReason = nil
+        if !managedBusy { managedFeedback = nil }
         recentLogLines = []
     }
 
@@ -1406,5 +1446,151 @@ final class ServerManager: ObservableObject {
     private func releaseOwnerLock() {
         ownerLease?.release()
         ownerLease = nil
+    }
+}
+
+
+extension ServerManager {
+    var managedConnectedOrigin: PhoenixOrigin? {
+        guard case .attached(let configuration) = mode, currentDeployment != nil else { return nil }
+        return configuration.origin
+    }
+
+    func refreshManagedEditor() async {
+        guard !managedBusy else { return }
+        let request = UUID()
+        managedEditorRequest = request
+        let operation = currentOperationToken
+        managedReadOnlyReason = nil
+        do {
+            let agent = try await verifyManagedAgent(operation: operation)
+            guard request == managedEditorRequest, !Task.isCancelled, !managedBusy else { return }
+            let document = try ManagedConfigStore.load(at: agent.configURL, exists: agent.configExists)
+            managedEditor = ManagedEditor(operation: operation, agent: agent, document: document)
+        } catch {
+            guard request == managedEditorRequest, operation == currentOperationToken,
+                  !Task.isCancelled, !managedBusy else { return }
+            managedEditor = nil
+            managedReadOnlyReason = error.localizedDescription
+        }
+    }
+
+    func saveManagedConfig(_ text: String, from editor: ManagedEditor) {
+        guard !managedBusy, managedEditor?.id == editor.id, editor.operation == currentOperationToken else { return }
+        managedBusy = true
+        managedFeedback = nil
+        Task {
+            defer { managedBusy = false }
+            do {
+                let agent = try await verifyManagedAgent(operation: editor.operation, matching: editor.agent)
+                let cli = managedCLI
+                let document = try await ManagedConfigStore.save(text, replacing: editor.document) { candidate in
+                    try await cli.validateConfig(using: agent.binaryURL, candidate: candidate)
+                } recheck: {
+                    _ = try await self.verifyManagedAgent(operation: editor.operation, matching: agent)
+                }
+                managedPendingConfig = agent.configURL
+                // If the file was absent, both the saved document and the renewed capability now describe an existing file.
+                let savedAgent = VerifiedLocalLaunchAgent(
+                    binaryURL: agent.binaryURL, configURL: agent.configURL, configExists: true,
+                    origin: agent.origin, pid: agent.pid, build: agent.build, socketActivated: agent.socketActivated
+                )
+                if editor.operation == currentOperationToken {
+                    managedEditor = ManagedEditor(operation: editor.operation, agent: savedAgent, document: document)
+                }
+            } catch {
+                managedFeedback = error.localizedDescription
+            }
+        }
+    }
+
+    func restartManagedServer(from editor: ManagedEditor) {
+        guard !managedBusy, managedEditor?.id == editor.id, editor.operation == currentOperationToken else { return }
+        managedBusy = true
+        managedFeedback = nil
+        Task {
+            var restartStarted = false
+            defer {
+                managedReconnectOrigin = nil
+                managedReconnectDeployment = nil
+                managedRestartProgress = nil
+                managedBusy = false
+            }
+            do {
+                let agent = try await verifyManagedAgent(operation: editor.operation, matching: editor.agent)
+                guard let selected = mode, selected.origin == agent.origin else { throw ManagedLaunchdError.deploymentUnavailable }
+                let outcome = try await ManagedRestart.run(
+                    from: agent,
+                    restart: { binary in
+                        restartStarted = true
+                        readinessTask?.cancel()
+                        _ = operationAuthority.replace()
+                        resetBrowserOwnedStateForOperationTransition()
+                        state = .restarting
+                        return try await managedCLI.restart(using: binary)
+                    },
+                    status: { try await managedCLI.status(using: $0, transactionID: $1) },
+                    reconnect: { _ in try await reconnectManagedServer(selected, inspecting: agent.binaryURL) },
+                    progress: { managedRestartProgress = $0 }
+                )
+                guard let (newVersion, deployment) = managedReconnectDeployment else {
+                    throw ManagedLaunchdError.deploymentUnavailable
+                }
+                if managedPendingConfig == outcome.agent.configURL { managedPendingConfig = nil }
+                managedFeedback = "Local server restarted."
+                state = .ready(newVersion, deployment)
+            } catch {
+                managedFeedback = error.localizedDescription
+                if restartStarted {
+                    let version = currentVersion
+                    readinessTask?.cancel()
+                    _ = operationAuthority.replace()
+                    state = .unavailable(FailureState(version: version, message: error.localizedDescription))
+                }
+            }
+        }
+    }
+
+    private func verifyManagedAgent(
+        operation: ConnectionOperationToken,
+        matching previous: VerifiedLocalLaunchAgent? = nil
+    ) async throws -> VerifiedLocalLaunchAgent {
+        guard let origin = managedConnectedOrigin, operation == currentOperationToken else {
+            throw ManagedLaunchdError.deploymentUnavailable
+        }
+        guard LaunchdInspection.isLoopback(origin) else {
+            throw ManagedLaunchdError.notLoopback
+        }
+        guard let fetchManagedDeployment else { throw ManagedLaunchdError.deploymentUnavailable }
+        let deployment = try await fetchManagedDeployment(origin, operation)
+        guard operation == currentOperationToken, managedConnectedOrigin == origin,
+              deployment == currentDeployment else { throw ManagedLaunchdError.deploymentUnavailable }
+        let inspection = try await managedCLI.inspect()
+        guard operation == currentOperationToken, managedConnectedOrigin == origin,
+              deployment == currentDeployment else { throw ManagedLaunchdError.deploymentUnavailable }
+        let agent = try inspection.verify(origin: origin, deployment: deployment)
+        if let previous, agent != previous { throw ManagedConfigStoreError.changed }
+        return agent
+    }
+
+    private func reconnectManagedServer(_ selected: ServerMode, inspecting binary: URL) async throws -> VerifiedLocalLaunchAgent {
+        managedReconnectOrigin = selected.origin
+        connectSelected(forcedMode: selected)
+        let operation = currentOperationToken
+        let clock = ContinuousClock()
+        let deadline = clock.now + .seconds(60)
+        while clock.now < deadline, currentOperationToken == operation {
+            if let (_, deployment) = managedReconnectDeployment {
+                let inspection = try await managedCLI.inspect(using: binary)
+                guard currentOperationToken == operation, state.canDisplayWebView,
+                      managedReconnectDeployment?.1 == deployment else {
+                    throw ManagedLaunchdError.deploymentUnavailable
+                }
+                return try inspection.verify(origin: selected.origin, deployment: deployment)
+            }
+            if state.failureViewModel != nil { throw ManagedLaunchdError.deploymentUnavailable }
+            try await clock.sleep(for: .milliseconds(100))
+        }
+        throw ManagedLaunchdError.deploymentUnavailable
     }
 }

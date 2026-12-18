@@ -9,6 +9,7 @@ export type ToolResultsScenarioFamily =
   | 'profiling'
   | 'grid'
   | 'subagents'
+  | 'coordinator-management'
   | 'mobile-spacing';
 
 export interface ToolResultsFixtureData {

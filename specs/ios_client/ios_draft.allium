@@ -250,6 +250,12 @@ rule UserStartsNote {
         note: ""
     )
     ensures: DraftSaveRequested(draft: draft)
+
+    @guidance
+        -- A selection in an eligible block starts the note the same way, and moving
+        -- its handles starts it again on the new passage while the note is blank
+        -- (REQ-IOS-025). Clearing that selection while the note is blank is
+        -- UserDiscardsNote.
 }
 
 rule UserEditsUnfinishedNote {
@@ -366,8 +372,11 @@ rule UserSendsDraft {
     ensures: SubmissionRecordRequested(draft: draft, local_id: local_id)
 
     @guidance
-        -- The transfer into the submission and its disk write are one versioned
-        -- save of the whole draft file. The unfinished note stays in the draft.
+        -- The transfer into the submission happens as the user sends, before
+        -- anything is awaited, so the composer shows the emptied draft at once.
+        -- The disk write follows as one versioned save of the whole draft file;
+        -- while it is outstanding the submission stays at recording, which no
+        -- delivery trigger moves. The unfinished note stays in the draft.
         -- A memory_only submission needs no write and records at once.
 }
 

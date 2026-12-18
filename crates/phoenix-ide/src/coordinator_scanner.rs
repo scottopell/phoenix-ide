@@ -18,7 +18,7 @@ use tokio::sync::Notify;
 
 use crate::runtime::{AdmittedOperation, RuntimeManager};
 
-mod model;
+pub(super) mod model;
 mod prompt;
 #[cfg(test)]
 mod quality;
@@ -350,7 +350,7 @@ async fn fail_attempt(
     );
 }
 
-fn metrics(response: &LlmResponse, elapsed_ms: u64) -> ScanMetrics {
+pub(super) fn metrics(response: &LlmResponse, elapsed_ms: u64) -> ScanMetrics {
     let observation = response.usage_observation;
     let any_observed = observation.input_total
         || observation.output

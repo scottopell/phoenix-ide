@@ -49,6 +49,8 @@ import { CopyButton } from './CopyButton';
 import { PatchFileSummary, containsUnifiedDiff } from './PatchFileSummary';
 import { BrowserProfileResponseView, STRUCTURED_PROFILE_ACTIONS } from './BrowserProfileResponseView';
 import { deriveToolStripItems, type ToolStripItem } from './agentTurnToolStrip';
+import { TrackingReadGroup, TrackingToolView } from './TrackingToolView';
+import { groupTrackingLookups, summarizeTrackingBlock, trackingTitleHintsFor } from './trackingToolSummary';
 import { buildAgentTextFragments, buildKeywordSearchOutputProjection, buildMarkdownDisplayBlocks, buildPatchOutputProjection, buildReadFileOutputProjection, buildSearchOutputProjection, buildSubAgentCardFragments, buildTerminalToolResultProjection, SUB_AGENT_TURN_BUDGET_EXHAUSTED, type ConversationTextFragment, type ConversationFragmentRevealTarget, type TerminalToolResultFamily } from './viewer-find/searchProjections';
 import { bashInputCopyText, bashOperation, cleanToolThoughts as cleanThoughts, formatToolInput, skillCommandFromInput, skillResultVisibleText, truncateToolInputValue as truncateValue } from './toolInputDisplay';
 import { ConversationMarkdownAnchor, ConversationMarkdownImage } from './conversationMarkdown';
@@ -56,6 +58,10 @@ import { ConversationMarkdownTable } from './conversationMarkdownTable';
 import { inlineCodeTokenKind } from './conversationMarkdownTableSemantics';
 import { CONVERSATION_MARKDOWN_COMPONENTS, CONVERSATION_MARKDOWN_URL_TRANSFORM, createConversationMarkdownComponents, resolveConversationMarkdownImageSrc } from './conversationMarkdownImages';
 import { MermaidDiagram } from './MermaidDiagram';
+import { CoordinatorToolViewCard } from './CoordinatorManagementToolViews';
+import { parseCoordinatorToolResult } from './coordinatorToolSummary';
+
+export { SendConversationMessageView, UnwatchResultView, WatchingResultView } from './CoordinatorManagementToolViews';
 import { StreamingBlocks } from './StreamingMessage';
 import './ReadFileResultView.css';
 import './MessageComponents.css';
@@ -786,6 +792,33 @@ function CompactToolStripImpl({
   onExpand: (target: CompactToolTarget) => void;
   copiedOwnerIds?: ReadonlySet<string>;
 }) {
+  const isFirstCardForOwner = (item: ToolStripItem, i: number) => !copiedOwnerIds.has(item.ownerMessage.message_id)
+    && (i === 0 || items[i - 1]?.ownerMessage.message_id !== item.ownerMessage.message_id);
+  const ownerCopy = (item: ToolStripItem) => (
+    <span key={`owner-copy-${item.ownerMessage.message_id}`} className="compact-tool-owner-copy message-mobile-copy-row">
+      <MessageCopyButton
+        message={item.ownerMessage}
+        title="Copy Phoenix message"
+        text={getToolOnlyMessageCopy(item.ownerMessage)}
+      />
+    </span>
+  );
+  const renderEntries = (renderCard: (item: ToolStripItem, i: number) => React.ReactNode) => (
+    groupTrackingLookups(items, (item) => `${item.ownerMessage.message_id}-${item.toolId}`).map((entry) => (
+      entry.kind === 'item'
+        ? renderCard(entry.item, entry.index)
+        : (
+          <TrackingReadGroup
+            key={entry.key}
+            group={entry}
+            titles={entry.entries.map(({ item }) => item.tracking?.label ?? item.inputSummary)}
+            renderCard={renderCard}
+            anchorOf={(item) => ({ messageId: item.ownerMessage.message_id, toolId: item.toolId, sequenceId: item.ownerMessage.sequence_id })}
+            collapsedExtras={entry.entries.filter(({ item, index }) => isFirstCardForOwner(item, index)).map(({ item }) => ownerCopy(item))}
+          />
+        )
+    ))
+  );
   const hasRunningTimer = items.some((item) => !item.hasResult && item.startedAtMs !== null);
   const [nowMs, setNowMs] = useState(() => Date.now());
   useEffect(() => {
@@ -796,13 +829,14 @@ function CompactToolStripImpl({
 
   return (
     <div className="compact-tool-strip" role="list" aria-label="Tool calls">
-      {items.map((item, i) => {
+      {renderEntries((item, i) => {
         const classNames = [
           'compact-tool-card',
           item.isSubAgent ? 'subagents' : '',
           item.isError ? 'error' : '',
           !item.hasResult ? 'pending' : '',
           item.name === 'bash' ? 'wide' : '',
+          item.tracking ? `tracking ${item.tracking.tone}` : '',
           item.svgArtifact ? 'svg-artifact-tool' : '',
         ].filter(Boolean).join(' ');
         const summary = item.resultSummary ?? item.inputSummary;
@@ -820,8 +854,6 @@ function CompactToolStripImpl({
         const ariaSummary = item.outputTail ?? summary;
         const isCompactBash = item.name === 'bash';
         const canExpand = item.toolId.trim().length > 0;
-        const isFirstCardForOwner = !copiedOwnerIds.has(item.ownerMessage.message_id)
-          && (i === 0 || items[i - 1]?.ownerMessage.message_id !== item.ownerMessage.message_id);
         return (
           <div
             key={`${item.ownerMessage.message_id}-${item.toolId || `${item.name}-${i}`}`}
@@ -858,15 +890,7 @@ function CompactToolStripImpl({
               )}
             </button>
             {item.svgArtifact && <SvgArtifactCard artifact={item.svgArtifact} />}
-            {isFirstCardForOwner && (
-              <span className="compact-tool-owner-copy message-mobile-copy-row">
-                <MessageCopyButton
-                  message={item.ownerMessage}
-                  title="Copy Phoenix message"
-                  text={getToolOnlyMessageCopy(item.ownerMessage)}
-                />
-              </span>
-            )}
+            {isFirstCardForOwner(item, i) && ownerCopy(item)}
           </div>
         );
       })}
@@ -921,6 +945,7 @@ interface AgentMessageProps {
   visibleToolUseId?: string;
   suppressMessageCopy?: boolean;
   isLatestAgentMessage?: boolean;
+  trackingTitleHints?: ReadonlyMap<string, string> | undefined;
   unitKey?: string;
   revealRequest?: AgentTextRevealRequest | null;
   activeHighlight?: ConversationHighlight | null;
@@ -985,9 +1010,13 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
   const groupRef = useRef<HTMLDivElement | null>(null);
   const pendingScrollToolRef = useRef<CompactToolTarget | null>(null);
   const pendingFocusToolRef = useRef<CompactToolTarget | null>(null);
+  const trackingTitleHints = useMemo(
+    () => trackingTitleHintsFor(members.map((member) => ({ message: member.agent, results: projectToolRound(member.agent, member.toolResultsByUseId, toolActivity) }))),
+    [members, toolActivity],
+  );
   const items = useMemo(
-    () => members.flatMap((member) => deriveToolStripItems(member.agent, projectToolRound(member.agent, member.toolResultsByUseId, toolActivity), progressForToolRound(member.agent, liveBashProgress, toolActivity), toolActivity)),
-    [liveBashProgress, members, toolActivity],
+    () => members.flatMap((member) => deriveToolStripItems(member.agent, projectToolRound(member.agent, member.toolResultsByUseId, toolActivity), progressForToolRound(member.agent, liveBashProgress, toolActivity), toolActivity, trackingTitleHints)),
+    [liveBashProgress, members, toolActivity, trackingTitleHints],
   );
 
   const expand = useCallback((target: CompactToolTarget) => {
@@ -1113,6 +1142,7 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
                   workScopeKey={workScopeKey}
                   toolActivity={toolActivity}
                   forceExpandedTools
+                  trackingTitleHints={trackingTitleHints}
                   visibleToolUseId={expandedToolTarget.toolId}
                   suppressMessageCopy
                   isFirstInTurn={false}
@@ -1156,6 +1186,7 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
       workScopeKey={workScopeKey}
       toolActivity={toolActivity}
       forceExpandedTools
+      trackingTitleHints={trackingTitleHints}
       isFirstInTurn={member.isFirstInTurn}
       forceExpandedText={isLatestAgentMessage && index === members.length - 1}
       isLatestAgentMessage={isLatestAgentMessage && index === members.length - 1}
@@ -1172,7 +1203,7 @@ export const ToolOnlyAgentTurnGroup = memo(function ToolOnlyAgentTurnGroup({
 
 export const AgentMessage = memo(AgentMessageImpl);
 
-function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFile, filePathRootDir, workScopeKey, toolActivity, liveBashProgress: rawLiveBashProgress = {}, isFirstInTurn = true, forceExpandedText = false, forceExpandedTools = false, visibleToolUseId, suppressMessageCopy = false, unitKey, revealRequest = null, activeHighlight = null, onRevealHandled }: AgentMessageProps) {
+function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFile, filePathRootDir, workScopeKey, toolActivity, liveBashProgress: rawLiveBashProgress = {}, isFirstInTurn = true, forceExpandedText = false, forceExpandedTools = false, visibleToolUseId, suppressMessageCopy = false, trackingTitleHints: groupTrackingTitleHints, unitKey, revealRequest = null, activeHighlight = null, onRevealHandled }: AgentMessageProps) {
   const blocks = useMemo(
     () => (Array.isArray(message.content) ? (message.content as ContentBlock[]) : []),
     [message.content],
@@ -1195,9 +1226,13 @@ function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFi
   // mounts. Cleared after the scroll so re-expansion is idempotent.
   const pendingScrollToolIdRef = useRef<string | null>(null);
 
+  const trackingTitleHints = useMemo(
+    () => groupTrackingTitleHints ?? trackingTitleHintsFor([{ message, results: toolResults }]),
+    [groupTrackingTitleHints, message, toolResults],
+  );
   const toolStripItems = useMemo(
-    () => deriveToolStripItems(message, toolResults, liveBashProgress, toolActivity),
-    [message, toolResults, liveBashProgress, toolActivity],
+    () => deriveToolStripItems(message, toolResults, liveBashProgress, toolActivity, trackingTitleHints),
+    [message, toolResults, liveBashProgress, toolActivity, trackingTitleHints],
   );
   const knownResultIds = useMemo(
     () => (import.meta.env.DEV ? Array.from(toolResults.keys()) : undefined),
@@ -1470,6 +1505,7 @@ function AgentMessageImpl({ message, toolResults: persistedToolResults, onOpenFi
                     toolStartedAtMs={toolStartedAtMs}
                     showMissingResult={showMissingResult}
                     liveBashProgress={liveBashProgress[block.id || '']?.progress}
+                    trackingTitleHints={trackingTitleHints}
                     revealRequest={revealRequest}
                     activeHighlight={activeHighlight}
                     onRevealHandled={onRevealHandled}
@@ -1545,6 +1581,7 @@ interface ToolUseBlockProps {
   toolStartedAtMs?: number | undefined;
   showMissingResult?: boolean | undefined;
   liveBashProgress?: import('../generated/sse').BashToolProgress | undefined;
+  trackingTitleHints?: ReadonlyMap<string, string> | undefined;
 }
 
 type ToolCardState =
@@ -1781,91 +1818,6 @@ function BashOutputView({
       {partial && <div className="bash-partial-affordance">[final line still streaming — no newline yet]</div>}
     </div>
   );
-}
-
-type SendConversationOutcome = {
-  outcome: 'delivered' | 'queued_as_steering' | 'rejected';
-  target?: string;
-  conversation_id?: string;
-  message_id: string;
-  display_name?: string;
-  transcript_slug?: string;
-  reason_code?: string;
-  message?: string;
-};
-
-type WatchSnapshot = {
-  product_conversation_id: string;
-  current_transcript_id: string;
-  current_state: { type?: string };
-  display_name?: string;
-  transcript_slug?: string;
-  project_path?: string;
-};
-
-function canonicalTargetLink(target: string | undefined, conversationId: string | undefined) {
-  if (!conversationId) return null;
-  if (target?.startsWith('@conv:')) {
-    return `/c/${encodeURIComponent(target.slice('@conv:'.length))}`;
-  }
-  const transcript = target?.startsWith('@transcript:') ? target.slice('@transcript:'.length) : conversationId;
-  return transcript ? `/c/${encodeURIComponent(transcript)}?source_transcript=${encodeURIComponent(transcript)}` : null;
-}
-
-export function SendConversationMessageView({ response }: { response: SendConversationOutcome }) {
-  const link = canonicalTargetLink(response.target, response.conversation_id);
-  const label = response.outcome === 'queued_as_steering'
-    ? 'Queued as steering'
-    : response.outcome === 'delivered'
-      ? 'Delivered'
-      : 'Rejected';
-  return (
-    <div className={`coordinator-result-card coordinator-send-${response.outcome}`}>
-      <div className="coordinator-result-heading"><strong>{label}</strong></div>
-      <div className="coordinator-result-row">
-        <span>Recipient</span>
-        {link ? <Link to={link}>{response.display_name ?? 'Open conversation'}</Link> : <code>{response.target ?? 'Unresolved'}</code>}
-      </div>
-      {response.conversation_id && <div className="coordinator-result-row"><span>Transcript</span><Link to={`/c/${encodeURIComponent(response.conversation_id)}?source_transcript=${encodeURIComponent(response.conversation_id)}`}>{response.outcome === 'rejected' ? 'Open target transcript' : 'Open receiving transcript'}</Link></div>}
-      <details><summary>IDs</summary><code>{response.target ?? 'Unresolved'}</code>{response.conversation_id && <code>{response.conversation_id}</code>}<code>{response.message_id}</code>{response.reason_code && <code>{response.reason_code}</code>}</details>
-      {response.outcome !== 'rejected' && <p className="coordinator-result-note">Accepted by Phoenix; recipient understanding or completion is not implied.</p>}
-      {response.outcome === 'rejected' && <p className="coordinator-result-error">{response.message ?? response.reason_code ?? 'Message rejected'}</p>}
-    </div>
-  );
-}
-
-function WatchLink({ watch }: { watch: WatchSnapshot }) {
-  return (
-    <li className="coordinator-watch-row">
-      <Link to={`/c/${encodeURIComponent(watch.product_conversation_id)}`}>{watch.display_name ?? 'Open conversation'}</Link>
-      <Link to={`/c/${encodeURIComponent(watch.current_transcript_id)}?source_transcript=${encodeURIComponent(watch.current_transcript_id)}`}>current transcript</Link>
-      <span>{watch.current_state?.type ?? 'active'}</span>
-      {watch.project_path && <code>{watch.project_path}</code>}
-      <details><summary>IDs</summary><code>{watch.product_conversation_id}</code><code>{watch.current_transcript_id}</code></details>
-    </li>
-  );
-}
-
-type UnwatchOutcome = { product_conversation_id: string; ended: boolean };
-
-export function UnwatchResultView({ response }: { response: UnwatchOutcome }) {
-  return (
-    <div className="coordinator-result-card">
-      <strong>{response.ended ? 'Watch ended' : 'Watch not found'}</strong>
-      <Link to={`/c/${encodeURIComponent(response.product_conversation_id)}`}>@conv:{response.product_conversation_id}</Link>
-    </div>
-  );
-}
-
-export function WatchingResultView({ response }: { response: unknown }) {
-  const watches = Array.isArray(response) ? response : [response];
-  const valid = watches.filter((value): value is WatchSnapshot => {
-    if (!value || typeof value !== 'object') return false;
-    const row = value as Record<string, unknown>;
-    return typeof row['product_conversation_id'] === 'string' && typeof row['current_transcript_id'] === 'string';
-  });
-  if (valid.length === 0) return <div className="coordinator-result-card">No active watches.</div>;
-  return <div className="coordinator-result-card"><strong>Watching</strong><ul className="coordinator-watch-list">{valid.map((watch) => <WatchLink key={watch.product_conversation_id} watch={watch} />)}</ul></div>;
 }
 
 function CoordinatorEnvironment({ displayData }: { displayData: Record<string, unknown> | null | undefined }) {
@@ -2777,7 +2729,7 @@ export function KeywordSearchView({
 
 export const ToolUseBlock = memo(ToolUseBlockImpl);
 
-function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStartedAtMs, showMissingResult, liveBashProgress, revealRequest = null, activeHighlight = null, onRevealHandled }: ToolUseBlockProps) {
+function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStartedAtMs, showMissingResult, liveBashProgress, trackingTitleHints, revealRequest = null, activeHighlight = null, onRevealHandled }: ToolUseBlockProps) {
   const name = block.name || 'tool';
   const input = useMemo(() => block.input || {}, [block.input]);
   const toolId = block.id || '';
@@ -3036,6 +2988,21 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
     );
   }
 
+  if (name === 'tracking') {
+    return (
+      <TrackingToolView
+        summary={summarizeTrackingBlock(block, result, trackingTitleHints)}
+        toolId={toolId}
+        statusNode={renderToolCardState(toolCardState, inflightElapsedSeconds)}
+        copyNode={<CopyButton text={JSON.stringify(input, null, 2)} />}
+        rawInput={JSON.stringify(input, null, 2)}
+        rawOutput={rawResultText}
+        inputHighlight={inputActiveHighlight}
+        resultHighlight={activeHighlight?.owner === 'tool-result' && activeHighlight.toolUseId === toolId ? activeHighlight : null}
+      />
+    );
+  }
+
   const rawInput = name === 'bash' ? bashInputCopyText(input as Record<string, unknown>) :
                    name === 'think' ? String(input['thoughts'] || '') :
                    name === 'read_file' ? String(input['path'] || '') :
@@ -3055,29 +3022,8 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
 
 
   const svgArtifact = svgArtifactFromResult(name, result);
-  const watchTool = name === 'list_watched_conversations'
-    || name === 'watch_conversation'
-    || name === 'unwatch_conversation';
-  let watchJson: unknown = null;
-  if (!isError && watchTool) {
-    try { watchJson = JSON.parse(resultText); } catch { watchJson = null; }
-  }
-  const structuredResult = !isError ? tryParseJson(resultText) : null;
-  const recipientIdentity = result?.display_data && typeof result.display_data === 'object'
-    ? (result.display_data as Record<string, unknown>)['recipient_identity']
-    : null;
-  const sendOutcome = name === 'send_conversation_message' && structuredResult && !Array.isArray(structuredResult)
-    && typeof structuredResult === 'object' && 'outcome' in structuredResult
-    ? {
-        ...structuredResult as SendConversationOutcome,
-        ...(recipientIdentity && typeof recipientIdentity === 'object' ? recipientIdentity as Record<string, string> : {}),
-      } as SendConversationOutcome
-    : null;
-  const watchingResult = name !== 'unwatch_conversation' && watchJson !== null ? watchJson : null;
-  const unwatchOutcome = name === 'unwatch_conversation' && watchJson && typeof watchJson === 'object'
-    && typeof (watchJson as Record<string, unknown>)['product_conversation_id'] === 'string'
-    && typeof (watchJson as Record<string, unknown>)['ended'] === 'boolean'
-    ? watchJson as UnwatchOutcome
+  const coordinatorView = !isError
+    ? parseCoordinatorToolResult(name, input as Record<string, unknown>, resultText, { displayData: result?.display_data })
     : null;
   return (
     <>
@@ -3129,12 +3075,8 @@ function ToolUseBlockImpl({ block, result, onOpenFile, knownResultIds, toolStart
                 className="message-image"
               />
             </div>
-          ) : sendOutcome ? (
-            <SendConversationMessageView response={sendOutcome} />
-          ) : unwatchOutcome ? (
-            <UnwatchResultView response={unwatchOutcome} />
-          ) : watchingResult ? (
-            <WatchingResultView response={watchingResult} />
+          ) : coordinatorView ? (
+            <CoordinatorToolViewCard view={coordinatorView} input={input as Record<string, unknown>} resultText={resultText} />
           ) : bashResponse ? (
             <><CoordinatorEnvironment displayData={result?.display_data as Record<string, unknown> | undefined} /><BashResponseView response={bashResponse} /></>
           ) : tmuxResponse ? (

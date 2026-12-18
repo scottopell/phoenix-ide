@@ -2,6 +2,8 @@
 
 ## User Story
 
+Unless a requirement explicitly applies to all Coordinator products, “the Coordinator” in this spec means Ember, the singleton Global Coordinator. [Named Coordinators](../named-coordinators/requirements.md) do not inherit its powers.
+
 As a Phoenix user, I often have several unrelated streams of work active across projects, continuation chains, and standalone conversations. I want one durable Phoenix-wide conversation where I can survey that work, inspect relevant history, and send useful text guidance to existing conversations without opening and operating each one manually.
 
 The Coordinator is an open-ended cross-conversation console, not a manager for one global objective. It queries current-work facts on demand, selectively reads source conversations, and may communicate through the same message acceptance path used by the ordinary chat composer. Write-capable ordinary ProductConversations may use bounded global evidence and singular cross-conversation messaging on explicit turns, while restricted planning conversations and ordinary sub-agents remain scoped. The Coordinator may delegate bounded global research and authorized shell work to trusted inline children. Structurally, Phoenix models Coordinator identity separately from ordinary product-conversation lifecycle rows: ordinary parent transcript rows participate in the Open/History product lifecycle and WorkScope model, while the Coordinator retains normal transcript persistence, continuation, and message runtime without any ProductConversation Open/History lifecycle or ordinary Close/Delete controls. Sub-agents remain a separate execution kind and are not Coordinators.
@@ -92,7 +94,7 @@ THE navigation targets SHALL be app-relative so deployment hostnames and browser
 
 ---
 
-### REQ-GR-006: Provide One Durable Coordinator Identity
+### REQ-GR-006: Provide One Durable Global Coordinator Identity
 
 WHEN a user opens the Coordinator surface
 THE SYSTEM SHALL resolve it to exactly one durable Coordinator conversation identity
@@ -106,7 +108,7 @@ THE SYSTEM SHALL structurally distinguish the Coordinator from ordinary product 
 THE SYSTEM SHALL NOT present the Coordinator as ordinary repository-backed coding work or as a user-created open-work item
 AND SHALL NOT give the Coordinator an ordinary ProductConversation Open/History lifecycle, worker-owned WorkScope attachment, Close control, or Delete control
 
-THE SYSTEM SHALL reject archive and delete operations targeting any member of the Coordinator continuation chain so its transcript and singleton identity remain durable
+THE SYSTEM SHALL reject archive and delete operations targeting any member of any Coordinator continuation chain, including named Coordinators
 
 WHEN a chain lifecycle operation contains a Coordinator conversation
 THE SYSTEM SHALL reject the entire operation before mutating any chain member
@@ -408,7 +410,7 @@ THE SYSTEM SHALL report a queued-as-steering result containing the resolved targ
 IF the target cannot accept the message
 THE SYSTEM SHALL report a rejected result with a stable reason code and explanatory message and SHALL NOT report it as delivered or queued
 
-THE SYSTEM SHALL reject the originating conversation, the Coordinator conversation and every member of its continuation chain as message targets
+THE SYSTEM SHALL reject the originating conversation and every Coordinator product or transcript member as cross-conversation message targets, whether addressed by stable or exact reference, locally or through a peer. This exclusion does not apply to authenticated owner chat under REQ-API-037.
 AND SHALL continue to treat sub-agent conversations as separately ineligible targets under the ordinary acceptance rules rather than by conflating them with Coordinator identity
 
 THE SYSTEM SHALL reject archived, deleted, unavailable, terminal, context-exhausted, awaiting-question, and awaiting-approval targets according to authoritative conversation state
@@ -522,7 +524,7 @@ THE SYSTEM SHALL retain subscriptions and permit future notifications, and SHALL
 
 ### REQ-GR-016: Own a Persistent Local Execution Home
 
-THE SYSTEM SHALL provide exactly one instance-owned active WorkScope with a server-managed non-project home at `<resolved data_dir>/coordinator/`, independently of ordinary conversations and the current Coordinator transcript.
+THE SYSTEM SHALL provide exactly one instance-owned active WorkScope for Ember with a server-managed non-project home at `<resolved data_dir>/coordinator/`, independently of ordinary conversations and Ember's current transcript. Named Coordinators SHALL NOT attach to this home or own a WorkScope.
 AND SHALL retain its identity, environment binding and files across Coordinator continuation and server restart.
 AND SHALL distinguish that ownership and environment from ordinary worktrees, unowned cwd, managed repositories and task approval authority.
 

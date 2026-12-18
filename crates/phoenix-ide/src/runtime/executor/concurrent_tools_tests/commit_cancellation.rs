@@ -335,12 +335,12 @@ async fn final_checkpoint_cancellation(queued_steer: bool) {
 
 #[tokio::test]
 async fn cancellation_during_final_atomic_checkpoint_prevents_model_tail() {
-    final_checkpoint_cancellation(false).await;
+    Box::pin(final_checkpoint_cancellation(false)).await;
 }
 
 #[tokio::test]
 async fn cancellation_during_final_checkpoint_with_queued_steer_prevents_model_tail() {
-    final_checkpoint_cancellation(true).await;
+    Box::pin(final_checkpoint_cancellation(true)).await;
 }
 
 async fn wait_for_finished(tools: &ControlledOrdinaryTools, command: &str, count: usize) {

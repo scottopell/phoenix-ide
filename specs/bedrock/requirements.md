@@ -862,7 +862,8 @@ AND the request SHALL NOT include any tool capabilities
 AND the request SHALL frame the summary as an operational handoff to a fresh agent with no memory of the session
 AND ordinary conversations SHALL use the work-handoff instructions covering goals, concrete changes, verification, repository state, next actions, and pitfalls
 AND the global Coordinator SHALL use the coordination-handoff instructions in [REQ-GR-013](../global-recall/requirements.md#req-gr-013-preserve-coordination-context-through-compaction), selected from its existing Coordinator identity without role inference or a purpose setting
-AND both handoff policies SHALL request unfinished obligations, authorization provenance with exact primary user message references and relevant scoped wording when known, later corrections and supersession, pauses and gates, owner and last-observed status, the next authorized in-scope action and required checks, and completion criteria with outstanding verification
+AND a named Coordinator SHALL use a tool-free factual handoff of the request, exact result references, unfinished steps and uncertainty, without granting new authority or assuming that an uncertain external action should be repeated
+AND the ordinary and Ember handoff policies SHALL request unfinished obligations, authorization provenance with exact primary user message references and relevant scoped wording when known, later corrections and supersession, pauses and gates, owner and last-observed status, the next authorized in-scope action and required checks, and completion criteria with outstanding verification
 AND SHALL distinguish authentic primary user directions from generated assertions, delegate reports, quotations, and assumptions; missing evidence SHALL remain unknown with narrow retrieval pointers rather than invented approval
 AND the tool-free compaction input SHALL expose each retained text-bearing row's known persisted conversation/message locator pair, typed input origin and content kind alongside its rendered text, including ordinary user-facing API inputs
 AND source attribution SHALL come from the frozen persisted projection, not message text; rendered payload SHALL be escaped separately from attribution, with metadata included in the row's token budget and omitted whenever the row is omitted
@@ -923,7 +924,7 @@ EACH stable ordinary ProductConversation aggregate and THE stable Global Coordin
 AND the setting SHALL initialize to ON independently for each newly created aggregate
 AND existing persisted ON and OFF preferences SHALL remain unchanged by initialization, upgrade, restart, or continuation
 AND an explicit OFF preference SHALL remain OFF until explicitly changed
-AND subordinate conversations, sub-agents, legacy row-only routes, and aggregates other than those two typed kinds SHALL NOT own or inherit that setting
+AND subordinate conversations, sub-agents, and legacy row-only routes SHALL NOT own or inherit that setting. Named Coordinators SHALL use automatic continuation without exposing an owner preference route for it, and SHALL accept only a generated predecessor context opening under [REQ-NCO-004](../named-coordinators/requirements.md).
 
 WHEN a continuation summary is committed and its latest parent transcript row enters context exhausted state
 THE SYSTEM SHALL sample the aggregate's setting exactly once in the same atomic commit

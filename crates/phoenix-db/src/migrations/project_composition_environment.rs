@@ -44,7 +44,7 @@ pub(super) async fn run(pool: &SqlitePool, migration: &Migration) -> DbResult<()
             let old_check = "CHECK (environment_kind IN ('allocated_worktree', 'unowned_cwd', 'none', 'coordinator_home'))";
             if table_sql.matches(old_check).count() != 1 {
                 return Err(DbError::Serialization(
-                    "migration 215 found unexpected work_scopes environment CHECK".to_string(),
+                    "migration 218 found unexpected work_scopes environment CHECK".to_string(),
                 ));
             }
             let new_table_sql = table_sql
@@ -65,7 +65,7 @@ pub(super) async fn run(pool: &SqlitePool, migration: &Migration) -> DbResult<()
                 );
             if !new_table_sql.starts_with("CREATE TABLE project_composition_work_scopes_new") {
                 return Err(DbError::Serialization(
-                    "migration 215 could not rebuild work_scopes".to_string(),
+                    "migration 218 could not rebuild work_scopes".to_string(),
                 ));
             }
 
@@ -101,7 +101,7 @@ pub(super) async fn run(pool: &SqlitePool, migration: &Migration) -> DbResult<()
                     let old_shape = "NEW.environment_kind IN ('unowned_cwd', 'coordinator_home')";
                     if !sql.contains(old_shape) {
                         return Err(DbError::Serialization(format!(
-                            "migration 215 found unexpected {name}"
+                            "migration 218 found unexpected {name}"
                         )));
                     }
                     sql.replace(
@@ -122,7 +122,7 @@ pub(super) async fn run(pool: &SqlitePool, migration: &Migration) -> DbResult<()
                 .await?;
             if !violations.is_empty() {
                 return Err(DbError::Serialization(
-                    "migration 215 found foreign key violations".to_string(),
+                    "migration 218 found foreign key violations".to_string(),
                 ));
             }
             sqlx::query("INSERT INTO _migrations (version, name) VALUES (?1, ?2)")
@@ -151,7 +151,7 @@ pub(super) async fn run(pool: &SqlitePool, migration: &Migration) -> DbResult<()
         .await?;
     if foreign_keys != 1 {
         return Err(DbError::Serialization(
-            "migration 215 could not restore foreign key enforcement".to_string(),
+            "migration 218 could not restore foreign key enforcement".to_string(),
         ));
     }
     guard.armed = false;
@@ -172,7 +172,7 @@ mod tests {
             .await
             .unwrap();
         super::super::setup_real_179_for_test(&pool).await;
-        run_through_for_test(&pool, 214).await.unwrap();
+        run_through_for_test(&pool, 217).await.unwrap();
         sqlx::query(
             "INSERT INTO work_scopes
                  (id, authority_kind, lifecycle, created_at, updated_at, environment_kind, cwd)
@@ -185,7 +185,7 @@ mod tests {
         run(
             &pool,
             &Migration {
-                version: 215,
+                version: 218,
                 name: "project_composition_work_scope_environment",
                 sql: "SELECT 1;",
             },

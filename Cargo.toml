@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-time", "crates/phoenix-workflow"]
+members = ["crates/phoenix-bash-display", "crates/phoenix-browser", "crates/phoenix-core", "crates/phoenix-db", "crates/phoenix-drive-turn", "crates/phoenix-ide", "crates/phoenix-launchd", "crates/phoenix-agents", "crates/phoenix-llm", "crates/phoenix-markdown", "crates/phoenix-markdown-ffi", "crates/phoenix-mcp", "crates/phoenix-skills", "crates/phoenix-state-machine", "crates/phoenix-svg", "crates/phoenix-terminal", "crates/phoenix-tls", "crates/phoenix-tools", "crates/phoenix-time", "crates/phoenix-workflow"]
 
 [workspace.lints.clippy]
 pedantic = { level = "deny", priority = -1 }
@@ -77,8 +77,10 @@ phoenix-terminal = { path = "crates/phoenix-terminal" }
 phoenix-tls = { path = "crates/phoenix-tls" }
 phoenix-time = { path = "crates/phoenix-time" }
 phoenix-tools = { path = "crates/phoenix-tools" }
+phoenix-launchd = { path = "crates/phoenix-launchd" }
 phoenix-workflow = { path = "crates/phoenix-workflow" }
 phoenix_ide = { path = "crates/phoenix-ide" }
+plist = "1"
 proptest = "1"
 prost = "=0.14.4"
 pulldown-cmark = { version = "0.13", default-features = false }
@@ -94,6 +96,7 @@ schemars = "0.8"
 serde = "1"
 serde_json = "1"
 sha2 = "0.11"
+subtle = "2.6"
 similar = "3"
 socket2 = "0.6"
 sqlx = { version = "0.9", default-features = false }

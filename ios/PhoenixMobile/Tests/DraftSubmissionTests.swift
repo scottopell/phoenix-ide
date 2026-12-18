@@ -83,6 +83,55 @@ final class DraftSubmissionTests: XCTestCase {
         XCTAssertNotNil(session.lastErrorToast)
     }
 
+    /// Task 37007: Send empties the composer when it is tapped, before any wait; only
+    /// the write and the queueing come after.
+    func testSendEmptiesTheDraftBeforeAnyWait() async {
+        let session = session()
+        session.draft.text = "hello"
+        let localId = session.takeDraftForSend()
+        XCTAssertNotNil(localId)
+        XCTAssertEqual(session.draft.text, "", "empty with no await between the tap and here")
+        XCTAssertEqual(session.draft.submission?.text, "hello")
+        XCTAssertTrue(storedOutbox().isEmpty, "nothing is queued before the submission is written")
+        let sent = await session.sendTaken(localId: localId!)
+        XCTAssertTrue(sent)
+        XCTAssertEqual(storedOutbox().map(\.text), ["hello"])
+        XCTAssertNil(session.draft.submission)
+    }
+
+    /// The words are out of the field at once, and a failed write puts them back, ahead
+    /// of anything typed since.
+    func testATakenSendWhoseWriteFailsReturnsTheWords() async throws {
+        let session = session()
+        session.draft.text = "keep me"
+        try FileManager.default.createDirectory(at: file(ComposerDraft.fileName(rowId: "row")), withIntermediateDirectories: true)
+        let localId = try XCTUnwrap(session.takeDraftForSend())
+        XCTAssertEqual(session.draft.text, "")
+        session.draft.text = "typed after"
+        let sent = await session.sendTaken(localId: localId)
+        XCTAssertFalse(sent)
+        XCTAssertTrue(session.draft.text.hasPrefix("keep me"), session.draft.text)
+        XCTAssertTrue(session.draft.text.hasSuffix("typed after"), session.draft.text)
+        XCTAssertNil(session.draft.submission)
+        XCTAssertTrue(session.outbox.entries.isEmpty)
+        XCTAssertNotNil(session.lastErrorToast)
+    }
+
+    /// A delivery trigger that runs between the tap and the write leaves the taken
+    /// submission to its send.
+    func testADeliveryTriggerLeavesASubmissionBeingRecorded() async throws {
+        let session = session()
+        session.draft.text = "mine"
+        let localId = try XCTUnwrap(session.takeDraftForSend())
+        await session.advanceSubmissionForTesting()
+        XCTAssertEqual(session.draft.submission?.local_id, localId)
+        XCTAssertEqual(session.draft.submissionStage, .recording)
+        XCTAssertTrue(session.outbox.entries.isEmpty)
+        let sent = await session.sendTaken(localId: localId)
+        XCTAssertTrue(sent)
+        XCTAssertEqual(storedOutbox().map(\.text), ["mine"])
+    }
+
     func testAnUnreadableOutboxRefusesTheSend() async throws {
         try FileManager.default.createDirectory(
             at: file("outbox-row").deletingLastPathComponent(), withIntermediateDirectories: true)

@@ -13,6 +13,7 @@ mod coordinator_questions;
 pub(crate) mod deployment;
 pub(crate) mod deployment_observations;
 mod discovery;
+mod ember_recap;
 mod event_presentation;
 pub(crate) mod federation;
 mod git_handlers;
@@ -135,6 +136,10 @@ async fn reconcile_startup_continuations(
 }
 
 impl AppState {
+    pub(crate) fn named_coordinator_enabled(&self, name: &str) -> bool {
+        self.password.is_some() && self.runtime.named_coordinator_enabled(name)
+    }
+
     /// Federation is available only when startup found an owner password.
     pub fn federation(&self) -> Option<federation::FederationEnabled> {
         self.runtime.federation()
@@ -235,6 +240,7 @@ impl AppState {
         runtime.require_startup_local_authority()?;
         startup.enter("start_coordinator_scanner_and_index_reconcile");
         runtime.start_coordinator_scanner();
+        runtime.start_ember_topics();
         handlers::start_attachment_cleanup_task(db.clone(), Arc::clone(&runtime));
         let terminals = runtime.terminals.clone();
         {

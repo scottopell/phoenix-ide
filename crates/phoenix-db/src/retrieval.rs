@@ -51,6 +51,8 @@ pub enum RetrievalScope {
     Conversations(Vec<String>),
     /// Span every conversation in the database (the application-wide case).
     Global,
+    /// Span the application without Coordinator transcripts.
+    GlobalExcludingCoordinators,
     /// Span the application except the supplied conversation ids.
     GlobalExcluding(Vec<String>),
 }
@@ -587,7 +589,7 @@ fn build_retrieval_sql(
     raw_prefix_guard: Option<(&str, Option<&str>)>,
 ) -> String {
     let (scope_ids, excluding): (&[String], bool) = match &request.scope {
-        RetrievalScope::Global => (&[], false),
+        RetrievalScope::Global | RetrievalScope::GlobalExcludingCoordinators => (&[], false),
         RetrievalScope::GlobalExcluding(ids) => (ids, true),
         RetrievalScope::Conversations(ids) => (ids, false),
     };
@@ -609,6 +611,9 @@ fn build_retrieval_sql(
            JOIN conversations c ON c.id = meta.conversation_id \
            WHERE message_fts MATCH ?",
     );
+    if matches!(request.scope, RetrievalScope::GlobalExcludingCoordinators) {
+        sql.push_str(" AND c.runtime_role <> 'coordinator'");
+    }
     if request.visibility == RetrievalVisibility::UserTopLevel {
         sql.push_str(
             " AND c.user_initiated = 1 AND c.runtime_role = 'user' \
@@ -715,7 +720,9 @@ impl Fts5Retriever {
             q = q.bind(guard);
         }
         let scope_ids = match &request.scope {
-            RetrievalScope::Global => &[] as &[String],
+            RetrievalScope::Global | RetrievalScope::GlobalExcludingCoordinators => {
+                &[] as &[String]
+            }
             RetrievalScope::GlobalExcluding(ids) | RetrievalScope::Conversations(ids) => ids,
         };
         for id in scope_ids {
@@ -756,7 +763,9 @@ impl Fts5Retriever {
             q = q.bind(guard);
         }
         let scope_ids = match &request.scope {
-            RetrievalScope::Global => &[] as &[String],
+            RetrievalScope::Global | RetrievalScope::GlobalExcludingCoordinators => {
+                &[] as &[String]
+            }
             RetrievalScope::GlobalExcluding(ids) | RetrievalScope::Conversations(ids) => ids,
         };
         for id in scope_ids {
@@ -901,6 +910,9 @@ fn sqlx_from_db_error(error: crate::DbError) -> sqlx::Error {
         | crate::DbError::ReminderRequestConflict
         | crate::DbError::ConversationTitleInvalid
         | crate::DbError::CurrentCoordinatorRequired
+        | crate::DbError::NamedCoordinatorStaleHead
+        | crate::DbError::NamedCoordinatorOpeningPending
+        | crate::DbError::NamedCoordinatorInputRejected
         | crate::DbError::ProductCreationIntentInvalid(_)
         | crate::DbError::ConversationAlreadyExists(_)
         | crate::DbError::MessageNotFound(_)
