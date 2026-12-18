@@ -2,6 +2,7 @@ import { lazy, Suspense, useCallback, useEffect, useRef, useState, KeyboardEvent
 import { useNavigate } from 'react-router-dom';
 import { ImageAttachments } from '../components/ImageAttachments';
 import { ConversationSettings } from '../components/ConversationSettings';
+import { ProjectBlueprintQualification } from '../components/Projects/ProjectBlueprintQualification';
 import { VoiceRecorder } from '../components/VoiceInput/VoiceRecorder';
 import { PaneDivider } from '../components/PaneDivider';
 import { SUPPORTED_IMAGE_TYPES } from '../utils/images';
@@ -518,6 +519,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
       )}
 
       <main className="new-conv-main" data-app-scroll-owner>
+        <ProjectBlueprintQualification />
         {/* Desktop: workbench card */}
         <div className="new-conv-card desktop-only">
           {exactRecovery}
