@@ -1488,7 +1488,7 @@ impl Database {
         request_id: &str,
         project_id: &str,
         intent: &ProductCreationIntent,
-        roots: &[(String, String, String)],
+        capture: Option<&crate::project_root_observation::ValidatedProjectCapture>,
     ) -> DbResult<ProductCreationAcceptOutcome> {
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
         if let Some(job) = Self::get_product_creation_job_on(&mut tx, request_id).await? {
@@ -1511,6 +1511,9 @@ impl Database {
             );
         }
         normalize_product_creation_intent(intent)?;
+        let roots = capture
+            .ok_or_else(|| DbError::Serialization("validated Project capture required".into()))?
+            .roots();
         if !matches!(&intent.origin, ProductCreationOrigin::UserApi) || roots.is_empty() {
             return Err(DbError::Serialization(
                 "invalid Project creation intent".into(),
@@ -6727,19 +6730,27 @@ mod product_creation_tests {
         .execute(db.pool())
         .await
         .unwrap();
-        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('p', 0, 'git_checkout', '/git'), ('p', 1, 'directory', '/shared')").execute(db.pool()).await.unwrap();
-        let roots = vec![
-            ("git_checkout".into(), "/git".into(), "/resolved/git".into()),
-            (
-                "directory".into(),
-                "/shared".into(),
-                "/resolved/shared".into(),
-            ),
-        ];
+        let temp = tempfile::tempdir().unwrap();
+        let git = temp.path().join("git");
+        let shared = temp.path().join("shared");
+        std::fs::create_dir(&git).unwrap();
+        std::fs::create_dir(&shared).unwrap();
+        assert!(phoenix_core::git::test_command(&[])
+            .args(["init", "-q"])
+            .arg(&git)
+            .status()
+            .unwrap()
+            .success());
+        let git_path = git.to_str().unwrap();
+        let shared_path = shared.to_str().unwrap();
+        sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES ('p', 0, 'git_checkout', ?1), ('p', 1, 'directory', ?2)")
+            .bind(git_path).bind(shared_path).execute(db.pool()).await.unwrap();
+        let project = db.get_project_blueprint("p").await.unwrap().unwrap();
+        let capture = crate::project_root_observation::validate_project_capture(&project).unwrap();
         let intent = intent("/git", "inspect");
         sqlx::query("CREATE TRIGGER reject_capture BEFORE INSERT ON product_creation_project_roots WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected'); END").execute(db.pool()).await.unwrap();
         assert!(db
-            .accept_project_member("failed", "p", &intent, &roots)
+            .accept_project_member("failed", "p", &intent, Some(&capture))
             .await
             .is_err());
         assert!(db
@@ -6752,7 +6763,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(matches!(
-            db.accept_project_member("accepted", "p", &intent, &roots)
+            db.accept_project_member("accepted", "p", &intent, Some(&capture))
                 .await
                 .unwrap(),
             ProductCreationAcceptOutcome::Accepted(_)
@@ -6762,7 +6773,7 @@ mod product_creation_tests {
             .await
             .unwrap();
         assert!(db
-            .accept_project_member("after-archive", "p", &intent, &roots)
+            .accept_project_member("after-archive", "p", &intent, Some(&capture))
             .await
             .is_err());
         assert!(db
@@ -6771,7 +6782,7 @@ mod product_creation_tests {
             .unwrap()
             .is_none());
         assert!(matches!(
-            db.accept_project_member("accepted", "p", &intent, &[])
+            db.accept_project_member("accepted", "p", &intent, None)
                 .await
                 .unwrap(),
             ProductCreationAcceptOutcome::Replayed(_)
@@ -6780,8 +6791,14 @@ mod product_creation_tests {
         assert_eq!(
             captured,
             vec![
-                ("/git".into(), "/resolved/git".into()),
-                ("/shared".into(), "/resolved/shared".into())
+                (
+                    git_path.into(),
+                    git.canonicalize().unwrap().to_str().unwrap().into()
+                ),
+                (
+                    shared_path.into(),
+                    shared.canonicalize().unwrap().to_str().unwrap().into()
+                )
             ]
         );
         assert!(matches!(

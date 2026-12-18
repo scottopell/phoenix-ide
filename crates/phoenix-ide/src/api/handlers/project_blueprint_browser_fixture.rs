@@ -215,32 +215,24 @@ async fn accept_member(
     .fetch_optional(state.db.pool())
     .await
     .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?;
-    let mut roots = Vec::new();
-    if existing.is_none() {
+    let capture = if existing.is_none() {
         let project = state
             .db
             .get_project_blueprint(&id)
             .await
             .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
             .ok_or_else(|| fixture_error(StatusCode::NOT_FOUND, "Project not found"))?;
-        let observations = tokio::task::spawn_blocking(move || {
-            crate::project_root_observation::validate_blueprint(&project)
-        })
-        .await
-        .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
-        .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &format!("{e:?}")))?;
-        for observation in observations {
-            let kind = match observation.configured_kind {
-                ProjectRootKind::GitCheckout => "git_checkout",
-                ProjectRootKind::Directory => "directory",
-            };
-            roots.push((
-                kind.to_string(),
-                observation.configured_location,
-                observation.resolved_path.to_string_lossy().into_owned(),
-            ));
-        }
-    }
+        Some(
+            tokio::task::spawn_blocking(move || {
+                crate::project_root_observation::validate_project_capture(&project)
+            })
+            .await
+            .map_err(|e| fixture_error(StatusCode::INTERNAL_SERVER_ERROR, &e))?
+            .map_err(|e| fixture_error(StatusCode::UNPROCESSABLE_ENTITY, &e))?,
+        )
+    } else {
+        None
+    };
     let intent = ProductCreationIntent {
         access_plan: None,
         origin: ProductCreationOrigin::UserApi,
@@ -254,7 +246,7 @@ async fn accept_member(
     };
     match state
         .db
-        .accept_project_member(&input.request_id, &id, &intent, &roots)
+        .accept_project_member(&input.request_id, &id, &intent, capture.as_ref())
         .await
         .map_err(|e| fixture_error(StatusCode::CONFLICT, &e))?
     {
@@ -407,6 +399,45 @@ async fn project_blueprint_real_browser() {
         .await
         .unwrap();
     assert_eq!(missing.status(), reqwest::StatusCode::NOT_FOUND);
+    #[cfg(unix)]
+    {
+        use std::os::unix::{ffi::OsStringExt, fs::symlink};
+        let invalid = temp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"non-utf8-\xff".to_vec()));
+        std::fs::create_dir(&invalid).unwrap();
+        let link = temp.path().join("utf8-link");
+        symlink(&invalid, &link).unwrap();
+        let project_id = uuid::Uuid::new_v4().to_string();
+        db.insert_project_blueprint(
+            &project_id,
+            "Non UTF-8",
+            &[ProjectBlueprintRoot {
+                kind: ProjectRootKind::Directory,
+                location: link.to_str().unwrap().to_owned(),
+            }],
+        )
+        .await
+        .unwrap();
+        let request_id = uuid::Uuid::new_v4().to_string();
+        let response = reqwest::Client::new()
+            .post(format!(
+                "{base}/api/test/projects/blueprints/{project_id}/members"
+            ))
+            .bearer_auth(crate::api::federation::gate::TEST_OWNER_PASSWORD)
+            .json(&json!({"requestId": request_id}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+        let body: serde_json::Value = response.json().await.unwrap();
+        assert!(body["error"].as_str().unwrap().contains("not UTF-8"));
+        assert!(db
+            .load_product_creation_job(&request_id)
+            .await
+            .unwrap()
+            .is_none());
+    }
     let output = tokio::process::Command::new("node")
         .arg("scripts/project-blueprint-journey.mjs")
         .current_dir(workspace.join("ui"))
