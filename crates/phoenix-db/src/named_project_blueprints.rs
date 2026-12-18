@@ -182,12 +182,12 @@ mod tests {
         let path = dir.path().join("upgrade.db");
         let path = path.to_str().unwrap();
         let old = Database::open_prefix_for_test(path, 209).await.unwrap();
-        sqlx::query("INSERT INTO projects (id, canonical_path, main_ref, created_at) VALUES ('legacy', '/legacy', 'main', 1735689600000000)")
+        sqlx::query("INSERT INTO projects (id, canonical_path, main_ref, created_at) VALUES ('legacy', '/legacy', 'main', '2025-01-01T00:00:00Z')")
             .execute(old.pool()).await.unwrap();
         old.pool().close().await;
         drop(old);
         let db = Database::open(path).await.unwrap();
-        let legacy: (String, String, String, i64) = sqlx::query_as(
+        let legacy: (String, String, String, String) = sqlx::query_as(
             "SELECT id, canonical_path, main_ref, created_at FROM projects WHERE id='legacy'",
         )
         .fetch_one(db.pool())
@@ -199,7 +199,7 @@ mod tests {
                 "legacy".into(),
                 "/legacy".into(),
                 "main".into(),
-                1735689600000000
+                "2025-01-01T00:00:00Z".into()
             )
         );
         db.insert_project_blueprint("new", "New", &roots())
