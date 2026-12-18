@@ -100,6 +100,7 @@ enum ToolRenderer: Equatable, CaseIterable {
         "send_conversation_message": .coordinator,
         "set_authority": .plain,
         "set_automatic_continuation": .plain,
+        "set_ember_quiescence": .plain,
         "skill": .skill,
         "slack_gateway_reply": .coordinator,
         "spawn_agents": .spawnAgents,
