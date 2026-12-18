@@ -22473,3 +22473,6 @@ mod retired_disk_cleanup_tests {
         );
     }
 }
+
+#[cfg(test)]
+mod project_blueprint_browser_fixture;
