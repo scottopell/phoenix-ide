@@ -34,6 +34,8 @@ mod mcp_oauth_store;
 mod message_expander;
 mod named_coordinators;
 mod pool_flight_record;
+pub mod project_root_observation;
+
 mod reminder_delivery;
 mod reminder_service;
 mod resolution_root;
