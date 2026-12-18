@@ -1110,6 +1110,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "direct_turn_cancellation_sources",
         sql: include_str!("migrations/direct_turn_cancellation_sources.sql"),
     },
+    Migration {
+        version: 212,
+        name: "project_creation_capture",
+        sql: include_str!("migrations/project_creation_capture.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17630,7 +17635,7 @@ pub(crate) mod tests {
         .unwrap();
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
-        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 1);
+        assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 2);
         drop(db);
         let db = crate::Database::open(path).await.unwrap();
         assert_eq!(run_pending_migrations(db.pool()).await.unwrap(), 0);
@@ -17673,6 +17678,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (212, "project_creation_capture"),
         (211, "direct_turn_cancellation_sources"),
         (210, "named_project_storage"),
         (209, "mcp_oauth_grant_lineage"),

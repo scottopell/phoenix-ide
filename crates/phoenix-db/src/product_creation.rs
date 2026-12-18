@@ -1674,7 +1674,9 @@ impl Database {
              SET status = 'claimed', claim_generation = claim_generation + 1,
                  claim_worker_id = ?2, claim_token = ?3, claim_lease_until_unix_micros = ?4,
                  retry_at_unix_micros = NULL, updated_at_unix_micros = ?1
-             WHERE request_id = ?5 AND (
+             WHERE request_id = ?5
+               AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+               AND (
                  status = 'accepted'
                  OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?1)
                  OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?1)
@@ -1745,7 +1747,8 @@ impl Database {
                  updated_at_unix_micros = ?4
              WHERE request_id = (
                  SELECT request_id FROM product_creation_jobs
-                 WHERE (status = 'accepted'
+                 WHERE NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                   AND (status = 'accepted'
                     OR (status = 'retry_scheduled' AND retry_at_unix_micros <= ?4)
                     OR (status = 'claimed' AND claim_lease_until_unix_micros <= ?4))
                    AND (published_conversation_id IS NULL OR EXISTS (
@@ -3258,10 +3261,10 @@ impl Database {
         let deadline: Option<i64> = sqlx::query_scalar(
             "SELECT MIN(deadline) FROM (
                  SELECT accepted_at_unix_micros AS deadline
-                 FROM product_creation_jobs WHERE status = 'accepted'
+                 FROM product_creation_jobs WHERE status = 'accepted' AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                  UNION ALL SELECT retry_at_unix_micros
-                 FROM product_creation_jobs WHERE status = 'retry_scheduled'
-                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed'
+                 FROM product_creation_jobs WHERE status = 'retry_scheduled' AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
+                 UNION ALL SELECT claim_lease_until_unix_micros FROM product_creation_jobs WHERE status = 'claimed' AND NOT EXISTS (SELECT 1 FROM product_creation_projects p WHERE p.request_id = product_creation_jobs.request_id)
                  UNION ALL SELECT CASE
                      WHEN delivery_retry_at_unix_micros IS NULL THEN claim_lease_until_unix_micros
                      WHEN claim_lease_until_unix_micros IS NULL THEN delivery_retry_at_unix_micros
@@ -6604,6 +6607,50 @@ mod product_creation_tests {
             .await
             .unwrap());
         assert_staged_dependents(&db, conversation_id, 0).await;
+    }
+
+    #[tokio::test]
+    async fn project_creation_capture_is_inert_to_single_root_scheduler() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.accept_product_creation("project-request", &intent("/repo/project", "inspect"))
+            .await
+            .unwrap();
+        sqlx::query(
+            "INSERT INTO named_projects (id, name, created_at_us) VALUES ('project', 'Project', 0)",
+        )
+        .execute(db.pool())
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO product_creation_projects (request_id, project_id, git_policy) VALUES ('project-request', 'project', 'managed')")
+            .execute(db.pool()).await.unwrap();
+        let now = phoenix_time::utc_now();
+        assert!(db
+            .claim_product_creation(
+                "project-request",
+                "worker",
+                "token",
+                now,
+                chrono::Duration::seconds(30)
+            )
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db
+            .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
+            .await
+            .unwrap()
+            .is_none());
+        assert!(db.next_product_creation_deadline().await.unwrap().is_none());
+        db.accept_product_creation("ordinary-request", &intent("/repo/ordinary", "inspect"))
+            .await
+            .unwrap();
+        assert!(db.next_product_creation_deadline().await.unwrap().is_some());
+        let ordinary = db
+            .claim_next_product_creation("worker", "token", now, chrono::Duration::seconds(30))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ordinary.job.request_id, "ordinary-request");
     }
 
     #[tokio::test]
