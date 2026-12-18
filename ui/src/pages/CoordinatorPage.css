@@ -14,9 +14,12 @@
   min-height: 0;
 }
 
-.coordinator-conversation #app {
+.coordinator-conversation > .product-conversation-page {
   height: 100%;
-  min-height: 0;
+}
+
+.coordinator-page:has(> .coordinator-question-dock) .ember-recap__body {
+  max-height: min(18dvh, 14rem);
 }
 
 .coordinator-page-status,

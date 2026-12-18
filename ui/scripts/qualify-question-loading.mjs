@@ -2,7 +2,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { chromium } from 'playwright';
-import { qualifyQuestionSurface, qualifyDesktopShortcuts, qualifyDesktopPlacement } from './question-surface-journeys.mjs';
+import { qualifyCoordinatorLayout, qualifyQuestionSurface, qualifyDesktopShortcuts, qualifyDesktopPlacement } from './question-surface-journeys.mjs';
 
 // Synthetic HTTP isolation of the production UI, not server or iPhone latency.
 const out = path.resolve(process.env.QUESTION_QA_OUT ?? 'qa-artifacts/question-loading');
@@ -70,7 +70,7 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
   let historyReplied = false;
   let feedLoaded = false;
   let answerError = false;
-  let pendingQuestions = structuredClone(questions);
+  let pendingQuestions = mode === 'layout' ? [] : structuredClone(questions);
   await page.addInitScript(() => {
     window.__questionLongTasks = [];
     new PerformanceObserver(list => {
@@ -116,6 +116,14 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
       pendingQuestions = pendingQuestions.filter(question => question.request_id !== requestId);
       return json({ success: true });
     }
+    if (p === '/api/global/coordinator/recap') return json({
+      mode: 'on', provider: 'Codex', coverage: 'caught_up', attempts_today: 2, input_bytes_today: 612,
+      input_tokens_today: null, output_tokens_today: 0, unmatched_feedback: 0, unavailable_rows: 0,
+      next_cursor: null, omitted_topics: 0, topics: Array.from({ length: 5 }, (_, i) => ({
+        id: i + 1, revision: 1, title: `Topic ${i + 1}`, where_left: 'Test card.', why_now: 'Awaiting a reply.',
+        posture: 'waiting', corrected: false, claims: [],
+      })),
+    });
     if (p === '/api/global/coordinator') return json({ conversation, created: false });
     if (p === '/api/global/coordinator/reads/route' && route.request().method() === 'POST') {
       if (exactReadReference(route) !== id) throw new Error('Coordinator route fixture received an unexpected reference');
@@ -186,8 +194,10 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     });
     else await page.goto(`${base}${mode === 'cold-link' ? `/global/${id}` : '/global'}`, { waitUntil: 'commit' });
     const panel = page.locator('.question-panel');
-    await panel.waitFor({ state: 'visible', timeout: 45000 });
-    record.question_visible_ms = performance.now() - start;
+    if (mode !== 'layout') {
+      await panel.waitFor({ state: 'visible', timeout: 45000 });
+      record.question_visible_ms = performance.now() - start;
+    }
     if (readinessOnly) {
       await page.waitForFunction(() => window.__questionReadiness?.question_layout_document_ms !== undefined && window.__questionReadiness?.transcript_layout_document_ms !== undefined, undefined, { timeout: 45000 });
       record.readiness_observed_before_any_question_interaction = true;
@@ -201,7 +211,9 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
       record.history_pending_before_interaction_trial_ms = performance.now() - trialEpoch;
       if (!record.history_pending_before_interaction) throw new Error('History must be in flight before controlled question interaction');
     }
-    if (viewport.width === 1280) {
+    if (mode === 'layout') {
+      await qualifyCoordinatorLayout({ page, marker, request: questions[0], setQuestions: next => { pendingQuestions = next; } });
+    } else if (viewport.width === 1280) {
       await page.getByText(marker, {exact:true}).waitFor({state:'visible',timeout:45000});
       await qualifyDesktopPlacement({ page, out, version });
     } else {
@@ -273,7 +285,13 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
   console.log(JSON.stringify({ name, ok: record.ok, question_ms: record.question_usable_ms, transcript_observed_ms: record.transcript_visible_after_question_interaction_ms, error: record.error }));
   return record.ok;
 }
-try {
+async function qualify() {
+  // Standalone geometry regression: CANDIDATE_URL=<local UI> node scripts/qualify-question-loading.mjs --layout-only
+  const candidate = versions.find(([version]) => version === 'candidate');
+  for (const viewport of [{ width: 1280, height: 720 }, { width: 393, height: 852 }]) {
+    if (!await trial(...candidate, viewport, 'layout', 0)) throw new Error('Coordinator layout failed');
+  }
+  if (process.argv.includes('--layout-only')) return;
   const viewports = [{ width: 393, height: 852 }, { width: 1440, height: 900 }];
   for (const viewport of viewports) {
     for (const [version, url] of versions) if (!await trial(version, url, viewport, 'cold-global', 0, true)) throw new Error('History isolation or surface journey failed');
@@ -296,7 +314,8 @@ try {
       }
     }
   }
-} catch (error) { failed = true; console.error(error); }
+}
+try { await qualify(); } catch (error) { failed = true; console.error(error); }
 finally {
   await fs.writeFile(path.join(out, 'results.json'), JSON.stringify({ baseline_sha: process.env.BASELINE_SHA, candidate_sha: process.env.CANDIDATE_SHA, conditions, scope: 'Synthetic intercepted HTTP, production bundles, real render and request order; excludes server/database and physical keyboard latency', results }, null, 2));
   await browser.close();

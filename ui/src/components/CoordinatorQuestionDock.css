@@ -1,7 +1,5 @@
 .coordinator-question-dock {
   flex: none;
-  max-height: 60vh;
-  overflow-y: auto;
   border-bottom: 1px solid var(--border-subtle);
 }
 
@@ -49,10 +47,29 @@
   display: none;
 }
 
+@media (width > 768px) {
+  .coordinator-question-dock__scroller {
+    display: flex;
+    flex-direction: column;
+    max-height: 36dvh;
+    overflow-y: auto;
+    overscroll-behavior: contain;
+  }
+
+  .coordinator-question-dock__dialog .question-panel {
+    flex-shrink: 1;
+
+    /* Leave space for steps, scrollable choices and actions on short screens. */
+    min-height: 12rem;
+  }
+
+  .coordinator-question-dock__dialog .question-text {
+    max-height: none;
+  }
+}
+
 @media (width <= 768px) {
   .coordinator-question-dock {
-    max-height: none;
-    overflow: visible;
     border-bottom: 0;
   }
 
