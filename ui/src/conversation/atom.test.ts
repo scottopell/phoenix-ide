@@ -3084,6 +3084,41 @@ describe('conversationReducer', () => {
       expect(next.phase).toEqual({ type: 'llm_requesting', attempt: 1 });
     });
 
+    it.each([false, true])('keeps the SSE Stop pair through history expansion (successor during fetch: %s)', (successor) => {
+      const phaseA = { type: 'llm_requesting', attempt: 1, stopOccurrence: '19:2' } as const;
+      const phaseB = { type: 'awaiting_llm', stopOccurrence: '20:1' } as const;
+      const activeA = dispatch(createInitialAtom(), {
+        type: 'sse_init',
+        payload: makeInitPayload({ phase: phaseA, transcriptCoverage: 'tail' }),
+      });
+      const snapshotStartedAtEventSeq = activeA.lastAppliedEventSeq;
+      const live = successor ? dispatch(activeA, {
+        type: 'sse_state_change', sequenceId: snapshotStartedAtEventSeq + 1,
+        stateUpdatedAt: 0, phase: phaseB,
+      }) : activeA;
+      const older = makeMessage(1);
+      const expanded = dispatch(live, {
+        type: 'merge_conversation_data',
+        conversationId: 'conv-1',
+        conversation: testConversation,
+        messages: [older],
+        phase: { type: 'idle' },
+        contextWindow: { used: 0 },
+        transcriptCoverage: 'complete',
+        snapshotStartedAtEventSeq,
+      });
+
+      expect(expanded.phase).toEqual(successor ? phaseB : phaseA);
+      expect(expanded.phaseLastAppliedEventSeq).toBe(live.phaseLastAppliedEventSeq);
+      expect(expanded.messages).toEqual([older]);
+      expect(expanded.transcriptCoverage).toBe('complete');
+      const settled = dispatch(expanded, {
+        type: 'sse_state_change', sequenceId: expanded.lastAppliedEventSeq + 1,
+        stateUpdatedAt: 0, phase: { type: 'idle' },
+      });
+      expect(settled.phase).toEqual({ type: 'idle' });
+    });
+
     it('merge_conversation_data preserves live-patched messages over stale REST rows', () => {
       const liveMessage = makeMessage(1, { display_data: { duration_ms: 123 } });
       const staleRestMessage = makeMessage(1);

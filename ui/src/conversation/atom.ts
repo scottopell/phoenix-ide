@@ -1723,7 +1723,9 @@ export function conversationReducer(
         conversationId: action.conversationId,
         conversation,
         messages,
-        phase: atom.phaseLastAppliedEventSeq > action.snapshotStartedAtEventSeq ? atom.phase : action.phase,
+        phase: atom.phase.stopOccurrence !== undefined || atom.phaseLastAppliedEventSeq > action.snapshotStartedAtEventSeq
+          ? atom.phase
+          : action.phase,
         phaseLastAppliedEventSeq: atom.phaseLastAppliedEventSeq,
         pendingMessagePatches: Object.fromEntries(
           Object.entries(atom.pendingMessagePatches).filter(
