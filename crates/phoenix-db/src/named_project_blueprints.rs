@@ -242,10 +242,11 @@ mod tests {
         drop(old);
         let db = Database::open(path).await.unwrap();
         crate::run_pending_migrations(db.pool()).await.unwrap();
-        let migration: String = sqlx::query_scalar("SELECT name FROM _migrations WHERE version = 210")
-            .fetch_one(db.pool())
-            .await
-            .unwrap();
+        let migration: String =
+            sqlx::query_scalar("SELECT name FROM _migrations WHERE version = 210")
+                .fetch_one(db.pool())
+                .await
+                .unwrap();
         assert_eq!(migration, "named_project_storage");
         let legacy: (String, String, String, String) = sqlx::query_as(
             "SELECT id, canonical_path, main_ref, created_at FROM projects WHERE id='legacy'",
