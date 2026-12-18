@@ -269,6 +269,10 @@ impl NameRules {
         }
     }
 
+    pub(crate) fn has_override(&self, model_id: &str) -> bool {
+        self.overrides.contains_key(model_id)
+    }
+
     /// Request spelling for `spec` on this plan. A Codex OAuth plan always
     /// uses the catalog spelling; otherwise an override wins; otherwise the
     /// catalog spelling has the strip prefix removed (when present) and the

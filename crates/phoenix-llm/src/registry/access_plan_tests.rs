@@ -172,6 +172,95 @@ fn per_route_capabilities_differ_between_codex_and_direct() {
 }
 
 #[test]
+fn helium_picker_and_exact_routes_use_plan_specific_efforts_and_limits() {
+    let home_config = HOME.replace(
+        "\"openai\"]",
+        "\"openai\", \"helium_gateway\", \"unmapped\", \"excluded\"]",
+    );
+    let config = format!(
+        r#"{home_config}
+[access.helium_gateway]
+    auth = {{ kind = "env", var = "GATEWAY_KEY" }}
+    endpoints = {{ openai_chat_completions = "https://gateway.example.test/v1/chat/completions" }}
+    include = ["google/gemini-helium"]
+    names = {{ overrides = {{ "google/gemini-helium" = "provider-test/helium-wire" }} }}
+    max_output_caps = {{ "google/gemini-helium" = 32768 }}
+
+[access.unmapped]
+    auth = {{ kind = "env", var = "GATEWAY_KEY" }}
+    endpoints = {{ openai_chat_completions = "https://gateway.example.test/v1/chat/completions" }}
+    include = ["google/*"]
+    names = {{ add_prefix = "provider-test/" }}
+
+[access.excluded]
+    auth = {{ kind = "env", var = "GATEWAY_KEY" }}
+    endpoints = {{ openai_chat_completions = "https://gateway.example.test/v1/chat/completions" }}
+    exclude = ["google/gemini-helium"]
+    names = {{ overrides = {{ "google/gemini-helium" = "provider-test/helium-wire" }} }}
+"#
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let registry = ModelRegistry::new(&declared(
+        &config,
+        &[
+            ("OPENAI_API_KEY", "sk-test"),
+            ("GOOGLE_API_KEY", "g-test"),
+            ("GATEWAY_KEY", "gateway-test"),
+        ],
+        Some(super::tests::fake_codex_credential(&dir)),
+    ));
+    let id = BuiltinModelId::GoogleGeminiHelium.as_str();
+    let info = registry
+        .available_model_info()
+        .into_iter()
+        .find(|m| m.id == id)
+        .unwrap();
+    assert_eq!(info.provider, "Google");
+    assert_eq!(info.context_window, 1_048_576);
+    assert_eq!(info.access_plans.len(), 2);
+    assert!(!info.service_tier_capabilities.supports(ServiceTier::Fast));
+    assert_eq!(registry.default_model_id(), home(&dir).default_model_id());
+
+    for (plan, wire, max, efforts) in [
+        (
+            "google",
+            "gemini-helium",
+            65_536,
+            crate::models::HELIUM_DEVELOPER_EFFORTS,
+        ),
+        (
+            "helium_gateway",
+            "provider-test/helium-wire",
+            32_768,
+            crate::models::HELIUM_GATEWAY_EFFORTS,
+        ),
+    ] {
+        let access = info.access_plans.iter().find(|m| m.plan == plan).unwrap();
+        assert_eq!(
+            access.effort_capabilities,
+            crate::EffortCapabilities::supported_known(efforts, crate::ModelEffort::High)
+        );
+        let service = registry.get_execution_service(id, plan).unwrap();
+        assert_eq!(service.outbound_model_name(), Some(wire));
+        assert_eq!(
+            registry.output_token_limit_for_route(&route(id, plan)),
+            Some(max)
+        );
+        for effort in crate::ModelEffort::ALL {
+            assert_eq!(
+                registry
+                    .validate_execution_route(id, plan, Some(effort))
+                    .is_ok(),
+                efforts.contains(&effort)
+            );
+        }
+    }
+    for plan in ["unmapped", "excluded", "openai", "codex"] {
+        assert!(registry.get_execution_service(id, plan).is_none());
+    }
+}
+
+#[test]
 fn declared_google_endpoint_is_direct_gemini() {
     let dir = tempfile::tempdir().unwrap();
     let registry = home(&dir);
@@ -188,7 +277,8 @@ fn declared_google_endpoint_is_direct_gemini() {
         crate::openai::ChatRoute::for_model(
             &spec,
             debug.openai_chat_completions_base_url.as_deref()
-        ),
+        )
+        .unwrap(),
         crate::openai::ChatRoute::GeminiDirect
     );
 }

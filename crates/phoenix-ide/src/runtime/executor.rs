@@ -33701,7 +33701,7 @@ mod work_subagent_cwd_guard_tests {
             anthropic_api_key: Some("test-key".into()),
             openai_responses_base_url: Some("https://gateway.example/v1/responses".into()),
             openai_chat_completions_base_url: Some(
-                "https://gateway.example/v1/chat/completions".into(),
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
             ),
             ..Default::default()
         }));
@@ -33744,6 +33744,232 @@ mod work_subagent_cwd_guard_tests {
             );
             assert!(spawn_rx.try_recv().is_err(), "{parent_model}");
         }
+    }
+
+    const HELIUM: &str = "google/gemini-helium";
+    const HELIUM_PLAN: &str = "openai_chat_completions";
+
+    fn helium_registry() -> Arc<ModelRegistry> {
+        Arc::new(ModelRegistry::new(&phoenix_llm::LlmConfig {
+            openai_api_key: Some("synthetic-test-key".into()),
+            openai_responses_base_url: Some("https://gateway.example/v1/responses".into()),
+            openai_chat_completions_base_url: Some(
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions".into(),
+            ),
+            ..Default::default()
+        }))
+    }
+
+    fn helium_selection(
+        connection: &str,
+        reasoning_effort: Option<phoenix_llm::ModelEffort>,
+    ) -> phoenix_core::domain::sm_state::ExecutionSelection {
+        phoenix_core::domain::sm_state::ExecutionSelection::Model {
+            model: HELIUM.into(),
+            connection: connection.into(),
+            reasoning_effort,
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_helium_resolves_exact_and_named_work_children() {
+        use phoenix_llm::ModelEffort;
+
+        let worktree = TempDir::new().unwrap();
+        let config = phoenix_agents::parse_config(
+            r#"
+version = 1
+[agents.reviewer]
+description = "Review test code"
+instructions = "Report concrete findings."
+execution = [
+    {model = "google/gemini-helium", connection = "openai_chat_completions", reasoning_effort = "xhigh"},
+    {model = "gpt-6-luna", connection = "openai_responses", reasoning_effort = "low"},
+]
+"#,
+        )
+        .unwrap();
+        let (spawn_tx, spawn_rx) = mpsc::channel(1);
+        let (cancel_tx, _cancel_rx) = mpsc::channel(1);
+        let mut rt = runtime_in_work_mode(worktree.path())
+            .with_agent_config(config)
+            .with_spawn_channels(spawn_tx, cancel_tx);
+        rt.llm_registry = helium_registry();
+        rt.context.effort = Some(ModelEffort::High);
+        rt.tool_executor = Arc::new(Arc::new(
+            MockToolExecutor::new()
+                .with_tool("spawn_agents", crate::tools::ToolOutput::success("")),
+        ));
+        let (_, tools) = rt
+            .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
+        let spawn = tools
+            .iter()
+            .find(|tool| tool.name == "spawn_agents")
+            .unwrap();
+        let properties = &spawn.input_schema["properties"]["tasks"]["items"]["properties"];
+        assert_eq!(
+            properties["agent_type"]["enum"],
+            serde_json::json!(["reviewer"])
+        );
+        let options = properties["execution"]["oneOf"].as_array().unwrap();
+        let helium_options: Vec<_> = options
+            .iter()
+            .map(|option| &option["properties"])
+            .filter(|option| option["model"]["enum"] == serde_json::json!([HELIUM]))
+            .collect();
+        assert_eq!(helium_options.len(), 1);
+        assert_eq!(
+            helium_options[0]["connection"]["enum"],
+            serde_json::json!([HELIUM_PLAN])
+        );
+        assert_eq!(
+            helium_options[0]["reasoning_effort"]["enum"],
+            serde_json::json!(["minimal", "low", "medium", "high", "xhigh"]),
+        );
+
+        let mut exact = luna_work_task("exact model");
+        exact.execution = Some(helium_selection(HELIUM_PLAN, None));
+        let mut named = luna_work_task("named worker");
+        named.execution = None;
+        named.agent_type = Some("reviewer".into());
+        let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
+        let result = rt
+            .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
+                tasks: vec![exact, named],
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Some(Event::SpawnAgentsComplete { spawned, .. }) if spawned.len() == 2)
+        );
+        let specs = responder.await.unwrap();
+        for spec in &specs {
+            assert_eq!(spec.model_id, HELIUM);
+            assert_eq!(spec.connection, HELIUM_PLAN);
+            assert_eq!(spec.mode, SubAgentMode::Work);
+        }
+        assert_eq!(specs[0].effort, None);
+        assert_eq!(specs[0].agent_name, None);
+        assert_eq!(specs[1].effort, Some(ModelEffort::Xhigh));
+        assert_eq!(specs[1].agent_name.as_deref(), Some("reviewer"));
+        assert_eq!(
+            specs[1].persona.as_deref(),
+            Some("Report concrete findings.")
+        );
+    }
+
+    #[tokio::test]
+    async fn gemini_helium_explicit_selection_rejects_wrong_plan_and_effort_before_admission() {
+        use phoenix_llm::ModelEffort;
+
+        let worktree = TempDir::new().unwrap();
+        let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
+        let (cancel_tx, _cancel_rx) = mpsc::channel(1);
+        let mut rt = runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
+        rt.llm_registry = helium_registry();
+
+        for (connection, effort, diagnostic) in [
+            ("openai_responses", None, "was not advertised"),
+            (
+                HELIUM_PLAN,
+                Some(ModelEffort::None),
+                "does not support effort 'none'",
+            ),
+            (
+                HELIUM_PLAN,
+                Some(ModelEffort::Max),
+                "does not support effort 'max'",
+            ),
+        ] {
+            let mut child = luna_work_task("invalid exact selection");
+            child.execution = Some(helium_selection(connection, effort));
+            let result = phoenix_time::timer::timeout(
+                std::time::Duration::from_secs(5),
+                rt.prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput { tasks: vec![child] })),
+            )
+            .await
+            .expect("invalid selection must not wait for admission")
+            .unwrap();
+            let Some(Event::ToolComplete { result, .. }) = result else {
+                panic!("expected an exact-selection tool error");
+            };
+            assert!(result.is_error());
+            let text = tool_result_text(&result);
+            assert!(text.contains(HELIUM) && text.contains(diagnostic), "{text}");
+            assert!(matches!(
+                spawn_rx.try_recv(),
+                Err(mpsc::error::TryRecvError::Empty)
+            ));
+        }
+    }
+
+    #[tokio::test]
+    async fn gemini_helium_parent_advertises_and_enforces_one_work_child_per_call() {
+        let worktree = TempDir::new().unwrap();
+        let (spawn_tx, mut spawn_rx) = mpsc::channel(1);
+        let (cancel_tx, _cancel_rx) = mpsc::channel(1);
+        let mut rt = runtime_in_work_mode(worktree.path()).with_spawn_channels(spawn_tx, cancel_tx);
+        rt.llm_registry = helium_registry();
+        rt.context.model_id = HELIUM.into();
+        rt.context.access_plan = Some(HELIUM_PLAN.into());
+        assert!(rt.llm_registry.is_builtin_model(HELIUM));
+        rt.tool_executor = Arc::new(Arc::new(
+            MockToolExecutor::new()
+                .with_tool("spawn_agents", crate::tools::ToolOutput::success("")),
+        ));
+        let (_, tools) = rt
+            .prepare_overhead_without_recall(OrdinaryRequestPurpose::Live)
+            .await
+            .unwrap();
+        let spawn = tools
+            .iter()
+            .find(|tool| tool.name == "spawn_agents")
+            .unwrap();
+        let mode = &spawn.input_schema["properties"]["tasks"]["items"]["properties"]["mode"];
+        for guidance in [
+            spawn.description.as_str(),
+            mode["description"].as_str().unwrap(),
+        ] {
+            assert!(guidance.contains("at most one Work task per call"));
+            assert!(guidance.contains("wait for the active Work child to finish"));
+        }
+        assert_eq!(rt.spawn_parent_parallel_work_qualified, Some(false));
+
+        let result = phoenix_time::timer::timeout(
+            std::time::Duration::from_secs(5),
+            rt.prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
+                tasks: vec![
+                    luna_work_task("first writer"),
+                    luna_work_task("second writer"),
+                ],
+            })),
+        )
+        .await
+        .expect("a two-writer call must not wait for admission")
+        .unwrap();
+        let Some(Event::ToolComplete { result, .. }) = result else {
+            panic!("expected the two-writer call to be rejected");
+        };
+        assert!(result.is_error());
+        assert!(tool_result_text(&result).contains("Only one Work sub-agent"));
+        assert!(matches!(
+            spawn_rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+
+        let responder = tokio::spawn(accept_spawn_batch(spawn_rx));
+        let result = rt
+            .prepare_spawn_and_wait(spawn_tool(SpawnAgentsInput {
+                tasks: vec![luna_work_task("only writer")],
+            }))
+            .await
+            .unwrap();
+        assert!(
+            matches!(result, Some(Event::SpawnAgentsComplete { spawned, .. }) if spawned.len() == 1)
+        );
+        assert_eq!(responder.await.unwrap()[0].mode, SubAgentMode::Work);
     }
 
     #[tokio::test]

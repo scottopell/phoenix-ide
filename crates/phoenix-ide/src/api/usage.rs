@@ -139,6 +139,7 @@ const fn builtin_pricing(model: BuiltinModelId) -> Option<ModelPricing> {
         | BuiltinModelId::GoogleGemini4Carbon
         | BuiltinModelId::GoogleGemini4Argon
         | BuiltinModelId::GoogleGemini38Flash
+        | BuiltinModelId::GoogleGeminiHelium
         | BuiltinModelId::Gpt63Astra
         | BuiltinModelId::Gpt62Astra
         | BuiltinModelId::Gpt62Sol

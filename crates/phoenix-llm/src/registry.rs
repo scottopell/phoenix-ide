@@ -301,6 +301,10 @@ impl RequestModelOverrides {
         Ok(Self(overrides))
     }
 
+    fn get(&self, spec: &super::ModelSpec) -> Option<&RequestModelName> {
+        self.0.get(&spec.backend)?.get(&spec.id)
+    }
+
     fn resolve(&self, spec: &super::ModelSpec, use_codex_auth: bool) -> RequestModelName {
         if use_codex_auth
             && spec.backend == ModelBackend::OpenAIResponses
@@ -308,9 +312,7 @@ impl RequestModelOverrides {
         {
             return spec.default_request_name.clone();
         }
-        self.0
-            .get(&spec.backend)
-            .and_then(|names| names.get(&spec.id))
+        self.get(spec)
             .cloned()
             .unwrap_or_else(|| spec.default_request_name.clone())
     }
@@ -1237,6 +1239,15 @@ impl ModelRegistry {
                 tracing::debug!(model = %spec.id, plan = %plan.name(), "skipping built-in gateway model on the official Chat Completions endpoint");
                 continue;
             }
+            let request_name = plan.request_name(spec);
+            if !Self::chat_model_enabled(
+                spec,
+                Some(endpoint),
+                &request_name,
+                route.names().has_override(&spec.id),
+            ) {
+                continue;
+            }
             let base = (!official).then(|| endpoint.to_owned());
             let (anthropic, responses, chat) = match spec.backend {
                 ModelBackend::Anthropic => (base, None, None),
@@ -1252,7 +1263,7 @@ impl ModelRegistry {
                 plan_headers(plan),
                 route.request_tags().clone(),
             )
-            .with_request_name(plan.request_name(spec))
+            .with_request_name(request_name)
             .with_declared_access_plan(plan.name().clone());
             if let Some(checker) = config.plan_probes.get(plan.name()) {
                 service = service.with_connectivity_checker(Arc::clone(checker));
@@ -1623,6 +1634,23 @@ impl ModelRegistry {
         ))
     }
 
+    fn chat_model_enabled(
+        spec: &super::ModelSpec,
+        endpoint: Option<&str>,
+        request_name: &RequestModelName,
+        has_override: bool,
+    ) -> bool {
+        if spec.builtin_model() != Some(BuiltinModelId::GoogleGeminiHelium) {
+            return true;
+        }
+        let enabled = super::openai::HeliumChatProfile::for_endpoint(endpoint)
+            .is_some_and(|profile| profile.admits(spec, request_name, has_override));
+        if !enabled {
+            tracing::debug!(model = %spec.id, "skipping Helium without an eligible Chat endpoint and request name");
+        }
+        enabled
+    }
+
     fn try_create_model_with_standard_auth(
         spec: &super::ModelSpec,
         config: &LlmConfig,
@@ -1635,6 +1663,16 @@ impl ModelRegistry {
                 .is_none_or(|url| url == "https://api.openai.com/v1/chat/completions")
         {
             tracing::debug!(model = %spec.id, "skipping built-in gateway model without a Chat Completions endpoint");
+            return None;
+        }
+
+        let request_name = config.request_models.resolve(spec, config.use_codex_auth);
+        if !Self::chat_model_enabled(
+            spec,
+            config.openai_chat_completions_base_url.as_deref(),
+            &request_name,
+            config.request_models.get(spec).is_some(),
+        ) {
             return None;
         }
 
@@ -1699,7 +1737,7 @@ impl ModelRegistry {
                 config.custom_headers.clone(),
                 config.request_tags.clone(),
             )
-            .with_request_name(config.request_models.resolve(spec, config.use_codex_auth)),
+            .with_request_name(request_name),
         );
         let provider = spec.backend.header_value();
         let transport = match spec.backend {

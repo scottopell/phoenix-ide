@@ -1,5 +1,24 @@
 # LLM Provider - Executive Summary
 
+## Gemini Helium
+
+`google/gemini-helium` uses Google's Gemini Developer API Chat endpoint or an
+explicitly opted-in compatible gateway. It has a 1,048,576-token shared context
+and a 65,536-token output ceiling per request. The Developer API takes
+`minimal`, `low`, `medium`, `high`, and `xhigh` in top-level `reasoning_effort`
+without thought summaries. Gateways take only `low`, `medium`, and `high` in
+both modes; marked thought summaries count only as stream progress. An unset
+override leaves Helium at native `HIGH`.
+[ADR-389](../adrs/389_opt-in-to-gemini-helium-gateway-routes.md) records why.
+
+Helium retains the single-Work-child limit as a parent. Runtime tests
+`gemini_helium_resolves_exact_and_named_work_children`,
+`gemini_helium_explicit_selection_rejects_wrong_plan_and_effort_before_admission`,
+and `gemini_helium_parent_advertises_and_enforces_one_work_child_per_call`
+cover exact selection and admission. No live Helium account entitlement,
+Datadog alias, or gateway wire behavior is verified. See the
+[configuration examples](../../docs/agents-config.md#gemini-helium).
+
 ## GPT-6.3 Astra
 
 Phoenix offers `gpt-6.3-astra` through the direct OpenAI Responses API and the
@@ -375,7 +394,8 @@ Coordinator Bash and watch listing publish disjoint closed operation variants un
 |-------------|--------|-------|
 | **REQ-LLM-001:** Provider Abstraction | ✅ Complete | LlmService trait with async complete() |
 | **REQ-LLM-002:** Backend-Compatible Endpoint Support | ✅ Complete | Exact base URL overrides, no hidden suffix append |
-| **REQ-LLM-003:** Model Registry | ✅ Complete | Product default prefers registered GPT-6.2 Sol unless an available explicit DEFAULT_MODEL overrides it. Available-only 14-model frontier catalog (plus `mock`) built from `BuiltinModelId`, including direct Claude Sonnet 5.5 and the GPT-6.3 Astra, GPT-6.2 Astra/Sol, GPT-6.1 Terra, and GPT-6 Luna OpenAI built-ins, discovery bounded by configured specs, exact custom-route precedence, and fail-closed legacy pin mappings Routes are enumerated per access plan (`ModelRegistry` keyed by `RouteId`); `/api/models` lists each model's `access_plans` in routing order with `default_access_plan`, plus top-level plan credential and listing statuses. |
+| **REQ-LLM-003:** Model Registry | ✅ Complete | Product default prefers registered GPT-6.2 Sol unless an available explicit DEFAULT_MODEL overrides it. Available-only 15-model frontier catalog (plus `mock`) built from `BuiltinModelId`, discovery bounded by configured specs, exact custom-route precedence, and fail-closed legacy pin mappings. Routes are enumerated per access plan (`ModelRegistry` keyed by `RouteId`); `/api/models` lists each model's `access_plans` in routing order with `default_access_plan`, plus top-level plan credential and listing statuses. |
+| **REQ-LLM-003e:** Gemini Helium Routes | Implemented; no live Helium qualification | Direct Developer API and exact gateway opt-in profiles (ADR-389). Route-specific effort, tool signatures, image placement, and listing follow the existing Chat contracts. |
 | **REQ-LLM-003c:** External models in user configuration | ✅ Complete | Startup reads XDG TOML directly; shared model validation, atomic TOML rejection, explicit source-conflict diagnostics, edit/reload and worker coexistence tests in `model_config::tests`, plus process-level startup/restart/conflict coverage in `tests/user_model_config.rs`. Migration and macOS restart workflow documented in `docs/agents-config.md`; ADR-269 records source ownership. |
 | **REQ-LLM-003d:** Provider and gateway settings in user configuration | ✅ Complete | `[llm]` is read only in legacy mode and synthesizes plans `codex`, `anthropic`, `openai_responses`, `openai_chat_completions`, `mock` (`phoenix_llm::access` legacy synthesis), guarded by the golden route table `registry/legacy_golden_tests.rs`. Declared mode refuses `[llm]` and every legacy routing env var: `each_legacy_env_var_conflicts_with_access_and_names_its_replacement`; `--validate-user-config` checks connections against declared plans: `connections_accept_declared_plans_and_mock` |
 | **REQ-LLM-003a:** Model Discovery | ✅ Complete | Legacy plans derive `models_url` from base-URL overrides; matching (including a stripped leading `models/` segment) and per-protocol unhelpful-listing fallback live in `registry/listing.rs`: `listing_strips_a_leading_models_segment_from_listed_ids`, `unhelpful_listing_fallback_is_per_backend_plan`, `legacy_base_url_listing_filters_through_the_same_mechanism` |
@@ -397,7 +417,7 @@ Coordinator Bash and watch listing publish disjoint closed operation variants un
 | **REQ-LLM-008:** Request Observability | ✅ Complete | Provider-centric TTFT is measured at each request-dispatch boundary through the first generation-bearing provider event across Anthropic SSE, OpenAI Responses SSE/WebSocket, and OpenAI Chat Completions SSE transports; content-free per-attempt metrics persist relationally and the usage dashboard reports bounded first-attempt/retry percentiles, threshold rates, trends, and provider/model/transport comparisons |
 | **REQ-LLM-008a:** Reasoning Effort in Request Observability | ✅ Complete | Request spans distinguish explicit, known-native, unknown-native, and unsupported effort states |
 | **REQ-LLM-009:** Streaming Responses | ✅ Complete | Anthropic Messages, OpenAI Responses, and OpenAI Chat Completions stream into the shared normalized response contract |
-| **REQ-LLM-009b:** Gemini Thought Summaries Keep Long Streams Active | ✅ Complete | Gateway-route streaming Gemini requests use `streaming_chat_reasoning_control`; flagged deltas are progress only. Unit: `streaming_gateway_gemini_requests_thought_summaries_instead_of_reasoning_effort`, `streaming_non_gateway_routes_keep_reasoning_effort`, `gemini_thinking_level_rejects_efforts_it_cannot_represent`, `gemini_thought_summaries_count_as_progress_but_never_become_text`, `gemini_thoughts_before_signed_tool_call_replay_only_the_signature`. Live: ignored `gemini_gateway_streams_thought_summaries_as_progress`. Google's own endpoint is not enabled (task 38010). |
+| **REQ-LLM-009b:** Gemini Thought Summaries Keep Long Streams Active | ✅ Complete | Gateway-route streaming Gemini requests use `streaming_chat_reasoning_control`; flagged deltas are progress only. Unit: `streaming_gateway_gemini_requests_thought_summaries_instead_of_reasoning_effort`, `streaming_non_gateway_routes_keep_reasoning_effort`, `gemini_thinking_level_rejects_efforts_it_cannot_represent`, `gemini_thought_summaries_count_as_progress_but_never_become_text`, `gemini_thoughts_before_signed_tool_call_replay_only_the_signature`. Live: ignored `gemini_gateway_streams_thought_summaries_as_progress` for the five earlier models. Direct Google requests do not enable summaries. |
 | **REQ-LLM-010:** Native Codex Authentication | ✅ Complete | Phoenix-owned OAuth credential is the sole Codex auth source. Provider auth rejection invalidates the exact bearer on the account-bound route, covered by `codex_stream_401_forces_refresh_before_the_next_request` and `account_bound_rejection_forces_refresh_only_for_the_rejected_bearer`. |
 | **REQ-LLM-011:** Absolute Provider-Attempt Deadline | ✅ Complete | One ten-minute service deadline includes host suspend and covers credential resolution, WebSocket activity/recovery, HTTP/SSE fallback, body consumption, and normalization without renewal |
 | **REQ-LLM-012:** Total and Idempotent Attempt Outcomes | ✅ Complete | Timeout is distinct from cancellation/network failure; terminal capture and persistence are first-winner/idempotent |

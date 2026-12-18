@@ -16,7 +16,7 @@
 --           Anthropic Messages (anthropic.allium); OpenAI Responses
 --           (responses.allium); model discovery and picker presentation.
 --
--- Normative companions: requirements.md REQ-LLM-001, 002, 004, 005, 006, 007, 008, 009.
+-- Normative companions: requirements.md REQ-LLM-001, 002, 003e, 004, 005, 006, 007, 008, 009, 009b.
 
 use "./llm.allium" as llm
 
@@ -34,7 +34,7 @@ enum ChatFinishReason { stop | tool_calls | length | content_filter | other }
 enum ChatMessageRole { system | user | assistant | tool }
 enum ChatContentKind { text | image_url }
 enum ChatToolResultImageSupport { tool_message | following_user_message | unsupported }
-enum ChatThoughtSummarySupport { flagged_thought_deltas | unsupported }
+enum ChatReasoningProfile { standard | gemini_gateway | helium_developer | helium_gateway }
 enum GeminiThinkingLevel { LOW | MEDIUM | HIGH }
 
 ------------------------------------------------------------
@@ -224,10 +224,21 @@ contract ChatToolContinuation {
         -- A provider requiring private reasoning echo needs its own explicit
         -- continuation capability contract; do not infer it from Chat compatibility.
 
+    @invariant HeliumProfileDependsOnRegisteredRoute
+        -- REQ-LLM-003e: Select the profile from the built-in model ID and exact
+        -- configured endpoint, never from the outbound alias. Helium on
+        -- https://generativelanguage.googleapis.com/v1beta/openai/chat/completions
+        -- uses helium_developer and defaults to the wire model gemini-helium.
+        -- Elsewhere, only an eligible explicitly opted-in Helium gateway uses
+        -- helium_gateway, with its exact overridden wire name. Neither the
+        -- default OpenAI endpoint nor the Vertex AI endpoint serves Helium
+        -- under these profiles. A listing does not attest to wire compatibility.
+        -- Native HIGH omits the explicit level in both profiles. Never send
+        -- a thinking_budget. Other Google models retain their own profiles.
+
     @invariant GeminiThoughtSummariesAreProgressOnly
-        -- Built-in Google models on a configured endpoint other than Google's
-        -- own (thought_support = flagged_thought_deltas) stream thought
-        -- summaries in delta.content marked extra_content.google.thought = true
+        -- REQ-LLM-009b: Gemini gateway profiles stream thought summaries in
+        -- delta.content marked extra_content.google.thought = true
         -- when the streaming request carries
         -- extra_body.google.thinking_config.include_thoughts = true. Such a
         -- request never also carries reasoning_effort; Gemini rejects both.
@@ -235,8 +246,8 @@ contract ChatToolContinuation {
         -- streamed as text, normalized into content, persisted, or replayed.
         -- A delta-level thought_signature is not replayed; only tool-call
         -- signatures are (SignedGoogleToolCallsStayPrivateAndDurable).
-        -- Non-streaming requests, Google's own endpoint, and every other route
-        -- keep reasoning_effort and do not request thoughts.
+        -- Only streaming requests with a gateway profile ask for thoughts.
+        -- Other requests use top-level reasoning_effort only for explicit effort.
 }
 
 ------------------------------------------------------------
@@ -259,16 +270,21 @@ contract ChatToolContinuation {
 --       message whose tool_call_id is the exact model-issued ID. Tool-result
 --       images follow ToolResultImagesFollowQualifiedModelRoute. Unsupported
 --       content is consumed only through a declared logged-drop rule.
---       An explicit effective effort is encoded in reasoning_effort using its
---       provider-native wire name; model-native default effort omits the field.
+--
+--   chat_effort_supported(profile: ChatReasoningProfile, effort: llm/EffectiveEffort, stream: Boolean) -> Boolean
+--       Native default (no explicit level) always passes. helium_developer
+--       accepts only minimal, low, medium, high, and xhigh; helium_gateway
+--       accepts only low, medium, and high. These Helium rules apply in both
+--       modes. gemini_gateway checks low, medium, and high for streaming.
+--       Otherwise capability validation is handled by the caller.
+--
+--   unsupported_chat_effort_message(profile: ChatReasoningProfile, effort: llm/EffectiveEffort) -> String
+--       Identifies the unsupported explicit effort and the selected Chat profile.
 --
 --   gemini_thinking_level(effort: llm/EffectiveEffort) -> GeminiThinkingLevel?
 --       Explicit low, medium, and high map to LOW, MEDIUM, and HIGH.
 --       Model-native default effort returns null (the field is omitted).
---       Any other explicit level has no Gemini equivalent.
---
---   has_gemini_thinking_level(effort: llm/EffectiveEffort) -> Boolean
---       True for model-native default effort and explicit low, medium, high.
+--       Called only after checking chat_effort_supported for a gateway stream.
 --
 --   normalize_chat_usage(usage: ChatUsage?) -> llm/Usage
 --       Null usage yields zero usage. Otherwise cached_prompt_tokens is read
@@ -339,9 +355,10 @@ rule ChatEndpointResolved {
 }
 
 rule ChatRequestTranslated {
-    when: TranslateChatRequest(request, choice)
+    when: TranslateChatRequest(request, choice, profile)
 
     requires: choice.availability = request.tool_availability
+    requires: chat_effort_supported(profile, request.effective_effort, false)
 
     ensures: ChatRequest.created(
         model: wire_model_name(request),
@@ -361,10 +378,11 @@ rule ChatRequestTranslated {
 }
 
 rule ChatStreamingRequested {
-    when: TranslateStreamingChatRequest(request, choice, thought_support)
+    when: TranslateStreamingChatRequest(request, choice, profile)
 
     requires: choice.availability = request.tool_availability
-    requires: thought_support = unsupported
+    requires: profile in { standard, helium_developer }
+    requires: chat_effort_supported(profile, request.effective_effort, true)
 
     ensures: ChatRequest.created(
         model: wire_model_name(request),
@@ -378,11 +396,11 @@ rule ChatStreamingRequested {
 }
 
 rule GeminiThoughtStreamingRequested {
-    when: TranslateStreamingChatRequest(request, choice, thought_support)
+    when: TranslateStreamingChatRequest(request, choice, profile)
 
     requires: choice.availability = request.tool_availability
-    requires: thought_support = flagged_thought_deltas
-    requires: has_gemini_thinking_level(request.effective_effort)
+    requires: profile in { gemini_gateway, helium_gateway }
+    requires: chat_effort_supported(profile, request.effective_effort, true)
 
     ensures: ChatRequest.created(
         model: wire_model_name(request),
@@ -399,15 +417,27 @@ rule GeminiThoughtStreamingRequested {
     )
 }
 
-rule GeminiThinkingLevelUnrepresentableRejected {
-    when: TranslateStreamingChatRequest(request, choice, thought_support)
+rule UnsupportedStreamingChatEffortRejected {
+    when: TranslateStreamingChatRequest(request, choice, profile)
 
-    requires: thought_support = flagged_thought_deltas
-    requires: not has_gemini_thinking_level(request.effective_effort)
+    requires: not chat_effort_supported(profile, request.effective_effort, true)
 
     ensures: llm/LlmError.created(
         kind: invalid_request,
-        message: "Gemini thinking level cannot represent reasoning effort",
+        message: unsupported_chat_effort_message(profile, request.effective_effort),
+        recovery_in_progress: false,
+        has_quota: false
+    )
+}
+
+rule UnsupportedBufferedChatEffortRejected {
+    when: TranslateChatRequest(request, choice, profile)
+
+    requires: not chat_effort_supported(profile, request.effective_effort, false)
+
+    ensures: llm/LlmError.created(
+        kind: invalid_request,
+        message: unsupported_chat_effort_message(profile, request.effective_effort),
         recovery_in_progress: false,
         has_quota: false
     )
@@ -659,7 +689,7 @@ surface ChatCompletionsBoundary {
     context request: llm/LlmRequest
     context endpoint: ChatEndpoint
     context image_support: ChatToolResultImageSupport
-    context thought_support: ChatThoughtSummarySupport
+    context profile: ChatReasoningProfile
     context chat_request: ChatRequest
     context message: ChatWireMessage
     context response: ChatResponse
@@ -691,8 +721,8 @@ surface ChatCompletionsBoundary {
     provides:
         SelectChatTools(availability, support)
         ResolveChatEndpoint(configured_url?)
-        TranslateChatRequest(request, choice)
-        TranslateStreamingChatRequest(request, choice, thought_support)
+        TranslateChatRequest(request, choice, profile)
+        TranslateStreamingChatRequest(request, choice, profile)
         TranslateChatContent(block, image_support)
         TranslateAssistantChatContent(block)
         NormalizeChatResponse(response)

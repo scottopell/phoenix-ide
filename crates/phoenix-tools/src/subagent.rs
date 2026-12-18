@@ -725,7 +725,6 @@ mod tests {
             }
         }
 
-        // Retired built-in ids stay unqualified even when an operator reuses one.
         for model in [
             "gpt-5.6-sol",
             "gpt-5.6-terra",
@@ -736,6 +735,7 @@ mod tests {
             "gpt-6.1-terra",
             "claude-fable-5-2",
             "claude-haiku-5-5",
+            "google/gemini-helium",
             "google/gemini-4-neon",
             "google/gemini-4-hydrogen",
             "google/gemini-4-carbon",

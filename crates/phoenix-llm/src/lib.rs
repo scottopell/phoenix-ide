@@ -291,6 +291,10 @@ pub trait LlmService: Send + Sync {
         false
     }
 
+    fn uses_gemini_developer_chat(&self) -> bool {
+        false
+    }
+
     /// Request-shape limits for tool-less continuation-summary requests.
     fn continuation_request_limits(&self) -> ContinuationRequestLimits {
         ContinuationRequestLimits::TokenWindowOnly
@@ -665,6 +669,10 @@ impl LlmService for LoggingService {
 
     fn uses_official_anthropic(&self) -> bool {
         self.inner.uses_official_anthropic()
+    }
+
+    fn uses_gemini_developer_chat(&self) -> bool {
+        self.inner.uses_gemini_developer_chat()
     }
 
     fn max_input_tokens(&self) -> Option<usize> {
