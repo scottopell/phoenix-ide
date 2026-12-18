@@ -47,3 +47,12 @@ export async function replaceProjectBlueprintRoots(id: string, roots: ProjectRoo
     body: JSON.stringify({ roots }),
   }));
 }
+
+export async function listProjectBlueprints(signal: AbortSignal): Promise<{ projects: ProjectBlueprint[] }> {
+  return readJson(await fetch(`${base}/blueprints`, { signal }));
+}
+
+export async function archiveProjectBlueprint(id: string): Promise<void> {
+  const response = await fetch(`${base}/blueprints/${encodeURIComponent(id)}/archive`, { method: 'POST' });
+  if (!response.ok) await readJson(response);
+}

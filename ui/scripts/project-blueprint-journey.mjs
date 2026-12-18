@@ -176,6 +176,98 @@ try {
   await missingAlert.waitFor();
   assert.equal(await missingAlert.textContent(), missingError);
   assert.equal(await missingPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).count(), 0);
+  const listURL = '/new?qualify-project-blueprint=1';
+  const retainedName = `Retained blueprint ${randomUUID()}`;
+  // The rejected-create form in the original tab still has the directory/directory draft.
+  await field('Project name').fill(retainedName);
+  await panel.getByRole('combobox', { name: 'Root 1 type', exact: true }).selectOption('git_checkout');
+  await field('Root 1 path').fill(gitRoot);
+  const retained = await save();
+  assert.equal(retained.status(), 201, 'positive control created through the UI');
+  const retainedBlueprint = await retained.json();
+  assert.equal(retainedBlueprint.name, retainedName);
+  assert.ok(retainedBlueprint.id && retainedBlueprint.id !== projectId);
+  await panel.getByRole('heading', { name: retainedName, exact: true }).waitFor();
+
+  const discovery = await newPage();
+  const discoveryPanel = panelOf(discovery);
+  const activeList = discoveryPanel.getByRole('list', { name: 'Active Project blueprints', exact: true });
+  const activeLink = (title) => activeList.getByRole('link', { name: title, exact: true });
+  async function assertLoadedList(action, targetPresent) {
+    const [listed] = await Promise.all([
+      discovery.waitForResponse(response => matches(response, 'GET', endpoint)),
+      action(),
+    ]);
+    assert.equal(listed.status(), 200, 'active list loaded from the server');
+    const { projects } = await listed.json();
+    assert.deepEqual(projects.find(project => project.id === retainedBlueprint.id), retainedBlueprint);
+    assert.deepEqual(projects.find(project => project.id === projectId),
+      targetPresent ? { id: projectId, name, roots: changedRoots } : undefined);
+    const retainedLink = activeLink(retainedName);
+    await retainedLink.waitFor();
+    assert.equal(new URL(await retainedLink.getAttribute('href'), origin).searchParams.get('project-blueprint'), retainedBlueprint.id);
+    assert.equal(await activeLink(name).count(), targetPresent ? 1 : 0);
+    assert.equal(new URL(discovery.url()).searchParams.has('project-blueprint'), false);
+  }
+  await assertLoadedList(() => discovery.goto(listURL), true);
+  assert.equal(new URL(await activeLink(name).getAttribute('href'), origin).searchParams.get('project-blueprint'), projectId);
+  await activeLink(name).click();
+  await assertSavedView(discovery, changedRoots);
+
+  const archivePath = `${projectPath}/archive`;
+  let archivePosts = 0;
+  context.on('request', request => {
+    const url = new URL(request.url());
+    if (url.origin === origin.origin && url.pathname === archivePath && request.method() === 'POST') archivePosts++;
+  });
+  const archiveButton = discoveryPanel.getByRole('button', { name: 'Archive Project blueprint', exact: true });
+  const dialog = discovery.getByTitle(`Archive ${name}?`, { exact: true });
+  await archiveButton.click();
+  await dialog.getByRole('button', { name: 'Cancel', exact: true }).click();
+  await dialog.waitFor({ state: 'detached' });
+  assert.equal(archivePosts, 0, 'cancel made no archive POST');
+  await assertLoadedList(() => discovery.goto(listURL), true);
+  await activeLink(name).click();
+  await assertSavedView(discovery, changedRoots);
+
+  // Reopen the previously rejected editor's saved state, then hold an otherwise valid edit open.
+  await editorPanel.getByRole('button', { name: 'Cancel edit', exact: true }).click();
+  await editButton.click();
+  await rootPath(2).fill(sharedRoot);
+  await archiveButton.click();
+  const confirm = dialog.getByRole('button', { name: 'Archive Project blueprint', exact: true });
+  await assertLoadedList(async () => {
+    const [archived] = await Promise.all([
+      discovery.waitForResponse(response => matches(response, 'POST', archivePath)),
+      confirm.click(),
+    ]);
+    assert.equal(archived.status(), 204, 'confirmed archive succeeded');
+  }, false);
+  assert.equal(archivePosts, 1, 'only the confirmed archive reached the server');
+
+  const staleEdit = await replace();
+  assert.equal(staleEdit.status(), 404, 'stale valid replacement cannot resurrect the archived Project');
+  assert.deepEqual(staleEdit.request().postDataJSON(), { roots });
+  const { error: staleError } = await staleEdit.json();
+  assert.ok(typeof staleError === 'string' && staleError.trim());
+  await editAlert.waitFor();
+  assert.equal(await editAlert.textContent(), staleError);
+  assert.equal(await rootPath(2).inputValue(), sharedRoot, 'stale edit keeps its draft');
+  await assertLoadedList(() => discovery.reload(), false);
+
+  const archivedView = await newPage();
+  const [archivedRead] = await Promise.all([
+    archivedView.waitForResponse(response => matches(response, 'GET', projectPath)),
+    archivedView.goto(savedURL.href),
+  ]);
+  assert.equal(archivedRead.status(), 404, 'archived blueprint cannot reopen via an old ID');
+  const { error: archivedError } = await archivedRead.json();
+  assert.ok(typeof archivedError === 'string' && archivedError.trim());
+  const archivedPanel = panelOf(archivedView);
+  const archivedAlert = archivedPanel.getByRole('alert');
+  await archivedAlert.waitFor();
+  assert.equal(await archivedAlert.textContent(), archivedError);
+  assert.equal(await archivedPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).count(), 0);
   console.log(JSON.stringify({ projectId, rejectedName }));
 } finally {
   await browser.close();
