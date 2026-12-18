@@ -504,6 +504,42 @@ mod tests {
     }
 
     #[cfg(unix)]
+    #[tokio::test]
+    async fn reopened_unreadable_root_is_rejected_when_access_is_denied() {
+        use std::os::unix::fs::PermissionsExt;
+        let temp = tempfile::tempdir().unwrap();
+        let directory = temp.path().join("unreadable");
+        std::fs::create_dir(&directory).unwrap();
+        let dbpath = temp.path().join("db");
+        let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
+            .await
+            .unwrap();
+        db.insert_project_blueprint(
+            "unreadable",
+            "name",
+            &[root(ProjectRootKind::Directory, &directory)],
+        )
+        .await
+        .unwrap();
+        drop(db);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0)).unwrap();
+        let inaccessible = std::fs::read_dir(&directory).is_err();
+        let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
+            .await
+            .unwrap();
+        let saved = db
+            .get_project_blueprint("unreadable")
+            .await
+            .unwrap()
+            .unwrap();
+        let result = validate_blueprint(&saved);
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o700)).unwrap();
+        if inaccessible {
+            assert!(matches!(result, Err(BlueprintValidationError::Root { .. })));
+        }
+    }
+
+    #[cfg(unix)]
     #[test]
     fn relationships_report_both_paths_and_physical_reason() {
         let temp = tempfile::tempdir().unwrap();
