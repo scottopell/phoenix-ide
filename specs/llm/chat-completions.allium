@@ -278,6 +278,9 @@ contract ChatToolContinuation {
 --       modes. gemini_gateway checks low, medium, and high for streaming.
 --       Otherwise capability validation is handled by the caller.
 --
+--   unsupported_chat_effort_message(profile: ChatReasoningProfile, effort: llm/EffectiveEffort) -> String
+--       Identifies the unsupported explicit effort and the selected Chat profile.
+--
 --   gemini_thinking_level(effort: llm/EffectiveEffort) -> GeminiThinkingLevel?
 --       Explicit low, medium, and high map to LOW, MEDIUM, and HIGH.
 --       Model-native default effort returns null (the field is omitted).
@@ -421,7 +424,7 @@ rule UnsupportedStreamingChatEffortRejected {
 
     ensures: llm/LlmError.created(
         kind: invalid_request,
-        message: "Selected Chat route cannot represent reasoning effort",
+        message: unsupported_chat_effort_message(profile, request.effective_effort),
         recovery_in_progress: false,
         has_quota: false
     )
@@ -434,7 +437,7 @@ rule UnsupportedBufferedChatEffortRejected {
 
     ensures: llm/LlmError.created(
         kind: invalid_request,
-        message: "Selected Chat route cannot represent reasoning effort",
+        message: unsupported_chat_effort_message(profile, request.effective_effort),
         recovery_in_progress: false,
         has_quota: false
     )

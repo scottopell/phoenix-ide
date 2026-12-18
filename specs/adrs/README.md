@@ -594,4 +594,4 @@ Ember’s opt-in recap uses a separate disposable topic index, exact cited evide
 
 The opt-in local MCP broker pins a saved OAuth grant per client and exposes only approved read tools through a separate Unix socket: [383](383_bind-local-mcp-capabilities-to-saved-grants.md), implementing REQ-MCPB-001–007 and affecting REQ-MCP-012/013.
 
-Gemini Helium uses the documented Developer API profile or an exact per-model gateway opt-in, with effort limited to the values each route can carry in both request modes: [384](384_opt-in-to-gemini-helium-gateway-routes.md), implementing REQ-LLM-003e.
+Gemini Helium uses the documented Developer API profile or an exact per-model gateway opt-in, with effort limited to the values each route can carry in both request modes: [389](389_opt-in-to-gemini-helium-gateway-routes.md), implementing REQ-LLM-003e.

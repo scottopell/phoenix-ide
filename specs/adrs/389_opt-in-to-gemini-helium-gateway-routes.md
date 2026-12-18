@@ -1,4 +1,4 @@
-# ADR-384: Opt in to Gemini Helium gateway routes by exact request name
+# ADR-389: Opt in to Gemini Helium gateway routes by exact request name
 
 - **Status:** Accepted
 - **Date:** 2026-12-18

@@ -9,7 +9,7 @@ and a 65,536-token output ceiling per request. The Developer API takes
 without thought summaries. Gateways take only `low`, `medium`, and `high` in
 both modes; marked thought summaries count only as stream progress. An unset
 override leaves Helium at native `HIGH`.
-[ADR-384](../adrs/384_opt-in-to-gemini-helium-gateway-routes.md) records why.
+[ADR-389](../adrs/389_opt-in-to-gemini-helium-gateway-routes.md) records why.
 
 Helium retains the single-Work-child limit as a parent. Runtime tests
 `gemini_helium_resolves_exact_and_named_work_children`,
@@ -395,7 +395,7 @@ Coordinator Bash and watch listing publish disjoint closed operation variants un
 | **REQ-LLM-001:** Provider Abstraction | ✅ Complete | LlmService trait with async complete() |
 | **REQ-LLM-002:** Backend-Compatible Endpoint Support | ✅ Complete | Exact base URL overrides, no hidden suffix append |
 | **REQ-LLM-003:** Model Registry | ✅ Complete | Product default prefers registered GPT-6.2 Sol unless an available explicit DEFAULT_MODEL overrides it. Available-only 15-model frontier catalog (plus `mock`) built from `BuiltinModelId`, discovery bounded by configured specs, exact custom-route precedence, and fail-closed legacy pin mappings. Routes are enumerated per access plan (`ModelRegistry` keyed by `RouteId`); `/api/models` lists each model's `access_plans` in routing order with `default_access_plan`, plus top-level plan credential and listing statuses. |
-| **REQ-LLM-003e:** Gemini Helium Routes | Implemented; no live Helium qualification | Direct Developer API and exact gateway opt-in profiles (ADR-384). Route-specific effort, tool signatures, image placement, and listing follow the existing Chat contracts. |
+| **REQ-LLM-003e:** Gemini Helium Routes | Implemented; no live Helium qualification | Direct Developer API and exact gateway opt-in profiles (ADR-389). Route-specific effort, tool signatures, image placement, and listing follow the existing Chat contracts. |
 | **REQ-LLM-003c:** External models in user configuration | ✅ Complete | Startup reads XDG TOML directly; shared model validation, atomic TOML rejection, explicit source-conflict diagnostics, edit/reload and worker coexistence tests in `model_config::tests`, plus process-level startup/restart/conflict coverage in `tests/user_model_config.rs`. Migration and macOS restart workflow documented in `docs/agents-config.md`; ADR-269 records source ownership. |
 | **REQ-LLM-003d:** Provider and gateway settings in user configuration | ✅ Complete | `[llm]` is read only in legacy mode and synthesizes plans `codex`, `anthropic`, `openai_responses`, `openai_chat_completions`, `mock` (`phoenix_llm::access` legacy synthesis), guarded by the golden route table `registry/legacy_golden_tests.rs`. Declared mode refuses `[llm]` and every legacy routing env var: `each_legacy_env_var_conflicts_with_access_and_names_its_replacement`; `--validate-user-config` checks connections against declared plans: `connections_accept_declared_plans_and_mock` |
 | **REQ-LLM-003a:** Model Discovery | ✅ Complete | Legacy plans derive `models_url` from base-URL overrides; matching (including a stripped leading `models/` segment) and per-protocol unhelpful-listing fallback live in `registry/listing.rs`: `listing_strips_a_leading_models_segment_from_listed_ids`, `unhelpful_listing_fallback_is_per_backend_plan`, `legacy_base_url_listing_filters_through_the_same_mechanism` |
