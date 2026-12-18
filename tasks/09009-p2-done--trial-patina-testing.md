@@ -123,3 +123,33 @@ Checked 8 invariants per run: exact `n` tool results in source order with legal 
 | `9999` | 1,000 | 967 | 63,376 | 79 | 0 | 41.4 s |
 
 Also verified `bash_wait_transition_deadline` (5s `BASH_WAIT_SETTLEMENT_GRACE`) trips cleanly when a state update on a batch containing `Wait` is held for 5200ms (shrunk to `seed=1, spec=UW,0,0,3,5200,0,0,1,0,0`) and stays open at 0–4500ms. Also verified `POST /api/conversations/{id}/cancel` against `Idle` transition races across 290 Patina runs (`executor.rs:5077` absorbed the race cleanly).
+
+## Cancel-edge fixes (e5b98e227)
+
+Fixed both spec gaps surfaced by the concurrent-tool Ephyra+Patina hunt (matching `specs/bedrock/tool-dispatch.allium`):
+- **Repeated `UserCancel` during `CancellingTool`:** Added `(CoreState::CancellingTool { .. }, CoreEvent::UserCancel { .. })` no-op absorption in `crates/phoenix-state-machine/src/transition.rs` and skipped redundant `record_execution_cancel` writes in `crates/phoenix-ide/src/runtime/executor.rs`. Verified with `test_parent_cancelling_tool_absorbs_repeated_user_cancel` and `repeated_cancel_in_cancelling_tool_absorbs_without_renewing_cutoff`.
+- **Fatal shutdown with retained cancel acknowledgement:** Added `CancellationCustody::refuse_pending_during_fatal_exit()` in `crates/phoenix-ide/src/runtime/executor/commit_cancellation.rs` and invoked it from `fatal_local_authority_exit()` in `crates/phoenix-ide/src/runtime/executor.rs` so callers receive `"runtime processing closed after fatal local authority loss"` rather than a dropped oneshot (`RecvError`). Verified with `fatal_authority_loss_during_held_sibling_commit_refuses_retained_cancel`.
+
+## SQLite crash, SIGKILL, migration, and disk-fault hunt
+
+Built a reusable real-SQLite crash/disk-fault harness against `phoenix-db` (`experiments/patina/sqlite_crash.rs`, `experiments/patina/sqlite_hunt.rs`, `experiments/patina/build_sqlite.sh`, `experiments/patina/check_kill_durability.py`, `experiments/patina/check_disk_integrity.sh`) on `/work/phoenix.db` (`journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`).
+
+Exercised conversations, messages, conversation state, steering queue (`append_steering_entry`, `remove_steering_entry`, `commit_steering_drain`), two-handle concurrent reminders (`promote_due_reminders` vs `cancel_reminder`, `reschedule_reminder`), two-handle unqualified sub-agent single-writer admission (`admit_sub_agent_batch` race, terminal recording/acceptance, follow-up slot reuse), and full 210+ production migrations from scratch.
+
+### Results (1,147 runs total, 0 Phoenix persistence/corruption bugs)
+
+| Experiment | Fault model | Runs / Crash points | Passed | Notes |
+| --- | --- | --- | ---: | --- |
+| Workload SIGKILL + durability check | `--faults kill --crash-points=120` (2 seeds) | 242 runs (240/815 points) | 242/242 | `check_kill_durability.py`: 0 acknowledged writes lost across SIGKILL |
+| Workload power loss (`ext4-ordered`) | `--faults crash --crash-points=120` (2 seeds) | 242 runs (240/815 points) | 242/242 | `integrity_check=ok`, 0 FK violations, all 5 domain invariants held |
+| Workload power loss (`posix-strict`) | `--faults crash --fault fs-model=posix-strict --crash-points=60` | 61 runs (60/407 points) | 61/61 | Clean recovery + post-recovery writes succeeded |
+| Mid-migration SIGKILL (fresh DB, 210+ migrations) | `--faults kill --crash-points=50` | 51 runs (50/6806 points) | 51/51 | Zero half-applied or bricked schemas on restart |
+| Mid-migration power loss (`ext4-ordered`, fresh DB) | `--faults crash --crash-points=50` | 51 runs (50/6806 points) | 51/51 | Zero half-applied or bricked schemas on restart |
+| Disk faults + out-of-band DB verifier | `--faults disk` (`fs-error=0..25‰`, `fs-short=0..40‰`, `fsync-error=0..25‰`) | 100 seeds | 100/100 | `check_disk_integrity.sh` materialized every final tree and verified `ok` natively |
+| Ephyra+Patina coverage-guided disk-fault hunt | `check_joint` over 10 SQLite ops + `disk` fault rates (4 workers) | 400 evals (400 unique) | 400/400 | 208,889 unique ELF edges, 18 targeted improvements, 0 panics, 0 dual-writer violations (59.1s) |
+
+### Key Patina + SQLite findings from this trial
+
+1. **Upstream SQLite FTS5 `PRAGMA integrity_check` pooled-connection quirk (not a Patina bug, not a Phoenix search bug):** Patina's scheduling surfaced `fts5: checksum mismatch for table "message_fts"` when a pooled `sqlx` connection (`c1`) ran `PRAGMA integrity_check`, another connection (`c2`) inserted into `message_fts`, and `c1` ran `PRAGMA integrity_check` again. Verified natively outside Patina in 5 lines of Python (`sqlite3` 3.46.1) and on Phoenix's bundled SQLite: `MATCH` queries on `c1` still return the new row and clear the stale FTS5 state, while `PRAGMA integrity_check` should run on a fresh connection.
+2. **Patina `fs-short` on `pread64` + SQLite `unixRead`:** SQLite treats short `pread64` returns on regular files as EOF and zero-fills the remainder of the page in memory, causing an in-guest `PRAGMA integrity_check` to report `SQLITE_CORRUPT` (`code: 11`) while the disk image is intact (`VERIFY_OK` natively). Always run post-fault SQLite integrity verification out-of-band via `--check` (`patina inspect tree`), not inside the fault-injected guest.
+3. **`PATINA_BOOT` env precedence:** Patina always injects `PATINA_BOOT=1` on boot 1, overriding `--env PATINA_BOOT=2`. Use a distinct env var if testing recovery code paths in a single-boot run.
