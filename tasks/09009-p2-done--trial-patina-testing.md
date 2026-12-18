@@ -124,7 +124,7 @@ Checked 8 invariants per run: exact `n` tool results in source order with legal 
 
 Also verified `bash_wait_transition_deadline` (5s `BASH_WAIT_SETTLEMENT_GRACE`) trips cleanly when a state update on a batch containing `Wait` is held for 5200ms (shrunk to `seed=1, spec=UW,0,0,3,5200,0,0,1,0,0`) and stays open at 0–4500ms. Also verified `POST /api/conversations/{id}/cancel` against `Idle` transition races across 290 Patina runs (`executor.rs:5077` absorbed the race cleanly).
 
-## Cancel-edge fixes (e5b98e227)
+## Cancel-edge fixes
 
 Fixed both spec gaps surfaced by the concurrent-tool Ephyra+Patina hunt (matching `specs/bedrock/tool-dispatch.allium`):
 - **Repeated `UserCancel` during `CancellingTool`:** Added `(CoreState::CancellingTool { .. }, CoreEvent::UserCancel { .. })` no-op absorption in `crates/phoenix-state-machine/src/transition.rs` and skipped redundant `record_execution_cancel` writes in `crates/phoenix-ide/src/runtime/executor.rs`. Verified with `test_parent_cancelling_tool_absorbs_repeated_user_cancel` and `repeated_cancel_in_cancelling_tool_absorbs_without_renewing_cutoff`.
