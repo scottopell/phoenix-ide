@@ -3,7 +3,7 @@ import { useNavigate } from 'react-router-dom';
 import { ImageAttachments } from '../components/ImageAttachments';
 import { ConversationSettings } from '../components/ConversationSettings';
 import { PrivateProjectFields } from '../components/Projects/PrivateProjectFields';
-import { listPrivateProjects, privateProjectsEnabled, savePrivateProject, type PrivateProject, type PrivateProjectRoot } from '../components/Projects/privateProjectsApi';
+import { editPrivateProjectBlueprint, listPrivateProjects, privateProjectsEnabled, savePrivateProject, type PrivateProject, type PrivateProjectRoot } from '../components/Projects/privateProjectsApi';
 import { VoiceRecorder } from '../components/VoiceInput/VoiceRecorder';
 import { PaneDivider } from '../components/PaneDivider';
 import { SUPPORTED_IMAGE_TYPES } from '../utils/images';
@@ -188,6 +188,10 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
     const saved = await savePrivateProject(name, roots);
     setProjects(current => [...(current ?? []).filter(project => project.id !== saved.id), saved]);
   };
+  const editProject = async (id: string, roots: PrivateProjectRoot[]) => {
+    const saved = await editPrivateProjectBlueprint(id, roots);
+    setProjects(current => current?.map(project => project.id === saved.id ? saved : project) ?? null);
+  };
   const projectFields = projects !== null && (
     <PrivateProjectFields
       projects={projects}
@@ -197,6 +201,7 @@ export function NewConversationPage({ desktopMode }: NewConversationPageProps = 
         if (project) conv.setSelectedAccessPlan(null);
       }}
       onSave={saveProject}
+      onEdit={editProject}
       disabled={conv.creating || conv.activeCreationRequestId !== null}
     />
   );

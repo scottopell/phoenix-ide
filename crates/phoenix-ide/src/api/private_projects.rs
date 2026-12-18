@@ -18,6 +18,12 @@ pub(super) struct CreateBlueprint {
     roots: Vec<Root>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct EditBlueprint {
+    roots: Vec<Root>,
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Root {
@@ -203,13 +209,42 @@ pub(super) async fn create(
     State(state): State<AppState>,
     Json(input): Json<CreateBlueprint>,
 ) -> Result<Json<Blueprint>, AppError> {
-    if input.name.trim().is_empty() || input.roots.len() != 2 {
+    if input.name.trim().is_empty() {
+        return Err(AppError::BadRequest("a name is required".into()));
+    }
+    let roots = validate_roots(input.roots)?;
+    let id = uuid::Uuid::new_v4().to_string();
+    state
+        .db
+        .put_project_blueprint(&id, &input.name, &roots)
+        .await
+        .map_err(|e| AppError::Internal(e.to_string()))?;
+    Ok(Json(Blueprint {
+        id,
+        name: input.name,
+        members: Vec::new(),
+        roots: roots
+            .into_iter()
+            .map(|r| Root {
+                kind: match r.kind {
+                    ProjectRootKind::GitCheckout => "git_checkout",
+                    ProjectRootKind::Directory => "directory",
+                }
+                .into(),
+                location: r.location,
+            })
+            .collect(),
+    }))
+}
+
+fn validate_roots(input: Vec<Root>) -> Result<Vec<ProjectBlueprintRoot>, AppError> {
+    if input.len() != 2 {
         return Err(AppError::BadRequest(
             "a name and exactly two mixed roots are required".into(),
         ));
     }
-    let mut roots = Vec::with_capacity(input.roots.len());
-    for root in input.roots {
+    let mut roots = Vec::with_capacity(input.len());
+    for root in input {
         let path = Path::new(&root.location);
         if !path.is_absolute() || !path.is_dir() {
             return Err(AppError::BadRequest(
@@ -260,26 +295,27 @@ pub(super) async fn create(
             ));
         }
     }
-    let id = uuid::Uuid::new_v4().to_string();
-    state
+    Ok(roots)
+}
+
+pub(super) async fn edit(
+    State(state): State<AppState>,
+    RoutePath(project_id): RoutePath<String>,
+    Json(input): Json<EditBlueprint>,
+) -> Result<Json<Blueprint>, AppError> {
+    let roots = validate_roots(input.roots)?;
+    if !state
         .db
-        .put_project_blueprint(&id, &input.name, &roots)
+        .replace_active_project_blueprint_roots(&project_id, &roots)
         .await
-        .map_err(|e| AppError::Internal(e.to_string()))?;
-    Ok(Json(Blueprint {
-        id,
-        name: input.name,
-        members: Vec::new(),
-        roots: roots
-            .into_iter()
-            .map(|r| Root {
-                kind: match r.kind {
-                    ProjectRootKind::GitCheckout => "git_checkout",
-                    ProjectRootKind::Directory => "directory",
-                }
-                .into(),
-                location: r.location,
-            })
-            .collect(),
-    }))
+        .map_err(|e| AppError::Internal(e.to_string()))?
+    {
+        return Err(AppError::NotFound("active Project not found".into()));
+    }
+    let Json(projects) = list(State(state)).await?;
+    projects
+        .into_iter()
+        .find(|p| p.id == project_id)
+        .map(Json)
+        .ok_or_else(|| AppError::NotFound("active Project not found".into()))
 }

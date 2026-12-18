@@ -58,6 +58,46 @@ impl Database {
         Ok(())
     }
 
+    /// Replaces roots only for an existing active blueprint.
+    ///
+    /// # Errors
+    /// Returns an error if persistence or root constraints fail.
+    pub async fn replace_active_project_blueprint_roots(
+        &self,
+        id: &str,
+        roots: &[ProjectBlueprintRoot],
+    ) -> DbResult<bool> {
+        if roots.is_empty() {
+            return Err(sqlx::Error::Protocol(
+                "Project blueprint requires at least one root".into(),
+            )
+            .into());
+        }
+        let mut tx = self.pool.begin().await?;
+        let changed =
+            sqlx::query("UPDATE named_projects SET updated_at = ?2 WHERE id = ?1 AND archived = 0")
+                .bind(id)
+                .bind(phoenix_time::utc_now().timestamp_micros())
+                .execute(&mut *tx)
+                .await?
+                .rows_affected();
+        if changed == 0 {
+            tx.rollback().await?;
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM named_project_roots WHERE project_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for (ordinal, root) in roots.iter().enumerate() {
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES (?1, ?2, ?3, ?4)")
+                .bind(id).bind(i64::try_from(ordinal).map_err(|_| sqlx::Error::Protocol("too many Project roots".into()))?)
+                .bind(root.kind.as_str()).bind(&root.location).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Reads a named Project blueprint and its ordered roots.
     ///
     /// # Errors
@@ -263,6 +303,51 @@ mod tests {
         assert!(archived.archived);
         assert_eq!(archived.roots, roots[1..]);
         assert!(!db.archive_project_blueprint("stable-id").await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn replace_roots_requires_active_existing_project_and_rolls_back_invalid_roots() {
+        let db = Database::open_in_memory().await.unwrap();
+        let original = roots();
+        assert!(!db
+            .replace_active_project_blueprint_roots("missing", &original)
+            .await
+            .unwrap());
+        assert!(db.get_project_blueprint("missing").await.unwrap().is_none());
+        db.put_project_blueprint("active", "Keep name", &original)
+            .await
+            .unwrap();
+        let mut updated = original.clone();
+        updated[1].location = "/new-shared".into();
+        assert!(db
+            .replace_active_project_blueprint_roots("active", &updated)
+            .await
+            .unwrap());
+        let active = db.get_project_blueprint("active").await.unwrap().unwrap();
+        assert_eq!(active.name, "Keep name");
+        assert_eq!(active.roots, updated);
+        let mut invalid = updated.clone();
+        invalid[1].location = String::new();
+        assert!(db
+            .replace_active_project_blueprint_roots("active", &invalid)
+            .await
+            .is_err());
+        assert_eq!(
+            db.get_project_blueprint("active")
+                .await
+                .unwrap()
+                .unwrap()
+                .roots,
+            updated
+        );
+        assert!(db.archive_project_blueprint("active").await.unwrap());
+        assert!(!db
+            .replace_active_project_blueprint_roots("active", &original)
+            .await
+            .unwrap());
+        let archived = db.get_project_blueprint("active").await.unwrap().unwrap();
+        assert!(archived.archived);
+        assert_eq!(archived.roots, updated);
     }
 
     #[tokio::test]

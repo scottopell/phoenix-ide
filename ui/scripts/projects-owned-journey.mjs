@@ -5,10 +5,13 @@ import { authenticateOwnedContext } from './history-joint-telemetry.mjs';
 
 // The disposable server owner supplies only auth and real input directories.
 // No request routing, storage seeding, or fixtures for Projects or members.
-export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, replaceAfterAccepted, env = process.env }) {
+export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, sharedRoot, futureSharedRoot, replaceAfterAccepted, env = process.env }) {
   const origin = new URL(baseURL);
   assert.ok(gitRoot.startsWith('/') && sharedRoot.startsWith('/') && gitRoot !== sharedRoot,
     'distinct absolute server directories required');
+  assert.ok(futureSharedRoot?.startsWith('/') && ![gitRoot, sharedRoot].includes(futureSharedRoot),
+    'distinct absolute future shared folder required');
+  assert.equal(typeof replaceAfterAccepted, 'function', 'the disposable replacement callback is required');
   const context = await browser.newContext({ baseURL, viewport: { width: 1440, height: 1000 } });
   try {
     await authenticateOwnedContext(context, baseURL, env);
@@ -34,7 +37,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     assert.ok(typeof projectId === 'string' && projectId.length > 0, 'server-assigned Project identity');
     const memberPath = `/api/private-projects/${encodeURIComponent(projectId)}/conversations`;
     const submissions = [];
-    page.on('request', request => {
+    context.on('request', request => {
       const url = new URL(request.url());
       if (url.origin === origin.origin && request.method() === 'POST'
         && (/^\/api\/private-projects\/[^/]+\/conversations$/.test(url.pathname)
@@ -53,7 +56,44 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await assertSavedOption();
     await page.reload();
 
-    async function createMember(objective, replaceServer) {
+    async function editBlueprintInSecondTab() {
+      const editor = await context.newPage();
+      try {
+        await editor.goto('/new');
+        const editorScope = editor.getByRole('region', { name: 'Project creation' });
+        const select = editorScope.getByRole('combobox', { name: 'Project', exact: true });
+        const openEditor = async () => {
+          await select.selectOption(projectId);
+          assert.equal(await select.inputValue(), projectId);
+          await editorScope.getByRole('button', { name: 'Edit Project blueprint' }).click();
+          await editorScope.getByText(/Changes apply only to future conversations/).waitFor();
+        };
+        await openEditor();
+        const path = editorScope.getByRole('textbox', { name: 'Root 2 path' });
+        assert.equal(await path.inputValue(), sharedRoot);
+        await path.fill(futureSharedRoot);
+        const [saved] = await Promise.all([
+          editor.waitForResponse(response => new URL(response.url()).origin === origin.origin
+            && new URL(response.url()).pathname === `/api/private-projects/${encodeURIComponent(projectId)}/blueprint`
+            && response.request().method() === 'PUT'),
+          editorScope.getByRole('button', { name: 'Save blueprint', exact: true }).click(),
+        ]);
+        assert.ok(saved.ok(), 'the private blueprint update succeeded');
+        const updated = await saved.json();
+        assert.equal(updated.id, projectId, 'edit kept the saved Project identity');
+        assert.deepEqual(updated.roots, [
+          { kind: 'git_checkout', location: gitRoot },
+          { kind: 'directory', location: futureSharedRoot },
+        ]);
+        await editor.reload();
+        await openEditor();
+        assert.equal(await path.inputValue(), futureSharedRoot, 'the changed path survives a fresh read');
+      } finally {
+        await editor.close();
+      }
+    }
+
+    async function createMember(objective, expectedSharedRoot, replaceServer) {
       await assertSavedOption();
       await projectSelect.selectOption(projectId);
       assert.equal(await projectSelect.inputValue(), projectId, 'selected the persisted Project');
@@ -112,6 +152,9 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
           assert.equal(before.kind, 'pending', 'the original accepted member has not been published');
           await page.getByText('Queued…', { exact: true }).filter({ visible: true }).waitFor();
           assert.equal(new URL(page.url()).pathname, '/new', 'the app is still observing the original request');
+          await editBlueprintInSecondTab();
+          assert.equal(new URL(page.url()).pathname, '/new', 'B remains on the original tab before replacement');
+          await page.getByText('Queued…', { exact: true }).filter({ visible: true }).waitFor();
           await replaceServer({ requestId: receipt.request_id, productConversationId: receipt.product_conversation_id });
         }
         const status = await waitForStatus(terminalStatus, 'creation terminal');
@@ -121,12 +164,12 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
         }
 
         const productConversationId = receipt.product_conversation_id;
-        const membership = await inspectPublishedMember(productConversationId, objective);
+        const membership = await inspectPublishedMember(productConversationId, objective, expectedSharedRoot);
         const route = new URL(page.url()).pathname;
         assert.ok(route.startsWith('/c/'), 'opened the ordinary published conversation');
         assert.equal(route, new URL(status.canonical_route, origin).pathname, 'the app opened the published canonical route');
         await page.reload();
-        assert.deepEqual(await inspectPublishedMember(productConversationId, objective), membership,
+        assert.deepEqual(await inspectPublishedMember(productConversationId, objective, expectedSharedRoot), membership,
           'reload reads the same member and realized workspace');
         assert.equal(new URL(page.url()).pathname, route, 'reload keeps the ordinary conversation route');
         return { requestId: receipt.request_id, productConversationId, membership };
@@ -135,7 +178,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       }
     }
 
-    async function inspectPublishedMember(productConversationId, objective) {
+    async function inspectPublishedMember(productConversationId, objective, expectedSharedRoot) {
       const membership = page.getByRole('region', { name: 'Project membership' });
       await membership.getByText(projectName, { exact: true }).waitFor({ timeout: 45000 });
       await page.getByText(objective, { exact: true }).first().waitFor();
@@ -154,7 +197,7 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       const shared = await readRoot(1);
       assert.equal(git.configured, gitRoot);
       assert.equal(git.kind, 'Managed worktree');
-      assert.equal(shared.configured, sharedRoot);
+      assert.equal(shared.configured, expectedSharedRoot);
       assert.equal(shared.kind, 'Shared directory');
       for (const root of [git, shared]) {
         assert.equal(posix.dirname(root.exposed), cwd, 'composed exposure is a child of the realized workspace');
@@ -175,16 +218,18 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
 
     const objectiveA = 'Verify Project member A uses its saved workspace.';
     const objectiveB = 'Verify Project member B uses its saved workspace.';
-    const memberA = await createMember(objectiveA);
+    const objectiveC = 'Verify Project member C uses the edited shared folder.';
+    const memberA = await createMember(objectiveA, sharedRoot);
     await page.goto('/new');
-    const memberB = await createMember(objectiveB, replaceAfterAccepted);
-    assert.notEqual(memberA.requestId, memberB.requestId, 'two independent creation requests');
-    assert.notEqual(memberA.productConversationId, memberB.productConversationId, 'two distinct published products');
-    assert.notEqual(memberA.membership.cwd, memberB.membership.cwd, 'members own separate composed workspaces');
-    for (const [index, root] of memberA.membership.roots.entries()) {
-      assert.notEqual(root.exposure_path, memberB.membership.roots[index].exposure_path,
-        'each workspace has its own exposure for the same configured root');
-    }
+    const memberB = await createMember(objectiveB, sharedRoot, replaceAfterAccepted);
+    await page.goto('/new');
+    const memberC = await createMember(objectiveC, futureSharedRoot);
+    const members = [memberA, memberB, memberC];
+    assert.equal(new Set(members.map(member => member.requestId)).size, 3, 'independent creation requests');
+    assert.equal(new Set(members.map(member => member.productConversationId)).size, 3, 'distinct published products');
+    assert.equal(new Set(members.map(member => member.membership.cwd)).size, 3, 'separate composed workspaces');
+    assert.equal(new Set(members.flatMap(member => member.membership.roots.map(root => root.exposure_path))).size,
+      6, 'each workspace has its own root exposures');
 
     const group = scope.getByRole('region', { name: projectName, exact: true });
     function memberLink(member) {
@@ -193,26 +238,27 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     async function assertGroupedMembers() {
       await group.getByRole('heading', { name: projectName, exact: true }).waitFor();
       assert.equal(await group.getAttribute('data-project-id'), projectId, 'group uses the saved Project ID');
-      await memberLink(memberA).waitFor();
-      await memberLink(memberB).waitFor();
-      assert.equal(await group.getByRole('link').count(), 2, 'the persisted group contains exactly A and B');
+      for (const member of members) await memberLink(member).waitFor();
+      assert.equal(await group.getByRole('link').count(), 3, 'the persisted group contains exactly A, B, and C');
     }
     await page.goto('/new');
     await assertGroupedMembers();
     await page.reload();
-    await assertGroupedMembers();
-    await memberLink(memberA).click();
-    assert.deepEqual(await inspectPublishedMember(memberA.productConversationId, objectiveA), memberA.membership,
-      'A is unchanged after B was created');
-    await page.goto('/new');
-    await assertGroupedMembers();
-    await memberLink(memberB).click();
-    assert.deepEqual(await inspectPublishedMember(memberB.productConversationId, objectiveB), memberB.membership,
-      'the second group link reopens B with its original workspace');
+    for (const [index, [member, objective, expectedRoot]] of [
+      [memberA, objectiveA, sharedRoot],
+      [memberB, objectiveB, sharedRoot],
+      [memberC, objectiveC, futureSharedRoot],
+    ].entries()) {
+      if (index !== 0) await page.goto('/new');
+      await assertGroupedMembers();
+      await memberLink(member).click();
+      assert.deepEqual(await inspectPublishedMember(member.productConversationId, objective, expectedRoot), member.membership,
+        'each grouped member reopens with its original membership and workspace');
+    }
     assert.deepEqual(submissions.map(({ path, body }) => ({ path, requestId: JSON.parse(body)?.request_id })),
-      [memberA, memberB].map(member => ({ path: memberPath, requestId: member.requestId })),
-      'the app submitted A and B exactly once each, with no fallback or replacement request');
-    return { projectId, members: [memberA, memberB] };
+      members.map(member => ({ path: memberPath, requestId: member.requestId })),
+      'the app submitted A, B, and C exactly once each, with no fallback or replacement request');
+    return { projectId, members };
   } finally {
     await context.close();
   }

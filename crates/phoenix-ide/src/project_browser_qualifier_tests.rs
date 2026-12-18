@@ -41,7 +41,8 @@ async fn actual_server_private_project_browser() {
     let home = temp.path().join("home");
     let git_root = temp.path().join("checkout");
     let shared_root = temp.path().join("shared");
-    for dir in [&home, &git_root, &shared_root] {
+    let future_shared_root = temp.path().join("future-shared");
+    for dir in [&home, &git_root, &shared_root, &future_shared_root] {
         std::fs::create_dir(dir).unwrap();
     }
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -131,6 +132,7 @@ async fn actual_server_private_project_browser() {
         .env("PROJECT_BROWSER_RESTART_READY", home.join("restart-ready"))
         .env("PROJECT_GIT_ROOT", &git_root)
         .env("PROJECT_SHARED_ROOT", &shared_root)
+        .env("PROJECT_FUTURE_SHARED_ROOT", &future_shared_root)
         .env("HISTORY_AUTH_HOME", &home)
         .env("HISTORY_AUTH_CREDENTIAL_FILE", &credential)
         .kill_on_drop(true)
@@ -190,6 +192,12 @@ async fn actual_server_private_project_browser() {
                 .await
                 .unwrap();
         assert_eq!((bindings, products), (0, 0));
+        let captured: String = sqlx::query_scalar("SELECT configured_location FROM product_creation_project_roots WHERE request_id=?1 AND kind='directory'")
+            .bind(request).fetch_one(&mut conn).await.unwrap();
+        let saved: String = sqlx::query_scalar("SELECT r.location FROM named_project_roots r JOIN product_creation_projects p ON p.project_id=r.project_id WHERE p.request_id=?1 AND r.kind='directory'")
+            .bind(request).fetch_one(&mut conn).await.unwrap();
+        assert_eq!(std::path::Path::new(&captured), shared_root);
+        assert_eq!(std::path::Path::new(&saved), future_shared_root);
     }
     server.kill().await.expect("stop first server");
     server.wait().await.expect("reap first server");
@@ -246,7 +254,14 @@ async fn actual_server_private_project_browser() {
     .expect("browser qualification timed out");
     println!("PRIVATE_PROJECT_PENDING_SERVER_REPLACEMENT_PASSED");
     assert!(status.success(), "browser qualification failed: {status}");
-    verify_persisted_workspace(&database, &browser_receipt, &git_root, &shared_root).await;
+    verify_persisted_workspace(
+        &database,
+        &browser_receipt,
+        &git_root,
+        &shared_root,
+        &future_shared_root,
+    )
+    .await;
     println!("PRIVATE_PROJECT_BROWSER_AND_PERSISTENCE_ASSERTIONS_PASSED");
     server.kill().await.expect("stop qualification server");
     verify_disabled_ingress(&app, &temp, &git_root, &shared_root, &password).await;
@@ -369,6 +384,17 @@ async fn verify_disabled_ingress(
             .unwrap();
         assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
+    let edit = serde_json::json!({"roots":[{"kind":"git_checkout","location":git_root},{"kind":"directory","location":shared_root}]});
+    let response = client
+        .put(format!(
+            "{base}/api/private-projects/{project_id}/blueprint"
+        ))
+        .bearer_auth(password)
+        .json(&edit)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNAUTHORIZED);
     let ordinary = serde_json::json!({"request_id":request_id,"cwd":git_root,"objective":"Inspect the project","project_id":project_id});
     let response = client
         .post(format!("{base}/api/product-conversations/new"))
@@ -474,13 +500,14 @@ async fn verify_persisted_workspace(
     receipt: &std::path::Path,
     git_root: &std::path::Path,
     shared_root: &std::path::Path,
+    future_shared_root: &std::path::Path,
 ) {
     use sqlx::{Connection, Row};
     let evidence: serde_json::Value =
         serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
     let project_id = evidence["projectId"].as_str().expect("project identity");
     let members = evidence["members"].as_array().expect("browser members");
-    assert_eq!(members.len(), 2);
+    assert_eq!(members.len(), 3);
     assert_ne!(members[0]["requestId"], members[1]["requestId"]);
     assert_ne!(
         members[0]["productConversationId"],
@@ -506,16 +533,16 @@ async fn verify_persisted_workspace(
         .unwrap();
     let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id WHERE p.project_id=?1 AND j.status='published'")
         .bind(project_id).fetch_one(&mut *tx).await.unwrap();
-    assert_eq!((blueprint_count, project_count, member_count), (1, 1, 2));
+    assert_eq!((blueprint_count, project_count, member_count), (1, 1, 3));
     let job_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_projects WHERE project_id=?1")
             .bind(project_id)
             .fetch_one(&mut *tx)
             .await
             .unwrap();
-    assert_eq!(job_count, 2, "exact project creation job count");
+    assert_eq!(job_count, 3, "exact project creation job count");
     let mut identities = Vec::new();
-    for evidence in members {
+    for (member_index, evidence) in members.iter().enumerate() {
         let field = |key: &str| evidence[key].as_str().expect("missing browser identity");
         assert_eq!(
             evidence["membership"]["project_id"].as_str(),
@@ -558,7 +585,13 @@ async fn verify_persisted_workspace(
         );
         let mut exposures = Vec::new();
         for (i, row) in rows.iter().enumerate() {
-            let expected = if i == 0 { git_root } else { shared_root };
+            let expected = if i == 0 {
+                git_root
+            } else if member_index < 2 {
+                shared_root
+            } else {
+                future_shared_root
+            };
             let ui = &evidence["membership"]["roots"][i];
             let kind: String = row.get("kind");
             let configured: String = row.get("configured_location");
@@ -606,6 +639,18 @@ async fn verify_persisted_workspace(
                     "managed checkout contents"
                 );
                 let git = |dir: &std::path::Path, args: &[&str]| {
+                    for i in 0..identities.len() {
+                        for j in i + 1..identities.len() {
+                            assert_ne!(members[i]["requestId"], members[j]["requestId"]);
+                            assert_ne!(
+                                members[i]["productConversationId"],
+                                members[j]["productConversationId"]
+                            );
+                            assert_ne!(identities[i].0, identities[j].0);
+                            assert_ne!(identities[i].1, identities[j].1);
+                            assert_ne!(identities[i].2, identities[j].2);
+                        }
+                    }
                     let output = phoenix_core::git::command()
                         .current_dir(dir)
                         .args(args)
@@ -634,7 +679,7 @@ async fn verify_persisted_workspace(
                 );
             } else {
                 assert!(
-                    resolved == shared_root.canonicalize().unwrap(),
+                    resolved == expected.canonicalize().unwrap(),
                     "shared exposure target"
                 );
             }
@@ -672,9 +717,10 @@ async fn verify_persisted_workspace(
         git_root.canonicalize().unwrap(),
         identities[0].2.clone(),
         identities[1].2.clone(),
+        identities[2].2.clone(),
     ]);
     assert!(
-        actual == expected && actual.len() == 3,
+        actual == expected && actual.len() == 4,
         "exact worktree inventory"
     );
     tx.commit().await.unwrap();

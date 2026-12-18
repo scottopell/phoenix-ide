@@ -9,11 +9,12 @@ interface PrivateProjectFieldsProps {
   selected: PrivateProject | null;
   onSelect: (project: PrivateProject | null) => void;
   onSave: (name: string, roots: PrivateProjectRoot[]) => Promise<void>;
+  onEdit: (projectId: string, roots: PrivateProjectRoot[]) => Promise<void>;
   disabled: boolean;
 }
 
-export function PrivateProjectFields({ projects, selected, onSelect, onSave, disabled }: PrivateProjectFieldsProps) {
-  const [showForm, setShowForm] = useState(false);
+export function PrivateProjectFields({ projects, selected, onSelect, onSave, onEdit, disabled }: PrivateProjectFieldsProps) {
+  const [form, setForm] = useState<{ kind: 'new' } | { kind: 'edit'; project: PrivateProject } | null>(null);
   return (
     <section aria-label="Project creation">
       <label className="settings-field">
@@ -21,7 +22,7 @@ export function PrivateProjectFields({ projects, selected, onSelect, onSave, dis
         <select
           className="settings-select"
           value={selected?.id ?? ''}
-          disabled={disabled}
+          disabled={disabled || form !== null}
           onChange={event => onSelect(projects.find(project => project.id === event.target.value) ?? null)}
         >
           <option value="">No Project (choose a directory)</option>
@@ -36,10 +37,22 @@ export function PrivateProjectFields({ projects, selected, onSelect, onSave, dis
           <p className="settings-section__hint">Git roots use managed worktrees; other directories are shared. Direct checkout is unavailable on this test server.</p>
         </fieldset>
       )}
-      {showForm ? (
-        <PrivateProjectForm onSave={onSave} onClose={() => setShowForm(false)} disabled={disabled} />
+      {form ? (
+        <PrivateProjectForm
+          project={form.kind === 'edit' ? form.project : null}
+          onSave={form.kind === 'edit' ? (_, roots) => onEdit(form.project.id, roots) : onSave}
+          onClose={() => setForm(null)}
+          disabled={disabled}
+        />
       ) : (
-        <button type="button" className="btn-secondary" disabled={disabled} onClick={() => setShowForm(true)}>New Project</button>
+        <div className="project-blueprint__actions">
+          <button type="button" className="btn-secondary" disabled={disabled} onClick={() => setForm({ kind: 'new' })}>New Project</button>
+          {selected && (
+            <button type="button" className="btn-secondary" disabled={disabled} onClick={() => setForm({ kind: 'edit', project: selected })}>
+              Edit Project blueprint
+            </button>
+          )}
+        </div>
       )}
       {projects.filter(project => project.members.length > 0).map(project => (
         <section key={project.id} aria-label={project.name} data-project-id={project.id}>
@@ -59,16 +72,18 @@ export function PrivateProjectFields({ projects, selected, onSelect, onSave, dis
   );
 }
 
-function PrivateProjectForm({ onSave, onClose, disabled }: {
+function PrivateProjectForm({ project, onSave, onClose, disabled }: {
+  project: PrivateProject | null;
   onSave: PrivateProjectFieldsProps['onSave'];
   onClose: () => void;
   disabled: boolean;
 }) {
-  const [name, setName] = useState('');
-  const [roots, setRoots] = useState<(PrivateProjectRoot & { draftId: number })[]>([
-    { draftId: 0, kind: 'git_checkout', location: '' },
-  ]);
-  const nextId = useRef(1);
+  const [name, setName] = useState(project?.name ?? '');
+  const [roots, setRoots] = useState(() => {
+    const initialRoots: PrivateProjectRoot[] = project?.roots ?? [{ kind: 'git_checkout', location: '' }];
+    return initialRoots.map((root, draftId) => ({ ...root, draftId }));
+  });
+  const nextId = useRef(roots.length);
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const saving = useRef(false);
@@ -92,11 +107,15 @@ function PrivateProjectForm({ onSave, onClose, disabled }: {
       }
     }}>
       <fieldset className="project-blueprint" disabled={pending || disabled}>
-        <legend className="settings-field-label">New Project blueprint</legend>
-        <label className="settings-field">
-          <span className="settings-field-label">Project name</span>
-          <input className="settings-input" required value={name} onChange={event => setName(event.target.value)} />
-        </label>
+        <legend className="settings-field-label">{project ? `Edit ${project.name} blueprint` : 'New Project blueprint'}</legend>
+        {project ? (
+          <p>Changes apply only to future conversations. Existing and already queued conversations keep their original workspace.</p>
+        ) : (
+          <label className="settings-field">
+            <span className="settings-field-label">Project name</span>
+            <input className="settings-input" required value={name} onChange={event => setName(event.target.value)} />
+          </label>
+        )}
         <ol>
           {roots.map(({ draftId, kind, location }, index) => (
             <li key={draftId}>
@@ -128,7 +147,7 @@ function PrivateProjectForm({ onSave, onClose, disabled }: {
             setRoots(current => [...current, { draftId, kind: 'directory', location: '' }]);
           }}>Add root</button>
           <button type="button" className="btn-secondary" onClick={onClose}>Cancel</button>
-          <button type="submit" className="btn-primary" disabled={!valid}>Save Project</button>
+          <button type="submit" className="btn-primary" disabled={!valid}>{project ? 'Save blueprint' : 'Save Project'}</button>
         </div>
       </fieldset>
     </form>

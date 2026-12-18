@@ -48,6 +48,14 @@ export async function savePrivateProject(name: string, roots: PrivateProjectRoot
   }));
 }
 
+export async function editPrivateProjectBlueprint(projectId: string, roots: PrivateProjectRoot[]): Promise<PrivateProject> {
+  return readJson(await fetch(`${base}/${encodeURIComponent(projectId)}/blueprint`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ roots }),
+  }));
+}
+
 export async function readPrivateProjectMembership(productId: string, signal: AbortSignal): Promise<PrivateProjectMembership | null> {
   const response = await fetch(`${base}/membership/${encodeURIComponent(productId)}`, { signal });
   if (response.status === 404) return null;
