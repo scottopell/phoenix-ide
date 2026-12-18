@@ -165,6 +165,16 @@ impl EffortCapabilities {
     }
 }
 
+pub(crate) const HELIUM_GATEWAY_EFFORTS: &[ModelEffort] =
+    &[ModelEffort::Low, ModelEffort::Medium, ModelEffort::High];
+pub(crate) const HELIUM_DEVELOPER_EFFORTS: &[ModelEffort] = &[
+    ModelEffort::Minimal,
+    ModelEffort::Low,
+    ModelEffort::Medium,
+    ModelEffort::High,
+    ModelEffort::Xhigh,
+];
+
 const EFFORT_LEVELS_ANTHROPIC_XHIGH: &[ModelEffort] = &[
     ModelEffort::Low,
     ModelEffort::Medium,
@@ -432,6 +442,10 @@ impl ModelSpec {
             } else {
                 effort_gpt_6_sol_luna_direct()
             }
+        } else if self.builtin_model() == Some(BuiltinModelId::GoogleGeminiHelium)
+            && service.uses_gemini_developer_chat()
+        {
+            EffortCapabilities::supported_known(HELIUM_DEVELOPER_EFFORTS, ModelEffort::High)
         } else {
             self.effort_capabilities.clone()
         }
@@ -806,6 +820,23 @@ pub fn builtin_model_spec(model: BuiltinModelId) -> ModelSpec {
                 ModelEffort::Medium,
                 ModelEffort::High,
             ]),
+            service_tier_capabilities: ServiceTierCapabilities::Unsupported,
+        },
+        BuiltinModelId::GoogleGeminiHelium => ModelSpec {
+            id: model.as_str().into(),
+            default_request_name: "gemini-helium".into(),
+            backend: ModelBackend::OpenAIChatCompletions,
+            family: "Google".into(),
+            description: "Gemini Helium (efficient coding and worker tasks)".into(),
+            context_window: 1_048_576,
+            max_output_tokens: 65_536,
+            recommended: false,
+            supports_tool_search: false,
+            source: ModelSource::BuiltIn,
+            effort_capabilities: EffortCapabilities::supported_known(
+                HELIUM_GATEWAY_EFFORTS,
+                ModelEffort::High,
+            ),
             service_tier_capabilities: ServiceTierCapabilities::Unsupported,
         },
         // OpenAI models

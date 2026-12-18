@@ -233,6 +233,77 @@ none of the plan's models for a protocol, Phoenix ignores it for that protocol
 and logs a warning. After one successful listing, a later failure keeps the last
 good result. The Codex catalog stays advisory and never filters.
 
+### Gemini Helium
+
+Select `google/gemini-helium` in the picker or use that same model ID with a
+`connection` in a named worker or exact `spawn_agents` selection. Helium as
+parent can run one Work child at a time; a qualified parent may still select
+Helium as a child.
+
+For Google's [Gemini Developer API](https://aistudio.google.com/docs/openai#thinking),
+use an API key with Helium access, available as `GOOGLE_API_KEY` to the Phoenix
+process. Use the `google` plan above or this Helium-only config:
+
+```toml
+version = 1
+
+[access.google]
+auth = { kind = "env", var = "GOOGLE_API_KEY", header = "bearer" }
+endpoints = { openai_chat_completions = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions" }
+models_url = "https://generativelanguage.googleapis.com/v1beta/openai/models"
+include = ["google/gemini-helium"]
+```
+
+No name override is needed there: Phoenix sends `gemini-helium`. Buffered and
+streaming requests both use top-level `reasoning_effort` for `minimal`, `low`,
+`medium`, `high`, or `xhigh`; neither requests thought summaries.
+
+For a gateway, first use its model listing with the credentials and headers
+that Phoenix will use. On [Datadog AI Gateway](https://docs.datadoghq.com/ai_gateway/requests/),
+that's `GET /ai/v1/models?category=language`. No Datadog Helium alias or
+availability is confirmed. If Helium is listed, check the gateway's Model
+Catalog and translation contract for Chat Completions support, then verify the
+wire behavior below. Use the listed ID verbatim in place of the placeholder.
+For Datadog US1, use the endpoints below with your existing bearer credential
+(scope `ai_gateway_usage`), or retain the `auth` helper and headers of your
+existing plan. Use the base URL for your site if different:
+
+```toml
+[access.helium_gateway]
+auth = { kind = "env", var = "DATADOG_ACCESS_TOKEN", header = "bearer" }
+endpoints = { openai_chat_completions = "https://ai-gateway.datadoghq.com/ai/v1/chat/completions" }
+models_url = "https://ai-gateway.datadoghq.com/ai/v1/models?category=language"
+include = ["google/gemini-helium"]
+
+[access.helium_gateway.names]
+overrides = { "google/gemini-helium" = "<exact Helium ID from your gateway listing>" }
+```
+
+In legacy config (no `[access]`), set `OPENAI_CHAT_COMPLETIONS_BASE_URL` to the
+exact Chat endpoint and use `OPENAI_API_KEY` or the credential helper. For a
+gateway, set the exact name in `[llm.request_models.openai_chat_completions]` or:
+
+```env
+PHOENIX_LLM_REQUEST_MODELS={"openai_chat_completions":{"google/gemini-helium":"<exact Helium ID from your gateway listing>"}}
+```
+
+A wildcard include or name prefix is not a Helium opt-in. The usual plan and
+[listing rules](#model-listing) still apply.
+
+The gateway must honor `low`, `medium`, and `high` as top-level
+`reasoning_effort` for buffered requests and as `LOW`, `MEDIUM`, and `HIGH` in
+`extra_body.google.thinking_config.thinking_level` for streaming. In streaming
+mode Phoenix sets `include_thoughts: true` instead of sending `reasoning_effort`;
+the gateway must mark summaries with `extra_content.google.thought = true` so
+Phoenix counts them as progress, not answer text. It must also preserve signed
+tool calls and images in tool-role results. Native-only routes, translations
+that drop those fields, and the separate Vertex AI (Google Cloud) OpenAI-compatible
+endpoint are outside this profile.
+
+Both profiles use native `HIGH` when no effort is set (no explicit level on the
+wire). Helium does not expose Fast, hosted tool search, or Google's native
+long-decode continuation.
+
 ### macOS Keychain
 
 There is no `keychain` auth kind. Keys that `Phoenix.app` stores in Keychain

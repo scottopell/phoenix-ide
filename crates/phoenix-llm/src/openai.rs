@@ -3593,11 +3593,11 @@ pub async fn complete_chat(
 ) -> Result<LlmResponse, LlmError> {
     validate_chat_replay(request, request_name.as_str())?;
     let url = resolve_chat_endpoint(base_url_override);
-    let mut chat_request = translate_to_chat_request_with_route(
+    let mut chat_request = buffered_chat_request(
         request_name.as_str(),
         request,
-        ChatRoute::for_model(spec, base_url_override),
-    );
+        ChatRoute::for_model(spec, base_url_override)?,
+    )?;
     if !request_tags.is_empty() {
         chat_request.tags = Some(request_tags.clone());
     }
@@ -3669,7 +3669,7 @@ pub async fn complete_streaming_chat(
     let mut chat_request = streaming_chat_request(
         request_name.as_str(),
         request,
-        ChatRoute::for_model(spec, base_url_override),
+        ChatRoute::for_model(spec, base_url_override)?,
     )?;
     if !request_tags.is_empty() {
         chat_request.tags = Some(request_tags.clone());
@@ -3748,16 +3748,63 @@ pub(crate) enum ChatRoute {
     OpenAi,
     GeminiGateway,
     GeminiDirect,
+    Helium(HeliumChatProfile),
     Compatible,
 }
 
 const GOOGLE_GEMINI_API_HOST: &str = "generativelanguage.googleapis.com";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeliumChatProfile {
+    Developer,
+    Gateway,
+}
+
+impl HeliumChatProfile {
+    pub(crate) fn for_endpoint(endpoint: Option<&str>) -> Option<Self> {
+        let url = reqwest::Url::parse(endpoint?).ok()?;
+        match url.host_str()? {
+            GOOGLE_GEMINI_API_HOST => (url.as_str()
+                == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
+                .then_some(Self::Developer),
+            "api.openai.com" | "aiplatform.googleapis.com" => None,
+            host if host.ends_with("-aiplatform.googleapis.com") => None,
+            _ if matches!(url.scheme(), "http" | "https") => Some(Self::Gateway),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn admits(
+        self,
+        spec: &ModelSpec,
+        request_name: &RequestModelName,
+        has_override: bool,
+    ) -> bool {
+        match self {
+            Self::Developer => request_name == &spec.default_request_name,
+            Self::Gateway => has_override,
+        }
+    }
+
+    fn effort_levels(self) -> &'static [ModelEffort] {
+        match self {
+            Self::Developer => super::models::HELIUM_DEVELOPER_EFFORTS,
+            Self::Gateway => super::models::HELIUM_GATEWAY_EFFORTS,
+        }
+    }
+}
+
 impl ChatRoute {
-    pub(crate) fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Self {
-        let Some(url) = endpoint.filter(|url| *url != "https://api.openai.com/v1/chat/completions")
-        else {
-            return Self::OpenAi;
+    pub(crate) fn for_model(spec: &ModelSpec, endpoint: Option<&str>) -> Result<Self, LlmError> {
+        if spec.builtin_model() == Some(BuiltinModelId::GoogleGeminiHelium) {
+            return HeliumChatProfile::for_endpoint(endpoint)
+                .map(Self::Helium)
+                .ok_or_else(|| {
+                    LlmError::invalid_request("unsupported Gemini Helium Chat endpoint")
+                });
+        }
+        let Some(url) = endpoint.filter(|url| *url != OFFICIAL_CHAT_COMPLETIONS_URL) else {
+            return Ok(Self::OpenAi);
         };
         if spec.source == super::models::ModelSource::BuiltIn
             && spec.backend == super::models::ModelBackend::OpenAIChatCompletions
@@ -3775,12 +3822,12 @@ impl ChatRoute {
             let direct = reqwest::Url::parse(url)
                 .is_ok_and(|url| url.host_str() == Some(GOOGLE_GEMINI_API_HOST));
             if direct {
-                Self::GeminiDirect
+                Ok(Self::GeminiDirect)
             } else {
-                Self::GeminiGateway
+                Ok(Self::GeminiGateway)
             }
         } else {
-            Self::Compatible
+            Ok(Self::Compatible)
         }
     }
 }
@@ -4016,12 +4063,31 @@ fn translate_to_chat_request_with_route(
     }
 }
 
+fn buffered_chat_request(
+    api_name: &str,
+    request: &LlmRequest,
+    route: ChatRoute,
+) -> Result<ChatCompletionsRequest, LlmError> {
+    if let (ChatRoute::Helium(profile), Some(effort)) =
+        (route, request.effective_effort.explicit_level())
+    {
+        if !profile.effort_levels().contains(&effort) {
+            return Err(LlmError::invalid_request(format!(
+                "Gemini Helium {profile:?} Chat route does not support reasoning effort {effort:?}"
+            )));
+        }
+    }
+    Ok(translate_to_chat_request_with_route(
+        api_name, request, route,
+    ))
+}
+
 fn streaming_chat_request(
     api_name: &str,
     request: &LlmRequest,
     route: ChatRoute,
 ) -> Result<ChatCompletionsRequest, LlmError> {
-    let mut chat_request = translate_to_chat_request_with_route(api_name, request, route);
+    let mut chat_request = buffered_chat_request(api_name, request, route)?;
     chat_request.reasoning = streaming_chat_reasoning_control(route, request.effective_effort)?;
     chat_request.stream = Some(true);
     chat_request.stream_options = Some(ChatStreamOptions {
@@ -4064,7 +4130,7 @@ fn chat_tool_result_content(
         }
     });
     match route {
-        ChatRoute::GeminiGateway => {
+        ChatRoute::GeminiGateway | ChatRoute::Helium(HeliumChatProfile::Gateway) => {
             let mut parts = Vec::with_capacity(images.len() + 1);
             if !text.is_empty() {
                 parts.push(ChatContentPart::Text { text });
@@ -4075,10 +4141,12 @@ fn chat_tool_result_content(
                 deferred_images: Vec::new(),
             }
         }
-        ChatRoute::GeminiDirect => ChatToolResultProjection {
-            content: ChatContent::Text(text),
-            deferred_images: image_parts.collect(),
-        },
+        ChatRoute::GeminiDirect | ChatRoute::Helium(HeliumChatProfile::Developer) => {
+            ChatToolResultProjection {
+                content: ChatContent::Text(text),
+                deferred_images: image_parts.collect(),
+            }
+        }
         ChatRoute::OpenAi | ChatRoute::Compatible => {
             tracing::debug!(
                 n = images.len(),
@@ -4758,24 +4826,27 @@ fn streaming_chat_reasoning_control(
     effort: phoenix_core::domain::llm_types::EffectiveEffort,
 ) -> Result<ChatReasoningControl, LlmError> {
     match route {
-        ChatRoute::GeminiGateway => Ok(ChatReasoningControl::GoogleThinking {
-            extra_body: ChatExtraBody {
-                google: ChatGoogleExtraBody {
-                    thinking_config: GeminiThinkingConfig {
-                        include_thoughts: true,
-                        thinking_level: effort
-                            .explicit_level()
-                            .map(GeminiThinkingLevel::try_from)
-                            .transpose()?,
+        ChatRoute::GeminiGateway | ChatRoute::Helium(HeliumChatProfile::Gateway) => {
+            Ok(ChatReasoningControl::GoogleThinking {
+                extra_body: ChatExtraBody {
+                    google: ChatGoogleExtraBody {
+                        thinking_config: GeminiThinkingConfig {
+                            include_thoughts: true,
+                            thinking_level: effort
+                                .explicit_level()
+                                .map(GeminiThinkingLevel::try_from)
+                                .transpose()?,
+                        },
                     },
                 },
-            },
-        }),
-        ChatRoute::GeminiDirect | ChatRoute::OpenAi | ChatRoute::Compatible => {
-            Ok(ChatReasoningControl::ReasoningEffort {
-                reasoning_effort: effort.explicit_level(),
             })
         }
+        ChatRoute::GeminiDirect
+        | ChatRoute::Helium(HeliumChatProfile::Developer)
+        | ChatRoute::OpenAi
+        | ChatRoute::Compatible => Ok(ChatReasoningControl::ReasoningEffort {
+            reasoning_effort: effort.explicit_level(),
+        }),
     }
 }
 
@@ -9464,11 +9535,19 @@ mod tests {
             .into_iter()
             .filter(|spec| spec.family == "Google")
             .collect::<Vec<_>>();
-        assert_eq!(models.len(), 5);
+        assert_eq!(models.len(), 6);
         for spec in models {
             let route =
-                ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"));
-            assert_eq!(route, ChatRoute::GeminiGateway);
+                ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"))
+                    .unwrap();
+            assert_eq!(
+                route,
+                if spec.builtin_model() == Some(BuiltinModelId::GoogleGeminiHelium) {
+                    ChatRoute::Helium(HeliumChatProfile::Gateway)
+                } else {
+                    ChatRoute::GeminiGateway
+                }
+            );
             let wire = serde_json::to_value(translate_to_chat_request_with_route(
                 "custom-wire-alias",
                 &request,
@@ -9543,7 +9622,8 @@ mod tests {
         let route = ChatRoute::for_model(
             &spec,
             Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
-        );
+        )
+        .unwrap();
         assert_eq!(route, ChatRoute::GeminiDirect);
         let wire = serde_json::to_value(translate_to_chat_request_with_route(
             "gemini-4-neon",
@@ -9574,14 +9654,23 @@ mod tests {
             .find(|spec| spec.id == "google/gemini-4-neon")
             .unwrap();
         for endpoint in [None, Some("https://api.openai.com/v1/chat/completions")] {
-            assert_eq!(ChatRoute::for_model(&spec, endpoint), ChatRoute::OpenAi);
+            assert_eq!(
+                ChatRoute::for_model(&spec, endpoint).unwrap(),
+                ChatRoute::OpenAi
+            );
         }
         let custom = Some("https://gateway.example/v1/chat/completions");
         spec.source = ModelSource::External;
-        assert_eq!(ChatRoute::for_model(&spec, custom), ChatRoute::Compatible);
+        assert_eq!(
+            ChatRoute::for_model(&spec, custom).unwrap(),
+            ChatRoute::Compatible
+        );
         spec.source = ModelSource::BuiltIn;
         spec.id = "another-chat-model".into();
-        assert_eq!(ChatRoute::for_model(&spec, custom), ChatRoute::Compatible);
+        assert_eq!(
+            ChatRoute::for_model(&spec, custom).unwrap(),
+            ChatRoute::Compatible
+        );
     }
 
     #[test]
@@ -9619,7 +9708,7 @@ mod tests {
             .into_iter()
             .filter(|spec| spec.family == "Google")
             .collect::<Vec<_>>();
-        assert_eq!(models.len(), 5);
+        assert_eq!(models.len(), 6);
         let cases = [
             (EffectiveEffort::native_unknown(), None),
             (EffectiveEffort::explicit(ModelEffort::Low), Some("LOW")),
@@ -9631,8 +9720,16 @@ mod tests {
         ];
         for spec in models {
             let route =
-                ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"));
-            assert_eq!(route, ChatRoute::GeminiGateway);
+                ChatRoute::for_model(&spec, Some("https://gateway.example/v1/chat/completions"))
+                    .unwrap();
+            assert_eq!(
+                route,
+                if spec.builtin_model() == Some(BuiltinModelId::GoogleGeminiHelium) {
+                    ChatRoute::Helium(HeliumChatProfile::Gateway)
+                } else {
+                    ChatRoute::GeminiGateway
+                }
+            );
             for (effort, level) in cases {
                 let mut request = empty_request();
                 request.effective_effort = effort;
@@ -9706,6 +9803,91 @@ mod tests {
         }
     }
 
+    #[test]
+    fn helium_chat_wire_supports_only_the_efforts_of_its_route() {
+        use phoenix_core::domain::llm_types::EffectiveEffort;
+
+        let mut request = empty_request();
+        request.max_tokens = 65_536;
+        let spec = crate::all_models()
+            .into_iter()
+            .find(|spec| spec.builtin_model() == Some(BuiltinModelId::GoogleGeminiHelium))
+            .unwrap();
+        let cases = [
+            (EffectiveEffort::native_known(ModelEffort::High), None),
+            (
+                EffectiveEffort::explicit(ModelEffort::Minimal),
+                Some("minimal"),
+            ),
+            (EffectiveEffort::explicit(ModelEffort::Low), Some("low")),
+            (
+                EffectiveEffort::explicit(ModelEffort::Medium),
+                Some("medium"),
+            ),
+            (EffectiveEffort::explicit(ModelEffort::High), Some("high")),
+            (EffectiveEffort::explicit(ModelEffort::Xhigh), Some("xhigh")),
+            (EffectiveEffort::explicit(ModelEffort::None), Some("none")),
+            (EffectiveEffort::explicit(ModelEffort::Max), Some("max")),
+        ];
+        for (endpoint, name, gateway) in [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+                "gemini-helium",
+                false,
+            ),
+            (
+                "https://gateway.example.test/v1/chat/completions",
+                "provider-test/helium-wire",
+                true,
+            ),
+        ] {
+            let route = ChatRoute::for_model(&spec, Some(endpoint)).unwrap();
+            for (effort, level) in cases {
+                request.effective_effort = effort;
+                let buffered = buffered_chat_request(name, &request, route);
+                let stream = streaming_chat_request(name, &request, route);
+                if matches!(level, Some("none" | "max"))
+                    || gateway && matches!(level, Some("minimal" | "xhigh"))
+                {
+                    for result in [buffered, stream] {
+                        assert_eq!(
+                            result.unwrap_err().kind,
+                            crate::LlmErrorKind::InvalidRequest
+                        );
+                    }
+                    continue;
+                }
+                for (is_stream, result) in [(false, buffered), (true, stream)] {
+                    let wire = serde_json::to_value(result.unwrap()).unwrap();
+                    assert_eq!(wire["model"], name);
+                    assert_eq!(wire["max_tokens"], 65_536);
+                    if is_stream && gateway {
+                        assert!(wire.get("reasoning_effort").is_none());
+                        let mut thinking = serde_json::json!({"include_thoughts": true});
+                        if let Some(level) = level {
+                            thinking["thinking_level"] = level.to_uppercase().into();
+                        }
+                        assert_eq!(
+                            wire["extra_body"],
+                            serde_json::json!({"google":{"thinking_config":thinking}})
+                        );
+                    } else {
+                        assert!(wire.get("extra_body").is_none());
+                        assert_eq!(
+                            wire.get("reasoning_effort")
+                                .and_then(serde_json::Value::as_str),
+                            level
+                        );
+                    }
+                    assert_eq!(
+                        wire.get("stream").and_then(serde_json::Value::as_bool),
+                        is_stream.then_some(true)
+                    );
+                }
+            }
+        }
+    }
+
     fn gemini_thought_chunk(text: &str) -> String {
         serde_json::json!({"id":"g-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":text,"extra_content":{"google":{"thought":true}}}}]}).to_string()
     }
@@ -9749,7 +9931,9 @@ mod tests {
         for event in &events {
             acc.process_event(event, &tx).await.unwrap();
         }
-        let response = acc.into_response_for_model("google/gemini-4-neon").unwrap();
+        let response = acc
+            .into_response_for_model("provider-test/helium-wire")
+            .unwrap();
         assert_eq!(drain_text_chunks(&mut rx), ["The answer ", "is 42."]);
         assert_eq!(
             response.content,
@@ -9810,6 +9994,20 @@ mod tests {
     /// signature but carries no thought text.
     #[tokio::test]
     async fn gemini_thoughts_before_signed_tool_call_replay_only_the_signature() {
+        for (wire_model, route) in [
+            ("google/gemini-4-neon", ChatRoute::GeminiGateway),
+            (
+                "provider-test/helium-wire",
+                ChatRoute::Helium(HeliumChatProfile::Gateway),
+            ),
+        ] {
+            assert_thoughts_and_signed_tool_replay(wire_model, route).await;
+        }
+    }
+
+    async fn assert_thoughts_and_signed_tool_replay(wire_model: &str, route: ChatRoute) {
+        use crate::types::ImageSource;
+
         let mut acc = ChatStreamAccumulator::new(Instant::now(), &empty_request());
         let (tx, mut rx) = tokio::sync::mpsc::channel(16);
         for event in [
@@ -9822,7 +10020,7 @@ mod tests {
             acc.process_event(&event, &tx).await.unwrap();
         }
         assert!(drain_text_chunks(&mut rx).is_empty());
-        let response = acc.into_response_for_model("google/gemini-4-neon").unwrap();
+        let response = acc.into_response_for_model(wire_model).unwrap();
         assert_eq!(response.content.len(), 1);
         assert!(!response.end_turn);
         let Some(ProviderReplayUpdate::ChatCompletions(set)) = response.provider_replay else {
@@ -9845,14 +10043,28 @@ mod tests {
                 tool_use_id: "call_1".into(),
                 content: "{\"reported\":7}".into(),
                 is_error: false,
-                images: vec![],
+                images: vec![ImageSource::Base64 {
+                    media_type: "image/png".into(),
+                    data: "synthetic-image".into(),
+                }],
             }],
         });
         request
             .output_replay
             .push(set.with_owner_message_id("owner".into()).into());
-        validate_chat_replay(&request, "google/gemini-4-neon").unwrap();
-        let wire = streaming_chat_wire(&request, ChatRoute::GeminiGateway);
+        validate_chat_replay(&request, wire_model).unwrap();
+        let wire =
+            serde_json::to_value(streaming_chat_request(wire_model, &request, route).unwrap())
+                .unwrap();
+        assert_eq!(wire["model"], wire_model);
+        assert_eq!(wire["messages"][1]["tool_call_id"], "call_1");
+        assert_eq!(
+            wire["messages"][1]["content"],
+            serde_json::json!([
+                {"type":"text", "text":"{\"reported\":7}"},
+                {"type":"image_url", "image_url":{"url":"data:image/png;base64,synthetic-image"}},
+            ])
+        );
         let assistant = &wire["messages"][0];
         assert_eq!(assistant["role"], "assistant");
         assert!(assistant.get("content").is_none());

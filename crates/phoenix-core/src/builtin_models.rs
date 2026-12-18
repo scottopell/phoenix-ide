@@ -69,6 +69,7 @@ model_id_enum! {
         GoogleGemini4Carbon => "google/gemini-4-carbon",
         GoogleGemini4Argon => "google/gemini-4-argon",
         GoogleGemini38Flash => "google/gemini-3.8-flash",
+        GoogleGeminiHelium => "google/gemini-helium",
         Gpt63Astra => "gpt-6.3-astra",
         Gpt62Astra => "gpt-6.2-astra",
         Gpt62Sol => "gpt-6.2-sol",

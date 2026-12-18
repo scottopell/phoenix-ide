@@ -548,6 +548,52 @@ fn listing_strips_a_leading_models_segment_from_listed_ids() {
 }
 
 #[test]
+fn helium_legacy_gateway_requires_an_override_and_matches_its_listed_spelling() {
+    let id = BuiltinModelId::GoogleGeminiHelium.as_str();
+    let mut config = LlmConfig {
+        openai_api_key: Some("synthetic-key".into()),
+        openai_chat_completions_base_url: Some(
+            "https://gateway.example.test/v1/chat/completions".into(),
+        ),
+        ..LlmConfig::default()
+    };
+    let plan = "openai_chat_completions";
+    let helium = route(id, plan);
+    let unconfigured = ModelRegistry::new(&config);
+    set_listing(
+        &unconfigured,
+        plan,
+        &["gemini-helium", "google/gemini-4-neon"],
+    );
+    assert!(!unconfigured.route_is_advertised(&helium));
+
+    let override_name = "provider-test/helium-wire";
+    config.request_models = RequestModelOverrides::parse(
+        &serde_json::json!({(plan): {(id): override_name}}).to_string(),
+        &all_models(),
+    )
+    .unwrap();
+    let opted_in = ModelRegistry::new(&config);
+    let service = opted_in.get_execution_service(id, plan).unwrap();
+    assert_eq!(service.outbound_model_name(), Some(override_name));
+    set_listing(&opted_in, plan, &["gemini-helium", "google/gemini-4-neon"]);
+    assert!(!opted_in.route_is_advertised(&helium));
+    set_listing(&opted_in, plan, &[override_name, "google/gemini-4-neon"]);
+    assert!(opted_in.route_is_advertised(&helium));
+
+    for endpoint in [
+        None,
+        Some("https://api.openai.com/v1/chat/completions"),
+        Some("https://aiplatform.googleapis.com/v1/projects/example/locations/global/endpoints/openapi/chat/completions"),
+        Some("https://us-central1-aiplatform.googleapis.com/v1/projects/example/locations/us-central1/endpoints/openapi/chat/completions"),
+        Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+    ] {
+        config.openai_chat_completions_base_url = endpoint.map(str::to_owned);
+        assert!(ModelRegistry::new(&config).get_execution_service(id, plan).is_none(), "{endpoint:?}");
+    }
+}
+
+#[test]
 fn listing_does_not_match_across_backend_plans() {
     let registry = ModelRegistry::new(&legacy_key_config());
     set_listing(&registry, "anthropic", &["claude-sonnet-5-5"]);

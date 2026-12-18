@@ -484,6 +484,11 @@ impl LlmService for LlmServiceImpl {
             && anthropic::is_official_anthropic_route(self.anthropic_base_url.as_deref())
     }
 
+    fn uses_gemini_developer_chat(&self) -> bool {
+        openai::HeliumChatProfile::for_endpoint(self.openai_chat_completions_base_url.as_deref())
+            == Some(openai::HeliumChatProfile::Developer)
+    }
+
     fn continuation_request_limits(&self) -> super::ContinuationRequestLimits {
         if self.use_codex_backend && openai::supports_responses_lite(&self.spec) {
             super::ContinuationRequestLimits::codex_responses_lite()

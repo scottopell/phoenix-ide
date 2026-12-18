@@ -109,6 +109,33 @@ AND SHALL reject an operator-configured model on a compatible HTTP backend that 
 
 ---
 
+### REQ-LLM-003e: Gemini Helium Routes
+
+THE built-in catalog SHALL include `google/gemini-helium` in the Google family, with 1,048,576 tokens shared by input, thinking, and output and a 65,536-token output ceiling per request (REQ-LLM-004f)
+AND SHALL NOT expose Fast, hosted tool search, or Google's native long-decode continuation for this model
+AND SHALL NOT prefer it as a built-in default or tier model or qualify it for parallel Work as a parent
+
+WHEN a Chat Completions plan targets `https://generativelanguage.googleapis.com/v1beta/openai/chat/completions`
+THE SYSTEM SHALL permit the built-in Helium model on that plan, subject to the usual credential, model filter, and listing rules (REQ-LLM-003, REQ-LLM-017)
+AND SHALL default its request spelling to `gemini-helium`
+
+WHEN a plan targets any other Chat Completions endpoint
+THE SYSTEM SHALL permit the built-in Helium model only on an explicitly configured compatible gateway with an exact per-model request-name override (`names.overrides` or the legacy request-model map)
+AND SHALL apply the same credential, model filter, and listing rules
+AND SHALL NOT infer eligibility from a prefix rule, provider listing, or a request-name alias alone
+AND SHALL NOT permit the model on the default OpenAI endpoint or the separate Vertex AI OpenAI-compatible endpoint
+
+WHEN publishing or validating reasoning effort for an eligible Helium route, including exact worker and subagent selections
+THE SYSTEM SHALL use `HIGH` as the model-native default and omit the explicit level when none is selected
+AND SHALL permit explicit `minimal`, `low`, `medium`, `high`, and `xhigh` on the Gemini Developer API, using those values in top-level `reasoning_effort` for both buffered and streaming requests without requesting thought summaries
+AND SHALL permit only explicit `low`, `medium`, and `high` on compatible gateways, using top-level `reasoning_effort` in buffered requests and the Google thinking configuration in streaming requests (REQ-LLM-009b)
+AND SHALL NOT send `thinking_budget` on either route
+AND SHALL reject all other explicit efforts before provider I/O rather than substituting a different value
+
+**Rationale:** The Developer API documents five Chat effort values for Helium. The gateway profile requires consistent effort in both request modes plus marked thought deltas, tool signatures, and tool-result images. A configured spelling opts into that contract; neither the spelling nor a listing proves that the caller's gateway preserves it. Native-only or lossy translation routes do not satisfy it.
+
+---
+
 ### REQ-LLM-003c: External models in user configuration
 
 WHEN Phoenix initializes its model registry
@@ -795,7 +822,7 @@ The HTTP/SSE and WebSocket transports SHALL apply the same terminal normalizatio
 
 #### REQ-LLM-009b: Gemini Thought Summaries Keep Long Streams Active
 
-WHEN Phoenix streams a request for a built-in Gemini model through a configured Chat Completions endpoint other than Google's own
+WHEN Phoenix streams a request using the Gemini gateway Chat Completions profile
 THE SYSTEM SHALL request provider thought summaries through `extra_body.google.thinking_config.include_thoughts`
 AND SHALL encode an explicit reasoning-effort override as that configuration's `thinking_level` (`LOW`, `MEDIUM`, or `HIGH`), omitting the level for the model's native default
 AND SHALL NOT also send the top-level `reasoning_effort` field
@@ -813,7 +840,7 @@ THE SYSTEM SHALL log and drop it
 AND SHALL continue to retain and replay tool-call thought signatures as REQ-LLM-005 requires
 
 WHEN a Gemini request is non-streaming or targets Google's own endpoint
-THE SYSTEM SHALL keep the top-level `reasoning_effort` field and SHALL NOT request thought summaries
+THE SYSTEM SHALL send an explicit override as top-level `reasoning_effort` only when the route supports it, omit that field for the model's native default, and not request thought summaries
 
 **Rationale:** With top-level `reasoning_effort`, Gemini sends no stream bytes while it thinks, so proxies and gateways close idle connections on long turns. Thought summaries arrive every few seconds and keep the connection active. Gemini rejects requests that set both controls. REQ-LLM-005 keeps readable thinking out of public content, so summaries serve only as progress. Google's own endpoint keeps `reasoning_effort` so an unmarked summary can never be treated as answer text; ADR-369 records why. A buffered response gains nothing from interim progress. Summaries do not renew the absolute attempt deadline (REQ-LLM-011).
 
