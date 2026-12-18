@@ -107,7 +107,7 @@ interface InputAreaProps {
    * display the error inline without clearing the draft.
    */
   onSend: (text: string, images: ImageData[], files: FileAttachment[]) => Promise<void> | void;
-  onCancel: () => void;
+  onCancel?: (() => void) | undefined;
   onRetry: (localId: string) => void;
   onDismissError?: (localId: string) => void;
   readOnly?: boolean;
@@ -891,8 +891,8 @@ export const InputArea = forwardRef<InputAreaHandle, InputAreaProps>(function In
                 type="button"
                 className="input-stop-btn"
                 onClick={onCancel}
-                disabled={isCancelling || isOffline}
-                title={isCancelling ? 'Stopping...' : 'Stop agent (Esc)'}
+                disabled={isCancelling || isOffline || !onCancel}
+                title={isCancelling ? 'Stopping...' : onCancel ? 'Stop agent (Esc)' : 'Waiting to confirm the current operation'}
                 aria-label={isCancelling ? 'Stopping...' : 'Stop'}
               >
                 <Square size={18} aria-hidden="true" fill="currentColor" />

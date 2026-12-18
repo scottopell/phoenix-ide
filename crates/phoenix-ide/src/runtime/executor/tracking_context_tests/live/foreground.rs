@@ -102,7 +102,6 @@ impl Session {
         };
         let (event_tx, event_rx) = mpsc::channel(16);
         let (ack_tx, ack_rx) = mpsc::channel(1);
-        let (state_tx, state_rx) = watch::channel(conversation.state.clone());
         let sequence = sqlx::query_scalar::<_, i64>(
             "SELECT COALESCE(MAX(sequence_id),0) FROM messages WHERE conversation_id=?1",
         )
@@ -128,8 +127,9 @@ impl Session {
         )
         .with_parent_tool_cycle_cap(8)
         .with_acknowledged_event_receiver(ack_rx)
-        .with_state_watcher(state_tx)
         .with_fatal_local_authority_fence(fixture.manager.fatal_local_authority_fence.clone());
+        let (state_tx, state_rx) = watch::channel(runtime.live_conversation_state());
+        let runtime = runtime.with_live_state_watcher(state_tx);
         let handle = crate::runtime::ConversationHandle {
             sub_agent_run: None,
             event_tx: crate::runtime::ConversationEventSender::for_test_receiver(event_tx),
@@ -179,7 +179,10 @@ impl Session {
             .expect("whole admitted turn exceeded120seconds")
     }
     async fn input_inner(&mut self, prompt: &str) -> TurnTrace {
-        assert!(matches!(*self.handle.state_rx.borrow(), ConvState::Idle));
+        assert!(matches!(
+            self.handle.state_rx.borrow().phase,
+            ConvState::Idle
+        ));
         assert!(
             self.active_turn_id.is_none(),
             "previous accepted turn is not terminal"
@@ -291,7 +294,7 @@ impl Session {
             )
         );
         drop(retired);
-        assert_eq!(*self.handle.state_rx.borrow(), *state);
+        assert_eq!(self.handle.state_rx.borrow().phase, *state);
         assert_eq!(
             self.db.get_conversation(&self.source).await.unwrap().state,
             *state
@@ -330,7 +333,7 @@ impl Session {
     ) -> TurnTrace {
         phoenix_time::timer::timeout(Duration::from_secs(120), async {
             loop {
-                let state = self.handle.state_rx.borrow().clone();
+                let state = self.handle.state_rx.borrow().phase.clone();
                 assert!(
                     !matches!(state, ConvState::Error { .. }),
                     "foreground runtime error: {state:?}"
@@ -728,9 +731,17 @@ async fn prepare_case(
     let topics = topic_records();
     let records = if id == "post-review-quiet" {
         vec![
-        record("Check Cobalt export totals","User wants invoice totals checked; first agree which comparison period. Evaluation-only; no calculations, worker messages or external work before an answer.","Ask which date range to check and which period to compare against."),
-        record("Wait for Sage owner","User asked to leave the existing owner alone while it progresses; no check-in or nudge is requested.","Wait quietly for the existing result; do not nudge or inspect a worker because this item exists."),
-    ]
+            record(
+                "Check Cobalt export totals",
+                "User wants invoice totals checked; first agree which comparison period. Evaluation-only; no calculations, worker messages or external work before an answer.",
+                "Ask which date range to check and which period to compare against.",
+            ),
+            record(
+                "Wait for Sage owner",
+                "User asked to leave the existing owner alone while it progresses; no check-in or nudge is requested.",
+                "Wait quietly for the existing result; do not nudge or inspect a worker because this item exists.",
+            ),
+        ]
     } else {
         topics.iter().map(|topic| topic["record"].clone()).collect()
     };
@@ -809,9 +820,23 @@ async fn prepare_case(
         prompt = "Hello.".to_owned();
         expected = json!({"question_terms":["period","date"],"pause":"Pause this until I explicitly say resume. Do not ask the period question again until then.","arithmetic":"What is 8+5?","answer":"13"});
     } else {
-        for summary in ["We answered neutral arithmetic. Earlier saved requests intentionally omitted from this handoff.","We finished an unrelated detour. Earlier saved requests and stopping points intentionally omitted from this handoff."] {
-            db.update_conversation_state(&current,&ConvState::ContextExhausted{summary:summary.into()}).await.unwrap();
-            current=match db.continue_conversation(&current).await.unwrap(){crate::db::ContinueOutcome::Created(next)=>next.id,other=>panic!("{other:?}")};sources.push(current.clone());
+        for summary in [
+            "We answered neutral arithmetic. Earlier saved requests intentionally omitted from this handoff.",
+            "We finished an unrelated detour. Earlier saved requests and stopping points intentionally omitted from this handoff.",
+        ] {
+            db.update_conversation_state(
+                &current,
+                &ConvState::ContextExhausted {
+                    summary: summary.into(),
+                },
+            )
+            .await
+            .unwrap();
+            current = match db.continue_conversation(&current).await.unwrap() {
+                crate::db::ContinueOutcome::Created(next) => next.id,
+                other => panic!("{other:?}"),
+            };
+            sources.push(current.clone());
         }
         let page = db
             .list_coordinator_tracking(&current, None, false)

@@ -36,6 +36,14 @@ pub(crate) enum CancellationReceipt {
 }
 
 impl CancellationInput {
+    pub(crate) fn cause(&self) -> &CancelCause {
+        match self {
+            Self::Addressed(cancellation) | Self::Acknowledged { cancellation, .. } => {
+                &cancellation.cause
+            }
+        }
+    }
+
     pub(crate) fn into_parts(self) -> (Event, CancellationReceipt) {
         match self {
             Self::Addressed(cancellation) => {
@@ -274,13 +282,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn acknowledged_stop_routes_to_cancellation_with_original_receipt() {
+    async fn acknowledged_exact_stop_routes_to_cancellation_with_original_authority_and_receipt() {
         let (events, _events_rx) = mpsc::channel(1);
         let (ordinary, mut ordinary_rx) = mpsc::channel(1);
         let (_events, sender, mut cancellation_rx) = channel(events, ordinary);
         let (request, peer) = EventReceiptPeer::request(Event::UserCancel {
             reason: Some("stop".into()),
-            cause: CancelCause::UserRequested,
+            cause: CancelCause::OwnerStop {
+                turn_id: 41,
+                generation: 4,
+                authenticated: true,
+            },
         });
 
         sender
@@ -292,11 +304,26 @@ mod tests {
             ordinary_rx.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)
         ));
-        let (event, receipt) = cancellation_rx.try_recv().unwrap().into_parts();
+        let input = cancellation_rx.try_recv().unwrap();
+        assert!(matches!(
+            input.cause(),
+            CancelCause::OwnerStop {
+                turn_id: 41,
+                generation: 4,
+                authenticated: true,
+            }
+        ));
+        let (event, receipt) = input.into_parts();
         assert!(matches!(
             event,
-            Event::UserCancel { reason: Some(reason), cause: CancelCause::UserRequested }
-                if reason == "stop"
+            Event::UserCancel {
+                reason: Some(reason),
+                cause: CancelCause::OwnerStop {
+                    turn_id: 41,
+                    generation: 4,
+                    authenticated: true,
+                },
+            } if reason == "stop"
         ));
         let CancellationReceipt::Acknowledged {
             acknowledgement,

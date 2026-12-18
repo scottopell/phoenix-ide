@@ -1902,7 +1902,10 @@ fn map_teardown_outcome(outcome: SubAgentOutcome, cause: CancelCause) -> SubAgen
         CancelCause::Timeout => SubAgentOutcome::TimedOut,
         // A user-requested cancel keeps what the agent reported (Success, or
         // Failure { Cancelled }).
-        CancelCause::UserRequested => outcome,
+        CancelCause::UserRequested
+        | CancelCause::RuntimeToolCycleCap
+        | CancelCause::OwnerRuntimeStop { .. }
+        | CancelCause::OwnerStop { .. } => outcome,
     }
 }
 
@@ -2071,7 +2074,10 @@ fn handle_core_sub_agents(
                         .with_effect(Effect::notify_state_change())
                         .with_effect(Effect::RequestLlm)
                 }
-                CancelCause::UserRequested => CoreTransitionResult::new(CoreState::Idle)
+                CancelCause::UserRequested
+                | CancelCause::RuntimeToolCycleCap
+                | CancelCause::OwnerRuntimeStop { .. }
+                | CancelCause::OwnerStop { .. } => CoreTransitionResult::new(CoreState::Idle)
                     .with_effect(Effect::PersistSubAgentResults {
                         results: new_results,
                         spawn_tool_id: spawn_tool_id.clone(),
@@ -4255,7 +4261,10 @@ pub fn transition_sub_agent(
                     ErrorKind::TimedOut,
                     SubAgentOutcome::TimedOut,
                 ),
-                CancelCause::UserRequested => {
+                CancelCause::UserRequested
+                | CancelCause::RuntimeToolCycleCap
+                | CancelCause::OwnerRuntimeStop { .. }
+                | CancelCause::OwnerStop { .. } => {
                     let error = "Cancelled by parent".to_string();
                     (
                         error.clone(),

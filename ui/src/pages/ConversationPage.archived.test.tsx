@@ -25,6 +25,8 @@ vi.mock('../api', async () => {
     api: {
       ...actual.api,
       getConversation: vi.fn(),
+      getLastDirectTurnCancellation: vi.fn<typeof actual.api.getLastDirectTurnCancellation>(async () => null),
+      cancelConversation: vi.fn<typeof actual.api.cancelConversation>(),
       getConversationBySlug: vi.fn(),
       getConversationRoute: vi.fn(),
       getConversationRouteBySlug: vi.fn(),
@@ -485,6 +487,89 @@ describe('live work-scope load admission in DesktopLayout', () => {
     act(() => { archived.store.dispatch(slug, { type: 'sse_work_scope_update', sequenceId: 1, inventory: inventory(scopeKey) }); });
     await screen.findByText('keep this history visible');
     expect(loadRequests(fetchMock)).toHaveLength(0);
+  });
+});
+
+describe('ConversationPage cancellation history', () => {
+  it('rereads settled history after Stop without waiting for a phase event', async () => {
+    vi.mocked(api.cancelConversation).mockImplementationOnce(async () => {
+      vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({
+        transcript_id: conversationId, turn_id: '88', settled_generation: '2', kind: 'explicit_stop',
+      });
+      return { ok: true };
+    });
+    renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1, stopOccurrence: '88:2' } }));
+    const stop = await screen.findByRole('button', { name: /^Stop$/ });
+    expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
+    fireEvent.click(stop);
+    expect(await screen.findByText(/turn 88: Stopped by an explicit Stop/)).toBeInTheDocument();
+    expect(api.cancelConversation).toHaveBeenCalledWith(conversationId, '88:2');
+  });
+
+  it('keeps the sent Stop bound and does not refresh history on a stale reply', async () => {
+    const { api: actualApi } = await vi.importActual<typeof import('../api')>('../api');
+    vi.mocked(api.cancelConversation)
+      .mockImplementationOnce(actualApi.cancelConversation)
+      .mockImplementationOnce(actualApi.cancelConversation);
+    const delayedA = deferred<Response>();
+    const sent: string[] = [];
+    let activeOccurrence = '88:2';
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal('fetch', (input: RequestInfo | URL, init?: RequestInit) => {
+      if (input !== `/api/conversations/${conversationId}/cancel`) return originalFetch(input, init);
+      expect(init?.method).toBe('POST');
+      expect(new Headers(init?.headers).get('Content-Type')).toBe('application/vnd.phoenix.exact-stop+json');
+      const { expected_occurrence: occurrence } = JSON.parse(String(init?.body)) as { expected_occurrence: string };
+      sent.push(occurrence);
+      return occurrence === '88:2'
+        ? delayedA.promise
+        : Promise.resolve(Response.json({ ok: true, no_op: occurrence !== activeOccurrence }));
+    });
+    const { store } = renderPage(makeConversation({
+      state: { type: 'llm_requesting', attempt: 1, stopOccurrence: activeOccurrence },
+    }));
+    await waitFor(() => expect(api.getLastDirectTurnCancellation).toHaveBeenCalled());
+    fireEvent.click(await screen.findByRole('button', { name: /^Stop$/ }));
+    expect(sent).toEqual(['88:2']);
+
+    act(() => store.dispatch(slug, { type: 'sse_agent_done', sequenceId: 1 }));
+    expect(screen.queryByRole('button', { name: /^Stop$/ })).not.toBeInTheDocument();
+    activeOccurrence = '89:1';
+    act(() => store.dispatch(slug, {
+      type: 'sse_state_change', sequenceId: 2, stateUpdatedAt: Date.now(),
+      phase: { type: 'llm_requesting', attempt: 1, stopOccurrence: activeOccurrence },
+    }));
+    const beforeStaleReply = vi.mocked(api.getLastDirectTurnCancellation).mock.calls.length;
+    const delayedOccurrence = sent[0];
+    await act(async () => delayedA.resolve(Response.json({ ok: true, no_op: delayedOccurrence !== activeOccurrence })));
+    expect(api.getLastDirectTurnCancellation).toHaveBeenCalledTimes(beforeStaleReply);
+    expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: /^Stop$/ }));
+    expect(sent).toEqual(['88:2', '89:1']);
+    await waitFor(() => expect(api.getLastDirectTurnCancellation).toHaveBeenCalledTimes(beforeStaleReply + 1));
+  });
+
+  it('does not send a legacy Stop when the phase has no occurrence', async () => {
+    renderPage(makeConversation({ state: { type: 'llm_requesting', attempt: 1 } }));
+    expect(await screen.findByRole('button', { name: /^Stop$/ })).toBeDisabled();
+    expect(api.cancelConversation).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])('loads only on the owner view with controls enabled: %s', async (enabled) => {
+    if (enabled) {
+      vi.mocked(api.getLastDirectTurnCancellation).mockResolvedValueOnce({
+        transcript_id: conversationId, turn_id: '87', settled_generation: '2', kind: 'explicit_stop',
+      });
+    }
+    renderPage(makeConversation(), slug, '', '/c', false, [historyMessage], enabled);
+    await screen.findByText('keep this history visible');
+    if (enabled) {
+      expect(await screen.findByText(/turn 87: Stopped by an explicit Stop/)).toBeInTheDocument();
+    } else {
+      expect(api.getLastDirectTurnCancellation).not.toHaveBeenCalled();
+      expect(screen.queryByText(/Cancellation history/)).not.toBeInTheDocument();
+    }
   });
 });
 

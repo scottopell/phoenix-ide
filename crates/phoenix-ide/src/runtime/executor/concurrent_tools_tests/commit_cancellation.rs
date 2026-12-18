@@ -1,9 +1,10 @@
 use super::*;
-use crate::runtime::traits::MessageStore;
+use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal, MessageStore};
 use crate::runtime::{
-    AcknowledgedEventRequest, AddressedConversationEventDispatcher, ConversationEventDispatcher,
-    ConversationHandle, RuntimeManager,
+    AcknowledgedEventOutcome, AcknowledgedEventRequest, AddressedConversationEventDispatcher,
+    ConversationEventDispatcher, ConversationHandle, RuntimeManager,
 };
+use crate::state_machine::event::CancelCause;
 
 #[derive(Clone, Copy)]
 enum Route {
@@ -36,6 +37,7 @@ async fn register_actor(
         .with_acknowledged_event_receiver(acknowledged_event_rx)
         .with_fatal_local_authority_fence(manager.fatal_local_authority_fence.clone());
     let (state_tx, state_rx) = watch::channel(runtime.state.clone());
+    let (live_tx, live_rx) = watch::channel(runtime.live_conversation_state());
     let handle = ConversationHandle {
         sub_agent_run: None,
         event_tx,
@@ -44,7 +46,7 @@ async fn register_actor(
         turn_trigger: runtime.turn_trigger_slot(),
         broadcast_tx: runtime.broadcast_tx.clone(),
         identity: Arc::new(()),
-        state_rx: state_rx.clone(),
+        state_rx: live_rx,
         startup_llm_recovery_ack: Arc::new(tokio::sync::Mutex::new(None)),
     };
     manager
@@ -52,7 +54,12 @@ async fn register_actor(
         .write()
         .await
         .insert("ordinary-batch".into(), handle.clone());
-    let actor = tokio::spawn(runtime.with_state_watcher(state_tx).run());
+    let actor = tokio::spawn(
+        runtime
+            .with_state_watcher(state_tx)
+            .with_live_state_watcher(live_tx)
+            .run(),
+    );
     (manager, handle, actor, state_rx)
 }
 
@@ -100,6 +107,7 @@ async fn enqueue_cancel(
     }
 }
 
+#[allow(clippy::too_many_lines)] // Keep the held write and actor shutdown in one fixture.
 async fn cancellation_interrupts_held_sibling_commit(route: Route) {
     let mut content = calls(10, "stubborn-command");
     content[1] = ContentBlock::tool_use(
@@ -183,9 +191,18 @@ async fn cancellation_interrupts_held_sibling_commit(route: Route) {
         RuntimeExitDisposition::CoordinatedShutdown
     );
     manager.runtimes.write().await.remove("ordinary-batch");
-    assert!(interrupted_before_write_receipt, "actual Cancel must signal every running sibling within 100ms while its owning commit remains held");
-    assert!(!acknowledged_before_receipt, "resource interruption cannot acknowledge semantic cancellation before write classification");
-    assert!(retired_before_write_receipt, "uncooperative tasks must retire at the original cutoff while the issued write remains held");
+    assert!(
+        interrupted_before_write_receipt,
+        "actual Cancel must signal every running sibling within 100ms while its owning commit remains held"
+    );
+    assert!(
+        !acknowledged_before_receipt,
+        "resource interruption cannot acknowledge semantic cancellation before write classification"
+    );
+    assert!(
+        retired_before_write_receipt,
+        "uncooperative tasks must retire at the original cutoff while the issued write remains held"
+    );
     assert!(!launched_while_held);
     assert_eq!(requests_while_held, 0);
     assert!(
@@ -341,6 +358,143 @@ async fn cancellation_during_final_atomic_checkpoint_prevents_model_tail() {
 #[tokio::test]
 async fn cancellation_during_final_checkpoint_with_queued_steer_prevents_model_tail() {
     Box::pin(final_checkpoint_cancellation(true)).await;
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)] // One actor journey across an issued write and normal settlement.
+async fn stale_exact_stop_during_successor_commit_leaves_successor_running() {
+    let mut content = calls(1, "stubborn-command");
+    content.push(ContentBlock::tool_use(
+        "fast",
+        "bash",
+        serde_json::json!({"op":"run","cmd":"fast-command"}),
+    ));
+    let (mut runtime, mut starts, _directory) = prepared_batch(content).await;
+    let successor = ActiveDirectTurn {
+        turn_id: phoenix_workflow::TurnAuthorityId(42),
+        generation: 4,
+    };
+    let storage = Arc::clone(&runtime.storage);
+    storage.set_active_direct_turn(Some(successor.clone()));
+    runtime = runtime.with_active_direct_turn(Some(successor.clone()));
+    // The batch is already in ToolExecuting, so only its follow-up response is needed.
+    let llm = Arc::new(Arc::new(MockLlmClient::new("test-model")));
+    llm.queue_response(LlmResponse {
+        provider_replay: None,
+        content: vec![ContentBlock::text("successor finished")],
+        end_turn: true,
+        usage: Usage::default(),
+        usage_observation: phoenix_core::domain::llm_types::UsageObservation::default(),
+        stream_telemetry: phoenix_llm::ProviderStreamTelemetry::non_streaming(),
+    });
+    runtime.llm_client = Arc::clone(&llm);
+    let tools = Arc::clone(&runtime.tool_executor);
+    let release_fast = Arc::new(Semaphore::new(0));
+    *tools.fast_release.lock().unwrap() = Some(Arc::clone(&release_fast));
+    let (entered, release_write) = storage.gate_state_update();
+    let (manager, handle, actor, mut states) = register_actor(runtime).await;
+    for _ in 0..2 {
+        next_started(&mut starts).await;
+    }
+    release_fast.add_permits(1);
+    phoenix_time::timer::timeout(Duration::from_secs(60), entered)
+        .await
+        .unwrap()
+        .unwrap();
+    let stop = Event::UserCancel {
+        reason: None,
+        cause: CancelCause::OwnerStop {
+            turn_id: 41,
+            generation: successor.generation,
+            authenticated: true,
+        },
+    };
+    // The same one-slot inbox must consume the addressed Stop before acknowledging the next.
+    handle.event_tx.try_send(stop.clone()).unwrap();
+    let receipt = phoenix_time::timer::timeout(
+        Duration::from_secs(60),
+        Box::pin(manager.send_acknowledged_event("ordinary-batch", stop)),
+    )
+    .await
+    .expect("a stale Stop must be acknowledged while the successor write is held")
+    .unwrap();
+    assert_eq!(receipt, AcknowledgedEventOutcome::StopOccurrenceRetired);
+    assert!(manager
+        .runtimes
+        .read()
+        .await
+        .get("ordinary-batch")
+        .is_some_and(|current| Arc::ptr_eq(&current.identity, &handle.identity)));
+
+    phoenix_time::timer::pause();
+    phoenix_time::timer::advance(CANCELLATION_DEADLINE + Duration::from_millis(1)).await;
+    release_write.send(()).unwrap();
+    phoenix_time::timer::timeout(
+        Duration::from_secs(60),
+        states.wait_for(|state| matches!(state, ConvState::ToolExecuting { completed_results, .. } if completed_results.len() == 1)),
+    )
+    .await
+    .expect("the successor must publish its ordinary sibling result past the Stop cutoff")
+    .unwrap();
+    phoenix_time::timer::resume();
+    assert!(tools
+        .tokens
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|(_, token)| !token.is_cancelled()));
+    assert!(!tools
+        .finished
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|command| command == "stubborn-command"));
+    assert!(storage
+        .recorded_settle_active_direct_turn_calls()
+        .is_empty());
+
+    tools.release_first.add_permits(1);
+    phoenix_time::timer::timeout(
+        Duration::from_secs(60),
+        states.wait_for(|state| matches!(state, ConvState::Idle)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    handle.event_tx.send(Event::Shutdown).await.unwrap();
+    assert_eq!(
+        actor.await.unwrap(),
+        RuntimeExitDisposition::CoordinatedShutdown
+    );
+    manager.runtimes.write().await.remove("ordinary-batch");
+
+    let settlements = storage.recorded_settle_active_direct_turn_calls();
+    assert_eq!(settlements.len(), 1);
+    assert_eq!(settlements[0].turn, successor);
+    assert_eq!(settlements[0].terminal, ActiveDirectTurnTerminal::Completed);
+    assert_eq!(llm.recorded_requests().len(), 1);
+    let tool_results: Vec<_> = storage
+        .get_all_messages("ordinary-batch")
+        .into_iter()
+        .filter_map(|message| match message.content {
+            MessageContent::Tool(result) => Some(result),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        tool_results
+            .iter()
+            .map(|result| (
+                result.tool_use_id.as_str(),
+                result.content(),
+                result.is_error
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("call-0", "completed stubborn-command", false),
+            ("fast", "completed fast-command", false),
+        ]
+    );
 }
 
 async fn wait_for_finished(tools: &ControlledOrdinaryTools, command: &str, count: usize) {
@@ -522,7 +676,10 @@ async fn rejected_cancel_retains_original_resource_cutoff_without_retry() {
         signalled,
         "a rejected cancel still interrupts every admitted resource immediately"
     );
-    assert!(retired_without_retry, "the original resource cutoff must survive a known cancellation rejection without requiring another request");
+    assert!(
+        retired_without_retry,
+        "the original resource cutoff must survive a known cancellation rejection without requiring another request"
+    );
     assert!(
         no_semantic_success,
         "resource retirement cannot fabricate a successful rejected cancellation"

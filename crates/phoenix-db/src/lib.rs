@@ -6303,19 +6303,66 @@ impl Database {
         conversation_id: &str,
         now: DateTime<Utc>,
     ) -> DbResult<()> {
+        if !self.cancel_creation_job(conversation_id, None, now).await? {
+            return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
+        }
+        Ok(())
+    }
+
+    /// Cancel the job identified by the rendered provisioning phase, if it is still active.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`DbError`] if the transaction fails.
+    pub async fn cancel_observed_conversation_creation(
+        &self,
+        conversation_id: &str,
+        job_id: &str,
+        now: DateTime<Utc>,
+    ) -> DbResult<bool> {
+        self.cancel_creation_job(conversation_id, Some(job_id), now)
+            .await
+    }
+
+    async fn cancel_creation_job(
+        &self,
+        conversation_id: &str,
+        expected_job_id: Option<&str>,
+        now: DateTime<Utc>,
+    ) -> DbResult<bool> {
         let now = now.to_rfc3339();
-        let mut tx = self.pool.begin().await?;
+        let mut tx = self.begin_settlement_write().await?;
+        if let Some(expected) = expected_job_id {
+            let state: Option<String> = sqlx::query_scalar(
+                "SELECT state FROM conversations WHERE id = ?1 AND state_kind = 'provisioning'",
+            )
+            .bind(conversation_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            let phase = state
+                .as_deref()
+                .map(serde_json::from_str::<ConvState>)
+                .transpose()
+                .map_err(|error| DbError::Serialization(error.to_string()))?;
+            if !matches!(phase, Some(ConvState::Provisioning { job_id, .. }) if job_id == expected)
+            {
+                tx.rollback().await?;
+                return Ok(false);
+            }
+        }
         let job: Option<(String, i64)> = sqlx::query_as(
             "SELECT id, generation FROM conversation_creation_jobs
              WHERE conversation_id = ?1
-               AND status IN ('accepted', 'claimed', 'retry_scheduled')",
+               AND status IN ('accepted', 'claimed', 'retry_scheduled')
+               AND (?2 IS NULL OR id = ?2)",
         )
         .bind(conversation_id)
+        .bind(expected_job_id)
         .fetch_optional(&mut *tx)
         .await?;
         let Some((job_id, generation)) = job else {
             tx.rollback().await?;
-            return Err(DbError::Sqlx(sqlx::Error::RowNotFound));
+            return Ok(false);
         };
         let result = crate::list_write::query(
             "UPDATE conversation_creation_jobs
@@ -6371,7 +6418,7 @@ impl Database {
         )
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     /// Revoke provisioning authority and hide a deletion tombstone.
@@ -12568,11 +12615,16 @@ impl Database {
                     Some(other) => {
                         return Err(DbError::Serialization(format!(
                             "Unexpected continuation cancellation cause {other}"
-                        )))
+                        )));
                     }
                 };
                 let (cause, error_kind, error) = match cancellation {
-                    Some(CancelCause::UserRequested) => (
+                    Some(
+                        CancelCause::UserRequested
+                        | CancelCause::OwnerRuntimeStop { .. }
+                        | CancelCause::OwnerStop { .. }
+                        | CancelCause::RuntimeToolCycleCap,
+                    ) => (
                         SubAgentTerminalCause::Cancelled,
                         ErrorKind::Cancelled,
                         "Sub-agent cancelled",
@@ -13563,7 +13615,12 @@ impl Database {
                         phoenix_core::domain::sm_event::CancelCause::Timeout => {
                             ConvState::LlmRequesting { attempt: 1 }
                         }
-                        phoenix_core::domain::sm_event::CancelCause::UserRequested => {
+                        phoenix_core::domain::sm_event::CancelCause::UserRequested
+                        | phoenix_core::domain::sm_event::CancelCause::RuntimeToolCycleCap
+                        | phoenix_core::domain::sm_event::CancelCause::OwnerRuntimeStop {
+                            ..
+                        }
+                        | phoenix_core::domain::sm_event::CancelCause::OwnerStop { .. } => {
                             ConvState::Idle
                         }
                     },
@@ -17217,7 +17274,8 @@ pub(crate) async fn record_initial_execution_outcome_with_response_tx(
             }
             let (kind, reason) = match &terminal {
                 phoenix_workflow::TurnTerminal::Completed => ("Completed", None),
-                phoenix_workflow::TurnTerminal::Cancelled => ("Cancelled", None),
+                phoenix_workflow::TurnTerminal::Cancelled
+                | phoenix_workflow::TurnTerminal::CancelledWithSource { .. } => ("Cancelled", None),
                 phoenix_workflow::TurnTerminal::Failed { reason } => {
                     ("Failed", Some(reason.as_str()))
                 }
@@ -18721,9 +18779,44 @@ mod tests {
         .await
         .unwrap();
 
-        db.cancel_conversation_creation("conv-cancel", now)
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
             .await
-            .unwrap();
+            .unwrap());
+        db.update_conversation_state(
+            "conv-cancel",
+            &ConvState::Provisioning {
+                job_id: "different-job".into(),
+                phase: ConversationCreationPhase::Provisioning,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
+            .await
+            .unwrap());
+        db.update_conversation_state(
+            "conv-cancel",
+            &ConvState::Provisioning {
+                job_id: "job-cancel".into(),
+                phase: ConversationCreationPhase::Provisioning,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "different-job", now)
+            .await
+            .unwrap());
+        assert!(db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
+            .await
+            .unwrap());
+        assert!(!db
+            .cancel_observed_conversation_creation("conv-cancel", "job-cancel", now)
+            .await
+            .unwrap());
         assert_eq!(
             db.fail_conversation_creation_job(
                 "job-cancel",

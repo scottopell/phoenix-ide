@@ -172,6 +172,13 @@ export type EffortCapabilities =
     native_default?: NativeDefaultCapability;
   };
 
+export interface DirectTurnCancellationReceipt {
+  transcript_id: string;
+  turn_id: string;
+  settled_generation: string;
+  kind: 'explicit_stop' | 'runtime_interruption' | 'unknown';
+}
+
 export interface Conversation {
   id: string;
   slug: string;
@@ -610,7 +617,9 @@ export type ToolRoundState = {
   completed_results?: (FinalizedToolRoundResult | { pending_self_goal: unknown } | { pending_goal_report: unknown })[] | undefined;
 };
 
-export type ConversationState =
+export type ConversationState = ConversationPhase & { stopOccurrence?: string };
+
+type ConversationPhase =
   | { type: 'idle' }
   | { type: 'awaiting_llm' }
   | { type: 'llm_requesting'; attempt: number }
@@ -2399,9 +2408,17 @@ export const api = {
     return resp.json();
   },
 
-  async cancelConversation(convId: string): Promise<{ ok: boolean }> {
-    const resp = await fetch(`/api/conversations/${convId}/cancel`, {
+  async getLastDirectTurnCancellation(convId: string, signal: AbortSignal): Promise<DirectTurnCancellationReceipt | null> {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(convId)}/last-direct-turn-cancellation`, { signal });
+    if (!resp.ok) throw new Error('Failed to fetch cancellation receipt');
+    return resp.json();
+  },
+
+  async cancelConversation(convId: string, expectedOccurrence: string): Promise<{ ok: boolean; no_op?: boolean }> {
+    const resp = await fetch(`/api/conversations/${encodeURIComponent(convId)}/cancel`, {
       method: 'POST',
+      headers: { 'Content-Type': 'application/vnd.phoenix.exact-stop+json' },
+      body: JSON.stringify({ expected_occurrence: expectedOccurrence }),
     });
     if (!resp.ok) throw new Error('Failed to cancel');
     return resp.json();

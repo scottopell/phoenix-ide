@@ -316,6 +316,7 @@ pub(crate) enum SteeringWakeOutcome {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AcknowledgedEventOutcome {
     Settled,
+    StopOccurrenceRetired,
     StaleAuthority,
     SteeringWake(SteeringWakeOutcome),
 }
@@ -934,6 +935,24 @@ impl ExecutionOccurrenceRecovery {
 type StartupLlmRecoveryReceipt = oneshot::Receiver<Result<(), String>>;
 type SharedStartupLlmRecoveryReceipt = Arc<AsyncMutex<Option<StartupLlmRecoveryReceipt>>>;
 
+#[derive(Clone, PartialEq)]
+pub(crate) struct LiveConversationState {
+    pub(crate) phase: ConvState,
+    pub(crate) updated_at: chrono::DateTime<chrono::Utc>,
+    pub(crate) stop: Option<traits::RuntimeStopOccurrence>,
+}
+
+#[cfg(test)]
+impl LiveConversationState {
+    pub(crate) fn without_stop(phase: ConvState) -> Self {
+        Self {
+            phase,
+            updated_at: phoenix_time::utc_now(),
+            stop: None,
+        }
+    }
+}
+
 /// Handle to interact with a running conversation
 #[derive(Clone)]
 pub struct ConversationHandle {
@@ -957,12 +976,12 @@ pub struct ConversationHandle {
     /// check even across cheap clones.
     identity: Arc<()>,
     /// Live-state observer. The executor writes to the paired sender on every
-    /// state transition; readers call `state_rx.borrow()` to get the current
+    /// state transition; readers call `state_rx.borrow().phase` to get the current
     /// executor state without acquiring the `runtimes` lock or touching the DB.
     /// Authority rule: if a handle exists, its `state_rx` is authoritative for
     /// transient in-flight state; the DB row is the safe rest-state fallback
     /// when no handle is present (see `effective_conversation_state`).
-    pub(crate) state_rx: watch::Receiver<ConvState>,
+    pub(crate) state_rx: watch::Receiver<LiveConversationState>,
     startup_llm_recovery_ack: SharedStartupLlmRecoveryReceipt,
     pub(crate) sub_agent_run: Option<LiveSubAgentRun>,
 }
@@ -1447,28 +1466,10 @@ impl AdmittedPublication<'_> {
                 sequence_id: seq,
                 state,
                 presentation_mode,
+                runtime_stop: None,
                 state_updated_at,
             },
             seq,
-            RingOp::Append,
-        )
-    }
-
-    pub(crate) fn reserved_state_change(
-        self,
-        sequence_id: i64,
-        state: ConvState,
-        presentation_mode: String,
-        state_updated_at: DateTime<Utc>,
-    ) -> Result<usize, ()> {
-        self.send(
-            SseEvent::StateChange {
-                sequence_id,
-                state,
-                presentation_mode,
-                state_updated_at,
-            },
-            sequence_id,
             RingOp::Append,
         )
     }
@@ -2245,6 +2246,7 @@ pub enum SseEvent {
         /// `last_sequence_id` — the snapshot is itself an event.
         sequence_id: i64,
         conversation: Box<EnrichedConversation>,
+        runtime_stop: Option<traits::RuntimeStopOccurrence>,
         transcript: InitTranscript,
         /// Durable server-authoritative steering queue at snapshot time.
         steering_messages: Vec<crate::state_machine::event::SteerEntry>,
@@ -2320,6 +2322,7 @@ pub enum SseEvent {
         sequence_id: i64,
         /// Full typed conversation state
         state: ConvState,
+        runtime_stop: Option<traits::RuntimeStopOccurrence>,
         /// Presentation mode for UI display (`idle`/`working`/`needs_action`/`error`/`done`)
         presentation_mode: String,
         /// Server clock at which the conversation entered this state — the
@@ -5142,10 +5145,10 @@ impl RuntimeManager {
             .map_err(|error| error.to_string())?
         {
             Some(CoordinatorIdentity::Ember) if child.attached_work_scope_id.is_none() => {
-                return Ok(())
+                return Ok(());
             }
             Some(CoordinatorIdentity::Named { .. }) => {
-                return Err("Named Coordinators cannot have sub-agents".into())
+                return Err("Named Coordinators cannot have sub-agents".into());
             }
             Some(CoordinatorIdentity::Ember) | None => {}
         }
@@ -5906,7 +5909,10 @@ impl RuntimeManager {
                         crate::state_machine::event::CancelCause::Timeout => {
                             phoenix_db::SubAgentTerminalCause::TimedOut
                         }
-                        crate::state_machine::event::CancelCause::UserRequested => {
+                        crate::state_machine::event::CancelCause::UserRequested
+                        | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+                        | crate::state_machine::event::CancelCause::OwnerRuntimeStop { .. }
+                        | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                             phoenix_db::SubAgentTerminalCause::Cancelled
                         }
                     },
@@ -5939,7 +5945,7 @@ impl RuntimeManager {
                                         crate::state_machine::event::CancelCause::Timeout => {
                                             SubAgentOutcome::TimedOut
                                         }
-                                        crate::state_machine::event::CancelCause::UserRequested => {
+                                        crate::state_machine::event::CancelCause::UserRequested | crate::state_machine::event::CancelCause::RuntimeToolCycleCap | crate::state_machine::event::CancelCause::OwnerRuntimeStop { .. } | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                                             SubAgentOutcome::Failure {
                                                 error: "Sub-agent cancelled before initial dispatch"
                                                     .to_string(),
@@ -6101,7 +6107,7 @@ impl RuntimeManager {
             .await
             .is_some_and(|handle| {
                 matches!(
-                    *handle.state_rx.borrow(),
+                    handle.state_rx.borrow().phase,
                     ConvState::ContextExhausted { .. }
                 )
             })
@@ -6255,6 +6261,7 @@ impl RuntimeManager {
                     sequence_id: seq,
                     presentation_mode: projection.state.presentation_mode().to_string(),
                     state: projection.state.clone(),
+                    runtime_stop: None,
                     state_updated_at: projection.state_updated_at,
                 });
             }
@@ -6268,6 +6275,7 @@ impl RuntimeManager {
                 sequence_id: seq,
                 presentation_mode: projection.state.presentation_mode().to_string(),
                 state: projection.state.clone(),
+                runtime_stop: None,
                 state_updated_at: projection.state_updated_at,
             });
             executor::emit_terminal_lifecycle_event(&broadcaster);
@@ -6602,6 +6610,13 @@ impl RuntimeManager {
                 turn_id: obligation.turn_id,
                 expected_generation: obligation.expected_generation,
             },
+            phoenix_workflow::TurnTerminal::CancelledWithSource { source } => {
+                phoenix_workflow::TurnCommand::CancelWithSource {
+                    turn_id: obligation.turn_id,
+                    expected_generation: obligation.expected_generation,
+                    source,
+                }
+            }
             phoenix_workflow::TurnTerminal::Failed { ref reason } => {
                 phoenix_workflow::TurnCommand::Fail {
                     turn_id: obligation.turn_id,
@@ -6770,7 +6785,7 @@ impl RuntimeManager {
             ),
             Some(CoordinatorIdentity::Ember) if !is_sub_agent => (true, None),
             Some(CoordinatorIdentity::Ember) => {
-                return Err("Ember must be a top-level transcript".into())
+                return Err("Ember must be a top-level transcript".into());
             }
             None => (false, None),
         };
@@ -6812,7 +6827,7 @@ impl RuntimeManager {
             {
                 Some(CoordinatorIdentity::Ember) => true,
                 Some(CoordinatorIdentity::Named { .. }) => {
-                    return Err("Named Coordinators cannot have sub-agents".into())
+                    return Err("Named Coordinators cannot have sub-agents".into());
                 }
                 None => false,
             }
@@ -7305,6 +7320,11 @@ impl RuntimeManager {
                     phoenix_workflow::TurnTerminal::Cancelled => {
                         crate::runtime::traits::ActiveDirectTurnTerminal::Cancelled
                     }
+                    phoenix_workflow::TurnTerminal::CancelledWithSource { source } => {
+                        crate::runtime::traits::ActiveDirectTurnTerminal::CancelledWithSource {
+                            source,
+                        }
+                    }
                     phoenix_workflow::TurnTerminal::Failed { reason } => {
                         crate::runtime::traits::ActiveDirectTurnTerminal::Failed { reason }
                     }
@@ -7418,9 +7438,9 @@ impl RuntimeManager {
         // Create the live-state watch channel seeded with the initial state.
         // The executor writes to `state_tx` on every transition; the handle
         // exposes `state_rx` to HTTP handlers via `effective_conversation_state`.
-        let (state_tx, state_rx) = watch::channel(initial_state);
+        let (state_tx, state_rx) = watch::channel(runtime.live_conversation_state());
         let runtime = runtime
-            .with_state_watcher(state_tx)
+            .with_live_state_watcher(state_tx)
             .with_fatal_local_authority_fence(Arc::clone(&self.fatal_local_authority_fence));
 
         // If auto-continuing, inject a system message so the LLM knows a restart
@@ -7626,7 +7646,7 @@ impl RuntimeManager {
             let mut rx = event_rx;
             while rx.recv().await.is_some() {}
         });
-        let (_state_tx, state_rx) = watch::channel(live_state);
+        let (_state_tx, state_rx) = watch::channel(LiveConversationState::without_stop(live_state));
         self.runtimes.write().await.insert(
             conv_id.to_string(),
             ConversationHandle {
@@ -7656,7 +7676,7 @@ impl RuntimeManager {
     ) -> mpsc::Receiver<Event> {
         let (event_tx, event_rx) = mpsc::channel(32);
         let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(1);
-        let (_state_tx, state_rx) = watch::channel(live_state);
+        let (_state_tx, state_rx) = watch::channel(LiveConversationState::without_stop(live_state));
         self.runtimes.write().await.insert(
             conv_id.to_string(),
             ConversationHandle {
@@ -7853,6 +7873,47 @@ impl RuntimeManager {
             .map(|_| ())
     }
 
+    pub(crate) async fn stop_observed_direct_turn(
+        &self,
+        conversation_id: &str,
+        expected: self::traits::ActiveDirectTurn,
+        authenticated: bool,
+    ) -> Result<bool, String> {
+        self.stop_observed_runtime(
+            conversation_id,
+            crate::state_machine::event::CancelCause::OwnerStop {
+                turn_id: expected.turn_id.0,
+                generation: expected.generation,
+                authenticated,
+            },
+        )
+        .await
+    }
+
+    pub(crate) async fn stop_observed_runtime(
+        &self,
+        conversation_id: &str,
+        cause: crate::state_machine::event::CancelCause,
+    ) -> Result<bool, String> {
+        let Some(handle) = self.runtimes.read().await.get(conversation_id).cloned() else {
+            return Ok(false);
+        };
+        if !handle.state_rx.borrow().phase.allows_user_cancel() {
+            return Ok(false);
+        }
+        let outcome = self
+            .deliver_acknowledged_event(
+                conversation_id,
+                &handle,
+                Event::UserCancel {
+                    reason: None,
+                    cause,
+                },
+            )
+            .await?;
+        Ok(outcome == AcknowledgedEventOutcome::Settled)
+    }
+
     /// Internal command only; no tool registration or HTTP route is installed.
     #[allow(dead_code)]
     async fn send_acknowledged_event(
@@ -7877,9 +7938,28 @@ impl RuntimeManager {
                 .await;
         }
         deposit_turn_trigger(&handle);
+        self.deliver_acknowledged_event(conversation_id, &handle, event)
+            .await
+    }
+
+    async fn deliver_acknowledged_event(
+        &self,
+        conversation_id: &str,
+        handle: &ConversationHandle,
+        event: Event,
+    ) -> Result<AcknowledgedEventOutcome, String> {
+        use crate::state_machine::event::CancelCause;
+
+        let bound_stop = matches!(
+            event,
+            Event::UserCancel {
+                cause: CancelCause::OwnerStop { .. } | CancelCause::OwnerRuntimeStop { .. },
+                ..
+            }
+        );
         let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
         let (retirement_tx, retirement_rx) = tokio::sync::oneshot::channel();
-        handle
+        let delivery = handle
             .acknowledged_event_tx
             .send(AcknowledgedRuntimeRequest::Event(Box::new(
                 AcknowledgedEventRequest {
@@ -7888,8 +7968,14 @@ impl RuntimeManager {
                     retirement: retirement_rx,
                 },
             )))
-            .await
-            .map_err(|error| error.to_string())?;
+            .await;
+        if let Err(error) = delivery {
+            return if bound_stop {
+                Ok(AcknowledgedEventOutcome::StopOccurrenceRetired)
+            } else {
+                Err(error.to_string())
+            };
+        }
         let outcome = ack_rx
             .await
             .map_err(|_| "runtime stopped before event settled".to_string())??;
@@ -8094,7 +8180,7 @@ impl RuntimeManager {
         let handle = self
             .get_or_create_continuation_maintenance(conversation_id)
             .await?;
-        let initial_state = handle.state_rx.borrow().clone();
+        let initial_state = handle.state_rx.borrow().phase.clone();
         if matches!(&initial_state, ConvState::RecoverableContinuationFailure { failure }
             if failure.error_kind == crate::db::ErrorKind::ContextCapacityConflict )
         {
@@ -8458,7 +8544,7 @@ impl RuntimeManager {
     pub(crate) async fn subscribe_state(
         self: &Arc<Self>,
         conversation_id: &str,
-    ) -> Result<watch::Receiver<ConvState>, String> {
+    ) -> Result<watch::Receiver<LiveConversationState>, String> {
         Ok(self.get_or_create(conversation_id).await?.state_rx)
     }
 
@@ -8478,8 +8564,19 @@ impl RuntimeManager {
     /// (it is the safe rest-state before any transition is persisted) but
     /// misleading to a handler that consults only the DB.
     pub async fn effective_conversation_state(&self, conv_id: &str) -> Option<ConvState> {
+        self.live_conversation_state(conv_id)
+            .await
+            .map(|live| live.phase)
+    }
+
+    pub(crate) async fn live_conversation_state(
+        &self,
+        conv_id: &str,
+    ) -> Option<LiveConversationState> {
         let runtimes = self.runtimes.read().await;
-        runtimes.get(conv_id).map(|h| h.state_rx.borrow().clone())
+        runtimes
+            .get(conv_id)
+            .map(|handle| handle.state_rx.borrow().clone())
     }
 
     /// Return the durable live-update channel for a conversation without starting its runtime.
@@ -8587,7 +8684,7 @@ impl RuntimeManager {
         let Some(parent) = runtimes.get(conversation_id) else {
             return Vec::new();
         };
-        let state = parent.state_rx.borrow().clone();
+        let state = parent.state_rx.borrow().phase.clone();
         state
             .pending_sub_agents()
             .iter()
@@ -10421,6 +10518,41 @@ mod scope_liveness_tests {
     }
 
     #[tokio::test]
+    async fn stale_owner_stop_ack_keeps_current_runtime() {
+        use crate::state_machine::event::CancelCause;
+
+        let manager = Arc::new(test_manager().await);
+        let conversation_id = "stale-owner-stop-runtime";
+        manager
+            .db()
+            .create_conversation(conversation_id, "slug", "/tmp", true, None, None)
+            .await
+            .unwrap();
+        let current = manager.get_or_create(conversation_id).await.unwrap();
+        let receipt = manager
+            .send_acknowledged_event(
+                conversation_id,
+                Event::UserCancel {
+                    reason: None,
+                    cause: CancelCause::OwnerStop {
+                        turn_id: 9,
+                        generation: 1,
+                        authenticated: true,
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(receipt, AcknowledgedEventOutcome::StopOccurrenceRetired);
+        let runtimes = manager.runtimes.read().await;
+        assert!(Arc::ptr_eq(
+            &runtimes.get(conversation_id).unwrap().identity,
+            &current.identity
+        ));
+        assert_eq!(current.state_rx.borrow().phase, ConvState::Idle);
+    }
+
+    #[tokio::test]
     async fn stale_creation_ack_evicts_runtime_before_authoritative_reload() {
         let manager = Arc::new(test_manager().await);
         let conversation_id = "stale-creation-runtime";
@@ -10471,7 +10603,7 @@ mod scope_liveness_tests {
             .await
             .unwrap()
             .is_empty());
-        assert_eq!(*stale_state.borrow(), provisioning);
+        assert_eq!(stale_state.borrow().phase, provisioning);
         assert!(stale_state.changed().await.is_err());
 
         manager
@@ -10480,7 +10612,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         let authoritative = manager.get_or_create(conversation_id).await.unwrap();
-        assert_eq!(*authoritative.state_rx.borrow(), ConvState::Idle);
+        assert_eq!(authoritative.state_rx.borrow().phase, ConvState::Idle);
         assert!(!Arc::ptr_eq(&stale_identity, &authoritative.identity));
         assert_eq!(
             authoritative.broadcast_tx.stream_incarnation(),
@@ -10494,6 +10626,7 @@ mod scope_liveness_tests {
                 sequence_id,
                 presentation_mode: ConvState::Idle.presentation_mode().to_string(),
                 state: ConvState::Idle,
+                runtime_stop: None,
                 state_updated_at: phoenix_time::utc_now(),
             })
             .unwrap();
@@ -11287,7 +11420,7 @@ mod scope_liveness_tests {
     ) -> ConversationHandle {
         let (event_tx, _event_rx) = mpsc::channel(4);
         let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(4);
-        let (_state_tx, state_rx) = watch::channel(state);
+        let (_state_tx, state_rx) = watch::channel(LiveConversationState::without_stop(state));
         ConversationHandle {
             event_tx: crate::runtime::ConversationEventSender::for_test_receiver(event_tx),
             acknowledged_event_tx:
@@ -11425,7 +11558,8 @@ mod scope_liveness_tests {
     ) {
         let (event_tx, event_rx) = mpsc::channel(4);
         let (acknowledged_event_tx, acknowledged_event_rx) = mpsc::channel(4);
-        let (_state_tx, state_rx) = watch::channel(ConvState::Idle);
+        let (_state_tx, state_rx) =
+            watch::channel(LiveConversationState::without_stop(ConvState::Idle));
         manager.runtimes.write().await.insert(
             conversation_id.into(),
             ConversationHandle {
@@ -12369,7 +12503,7 @@ mod scope_liveness_tests {
         let mut states = runtime.state_rx.clone();
         let completion = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             states
-                .wait_for(|state| matches!(state, ConvState::Idle | ConvState::Error { .. }))
+                .wait_for(|state| matches!(state.phase, ConvState::Idle | ConvState::Error { .. }))
                 .await
                 .map(|_| ())
         })
@@ -12433,7 +12567,7 @@ mod scope_liveness_tests {
         manager.drain_process_shutdown().await;
 
         completion.unwrap().unwrap();
-        assert_eq!(*states.borrow(), ConvState::Idle);
+        assert_eq!(states.borrow().phase, ConvState::Idle);
         assert_eq!(result.unwrap()["status"], "still_running");
         let registered = registered.expect("real parent Bash handle registered");
         assert_eq!(registered.owner, owner);
@@ -12668,7 +12802,7 @@ mod scope_liveness_tests {
         let mut states = handle.state_rx.clone();
         let completion = phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             states
-                .wait_for(|state| matches!(state, ConvState::Idle | ConvState::Error { .. }))
+                .wait_for(|state| matches!(state.phase, ConvState::Idle | ConvState::Error { .. }))
                 .await
                 .map(|_| ())
         })
@@ -12697,7 +12831,7 @@ mod scope_liveness_tests {
         completion
             .expect("research and parent fan-in complete")
             .expect("parent runtime remains available");
-        assert_eq!(*states.borrow(), ConvState::Idle);
+        assert_eq!(states.borrow().phase, ConvState::Idle);
         let requests = llm.requests.lock().unwrap().clone();
         if background_error.is_none() {
             assert_eq!(
@@ -12873,7 +13007,8 @@ mod scope_liveness_tests {
     ) -> mpsc::Receiver<AcknowledgedRuntimeRequest> {
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (acknowledged_event_tx, acknowledged_event_rx) = mpsc::channel(1);
-        let (_state_tx, state_rx) = watch::channel(ConvState::Idle);
+        let (_state_tx, state_rx) =
+            watch::channel(LiveConversationState::without_stop(ConvState::Idle));
         manager.runtimes.write().await.insert(
             conversation_id.to_string(),
             ConversationHandle {
@@ -13328,7 +13463,8 @@ mod scope_liveness_tests {
         let (event_tx, _event_rx) = mpsc::channel(1);
         event_tx.send(Event::DismissError).await.unwrap();
         let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(1);
-        let (_state_tx, state_rx) = watch::channel(ConvState::Idle);
+        let (_state_tx, state_rx) =
+            watch::channel(LiveConversationState::without_stop(ConvState::Idle));
         manager.runtimes.write().await.insert(
             "full-fatal-channel".to_string(),
             ConversationHandle {
@@ -13554,7 +13690,8 @@ mod scope_liveness_tests {
             .expect("create conversation");
         let (event_tx, mut event_rx) = mpsc::channel(1);
         let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(1);
-        let (_state_tx, state_rx) = watch::channel(ConvState::Idle);
+        let (_state_tx, state_rx) =
+            watch::channel(LiveConversationState::without_stop(ConvState::Idle));
         manager.runtimes.write().await.insert(
             conversation_id.to_string(),
             ConversationHandle {
@@ -14361,7 +14498,7 @@ mod scope_liveness_tests {
             phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
                 loop {
                     if matches!(
-                        &*state_rx.borrow_and_update(),
+                        &state_rx.borrow_and_update().phase,
                         ConvState::RecoverableContinuationFailure { failure }
                             if failure.request.operation_id == operation_id
                     ) {
@@ -14551,7 +14688,7 @@ mod scope_liveness_tests {
             .await
             .unwrap();
         state_rx.changed().await.unwrap();
-        let observed = state_rx.borrow().clone();
+        let observed = state_rx.borrow().phase.clone();
         let accepted_request = match &observed {
             ConvState::AwaitingContinuation { request } => request,
             other => panic!("retry admission must retain its operation: {other:?}"),
@@ -14916,7 +15053,8 @@ mod scope_liveness_tests {
     async fn register_lingering_handle(mgr: &RuntimeManager, conv_id: &str) {
         let (event_tx, _event_rx) = mpsc::channel(1);
         let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(1);
-        let (_state_tx, state_rx) = watch::channel(ConvState::Idle);
+        let (_state_tx, state_rx) =
+            watch::channel(LiveConversationState::without_stop(ConvState::Idle));
         mgr.runtimes.write().await.insert(
             conv_id.to_string(),
             ConversationHandle {
@@ -14973,6 +15111,7 @@ mod scope_liveness_tests {
                 sequence_id: seq,
                 presentation_mode: idle.presentation_mode().to_string(),
                 state: idle.clone(),
+                runtime_stop: None,
                 state_updated_at: phoenix_time::utc_now(),
             })
             .expect("shared channel has receiver");
@@ -15608,6 +15747,74 @@ mod scope_liveness_tests {
         );
     }
 
+    #[tokio::test]
+    async fn recovery_settles_sourced_cancellation_and_emits_one_local_watch_event() {
+        use phoenix_db::workflow::{
+            DirectTurnTerminalObligationInput, PersistedConversationProjection,
+        };
+        use phoenix_workflow::{
+            CancellationSource, ConversationAuthority, TurnCommand, TurnOutcome, TurnTerminal,
+        };
+
+        let manager = test_manager().await;
+        let conversation_id = "restart-sourced-cancellation";
+        materialize_restart_direct_turn(&manager, conversation_id).await;
+        let db = manager.db();
+        let conv = db.get_conversation(conversation_id).await.unwrap();
+        db.watch_product_conversation(&conv.product_conversation_id)
+            .await
+            .unwrap();
+        let repo = db.workflow_repository();
+        let turn = repo
+            .load_owning_authoritative_turn(&ConversationAuthority(conversation_id.into()))
+            .await
+            .unwrap()
+            .unwrap();
+        let source = CancellationSource::OwnerAuthenticatedStop;
+        let terminal = TurnTerminal::CancelledWithSource { source };
+        repo.persist_terminal_obligation(&DirectTurnTerminalObligationInput {
+            turn_id: turn.id,
+            expected_generation: turn.generation,
+            terminal: terminal.clone(),
+            projection: PersistedConversationProjection {
+                state: ConvState::Idle,
+                state_updated_at: phoenix_time::utc_now(),
+            },
+            response_message_id: None,
+        })
+        .await
+        .unwrap();
+        assert!(db
+            .pending_coordinator_watch_events(10)
+            .await
+            .unwrap()
+            .is_empty());
+        let recovery = manager
+            .settle_database_terminal_obligation(conversation_id)
+            .await
+            .unwrap();
+        assert!(recovery.committed());
+        let replay = repo
+            .terminate_authoritative_turn(TurnCommand::Cancel {
+                turn_id: turn.id,
+                expected_generation: turn.generation,
+            })
+            .await
+            .unwrap();
+        assert!(
+            matches!(replay.outcome, TurnOutcome::TerminalReplay { terminal: stored, .. } if stored == terminal)
+        );
+        let events = db.pending_coordinator_watch_events(10).await.unwrap();
+        let [event] = events.as_slice() else {
+            panic!("expected exactly one watch event")
+        };
+        assert_eq!(event.source_occurrence_id, turn.id.0.to_string());
+        assert_eq!(
+            event.outcome,
+            phoenix_db::WatchOutcome::CancelledWithSource { source }
+        );
+    }
+
     async fn materialize_restart_direct_turn(manager: &RuntimeManager, conversation_id: &str) {
         manager
             .db()
@@ -15946,7 +16153,7 @@ mod scope_liveness_tests {
             .expect("client open may materialize idle runtime but cannot recreate work");
 
         assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
-        assert_eq!(*handle.state_rx.borrow(), ConvState::Idle);
+        assert_eq!(handle.state_rx.borrow().phase, ConvState::Idle);
     }
 
     #[tokio::test]
@@ -16766,7 +16973,7 @@ mod scope_liveness_tests {
         manager.dispatch_standalone_turn(&global.id).await.unwrap();
         phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
             loop {
-                if *states.borrow_and_update() == ConvState::Idle {
+                if states.borrow_and_update().phase == ConvState::Idle {
                     let terminal: Option<String> = sqlx::query_scalar(
                         "SELECT terminal_kind FROM durable_turns WHERE origin_subscription_event_id = ?1",
                     ).bind(&event.event_id).fetch_one(manager.db().pool()).await.unwrap();
@@ -18277,7 +18484,13 @@ mod scope_liveness_tests {
         manager.db().reset_all_to_idle().await.unwrap();
         manager.settle_persisted_llm_requests().await.unwrap();
         assert_eq!(
-            *manager.try_get_handle(id).await.unwrap().state_rx.borrow(),
+            manager
+                .try_get_handle(id)
+                .await
+                .unwrap()
+                .state_rx
+                .borrow()
+                .phase,
             ConvState::Idle
         );
         assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
@@ -18320,7 +18533,7 @@ mod scope_liveness_tests {
             .try_get_handle(conversation_id)
             .await
             .expect("startup proactively materializes runtime");
-        assert_eq!(*handle.state_rx.borrow(), ConvState::Idle);
+        assert_eq!(handle.state_rx.borrow().phase, ConvState::Idle);
         assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(matches!(
             manager
@@ -19017,7 +19230,7 @@ mod scope_liveness_tests {
                 .await
                 .unwrap();
             let original = mgr.get_or_create(id).await.unwrap();
-            assert_eq!(*original.state_rx.borrow(), expected);
+            assert_eq!(original.state_rx.borrow().phase, expected);
             mgr.evict_runtime(
                 id,
                 EvictionReason::ModelUpgrade {
@@ -19027,7 +19240,7 @@ mod scope_liveness_tests {
             .await;
             let recreated = mgr.get_or_create(id).await.unwrap();
             assert!(!Arc::ptr_eq(&original.identity, &recreated.identity));
-            assert_eq!(*recreated.state_rx.borrow(), expected);
+            assert_eq!(recreated.state_rx.borrow().phase, expected);
             assert_eq!(mgr.db().get_messages(id).await.unwrap().len(), 2);
             assert_eq!(llm.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
 
@@ -19057,7 +19270,7 @@ mod scope_liveness_tests {
                 let mut states = recreated.state_rx.clone();
                 phoenix_time::timer::timeout(std::time::Duration::from_secs(10), async {
                     loop {
-                        if *states.borrow_and_update() == ConvState::Idle {
+                        if states.borrow_and_update().phase == ConvState::Idle {
                             break;
                         }
                         states

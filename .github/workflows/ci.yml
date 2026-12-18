@@ -430,6 +430,7 @@ jobs:
           test -x "$chromium_path"
           "$chromium_path" --version
           printf 'PHOENIX_CHROME_EXECUTABLE=%s\n' "$chromium_path" >> "$GITHUB_ENV"
+          printf 'PHOENIX_CHECK_RENDERED_STOP=1\n' >> "$GITHUB_ENV"
       - name: Download test archive
         timeout-minutes: 5
         uses: actions/download-artifact@v7

@@ -1551,8 +1551,21 @@ export function conversationReducer(
           pendingCount: p.pendingEvents.length,
         });
       }
+      // Init's owner phase/Stop pair is sampled after the pending frontier.
+      // Fold the older phase events for their cleanup effects, then retain the
+      // sampled pair rather than exposing a replayed occurrence as current.
+      const initPhase = next;
       for (const entry of p.pendingEvents) {
         next = applyPendingEvent(next, entry);
+      }
+      if (initPhase.phase.stopOccurrence !== undefined) {
+        next = {
+          ...next,
+          phase: initPhase.phase,
+          phaseLastAppliedEventSeq: initPhase.phaseLastAppliedEventSeq,
+          phaseStateUpdatedAt: initPhase.phaseStateUpdatedAt,
+          toolExecutingStartedAt: initPhase.toolExecutingStartedAt,
+        };
       }
 
       // Phase 3 — safety belt. Cover the cases where pendingEvents was
@@ -1710,7 +1723,9 @@ export function conversationReducer(
         conversationId: action.conversationId,
         conversation,
         messages,
-        phase: atom.phaseLastAppliedEventSeq > action.snapshotStartedAtEventSeq ? atom.phase : action.phase,
+        phase: atom.phase.stopOccurrence !== undefined || atom.phaseLastAppliedEventSeq > action.snapshotStartedAtEventSeq
+          ? atom.phase
+          : action.phase,
         phaseLastAppliedEventSeq: atom.phaseLastAppliedEventSeq,
         pendingMessagePatches: Object.fromEntries(
           Object.entries(atom.pendingMessagePatches).filter(

@@ -599,6 +599,14 @@ enum TerminalFactDurability {
     Durable { state_updated_at: DateTime<Utc> },
 }
 
+enum DirectTurnCancellation {
+    Unknown,
+    Proven {
+        turn: crate::runtime::traits::ActiveDirectTurn,
+        source: phoenix_workflow::CancellationSource,
+    },
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LocalTerminalAuthority {
     Classified,
@@ -3179,7 +3187,7 @@ where
     pending_direct_turn_terminal: Option<Box<crate::runtime::traits::ActiveDirectTurnTerminal>>,
     direct_turn_terminal_fact: TerminalFactDurability,
     local_terminal_authority: LocalTerminalAuthority,
-    direct_turn_cancellation_initiated: bool,
+    direct_turn_cancellation_initiated: Option<DirectTurnCancellation>,
     direct_turn_materialization_aborted: bool,
     proposed_direct_turn_state: Option<ProposedDirectTurnState>,
     proposed_approval_state: Option<ConvState>,
@@ -3211,7 +3219,10 @@ where
     /// The paired `watch::Receiver` lives in `ConversationHandle` so HTTP
     /// handlers can read live runtime state without holding the `runtimes` lock.
     /// `None` in tests that do not exercise the live-state authority path.
+    #[cfg(test)]
     state_watcher: Option<watch::Sender<ConvState>>,
+    live_state_watcher: Option<watch::Sender<super::LiveConversationState>>,
+    resident_stop: Option<uuid::Uuid>,
     /// Trace span covering the active agent turn: opened lazily at the first
     /// LLM dispatch, closed when the conversation next settles out of the
     /// "working" presentation mode (`settle_turn_span`). The spawned
@@ -3254,6 +3265,43 @@ fn overload_startup_action(
             attempt: retry.attempt,
         },
         ServerOverloadPhase::InFlight => OverloadStartupAction::Dispatch,
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum ResidentExecution<'a> {
+    Ordinary,
+    Continuation(&'a str),
+}
+
+fn resident_execution(state: &ConvState) -> Option<ResidentExecution<'_>> {
+    if let Some(operation) = continuation_execution_operation(state) {
+        Some(ResidentExecution::Continuation(operation))
+    } else if state.allows_user_cancel() {
+        Some(ResidentExecution::Ordinary)
+    } else {
+        None
+    }
+}
+
+fn continuation_execution_operation(state: &ConvState) -> Option<&str> {
+    use phoenix_core::domain::sm_state::{RecoveryResumeTarget, ServerOverloadTarget};
+    let retry = match state {
+        ConvState::AwaitingContinuation { request }
+        | ConvState::AwaitingRecovery {
+            resume: RecoveryResumeTarget::ContinuationSummary { request },
+            ..
+        } => return Some(&request.operation_id),
+        ConvState::ServerOverloadRetrying { retry }
+        | ConvState::AwaitingRecovery {
+            resume: RecoveryResumeTarget::ServerOverloadRetry { retry },
+            ..
+        } => retry,
+        _ => return None,
+    };
+    match &retry.target {
+        ServerOverloadTarget::Continuation { operation_id, .. } => Some(operation_id),
+        ServerOverloadTarget::Ordinary => None,
     }
 }
 
@@ -3312,6 +3360,7 @@ where
         let clearable_names = Arc::new(tool_executor.clearable_tool_names());
         let fatal_local_authority_fence = crate::runtime::FatalLocalAuthorityFence::new();
 
+        let resident_stop = resident_execution(&state).map(|_| uuid::Uuid::new_v4());
         Self {
             context,
             state,
@@ -3404,7 +3453,7 @@ where
             pending_direct_turn_terminal: None,
             direct_turn_terminal_fact: TerminalFactDurability::ProcessOnly,
             local_terminal_authority: LocalTerminalAuthority::Classified,
-            direct_turn_cancellation_initiated: false,
+            direct_turn_cancellation_initiated: None,
             parent_tool_cycle_cap: parent_tool_cycle_cap_from_env(),
             credential_helper: None,
             sub_agent_credential_recovery_bound_secs: SUB_AGENT_CREDENTIAL_RECOVERY_BOUND_SECS,
@@ -3413,7 +3462,10 @@ where
             agent_config: phoenix_agents::AgentConfig::default(),
             spawn_catalog: None,
             spawn_parent_parallel_work_qualified: None,
+            #[cfg(test)]
             state_watcher: None,
+            live_state_watcher: None,
+            resident_stop,
         }
     }
 
@@ -3442,8 +3494,17 @@ where
     /// Attach a watch sender so the runtime publishes its current `ConvState`
     /// on every transition. The paired receiver lives in `ConversationHandle`
     /// and lets HTTP handlers read live state without consulting the DB.
+    #[cfg(test)]
     pub fn with_state_watcher(mut self, tx: watch::Sender<ConvState>) -> Self {
         self.state_watcher = Some(tx);
+        self
+    }
+
+    pub(crate) fn with_live_state_watcher(
+        mut self,
+        tx: watch::Sender<super::LiveConversationState>,
+    ) -> Self {
+        self.live_state_watcher = Some(tx);
         self
     }
 
@@ -3481,20 +3542,97 @@ where
         state_updated_at: DateTime<Utc>,
         publish: bool,
     ) -> Result<(), String> {
+        let next_execution = resident_execution(&state);
+        let stop = if next_execution == resident_execution(&self.state) {
+            self.resident_stop
+        } else {
+            None
+        };
+        let stop = next_execution.map(|_| stop.unwrap_or_else(uuid::Uuid::new_v4));
+        self.install_live_state_with_stop(state, state_updated_at, stop, publish)
+    }
+
+    fn install_live_state_with_stop(
+        &mut self,
+        state: ConvState,
+        state_updated_at: DateTime<Utc>,
+        resident_stop: Option<uuid::Uuid>,
+        publish: bool,
+    ) -> Result<(), String> {
         let _owner = self.live_state_owner()?;
         self.state = state;
         self.state_updated_at = state_updated_at;
+        self.resident_stop = resident_stop;
         if publish {
-            if let Some(tx) = &self.state_watcher {
-                let _ = tx.send(self.state.clone());
-            }
+            self.publish_live_state_admitted();
         }
         Ok(())
     }
 
+    fn reconcile_live_state(
+        &mut self,
+        state: ConvState,
+        state_updated_at: DateTime<Utc>,
+    ) -> Result<(), String> {
+        use super::traits::RuntimeStopOccurrence;
+        let published_stop = self.live_state_watcher.as_ref().and_then(|watcher| {
+            let live = watcher.borrow();
+            if live.phase == state && live.updated_at == state_updated_at {
+                if let Some(RuntimeStopOccurrence::Resident(stop)) = &live.stop {
+                    return Some(*stop);
+                }
+            }
+            None
+        });
+        let stop = resident_execution(&state).map(|_| {
+            published_stop
+                .or_else(|| {
+                    (self.state == state && self.state_updated_at == state_updated_at)
+                        .then_some(self.resident_stop)
+                        .flatten()
+                })
+                .unwrap_or_else(uuid::Uuid::new_v4)
+        });
+        self.install_live_state_with_stop(state, state_updated_at, stop, true)
+    }
+
+    fn runtime_stop_occurrence(&self) -> Option<super::traits::RuntimeStopOccurrence> {
+        use super::traits::RuntimeStopOccurrence;
+        if !self.state.allows_user_cancel() {
+            return None;
+        }
+        if let Some(turn) = self.active_direct_turn.as_deref() {
+            return Some(RuntimeStopOccurrence::Direct(turn.clone()));
+        }
+        self.resident_stop.map(RuntimeStopOccurrence::Resident)
+    }
+
+    pub(super) fn live_conversation_state(&self) -> super::LiveConversationState {
+        super::LiveConversationState {
+            phase: self.state.clone(),
+            updated_at: self.state_updated_at,
+            stop: self.runtime_stop_occurrence(),
+        }
+    }
+
+    fn direct_state_event(&self, sequence_id: i64) -> SseEvent {
+        let live = self.live_conversation_state();
+        SseEvent::StateChange {
+            sequence_id,
+            presentation_mode: live.phase.presentation_mode().to_string(),
+            state: live.phase,
+            runtime_stop: live.stop,
+            state_updated_at: self.state_updated_at,
+        }
+    }
+
     fn publish_live_state_admitted(&self) {
+        if let Some(tx) = &self.live_state_watcher {
+            tx.send_replace(self.live_conversation_state());
+        }
+        #[cfg(test)]
         if let Some(tx) = &self.state_watcher {
-            let _ = tx.send(self.state.clone());
+            tx.send_replace(self.state.clone());
         }
     }
 
@@ -4055,6 +4193,15 @@ where
 
         let mut queued_acknowledged_request: Option<AcknowledgedRuntimeRequest> = None;
         let mut queued_event: Option<Event> = None;
+
+        if matches!(
+            self.runtime_stop_occurrence(),
+            Some(super::traits::RuntimeStopOccurrence::Resident(_))
+        ) {
+            let _ = self
+                .broadcast_tx
+                .send_seq(|seq| self.direct_state_event(seq));
+        }
 
         // Process events and outcomes in a loop - no recursion
         // Input sources:
@@ -4905,6 +5052,9 @@ where
         &mut self,
         event: Event,
     ) -> Result<AcknowledgedEventOutcome, String> {
+        if matches!(&event, Event::UserCancel { cause, .. } if self.stale_owner_stop(cause)) {
+            return Ok(AcknowledgedEventOutcome::StopOccurrenceRetired);
+        }
         if !matches!(&event, Event::SteeringQueueChanged) {
             self.process_event(event).await?;
             return Ok(
@@ -5022,6 +5172,9 @@ where
             }
         }
         self.creation_settlement_disposition = CreationSettlementDisposition::Continue;
+        if matches!(&event, Event::UserCancel { cause, .. } if self.stale_owner_stop(cause)) {
+            return Ok(());
+        }
         let owes_parent_direct_turn_terminal = !self.context.is_sub_agent
             && self.terminal_transition_retry.is_some()
             && self.active_direct_turn.is_some()
@@ -5078,9 +5231,9 @@ where
             && matches!(
                 &event,
                 Event::UserCancel {
-                    cause: crate::state_machine::event::CancelCause::UserRequested,
+                    cause,
                     ..
-                }
+                } if cause.behavior() == crate::state_machine::event::CancelCause::UserRequested
             )
         {
             let turn_id = self.active_direct_turn.as_ref().map(|turn| turn.turn_id.0);
@@ -5218,6 +5371,13 @@ where
             }
             // Pure state transition
             let terminal_event = current_event.clone();
+            let current_event = match current_event {
+                Event::UserCancel { reason, cause } => Event::UserCancel {
+                    reason,
+                    cause: cause.behavior(),
+                },
+                event => event,
+            };
             let authoritative_event =
                 matches!(current_event, Event::AuthoritativeUserMessage { .. });
             let result = match transition(&self.state, &self.context, current_event) {
@@ -5262,9 +5422,9 @@ where
             if matches!(
                 terminal_event,
                 Event::UserCancel {
-                    cause: phoenix_core::domain::sm_event::CancelCause::UserRequested,
+                    cause,
                     reason: _,
-                }
+                } if cause.behavior() == phoenix_core::domain::sm_event::CancelCause::UserRequested
             ) && self.active_direct_turn.is_none()
                 && !matches!(self.state, ConvState::Idle)
                 && matches!(
@@ -5644,6 +5804,7 @@ where
         // threads this same value into the DB write, so the persisted row and
         // the SSE value match exactly.
         let old_state_updated_at = self.state_updated_at;
+        let old_resident_stop = self.resident_stop;
         let old_deadline = self.deadline;
         let is_direct_turn_adoption = result
             .effects
@@ -5856,9 +6017,10 @@ where
             match Box::pin(self.prepare_steering_drain(&old_state, is_error_dismissal)).await {
                 Ok(drain) => drain,
                 Err(error) => {
-                    self.install_live_state(
+                    self.install_live_state_with_stop(
                         old_state,
                         old_state_updated_at,
+                        old_resident_stop,
                         !authority.requires_committed_state(),
                     )?;
                     self.deadline = old_deadline;
@@ -5886,7 +6048,13 @@ where
                 drain_event,
                 projection_guard,
                 clears_pending_trusted_after_commit,
-                (&old_state, old_state_updated_at, old_deadline, authority),
+                (
+                    &old_state,
+                    old_state_updated_at,
+                    old_resident_stop,
+                    old_deadline,
+                    authority,
+                ),
                 &mut generated_events,
             ))
             .await?;
@@ -6110,11 +6278,9 @@ where
                                             let _ = self
                                                 .broadcast_tx
                                                 .admitted_publication(admitted)
-                                                .state_change(
-                                                    self.state.clone(),
-                                                    self.state.presentation_mode().to_string(),
-                                                    self.state_updated_at,
-                                                );
+                                                .event(|sequence_id| {
+                                                    self.direct_state_event(sequence_id)
+                                                });
                                         }
                                         result
                                     }
@@ -6148,11 +6314,7 @@ where
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
-                                        .state_change(
-                                            self.state.clone(),
-                                            self.state.presentation_mode().to_string(),
-                                            self.state_updated_at,
-                                        );
+                                        .event(|sequence_id| self.direct_state_event(sequence_id));
                                 }
                                 result
                             }
@@ -6173,11 +6335,7 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .state_change(
-                                    self.state.clone(),
-                                    self.state.presentation_mode().to_string(),
-                                    self.state_updated_at,
-                                );
+                                .event(|sequence_id| self.direct_state_event(sequence_id));
                             Ok(None)
                         }
                         ClassifiedEffect::Control(ControlEffect::NotifyAgentDone) => {
@@ -6231,7 +6389,12 @@ where
                             && self.recovery_disposition
                                 == RuntimeRecoveryDisposition::RecreateFromDatabase =>
                     {
-                        self.install_live_state(old_state, old_state_updated_at, false)?;
+                        self.install_live_state_with_stop(
+                            old_state,
+                            old_state_updated_at,
+                            old_resident_stop,
+                            false,
+                        )?;
                         return Err(error);
                     }
                     Err(error)
@@ -6247,15 +6410,17 @@ where
                         if terminal_direct_turn_transition {
                             self.state = old_state.clone();
                             self.state_updated_at = old_state_updated_at;
+                            self.resident_stop = old_resident_stop;
                             if authority.requires_committed_state() {
                                 self.deadline = old_deadline;
                             } else {
                                 self.manage_deadline(&failed_state);
                             }
                         } else {
-                            self.install_live_state(
+                            self.install_live_state_with_stop(
                                 old_state.clone(),
                                 old_state_updated_at,
+                                old_resident_stop,
                                 !authority.requires_committed_state(),
                             )?;
                             if authority.requires_committed_state() {
@@ -6335,7 +6500,12 @@ where
                     == CreationSettlementDisposition::StaleAuthority
                 {
                     let failed_state = self.state.clone();
-                    self.install_live_state(old_state.clone(), old_state_updated_at, false)?;
+                    self.install_live_state_with_stop(
+                        old_state.clone(),
+                        old_state_updated_at,
+                        old_resident_stop,
+                        false,
+                    )?;
                     self.manage_deadline(&failed_state);
                     return Ok(generated_events);
                 }
@@ -6349,7 +6519,12 @@ where
         }
 
         if self.direct_turn_materialization_aborted {
-            self.install_live_state(old_state, old_state_updated_at, true)?;
+            self.install_live_state_with_stop(
+                old_state,
+                old_state_updated_at,
+                old_resident_stop,
+                true,
+            )?;
             if let Some((drain_event, projection_guard)) =
                 Box::pin(self.prepare_steering_drain(&self.state.clone(), false)).await?
             {
@@ -6409,12 +6584,14 @@ where
         rollback_state: (
             &ConvState,
             DateTime<Utc>,
+            Option<uuid::Uuid>,
             Option<phoenix_time::timer::Instant>,
             TransitionAuthority,
         ),
         generated_events: &mut Vec<Event>,
     ) -> Result<(), String> {
-        let (old_state, old_state_updated_at, old_deadline, authority) = rollback_state;
+        let (old_state, old_state_updated_at, old_resident_stop, old_deadline, authority) =
+            rollback_state;
         let mut deferred_request_llm: Option<Effect> = None;
         let drained_entries = match &drain_event {
             Event::SteerDrainedUserMessages { entries } => entries.clone(),
@@ -6489,9 +6666,10 @@ where
                 }
                 Err(error) => {
                     let failed_state = self.state.clone();
-                    self.install_live_state(
+                    self.install_live_state_with_stop(
                         old_state.clone(),
                         old_state_updated_at,
+                        old_resident_stop,
                         !authority.requires_committed_state(),
                     )?;
                     if authority.requires_committed_state() {
@@ -6787,11 +6965,7 @@ where
             let _ = self
                 .broadcast_tx
                 .admitted_publication(admitted)
-                .state_change(
-                    self.state.clone(),
-                    self.state.presentation_mode().to_string(),
-                    self.state_updated_at,
-                );
+                .event(|sequence_id| self.direct_state_event(sequence_id));
         }
         Ok(None)
     }
@@ -6899,7 +7073,7 @@ where
             self.active_direct_turn = None;
             self.pending_direct_turn_terminal = None;
             self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
-            self.direct_turn_cancellation_initiated = false;
+            self.direct_turn_cancellation_initiated = None;
             self.settle_turn_span();
         }
         let _ = self
@@ -7140,7 +7314,7 @@ where
                 self.pending_direct_turn_terminal = None;
                 self.pending_provider_replay_update = None;
                 self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
-                self.direct_turn_cancellation_initiated = false;
+                self.direct_turn_cancellation_initiated = None;
                 Ok(())
             }
             Err(error) => {
@@ -7209,16 +7383,11 @@ where
         self.state_updated_at = snapshot.state_updated_at;
         self.active_direct_turn = None;
         self.pending_direct_turn_terminal = None;
-        self.direct_turn_cancellation_initiated = false;
+        self.direct_turn_cancellation_initiated = None;
         self.settle_turn_span();
         let _ = self
             .broadcast_tx
-            .send_seq(|sequence_id| SseEvent::StateChange {
-                sequence_id,
-                state: self.state.clone(),
-                state_updated_at: self.state_updated_at,
-                presentation_mode: self.state.presentation_mode().to_string(),
-            });
+            .send_seq(|sequence_id| self.direct_state_event(sequence_id));
         true
     }
 
@@ -7307,7 +7476,7 @@ where
             self.active_direct_turn = None;
             self.pending_direct_turn_terminal = None;
             self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
-            self.direct_turn_cancellation_initiated = false;
+            self.direct_turn_cancellation_initiated = None;
             return Ok(());
         }
 
@@ -7755,7 +7924,10 @@ where
                 crate::state_machine::event::CancelCause::Timeout => {
                     phoenix_db::SubAgentTerminalCause::TimedOut
                 }
-                crate::state_machine::event::CancelCause::UserRequested => {
+                crate::state_machine::event::CancelCause::UserRequested
+                | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+                | crate::state_machine::event::CancelCause::OwnerRuntimeStop { .. }
+                | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                     phoenix_db::SubAgentTerminalCause::Cancelled
                 }
             };
@@ -7836,7 +8008,7 @@ where
                     matches!(scope.cancellation_notice, CancellationNoticeReceipt::Ready)
                 });
         if drain_established
-            && (cause == crate::state_machine::event::CancelCause::UserRequested
+            && (cause.behavior() == crate::state_machine::event::CancelCause::UserRequested
                 || forced_notice_ready)
         {
             self.required_settlement_authority
@@ -7980,7 +8152,10 @@ where
         };
         let cause = match cause {
             crate::state_machine::event::CancelCause::Timeout => SubAgentTerminalCause::TimedOut,
-            crate::state_machine::event::CancelCause::UserRequested => {
+            crate::state_machine::event::CancelCause::UserRequested
+            | crate::state_machine::event::CancelCause::RuntimeToolCycleCap
+            | crate::state_machine::event::CancelCause::OwnerRuntimeStop { .. }
+            | crate::state_machine::event::CancelCause::OwnerStop { .. } => {
                 SubAgentTerminalCause::Cancelled
             }
         };
@@ -8101,7 +8276,7 @@ where
         let msg_id = uuid::Uuid::new_v4().to_string();
         let text = format!(
             "Tool-use iteration limit reached: attempted LLM call #{attempted} exceeds the cap \
-             of {cap} consecutive calls without a user message. Halted to prevent a runaway \
+             of {cap} consecutive calls without a user message. The limit blocks this call to prevent a runaway \
              agent loop. Send another message to continue — the counter resets on every user \
              turn. If this keeps happening, check recent tool results for a stuck call. \
              Override via the PHOENIX_PARENT_TOOL_CYCLE_CAP env var (0 disables)."
@@ -8142,7 +8317,7 @@ where
 
         Ok(Event::UserCancel {
             reason: Some(format!("parent_tool_cycle_cap_exceeded ({cap})")),
-            cause: crate::state_machine::event::CancelCause::UserRequested,
+            cause: crate::state_machine::event::CancelCause::RuntimeToolCycleCap,
         })
     }
 
@@ -8614,13 +8789,84 @@ where
         Ok(None)
     }
 
-    /// Execute an effect and optionally return a generated event
-    fn classify_active_direct_turn_terminal(&mut self, event: &Event, new_state: &ConvState) {
-        if self.active_direct_turn.is_none() {
-            return;
+    fn stale_owner_stop(&self, cause: &crate::state_machine::event::CancelCause) -> bool {
+        if let crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence } = *cause {
+            return self.runtime_stop_occurrence()
+                != Some(super::traits::RuntimeStopOccurrence::Resident(occurrence));
         }
-        if matches!(event, Event::UserCancel { .. }) {
-            self.direct_turn_cancellation_initiated = true;
+        let crate::state_machine::event::CancelCause::OwnerStop {
+            turn_id,
+            generation,
+            ..
+        } = *cause
+        else {
+            return false;
+        };
+        let stale = self
+            .active_direct_turn
+            .as_ref()
+            .is_none_or(|turn| turn.turn_id.0 != turn_id || turn.generation != generation);
+        if stale {
+            tracing::debug!(
+                turn_id,
+                generation,
+                "ignoring Stop for a retired direct-turn authority"
+            );
+        }
+        stale
+    }
+
+    fn classify_active_direct_turn_terminal(&mut self, event: &Event, new_state: &ConvState) {
+        use crate::state_machine::event::CancelCause;
+        use phoenix_workflow::CancellationSource;
+        let Some(turn) = self.active_direct_turn.as_ref() else {
+            return;
+        };
+        if let Event::UserCancel { cause, .. } = event {
+            if self.direct_turn_cancellation_initiated.is_none() {
+                let entered_cancellation = !matches!(
+                    self.state,
+                    ConvState::Idle
+                        | ConvState::CancellingTool { .. }
+                        | ConvState::CancellingSubAgents { .. }
+                ) && matches!(
+                    new_state,
+                    ConvState::Idle
+                        | ConvState::CancellingTool { .. }
+                        | ConvState::CancellingSubAgents { .. }
+                );
+                let source = match *cause {
+                    CancelCause::OwnerStop {
+                        turn_id,
+                        generation,
+                        authenticated,
+                    } if entered_cancellation
+                        && turn.turn_id.0 == turn_id
+                        && turn.generation == generation =>
+                    {
+                        Some(if authenticated {
+                            CancellationSource::OwnerAuthenticatedStop
+                        } else {
+                            CancellationSource::OwnerChannelStop
+                        })
+                    }
+                    CancelCause::RuntimeToolCycleCap if entered_cancellation => {
+                        Some(CancellationSource::RuntimeToolCycleCap)
+                    }
+                    CancelCause::UserRequested
+                    | CancelCause::Timeout
+                    | CancelCause::OwnerRuntimeStop { .. }
+                    | CancelCause::OwnerStop { .. }
+                    | CancelCause::RuntimeToolCycleCap => None,
+                };
+                self.direct_turn_cancellation_initiated = Some(match source {
+                    Some(source) => DirectTurnCancellation::Proven {
+                        turn: (**turn).clone(),
+                        source,
+                    },
+                    None => DirectTurnCancellation::Unknown,
+                });
+            }
         }
         self.classify_active_direct_turn_state_terminal(new_state);
     }
@@ -8630,20 +8876,20 @@ where
     }
 
     fn classify_active_direct_turn_state_terminal(&mut self, new_state: &ConvState) {
-        if self.active_direct_turn.is_none() {
+        use crate::runtime::traits::ActiveDirectTurnTerminal;
+        let Some(active) = self.active_direct_turn.as_deref() else {
             return;
-        }
+        };
         self.direct_turn_terminal_fact = TerminalFactDurability::ProcessOnly;
         if matches!(new_state, ConvState::Idle) {
-            if self.direct_turn_cancellation_initiated {
-                self.pending_direct_turn_terminal = Some(Box::new(
-                    crate::runtime::traits::ActiveDirectTurnTerminal::Cancelled,
-                ));
-            } else {
-                self.pending_direct_turn_terminal = Some(Box::new(
-                    crate::runtime::traits::ActiveDirectTurnTerminal::Completed,
-                ));
-            }
+            let terminal = match &self.direct_turn_cancellation_initiated {
+                Some(DirectTurnCancellation::Proven { turn, source }) if turn == active => {
+                    ActiveDirectTurnTerminal::CancelledWithSource { source: *source }
+                }
+                Some(_) => ActiveDirectTurnTerminal::Cancelled,
+                None => ActiveDirectTurnTerminal::Completed,
+            };
+            self.pending_direct_turn_terminal = Some(Box::new(terminal));
             return;
         }
         if let ConvState::Error { message, .. } = new_state {
@@ -8914,6 +9160,8 @@ where
                         self.state = proposed.state;
                         self.state_updated_at = proposed.updated_at;
                         self.active_direct_turn = Some(Box::new(active));
+                        self.resident_stop = None;
+                        self.direct_turn_cancellation_initiated = None;
                         self.reset_turn_guidance();
                         self.publish_live_state_admitted();
                         let mut materialization_owner = materialization_owner;
@@ -9071,7 +9319,7 @@ where
                         | crate::db::ContinuationCommitOutcome::Duplicate => {
                             self.active_direct_turn = None;
                             self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = false;
+                            self.direct_turn_cancellation_initiated = None;
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
@@ -9131,8 +9379,10 @@ where
                                     .storage
                                     .get_state_snapshot(&self.context.conversation_id)
                                     .await?;
-                                self.state = persisted.state;
-                                self.state_updated_at = persisted.state_updated_at;
+                                self.reconcile_live_state(
+                                    persisted.state,
+                                    persisted.state_updated_at,
+                                )?;
                                 if matches!(
                                     &self.state,
                                     ConvState::RecoverableContinuationFailure { failure }
@@ -9140,7 +9390,7 @@ where
                                 ) {
                                     self.active_direct_turn = None;
                                     self.pending_direct_turn_terminal = None;
-                                    self.direct_turn_cancellation_initiated = false;
+                                    self.direct_turn_cancellation_initiated = None;
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
@@ -9148,11 +9398,7 @@ where
                                     let _ = self
                                         .broadcast_tx
                                         .admitted_publication(admitted)
-                                        .state_change(
-                                            self.state.clone(),
-                                            self.state.presentation_mode().to_string(),
-                                            self.state_updated_at,
-                                        );
+                                        .event(|sequence_id| self.direct_state_event(sequence_id));
                                 }
                                 if matches!(
                                     &self.state,
@@ -9187,8 +9433,7 @@ where
                                 .storage
                                 .get_state_snapshot(&self.context.conversation_id)
                                 .await?;
-                            self.state = persisted.state;
-                            self.state_updated_at = persisted.state_updated_at;
+                            self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
                             if matches!(
                                 &self.state,
                                 ConvState::AwaitingContinuation { request: persisted_request }
@@ -9202,11 +9447,7 @@ where
                                 let _ = self
                                     .broadcast_tx
                                     .admitted_publication(admitted)
-                                    .state_change(
-                                        self.state.clone(),
-                                        self.state.presentation_mode().to_string(),
-                                        self.state_updated_at,
-                                    );
+                                    .event(|sequence_id| self.direct_state_event(sequence_id));
                                 return Ok(None);
                             }
                         }
@@ -9215,7 +9456,7 @@ where
                         {
                             self.active_direct_turn = None;
                             self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = false;
+                            self.direct_turn_cancellation_initiated = None;
                         }
                         self.continuation_effect_disposition =
                             ContinuationEffectDisposition::AbortRemaining;
@@ -9227,11 +9468,7 @@ where
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .state_change(
-                                self.state.clone(),
-                                self.state.presentation_mode().to_string(),
-                                self.state_updated_at,
-                            );
+                            .event(|sequence_id| self.direct_state_event(sequence_id));
                         return Ok(None);
                     }
                 };
@@ -9249,8 +9486,7 @@ where
                             .storage
                             .get_state_snapshot(&self.context.conversation_id)
                             .await?;
-                        self.state = persisted.state;
-                        self.state_updated_at = persisted.state_updated_at;
+                        self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
                         if outcome == crate::db::ContinuationCommitOutcome::Stale {
                             self.continuation_effect_disposition =
                                 ContinuationEffectDisposition::AbortRemaining;
@@ -9258,11 +9494,8 @@ where
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .reserved_event(sequence_id, |sequence_id| SseEvent::StateChange {
-                                sequence_id,
-                                state: self.state.clone(),
-                                presentation_mode: self.state.presentation_mode().to_string(),
-                                state_updated_at: self.state_updated_at,
+                            .reserved_event(sequence_id, |sequence_id| {
+                                self.direct_state_event(sequence_id)
                             });
                         drop(reserved_range);
                     }
@@ -9504,7 +9737,7 @@ where
                                 }
                                 self.active_direct_turn = None;
                                 self.pending_direct_turn_terminal = None;
-                                self.direct_turn_cancellation_initiated = false;
+                                self.direct_turn_cancellation_initiated = None;
                                 self.settle_turn_span();
                             } else {
                                 self.storage
@@ -9518,11 +9751,8 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .reserved_event(seq, |sequence_id| SseEvent::StateChange {
-                                    sequence_id,
-                                    state: self.state.clone(),
-                                    presentation_mode: self.state.presentation_mode().to_string(),
-                                    state_updated_at: self.state_updated_at,
+                                .reserved_event(seq, |sequence_id| {
+                                    self.direct_state_event(sequence_id)
                                 });
                             drop(reserved_range);
                             return Ok(None);
@@ -9539,14 +9769,10 @@ where
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .state_change(
-                                self.state.clone(),
-                                self.state.presentation_mode().to_string(),
-                                self.state_updated_at,
-                            );
+                            .event(|sequence_id| self.direct_state_event(sequence_id));
                         self.active_direct_turn = None;
                         self.pending_direct_turn_terminal = None;
-                        self.direct_turn_cancellation_initiated = false;
+                        self.direct_turn_cancellation_initiated = None;
                         if used_direct_turn_settlement {
                             self.settle_turn_span();
                         }
@@ -9560,14 +9786,13 @@ where
                         {
                             self.active_direct_turn = None;
                             self.pending_direct_turn_terminal = None;
-                            self.direct_turn_cancellation_initiated = false;
+                            self.direct_turn_cancellation_initiated = None;
                         }
                         let persisted = self
                             .storage
                             .get_state_snapshot(&self.context.conversation_id)
                             .await?;
-                        self.state = persisted.state;
-                        self.state_updated_at = persisted.state_updated_at;
+                        self.reconcile_live_state(persisted.state, persisted.state_updated_at)?;
                         if continuation_outcome == crate::db::ContinuationCommitOutcome::Duplicate {
                             if used_direct_turn_settlement {
                                 self.settle_turn_span();
@@ -9581,21 +9806,14 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .state_change(
-                                    self.state.clone(),
-                                    self.state.presentation_mode().to_string(),
-                                    self.state_updated_at,
-                                );
+                                .event(|sequence_id| self.direct_state_event(sequence_id));
                             return Ok(None);
                         }
                         let _ = self
                             .broadcast_tx
                             .admitted_publication(admitted)
-                            .reserved_event(seq, |sequence_id| SseEvent::StateChange {
-                                sequence_id,
-                                state: self.state.clone(),
-                                presentation_mode: self.state.presentation_mode().to_string(),
-                                state_updated_at: self.state_updated_at,
+                            .reserved_event(seq, |sequence_id| {
+                                self.direct_state_event(sequence_id)
                             });
                         drop(reserved_range);
                     }
@@ -10110,10 +10328,7 @@ where
                 Ok(None)
             }
             ControlEffect::NotifyStateChange => {
-                let state = self.state.clone();
-                let state_name = state.variant_name();
-                let presentation_mode = state.presentation_mode().to_string();
-                let state_updated_at = self.state_updated_at;
+                let state_name = self.state.variant_name();
                 let receiver_count_before = self.broadcast_tx.receiver_count();
                 let conv_id = self.context.conversation_id.clone();
                 let send_result = self.broadcast_tx.send_seq(|seq| {
@@ -10124,12 +10339,7 @@ where
                         receiver_count = receiver_count_before,
                         "broadcasting conversation state_change"
                     );
-                    SseEvent::StateChange {
-                        sequence_id: seq,
-                        state,
-                        presentation_mode,
-                        state_updated_at,
-                    }
+                    self.direct_state_event(seq)
                 });
                 if let Ok(receiver_count) = send_result {
                     tracing::debug!(
@@ -10152,6 +10362,7 @@ where
                 let _ = self.broadcast_tx.send_seq(|seq| SseEvent::StateChange {
                     sequence_id: seq,
                     state: ConvState::ContextExhausted { summary },
+                    runtime_stop: None,
                     presentation_mode: "needs_action".to_string(),
                     state_updated_at: self.state_updated_at,
                 });
@@ -10208,6 +10419,12 @@ where
                 return Err(error);
             }
         };
+        if matches!(post_commit, SteeringDrainPostCommit::StartLlmAndNotifyState) {
+            if self.active_direct_turn.is_none() {
+                self.resident_stop = Some(uuid::Uuid::new_v4());
+            }
+            self.publish_live_state_admitted();
+        }
         if statuses.len() != committed_messages.len() {
             tracing::error!(
                 conversation_id = %self.context.conversation_id,
@@ -10244,12 +10461,9 @@ where
                     let _ = self
                         .broadcast_tx
                         .admitted_publication(admitted)
-                        .reserved_state_change(
-                            message.sequence_id,
-                            self.state.clone(),
-                            self.state.presentation_mode().to_string(),
-                            self.state_updated_at,
-                        );
+                        .reserved_event(message.sequence_id, |sequence_id| {
+                            self.direct_state_event(sequence_id)
+                        });
                 }
             }
         }
@@ -10271,12 +10485,7 @@ where
                 let _ = self
                     .broadcast_tx
                     .admitted_publication(admitted)
-                    .state_change(
-                        self.state.clone(),
-                        self.state.presentation_mode().to_string(),
-                        self.state_updated_at,
-                    );
-                self.publish_live_state_admitted();
+                    .event(|sequence_id| self.direct_state_event(sequence_id));
                 tracing::debug!(
                     conversation_id = %self.context.conversation_id,
                     "Dispatching LLM request after steering drain"
@@ -10347,6 +10556,7 @@ where
                 "Suppressing stale restart baton after durable ownership changed"
             );
             self.active_direct_turn = None;
+            self.direct_turn_cancellation_initiated = None;
             let committed = self
                 .storage
                 .get_state_snapshot(&self.context.conversation_id)
@@ -10385,15 +10595,14 @@ where
                 .await?;
             self.state = state.clone();
             self.state_updated_at = state_updated_at;
-            if let Some(tx) = &self.state_watcher {
-                tx.send_replace(state.clone());
-            }
+            self.publish_live_state_admitted();
             let _ = self
                 .broadcast_tx
                 .send_seq(|sequence_id| SseEvent::StateChange {
                     sequence_id,
                     state,
                     presentation_mode: "normal".to_string(),
+                    runtime_stop: None,
                     state_updated_at,
                 });
             return Ok(());
@@ -10769,12 +10978,9 @@ where
                             let _ = self
                                 .broadcast_tx
                                 .admitted_publication(admitted)
-                                .reserved_state_change(
-                                    sequence_id,
-                                    self.state.clone(),
-                                    self.state.presentation_mode().to_string(),
-                                    self.state_updated_at,
-                                );
+                                .reserved_event(sequence_id, |sequence_id| {
+                                    self.direct_state_event(sequence_id)
+                                });
                         }
                     }
                     self.tracking_observation_pending = false;
@@ -24493,6 +24699,49 @@ mod steer_drain_detector_tests {
         }
     }
 
+    #[tokio::test]
+    async fn cycle_cap_settles_the_exact_direct_turn_as_runtime_interruption() {
+        use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal};
+
+        let (mut runtime, storage) = build_runtime_with_state_and_queue(
+            "tool-followup-cap-settlement",
+            ordinary_completion_state(),
+            vec![],
+        );
+        let turn = ActiveDirectTurn {
+            turn_id: phoenix_workflow::TurnAuthorityId(401),
+            generation: 7,
+        };
+        storage.set_active_direct_turn(Some(turn.clone()));
+        runtime.active_direct_turn = Some(Box::new(turn.clone()));
+        runtime.parent_tool_cycle_cap = 1;
+        runtime.parent_tool_cycle_count = 1;
+        runtime
+            .process_outcome(EffectOutcome::Tool(ToolExecOutcome::Completed(
+                ToolResult::success("tool-1".into(), "done".into()),
+            )))
+            .await
+            .unwrap();
+        runtime
+            .settle_prepared_completions_for_test()
+            .await
+            .unwrap();
+
+        let settlements = storage.recorded_settle_active_direct_turn_calls();
+        let [settlement] = settlements.as_slice() else {
+            panic!("expected exactly one settlement after the real cycle-cap guard");
+        };
+        assert_eq!(settlement.turn, turn);
+        assert_eq!(
+            settlement.terminal,
+            ActiveDirectTurnTerminal::CancelledWithSource {
+                source: phoenix_workflow::CancellationSource::RuntimeToolCycleCap,
+            }
+        );
+        assert!(runtime.llm_client.recorded_requests().is_empty());
+        assert!(matches!(runtime.state, ConvState::Idle));
+    }
+
     #[tokio::test(start_paused = true)]
     async fn ordinary_tool_followup_transfers_fresh_direct_turn_terminal_retry() {
         let (mut runtime, storage) = build_runtime_with_state_and_queue(
@@ -24740,6 +24989,27 @@ mod steer_drain_detector_tests {
         ));
     }
 
+    fn assert_resident_startup_state(
+        event: SseEvent,
+        initial: &ConvState,
+        expected_stop: Option<&crate::runtime::traits::RuntimeStopOccurrence>,
+    ) {
+        let SseEvent::StateChange {
+            state,
+            runtime_stop,
+            ..
+        } = event
+        else {
+            panic!("expected resident startup state, got {event:?}");
+        };
+        assert!(matches!(
+            runtime_stop,
+            Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(_))
+        ));
+        assert_eq!(runtime_stop.as_ref(), expected_stop);
+        assert_eq!(&state, initial);
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn ordinary_tool_completion_failure_selects_fatal_caller_disposition() {
@@ -24804,6 +25074,7 @@ mod steer_drain_detector_tests {
             let (watch_tx, watch_rx) = watch::channel(initial.clone());
             runtime = runtime.with_state_watcher(watch_tx);
             let mut broadcasts = runtime.broadcast_tx.subscribe();
+            let startup_stop = runtime.runtime_stop_occurrence();
             let llm = Arc::clone(&runtime.llm_client);
             runtime
                 .tool_outcome_tx
@@ -24829,6 +25100,11 @@ mod steer_drain_detector_tests {
             assert!(fence.is_closed(), "{failure}");
             assert_eq!(*watch_rx.borrow(), initial, "{failure}");
             assert!(llm.recorded_requests().is_empty(), "{failure}");
+            assert_resident_startup_state(
+                broadcasts.try_recv().unwrap(),
+                &initial,
+                startup_stop.as_ref(),
+            );
             while let Ok(event) = broadcasts.try_recv() {
                 assert!(
                     !matches!(event, SseEvent::StateChange { .. }),
@@ -24896,6 +25172,7 @@ mod steer_drain_detector_tests {
         runtime = runtime.with_state_watcher(watch_tx);
         let mut broadcasts = runtime.broadcast_tx.subscribe();
         let (event_tx, event_rx) = mpsc::channel(1);
+        let startup_stop = runtime.runtime_stop_occurrence();
         runtime.event_rx = event_rx;
         event_tx.send(event).await.unwrap();
 
@@ -24907,6 +25184,11 @@ mod steer_drain_detector_tests {
         assert_eq!(*watch_rx.borrow(), initial);
         assert!(llm.recorded_requests().is_empty());
         assert!(storage.recorded_messages().is_empty());
+        assert_resident_startup_state(
+            broadcasts.try_recv().unwrap(),
+            &initial,
+            startup_stop.as_ref(),
+        );
         assert!(broadcasts.try_recv().is_err());
     }
 
@@ -27273,7 +27555,7 @@ mod steer_drain_detector_tests {
                 SseBroadcaster::new(128, 1),
             );
             runtime.active_direct_turn = Some(Box::new(turn));
-            runtime.direct_turn_cancellation_initiated = true;
+            runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
             runtime.state_updated_at = original_at;
             let trigger = if reject_acceptance {
                 "CREATE TRIGGER reject_terminal_step BEFORE UPDATE OF parent_accepted_at_unix_micros ON sub_agent_runs BEGIN SELECT RAISE(ABORT, 'known acceptance rollback'); END"
@@ -27369,7 +27651,7 @@ mod steer_drain_detector_tests {
         };
         storage.set_active_direct_turn(Some(turn.clone()));
         runtime.active_direct_turn = Some(Box::new(turn));
-        runtime.direct_turn_cancellation_initiated = true;
+        runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
         runtime.state_updated_at = chrono::DateTime::from_timestamp(1, 0).unwrap();
         storage.set_settle_active_direct_turn_failures(1);
         runtime
@@ -27426,7 +27708,7 @@ mod steer_drain_detector_tests {
                 };
                 storage.set_active_direct_turn(Some(turn.clone()));
                 runtime.active_direct_turn = Some(Box::new(turn));
-                runtime.direct_turn_cancellation_initiated = true;
+                runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
                 let (watch_tx, watch_rx) = watch::channel(runtime.state.clone());
                 runtime = runtime.with_state_watcher(watch_tx);
                 if queued {
@@ -27531,7 +27813,7 @@ mod steer_drain_detector_tests {
                 };
                 storage.set_active_direct_turn(Some(turn.clone()));
                 runtime.active_direct_turn = Some(Box::new(turn));
-                runtime.direct_turn_cancellation_initiated = true;
+                runtime.direct_turn_cancellation_initiated = Some(DirectTurnCancellation::Unknown);
                 if queued {
                     let entry = mk_entry("terminal-followup-steer", "queued next turn");
                     runtime.steering_queue = vec![entry.clone()];
@@ -27698,6 +27980,106 @@ mod steer_drain_detector_tests {
             task.await.unwrap(),
             RuntimeExitDisposition::CoordinatedShutdown
         );
+    }
+
+    #[tokio::test]
+    async fn cancellation_classification_requires_exact_authority_and_keeps_the_first_source() {
+        use crate::runtime::traits::{ActiveDirectTurn, ActiveDirectTurnTerminal};
+        use crate::state_machine::event::CancelCause;
+        use phoenix_workflow::{CancellationSource, TurnAuthorityId};
+
+        let requesting = ConvState::LlmRequesting { attempt: 1 };
+        let (mut runtime, _) =
+            build_runtime_with_state_and_queue("exact-stop", requesting.clone(), vec![]);
+        let turn_id = TurnAuthorityId(914);
+        let stop = |generation| Event::UserCancel {
+            reason: None,
+            cause: CancelCause::OwnerStop {
+                turn_id: turn_id.0,
+                generation,
+                authenticated: true,
+            },
+        };
+        let cap = Event::UserCancel {
+            reason: None,
+            cause: CancelCause::RuntimeToolCycleCap,
+        };
+        runtime.active_direct_turn = Some(Box::new(ActiveDirectTurn {
+            turn_id,
+            generation: 4,
+        }));
+        let Event::UserCancel { reason, cause } = stop(3) else {
+            unreachable!()
+        };
+        runtime.llm_task_handle = Some(tokio::spawn(std::future::pending()));
+        let (acknowledgement, receipt) = tokio::sync::oneshot::channel();
+        let (_retire, retirement) = tokio::sync::oneshot::channel();
+        runtime.retain_cancellation_input(
+            crate::runtime::cancellation_inbox::CancellationInput::Acknowledged {
+                cancellation: crate::runtime::cancellation_inbox::UserCancellation {
+                    reason,
+                    cause,
+                },
+                acknowledgement,
+                retirement,
+            },
+        );
+        assert!(!runtime.has_pending_cancellation());
+        assert_eq!(
+            receipt.await.unwrap().unwrap(),
+            AcknowledgedEventOutcome::StopOccurrenceRetired
+        );
+        assert_eq!(
+            runtime.process_acknowledged_event(stop(3)).await.unwrap(),
+            AcknowledgedEventOutcome::StopOccurrenceRetired
+        );
+        assert_eq!(runtime.state, requesting);
+        runtime
+            .llm_task_handle
+            .take()
+            .expect("successor LLM task was retained")
+            .abort();
+        assert!(runtime.pending_direct_turn_terminal.is_none());
+        assert!(runtime.direct_turn_cancellation_initiated.is_none());
+        runtime.classify_active_direct_turn_outcome_terminal(&ConvState::Idle);
+        assert_eq!(
+            runtime.pending_direct_turn_terminal.take().as_deref(),
+            Some(&ActiveDirectTurnTerminal::Completed)
+        );
+
+        for (event, expected) in [
+            (
+                stop(4),
+                ActiveDirectTurnTerminal::CancelledWithSource {
+                    source: CancellationSource::OwnerAuthenticatedStop,
+                },
+            ),
+            (
+                cap.clone(),
+                ActiveDirectTurnTerminal::CancelledWithSource {
+                    source: CancellationSource::RuntimeToolCycleCap,
+                },
+            ),
+        ] {
+            runtime.active_direct_turn = Some(Box::new(ActiveDirectTurn {
+                turn_id,
+                generation: 4,
+            }));
+            runtime.direct_turn_cancellation_initiated = None;
+            assert!(runtime.pending_direct_turn_terminal.is_none());
+            runtime.classify_active_direct_turn_terminal(&event, &ConvState::Idle);
+            assert_eq!(
+                runtime.pending_direct_turn_terminal.as_deref(),
+                Some(&expected)
+            );
+            runtime.state = ConvState::Idle;
+            runtime.classify_active_direct_turn_terminal(&cap, &ConvState::Idle);
+            assert_eq!(
+                runtime.pending_direct_turn_terminal.take().as_deref(),
+                Some(&expected)
+            );
+            runtime.state = requesting.clone();
+        }
     }
 
     #[allow(clippy::type_complexity)]
@@ -29732,6 +30114,8 @@ mod steer_drain_detector_tests {
         let (cancel_tx, mut cancel_rx) = mpsc::channel(1);
         rt = rt.with_spawn_channels(spawn_tx, cancel_tx);
         storage.set_fail_state_update(true);
+        let stop = rt.runtime_stop_occurrence();
+        assert!(stop.is_some());
 
         let result = rt
             .process_event(Event::UserCancel {
@@ -29744,6 +30128,7 @@ mod steer_drain_detector_tests {
             result.is_err(),
             "failed persistence must reject cancellation"
         );
+        assert_eq!(rt.runtime_stop_occurrence(), stop);
         assert_eq!(
             rt.state, awaiting,
             "live state rolls back to durable authority"
@@ -30952,6 +31337,38 @@ mod steer_drain_detector_tests {
     }
 
     #[tokio::test]
+    async fn matching_stop_cancels_an_ordinary_steering_launch() {
+        let conversation_id = "conv-steering-launch-exact-stop";
+        let (mut rt, storage) = build_runtime_with_state_and_queue(
+            conversation_id,
+            ConvState::Idle,
+            vec![mk_entry("fresh-turn", "fresh turn")],
+        );
+        rt = rt.with_steering_projection_gate(Arc::new(tokio::sync::Mutex::new(())));
+        rt.process_event(Event::SteeringQueueChanged).await.unwrap();
+        let Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(occurrence)) =
+            rt.runtime_stop_occurrence()
+        else {
+            panic!("steering launch did not publish a resident Stop");
+        };
+        assert_eq!(
+            rt.process_acknowledged_event(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence },
+            })
+            .await
+            .unwrap(),
+            AcknowledgedEventOutcome::Settled,
+        );
+        assert_eq!(
+            storage.get_current_state(conversation_id),
+            Some(ConvState::Idle)
+        );
+        assert!(rt.runtime_stop_occurrence().is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)] // Assert both occurrences across one steering drain.
     async fn turn_end_drain_dispatches_latest_literal_once_and_settles_idle() {
         let conversation_id = "conv-steering-literal-settlement";
         let literal = "/literal @missing.rs\n[[scenario:plain_text]] [[ttft:0]]\nπ unchanged";
@@ -30984,6 +31401,12 @@ mod steer_drain_detector_tests {
         .expect("first request starts");
 
         storage.set_steering_queue(conversation_id, vec![entry.clone()]);
+        let Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(first_stop)) =
+            rt.runtime_stop_occurrence()
+        else {
+            panic!("the first legacy request must be stoppable");
+        };
+
         rt.process_event(Event::SteeringQueueChanged)
             .await
             .expect("durable queue notification while first request is in flight");
@@ -31001,6 +31424,23 @@ mod steer_drain_detector_tests {
         assert_eq!(
             rt.parent_tool_cycle_count, 1,
             "drain resets the cycle budget"
+        );
+        let Some(crate::runtime::traits::RuntimeStopOccurrence::Resident(second_stop)) =
+            rt.runtime_stop_occurrence()
+        else {
+            panic!("the drained steering turn must be stoppable");
+        };
+        assert_ne!(first_stop, second_stop);
+        assert_eq!(
+            rt.process_acknowledged_event(Event::UserCancel {
+                reason: None,
+                cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop {
+                    occurrence: first_stop,
+                },
+            })
+            .await
+            .unwrap(),
+            AcknowledgedEventOutcome::StopOccurrenceRetired,
         );
         let materialized = storage.get_all_messages(conversation_id);
         let delivered: Vec<_> = materialized
@@ -34731,6 +35171,82 @@ mod retry_timer_epoch_tests {
             continuation_request_identity("conversation-a", "normal-operation"),
             "normal-operation"
         );
+    }
+
+    #[tokio::test]
+    async fn retired_continuation_stop_cannot_cancel_a_readmitted_operation() {
+        use crate::runtime::traits::RuntimeStopOccurrence;
+        use phoenix_core::domain::sm_state::{
+            ContinuationSummaryRequest, ServerOverloadPhase, ServerOverloadRetry,
+            ServerOverloadTarget,
+        };
+
+        let mut rt = runtime_requesting();
+        let now = phoenix_time::utc_now();
+        let operation_id = "same-continuation-operation".to_owned();
+        let request_phase = |attempt| ConvState::AwaitingContinuation {
+            request: ContinuationSummaryRequest {
+                operation_id: operation_id.clone(),
+                rejected_tool_calls: vec![],
+                attempt,
+            },
+        };
+        let retry_phase = |attempt, phase| ConvState::ServerOverloadRetrying {
+            retry: ServerOverloadRetry {
+                target: ServerOverloadTarget::Continuation {
+                    operation_id: operation_id.clone(),
+                    rejected_tool_calls: vec![],
+                },
+                phase,
+                attempt,
+                started_at: now,
+                deadline_at: now + chrono::Duration::seconds(120),
+                logical_request_id: operation_id.clone(),
+                model_id: "test-model".into(),
+            },
+        };
+        let occurrence = |rt: &TestRuntime| match rt.runtime_stop_occurrence() {
+            Some(RuntimeStopOccurrence::Resident(id)) => id,
+            other => panic!("expected an exact continuation Stop, got {other:?}"),
+        };
+        let stop = |occurrence| Event::UserCancel {
+            reason: None,
+            cause: crate::state_machine::event::CancelCause::OwnerRuntimeStop { occurrence },
+        };
+
+        rt.install_live_state(request_phase(1), now, false).unwrap();
+        rt.install_live_state(
+            retry_phase(2, ServerOverloadPhase::Waiting { retry_at: now }),
+            now,
+            false,
+        )
+        .unwrap();
+        let first = occurrence(&rt);
+        rt.install_live_state(retry_phase(2, ServerOverloadPhase::InFlight), now, false)
+            .unwrap();
+        assert_eq!(occurrence(&rt), first);
+
+        // Install the same operation after it leaves execution and is manually readmitted.
+        rt.install_live_state(ConvState::Idle, now, false).unwrap();
+        rt.install_live_state(request_phase(3), now, false).unwrap();
+        let successor_state = retry_phase(4, ServerOverloadPhase::Waiting { retry_at: now });
+        rt.install_live_state(successor_state.clone(), now, false)
+            .unwrap();
+        let successor = occurrence(&rt);
+        assert_ne!(first, successor);
+        assert_eq!(
+            rt.process_acknowledged_event(stop(first)).await.unwrap(),
+            AcknowledgedEventOutcome::StopOccurrenceRetired,
+        );
+        assert_eq!(rt.state, successor_state);
+        assert_eq!(
+            rt.process_acknowledged_event(stop(successor))
+                .await
+                .unwrap(),
+            AcknowledgedEventOutcome::Settled,
+        );
+        assert_eq!(rt.state, ConvState::Idle);
+        assert!(rt.runtime_stop_occurrence().is_none());
     }
 
     #[tokio::test]

@@ -184,6 +184,12 @@ actor ClientReducer {
 --       incoming generation without carrying the previous owner's fence.
 --   apply_pending_in_order(atom, events) -> ConversationAtom
 --       Fold events through their ordinary reducers in list order.
+--   retain_init_stop_pair(replayed, snapshot) -> ConversationAtom
+--       If the server sampled an owner phase with a Stop occurrence after
+--       capturing the pending-event frontier (REQ-API-004a), retain that
+--       phase and occurrence together, with their phase-specific cursors and
+--       timestamps. Keep the replayed sequence cursor and all other replay
+--       effects. Without the paired occurrence, retain the replayed state.
 --   reconcile_transcript(existing, incoming, coverage,
 --                        localGeneration, incomingGeneration) -> List<Message>
 --       Preserve, merge by identity, or replace as detailed by init guidance;
@@ -304,7 +310,7 @@ rule SseInitFreshConnect {
     -- payload.pending_events (in seq order), dispatch through the
     -- corresponding per-event rule below. The applyIfNewer guard
     -- naturally advances atom.lastSequenceId entry-by-entry.
-    ensures: atom = apply_pending_in_order(atom, payload.pending_events)
+    ensures: atom = retain_init_stop_pair(apply_pending_in_order(atom, payload.pending_events), atom)
 
     -- Phase 3: safety belt. If the replay didn't cover everything
     -- the server believes happened (e.g., ring truncated, or pending
@@ -389,7 +395,7 @@ rule SseInitReconnectMerge {
     -- Phase 2: apply pending events. Per-event applyIfNewer naturally
     -- filters entries with seq <= atom.lastSequenceId. Each accepted
     -- entry advances the floor.
-    ensures: atom = apply_pending_in_order(atom, payload.pending_events)
+    ensures: atom = retain_init_stop_pair(apply_pending_in_order(atom, payload.pending_events), atom)
 
     -- Phase 3: safety belt. Within one server incarnation the cursor does not
     -- regress. A lower init watermark is the explicit restart boundary above.

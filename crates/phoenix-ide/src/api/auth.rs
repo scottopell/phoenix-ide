@@ -56,6 +56,12 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct OwnerAuthenticated;
 
+#[derive(Debug, Clone, Copy)]
+pub(super) enum OwnerIngress {
+    CredentialVerified,
+    Passwordless,
+}
+
 impl<S> FromRequestParts<S> for OwnerAuthenticated
 where
     S: Send + Sync,
@@ -561,6 +567,7 @@ pub async fn auth_middleware(
     // No password configured — pass through as the owner channel.
     let Some(password) = &state.password else {
         req.extensions_mut().insert(OwnerAuthenticated);
+        req.extensions_mut().insert(OwnerIngress::Passwordless);
         return next.run(req).await;
     };
 
@@ -580,6 +587,8 @@ pub async fn auth_middleware(
         match origin {
             BrowserOrigin::Allowed => {
                 req.extensions_mut().insert(OwnerAuthenticated);
+                req.extensions_mut()
+                    .insert(OwnerIngress::CredentialVerified);
                 return next.run(req).await;
             }
             BrowserOrigin::Missing if bearer_token(&req).is_some() => {}
@@ -596,6 +605,8 @@ pub async fn auth_middleware(
                 return browser_origin_denied();
             }
             req.extensions_mut().insert(OwnerAuthenticated);
+            req.extensions_mut()
+                .insert(OwnerIngress::CredentialVerified);
             next.run(req).await
         }
         BearerCheck::LockedOut => (

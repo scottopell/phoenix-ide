@@ -70,6 +70,7 @@ import {
 import { ConversationReturnBreadcrumb } from '../components/ConversationReturnBreadcrumb';
 import { RenderProfiler } from '../dev/renderProfiler';
 import { ErrorBanner } from '../components/ErrorBanner';
+import { DirectTurnCancellationStatus } from '../components/DirectTurnCancellationStatus';
 import { WorkControlBar } from '../components/WorkActions';
 import { ContextExhaustedHandoff } from '../components/ContextExhaustedHandoff';
 import {
@@ -419,6 +420,7 @@ function ConversationPageContent({
   // Page-level state — not conversation data
   const [error, setError] = useState<string | null>(null);
   const [discardingCreation, setDiscardingCreation] = useState(false);
+  const [stopHistoryRefresh, setStopHistoryRefresh] = useState(0);
   // Bumped by every user send or dismissal; see ErrorBanner `userActionSeq`.
   const userActionSeqRef = useRef(0);
   const historyGenerationRef = useRef(0);
@@ -1486,13 +1488,21 @@ function ConversationPageContent({
   const handleCancel = useCallback(async () => {
     if (readOnly || isArchived || !conversationId || !canCancelConversationState(atom.phase)) return;
     if (isCancellingState(atom.phase)) return;
+    const occurrence = atom.phase.stopOccurrence;
+    if (!occurrence) {
+      showInfo('Stop is unavailable until the current operation is confirmed');
+      return;
+    }
 
     try {
-      await api.cancelConversation(conversationId);
+      const response = await api.cancelConversation(conversationId, occurrence);
+      if (!response.ok) throw new Error('Stop was not accepted');
+      if (response.no_op) showInfo('Stop did not cancel a turn');
+      else setStopHistoryRefresh((revision) => revision + 1);
     } catch (err) {
-      console.error('Failed to cancel:', err);
+      showError(err instanceof Error ? err.message : 'Unable to request Stop');
     }
-  }, [conversationId, atom.phase, readOnly, isArchived]);
+  }, [conversationId, atom.phase, readOnly, isArchived, showInfo, showError]);
 
   const handleCancelSteering = useCallback(async (localId: string) => {
     if (readOnly || !conversationId) return;
@@ -2290,6 +2300,15 @@ function ConversationPageContent({
           </button>
         </div>
       )}
+      {!readOnly && conversationId && (
+        <DirectTurnCancellationStatus
+          key={conversationId}
+          conversationId={conversationId}
+          phaseSequence={atom.phaseLastAppliedEventSeq}
+          stopHistoryRefresh={stopHistoryRefresh}
+          connected={isConnected}
+        />
+      )}
       {convStateForChildren.type === 'provisioning' && (
         <div className="terminal-banner">
           <span>
@@ -2501,7 +2520,7 @@ function ConversationPageContent({
           focusRequest={deliverableFocusRequest}
           quickAction={composerQuickAction}
           onSend={handleSend}
-          onCancel={handleCancel}
+          onCancel={atom.phase.stopOccurrence ? handleCancel : undefined}
           onRetry={handleRetry}
           onDismissError={dismiss}
         />
@@ -2589,7 +2608,7 @@ function ConversationPageContent({
             focusRequest={deliverableFocusRequest}
             quickAction={composerQuickAction}
             onSend={handleSend}
-            onCancel={handleCancel}
+            onCancel={atom.phase.stopOccurrence ? handleCancel : undefined}
             onRetry={handleRetry}
           onDismissError={dismiss}
           readOnly={composerReadOnly}
@@ -2647,7 +2666,7 @@ function ConversationPageContent({
           focusRequest={deliverableFocusRequest}
           quickAction={composerQuickAction}
           onSend={handleSend}
-          onCancel={handleCancel}
+          onCancel={atom.phase.stopOccurrence ? handleCancel : undefined}
           onRetry={handleRetry}
           onDismissError={dismiss}
           readOnly={composerReadOnly}

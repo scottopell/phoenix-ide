@@ -14,6 +14,12 @@ pub(super) struct ObservedCancellation {
 }
 
 pub(super) fn refuse_during_exit(input: CancellationInput) {
+    use crate::state_machine::event::CancelCause;
+
+    let bound_stop = matches!(
+        input.cause(),
+        CancelCause::OwnerStop { .. } | CancelCause::OwnerRuntimeStop { .. }
+    );
     if let (
         _,
         CancellationReceipt::Acknowledged {
@@ -21,7 +27,12 @@ pub(super) fn refuse_during_exit(input: CancellationInput) {
         },
     ) = input.into_parts()
     {
-        let _ = acknowledgement.send(Err("runtime is exiting".into()));
+        let outcome = if bound_stop {
+            Ok(AcknowledgedEventOutcome::StopOccurrenceRetired)
+        } else {
+            Err("runtime is exiting".into())
+        };
+        let _ = acknowledgement.send(outcome);
     }
 }
 
@@ -98,6 +109,44 @@ impl CancellationCustody {
     }
 }
 
+#[cfg(test)]
+#[test]
+fn exiting_executor_retires_exact_stop_without_claiming_settlement() {
+    use crate::runtime::cancellation_inbox::UserCancellation;
+    use crate::state_machine::event::CancelCause;
+    use tokio::sync::oneshot;
+
+    for (cause, expected) in [
+        (
+            CancelCause::OwnerRuntimeStop {
+                occurrence: uuid::Uuid::nil(),
+            },
+            Ok(AcknowledgedEventOutcome::StopOccurrenceRetired),
+        ),
+        (
+            CancelCause::OwnerStop {
+                turn_id: 1,
+                generation: 1,
+                authenticated: true,
+            },
+            Ok(AcknowledgedEventOutcome::StopOccurrenceRetired),
+        ),
+        (CancelCause::UserRequested, Err("runtime is exiting".into())),
+    ] {
+        let (acknowledgement, mut response) = oneshot::channel();
+        let (_retire, retirement) = oneshot::channel();
+        refuse_during_exit(CancellationInput::Acknowledged {
+            cancellation: UserCancellation {
+                reason: None,
+                cause,
+            },
+            acknowledgement,
+            retirement,
+        });
+        assert_eq!(response.try_recv().unwrap(), expected);
+    }
+}
+
 impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'static>
     ConversationRuntime<S, L, T>
 {
@@ -111,6 +160,16 @@ impl<S: Storage + Clone + 'static, L: LlmClient + 'static, T: ToolExecutor + 'st
 
     pub(super) fn retain_cancellation_input(&mut self, input: CancellationInput) {
         debug_assert!(!self.has_pending_cancellation());
+        if self.stale_owner_stop(input.cause()) {
+            let (_, receipt) = input.into_parts();
+            if let CancellationReceipt::Acknowledged {
+                acknowledgement, ..
+            } = receipt
+            {
+                let _ = acknowledgement.send(Ok(AcknowledgedEventOutcome::StopOccurrenceRetired));
+            }
+            return;
+        }
         let retained = self.cancellation_custody.take_closing().filter(|cutoff| {
             let current = self.foreground_dispatch.owns_batch_origin(&cutoff.origin);
             if !current {

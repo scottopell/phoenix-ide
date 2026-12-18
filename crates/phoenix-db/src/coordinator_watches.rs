@@ -9,6 +9,7 @@ pub use presentation::{WatchEventPresentation, WatchEventProvenance};
 
 use phoenix_core::domain::product_conversation::ProductConversationId;
 use phoenix_core::domain::sm_state::ConvState;
+use phoenix_workflow::CancellationSource;
 use serde::Serialize;
 use sqlx::{Row, Sqlite, Transaction};
 
@@ -31,18 +32,27 @@ pub enum WatchOutcome {
     Failed { reason: String },
     CleanupFailed { reason: String },
     Cancelled,
+    CancelledWithSource { source: CancellationSource },
     AwaitingUserResponse,
     AwaitingTaskApproval,
     GoalChanged,
 }
 
 impl WatchOutcome {
-    fn decode(kind: &str, reason: Option<String>) -> DbResult<Self> {
+    fn decode(
+        kind: &str,
+        reason: Option<String>,
+        cancellation_source: Option<&str>,
+    ) -> DbResult<Self> {
         match (kind, reason) {
             ("completed", None) => Ok(Self::Completed),
             ("failed", Some(reason)) => Ok(Self::Failed { reason }),
             ("cleanup_failed", Some(reason)) => Ok(Self::CleanupFailed { reason }),
-            ("cancelled", None) => Ok(Self::Cancelled),
+            ("cancelled", None) => Ok(cancellation_source
+                .and_then(CancellationSource::from_code)
+                .map_or(Self::Cancelled, |source| Self::CancelledWithSource {
+                    source,
+                })),
             ("goal_changed", None) => Ok(Self::GoalChanged),
             ("awaiting_user_response", Some(reason)) if reason == "question_request" => {
                 Ok(Self::AwaitingUserResponse)
@@ -62,7 +72,7 @@ impl WatchOutcome {
             Self::Completed => "completed",
             Self::Failed { .. } => "failed",
             Self::CleanupFailed { .. } => "cleanup_failed",
-            Self::Cancelled => "cancelled",
+            Self::Cancelled | Self::CancelledWithSource { .. } => "cancelled",
             Self::AwaitingUserResponse => "awaiting_user_response",
             Self::AwaitingTaskApproval => "awaiting_task_approval",
             Self::GoalChanged => "goal_changed",
@@ -75,7 +85,10 @@ impl WatchOutcome {
             Self::Failed { reason } | Self::CleanupFailed { reason } => Some(reason),
             Self::AwaitingUserResponse => Some("question_request"),
             Self::AwaitingTaskApproval => Some("task_approval_wait"),
-            Self::Completed | Self::Cancelled | Self::GoalChanged => None,
+            Self::Completed
+            | Self::Cancelled
+            | Self::CancelledWithSource { .. }
+            | Self::GoalChanged => None,
         }
     }
 }
@@ -310,7 +323,7 @@ impl Database {
             "SELECT e.event_id,
                   w.source_product_conversation_id,
                   e.source_transcript_id, e.source_occurrence_kind, e.source_occurrence_id,
-                  e.source_generation, e.terminal_kind, e.terminal_reason, e.occurred_at_us
+                  e.source_generation, e.terminal_kind, e.terminal_reason, e.cancellation_source, e.occurred_at_us
              FROM coordinator_watch_events e
              JOIN coordinator_watches w ON w.id = e.watch_id
              JOIN product_conversations p ON p.id = w.source_product_conversation_id
@@ -328,6 +341,7 @@ impl Database {
             .into_iter()
             .map(|row| {
                 let product_id: String = row.try_get("source_product_conversation_id")?;
+                let cancellation_source: Option<String> = row.try_get("cancellation_source")?;
                 Ok(PendingWatchEvent {
                     event_id: row.try_get("event_id")?,
                     product_conversation_id: ProductConversationId::parse(product_id)
@@ -339,6 +353,7 @@ impl Database {
                     outcome: WatchOutcome::decode(
                         row.try_get("terminal_kind")?,
                         row.try_get("terminal_reason")?,
+                        cancellation_source.as_deref(),
                     )?,
                     occurred_at_us: row.try_get("occurred_at_us")?,
                 })
@@ -381,6 +396,7 @@ pub(crate) async fn record_terminal_event_tx(
         reason,
         context_exhausted,
         &response,
+        None,
     )
     .await
 }
@@ -395,6 +411,7 @@ pub(crate) async fn record_terminal_event_with_response_tx(
     reason: Option<&str>,
     context_exhausted: bool,
     response: &EndingResponse,
+    cancellation_source: Option<phoenix_workflow::CancellationSource>,
 ) -> DbResult<()> {
     let source: Option<String> =
         sqlx::query_scalar("SELECT canonical_message_id FROM durable_turns WHERE turn_id=?1")
@@ -427,6 +444,7 @@ pub(crate) async fn record_terminal_event_with_response_tx(
         context_exhausted,
         source.as_deref(),
         response,
+        cancellation_source,
     )
     .await
 }
@@ -508,6 +526,7 @@ pub(crate) async fn record_steering_event_with_response_tx(
         reason == Some("context exhausted"),
         Some(message_id),
         response,
+        None,
     )
     .await
 }
@@ -666,6 +685,7 @@ pub(crate) async fn record_creation_event_with_response_tx(
         reason == Some("context exhausted"),
         None,
         response,
+        None,
     )
     .await
 }
@@ -682,7 +702,7 @@ pub(crate) async fn consume_execution_cancel_tx(
             .await?
             .rows_affected()
             > 0;
-    Ok(if cancelled {
+    Ok(if cancelled && terminal.cancellation_source().is_none() {
         phoenix_workflow::TurnTerminal::Cancelled
     } else {
         terminal
@@ -711,6 +731,7 @@ async fn record_watch_event_tx(
         context_exhausted,
         None,
         &EndingResponse::NoCarrier,
+        None,
     )
     .await
 }
@@ -727,6 +748,7 @@ async fn record_watch_event_with_response_tx(
     context_exhausted: bool,
     input_message_id: Option<&str>,
     response: &EndingResponse,
+    cancellation_source: Option<phoenix_workflow::CancellationSource>,
 ) -> DbResult<()> {
     let cancelled =
         sqlx::query("DELETE FROM execution_cancel_observations WHERE conversation_id = ?1")
@@ -753,12 +775,12 @@ async fn record_watch_event_with_response_tx(
     crate::list_write::query("INSERT INTO coordinator_watch_events
         (event_id, watch_id, source_occurrence_kind, source_occurrence_id,
          source_generation, source_transcript_id, terminal_kind, terminal_reason,
-         occurred_at_us, continuation_state)
+         occurred_at_us, continuation_state, cancellation_source)
         SELECT ?1, w.id, ?2, ?3, ?4, c.id, ?5, ?6, ?7,
           CASE WHEN ?9 AND ?5 = 'failed' AND EXISTS
                (SELECT 1 FROM automatic_continuation_admissions a WHERE a.predecessor_conversation_id = c.id
                 AND a.phase NOT IN ('failed', 'superseded'))
-               THEN 'awaiting' ELSE 'none' END
+               THEN 'awaiting' ELSE 'none' END, ?10
         FROM conversations c JOIN product_conversations p ON p.id = c.product_conversation_id
           JOIN coordinator_watches w ON w.source_product_conversation_id = p.id AND w.ended_at_us IS NULL
         WHERE c.id = ?8 AND c.parent_conversation_id IS NULL AND p.kind = 'ordinary'
@@ -773,7 +795,8 @@ async fn record_watch_event_with_response_tx(
         .bind(i64::try_from(generation).map_err(|_| DbError::Serialization("generation overflow".into()))?)
         .bind(category).bind(if context_exhausted && category == "failed" { Some("context exhausted") } else { reason.or((category == "failed").then_some("turn failed")) })
         .bind(occurred_at_us)
-        .bind(transcript_id).bind(context_exhausted).execute(&mut **tx).await?;
+        .bind(transcript_id).bind(context_exhausted)
+        .bind(cancellation_source.map(phoenix_workflow::CancellationSource::code)).execute(&mut **tx).await?;
 
     ending_evidence::attach_response_tx(tx, &event_id, transcript_id, input_message_id, response)
         .await?;
@@ -810,17 +833,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn decode_cancellation_source_and_unknown_source_fall_back_to_cancelled() {
+        assert_eq!(
+            WatchOutcome::decode(
+                "cancelled",
+                None,
+                Some(CancellationSource::RuntimeToolCycleCap.code())
+            )
+            .unwrap(),
+            WatchOutcome::CancelledWithSource {
+                source: CancellationSource::RuntimeToolCycleCap
+            }
+        );
+        assert_eq!(
+            WatchOutcome::decode("cancelled", None, Some("future_source")).unwrap(),
+            WatchOutcome::Cancelled
+        );
+        assert_eq!(
+            WatchOutcome::CancelledWithSource {
+                source: CancellationSource::RuntimeToolCycleCap
+            }
+            .label(),
+            "cancelled"
+        );
+    }
+
+    #[test]
     fn decode_preserves_mandatory_cleanup_failure_alongside_waits() {
         assert_eq!(
-            WatchOutcome::decode("cleanup_failed", Some("resource preserved".into())).unwrap(),
+            WatchOutcome::decode("cleanup_failed", Some("resource preserved".into()), None)
+                .unwrap(),
             WatchOutcome::CleanupFailed {
                 reason: "resource preserved".into()
             }
         );
-        assert!(WatchOutcome::decode("cleanup_failed", None).is_err());
+        assert!(WatchOutcome::decode("cleanup_failed", None, None).is_err());
         assert_eq!(
-            WatchOutcome::decode("awaiting_user_response", Some("question_request".into()))
-                .unwrap(),
+            WatchOutcome::decode(
+                "awaiting_user_response",
+                Some("question_request".into()),
+                None
+            )
+            .unwrap(),
             WatchOutcome::AwaitingUserResponse
         );
     }

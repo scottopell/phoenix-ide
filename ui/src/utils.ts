@@ -314,6 +314,15 @@ export function parseConversationState(raw: unknown): ConversationState {
     return { type: 'idle' };
   }
   const obj = raw as Record<string, unknown>;
+  const phase = parseConversationPhase(obj);
+  const occurrence = obj['stop_occurrence'];
+  return typeof occurrence === 'string' && occurrence.length > 0
+    && canCancelConversationState(phase)
+    ? { ...phase, stopOccurrence: occurrence }
+    : phase;
+}
+
+function parseConversationPhase(obj: Record<string, unknown>): ConversationState {
   const type = obj['type'];
   switch (type) {
     case 'idle':

@@ -290,7 +290,7 @@ async fn child_query_database_schema(parent_kind: &str) -> Option<Value> {
     let mut states = handle.state_rx.clone();
     phoenix_time::timer::timeout(std::time::Duration::from_secs(30), async {
         states
-            .wait_for(|state| matches!(state, crate::state_machine::state::ConvState::Idle))
+            .wait_for(|state| matches!(state.phase, crate::state_machine::state::ConvState::Idle))
             .await
     })
     .await

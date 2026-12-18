@@ -387,7 +387,15 @@ impl CoordinatorQueryAudience {
                 Self::Local => true,
                 Self::Peer => {
                     !(table.eq_ignore_ascii_case("federation_peer_connections")
-                        && column.eq_ignore_ascii_case("notes"))
+                        && column.eq_ignore_ascii_case("notes")
+                        || column.eq_ignore_ascii_case("cancellation_source")
+                            && [
+                                "durable_turns",
+                                "direct_turn_terminal_obligations",
+                                "coordinator_watch_events",
+                            ]
+                            .iter()
+                            .any(|name| table.eq_ignore_ascii_case(name)))
                 }
             }
     }
@@ -836,6 +844,19 @@ mod tests {
         assert!(read_allowed("unrelated", "token"));
         assert!(read_allowed("auth_sessions", "created_at"));
         assert!(read_allowed("future_secret_store", "secret"));
+    }
+
+    #[test]
+    fn cancellation_evidence_columns_are_local_only() {
+        for table in [
+            "durable_turns",
+            "direct_turn_terminal_obligations",
+            "coordinator_watch_events",
+        ] {
+            assert!(CoordinatorQueryAudience::Local.read_allowed(table, "cancellation_source"));
+            assert!(!CoordinatorQueryAudience::Peer.read_allowed(table, "Cancellation_Source"));
+            assert!(CoordinatorQueryAudience::Peer.read_allowed(table, "terminal_kind"));
+        }
     }
 
     #[test]

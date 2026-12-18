@@ -148,7 +148,9 @@ async fn uncertain_registered_setting_closes_authority_and_stops_https_superviso
     let mut events = broadcaster.subscribe();
     let (event_tx, event_rx) = mpsc::channel(2);
     let (acknowledged_event_tx, _acknowledged_event_rx) = mpsc::channel(2);
-    let (_state_tx, state_rx) = tokio::sync::watch::channel(state.clone());
+    let (_state_tx, state_rx) = tokio::sync::watch::channel(
+        crate::runtime::LiveConversationState::without_stop(state.clone()),
+    );
     manager.runtimes.write().await.insert(
         source.clone(),
         crate::runtime::ConversationHandle {
