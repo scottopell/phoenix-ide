@@ -296,20 +296,22 @@ async fn disabled_project_table_counts(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
         counts.push(
-            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
-                .fetch_one(&mut *conn)
-                .await
-                .unwrap(),
+            sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(format!(
+                "SELECT COUNT(*) FROM {table}"
+            )))
+            .fetch_one(&mut *conn)
+            .await
+            .unwrap(),
         );
     }
     counts
 }
 
-fn disabled_fixture_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+fn disabled_fixture_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, String, Vec<u8>)> {
     fn visit(
         root: &std::path::Path,
         relative: &std::path::Path,
-        result: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+        result: &mut Vec<(std::path::PathBuf, String, Vec<u8>)>,
     ) {
         let path = root.join(relative);
         let metadata = std::fs::symlink_metadata(&path).unwrap();
@@ -324,7 +326,16 @@ fn disabled_fixture_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf,
         } else {
             Vec::new()
         };
-        result.push((relative.to_path_buf(), content));
+        let kind = if metadata.file_type().is_symlink() {
+            "symlink"
+        } else if metadata.is_dir() {
+            "directory"
+        } else if metadata.is_file() {
+            "file"
+        } else {
+            "other"
+        };
+        result.push((relative.to_path_buf(), kind.to_owned(), content));
         if metadata.is_dir() {
             let mut children: Vec<_> = std::fs::read_dir(path)
                 .unwrap()
@@ -337,7 +348,7 @@ fn disabled_fixture_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf,
         }
     }
     let mut result = Vec::new();
-    if root.exists() {
+    if std::fs::symlink_metadata(root).is_ok() {
         visit(root, std::path::Path::new(""), &mut result);
     }
     result
