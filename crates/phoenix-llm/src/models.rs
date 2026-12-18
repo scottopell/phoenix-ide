@@ -1302,9 +1302,10 @@ mod tests {
         assert_eq!(ids, expected);
         for spec in all_models() {
             let builtin = spec.builtin_model().expect("built-in parses");
-            let expected_request_name = match builtin {
-                BuiltinModelId::GoogleGeminiHelium => "gemini-helium",
-                _ => builtin.as_str(),
+            let expected_request_name = if builtin == BuiltinModelId::GoogleGeminiHelium {
+                "gemini-helium"
+            } else {
+                builtin.as_str()
             };
             assert_eq!(spec.default_request_name.as_str(), expected_request_name);
             assert_eq!(spec.source, ModelSource::BuiltIn);
