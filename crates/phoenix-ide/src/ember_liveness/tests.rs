@@ -282,8 +282,8 @@ async fn actual_quiescence_tool_suppresses_reconciliation_but_not_new_user_input
             .collect();
         assert!(
             tool_results.iter().any(|block| {
-                matches!(block, ContentBlock::ToolResult { content, is_error: false, .. }
-                if content.contains("Intentional quiescence recorded"))
+                matches!(block, ContentBlock::ToolResult { tool_use_id, content, is_error: false, .. }
+                if tool_use_id == QUIESCENCE_CALL && content.contains("Intentional quiescence recorded"))
             }),
             "provider tool results: {tool_results:?}"
         );

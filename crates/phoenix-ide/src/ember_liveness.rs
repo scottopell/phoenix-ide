@@ -5,7 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use phoenix_core::domain::reminder::ReminderTimestampUs;
 use phoenix_db::{
-    ember_liveness::{LivenessBlocker, LivenessObservation, LivenessSuppression, Quiescence},
+    ember_liveness::{
+        LivenessBlocker, LivenessObservation, LivenessSuppression, Quiescence, QUIESCENCE_TOOL_NAME,
+    },
     workflow::LocalAuthorityResult,
 };
 use serde::Deserialize;
@@ -113,7 +115,7 @@ impl Tool for QuiescenceTool {
     }
 
     fn name(&self) -> &'static str {
-        "set_ember_quiescence"
+        QUIESCENCE_TOOL_NAME
     }
 
     fn description(&self) -> String {
@@ -144,7 +146,7 @@ impl Tool for QuiescenceTool {
             }
             match runtime
                 .db()
-                .declare_ember_quiescence(&ctx.conversation_id, &call.message_id, input.disposition)
+                .declare_ember_quiescence(&ctx.conversation_id, &call, input.disposition)
                 .await
             {
                 LocalAuthorityResult::DurableFactEstablished(Ok(true)) => ToolOutput::success(

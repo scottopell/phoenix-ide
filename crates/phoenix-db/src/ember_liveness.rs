@@ -4,11 +4,16 @@ mod coverage;
 mod tests;
 
 pub use coverage::LivenessBlocker;
-use phoenix_core::domain::{db_schema::InputOriginKind, reminder::ReminderTimestampUs};
+use phoenix_core::domain::{
+    db_schema::{InputOriginKind, SourceToolCall},
+    reminder::ReminderTimestampUs,
+    sm_state::ConvState,
+};
 use sqlx::{Sqlite, SqliteConnection, Transaction};
 
 use crate::{workflow::LocalAuthorityResult, Database, DbError, DbResult};
 
+pub const QUIESCENCE_TOOL_NAME: &str = "set_ember_quiescence";
 pub const INPUT_PREFIX: &str = "ember-liveness:";
 #[must_use]
 pub fn is_reserved_input_id(id: &str) -> bool {
@@ -143,18 +148,18 @@ impl Database {
     }
 
     /// Bind a sleep declaration to the execution that issued the exact tool call.
-    /// The caller supplies the assistant message from trusted execution context.
+    /// The caller supplies the assistant and invocation from trusted execution context.
     pub async fn declare_ember_quiescence(
         &self,
         transcript: &str,
-        assistant_message: &str,
+        call: &SourceToolCall,
         disposition: Quiescence,
     ) -> LocalAuthorityResult<DbResult<bool>> {
         let mut tx = match self.pool.begin_with("BEGIN IMMEDIATE").await {
             Ok(tx) => tx,
             Err(error) => return LocalAuthorityResult::DurableFactEstablished(Err(error.into())),
         };
-        let result = quiesce(&mut tx, transcript, assistant_message, disposition).await;
+        let result = quiesce(&mut tx, transcript, call, disposition).await;
         if result.is_err() {
             return if tx.rollback().await.is_ok() {
                 LocalAuthorityResult::DurableFactEstablished(result)
@@ -249,31 +254,47 @@ pub(crate) async fn spend_tx(
 async fn quiesce(
     tx: &mut Transaction<'_, Sqlite>,
     transcript: &str,
-    assistant_message: &str,
+    call: &SourceToolCall,
     disposition: Quiescence,
 ) -> DbResult<bool> {
     let Some(product) = current_product(tx, transcript).await? else {
         return Ok(false);
     };
-    let Some(work) = live_work_source_tx(tx, transcript).await? else {
-        return Ok(false);
-    };
-    let assistant_sequence: Option<i64> = sqlx::query_scalar(
-        "SELECT sequence_id FROM messages WHERE message_id = ?1 AND conversation_id = ?2
-           AND message_type = 'agent'",
+    let json: Option<String> = sqlx::query_scalar(
+        "SELECT state FROM conversations WHERE id = ?1 AND state_kind = 'tool_executing'",
     )
-    .bind(assistant_message)
     .bind(transcript)
     .fetch_optional(&mut **tx)
     .await?;
-    if assistant_sequence.is_none_or(|sequence| work.sequence >= sequence) {
+    let Some(json) = json else {
+        return Ok(false);
+    };
+    let phase: ConvState =
+        serde_json::from_str(&json).map_err(|error| DbError::Serialization(error.to_string()))?;
+    let ConvState::ToolExecuting {
+        current_tool,
+        remaining_tools,
+        assistant_message,
+        ..
+    } = phase
+    else {
+        return Ok(false);
+    };
+    // ToolExecuting owns the assistant until the tool round checkpoints it into messages.
+    if assistant_message.message_id != call.message_id
+        || !std::iter::once(&current_tool)
+            .chain(&remaining_tools)
+            .any(|tool| tool.id == call.tool_use_id && tool.name() == QUIESCENCE_TOOL_NAME)
+    {
         return Ok(false);
     }
-    let WorkSource {
+    let Some(WorkSource {
         message_id: source,
         origin,
-        ..
-    } = work;
+    }) = live_work_source_tx(tx, transcript).await?
+    else {
+        return Ok(false);
+    };
     if is_genuine_origin(&origin) {
         write_disposition(tx, &product, &source, disposition.as_sql(), false).await?;
     } else {
@@ -302,7 +323,6 @@ async fn current_product(
 
 struct WorkSource {
     message_id: String,
-    sequence: i64,
     origin: String,
 }
 
@@ -311,7 +331,7 @@ async fn live_work_source_tx(
     transcript: &str,
 ) -> DbResult<Option<WorkSource>> {
     let row = sqlx::query_as(
-        "SELECT m.message_id, m.sequence_id AS sequence, m.origin_kind AS origin
+        "SELECT m.message_id, m.origin_kind
          FROM (
              SELECT canonical_message_id AS message_id FROM durable_turns
                WHERE conversation_id = ?1 AND owns_conversation = 1
@@ -323,11 +343,7 @@ async fn live_work_source_tx(
              WHERE d.conversation_id = ?1 AND d.owns_conversation = 1 AND o.expected_generation = d.generation
          ) ORDER BY m.sequence_id DESC LIMIT 1",
     ).bind(transcript).fetch_optional(&mut **tx).await?;
-    Ok(row.map(|(message_id, sequence, origin)| WorkSource {
-        message_id,
-        sequence,
-        origin,
-    }))
+    Ok(row.map(|(message_id, origin)| WorkSource { message_id, origin }))
 }
 
 pub(crate) async fn settle_compacted_work_tx(

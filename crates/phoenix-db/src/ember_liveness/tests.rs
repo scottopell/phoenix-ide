@@ -12,7 +12,7 @@ use crate::{
     NewContinuationDispatchIntent,
 };
 use phoenix_core::domain::db_schema::{
-    ConvState, Conversation, ErrorKind, InputOrigin, Message, MessageContent,
+    ConvState, Conversation, ErrorKind, InputOrigin, Message, MessageContent, SourceToolCall,
 };
 use phoenix_core::domain::llm_types::ContentBlock;
 use phoenix_core::domain::provider_replay::ProviderReplaySettlement;
@@ -224,18 +224,28 @@ async fn earn(db: &Database, transcript: &str) -> LivenessCandidate {
     candidate
 }
 
-async fn assistant_call(db: &Database, transcript: &str, id: &str, seq: i64, choice: &str) {
-    db.add_message_with_seq(
-        id,
+async fn assistant_call(db: &Database, transcript: &str, id: &str, choice: &str) {
+    use phoenix_core::domain::sm_state::{AssistantMessage, ToolCall};
+    let call_id = format!("call-{id}");
+    let name = super::QUIESCENCE_TOOL_NAME;
+    let input = serde_json::json!({ "disposition": choice });
+    let current_tool: ToolCall = serde_json::from_value(serde_json::json!({
+        "id": call_id, "name": name, "input": input,
+    }))
+    .unwrap();
+    db.update_conversation_state(
         transcript,
-        seq,
-        &MessageContent::agent(vec![ContentBlock::ToolUse {
-            id: format!("call-{id}"),
-            name: "set_ember_quiescence".into(),
-            input: serde_json::json!({ "disposition": choice }),
-        }]),
-        None,
-        None,
+        &ConvState::ToolExecuting {
+            current_tool,
+            remaining_tools: Vec::new(),
+            completed_results: Vec::new(),
+            pending_sub_agents: Vec::new(),
+            assistant_message: AssistantMessage {
+                message_id: id.into(),
+                content: vec![ContentBlock::tool_use(call_id, name, input)],
+                ..AssistantMessage::default()
+            },
+        },
     )
     .await
     .unwrap();
@@ -247,7 +257,11 @@ async fn declare(
     assistant: &str,
     disposition: Quiescence,
 ) -> bool {
-    db.declare_ember_quiescence(transcript, assistant, disposition)
+    let call = SourceToolCall {
+        message_id: assistant.into(),
+        tool_use_id: format!("call-{assistant}"),
+    };
+    db.declare_ember_quiescence(transcript, &call, disposition)
         .await
         .established()
         .unwrap()
@@ -298,7 +312,7 @@ async fn quiescence_from_a_still_owned_turn_cannot_override_newer_materialized_s
     let ember = global_ember(&db).await;
     let repo = db.workflow_repository();
     let (turn_id, _) = begin_genuine(&repo, &ember.id, "direct-work", 1).await;
-    assistant_call(&db, &ember.id, "delayed-call", 2, "done").await;
+    assistant_call(&db, &ember.id, "delayed-call", "done").await;
     let entry = steering();
     db.append_steering_entry(&ember.id, &entry, "new-steering-fingerprint")
         .await
@@ -311,7 +325,7 @@ async fn quiescence_from_a_still_owned_turn_cannot_override_newer_materialized_s
         .unwrap()
         .owns_conversation());
     assert!(!declare(&db, &ember.id, "delayed-call", Quiescence::Done).await);
-    assistant_call(&db, &ember.id, "current-call", 4, "wait").await;
+    assistant_call(&db, &ember.id, "current-call", "wait").await;
     assert!(declare(&db, &ember.id, "current-call", Quiescence::Waiting).await);
     repo.terminalize_authoritative_turn_with_occurrence(
         &TerminalizeAuthoritativeTurnInput {
@@ -338,15 +352,25 @@ async fn exact_quiescence_suppresses_its_work_and_new_input_gets_its_own_allowan
     let ember = global_ember(&db).await;
     let repo = db.workflow_repository();
     let (first, first_source) = begin_genuine(&repo, &ember.id, "first-work", 1).await;
-    assistant_call(&db, &ember.id, "first-call", 2, "done").await;
+    assistant_call(&db, &ember.id, "first-call", "done").await;
     assert!(!declare(&db, &ember.id, &first_source.message_id, Quiescence::Done).await);
+    let wrong_call = SourceToolCall {
+        message_id: "first-call".into(),
+        tool_use_id: "not-the-current-call".into(),
+    };
+    assert!(!db
+        .declare_ember_quiescence(&ember.id, &wrong_call, Quiescence::Done)
+        .await
+        .established()
+        .unwrap()
+        .unwrap());
     assert!(declare(&db, &ember.id, "first-call", Quiescence::Done).await);
     complete(&repo, first).await;
     assert!(discover(&db, DISCOVERY_TIME).await.is_none());
     assert!(!declare(&db, &ember.id, "first-call", Quiescence::Done).await);
 
     let (next, _) = begin_genuine(&repo, &ember.id, "next-work", 3).await;
-    assistant_call(&db, &ember.id, "next-call", 4, "waiting").await;
+    assistant_call(&db, &ember.id, "next-call", "wait").await;
     assert!(!declare(&db, &ember.id, "first-call", Quiescence::Done).await);
     assert!(declare(&db, &ember.id, "next-call", Quiescence::Waiting).await);
     complete(&repo, next).await;
@@ -366,7 +390,7 @@ async fn subsequent_stop_or_failure_does_not_leave_an_earlier_allowance() {
         let repo = db.workflow_repository();
         let (turn_id, source) = begin_genuine(&repo, &ember.id, "later-work", 2).await;
         if !stop {
-            assistant_call(&db, &ember.id, "before-failure", 3, "wait").await;
+            assistant_call(&db, &ember.id, "before-failure", "wait").await;
             assert!(declare(&db, &ember.id, "before-failure", Quiescence::Waiting).await);
         }
         let (command, state) = if stop {
