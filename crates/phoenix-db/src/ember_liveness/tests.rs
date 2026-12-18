@@ -4,8 +4,9 @@ use super::{
 };
 use crate::workflow::{
     AcceptAuthoritativeTurn, AtomicContinuationSettlementInput, ClaimAuthoritativeTurnInput,
-    MaterializeAuthoritativeTurnInput, MaterializeAuthoritativeTurnOutcome,
-    PersistedConversationProjection, TerminalizeAuthoritativeTurnInput, WorkflowRepository,
+    DirectTurnTerminalObligationInput, MaterializeAuthoritativeTurnInput,
+    MaterializeAuthoritativeTurnOutcome, PersistedConversationProjection,
+    TerminalizeAuthoritativeTurnInput, WorkflowRepository,
 };
 use crate::{
     ContinueOutcome, CreateReminderInput, Database, DbError, DbResult, ExecutionOccurrenceTerminal,
@@ -24,7 +25,7 @@ use phoenix_core::domain::sm_event::{
 use phoenix_workflow::{
     AcceptedDisposition, CancellationSource, ClientTurnKey, ConversationAuthority, LeaseExpiry,
     PreparedTurn, ProcessIncarnation, Timestamp, TurnAuthorityId, TurnCommand, TurnOutcome,
-    TurnStep,
+    TurnStep, TurnTerminal,
 };
 
 const DISCOVERY_TIME: i64 = 100;
@@ -344,6 +345,50 @@ async fn quiescence_from_a_still_owned_turn_cannot_override_newer_materialized_s
     .await
     .unwrap();
     assert!(discover(&db, DISCOVERY_TIME).await.is_none());
+}
+
+#[tokio::test]
+async fn watched_direct_stop_is_not_masked_by_its_adopted_steering() {
+    let db = Database::open_in_memory().await.unwrap();
+    let ember = global_ember(&db).await;
+    let prior = earn(&db, &ember.id).await;
+    let worker = db
+        .create_conversation("watched-stop", "Worker", "/tmp", true, None, None)
+        .await
+        .unwrap();
+    db.watch_product_conversation(&worker.product_conversation_id)
+        .await
+        .unwrap();
+    let repo = db.workflow_repository();
+    let (turn_id, _) = begin_genuine(&repo, &worker.id, "direct", 1).await;
+    let entry = steering();
+    db.append_steering_entry(&worker.id, &entry, "watched-steering-fingerprint")
+        .await
+        .unwrap();
+    drain_steering(&db, &worker.id, entry, 2).await;
+    assert_eq!(
+        discover(&db, DISCOVERY_TIME).await.unwrap().1,
+        Some(LivenessBlocker::WatchedExecution)
+    );
+    repo.persist_terminal_obligation(&DirectTurnTerminalObligationInput {
+        turn_id,
+        expected_generation: 0,
+        terminal: TurnTerminal::CancelledWithSource {
+            source: CancellationSource::OwnerAuthenticatedStop,
+        },
+        projection: PersistedConversationProjection {
+            state: ConvState::Idle,
+            state_updated_at: phoenix_time::utc_now(),
+        },
+        response_message_id: None,
+    })
+    .await
+    .unwrap();
+    assert!(matches!(
+        db.get_conversation(&worker.id).await.unwrap().state,
+        ConvState::LlmRequesting { .. }
+    ));
+    assert_eq!(ready(&db).await, prior);
 }
 
 #[tokio::test]

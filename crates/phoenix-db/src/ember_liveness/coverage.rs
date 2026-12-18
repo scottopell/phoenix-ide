@@ -117,6 +117,11 @@ static COVERAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                 AND c.runtime_role = 'user' AND c.archived = 0
                 AND c.parent_conversation_id IS NULL AND c.continued_in_conv_id IS NULL
                 AND NOT EXISTS (SELECT 1 FROM execution_cancel_observations stop WHERE stop.conversation_id = c.id)
+                AND NOT EXISTS (
+                    SELECT 1 FROM durable_turns t JOIN direct_turn_terminal_obligations stop
+                        ON stop.turn_id = t.turn_id AND stop.expected_generation = t.generation
+                    WHERE t.conversation_id = c.id AND t.owns_conversation = 1
+                )
                 AND (
                     EXISTS (
                         SELECT 1 FROM durable_turns t
@@ -124,10 +129,6 @@ static COVERAGE_SQL: LazyLock<String> = LazyLock::new(|| {
                           AND (c.state_kind IN ('llm_requesting', 'seeded_llm_requesting',
                                 'server_overload_retrying', 'tool_executing', 'awaiting_sub_agents', 'awaiting_continuation')
                                OR (c.state_kind = 'idle' AND t.materialized = 0))
-                          AND NOT EXISTS (
-                              SELECT 1 FROM direct_turn_terminal_obligations stop
-                              WHERE stop.turn_id = t.turn_id AND stop.expected_generation = t.generation
-                          )
                     ) OR EXISTS (
                         SELECT 1 FROM steering_execution_occurrences o
                         WHERE o.conversation_id = c.id
