@@ -13,6 +13,15 @@ async fn private_project_server() {
         .expect("private qualification server");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "child process for disabled Project ingress qualification"]
+async fn ordinary_project_disabled_server() {
+    assert!(std::env::var_os("PHOENIX_TEST_PRIVATE_PROJECTS").is_none());
+    crate::run_server()
+        .await
+        .expect("ordinary qualification server");
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "disposable authenticated private Project browser qualifier"]
 #[allow(clippy::too_many_lines)]
@@ -133,6 +142,205 @@ async fn actual_server_private_project_browser() {
     verify_persisted_workspace(&database, &browser_receipt, &git_root, &shared_root).await;
     println!("PRIVATE_PROJECT_BROWSER_AND_PERSISTENCE_ASSERTIONS_PASSED");
     server.kill().await.expect("stop qualification server");
+    verify_disabled_ingress(&app, &temp, &git_root, &shared_root, &password).await;
+    println!("PRIVATE_PROJECT_DISABLED_INGRESS_NO_EFFECTS_PASSED");
+}
+
+#[allow(clippy::too_many_lines)]
+async fn verify_disabled_ingress(
+    app: &std::path::Path,
+    temp: &tempfile::TempDir,
+    git_root: &std::path::Path,
+    shared_root: &std::path::Path,
+    password: &str,
+) {
+    use sqlx::{Connection, Row};
+    let home = temp.path().join("ordinary-home");
+    std::fs::create_dir(&home).unwrap();
+    let database = home.join("ordinary.db");
+    let receipt = home.join("listener");
+    let mut server = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "project_browser_qualifier::ordinary_project_disabled_server",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap())
+        .env("HOME", &home)
+        .env("PHOENIX_DATA_DIR", home.join("data"))
+        .env("PHOENIX_DB_PATH", &database)
+        .env("PHOENIX_DEV", "1")
+        .env("PHOENIX_BIND_ADDR", "127.0.0.1")
+        .env("PHOENIX_PORT", "0")
+        .env("PHOENIX_PASSWORD", password)
+        .env("PHOENIX_ENABLE_MOCK_MODEL", "1")
+        .env("DEFAULT_MODEL", "mock")
+        .env("PHOENIX_TEST_LISTENER_RECEIPT", &receipt)
+        .current_dir(app)
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let address = phoenix_time::timer::timeout(Duration::from_secs(120), async {
+        loop {
+            if let Ok(value) = std::fs::read_to_string(&receipt) {
+                break value;
+            }
+            assert!(
+                server.try_wait().unwrap().is_none(),
+                "ordinary server exited"
+            );
+            // test-timing-allow: poll the child listener receipt under a liveness bound.
+            phoenix_time::timer::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .expect("ordinary server bind timed out");
+    let address: std::net::SocketAddr = address.parse().unwrap();
+    assert!(address.ip().is_loopback());
+    let base = format!("http://{address}");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .unwrap();
+    let auth: serde_json::Value = client
+        .get(format!("{base}/api/auth/status"))
+        .bearer_auth(password)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(auth["auth_required"], true);
+    assert_eq!(auth["authenticated"], true);
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(&database)
+        .read_only(true);
+    let mut conn = sqlx::SqliteConnection::connect_with(&options)
+        .await
+        .unwrap();
+    let tables: Vec<String> = sqlx::query("SELECT name FROM sqlite_master WHERE type='table' AND (name LIKE 'project_%' OR name LIKE 'product_creation_%' OR name IN ('named_projects','product_conversations','conversations','work_scopes','product_conversation_work_scopes')) ORDER BY name")
+        .fetch_all(&mut conn).await.unwrap().into_iter().map(|row| row.get(0)).collect();
+    assert!(tables.iter().any(|table| table == "named_projects"));
+    assert!(tables.iter().any(|table| table == "product_creation_jobs"));
+    let before_counts = disabled_project_table_counts(&mut conn, &tables).await;
+    let before_git = disabled_fixture_snapshot(git_root);
+    let before_shared = disabled_fixture_snapshot(shared_root);
+    let workspace = home.join("owned-project-workspaces-v2");
+    let legacy_workspace = home.join("owned-project-workspaces");
+    let before_workspace = disabled_fixture_snapshot(&workspace);
+    let before_legacy = disabled_fixture_snapshot(&legacy_workspace);
+    let request_id = uuid::Uuid::new_v4().to_string();
+    let project_id = uuid::Uuid::new_v4().to_string();
+    let blueprint = serde_json::json!({"name":"Disabled Project", "roots":[{"kind":"git_checkout","location":git_root},{"kind":"directory","location":shared_root}]});
+    let member = serde_json::json!({"request_id":request_id,"objective":"Inspect the project","model":null,"effort":null,"llm_language":null});
+    for (url, body) in [
+        (format!("{base}/api/private-projects"), blueprint),
+        (
+            format!("{base}/api/private-projects/{project_id}/conversations"),
+            member,
+        ),
+    ] {
+        let response = client
+            .post(url)
+            .bearer_auth(password)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::NOT_FOUND);
+    }
+    let ordinary = serde_json::json!({"request_id":request_id,"cwd":git_root,"objective":"Inspect the project","project_id":project_id});
+    let response = client
+        .post(format!("{base}/api/product-conversations/new"))
+        .bearer_auth(password)
+        .json(&ordinary)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), reqwest::StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        disabled_project_table_counts(&mut conn, &tables).await,
+        before_counts
+    );
+    let matching: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_jobs WHERE request_id = ?")
+            .bind(&request_id)
+            .fetch_one(&mut conn)
+            .await
+            .unwrap();
+    assert_eq!(matching, 0);
+    assert_eq!(disabled_fixture_snapshot(git_root), before_git);
+    assert_eq!(disabled_fixture_snapshot(shared_root), before_shared);
+    assert_eq!(disabled_fixture_snapshot(&workspace), before_workspace);
+    assert_eq!(disabled_fixture_snapshot(&legacy_workspace), before_legacy);
+    assert!(
+        server.try_wait().unwrap().is_none(),
+        "ordinary server exited during assertions"
+    );
+    server.kill().await.unwrap();
+}
+
+async fn disabled_project_table_counts(
+    conn: &mut sqlx::SqliteConnection,
+    tables: &[String],
+) -> Vec<i64> {
+    let mut counts = Vec::with_capacity(tables.len());
+    for table in tables {
+        assert!(table
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'_'));
+        counts.push(
+            sqlx::query_scalar::<_, i64>(&format!("SELECT COUNT(*) FROM {table}"))
+                .fetch_one(&mut *conn)
+                .await
+                .unwrap(),
+        );
+    }
+    counts
+}
+
+fn disabled_fixture_snapshot(root: &std::path::Path) -> Vec<(std::path::PathBuf, Vec<u8>)> {
+    fn visit(
+        root: &std::path::Path,
+        relative: &std::path::Path,
+        result: &mut Vec<(std::path::PathBuf, Vec<u8>)>,
+    ) {
+        let path = root.join(relative);
+        let metadata = std::fs::symlink_metadata(&path).unwrap();
+        let content = if metadata.file_type().is_symlink() {
+            std::fs::read_link(&path)
+                .unwrap()
+                .as_os_str()
+                .as_encoded_bytes()
+                .to_vec()
+        } else if metadata.is_file() {
+            std::fs::read(&path).unwrap()
+        } else {
+            Vec::new()
+        };
+        result.push((relative.to_path_buf(), content));
+        if metadata.is_dir() {
+            let mut children: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            children.sort();
+            for child in children {
+                visit(root, &relative.join(child), result);
+            }
+        }
+    }
+    let mut result = Vec::new();
+    if root.exists() {
+        visit(root, std::path::Path::new(""), &mut result);
+    }
+    result
 }
 
 #[allow(clippy::too_many_lines)]
