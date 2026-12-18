@@ -39,3 +39,11 @@ export async function saveProjectBlueprint(draft: ProjectBlueprintDraft): Promis
 export async function readProjectBlueprint(id: string, signal: AbortSignal): Promise<ProjectBlueprint> {
   return readJson(await fetch(`${base}/blueprints/${encodeURIComponent(id)}`, { signal }));
 }
+
+export async function replaceProjectBlueprintRoots(id: string, roots: ProjectRoot[]): Promise<ProjectBlueprint> {
+  return readJson(await fetch(`${base}/blueprints/${encodeURIComponent(id)}`, {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ roots }),
+  }));
+}

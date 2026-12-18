@@ -5,11 +5,12 @@ import { chromium } from 'playwright';
 
 const origin = new URL(process.env.PHOENIX_PROJECT_BASE_URL);
 const { PHOENIX_PROJECT_GIT_ROOT: gitRoot, PHOENIX_PROJECT_SHARED_ROOT: sharedRoot,
-  PHOENIX_PROJECT_PASSWORD: password } = process.env;
+  PHOENIX_PROJECT_REPLACEMENT_ROOT: replacementRoot, PHOENIX_PROJECT_PASSWORD: password } = process.env;
 assert.ok(origin.protocol === 'http:' && origin.hostname === '127.0.0.1' && origin.port
   && !origin.username && !origin.password && origin.pathname === '/' && !origin.search && !origin.hash,
   'qualification requires a bare HTTP loopback origin with its disposable server port');
-assert.ok(gitRoot && sharedRoot && isAbsolute(gitRoot) && isAbsolute(sharedRoot) && gitRoot !== sharedRoot,
+assert.ok([gitRoot, sharedRoot, replacementRoot].every(path => path && isAbsolute(path))
+  && new Set([gitRoot, sharedRoot, replacementRoot]).size === 3,
   'distinct absolute fixture paths are required');
 assert.ok(password, 'the disposable owner password is required');
 
@@ -73,17 +74,29 @@ try {
   assert.equal(savedURL.searchParams.get('qualify-project-blueprint'), '1', 'readback preserves the qualification hint');
   assert.equal(savedURL.searchParams.get('project-blueprint'), projectId, 'app opens the saved stable ID');
 
-  const reopened = await newPage();
-  const [read] = await Promise.all([
-    reopened.waitForResponse(response => matches(response, 'GET', `${endpoint}/${encodeURIComponent(projectId)}`)),
-    reopened.goto(savedURL.href),
-  ]);
-  assert.equal(read.status(), 200, 'fresh app load reads the persisted blueprint');
-  assert.deepEqual(await read.json(), { id: projectId, name, roots });
-  const persisted = panelOf(reopened).locator(`[data-project-id="${projectId}"]`);
-  await persisted.getByRole('heading', { name, exact: true }).waitFor();
-  const savedRoots = persisted.getByRole('list', { name: 'Saved roots' }).getByRole('listitem');
-  assert.deepEqual(await savedRoots.allTextContents(), [`Git checkout: ${gitRoot}`, `Shared folder: ${sharedRoot}`]);
+  const projectPath = `${endpoint}/${encodeURIComponent(projectId)}`;
+  const expectedRootLabels = orderedRoots => orderedRoots.map(root =>
+    `${root.kind === 'git_checkout' ? 'Git checkout' : 'Shared folder'}: ${root.location}`);
+  async function assertSavedView(tab, orderedRoots) {
+    const persisted = panelOf(tab).locator(`[data-project-id="${projectId}"]`);
+    const savedRoots = persisted.getByRole('list', { name: 'Saved roots' });
+    await savedRoots.waitFor();
+    assert.equal(await persisted.getByRole('heading', { name, exact: true }).count(), 1);
+    assert.deepEqual(await savedRoots.getByRole('listitem').allTextContents(), expectedRootLabels(orderedRoots));
+    assert.equal(new URL(tab.url()).searchParams.get('project-blueprint'), projectId);
+  }
+  async function reopen(orderedRoots) {
+    const tab = await newPage();
+    const [read] = await Promise.all([
+      tab.waitForResponse(response => matches(response, 'GET', projectPath)),
+      tab.goto(savedURL.href),
+    ]);
+    assert.equal(read.status(), 200, 'fresh app load reads the persisted blueprint');
+    assert.deepEqual(await read.json(), { id: projectId, name, roots: orderedRoots });
+    await assertSavedView(tab, orderedRoots);
+    return tab;
+  }
+  const reopened = await reopen(roots);
   await reopened.close();
 
   await panel.getByRole('button', { name: 'New Project blueprint', exact: true }).click();
@@ -105,6 +118,64 @@ try {
   assert.equal(await field('Root 1 path').inputValue(), sharedRoot);
   assert.equal(await field('Root 2 path').inputValue(), sharedRoot);
   assert.equal(new URL(page.url()).searchParams.has('project-blueprint'), false, 'rejection did not open a saved blueprint');
+  const editor = await reopen(roots);
+  const editorPanel = panelOf(editor);
+  const editButton = editorPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true });
+  const rootPath = index => editorPanel.getByRole('textbox', { name: `Root ${index} path`, exact: true });
+  const rootType = index => editorPanel.getByRole('combobox', { name: `Root ${index} type`, exact: true });
+  const replace = () => Promise.all([
+    editor.waitForResponse(response => matches(response, 'PUT', projectPath)),
+    editorPanel.getByRole('button', { name: 'Save blueprint changes', exact: true }).click(),
+  ]).then(([response]) => response);
+  await editButton.click();
+  assert.equal(await rootPath(1).inputValue(), gitRoot);
+  assert.equal(await rootPath(2).inputValue(), sharedRoot);
+  await rootPath(2).fill(replacementRoot);
+  const changedRoots = [roots[0], { kind: 'directory', location: replacementRoot }];
+  const updated = await replace();
+  assert.equal(updated.status(), 200, 'the replacement saved under the same Project ID');
+  assert.deepEqual(updated.request().postDataJSON(), { roots: changedRoots });
+  assert.deepEqual(await updated.json(), { id: projectId, name, roots: changedRoots });
+  await assertSavedView(editor, changedRoots);
+  await (await reopen(changedRoots)).close();
+
+  await editButton.click();
+  await rootType(1).selectOption('directory');
+  await rootPath(1).fill(replacementRoot);
+  const refusedEdit = await replace();
+  assert.equal(refusedEdit.status(), 422, 'overlapping replacement refused');
+  assert.deepEqual(refusedEdit.request().postDataJSON(), { roots: [changedRoots[1], changedRoots[1]] });
+  const { error: editError } = await refusedEdit.json();
+  assert.match(editError, /physical alias/i);
+  assert.match(editError, /configured/i);
+  assert.match(editError, /resolved/i);
+  assert.ok(editError.includes(replacementRoot), 'diagnostic identifies the conflicting path');
+  const editAlert = editorPanel.getByRole('alert');
+  await editAlert.waitFor();
+  assert.equal(await editAlert.textContent(), editError);
+  for (const index of [1, 2]) {
+    assert.equal(await rootPath(index).inputValue(), replacementRoot, 'refusal preserves the draft path');
+    assert.equal(await rootType(index).inputValue(), 'directory', 'refusal preserves the draft type');
+  }
+  assert.equal(new URL(editor.url()).searchParams.get('project-blueprint'), projectId);
+  await (await reopen(changedRoots)).close();
+
+  const missingId = randomUUID();
+  const missingURL = new URL(savedURL);
+  missingURL.searchParams.set('project-blueprint', missingId);
+  const missing = await newPage();
+  const [missingRead] = await Promise.all([
+    missing.waitForResponse(response => matches(response, 'GET', `${endpoint}/${missingId}`)),
+    missing.goto(missingURL.href),
+  ]);
+  assert.equal(missingRead.status(), 404, 'a missing Project ID is not readable');
+  const { error: missingError } = await missingRead.json();
+  assert.ok(typeof missingError === 'string' && missingError.trim());
+  const missingPanel = panelOf(missing);
+  const missingAlert = missingPanel.getByRole('alert');
+  await missingAlert.waitFor();
+  assert.equal(await missingAlert.textContent(), missingError);
+  assert.equal(await missingPanel.getByRole('button', { name: 'Edit Project blueprint', exact: true }).count(), 0);
   console.log(JSON.stringify({ projectId, rejectedName }));
 } finally {
   await browser.close();

@@ -74,6 +74,45 @@ impl Database {
         Ok(())
     }
 
+    /// Replaces ordered roots atomically, preserving the Project identity and name.
+    ///
+    /// # Errors
+    /// Returns an error for invalid roots or a persistence failure. A missing identity returns false.
+    pub async fn replace_project_blueprint_roots(
+        &self,
+        id: &str,
+        roots: &[ProjectBlueprintRoot],
+    ) -> DbResult<bool> {
+        if roots.is_empty()
+            || roots
+                .iter()
+                .any(|r| r.location.trim().is_empty() || r.location.contains('\0'))
+        {
+            return Err(sqlx::Error::Protocol("invalid Project roots".into()).into());
+        }
+        let mut tx = self.pool.begin().await?;
+        let updated = sqlx::query("UPDATE named_projects SET name = name WHERE id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        if updated == 0 {
+            return Ok(false);
+        }
+        sqlx::query("DELETE FROM named_project_roots WHERE project_id = ?1")
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+        for (ordinal, root) in roots.iter().enumerate() {
+            let ordinal = i64::try_from(ordinal)
+                .map_err(|_| sqlx::Error::Protocol("too many Project roots".into()))?;
+            sqlx::query("INSERT INTO named_project_roots (project_id, ordinal, kind, location) VALUES (?1, ?2, ?3, ?4)")
+                .bind(id).bind(ordinal).bind(root.kind.as_str()).bind(&root.location).execute(&mut *tx).await?;
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Reads a Project and its roots in insertion order from one database snapshot.
     ///
     /// # Errors
@@ -151,6 +190,40 @@ mod tests {
             Some(expected)
         );
         assert_eq!(db.get_project_blueprint("missing").await.unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn replacement_is_atomic_and_missing_identity_is_refused() {
+        let db = Database::open_in_memory().await.unwrap();
+        db.insert_project_blueprint("one", "One", &roots())
+            .await
+            .unwrap();
+        let before = db.get_project_blueprint("one").await.unwrap().unwrap();
+        let mut replacement = roots();
+        replacement[1].location = "/replacement".into();
+        assert!(!db
+            .replace_project_blueprint_roots("missing", &replacement)
+            .await
+            .unwrap());
+        sqlx::query("CREATE TRIGGER reject_replacement BEFORE INSERT ON named_project_roots WHEN NEW.ordinal = 1 BEGIN SELECT RAISE(ABORT, 'injected failure'); END")
+            .execute(db.pool()).await.unwrap();
+        assert!(db
+            .replace_project_blueprint_roots("one", &replacement)
+            .await
+            .is_err());
+        assert_eq!(db.get_project_blueprint("one").await.unwrap(), Some(before));
+        sqlx::query("DROP TRIGGER reject_replacement")
+            .execute(db.pool())
+            .await
+            .unwrap();
+        assert!(db
+            .replace_project_blueprint_roots("one", &replacement)
+            .await
+            .unwrap());
+        let after = db.get_project_blueprint("one").await.unwrap().unwrap();
+        assert_eq!(after.id, "one");
+        assert_eq!(after.name, "One");
+        assert_eq!(after.roots, replacement);
     }
 
     #[tokio::test]
