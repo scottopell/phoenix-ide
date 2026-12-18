@@ -3763,7 +3763,7 @@ pub(crate) enum HeliumChatProfile {
 impl HeliumChatProfile {
     pub(crate) fn for_endpoint(endpoint: Option<&str>) -> Option<Self> {
         let url = reqwest::Url::parse(endpoint?).ok()?;
-        match url.host_str()? {
+        match url.host_str()?.trim_end_matches('.') {
             GOOGLE_GEMINI_API_HOST => (url.as_str()
                 == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions")
                 .then_some(Self::Developer),
@@ -9615,36 +9615,41 @@ mod tests {
             },
             result("call-3", "three"),
         ];
-        let spec = crate::all_models()
-            .into_iter()
-            .find(|spec| spec.id == "google/gemini-4-neon")
-            .unwrap();
-        let route = ChatRoute::for_model(
-            &spec,
-            Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
-        )
-        .unwrap();
-        assert_eq!(route, ChatRoute::GeminiDirect);
-        let wire = serde_json::to_value(translate_to_chat_request_with_route(
-            "gemini-4-neon",
-            &request,
-            route,
-        ))
-        .unwrap();
         let tool = |id: &str| serde_json::json!({"role":"tool","tool_call_id":id,"content":format!("loaded {id}")});
         let label = |id: &str| serde_json::json!({"type":"text","text":format!("Images returned by tool call {id}:")});
         let image = |data: &str| serde_json::json!({"type":"image_url","image_url":{"url":format!("data:image/png;base64,{data}")}});
-        assert_eq!(
-            wire["messages"],
-            serde_json::json!([
-                tool("call-1"),
-                tool("call-2"),
-                {"role":"user","content":[label("call-1"), image("one"), label("call-2"), image("two")]},
-                {"role":"assistant","content":"seen"},
-                tool("call-3"),
-                {"role":"user","content":[label("call-3"), image("three")]},
-            ])
-        );
+        let expected = serde_json::json!([
+            tool("call-1"),
+            tool("call-2"),
+            {"role":"user","content":[label("call-1"), image("one"), label("call-2"), image("two")]},
+            {"role":"assistant","content":"seen"},
+            tool("call-3"),
+            {"role":"user","content":[label("call-3"), image("three")]},
+        ]);
+        for (model, wire_name, expected_route) in [
+            (
+                BuiltinModelId::GoogleGemini4Neon,
+                "gemini-4-neon",
+                ChatRoute::GeminiDirect,
+            ),
+            (
+                BuiltinModelId::GoogleGeminiHelium,
+                "gemini-helium",
+                ChatRoute::Helium(HeliumChatProfile::Developer),
+            ),
+        ] {
+            let spec = crate::models::builtin_model_spec(model);
+            let route = ChatRoute::for_model(
+                &spec,
+                Some("https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"),
+            )
+            .unwrap();
+            assert_eq!(route, expected_route);
+            let wire =
+                serde_json::to_value(buffered_chat_request(wire_name, &request, route).unwrap())
+                    .unwrap();
+            assert_eq!(wire["messages"], expected, "{model}");
+        }
     }
 
     #[test]
