@@ -1100,6 +1100,11 @@ const MIGRATIONS: &[Migration] = &[
         name: "mcp_oauth_grant_lineage",
         sql: include_str!("migrations/mcp_oauth_grant_lineage.sql"),
     },
+    Migration {
+        version: 210,
+        name: "named_project_storage",
+        sql: include_str!("migrations/named_project_storage.sql"),
+    },
 ];
 
 const MIGRATION_175: &str = r"
@@ -17594,6 +17599,7 @@ pub(crate) mod tests {
     }
 
     const EXPECTED_MIGRATION_TAIL: &[(i64, &str)] = &[
+        (210, "named_project_storage"),
         (209, "mcp_oauth_grant_lineage"),
         (208, "ember_topic_shadow_recap"),
         (207, "named_coordinators"),

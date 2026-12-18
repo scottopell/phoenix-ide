@@ -103,6 +103,8 @@ pub use product_conversation_rename::{
     ProductConversationRenameReceiptSource, ProductConversationRenameResult,
     ProductConversationRenameSource,
 };
+mod named_project_blueprints;
+pub use named_project_blueprints::{ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind};
 mod product_conversation_read;
 mod product_conversation_read_state;
 pub use product_conversation_read_state::{
