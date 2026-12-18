@@ -182,7 +182,9 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     }
 
     async function inspectPublishedMember(productConversationId, objective, expectedSharedRoot, archived = false) {
-      const membership = page.getByRole('region', { name: 'Project membership' });
+      const membership = page.getByRole('region', { name: 'Project membership', exact: true })
+        .and(page.locator(`[data-product-conversation-id="${productConversationId}"]`));
+      await membership.waitFor({ state: 'visible', timeout: 45000 });
       const archivedLabel = membership.getByText('(archived Project)', { exact: true });
       if (archived) await archivedLabel.waitFor({ timeout: 45000 });
       await membership.getByText(projectName, { exact: !archived }).waitFor({ timeout: 45000 });
