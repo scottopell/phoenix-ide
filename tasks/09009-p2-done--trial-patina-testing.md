@@ -59,3 +59,34 @@ Check each inc-0/stdout for exactly one test passing. Sweep discarded success ou
 3. **Restart after reminder promotion** (higher effort). Put the database and WAL on Patina’s modelled /work disk, use a separate observer to record acknowledgements, and cut the process around commit and delivery. Reopen and check for duplicate input or retracted due reminders. Distinguish process death from power loss; verify SQLite sync policy and simulator file support before treating power-loss results as bugs.
 
 [Ephyra](https://github.com/JacobHayes/ephyra) was reviewed, not run. Try it separately for valid multi-turn sequences: generate matching tool IDs, cancel, retry, and deliver an old result during a new turn. Compare against `prop_handle_outcome_sequence_never_panics` (32 cases, fewer than ten outcomes, invalid outcomes accepted). Measure how often cases reach the late-result branch and assert the new turn is unchanged. Keep proptest if a targeted generator reaches it just as easily.
+
+## Follow-up: Stop vs. tool completion
+
+No Phoenix bug reproduced. Patina 0.21.0 on Debian arm64 ran the same Rust 1.95 `phoenix_ide` test binary at three tool timings, seeds 1–50 each. The temporary probe adapted `runtime::testing::tests::test_cancel_during_tool_execution` with two Tokio workers, a scripted provider, an in-memory transcript, and the runtime's dedicated cancellation inbox. The tool notified the test immediately before yielding N times, checking cancellation and returning. The test sent Stop at notification, waited for AgentDone, checked one result for tool-1 and idle, then sent a second input and checked exactly one new provider request, a user/agent pair with the fresh answer, and idle again. No HTTP, UI, subprocess or restart was involved.
+
+| Tool yields | Cancelled | Original result, no model follow-up | Original result, follow-up started | Failed |
+| --- | ---: | ---: | ---: | ---: |
+| 0 | 1 | 39 | 10 | 0 |
+| 4 | 20 | 28 | 2 | 0 |
+| 32 | 40 | 10 | 0 | 0 |
+
+Four-yield seeds 12 (cancelled) and 1 (completed) replayed identically. An earlier assertion misread `is_error=false` as success. User cancellation is not an error; seed 39 reproduced the test mistake. All counts above use the corrected check. A model follow-up may start before Stop is observed; request counts alone cannot establish an ordering violation.
+
+A marker in `capture_ready` showed **none** of those 150 runs exercised cancellation picking up an already waiting completion. The targeted test below hit the marker on seed 0. Both targeted tests passed seeds 1–20 each. To repeat on Linux with Patina on PATH, from the repo root:
+
+```sh
+CARGO_PROFILE_TEST_DEBUG=0 cargo test --locked -p phoenix_ide --lib --no-run
+# Set BIN to the executable path printed by Cargo.
+for t in ready_typed_outcome_survives_when_cancel_is_selected_first acknowledged_cancel_interrupts_running_siblings_during_held_commit; do
+  "$BIN" "$t" --nocapture # check one test matched
+  patina sweep --out "$t-sweep" -j 3 --seeds 1..20 --timeout 45 -- "$BIN" "$t" --nocapture
+done
+```
+
+### Ephyra integration
+
+The [Patina bridge](https://github.com/JacobHayes/patina/tree/cd6dea012/crates/ephyra-patina) on [PR 23](https://github.com/JacobHayes/patina/pull/23) pins [Jacob Hayes’s Ephyra fork](https://github.com/JacobHayes/ephyra/tree/94d583ec5051e31b4075ebd987abb1f841cbf9d6). Build the matching CLI rather than assuming the release is equivalent. Rust 1.99.1 with aarch64-unknown-none-softfloat, `cargo build --release --locked -p patina-cli --bin patina`, then `PATINA_BIN=$PWD/target/release/patina cargo test --locked -p ephyra-patina --no-fail-fast`.
+
+All three upstream end-to-end tests passed. Seven of eight library tests passed: the live test expects positive coverage for `/bin/true`, which produced zero edges even directly through Patina batch. Replacing that fixture with a tiny compiled program containing a conditional made all eight pass. This was not a Phoenix failure.
+
+A temporary `check_joint` driver (seed 42, 12 generated + 12 targeted evaluations, one binary worker, `--coverage=new --lean-log --env TOOL_YIELDS=4`) selected between the race probe (9) and the existing slow-tool cancellation test (15) by exact test name. All 24 returned ok and coverage was reported. This proves the plumbing, not that guided search beats seed sweeps. Use plain Patina for fixed tests. Use the pinned bridge to vary tool count, completion order and Stop timing together, and require each key cancellation path to be observed before declaring coverage.
