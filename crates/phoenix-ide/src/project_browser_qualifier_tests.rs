@@ -507,6 +507,13 @@ async fn verify_persisted_workspace(
     let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id WHERE p.project_id=?1 AND j.status='published'")
         .bind(project_id).fetch_one(&mut *tx).await.unwrap();
     assert_eq!((blueprint_count, project_count, member_count), (1, 1, 2));
+    let job_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM product_creation_projects WHERE project_id=?1")
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(job_count, 2, "exact project creation job count");
     let mut identities = Vec::new();
     for evidence in members {
         let field = |key: &str| evidence[key].as_str().expect("missing browser identity");
@@ -625,16 +632,6 @@ async fn verify_persisted_workspace(
                         == std::path::Path::new(&source_common).canonicalize().unwrap(),
                     "managed checkout repository identity"
                 );
-                let list = git(git_root, &["worktree", "list", "--porcelain"]);
-                assert!(
-                    list.lines()
-                        .filter_map(|line| line.strip_prefix("worktree "))
-                        .any(
-                            |path| std::path::Path::new(path).canonicalize().ok().as_ref()
-                                == Some(&resolved)
-                        ),
-                    "registered managed worktree"
-                );
             } else {
                 assert!(
                     resolved == shared_root.canonicalize().unwrap(),
@@ -658,6 +655,27 @@ async fn verify_persisted_workspace(
     assert_ne!(
         identities[0].2, identities[1].2,
         "distinct managed checkouts"
+    );
+    let output = phoenix_core::git::command()
+        .current_dir(git_root)
+        .args(["worktree", "list", "--porcelain", "-z"])
+        .output()
+        .expect("inspect fixture worktree inventory");
+    assert!(output.status.success(), "git inventory failed");
+    let listing = std::str::from_utf8(&output.stdout).unwrap();
+    let actual: std::collections::BTreeSet<_> = listing
+        .split('\0')
+        .filter_map(|field| field.strip_prefix("worktree "))
+        .map(|path| std::path::Path::new(path).canonicalize().unwrap())
+        .collect();
+    let expected = std::collections::BTreeSet::from([
+        git_root.canonicalize().unwrap(),
+        identities[0].2.clone(),
+        identities[1].2.clone(),
+    ]);
+    assert!(
+        actual == expected && actual.len() == 3,
+        "exact worktree inventory"
     );
     tx.commit().await.unwrap();
 }

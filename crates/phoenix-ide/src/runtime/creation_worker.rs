@@ -16,6 +16,12 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[cfg(test)]
+static ISOLATED_CREATION_CLAIMS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static ISOLATED_CREATION_CLAIM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 const PRODUCT_CREATION_OWNER_MARKER: &str = "phoenix-product-creation-owner";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3809,18 +3815,18 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             break;
         }
     }
-    #[cfg(test)]
-    static ISOLATED_CREATION_CLAIMS: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(0);
-    #[cfg(test)]
-    static ISOLATED_CREATION_CLAIM_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
     loop {
         #[cfg(test)]
-        let isolated_guard = ISOLATED_CREATION_CLAIM_LOCK.lock().await;
+        let isolated_mode = std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1")
+            && std::env::var("PHOENIX_TEST_CREATION_CLAIM_LIMIT_ONE").as_deref() == Ok("1");
         #[cfg(test)]
-        if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1")
-            && std::env::var("PHOENIX_TEST_CREATION_CLAIM_LIMIT_ONE").as_deref() == Ok("1")
-            && ISOLATED_CREATION_CLAIMS.load(std::sync::atomic::Ordering::SeqCst) >= 1
+        let isolated_guard = if isolated_mode {
+            Some(ISOLATED_CREATION_CLAIM_LOCK.lock().await)
+        } else {
+            None
+        };
+        #[cfg(test)]
+        if isolated_mode && ISOLATED_CREATION_CLAIMS.load(std::sync::atomic::Ordering::SeqCst) >= 1
         {
             break;
         }
@@ -3838,9 +3844,7 @@ pub(crate) async fn drain_pending_jobs(manager: &Arc<RuntimeManager>) -> Result<
             break;
         };
         #[cfg(test)]
-        if std::env::var("PHOENIX_TEST_PRIVATE_PROJECTS").as_deref() == Ok("1")
-            && std::env::var("PHOENIX_TEST_CREATION_CLAIM_LIMIT_ONE").as_deref() == Ok("1")
-        {
+        if isolated_mode {
             ISOLATED_CREATION_CLAIMS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         }
         #[cfg(test)]

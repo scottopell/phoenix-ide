@@ -17655,12 +17655,23 @@ pub(crate) mod tests {
         let db = crate::Database::open_in_memory_prefix_for_test(209)
             .await
             .unwrap();
+        sqlx::query("INSERT INTO product_conversations (id, kind) VALUES ('synthetic-coordinator', 'coordinator')")
+            .execute(db.pool()).await.unwrap();
+        sqlx::query("INSERT INTO coordinator_identities (name, product_conversation_id) VALUES ('synthetic', 'synthetic-coordinator')")
+            .execute(db.pool()).await.unwrap();
         sqlx::query("UPDATE ember_topic_settings SET mode=1, revision=7 WHERE singleton=1")
             .execute(db.pool())
             .await
             .unwrap();
         sqlx::query("INSERT INTO mcp_oauth_tokens (server_name, resource_uri, scopes, access_token, expires_at, grant_id) VALUES ('synthetic', 'https://example.invalid', 'read', 'synthetic', 42, zeroblob(16))").execute(db.pool()).await.unwrap();
         run_through_for_test(db.pool(), 219).await.unwrap();
+        let coordinator: String = sqlx::query_scalar(
+            "SELECT product_conversation_id FROM coordinator_identities WHERE name='synthetic'",
+        )
+        .fetch_one(db.pool())
+        .await
+        .unwrap();
+        assert_eq!(coordinator, "synthetic-coordinator");
         let settings: (i64, i64) =
             sqlx::query_as("SELECT mode, revision FROM ember_topic_settings WHERE singleton=1")
                 .fetch_one(db.pool())
