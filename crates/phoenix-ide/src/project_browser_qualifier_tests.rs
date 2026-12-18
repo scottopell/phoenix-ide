@@ -38,7 +38,7 @@ async fn actual_server_private_project_browser() {
     std::fs::set_permissions(&home, std::fs::Permissions::from_mode(0o700)).unwrap();
     std::fs::write(git_root.join("tracked.txt"), "fixture\n").unwrap();
     for args in [
-        &["init", "-q"][..],
+        &["init", "-q", "--initial-branch=main"][..],
         &["add", "tracked.txt"],
         &[
             "-c",
@@ -50,7 +50,7 @@ async fn actual_server_private_project_browser() {
             "fixture",
         ],
     ] {
-        assert!(std::process::Command::new("git")
+        assert!(phoenix_core::git::command()
             .current_dir(&git_root)
             .args(args)
             .status()
@@ -242,7 +242,7 @@ async fn verify_persisted_workspace(
                 "managed checkout contents"
             );
             let git = |dir: &std::path::Path, args: &[&str]| {
-                let output = std::process::Command::new("git")
+                let output = phoenix_core::git::command()
                     .current_dir(dir)
                     .args(args)
                     .output()
