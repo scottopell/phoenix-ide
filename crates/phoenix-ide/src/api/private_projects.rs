@@ -30,6 +30,13 @@ pub(super) struct Blueprint {
     id: String,
     name: String,
     roots: Vec<Root>,
+    members: Vec<ProjectMember>,
+}
+
+#[derive(Serialize)]
+struct ProjectMember {
+    product_conversation_id: String,
+    title: String,
 }
 
 impl From<ProjectBlueprint> for Blueprint {
@@ -37,6 +44,7 @@ impl From<ProjectBlueprint> for Blueprint {
         Self {
             id: value.id,
             name: value.name,
+            members: Vec::new(),
             roots: value
                 .roots
                 .into_iter()
@@ -172,7 +180,20 @@ pub(super) async fn list(State(state): State<AppState>) -> Result<Json<Vec<Bluep
             .await
             .map_err(|e| AppError::Internal(e.to_string()))?
         {
-            projects.push(project.into());
+            let members = sqlx::query("SELECT b.product_conversation_id, COALESCE(c.title, '') AS title FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id AND j.product_conversation_id=b.product_conversation_id AND j.published_product_id=b.product_conversation_id AND j.status='published' JOIN product_conversations pc ON pc.id=b.product_conversation_id AND pc.kind='ordinary' AND pc.ordinary_lifecycle='open' JOIN conversations c ON c.id=j.published_conversation_id AND c.product_conversation_id=b.product_conversation_id AND c.work_scope_id=b.work_scope_id JOIN work_scopes s ON s.id=b.work_scope_id AND s.environment_kind='project_composition' JOIN project_workspace_plans w ON w.request_id=b.request_id AND w.project_id=p.project_id AND w.owned_workspace_path=s.cwd WHERE p.project_id=?1 AND p.git_policy='managed_worktree' ORDER BY b.product_conversation_id")
+                .bind(&id).fetch_all(state.db.pool()).await.map_err(|e| AppError::Internal(e.to_string()))?;
+            let mut blueprint: Blueprint = project.into();
+            for member in members {
+                blueprint.members.push(ProjectMember {
+                    product_conversation_id: member
+                        .try_get("product_conversation_id")
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                    title: member
+                        .try_get("title")
+                        .map_err(|e| AppError::Internal(e.to_string()))?,
+                });
+            }
+            projects.push(blueprint);
         }
     }
     Ok(Json(projects))

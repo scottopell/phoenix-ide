@@ -1,4 +1,5 @@
 import { useRef, useState } from 'react';
+import { Link } from 'react-router-dom';
 import type { PrivateProject, PrivateProjectRoot } from './privateProjectsApi';
 import { MANAGED_WORKTREE_LABEL } from '../WorkspaceChoice';
 import './ProjectBlueprintEditor.css';
@@ -40,6 +41,20 @@ export function PrivateProjectFields({ projects, selected, onSelect, onSave, dis
       ) : (
         <button type="button" className="btn-secondary" disabled={disabled} onClick={() => setShowForm(true)}>New Project</button>
       )}
+      {projects.filter(project => project.members.length > 0).map(project => (
+        <section key={project.id} aria-label={project.name} data-project-id={project.id}>
+          <h3>{project.name}</h3>
+          <ul>
+            {project.members.map(member => (
+              <li key={member.product_conversation_id}>
+                <Link to={`/c/${encodeURIComponent(member.product_conversation_id)}`}>
+                  {member.title}
+                </Link>
+              </li>
+            ))}
+          </ul>
+        </section>
+      ))}
     </section>
   );
 }

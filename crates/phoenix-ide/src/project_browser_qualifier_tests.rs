@@ -371,7 +371,14 @@ async fn verify_persisted_workspace(
     use sqlx::{Connection, Row};
     let evidence: serde_json::Value =
         serde_json::from_slice(&std::fs::read(receipt).unwrap()).unwrap();
-    let field = |key: &str| evidence[key].as_str().expect("missing browser identity");
+    let project_id = evidence["projectId"].as_str().expect("project identity");
+    let members = evidence["members"].as_array().expect("browser members");
+    assert_eq!(members.len(), 2);
+    assert_ne!(members[0]["requestId"], members[1]["requestId"]);
+    assert_ne!(
+        members[0]["productConversationId"],
+        members[1]["productConversationId"]
+    );
     let mut db = sqlx::SqliteConnection::connect_with(
         &sqlx::sqlite::SqliteConnectOptions::new()
             .filename(database)
@@ -380,138 +387,170 @@ async fn verify_persisted_workspace(
     .await
     .expect("open isolated database read-only");
     let mut tx = db.begin().await.unwrap();
-    let rows = sqlx::query("SELECT b.work_scope_id, s.cwd, w.owned_workspace_path, w.root_count, r.ordinal, r.kind, r.configured_location, r.exact_checkout_oid, pr.exposure_path, pr.managed_checkout_path FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id AND j.product_conversation_id=b.product_conversation_id AND j.published_product_id=b.product_conversation_id JOIN conversations c ON c.id=j.published_conversation_id AND c.product_conversation_id=b.product_conversation_id AND c.work_scope_id=b.work_scope_id JOIN work_scopes s ON s.id=b.work_scope_id AND s.environment_kind='project_composition' JOIN project_workspace_plans w ON w.request_id=b.request_id AND w.project_id=p.project_id JOIN product_creation_project_roots r ON r.request_id=b.request_id JOIN project_workspace_plan_roots pr ON pr.request_id=r.request_id AND pr.ordinal=r.ordinal WHERE b.product_conversation_id=?1 AND b.request_id=?2 AND p.project_id=?3 AND p.git_policy='managed_worktree' AND j.status='published' ORDER BY r.ordinal")
-        .bind(field("productConversationId")).bind(field("requestId")).bind(field("projectId"))
+    let blueprint_count: i64 =
+        sqlx::query_scalar("SELECT COUNT(*) FROM named_projects WHERE id=?1")
+            .bind(project_id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    let project_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM named_projects")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    let member_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id WHERE p.project_id=?1 AND j.status='published'")
+        .bind(project_id).fetch_one(&mut *tx).await.unwrap();
+    assert_eq!((blueprint_count, project_count, member_count), (1, 1, 2));
+    let mut identities = Vec::new();
+    for evidence in members {
+        let field = |key: &str| evidence[key].as_str().expect("missing browser identity");
+        assert_eq!(
+            evidence["membership"]["project_id"].as_str(),
+            Some(project_id)
+        );
+        let rows = sqlx::query("SELECT b.work_scope_id, s.cwd, w.owned_workspace_path, w.root_count, r.ordinal, r.kind, r.configured_location, r.exact_checkout_oid, pr.exposure_path, pr.managed_checkout_path FROM project_managed_scope_bindings b JOIN product_creation_projects p ON p.request_id=b.request_id JOIN product_creation_jobs j ON j.request_id=b.request_id AND j.product_conversation_id=b.product_conversation_id AND j.published_product_id=b.product_conversation_id JOIN conversations c ON c.id=j.published_conversation_id AND c.product_conversation_id=b.product_conversation_id AND c.work_scope_id=b.work_scope_id JOIN work_scopes s ON s.id=b.work_scope_id AND s.environment_kind='project_composition' JOIN project_workspace_plans w ON w.request_id=b.request_id AND w.project_id=p.project_id JOIN product_creation_project_roots r ON r.request_id=b.request_id JOIN project_workspace_plan_roots pr ON pr.request_id=r.request_id AND pr.ordinal=r.ordinal WHERE b.product_conversation_id=?1 AND b.request_id=?2 AND p.project_id=?3 AND p.git_policy='managed_worktree' AND j.status='published' ORDER BY r.ordinal")
+        .bind(field("productConversationId")).bind(field("requestId")).bind(project_id)
         .fetch_all(&mut *tx).await.expect("read persisted project");
-    assert!(rows.len() == 2, "expected two persisted roots");
-    let count: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM project_managed_scope_bindings WHERE product_conversation_id=?1",
-    )
-    .bind(field("productConversationId"))
-    .fetch_one(&mut *tx)
-    .await
-    .unwrap();
-    assert!(count == 1, "expected one managed scope");
-    let cwd: String = rows[0].get("cwd");
-    let scope: String = rows[0].get("work_scope_id");
-    let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM product_conversation_work_scopes WHERE product_conversation_id=?1 AND work_scope_id=?2")
+        assert!(rows.len() == 2, "expected two persisted roots");
+        let count: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM project_managed_scope_bindings WHERE product_conversation_id=?1",
+        )
+        .bind(field("productConversationId"))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        assert!(count == 1, "expected one managed scope");
+        let cwd: String = rows[0].get("cwd");
+        let scope: String = rows[0].get("work_scope_id");
+        let owners: i64 = sqlx::query_scalar("SELECT count(*) FROM product_conversation_work_scopes WHERE product_conversation_id=?1 AND work_scope_id=?2")
         .bind(field("productConversationId")).bind(&scope).fetch_one(&mut *tx).await.unwrap();
-    let all_owners: i64 = sqlx::query_scalar(
+        let all_owners: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM product_conversation_work_scopes WHERE product_conversation_id=?1",
     )
     .bind(field("productConversationId"))
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    let root_ordinals: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id=?1 AND request_id=?2 ORDER BY ordinal")
+        let root_ordinals: Vec<i64> = sqlx::query_scalar("SELECT ordinal FROM project_managed_scope_roots WHERE work_scope_id=?1 AND request_id=?2 ORDER BY ordinal")
         .bind(&scope).bind(field("requestId")).fetch_all(&mut *tx).await.unwrap();
-    assert!(
-        owners == 1 && all_owners == 1 && root_ordinals == [0],
-        "managed scope ownership and root attachment"
-    );
+        assert!(
+            owners == 1 && all_owners == 1 && root_ordinals == [0],
+            "managed scope ownership and root attachment"
+        );
 
-    assert!(
-        cwd == field("cwd") && std::path::Path::new(&cwd).is_dir(),
-        "workspace cwd"
-    );
-    let mut exposures = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let expected = if i == 0 { git_root } else { shared_root };
-        let ui = if i == 0 {
-            &evidence["git"]
-        } else {
-            &evidence["shared"]
-        };
-        let kind: String = row.get("kind");
-        let configured: String = row.get("configured_location");
-        let exposure: String = row.get("exposure_path");
         assert!(
-            row.get::<i64, _>("ordinal") == i64::try_from(i).unwrap()
-                && row.get::<i64, _>("root_count") == 2,
-            "ordered roots"
+            Some(cwd.as_str()) == evidence["membership"]["cwd"].as_str()
+                && std::path::Path::new(&cwd).is_dir(),
+            "workspace cwd"
         );
-        assert!(
-            row.get::<String, _>("work_scope_id") == scope
-                && row.get::<String, _>("cwd") == cwd
-                && row.get::<String, _>("owned_workspace_path") == cwd,
-            "same scope and cwd"
-        );
-        assert!(
-            kind == if i == 0 { "git_checkout" } else { "directory" },
-            "root kind"
-        );
-        assert!(
-            std::path::Path::new(&configured) == expected
-                && ui["configured"].as_str() == Some(configured.as_str())
-                && ui["exposed"].as_str() == Some(exposure.as_str()),
-            "root identity and exposure"
-        );
-        let path = std::path::Path::new(&exposure);
-        assert!(
-            path.parent() == Some(std::path::Path::new(&cwd))
-                && std::fs::symlink_metadata(path)
-                    .unwrap()
-                    .file_type()
-                    .is_symlink(),
-            "direct symlink exposure"
-        );
-        let resolved = path.canonicalize().unwrap();
-        if i == 0 {
-            let managed: String = row.get("managed_checkout_path");
+        let mut exposures = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let expected = if i == 0 { git_root } else { shared_root };
+            let ui = &evidence["membership"]["roots"][i];
+            let kind: String = row.get("kind");
+            let configured: String = row.get("configured_location");
+            let exposure: String = row.get("exposure_path");
             assert!(
-                resolved == std::path::Path::new(&managed).canonicalize().unwrap()
-                    && resolved != git_root.canonicalize().unwrap(),
-                "managed checkout distinct from source"
+                row.get::<i64, _>("ordinal") == i64::try_from(i).unwrap()
+                    && row.get::<i64, _>("root_count") == 2,
+                "ordered roots"
             );
             assert!(
-                std::fs::read(resolved.join("tracked.txt")).unwrap() == b"fixture\n",
-                "managed checkout contents"
-            );
-            let git = |dir: &std::path::Path, args: &[&str]| {
-                let output = phoenix_core::git::command()
-                    .current_dir(dir)
-                    .args(args)
-                    .output()
-                    .expect("inspect fixture git");
-                assert!(output.status.success(), "git inspection failed");
-                String::from_utf8(output.stdout).unwrap().trim().to_owned()
-            };
-            let captured: String = row.get("exact_checkout_oid");
-            assert!(
-                git(&resolved, &["rev-parse", "HEAD"]) == captured,
-                "captured checkout commit"
-            );
-            let common = git(
-                &resolved,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
-            );
-            let source_common = git(
-                git_root,
-                &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                row.get::<String, _>("work_scope_id") == scope
+                    && row.get::<String, _>("cwd") == cwd
+                    && row.get::<String, _>("owned_workspace_path") == cwd,
+                "same scope and cwd"
             );
             assert!(
-                std::path::Path::new(&common).canonicalize().unwrap()
-                    == std::path::Path::new(&source_common).canonicalize().unwrap(),
-                "managed checkout repository identity"
+                kind == if i == 0 { "git_checkout" } else { "directory" },
+                "root kind"
             );
-            let list = git(git_root, &["worktree", "list", "--porcelain"]);
             assert!(
-                list.lines()
-                    .filter_map(|line| line.strip_prefix("worktree "))
-                    .any(
-                        |path| std::path::Path::new(path).canonicalize().ok().as_ref()
-                            == Some(&resolved)
-                    ),
-                "registered managed worktree"
+                std::path::Path::new(&configured) == expected
+                    && ui["location"].as_str() == Some(configured.as_str())
+                    && ui["exposure_path"].as_str() == Some(exposure.as_str()),
+                "root identity and exposure"
             );
-        } else {
+            let path = std::path::Path::new(&exposure);
             assert!(
-                resolved == shared_root.canonicalize().unwrap(),
-                "shared exposure target"
+                path.parent() == Some(std::path::Path::new(&cwd))
+                    && std::fs::symlink_metadata(path)
+                        .unwrap()
+                        .file_type()
+                        .is_symlink(),
+                "direct symlink exposure"
             );
+            let resolved = path.canonicalize().unwrap();
+            if i == 0 {
+                let managed: String = row.get("managed_checkout_path");
+                assert!(
+                    resolved == std::path::Path::new(&managed).canonicalize().unwrap()
+                        && resolved != git_root.canonicalize().unwrap(),
+                    "managed checkout distinct from source"
+                );
+                assert!(
+                    std::fs::read(resolved.join("tracked.txt")).unwrap() == b"fixture\n",
+                    "managed checkout contents"
+                );
+                let git = |dir: &std::path::Path, args: &[&str]| {
+                    let output = phoenix_core::git::command()
+                        .current_dir(dir)
+                        .args(args)
+                        .output()
+                        .expect("inspect fixture git");
+                    assert!(output.status.success(), "git inspection failed");
+                    String::from_utf8(output.stdout).unwrap().trim().to_owned()
+                };
+                let captured: String = row.get("exact_checkout_oid");
+                assert!(
+                    git(&resolved, &["rev-parse", "HEAD"]) == captured,
+                    "captured checkout commit"
+                );
+                let common = git(
+                    &resolved,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                );
+                let source_common = git(
+                    git_root,
+                    &["rev-parse", "--path-format=absolute", "--git-common-dir"],
+                );
+                assert!(
+                    std::path::Path::new(&common).canonicalize().unwrap()
+                        == std::path::Path::new(&source_common).canonicalize().unwrap(),
+                    "managed checkout repository identity"
+                );
+                let list = git(git_root, &["worktree", "list", "--porcelain"]);
+                assert!(
+                    list.lines()
+                        .filter_map(|line| line.strip_prefix("worktree "))
+                        .any(
+                            |path| std::path::Path::new(path).canonicalize().ok().as_ref()
+                                == Some(&resolved)
+                        ),
+                    "registered managed worktree"
+                );
+            } else {
+                assert!(
+                    resolved == shared_root.canonicalize().unwrap(),
+                    "shared exposure target"
+                );
+            }
+            exposures.push(exposure);
         }
-        exposures.push(exposure);
+        assert!(exposures[0] != exposures[1], "distinct exposures");
+        identities.push((
+            scope,
+            cwd,
+            std::path::Path::new(&exposures[0]).canonicalize().unwrap(),
+        ));
     }
-    assert!(exposures[0] != exposures[1], "distinct exposures");
+    assert_ne!(identities[0].0, identities[1].0, "distinct work scopes");
+    assert_ne!(
+        identities[0].1, identities[1].1,
+        "distinct working directories"
+    );
+    assert_ne!(
+        identities[0].2, identities[1].2,
+        "distinct managed checkouts"
+    );
     tx.commit().await.unwrap();
 }

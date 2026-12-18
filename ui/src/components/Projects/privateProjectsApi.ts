@@ -9,6 +9,7 @@ export interface PrivateProject {
   id: string;
   name: string;
   roots: PrivateProjectRoot[];
+  members: { product_conversation_id: string; title: string }[];
 }
 
 export interface PrivateProjectMembership {
