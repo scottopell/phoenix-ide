@@ -351,9 +351,10 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
       member.membership = membership;
     }
     const followUp = '[[scenario:project-managed-git-patch]] Verify tool execution in the archived member workspace.';
-    // The qualifier verifies the fixed target independently; the compact tool card may truncate long paths.
-    const patchCall = page.getByRole('button', { name: /^patch: .* — expand tool detail$/ });
-    const completedPatch = patchCall.and(page.getByRole('button', { name: /\(done\) —/ }));
+    const patchCall = page.getByLabel('Conversation transcript').locator('.tool-block[data-tool-id]').filter({
+      has: page.locator('.tool-block-header .tool-block-name', { hasText: /^patch$/ }),
+    });
+    const completedPatch = patchCall.filter({ has: page.locator('.tool-block-header .tool-block-status.success') });
     const followUpMessage = page.getByLabel('Conversation transcript').getByText(followUp, { exact: true });
     const goToOpenMember = async ([member, objective, expectedRoot]) => {
       await openRow(member).locator('button.conv-item-main').click();
@@ -367,14 +368,14 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await page.getByRole('button', { name: 'Send message', exact: true }).click();
     await followUpMessage.waitFor();
     await completedPatch.waitFor({ timeout: 45000 });
-    const toolId = await completedPatch.locator('..').getAttribute('data-tool-id');
+    const toolId = await completedPatch.getAttribute('data-tool-id');
     assert.ok(toolId, 'the completed patch has a durable tool ID');
 
     await page.reload();
     await inspectPublishedMember(memberA.productConversationId, objectiveA, sharedRoot, true);
     await followUpMessage.waitFor();
     await completedPatch.waitFor({ timeout: 45000 });
-    assert.equal(await completedPatch.locator('..').getAttribute('data-tool-id'), toolId, 'A reload preserved the completed patch result');
+    assert.equal(await completedPatch.getAttribute('data-tool-id'), toolId, 'A reload preserved the completed patch result');
 
     await goToOpenMember(memberCases[1]);
     assert.equal(await followUpMessage.count(), 0, 'B has no copy of A’s follow-up');
