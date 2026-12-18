@@ -109,6 +109,7 @@ async function trial(version, base, viewport, mode, run, isolation = false, read
     if (p === '/api/product-conversations/question-product/read') return json({ state: 'read' });
     if (p.endsWith('/proposals')) return json({ proposals: [] });
     if (p === '/api/auth/status') return json({ auth_required: false, authenticated: true });
+    if (p === '/api/private-projects/capability' && route.request().method() === 'GET') return route.fulfill({ status: 404, body: '' });
     if (p === '/api/coordinator/questions' && route.request().method() === 'GET') { feedLoaded = true; return json(pendingQuestions); }
     if (/\/api\/coordinator\/questions\/[^/]+\/(answer|dismiss)$/.test(p) && route.request().method() === 'POST') {
       if (answerError) return route.fulfill({ status: 409, contentType: 'application/json', body: JSON.stringify({ error: 'Question is obsolete. Refresh before answering.' }) });
