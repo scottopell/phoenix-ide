@@ -269,6 +269,7 @@ pub(super) async fn create(
     Ok(Json(Blueprint {
         id,
         name: input.name,
+        members: Vec::new(),
         roots: roots
             .into_iter()
             .map(|r| Root {
