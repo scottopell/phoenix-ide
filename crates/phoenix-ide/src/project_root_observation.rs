@@ -522,7 +522,7 @@ mod tests {
         .await
         .unwrap();
         drop(db);
-        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0)).unwrap();
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o000)).unwrap();
         let inaccessible = std::fs::read_dir(&directory).is_err();
         let db = Database::open_migrated_for_test(dbpath.to_str().unwrap())
             .await
