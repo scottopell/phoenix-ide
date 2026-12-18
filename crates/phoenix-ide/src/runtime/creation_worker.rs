@@ -1914,7 +1914,6 @@ enum ProjectPublicationAuthority {
     Isolated,
 }
 
-#[cfg(test)]
 fn admit_isolated_mixed_project(
     accepted: &crate::db::AcceptedProjectWorkspace,
 ) -> Result<(), String> {
@@ -1952,6 +1951,7 @@ async fn publish_claimed_mixed_project(
         return Err("Project workspace realization is not ready; publication is blocked".into());
     }
 
+    admit_isolated_mixed_project(accepted)?;
     let db = manager.db();
     let request_id = &claimed.job.request_id;
     let plan = db
@@ -2113,8 +2113,8 @@ async fn publish_claimed_mixed_project(
     let target = ProductCreationTarget {
         cwd: published_cwd.clone(),
         conv_mode: ConvMode::Direct,
-        authority_kind: AuthorityKind::Direct,
-        environment: EnvironmentContext::ProjectComposition {
+        authority_kind: phoenix_core::work_scope::AuthorityKind::Direct,
+        environment: phoenix_core::work_scope::EnvironmentContext::ProjectComposition {
             cwd: published_cwd.clone(),
         },
         logical_base: None,
@@ -2125,7 +2125,7 @@ async fn publish_claimed_mixed_project(
         &claimed.job,
         &target,
         uuid::Uuid::new_v4().to_string(),
-        WorkScopeId::new(),
+        phoenix_core::work_scope::WorkScopeId::new(),
         phoenix_time::utc_now(),
     );
     let snapshot = crate::db::ProjectCreationPublicationSnapshot {
@@ -2136,11 +2136,11 @@ async fn publish_claimed_mixed_project(
         composition_stage_identity: Some(stage_identity),
         link_receipts: receipts,
     };
-    let input = ProductCreationPublishInput {
+    let input = crate::db::ProductCreationPublishInput {
         request_id: request_id.clone(),
         claim: claimed.claim.clone(),
         conversation,
-        authority_kind: AuthorityKind::Direct,
+        authority_kind: phoenix_core::work_scope::AuthorityKind::Direct,
         environment: target.environment,
         git_publication: None,
     };
@@ -2149,7 +2149,10 @@ async fn publish_claimed_mixed_project(
         std::fs::write(path, b"unrelated original").map_err(|error| error.to_string())?;
     }
     let published = match publication_authority {
-        ProjectPublicationAuthority::Disabled => false,
+        ProjectPublicationAuthority::Disabled => {
+            let _ = (&input, &snapshot);
+            false
+        }
         #[cfg(test)]
         ProjectPublicationAuthority::Isolated => db
             .publish_project_creation_atomically(&input, &snapshot)
