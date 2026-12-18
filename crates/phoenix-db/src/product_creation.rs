@@ -2631,14 +2631,7 @@ impl Database {
         F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
     {
         match self
-            .accept_product_creation_authorized(
-                request_id,
-                None,
-                None,
-                resolve,
-                Some(capture),
-                ProductCreationCommit::Normal,
-            )
+            .accept_project_product_creation_classified(request_id, capture, resolve)
             .await
         {
             crate::workflow::LocalAuthorityResult::DurableFactEstablished(result) => result,
@@ -2646,6 +2639,26 @@ impl Database {
                 DbError::Serialization("product creation commit outcome is unclassified".into()),
             ),
         }
+    }
+
+    pub async fn accept_project_product_creation_classified<F>(
+        &self,
+        request_id: &str,
+        capture: &ProjectCreationCapture,
+        resolve: F,
+    ) -> crate::workflow::LocalAuthorityResult<DbResult<ProductCreationAcceptOutcome>>
+    where
+        F: FnOnce(ProductCreationResolution<'_>) -> DbResult<ProductCreationIntent>,
+    {
+        self.accept_product_creation_authorized(
+            request_id,
+            None,
+            None,
+            resolve,
+            Some(capture),
+            ProductCreationCommit::Normal,
+        )
+        .await
     }
 
     async fn handle_product_creation_insert_race(

@@ -1926,6 +1926,17 @@ async fn process_claimed_product_creation(
     manager: &Arc<RuntimeManager>,
     claimed: &crate::db::ClaimedProductCreationJob,
 ) -> Result<(), String> {
+    #[cfg(test)]
+    if std::env::var_os("PHOENIX_TEST_PRIVATE_PROJECTS").is_some() {
+        return process_claimed_product_creation_inner(
+            manager,
+            claimed,
+            &product_creation_delivery_replay_tests::MixedProjectPublicationForTest {
+                unrelated_path: None,
+            },
+        )
+        .await;
+    }
     process_claimed_product_creation_inner(
         manager,
         claimed,
@@ -10040,8 +10051,8 @@ mod product_creation_delivery_replay_tests {
         state.verify_managed_root_ownership_and_replay().await;
     }
 
-    struct MixedProjectPublicationForTest {
-        unrelated_path: PathBuf,
+    pub(super) struct MixedProjectPublicationForTest {
+        pub(super) unrelated_path: Option<PathBuf>,
     }
 
     impl ProjectCreationPublicationHandler for MixedProjectPublicationForTest {
@@ -10114,10 +10125,9 @@ mod product_creation_delivery_replay_tests {
                     .managed_checkout_path
                     .as_deref()
                     .ok_or_else(|| "managed root has no durable checkout path".to_string())?;
-                assert_ne!(
-                    managed_root, managed_path,
-                    "managed checkout must differ from source"
-                );
+                if managed_root == managed_path {
+                    return Err("managed checkout must differ from source".into());
+                }
                 let (expected_oid, _) = pins[managed_ordinal]
                     .as_ref()
                     .ok_or_else(|| "managed root has no resolved pin".to_string())?;
@@ -10207,9 +10217,30 @@ mod product_creation_delivery_replay_tests {
                         managed_roots.push((planned.ordinal, observed_managed.clone()));
                     }
                 }
-                advance_product_metadata_for_test(db, claimed).await;
-                std::fs::write(&self.unrelated_path, b"unrelated original")
-                    .map_err(|error| error.to_string())?;
+                use phoenix_db::ProductCreationProvisioningStage as Stage;
+                for stage in [
+                    Stage::ResolveRepository,
+                    Stage::ResolveStartingPin,
+                    Stage::MaterializeWorktree,
+                    Stage::FinalizeAttachments,
+                    Stage::CommitMetadata,
+                ] {
+                    if !db
+                        .advance_product_creation_provisioning_stage(
+                            request_id,
+                            &claimed.claim,
+                            stage,
+                        )
+                        .await
+                        .map_err(|error| error.to_string())?
+                    {
+                        return Err("Project claim expired during metadata advancement".into());
+                    }
+                }
+                if let Some(path) = &self.unrelated_path {
+                    std::fs::write(path, b"unrelated original")
+                        .map_err(|error| error.to_string())?;
+                }
                 let published_cwd = plan
                     .owned_workspace_path
                     .as_ref()
@@ -10540,7 +10571,7 @@ mod product_creation_delivery_replay_tests {
             manager,
             active_claim,
             &MixedProjectPublicationForTest {
-                unrelated_path: unrelated,
+                unrelated_path: Some(unrelated),
             },
         )
         .await

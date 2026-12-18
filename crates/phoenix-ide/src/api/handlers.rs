@@ -872,6 +872,29 @@ pub(crate) fn create_router_with_inventory(
         super::auth::peer_auth_middleware,
     ));
 
+    #[cfg(test)]
+    let router = if std::env::var_os("PHOENIX_TEST_PRIVATE_PROJECTS").is_some() {
+        router
+            .route(
+                "/api/private-projects/capability",
+                get(super::private_projects::capability),
+            )
+            .route(
+                "/api/private-projects",
+                get(super::private_projects::list).post(super::private_projects::create),
+            )
+            .route(
+                "/api/private-projects/{project_id}/conversations",
+                post(super::private_projects::create_member),
+            )
+            .route(
+                "/api/private-projects/membership/{product_id}",
+                get(super::private_projects::membership),
+            )
+    } else {
+        router
+    };
+
     let (router, owner_layer) = super::spa_routes::SPA_ROUTES
         .iter()
         .fold(router, |router, route| {
