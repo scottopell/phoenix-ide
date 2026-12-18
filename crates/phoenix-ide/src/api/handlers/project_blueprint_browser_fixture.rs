@@ -7,6 +7,7 @@ use axum::{
 use phoenix_db::{ProjectBlueprint, ProjectBlueprintRoot, ProjectRootKind};
 use serde::Deserialize;
 use serde_json::json;
+use tower::ServiceExt;
 
 #[derive(Deserialize)]
 struct Input {
@@ -115,7 +116,6 @@ async fn project_blueprint_real_browser() {
     let state = super::hard_delete_cascade_tests::make_federated_test_state_with_db(db.clone());
     let mut ungated_state = state.clone();
     ungated_state.password = None;
-    use tower::ServiceExt;
     let absent = super::create_router(ungated_state)
         .oneshot(
             axum::http::Request::builder()
