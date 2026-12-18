@@ -24,15 +24,28 @@ export async function runProjectsOwnedJourney({ browser, baseURL, gitRoot, share
     await scope.getByRole('button', { name: 'Add root' }).click();
     await scope.getByRole('combobox', { name: 'Root 2 type' }).selectOption('directory');
     await scope.getByRole('textbox', { name: 'Root 2 path' }).fill(sharedRoot);
-    await scope.getByRole('button', { name: 'Save Project' }).click();
-    const option = scope.getByRole('option', { name: projectName, exact: true });
-    await option.waitFor();
-    const projectId = await option.getAttribute('value');
-    assert.ok(projectId, 'server-assigned Project identity');
+    const [saved] = await Promise.all([
+      page.waitForResponse(response => new URL(response.url()).origin === origin.origin
+        && new URL(response.url()).pathname === '/api/private-projects'
+        && response.request().method() === 'POST'),
+      scope.getByRole('button', { name: 'Save Project', exact: true }).click(),
+    ]);
+    assert.ok(saved.ok(), 'Project save succeeded');
+    const { id: projectId } = await saved.json();
+    assert.ok(typeof projectId === 'string' && projectId.length > 0, 'server-assigned Project identity');
+
+    const projectSelect = scope.getByRole('combobox', { name: 'Project', exact: true });
+    const option = projectSelect.locator('option').filter({ hasText: new RegExp(`^${projectName}$`) });
+    async function assertSavedOption() {
+      await projectSelect.waitFor({ state: 'visible' });
+      await option.waitFor({ state: 'attached' });
+      assert.equal(await option.getAttribute('value'), projectId, 'Project option uses the server-assigned ID');
+    }
+    await assertSavedOption();
     await page.reload();
-    await option.waitFor();
-    assert.equal(await option.getAttribute('value'), projectId, 'saved Project survives a new app load');
-    await scope.getByRole('combobox', { name: 'Project', exact: true }).selectOption(projectId);
+    await assertSavedOption();
+    await projectSelect.selectOption(projectId);
+    assert.equal(await projectSelect.inputValue(), projectId, 'selected the persisted Project');
     const managed = scope.getByRole('radio', { name: /Create a managed worktree/ });
     await managed.waitFor();
     assert.equal(await managed.isChecked(), true, 'managed applies to the Git root by default');
